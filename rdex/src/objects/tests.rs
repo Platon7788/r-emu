@@ -1803,6 +1803,166 @@ fn a_sparse_stack_spends_its_budget_on_the_words_the_dump_holds() {
     assert_eq!(stacks[0].words[0], (top, 0xaa));
 }
 
+/// **A5, the security review's cap defeat in `dump.rs`.** The heavy work per
+/// module is bounded per module, so the total was `records × per-module
+/// ceiling` and the record count is the dump's own. The ceiling is now across
+/// modules — and it cuts the tail, not the head: a hostile prefix of records
+/// the dump holds nothing at does not starve the modules that have types.
+///
+/// Measured here as a work count, not a time: with a budget of four modules,
+/// how many of the records that have evidence are analysed, in list order and
+/// in evidence order.
+#[test]
+fn the_modules_with_evidence_are_analysed_first_and_the_ceiling_cuts_the_tail() {
+    use super::dump::{ModuleEvidence, Record, rank_and_cut};
+    let record = |path: &str, base: u64, evidence| Record {
+        path: path.to_string(),
+        base,
+        size: 0x1000,
+        evidence,
+    };
+    // Six records the dump holds nothing at, then four that carry types.
+    let mut records: Vec<Record> = (0..6)
+        .map(|i| {
+            record(
+                &format!("bogus{i}.dll"),
+                0x1_0000 + i * 0x1000,
+                ModuleEvidence::Nothing,
+            )
+        })
+        .collect();
+    for (i, name) in ["a.dll", "b.dll", "c.dll", "d.dll"].into_iter().enumerate() {
+        records.push(record(
+            name,
+            0x10_0000 + i as u64 * 0x1000,
+            ModuleEvidence::Directories,
+        ));
+    }
+    let with_types = |order: &[usize]| -> usize {
+        order
+            .iter()
+            .filter(|&&i| records[i].evidence == ModuleEvidence::Directories)
+            .count()
+    };
+    // In list order, a budget of four reaches none of them.
+    let list_order: Vec<usize> = (0..4).collect();
+    assert_eq!(with_types(&list_order), 0, "list order: the prefix starves");
+    // In evidence order it reaches all four.
+    let (take, cut) = rank_and_cut(&records, 4, u64::MAX);
+    assert_eq!(take.len(), 4);
+    assert_eq!(
+        with_types(&take),
+        4,
+        "evidence order: the ceiling cuts the tail"
+    );
+    assert_eq!(cut.len(), 6);
+    assert_eq!(
+        cut,
+        vec![0, 1, 2, 3, 4, 5],
+        "the cut ones are named by index"
+    );
+
+    // The byte ceiling cuts the same way, and one image at one base is
+    // analysed once however many records name it.
+    let (take, cut) = rank_and_cut(&records, usize::MAX, 0x2000);
+    assert_eq!(with_types(&take), 2);
+    assert_eq!(cut.len(), 8);
+    let mut twice = records;
+    twice.push(record(
+        "a-again.dll",
+        0x10_0000,
+        ModuleEvidence::Directories,
+    ));
+    let (take, cut) = rank_and_cut(&twice, usize::MAX, u64::MAX);
+    assert_eq!(take.len(), 10, "the duplicate base is not analysed again");
+    assert!(cut.is_empty(), "nor is it cut: it is the same image");
+
+    // Nothing is cut when neither ceiling is reached, which is every corpus
+    // cell (125 modules, 354.2 MiB against 1,024 and 4 GiB).
+    let (take, cut) = rank_and_cut(&twice, usize::MAX, u64::MAX);
+    assert!(cut.is_empty());
+    assert_eq!(take.len(), 10);
+}
+
+/// The dump's own evidence about a module record, with no file searched.
+#[test]
+fn a_records_evidence_is_what_the_dump_holds_at_its_base() {
+    use super::dump::{ModuleEvidence, evidence_of};
+    const BASE: u64 = 0x50_0000;
+    let image = |directories: bool| -> OwnedMemory {
+        let mut b = vec![0u8; 0x1000];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3c] = 0x40;
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        // PE32+ optional header magic at 0x18 past the signature.
+        b[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        if directories {
+            // The exception directory (entry 3) has a size.
+            let at = 0x40 + 0x18 + 0x70 + 3 * 8 + 4;
+            b[at..at + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        }
+        let mut memory = OwnedMemory::new();
+        memory.map(BASE, 0x1000, Permission::ALL).unwrap();
+        memory.write(BASE, &b).unwrap();
+        memory
+    };
+    assert_eq!(evidence_of(&image(true), BASE), ModuleEvidence::Directories);
+    assert_eq!(evidence_of(&image(false), BASE), ModuleEvidence::Headers);
+    let mut plain = OwnedMemory::new();
+    plain.map(BASE, 0x1000, Permission::ALL).unwrap();
+    assert_eq!(evidence_of(&plain, BASE), ModuleEvidence::Mapped);
+    assert_eq!(
+        evidence_of(&OwnedMemory::new(), BASE),
+        ModuleEvidence::Nothing,
+        "a base the dump holds nothing at"
+    );
+    assert!(ModuleEvidence::Directories > ModuleEvidence::Headers);
+    assert!(ModuleEvidence::Headers > ModuleEvidence::Mapped);
+    assert!(ModuleEvidence::Mapped > ModuleEvidence::Nothing);
+}
+
+/// **A5, the cap defeat in `mod.rs`: a ceiling that reset per unit of
+/// attacker-controlled input.** `pointers_in` gave every writable section its
+/// own [`MAX_STACK_WORDS`] positions, and the sections come from the modules'
+/// own section headers, so `sections × 2^18` iterations were reachable. Worse,
+/// the walk over a section the dump does not hold spent **no** budget at all:
+/// the census-wide [`MAX_GLOBAL_WORDS`] charged words read, and a hop over a
+/// gap read none. The fix charges the hop.
+///
+/// Measured as a work count: with a budget of five, a walk over islands
+/// separated by gaps stops after three words and two hops, not after five
+/// words.
+#[test]
+fn a_gap_hop_spends_the_budget_in_the_reach_test_and_on_the_stacks() {
+    let base = 0x5000_0000u64;
+    // Four one-word islands, each with a gap after it.
+    let word = 0x41u64.to_le_bytes().to_vec();
+    let islands: Vec<u64> = (0..4).map(|i| base + i * 0x20).collect();
+    let regions: Vec<(u64, &[u8])> = islands.iter().map(|&a| (a, word.as_slice())).collect();
+    let mem = Mem { regions: &regions };
+    let starts = HashSet::new();
+
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 5, u64::MAX);
+    assert!(
+        short.total,
+        "three reads and two hops spend a budget of five"
+    );
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 64, u64::MAX);
+    assert!(!short.total && !short.per_range, "a budget that covers it");
+
+    // The same on a stack: a hop costs one word of the stack budget, so a
+    // sparse stack is still read and `threads × captured ranges` hops are not
+    // free.
+    let threads = [ThreadRoots::new(1, 8, (base, base + 0x80)).with_context(base, vec![])];
+    let (stacks, short, _) = read_stacks_under(&threads, &mem, 5, u64::MAX);
+    assert!(short, "three reads and two hops spend a budget of five");
+    assert_eq!(stacks[0].words.len(), 3);
+    let (stacks, short, _) = read_stacks_under(&threads, &mem, 64, u64::MAX);
+    assert!(!short);
+    assert_eq!(stacks[0].words.len(), 4);
+}
+
 /// The reach test's per-section ceiling is said by name, and only when it
 /// truncated a section (before task K2 stage GREEN part 2 it truncated every
 /// section in silence; only the census-wide ceiling spoke).
@@ -1847,7 +2007,11 @@ fn a_pool_header_is_read_over_the_captured_ranges_only() {
         slots.into_iter().collect::<Vec<_>>(),
         vec![first + 0x20, first + 0x40]
     );
-    assert_eq!(left, 100 - 4, "four words held: two in each range");
+    assert_eq!(
+        left,
+        100 - 4 - 1,
+        "four words held, two in each range, and one for the hop over the gap between them: a hop is work a hostile dump can ask for once per block per captured range, so it spends the budget (A5)"
+    );
     let mut left = 3;
     assert!(header_slots(&mem, user, first, 8, &mut left).is_none());
 }

@@ -1476,6 +1476,38 @@ pub const MAX_HEAP_IMAGE_SECTIONS: u64 = 96;
 
 // ── The object census (task K2) ─────────────────────────────────────────
 
+/// The most modules one object census analyses: 1,024. A dump's module list
+/// is the dump's own, and the heavy per-module work (RTTI recovery and the
+/// function map) is bounded *per module* by [`MAX_IMAGE_SIZE`] and its
+/// neighbours — so without a ceiling across modules the total is
+/// `records × per-module ceiling`, and a hostile dump declaring thousands of
+/// records pointing at one large image multiplies it without limit (the
+/// security review of 73f70865; the per-module caps being intact is why it
+/// hid). The corpus's largest cells list **125** modules (`notepad`, every
+/// writer, 2026-10-05), so this sits 8× above what is measured.
+///
+/// It is a termination guarantee and nothing else: it does not depend on any
+/// classification of the input. What decides *which* modules are analysed is
+/// the order — `objects/dump.rs` ranks the records by the evidence the dump
+/// itself holds that types are there (a PE that parses at the declared base,
+/// with an exception or export directory; then one that parses; then a base
+/// the dump holds bytes at; then one it holds nothing at), deduplicated by
+/// base, so this cuts the tail rather than the head and a hostile prefix of
+/// empty records cannot starve the module that has the RTTI.
+///
+/// Enforced by `objects/dump.rs` (`module_types`, `analysis_order`).
+pub const MAX_CENSUS_MODULES: usize = 1 << 10;
+
+/// The most bytes of mapped image one object census analyses, summed over the
+/// modules it analyses: 4 GiB. The companion of [`MAX_CENSUS_MODULES`]: 1,024
+/// records of 1 GiB each (the per-module [`MAX_IMAGE_SIZE`]) would be a
+/// terabyte, and the module count alone does not bound the work. The corpus's
+/// largest cells declare **354.2 MiB** of `SizeOfImage` over their 125 modules
+/// (`notepad`, 2026-10-05), so this sits 11× above what is measured.
+///
+/// Enforced by `objects/dump.rs` (`analysis_order`).
+pub const MAX_CENSUS_IMAGE_BYTES: u64 = 1 << 32;
+
 /// The most candidate words one object census keeps: 2,000,000. Past it
 /// the scan stops, the status is `refused:cap` and a `PE0193` says so,
 /// rather than growing with a hostile dump. The corpus's largest census

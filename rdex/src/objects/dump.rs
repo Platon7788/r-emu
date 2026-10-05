@@ -23,7 +23,8 @@ use remu64::memory::MemoryTrait;
 use super::{Census, ImageTypes, ThreadRoots, census_under, function_spans, refused};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint, HeldProbe};
 use crate::diagnostics::{
-    CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_STACK_UNBOUNDED, CENSUS_TYPES_NOT_RECOVERED, Refusal,
+    CENSUS_ANALYSIS_CAPPED, CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_STACK_UNBOUNDED,
+    CENSUS_TYPES_NOT_RECOVERED, Refusal,
 };
 use crate::dump_heap::DumpHeaps;
 use crate::function_map::{FunctionMap, FunctionMapOptions};
@@ -92,12 +93,23 @@ fn run(
 ) -> Result<Census, Cancelled> {
     let code = loader.memory_with_disk_images();
     let mut refusals = Vec::new();
-    let modules = module_types(loader, &code, options, checkpoint, &mut refusals)?;
-    let images: Vec<ImageTypes<'_>> = modules
+    let analysed = module_types(loader, &code, options, checkpoint, &mut refusals)?;
+    let images: Vec<ImageTypes<'_>> = analysed
+        .modules
         .iter()
         .map(|m| ImageTypes::new(m.base, m.size, &m.types).with_functions(&m.functions))
         .collect();
-    let prepared = super::prepare::prepare_under(&images, &code, checkpoint)?;
+    let mut prepared = super::prepare::prepare_under(&images, &code, checkpoint)?;
+    // A module the ceiling cut is code the census never read: a frame in it
+    // decides nothing, exactly as for a section the dump does not hold
+    // (`PE0195`). Without this a return address in an unanalysed module's
+    // range would be in no known section and the frame would pass in silence.
+    prepared
+        .unread_code
+        .extend_from_slice(&analysed.not_analysed);
+    prepared.unread_code.sort_unstable();
+    prepared.unread_code.dedup();
+    let prepared = prepared;
     checkpoint.check()?;
     // A world the dump holds no vftable of has nothing to find: its threads
     // are not read and nothing about them is said (the owner's ruling, task
@@ -125,23 +137,213 @@ struct ModuleTypes {
     functions: Vec<super::FunctionSpan>,
 }
 
-/// Each listed module's types, and its functions when it has any class
+/// What [`module_types`] analysed, and the address ranges of what it did not.
+struct Analysed {
+    modules: Vec<ModuleTypes>,
+    /// `[base, base + SizeOfImage)` of every module the ceilings cut, so the
+    /// census treats their code as never read.
+    not_analysed: Vec<(u64, u64)>,
+}
+
+/// What the **dump itself** says about a module record, before any file is
+/// searched: the order [`analysis_order`] analyses records in. Ascending is
+/// worse, so `Ord` ranks them.
+///
+/// It is evidence, never a budget: the ceilings
+/// ([`MAX_CENSUS_MODULES`](crate::limits::MAX_CENSUS_MODULES),
+/// [`MAX_CENSUS_IMAGE_BYTES`](crate::limits::MAX_CENSUS_IMAGE_BYTES)) are the
+/// same whatever this says. All it decides is which records are analysed
+/// first, so a hostile prefix of records pointing nowhere cannot starve the
+/// module that has the RTTI (the owner's ruling on the security review of
+/// 73f70865).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ModuleEvidence {
+    /// The dump holds nothing at the declared base. Its file, if one is
+    /// found, is the only source — which is every module of a
+    /// `MiniDumpNormal` dump, so this is not "bogus", only "the dump says
+    /// nothing".
+    Nothing,
+    /// The dump holds bytes at the base, and they are not a PE.
+    Mapped,
+    /// A PE parses at the base.
+    Headers,
+    /// A PE parses at the base and declares an exception or an export
+    /// directory: the strongest sign from the dump alone that there are types
+    /// to recover.
+    Directories,
+}
+
+/// One module record as [`analysis_order`] ranks it.
+pub(super) struct Record {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+    pub evidence: ModuleEvidence,
+}
+
+/// Which records the census analyses, in which order, and which it cuts.
+///
+/// Deduplicated by base (one image at one base is analysed once, however many
+/// records name it), then ranked by [`ModuleEvidence`], ties in list order,
+/// then cut at [`MAX_CENSUS_MODULES`](crate::limits::MAX_CENSUS_MODULES)
+/// records and [`MAX_CENSUS_IMAGE_BYTES`](crate::limits::MAX_CENSUS_IMAGE_BYTES)
+/// bytes of declared `SizeOfImage`. Answers `(the indexes to analyse, in
+/// order; the indexes cut)`; a duplicate base is in neither.
+fn analysis_order(records: &[Record]) -> (Vec<usize>, Vec<usize>) {
+    use crate::limits::{MAX_CENSUS_IMAGE_BYTES, MAX_CENSUS_MODULES};
+    rank_and_cut(records, MAX_CENSUS_MODULES, MAX_CENSUS_IMAGE_BYTES)
+}
+
+/// [`analysis_order`] with its two ceilings given, so a test can reach them.
+pub(super) fn rank_and_cut(
+    records: &[Record],
+    most: usize,
+    most_bytes: u64,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut ranked: Vec<(ModuleEvidence, usize)> = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        if seen.insert(r.base) {
+            ranked.push((r.evidence, i));
+        }
+    }
+    // Best evidence first; among equals, the order the dump lists them.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut take = Vec::new();
+    let mut cut = Vec::new();
+    let mut bytes = 0u64;
+    for (_, i) in ranked {
+        let size = records[i].size.min(crate::limits::MAX_IMAGE_SIZE);
+        if take.len() >= most || bytes.saturating_add(size) > most_bytes {
+            cut.push(i);
+            continue;
+        }
+        bytes += size;
+        take.push(i);
+    }
+    cut.sort_unstable();
+    (take, cut)
+}
+
+/// What the dump holds at `base`, without searching for the module's file:
+/// a PE's headers, its data directories, bytes that are not a PE, or
+/// nothing.
+pub(super) fn evidence_of(dump: &dyn MemoryTrait, base: u64) -> ModuleEvidence {
+    let dos = super::prepare::read_up_to(dump, base, 0x40);
+    if dos.is_empty() {
+        return ModuleEvidence::Nothing;
+    }
+    if dos.len() < 0x40 || dos[0] != b'M' || dos[1] != b'Z' {
+        return ModuleEvidence::Mapped;
+    }
+    let lfanew = u64::from(u32::from_le_bytes([
+        dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
+    ]));
+    let Some(at) = base.checked_add(lfanew) else {
+        return ModuleEvidence::Mapped;
+    };
+    // The COFF header, the optional header's magic, and the two data
+    // directory entries that say "there are functions and names here":
+    // exports (0) and the exception directory (3).
+    let pe = super::prepare::read_up_to(dump, at, 0x18 + 0x70 + 0x80);
+    if pe.len() < 0x1a || &pe[..4] != b"PE\0\0" {
+        return ModuleEvidence::Mapped;
+    }
+    let directories = match u16::from_le_bytes([pe[0x18], pe[0x19]]) {
+        0x10b => 0x18 + 0x60,
+        0x20b => 0x18 + 0x70,
+        _ => return ModuleEvidence::Headers,
+    };
+    let size_of = |index: usize| -> u32 {
+        let at = directories + index * 8 + 4;
+        pe.get(at..at + 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    if size_of(0) != 0 || size_of(3) != 0 {
+        ModuleEvidence::Directories
+    } else {
+        ModuleEvidence::Headers
+    }
+}
+
+/// Each analysed module's types, and its functions when it has any class
 /// with a vftable.
+///
+/// The records are ranked and cut by [`analysis_order`] first: the heavy work
+/// per module (RTTI recovery, the function map) is bounded per module, so
+/// without a ceiling across modules the total was `records × per-module
+/// ceiling`, and the record count is the dump's own (the security review of
+/// 73f70865). Ranking the records before cutting is what keeps a hostile
+/// prefix from starving the real modules.
 fn module_types(
     loader: &MinidumpLoader<'_>,
     code: &DumpWithDiskImages<'_>,
     options: &CensusOptions,
     checkpoint: &Checkpoint<'_>,
     refusals: &mut Vec<Refusal>,
-) -> Result<Vec<ModuleTypes>, Cancelled> {
+) -> Result<Analysed, Cancelled> {
     let mut rtti = RecoverOptions::default();
     let mut maps = FunctionMapOptions::new();
     if let Some(probe) = options.cancel() {
         rtti = rtti.with_cancel(probe.clone());
         maps = maps.with_cancel(probe.clone());
     }
-    let mut out = Vec::new();
+    // The ranking pass: one probe of the dump's **own** memory per record,
+    // no file searched, so it is linear in the module list and cannot set a
+    // file search going for a base nothing is at.
+    let dump = loader.memory_view();
+    let mut records: Vec<Record> = Vec::new();
+    let mut stride = checkpoint.stride(256);
     for (path, base, size) in loader.list_modules() {
+        if stride.tick() {
+            return Err(Cancelled);
+        }
+        let evidence = evidence_of(&dump, base);
+        records.push(Record {
+            path,
+            base,
+            size,
+            evidence,
+        });
+    }
+    let (order, cut) = analysis_order(&records);
+    let mut not_analysed = Vec::new();
+    if !cut.is_empty() {
+        let named: Vec<&str> = cut
+            .iter()
+            .take(16)
+            .map(|&i| records[i].path.as_str())
+            .collect();
+        let rest = cut.len() - named.len();
+        let more = if rest == 0 {
+            String::new()
+        } else {
+            format!(" and {rest} more")
+        };
+        for &i in &cut {
+            let r = &records[i];
+            not_analysed.push((r.base, r.base.saturating_add(r.size.max(1))));
+        }
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "modules analysed",
+            format!(
+                "the census analyses at most {} modules and {} bytes of mapped image: {} of the dump's {} module records, the ones it holds the least evidence of types for, are not analysed, so no object of their classes is reported and no construction or destruction is judged in their code; not analysed: {}{more}",
+                crate::limits::MAX_CENSUS_MODULES,
+                crate::limits::MAX_CENSUS_IMAGE_BYTES,
+                cut.len(),
+                records.len(),
+                named.join(", "),
+            ),
+        ));
+    }
+    let mut out = Vec::new();
+    for i in order {
+        let Record {
+            path, base, size, ..
+        } = &records[i];
+        let (path, base, size) = (path.clone(), *base, *size);
         checkpoint.check()?;
         let types = match recover_types_from_memory_with(code, base, None, &rtti) {
             Ok(types) => types,
@@ -213,7 +415,10 @@ fn module_types(
             functions,
         });
     }
-    Ok(out)
+    Ok(Analysed {
+        modules: out,
+        not_analysed,
+    })
 }
 
 /// Every world of every listed thread whose TEB of that world proves:

@@ -1189,9 +1189,19 @@ fn unbounded_because(t: &ThreadRoots) -> String {
 /// before it one sparse stack spent the whole budget on words that are not
 /// there, and every lifecycle in the dump went unknown for it).
 fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool, Vec<(u32, u8)>) {
+    read_stacks_under(threads, mem, MAX_TOTAL_STACK_WORDS, MAX_STACK_WORDS)
+}
+
+/// [`read_stacks`] with its two ceilings given, so a test can reach them.
+fn read_stacks_under(
+    threads: &[ThreadRoots],
+    mem: &Mem<'_>,
+    budget: u64,
+    per_stack: u64,
+) -> (Vec<StackWords>, bool, Vec<(u32, u8)>) {
     let mut out = Vec::new();
     let mut odd = Vec::new();
-    let mut total = MAX_TOTAL_STACK_WORDS;
+    let mut total = budget;
     let mut short = false;
     for t in threads {
         if t.width != 4 && t.width != 8 {
@@ -1203,15 +1213,24 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool
         let step = u64::from(t.width);
         let mut words = Vec::new();
         let mut at = range.0.checked_next_multiple_of(step).unwrap_or(u64::MAX);
-        let allowed = MAX_STACK_WORDS.min(total);
+        let allowed = per_stack.min(total);
         let mut left = allowed;
         'words: while at.checked_add(step).is_some_and(|next| next <= range.1) {
             let Some((held, held_end)) = mem.range_from(at) else {
                 break;
             };
             if held > at {
-                // Past what the dump does not hold, on the stride: an
-                // absent word is not a word read.
+                // Past what the dump does not hold, on the stride: the words
+                // that are not there cost nothing, but **the hop does**, one
+                // of the budget. A hop clears a whole gap, so a sparse stack
+                // still gets read (task K2 stage GREEN part 2); charging it
+                // is what keeps `threads × captured ranges` hops from being
+                // free (the security review's cap-defeat class, A5).
+                if left == 0 {
+                    short = true;
+                    break 'words;
+                }
+                left -= 1;
                 let skip = (held - at).div_ceil(step);
                 let Some(next) = skip.checked_mul(step).and_then(|n| at.checked_add(n)) else {
                     break;
@@ -1602,15 +1621,17 @@ impl Analysis<'_> {
             if stride.tick() {
                 return Err(crate::cancel::Cancelled);
             }
-            if self.sections.index_of(v).is_none() {
-                continue;
-            }
             if self.unread.contains(v) {
                 // A frame in code the census could not read: its function's
                 // stores are not known, so this frame and every one outside
                 // it judge nothing (`PE0195`, task K2 stage GREEN part 2).
+                // Asked before the section test, because a module the
+                // preparation ceiling cut has no section here at all.
                 whole = false;
                 out.capped_from.get_or_insert(slot);
+                continue;
+            }
+            if self.sections.index_of(v).is_none() {
                 continue;
             }
             match self.sites(v, s.width) {
@@ -2489,6 +2510,11 @@ fn header_slots(
             break;
         };
         if start > at {
+            // The hop costs one of the census-wide budget, as in
+            // [`read_stacks`] and [`pointers_in`]: `blocks × captured ranges`
+            // hops were free work before (the security review's cap-defeat
+            // class, A5).
+            *left = left.checked_sub(1)?;
             let skip = (start - at).div_ceil(step);
             let Some(next) = skip.checked_mul(step).and_then(|n| at.checked_add(n)) else {
                 break;
@@ -2666,12 +2692,23 @@ fn pointers_in(
     ranges: &[(u64, u64)],
     starts: &HashSet<u64>,
 ) -> (HashSet<u64>, PointersShort) {
+    pointers_in_under(mem, ranges, starts, MAX_GLOBAL_WORDS, MAX_STACK_WORDS)
+}
+
+/// [`pointers_in`] with its two ceilings given, so a test can reach them.
+fn pointers_in_under(
+    mem: &Mem<'_>,
+    ranges: &[(u64, u64)],
+    starts: &HashSet<u64>,
+    budget: u64,
+    per_range: u64,
+) -> (HashSet<u64>, PointersShort) {
     let mut out = HashSet::new();
     let mut short = PointersShort::default();
-    let mut left = MAX_GLOBAL_WORDS;
+    let mut left = budget;
     for &(start, end) in ranges {
         let mut at = start;
-        let mut positions = MAX_STACK_WORDS;
+        let mut positions = per_range;
         while at.checked_add(8).is_some_and(|next| next <= end) {
             if positions == 0 {
                 short.per_range = true;
@@ -2681,9 +2718,19 @@ fn pointers_in(
                 break;
             };
             if held > at {
-                // Past what the dump does not hold, on the stride. A word
-                // the dump does not hold is not a word read, so it costs
-                // neither budget (task K2 stage GREEN part 2).
+                // Past what the dump does not hold, on the stride. The words
+                // that are not there cost nothing, but **the hop costs one**
+                // of the census-wide budget: the per-section cap below is a
+                // share, not a ceiling, and the sections come from the
+                // modules' own section headers, so `sections × hops` was
+                // free work a dump could ask for without limit (the security
+                // review's cap-defeat class, A5).
+                if left == 0 {
+                    short.total = true;
+                    return (out, short);
+                }
+                left -= 1;
+                positions -= 1;
                 let skip = (held - at).div_ceil(4);
                 let Some(next) = skip.checked_mul(4).and_then(|n| at.checked_add(n)) else {
                     break;
@@ -2711,9 +2758,12 @@ fn pointers_in(
 }
 
 /// Which ceiling stopped [`pointers_in`]: the census's whole budget for the
-/// modules' data ([`MAX_GLOBAL_WORDS`]), or one section's
-/// ([`MAX_STACK_WORDS`] positions). Each is said by its own refusal; before
-/// task K2 stage GREEN part 2 the per-section one was silent.
+/// modules' data ([`MAX_GLOBAL_WORDS`], a total), or one section's share of
+/// it ([`MAX_STACK_WORDS`] positions). Each is said by its own refusal;
+/// before task K2 stage GREEN part 2 the per-section one was silent, and
+/// before A5 of the same round it was the only bound on a section whose
+/// words the dump does not hold — a ceiling that reset once per section,
+/// with the sections coming from the modules' own section headers.
 #[derive(Default)]
 struct PointersShort {
     total: bool,
