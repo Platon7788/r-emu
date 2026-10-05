@@ -16,7 +16,7 @@ use super::{
     Prepared, VftableHead, VptrStore, refused,
 };
 use crate::cancel::{Cancelled, Checkpoint};
-use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, Refusal};
+use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, CENSUS_CODE_NOT_CAPTURED, Refusal};
 use crate::limits::MAX_DESTRUCTOR_FUNCTIONS;
 use crate::rtti::{TypeInfo, VTableKind};
 
@@ -133,6 +133,10 @@ pub(crate) fn prepare_under(
     let mut heads = Vec::new();
     let mut chain_heads: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for image in images {
+        // One ask per module: lifting the heads and the hierarchies of a
+        // large image is a stretch of its own (task K2 stage GREEN part 2,
+        // the measured 144 ms before this function's first check).
+        checkpoint.check()?;
         heads.extend(heads_of(image.types));
         for (class, chain) in chains_of(image.types) {
             chain_heads.entry(class).or_default().extend(chain);
@@ -146,14 +150,21 @@ pub(crate) fn prepare_under(
     heads.dedup_by_key(|h| (h.head, h.width));
     let mut spans = Vec::new();
     let mut functions = Vec::new();
+    let mut names: Vec<(u64, u64, String)> = Vec::new();
     for image in images {
         checkpoint.check()?;
-        spans.extend(sections(image.base, image.size, code));
+        for (span, name) in sections(image.base, image.size, code) {
+            names.push((span.start, image.base, name));
+            spans.push(span);
+        }
         functions.extend_from_slice(image.functions);
     }
     // A section listed twice (two modules at one base) is one section.
     spans.sort_by_key(|s| (s.start, s.end, s.executable, s.writable));
     spans.dedup();
+    names.sort_by_key(|n| n.0);
+    names.dedup_by_key(|n| n.0);
+    let names = SpanNames(names);
     functions.sort_by_key(|f| (f.start, f.owner));
     functions.dedup_by_key(|f| f.start);
     let mut budget = Budget::new(MAX_FLOW_STEPS);
@@ -165,7 +176,9 @@ pub(crate) fn prepare_under(
         chain_heads,
         ..Prepared::default()
     };
-    prepared.stores = find_stores(&prepared, code, checkpoint, &mut refusals)?;
+    let (stores, unread_code) = find_stores(&prepared, code, &names, checkpoint, &mut refusals)?;
+    prepared.stores = stores;
+    prepared.unread_code = unread_code;
     let walked = destructors(&prepared, code, checkpoint, &mut budget, &mut refusals)?;
     prepared.destructors = walked.of.keys().copied().collect();
     prepared.destructor_classes = walked.of;
@@ -173,6 +186,26 @@ pub(crate) fn prepare_under(
     mark_destructor_stores(&mut prepared, code, checkpoint, &mut budget, &mut refusals)?;
     prepared.refusals = refusals;
     Ok(prepared)
+}
+
+/// Where each section came from: `(the section's first byte, its module's
+/// base, its name)`, ascending by start. Only the refusals that name an
+/// unread section read it; the census itself works in addresses.
+pub(super) struct SpanNames(Vec<(u64, u64, String)>);
+
+impl SpanNames {
+    /// The module base and section name of the section starting at `start`,
+    /// as a refusal names it. A section no module claimed (the headers did
+    /// not read) is named by its own address alone.
+    fn of(&self, start: u64) -> String {
+        match self.0.binary_search_by_key(&start, |n| n.0) {
+            Ok(i) => format!(
+                "module {:#x} section `{}` [{:#x}",
+                self.0[i].1, self.0[i].2, start
+            ),
+            Err(_) => format!("section [{start:#x}"),
+        }
+    }
 }
 
 /// Each class of `info` with a vftable, by its key (as [`heads_of`] names
@@ -848,7 +881,7 @@ pub(super) fn read_up_to(code: &dyn MemoryTrait, address: u64, len: usize) -> Ve
     out
 }
 
-fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
+fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<(ImageSpan, String)> {
     let dos = read_up_to(code, base, 0x40);
     if dos.len() < 0x40 || dos[0] != b'M' || dos[1] != b'Z' {
         return Vec::new();
@@ -875,6 +908,8 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
     let mut out = Vec::new();
     let (rows, _) = rows.as_chunks::<40>();
     for row in rows {
+        let name_len = row[..8].iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&row[..name_len]).into_owned();
         let virtual_size = u64::from(u32::from_le_bytes([row[8], row[9], row[10], row[11]]));
         let virtual_addr = u64::from(u32::from_le_bytes([row[12], row[13], row[14], row[15]]));
         let chars = u32::from_le_bytes([row[36], row[37], row[38], row[39]]);
@@ -883,16 +918,23 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
             .saturating_add(virtual_size.max(1))
             .min(base.saturating_add(size));
         if end > start {
-            out.push(ImageSpan {
-                start,
-                end,
-                executable: chars & EXECUTE != 0,
-                writable: chars & WRITE != 0,
-            });
+            out.push((
+                ImageSpan {
+                    start,
+                    end,
+                    executable: chars & EXECUTE != 0,
+                    writable: chars & WRITE != 0,
+                },
+                name,
+            ));
         }
     }
     out
 }
+
+/// The stores [`find_stores`] found, and the executable ranges it could not
+/// read whole ([`Prepared::unread_code`]).
+type Stores = (Vec<VptrStore>, Vec<(u64, u64)>);
 
 /// Every store of a head in an executable section: x64 `lea r64, [rip+head]`,
 /// x86 `mov r32, head` and `mov dword [r32(+disp8)], head`.
@@ -900,12 +942,21 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
 /// At most [`MAX_VPTR_STORES`] matches are kept; past them the scan stops
 /// and a `PE0194` in `refusals` says so. [`mark_destructor_stores`] then
 /// decides each [`VptrStore::destructor`].
+///
+/// A section whose bytes neither the dump nor the module's file supplies is
+/// read up to the first page that is missing, and the scan of that section
+/// stops there: the stores past it are not known, so the section is named
+/// in a `PE0195` and returned among the unread ranges
+/// ([`Prepared::unread_code`]). Before task K2 stage GREEN part 2 that
+/// short read ended the section's scan in silence, and a constructor on an
+/// uncaptured page read as "this frame stores nothing".
 fn find_stores(
     prepared: &Prepared,
     code: &dyn MemoryTrait,
+    names: &SpanNames,
     checkpoint: &Checkpoint<'_>,
     refusals: &mut Vec<Refusal>,
-) -> Result<Vec<VptrStore>, Cancelled> {
+) -> Result<Stores, Cancelled> {
     let mut by_width: BTreeMap<u8, BTreeMap<u64, usize>> = BTreeMap::new();
     for (i, head) in prepared.heads.iter().enumerate() {
         by_width.entry(head.width).or_default().insert(head.head, i);
@@ -922,12 +973,14 @@ fn find_stores(
     };
     let mut full = None;
     let mut scanned = 0u64;
+    let mut unread: Vec<(u64, u64)> = Vec::new();
     'spans: for span in prepared.spans.iter().filter(|s| s.executable) {
         let len = span
             .end
             .saturating_sub(span.start)
             .min(crate::limits::MAX_IMAGE_SIZE);
         let end = span.start + len;
+        let mut unread_from: Option<u64> = None;
         // A chunk reads 7 bytes past itself, so a position near its end is
         // matched as it is in one read of the whole section; a read that
         // comes back short is where the section stops reading.
@@ -943,6 +996,9 @@ fn find_stores(
             }
             scanned += want;
             let bytes = read_up_to(code, base, want as usize);
+            if (bytes.len() as u64) < want {
+                unread_from = Some(base.saturating_add(bytes.len() as u64));
+            }
             let positions = bytes.len().min(SCAN_CHUNK as usize);
             let mut i = 0;
             while i < positions && i + 7 < bytes.len() {
@@ -1012,6 +1068,14 @@ fn find_stores(
             }
             base += SCAN_CHUNK;
         }
+        if let Some(at) = unread_from.filter(|&at| at < end) {
+            unread.push((span.start, span.end));
+            refusals.push(refused(
+                CENSUS_CODE_NOT_CAPTURED,
+                format!("{}, {:#x})", names.of(span.start), span.end),
+                format!("neither the dump nor the module's file supplies its bytes from {at:#x}: the vptr stores in the {:#x} bytes not read are not known, so the scan of this section stopped there, a thread frame whose return address lies in it decides nothing, and every object it would have judged is object.lifecycle.unknown", end.saturating_sub(at)),
+            ));
+        }
     }
     if let Some(message) = full {
         refusals.push(refused(
@@ -1022,7 +1086,9 @@ fn find_stores(
     }
     stores.sort_by_key(|s| (s.at, s.head));
     stores.dedup_by_key(|s| (s.at, s.head));
-    Ok(stores)
+    unread.sort_unstable();
+    unread.dedup();
+    Ok((stores, unread))
 }
 
 /// Each store's [`VptrStore::destructor`], within `budget`: past it the
@@ -1211,8 +1277,15 @@ mod tests {
             ..Prepared::default()
         };
         let mut refusals = Vec::new();
-        prepared.stores =
-            find_stores(&prepared, &memory, &Checkpoint::never(), &mut refusals).unwrap();
+        prepared.stores = find_stores(
+            &prepared,
+            &memory,
+            &SpanNames(Vec::new()),
+            &Checkpoint::never(),
+            &mut refusals,
+        )
+        .unwrap()
+        .0;
         assert_eq!(prepared.stores.len(), 3);
         WalkCode {
             memory,
@@ -1225,6 +1298,80 @@ mod tests {
             plain,
             vt,
         }
+    }
+
+    /// A section the memory does not supply whole: the scan stops at the
+    /// hole, the section is named by its module and its name (`PE0195`) and
+    /// returned among the unread ranges, so the census stops believing a
+    /// frame in it. Before task K2 stage GREEN part 2 the short read ended
+    /// the section's scan in silence.
+    #[test]
+    fn a_section_the_memory_does_not_hold_whole_is_named_and_returned() {
+        let vt = TEXT + 0x1800;
+        // Two pages of `.text`; the dump and the module's file supply the
+        // first only, and the store of the head sits on the second.
+        let mut b = vec![0x90u8; 0x1000];
+        b[0..7].copy_from_slice(&{
+            let mut v = vec![0x48u8, 0x8d, 0x05];
+            v.extend(rel32(TEXT + 7, vt));
+            v
+        });
+        let memory = text(&b);
+        let prepared = Prepared {
+            heads: vec![VftableHead::primary(vt, 8)],
+            spans: vec![ImageSpan {
+                start: TEXT,
+                end: TEXT + 0x2000,
+                executable: true,
+                writable: false,
+            }],
+            ..Prepared::default()
+        };
+        let names = SpanNames(vec![(TEXT, 0x40_0000, ".text".to_string())]);
+        let mut refusals = Vec::new();
+        let (stores, unread) = find_stores(
+            &prepared,
+            &memory,
+            &names,
+            &Checkpoint::never(),
+            &mut refusals,
+        )
+        .unwrap();
+        assert_eq!(stores.len(), 1, "the store on the page that is there");
+        assert_eq!(unread, vec![(TEXT, TEXT + 0x2000)]);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(
+            refusals[0].code,
+            crate::diagnostics::CENSUS_CODE_NOT_CAPTURED
+        );
+        assert_eq!(
+            refusals[0].subject,
+            format!(
+                "module 0x400000 section `.text` [{TEXT:#x}, {:#x})",
+                TEXT + 0x2000
+            )
+        );
+        assert!(
+            refusals[0].message.contains("0x1000 bytes not read"),
+            "{}",
+            refusals[0].message
+        );
+
+        // The whole section readable: nothing is said and nothing is unread.
+        let mut whole = OwnedMemory::new();
+        whole.map(TEXT, 0x2000, Permission::ALL).unwrap();
+        whole.write(TEXT, &b).unwrap();
+        let mut refusals = Vec::new();
+        let (_, unread) = find_stores(
+            &prepared,
+            &whole,
+            &names,
+            &Checkpoint::never(),
+            &mut refusals,
+        )
+        .unwrap();
+        assert!(unread.is_empty());
+        assert!(refusals.is_empty(), "{refusals:?}");
     }
 
     fn walk(w: &WalkCode) -> Walked {
@@ -1361,8 +1508,15 @@ mod tests {
         let mut budget = Budget::new(steps);
         let mut refusals = Vec::new();
         let mut prepared = prepared;
-        prepared.stores =
-            find_stores(&prepared, &memory, &Checkpoint::never(), &mut refusals).unwrap();
+        prepared.stores = find_stores(
+            &prepared,
+            &memory,
+            &SpanNames(Vec::new()),
+            &Checkpoint::never(),
+            &mut refusals,
+        )
+        .unwrap()
+        .0;
         mark_destructor_stores(
             &mut prepared,
             &memory,

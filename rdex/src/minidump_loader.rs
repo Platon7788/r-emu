@@ -1376,25 +1376,45 @@ impl<'a> MinidumpLoader<'a> {
     /// stream's copy for the thread it names when `at_fault`, else (and when
     /// that copy cannot be read) the thread list's.
     fn recorded_context(&self, thread_id: u32, at_fault: bool) -> Result<MinidumpContext> {
-        let thread_list = self
-            .dump
+        let thread_list = self.thread_list_stream()?;
+        let system_info = self.system_info_stream()?;
+        self.recorded_context_in(&thread_list, &system_info, thread_id, at_fault)
+    }
+
+    /// The thread list, parsed.
+    fn thread_list_stream(&self) -> Result<MinidumpThreadList<'_>> {
+        self.dump
             .get()
             .get_stream::<MinidumpThreadList>()
-            .map_err(|e| anyhow!("failed to get thread list from minidump: {e}"))?;
+            .map_err(|e| anyhow!("failed to get thread list from minidump: {e}"))
+    }
 
-        let thread = thread_list
-            .get_thread(thread_id)
-            .ok_or_else(|| anyhow!("minidump has no thread with id {thread_id}"))?;
-
-        let system_info = self
-            .dump
+    /// The system-info stream, parsed.
+    fn system_info_stream(&self) -> Result<MinidumpSystemInfo> {
+        self.dump
             .get()
             .get_stream::<MinidumpSystemInfo>()
             .map_err(|e| {
                 anyhow!(
                     "minidump has no system-info stream, so its thread contexts cannot be parsed (the CONTEXT flavour is not self-describing): {e}"
                 )
-            })?;
+            })
+    }
+
+    /// [`recorded_context`](Self::recorded_context) over streams the caller
+    /// already parsed: one pass over every thread parses the thread list and
+    /// the system info once rather than once per thread (task K2 stage GREEN
+    /// part 2, the review's quadratic finding).
+    fn recorded_context_in(
+        &self,
+        thread_list: &MinidumpThreadList<'_>,
+        system_info: &MinidumpSystemInfo,
+        thread_id: u32,
+        at_fault: bool,
+    ) -> Result<MinidumpContext> {
+        let thread = thread_list
+            .get_thread(thread_id)
+            .ok_or_else(|| anyhow!("minidump has no thread with id {thread_id}"))?;
 
         // Asked of the value read at load rather than re-derived from the raw
         // field, so there is one statement of "what machine is this dump from"
@@ -1427,7 +1447,7 @@ impl<'a> MinidumpLoader<'a> {
                 .get_stream::<MinidumpException>()
                 .ok()
                 .filter(|exception| exception.thread_id == thread_id)
-                .and_then(|exception| exception.context(&system_info, misc.as_ref()))
+                .and_then(|exception| exception.context(system_info, misc.as_ref()))
         } else {
             None
         };
@@ -1435,7 +1455,7 @@ impl<'a> MinidumpLoader<'a> {
         match fault_copy {
             Some(context) => Ok(context.into_owned()),
             None => thread
-                .context(&system_info, misc.as_ref())
+                .context(system_info, misc.as_ref())
                 .map(|context| context.into_owned())
                 .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context")),
         }
@@ -1488,12 +1508,79 @@ impl<'a> MinidumpLoader<'a> {
             .iter()
             .find(|&&(id, _)| id == thread_id)
             .ok_or(Wow64ContextRefusal::NoSuchThread { thread_id })?;
+        self.context_of_width(thread_id, listed, width, presented, None)
+    }
+
+    /// Every listed thread's context at `width`, as
+    /// [`thread_context_of_width`](Self::thread_context_of_width) answers it,
+    /// with the thread list and the system-info stream parsed **once** for
+    /// the whole pass rather than once per thread (task K2 stage GREEN part 2:
+    /// the object census asks for every thread of every world, and the
+    /// per-call parse made that quadratic in the thread count).
+    pub(crate) fn contexts_of_width(
+        &self,
+        width: TebWidth,
+    ) -> Vec<(
+        u32,
+        std::result::Result<ContextOfWidth, Wow64ContextRefusal>,
+    )> {
+        let listed = self.listed_tebs();
+        let Some(presented) = TebWidth::of(self.architecture) else {
+            return listed
+                .iter()
+                .map(|&(id, _)| (id, Err(Wow64ContextRefusal::UnsupportedArchitecture)))
+                .collect();
+        };
+        let streams = match (self.thread_list_stream(), self.system_info_stream()) {
+            (Ok(threads), Ok(system_info)) => Some((threads, system_info)),
+            _ => None,
+        };
+        listed
+            .iter()
+            .map(|&(id, teb)| {
+                (
+                    id,
+                    self.context_of_width(
+                        id,
+                        teb,
+                        width,
+                        presented,
+                        streams.as_ref().map(|(t, s)| (t, s)),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// The body of [`thread_context_of_width`](Self::thread_context_of_width),
+    /// given the thread's listed TEB and the presented width. `streams` are
+    /// the thread list and system info when the caller parsed them already.
+    fn context_of_width(
+        &self,
+        thread_id: u32,
+        listed: u64,
+        width: TebWidth,
+        presented: TebWidth,
+        streams: Option<(&MinidumpThreadList<'_>, &MinidumpSystemInfo)>,
+    ) -> std::result::Result<ContextOfWidth, Wow64ContextRefusal> {
         let unreadable = |error: anyhow::Error| Wow64ContextRefusal::RecordedUnreadable {
             thread_id,
             reason: format!("{error:#}"),
         };
+        let recorded_at = |at_fault: bool| -> Result<MinidumpContext> {
+            match streams {
+                Some((threads, system_info)) => {
+                    self.recorded_context_in(threads, system_info, thread_id, at_fault)
+                }
+                None => self.recorded_context(thread_id, at_fault),
+            }
+        };
         if width == presented {
-            let context = self.thread_registers(thread_id).map_err(unreadable)?;
+            // The presented world's register file is the dump's own record,
+            // the exception stream's copy for the thread it names.
+            let recorded = recorded_at(true).map_err(unreadable)?;
+            let context = ThreadContext::from_minidump_context(thread_id, 0, &recorded)
+                .map_err(unreadable)?;
             return Ok(ContextOfWidth {
                 context,
                 source: ContextSource::Recorded,
@@ -1509,9 +1596,7 @@ impl<'a> MinidumpLoader<'a> {
             .map_err(|refusal| Wow64ContextRefusal::Teb64NotProven { thread_id, refusal })?;
         teb_worlds::teb_of_width(&words, thread_id, listed, TebWidth::Bits32)
             .map_err(|refusal| Wow64ContextRefusal::NotShownWow64 { thread_id, refusal })?;
-        let recorded = self
-            .recorded_context(thread_id, false)
-            .map_err(unreadable)?;
+        let recorded = recorded_at(false).map_err(unreadable)?;
         let MinidumpRawContext::Amd64(raw) = &recorded.raw else {
             return Err(Wow64ContextRefusal::RecordedUnreadable {
                 thread_id,

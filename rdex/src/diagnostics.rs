@@ -168,10 +168,12 @@
 //! | `PE0179` | `teb-listed-widths-disagree` | Refused | [`TebRefusal::ListedWidthsDisagree`](crate::teb_worlds::TebRefusal) — the thread list holds proven TEBs of both widths, so an uncaptured one's width is not decided (task PEB-TEB64 fix round 1) |
 //! | `PE0180` | `teb-unverified` | Note | a TEB used at [`TebProof::Unverified`](crate::teb_worlds::TebProof) — the thread list's address taken by the standard writers' convention because no listed TEB of any thread is captured — recorded at every use ([`ProvenTeb::unverified_note`](crate::teb_worlds::ProvenTeb::unverified_note)) (task PEB-TEB64 fix round 1) |
 //! | `PE0190` | `census-types-not-recovered` | Refused | a module whose types the object census could not recover, from the dump or from its file: no object of its classes is reported ([`census_of_dump`](crate::objects::census_of_dump), task K2) |
-//! | `PE0191` | `census-stack-unbounded` | Refused | a thread's stack in a world whose stack pointer the dump does not hold — the 32-bit world of a 64-bit writer's WOW64 thread is read from its WOW64 CPU area when the dump proves it, so this is the rest: a context refused (the message leads with the `PE0200`..`PE0212` code and sentence), or a stack pointer outside the stack: read whole, it reaches nothing and no construction or destruction is judged from it ([`census`](crate::objects::census), task K2; the WOW64 context, task WOW64-CTX) |
-//! | `PE0192` | `census-functions-not-recovered` | Refused | a module with types whose function map could not be built: no construction or destruction is judged in its code ([`census_of_dump`](crate::objects::census_of_dump), task K2) |
+//! | `PE0191` | `census-stack-unbounded` | Refused | a thread's stack the object census does not read as a bounded live range — since stage GREEN part 2 that includes a world it **drops** (a TEB of that world that does not prove, a `StackBase`/`StackLimit` the dump does not hold, a `StackLimit` at or above `StackBase`, an architecture whose stacks the census does not read: subject `thread <id> <N>-bit stack` or `every thread's stack`), and a world the dump holds no vftable of is passed over in silence instead; and otherwise a world whose stack pointer the dump does not hold — the 32-bit world of a 64-bit writer's WOW64 thread is read from its WOW64 CPU area when the dump proves it, so this is the rest: a context refused (the message leads with the `PE0200`..`PE0212` code and sentence), or a stack pointer outside the stack: read whole, it reaches nothing and no construction or destruction is judged from it ([`census`](crate::objects::census), task K2; the WOW64 context, task WOW64-CTX) |
+//! | `PE0192` | `census-functions-not-recovered` | Refused | a module with types whose function map could not be built: the census has no list of its functions, so a frame in its code is named only by the flow of an entry it can reach another way — a destructor its walk found, or the target of a direct call before another return address on the stack — and a frame it cannot name judges nothing ([`census_of_dump`](crate::objects::census_of_dump), task K2; the wording corrected in stage GREEN part 2, which measured that the flow path still judges) |
 //! | `PE0193` | `census-capped` | Refused | the object census stopped at [`MAX_CANDIDATE_WORDS`](crate::objects::MAX_CANDIDATE_WORDS) vptr-like words; the objects past them are not reported (task K2) |
 //! | `PE0194` | `census-analysis-capped` | Refused | the object census's code analysis reached one of its ceilings — [`MAX_VPTR_STORES`](crate::objects::MAX_VPTR_STORES) store matches, [`MAX_FLOW_STEPS`](crate::objects::MAX_FLOW_STEPS) flow steps (in preparation or in the census), [`MAX_CODE_ADDRESSES`](crate::objects::MAX_CODE_ADDRESSES) return-address candidates, or the destructor walk's bound — named in the subject; the work past it is not done, and every object whose construction or destruction would rest on it is `object.lifecycle.unknown` (task K2) |
+//! | `PE0195` | `census-code-not-captured` | Refused | an executable section of a module the object census could not read whole — neither the dump nor the module's file supplies some of its bytes: the vptr stores in the unread bytes are not known, so a thread frame whose return address lies in that section decides nothing and every object it would have judged is `object.lifecycle.unknown` (task K2 stage GREEN part 2) |
+//! | `PE0196` | `census-object-suppressed` | Refused | vptr words the object census found and did not report as objects, by the two rules that cannot tell a copy from an instance: a zero tail where a real instance of the class has a non-zero one (a decoy), and a lone object on a stack whose pointer the dump does not hold. Counted and listed by address, so a reader of the facts sees what was withheld (task K2 stage GREEN part 2) |
 //! | `PE0200` | `context-recorded-unreadable` | Refused | [`Wow64ContextRefusal::RecordedUnreadable`](crate::wow64_context::Wow64ContextRefusal) — the dump's own record of a thread's context at the presented width could not be read (task WOW64-CTX) |
 //! | `PE0201` | `context-no-such-thread` | Refused | [`Wow64ContextRefusal::NoSuchThread`](crate::wow64_context::Wow64ContextRefusal) — the thread list has no thread of that id (task WOW64-CTX) |
 //! | `PE0202` | `context-unsupported-architecture` | Refused | [`Wow64ContextRefusal::UnsupportedArchitecture`](crate::wow64_context::Wow64ContextRefusal) — an ARM64 dump has no x86 register file (task WOW64-CTX) |
@@ -872,6 +874,10 @@ pub const CENSUS_FUNCTIONS_NOT_RECOVERED: &str = "PE0192";
 pub const CENSUS_CAPPED: &str = "PE0193";
 /// `PE0194`.
 pub const CENSUS_ANALYSIS_CAPPED: &str = "PE0194";
+/// `PE0195`.
+pub const CENSUS_CODE_NOT_CAPTURED: &str = "PE0195";
+/// `PE0196`.
+pub const CENSUS_OBJECT_SUPPRESSED: &str = "PE0196";
 
 // Task WOW64-CTX: the refusals of a thread's context of a width, one code
 // per `wow64_context::Wow64ContextRefusal` variant, in the block from PE0200.
@@ -1594,6 +1600,16 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Refused],
     },
     CodeEntry {
+        code: CENSUS_CODE_NOT_CAPTURED,
+        name: "census-code-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_OBJECT_SUPPRESSED,
+        name: "census-object-suppressed",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
         code: CONTEXT_RECORDED_UNREADABLE,
         name: "context-recorded-unreadable",
         severities: &[Severity::Refused],
@@ -1757,10 +1773,12 @@ mod tests {
         assert_eq!(known_code("PE0190"), Some("PE0190"));
         assert_eq!(known_code("PE0193"), Some("PE0193"));
         assert_eq!(known_code("PE0194"), Some("PE0194"));
+        assert_eq!(known_code("PE0195"), Some("PE0195"));
+        assert_eq!(known_code("PE0196"), Some("PE0196"));
         assert_eq!(
-            known_code("PE0195"),
+            known_code("PE0197"),
             None,
-            "K2 issued PE0190..PE0194 (PE0194 in its resource-bound round), nothing past it"
+            "K2 issued PE0190..PE0196 (PE0194 in its resource-bound round, PE0195 and PE0196 in stage GREEN part 2), nothing past it"
         );
         assert_eq!(known_code("PE0200"), Some("PE0200"));
         assert_eq!(known_code("PE0212"), Some("PE0212"));

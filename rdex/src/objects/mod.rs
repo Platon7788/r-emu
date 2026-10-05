@@ -24,6 +24,13 @@
 //! `object.stack.unbounded` on what was found there, and no construction or
 //! destruction judged from it (`object.lifecycle.unknown`).
 //!
+//! A world the census **drops** is said by the same code: a TEB of that
+//! world that does not prove, a `StackBase` or `StackLimit` the dump does not
+//! hold, a `StackLimit` at or above `StackBase`, and an architecture whose
+//! stacks the census does not read. A world the dump holds no vftable of is
+//! the one case passed over in silence, because there is nothing in it to
+//! find.
+//!
 //! # Construction and destruction
 //!
 //! An object is under construction or destruction (task K2, ruling R1) when
@@ -87,11 +94,30 @@
 //! [`MAX_VPTR_STORES`]), the code analysis of each phase
 //! ([`MAX_FLOW_STEPS`]), the return-address candidates
 //! ([`MAX_CODE_ADDRESSES`]), the stack words and the pool headers read.
+//! A head of a width that is neither 4 nor 8 is refused by name before any
+//! word is read.
 //! Each stack is analysed once for every object: its return addresses are
 //! decided once, each code address once per census, and an object is
 //! judged by a lookup of the heads it holds in its threads' innermost
 //! deciding frames. A verdict a ceiling left unsaid is
 //! `object.lifecycle.unknown`, never a guess.
+//!
+//! # Code the dump does not hold, and objects withheld
+//!
+//! An executable section the dump and the module files do not supply whole is
+//! read up to the page that is missing and named (`PE0195`,
+//! [`Prepared::unread_code`]). The stores past that page are not known, so a
+//! thread frame whose return address lies in that section decides nothing and
+//! every object it would have judged is `object.lifecycle.unknown`: a
+//! constructor on an uncaptured page no longer reads as "this frame stores
+//! nothing".
+//!
+//! Two rules cannot tell a copy of a vptr from an instance, and each withholds
+//! the object rather than guessing: a captured, all-zero tail where a real
+//! instance of the class has a non-zero one, and a lone object on a stack
+//! whose pointer the dump does not hold. A tail the dump does **not** hold is
+//! not a zero tail and withholds nothing. Every object either rule withholds
+//! is counted and listed by address in a `PE0196`.
 //!
 //! [`census_of_dump`] is the door for a dump; [`census`] is the same rule
 //! over inputs a caller gathered.
@@ -107,7 +133,10 @@ use std::rc::Rc;
 
 use remu64::memory::MemoryTrait;
 
-use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, CENSUS_CAPPED, CENSUS_STACK_UNBOUNDED, Refusal};
+use crate::diagnostics::{
+    CENSUS_ANALYSIS_CAPPED, CENSUS_CAPPED, CENSUS_OBJECT_SUPPRESSED, CENSUS_STACK_UNBOUNDED,
+    Refusal,
+};
 use crate::dump_heap::{BlockState, DumpHeaps, HeapPlace};
 use crate::rtti::TypeInfo;
 
@@ -215,8 +244,12 @@ pub struct ImageTypes<'a> {
     pub size: u64,
     /// What [`crate::rtti::recover_types_from_memory`] said.
     pub types: &'a TypeInfo,
-    /// Its functions ([`function_spans`]); empty when no map was built, and
-    /// then no construction or destruction is judged in its code.
+    /// Its functions ([`function_spans`]); empty when no map was built.
+    /// A frame in the code of a module with no functions here is then named
+    /// only by the flow of an entry reached another way — a destructor the
+    /// walk found, or the target of a direct call below another return
+    /// address on the stack ([`Prepared::destructors`]) — and a frame no
+    /// entry names judges nothing.
     pub functions: &'a [FunctionSpan],
 }
 
@@ -267,6 +300,13 @@ pub struct Prepared {
     /// The vftables' first slots (past `jmp` thunks) proven to have the
     /// deleting destructor's shape, ascending: the walk's only seeds.
     pub deleting: Vec<u64>,
+    /// The executable sections whose bytes neither the dump nor the
+    /// module's file supplies whole, `(first, one past the last)`, ascending:
+    /// each a `PE0195` in [`refusals`](Self::refusals). The stores in them
+    /// are not known, so a thread frame whose return address lies in one
+    /// decides nothing and every object it would have judged is
+    /// `object.lifecycle.unknown` (task K2 stage GREEN part 2).
+    pub unread_code: Vec<(u64, u64)>,
     /// What preparation could not finish: each a `PE0194` naming the
     /// ceiling it reached. While one is here the stores or the destructors
     /// are not all known, and an object a thread holds is
@@ -422,7 +462,7 @@ pub struct Census {
     /// `(width, address, value)` of every candidate word.
     pub words: Vec<(u8, u64, u64)>,
     /// What the census could not judge, each by its code: `PE0190` to
-    /// `PE0194`.
+    /// `PE0196`.
     pub refusals: Vec<Refusal>,
 }
 
@@ -434,6 +474,10 @@ use crate::limits::{
 };
 
 const TAIL: usize = 12;
+
+/// The most suppressed objects one `PE0196` lists by address; the rest are
+/// counted (`and N more`).
+const SUPPRESSED_LISTED: usize = 64;
 
 /// The bytes above a return address slot that still belong to the frame
 /// below it on x64: the four-register home space the caller leaves, where a
@@ -464,12 +508,25 @@ pub(crate) fn census_under(
     sorted.sort_by_key(|r| r.0);
     let mem = Mem { regions: &sorted };
     let mut by_head: HashMap<(u8, u64), usize> = HashMap::new();
+    // A head of any other width is refused by name rather than read: the
+    // scan's word reader answers 4 or 8 bytes and nothing else, and before
+    // task K2 stage GREEN part 2 a width of 1, 2 or 3 panicked in it.
+    let mut odd_widths: BTreeSet<u8> = BTreeSet::new();
     for (i, head) in prepared.heads.iter().enumerate() {
+        if head.width != 4 && head.width != 8 {
+            odd_widths.insert(head.width);
+            continue;
+        }
         if head.head >= 0x1_0000 {
             by_head.insert((head.width, head.head), i);
         }
     }
-    let widths: BTreeSet<u8> = prepared.heads.iter().map(|h| h.width).collect();
+    let widths: BTreeSet<u8> = prepared
+        .heads
+        .iter()
+        .map(|h| h.width)
+        .filter(|&w| w == 4 || w == 8)
+        .collect();
     let code_set = SpanSet::new(&prepared.spans, true);
     let data_set = SpanSet::new(&prepared.spans, false);
     let mut class_tables: HashMap<u64, u16> = HashMap::new();
@@ -479,6 +536,14 @@ pub(crate) fn census_under(
             .or_insert(head.class_tables);
     }
     let mut refusals = prepared.refusals.clone();
+    if !odd_widths.is_empty() {
+        let named: Vec<String> = odd_widths.iter().map(u8::to_string).collect();
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "vftable head width",
+            format!("a pointer in these worlds is 4 or 8 bytes wide, and {} head(s) of width {} were handed in: no word is matched against them and no object of their classes is reported", prepared.heads.iter().filter(|h| h.width != 4 && h.width != 8).count(), named.join(", ")),
+        ));
+    }
     let mut words: Vec<(u8, u64, u64)> = Vec::new();
     let mut hits: Vec<(u64, usize)> = Vec::new();
     let mut stopped = false;
@@ -516,7 +581,14 @@ pub(crate) fn census_under(
     words.sort_by_key(|&(w, a, _)| (a, w));
     words.dedup();
 
-    let (stacks, stacks_short) = read_stacks(input.threads, &mem);
+    let (stacks, stacks_short, odd_threads) = read_stacks(input.threads, &mem);
+    for (thread_id, width) in &odd_threads {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            format!("thread {thread_id} world of width {width}"),
+            "a world's pointer is 4 or 8 bytes wide: this thread's stack is not read in it, and no object on it is reported".to_string(),
+        ));
+    }
     if stacks_short {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,
@@ -528,6 +600,13 @@ pub(crate) fn census_under(
         let Some(why) = &s.unbounded_because else {
             continue;
         };
+        // A world the dump holds no vftable of has nothing to find, so an
+        // unbounded stack in it costs nothing and is not said (the owner's
+        // ruling, task K2 stage GREEN part 2: the empty PE0191 on the
+        // 32-bit writer's cells was noise).
+        if !widths.contains(&s.width) {
+            continue;
+        }
         refusals.push(refused(
             CENSUS_STACK_UNBOUNDED,
             format!("thread {} {}-bit stack", s.thread_id, u32::from(s.width) * 8),
@@ -567,7 +646,9 @@ pub(crate) fn census_under(
     let mut strong_tail: HashMap<(u8, u64), bool> = HashMap::new();
     for d in &drafts {
         if d.head_vas.len() >= 2 || d.place == Place::Stack || d.place == Place::Global {
-            let nonzero = tail_nonzero(&mem, d.start, d.width);
+            // Only a tail the dump holds is evidence that the class's
+            // instances have a non-zero one.
+            let nonzero = tail_nonzero(&mem, d.start, d.width).unwrap_or(false);
             let e = strong_tail.entry((d.width, d.class_key)).or_default();
             *e = *e || nonzero;
         }
@@ -603,11 +684,18 @@ pub(crate) fn census_under(
         .flat_map(|d| std::iter::once(d.start).chain(d.vptr_at.iter().copied()))
         .collect();
     let (global_set, globals_short) = pointers_in(&mem, &data_spans, &starts);
-    if globals_short {
+    if globals_short.total {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,
             "global words",
             format!("the reach test read {MAX_GLOBAL_WORDS} words of the modules' data: an object a global past them points to is not said to be reached from one"),
+        ));
+    }
+    if globals_short.per_range {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            "global words of one section",
+            format!("the reach test read {MAX_STACK_WORDS} positions of one writable section and stopped there: an object a global past them points to is not said to be reached from one"),
         ));
     }
     let stack_set: BTreeSet<u64> = stacks
@@ -639,15 +727,25 @@ pub(crate) fn census_under(
 
     let mut objects = Vec::new();
     let mut used = 0u64;
+    let mut decoys: Vec<(u8, u64)> = Vec::new();
+    let mut isolated: Vec<(u8, u64)> = Vec::new();
     let mut stride = checkpoint.stride(256);
     for d in &drafts {
         if stride.tick() {
             return Err(crate::cancel::Cancelled);
         }
-        if d.withheld
-            || suppress_decoy(d, &strong_tail, &mem)
-            || isolated_unbounded_stack(d, &stack_starts)
-        {
+        if d.withheld {
+            continue;
+        }
+        // The two rules that cannot tell a copy from an instance withhold
+        // an object; each one it withholds is counted and named (`PE0196`),
+        // so a reader of the facts sees it (task K2 stage GREEN part 2).
+        if suppress_decoy(d, &strong_tail, &mem) {
+            decoys.push((d.width, d.start));
+            continue;
+        }
+        if isolated_unbounded_stack(d, &stack_starts) {
+            isolated.push((d.width, d.start));
             continue;
         }
         let mut state = d.state;
@@ -707,6 +805,16 @@ pub(crate) fn census_under(
         used += d.head_vas.len() as u64;
     }
     objects.sort_by_key(|o| (o.start, o.width));
+    refusals.extend(suppression(
+        "decoy objects",
+        "their tail is captured and zero where a real instance of the same class has a non-zero one, so the word is a copy of a vptr and not an object",
+        &decoys,
+    ));
+    refusals.extend(suppression(
+        "isolated stack objects",
+        "each is alone on a stack whose pointer the dump does not hold, where a temporary a returned function left behind cannot be told from a live frame's object",
+        &isolated,
+    ));
     Ok(Census {
         status: if stopped { "refused:cap" } else { "ok" },
         candidates: words.len() as u64,
@@ -787,14 +895,23 @@ fn unbounded_because(t: &ThreadRoots) -> String {
     }
 }
 
-/// Every thread's stack in every world, and whether one was read in part
-/// ([`MAX_STACK_WORDS`], [`MAX_TOTAL_STACK_WORDS`]).
-fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool) {
+/// Every thread's stack in every world, whether one was read in part
+/// ([`MAX_STACK_WORDS`], [`MAX_TOTAL_STACK_WORDS`]), and the `(thread, width)`
+/// of every world whose pointer width is neither 4 nor 8 — dropped, and said
+/// by the caller rather than passed over.
+///
+/// Only the words the dump holds are counted against the ceilings: the gaps
+/// are skipped through the captured ranges (task K2 stage GREEN part 2 —
+/// before it one sparse stack spent the whole budget on words that are not
+/// there, and every lifecycle in the dump went unknown for it).
+fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool, Vec<(u32, u8)>) {
     let mut out = Vec::new();
+    let mut odd = Vec::new();
     let mut total = MAX_TOTAL_STACK_WORDS;
     let mut short = false;
     for t in threads {
         if t.width != 4 && t.width != 8 {
+            odd.push((t.thread_id, t.width));
             continue;
         }
         let live = t.live();
@@ -804,16 +921,36 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool
         let mut at = range.0.checked_next_multiple_of(step).unwrap_or(u64::MAX);
         let allowed = MAX_STACK_WORDS.min(total);
         let mut left = allowed;
-        while at.checked_add(step).is_some_and(|next| next <= range.1) {
-            if left == 0 {
-                short = true;
+        'words: while at.checked_add(step).is_some_and(|next| next <= range.1) {
+            let Some((held, held_end)) = mem.range_from(at) else {
                 break;
+            };
+            if held > at {
+                // Past what the dump does not hold, on the stride: an
+                // absent word is not a word read.
+                let skip = (held - at).div_ceil(step);
+                let Some(next) = skip.checked_mul(step).and_then(|n| at.checked_add(n)) else {
+                    break;
+                };
+                at = next;
+                continue;
             }
-            if let Some(v) = mem.word(at, t.width) {
-                words.push((at, v));
+            let stop = range.1.min(held_end);
+            while at.checked_add(step).is_some_and(|next| next <= stop) {
+                if left == 0 {
+                    short = true;
+                    break 'words;
+                }
+                if let Some(v) = mem.word(at, t.width) {
+                    words.push((at, v));
+                }
+                at += step;
+                left -= 1;
             }
-            at += step;
-            left -= 1;
+            if at < held_end && at.checked_add(step).is_some_and(|next| next <= range.1) {
+                // The word straddles the range's end: no range holds it whole.
+                at += step;
+            }
         }
         total -= allowed - left;
         out.push(StackWords {
@@ -831,7 +968,36 @@ fn read_stacks(threads: &[ThreadRoots], mem: &Mem<'_>) -> (Vec<StackWords>, bool
             },
         });
     }
-    (out, short)
+    (out, short, odd)
+}
+
+/// A `PE0196` naming the objects one suppression rule withheld: how many,
+/// and their starts, the first [`SUPPRESSED_LISTED`] of them (a hostile dump
+/// does not make one refusal grow without bound).
+fn suppression(subject: &'static str, why: &str, found: &[(u8, u64)]) -> Option<Refusal> {
+    if found.is_empty() {
+        return None;
+    }
+    let listed: Vec<String> = found
+        .iter()
+        .take(SUPPRESSED_LISTED)
+        .map(|&(width, start)| format!("{}-bit {start:#x}", u32::from(width) * 8))
+        .collect();
+    let rest = found.len().saturating_sub(listed.len());
+    let more = if rest == 0 {
+        String::new()
+    } else {
+        format!(" and {rest} more")
+    };
+    Some(refused(
+        CENSUS_OBJECT_SUPPRESSED,
+        subject,
+        format!(
+            "{} vptr word(s) are not reported as objects: {why}; at {}{more}",
+            found.len(),
+            listed.join(", ")
+        ),
+    ))
 }
 
 enum Judged {
@@ -912,6 +1078,10 @@ struct Analysis<'a> {
     prepared: &'a Prepared,
     code: &'a dyn MemoryTrait,
     sections: &'a prepare::CodeSpans<'a>,
+    /// The executable ranges the dump and the module files do not supply
+    /// whole ([`Prepared::unread_code`]): a return address in one is a frame
+    /// in code the census never read, so nothing at or past it is known.
+    unread: &'a SpanSet,
     /// Function start → the heads it stores, for the functions whose
     /// extent the map measured.
     stored_by: HashMap<u64, Rc<[u64]>>,
@@ -1151,6 +1321,14 @@ impl Analysis<'_> {
             if self.sections.index_of(v).is_none() {
                 continue;
             }
+            if self.unread.contains(v) {
+                // A frame in code the census could not read: its function's
+                // stores are not known, so this frame and every one outside
+                // it judge nothing (`PE0195`, task K2 stage GREEN part 2).
+                whole = false;
+                out.capped_from.get_or_insert(slot);
+                continue;
+            }
             match self.sites(v, s.width) {
                 None => {
                     whole = false;
@@ -1241,6 +1419,10 @@ struct Lifecycle {
     stores_short: bool,
     /// A stack was read in part: a thread may hold an object unseen.
     stacks_short: bool,
+    /// Some executable section was not read whole (`PE0195`), so a head may
+    /// be stored in code the census never saw: "no store of this head" is
+    /// then no answer, and the frames decide.
+    code_unread: bool,
     /// The heads with a store in an executable section.
     stored: HashSet<u64>,
     /// `(value, stack, slot)` for every word and register (slot 0) of every
@@ -1270,6 +1452,8 @@ impl Lifecycle {
             .refusals
             .iter()
             .any(|r| r.code == CENSUS_ANALYSIS_CAPPED);
+        let unread = SpanSet::of_ranges(&prepared.unread_code);
+        let code_unread = !unread.is_empty();
         let sections = prepare::CodeSpans::new(&prepared.spans);
         let mut span_heads: HashMap<usize, HashSet<u64>> = HashMap::new();
         let mut stored_by: HashMap<u64, Vec<u64>> = HashMap::new();
@@ -1297,6 +1481,7 @@ impl Lifecycle {
         let mut life = Self {
             stores_short,
             stacks_short,
+            code_unread,
             stored,
             holders,
             frames: Vec::new(),
@@ -1311,6 +1496,7 @@ impl Lifecycle {
             prepared,
             code,
             sections: &sections,
+            unread: &unread,
             stored_by: stored_by
                 .into_iter()
                 .map(|(f, mut heads)| {
@@ -1361,7 +1547,10 @@ impl Lifecycle {
     /// inner frame. An object in the deciding function's own frame, a store
     /// not proven through `this`, and a ceiling are each unknown.
     fn judge(&self, d: &Draft, stacks: &[StackWords]) -> Judged {
-        if !self.stores_short && !d.head_vas.iter().any(|h| self.stored.contains(h)) {
+        if !self.stores_short
+            && !self.code_unread
+            && !d.head_vas.iter().any(|h| self.stored.contains(h))
+        {
             return Judged::None;
         }
         if self.stacks_short {
@@ -1570,6 +1759,25 @@ impl SpanSet {
             }
         }
         Self(merged)
+    }
+
+    /// The same set over ranges a caller already has, merged
+    /// ([`Prepared::unread_code`]).
+    fn of_ranges(ranges: &[(u64, u64)]) -> Self {
+        let mut ranges: Vec<(u64, u64)> = ranges.iter().copied().filter(|r| r.0 < r.1).collect();
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        Self(merged)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     fn contains(&self, address: u64) -> bool {
@@ -2046,7 +2254,9 @@ fn suppress_decoy(d: &Draft, strong_tail: &HashMap<(u8, u64), bool>, mem: &Mem<'
     {
         return false;
     }
-    !tail_nonzero(mem, d.start, d.width)
+    // A tail the dump does not hold is not a zero tail: nothing is
+    // suppressed on memory that was never captured.
+    !tail_nonzero(mem, d.start, d.width).unwrap_or(true)
 }
 
 /// An object's tier (task K2, rulings R6 and R7).
@@ -2125,41 +2335,54 @@ fn object_start(addr: u64, head: &VftableHead, mem: &Mem<'_>) -> u64 {
     start
 }
 
-fn tail_nonzero(mem: &Mem<'_>, start: u64, width: u8) -> bool {
+/// Whether the [`TAIL`] bytes just past the object's vptr hold anything but
+/// zero; `None` when the dump does not hold them whole. An uncaptured tail
+/// is not a zero tail (task K2 stage GREEN part 2): before that it read as
+/// zero, and a live object whose tail the dump lacks could be suppressed as
+/// a decoy.
+fn tail_nonzero(mem: &Mem<'_>, start: u64, width: u8) -> Option<bool> {
     mem.bytes(start.wrapping_add(u64::from(width)), TAIL)
-        .is_some_and(|b| b.iter().any(|&x| x != 0))
+        .map(|b| b.iter().any(|&x| x != 0))
 }
 
 /// The values in `starts` that a word of `ranges` holds, read at every
 /// fourth byte as a 64-bit and a 32-bit word, up to [`MAX_STACK_WORDS`]
-/// positions a range, over the captured bytes only; and whether
-/// [`MAX_GLOBAL_WORDS`] stopped the reading short.
+/// positions a range, over the captured bytes only; and which ceiling
+/// stopped the reading short, each of which the caller says by name
+/// ([`PointersShort`]).
 fn pointers_in(
     mem: &Mem<'_>,
     ranges: &[(u64, u64)],
     starts: &HashSet<u64>,
-) -> (HashSet<u64>, bool) {
+) -> (HashSet<u64>, PointersShort) {
     let mut out = HashSet::new();
+    let mut short = PointersShort::default();
     let mut left = MAX_GLOBAL_WORDS;
     for &(start, end) in ranges {
         let mut at = start;
         let mut positions = MAX_STACK_WORDS;
-        while at.checked_add(8).is_some_and(|next| next <= end) && positions > 0 {
+        while at.checked_add(8).is_some_and(|next| next <= end) {
+            if positions == 0 {
+                short.per_range = true;
+                break;
+            }
             let Some((held, _)) = mem.range_from(at) else {
                 break;
             };
             if held > at {
-                // Past what the dump does not hold, on the stride.
+                // Past what the dump does not hold, on the stride. A word
+                // the dump does not hold is not a word read, so it costs
+                // neither budget (task K2 stage GREEN part 2).
                 let skip = (held - at).div_ceil(4);
                 let Some(next) = skip.checked_mul(4).and_then(|n| at.checked_add(n)) else {
                     break;
                 };
-                positions = positions.saturating_sub(skip);
                 at = next;
                 continue;
             }
             if left == 0 {
-                return (out, true);
+                short.total = true;
+                return (out, short);
             }
             left -= 1;
             for width in [8, 4] {
@@ -2173,14 +2396,35 @@ fn pointers_in(
             positions -= 1;
         }
     }
-    (out, false)
+    (out, short)
 }
 
+/// Which ceiling stopped [`pointers_in`]: the census's whole budget for the
+/// modules' data ([`MAX_GLOBAL_WORDS`]), or one section's
+/// ([`MAX_STACK_WORDS`] positions). Each is said by its own refusal; before
+/// task K2 stage GREEN part 2 the per-section one was silent.
+#[derive(Default)]
+struct PointersShort {
+    total: bool,
+    per_range: bool,
+}
+
+/// The word at the start of `bytes`, 8 bytes wide for width 8 and 4 for
+/// every other width. Zero when `bytes` is shorter than that: a caller that
+/// hands in a short slice gets no value, never a panic (task K2 stage GREEN
+/// part 2 — `bytes[..4]` panicked for a head of width 1, 2 or 3, which
+/// `census_under` now refuses by name before any word is read).
 fn read_width(bytes: &[u8], width: u8) -> u64 {
     if width == 8 {
-        u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]))
+        bytes
+            .get(..8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map_or(0, u64::from_le_bytes)
     } else {
-        u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])))
+        bytes
+            .get(..4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, |b| u64::from(u32::from_le_bytes(b)))
     }
 }
 

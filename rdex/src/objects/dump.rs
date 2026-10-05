@@ -16,16 +16,20 @@
 //!   that refuses, the world is unbounded and its refusal's sentence, led by
 //!   its code, is the census's `PE0191` message.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use remu64::memory::MemoryTrait;
 
 use super::{Census, ImageTypes, ThreadRoots, census_under, function_spans, refused};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint, HeldProbe};
-use crate::diagnostics::{CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_TYPES_NOT_RECOVERED, Refusal};
+use crate::diagnostics::{
+    CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_STACK_UNBOUNDED, CENSUS_TYPES_NOT_RECOVERED, Refusal,
+};
 use crate::dump_heap::DumpHeaps;
 use crate::function_map::{FunctionMap, FunctionMapOptions};
 use crate::process_trait::ProcessArchitecture;
 use crate::rtti::{PeRttiError, RecoverOptions, TypeInfo, recover_types_from_memory_with};
-use crate::teb_worlds::{MemoryWords, TebWidth, teb_of_width};
+use crate::teb_worlds::{MemoryWords, TebWidth, TebWords, teb_of_width};
 use crate::{DiskImageOutcome, DumpWithDiskImages, MinidumpLoader};
 
 /// How [`census_of_dump`] runs.
@@ -94,7 +98,17 @@ fn run(
         .map(|m| ImageTypes::new(m.base, m.size, &m.types).with_functions(&m.functions))
         .collect();
     let prepared = super::prepare::prepare_under(&images, &code, checkpoint)?;
-    let threads = thread_roots(loader);
+    checkpoint.check()?;
+    // A world the dump holds no vftable of has nothing to find: its threads
+    // are not read and nothing about them is said (the owner's ruling, task
+    // K2 stage GREEN part 2).
+    let widths: BTreeSet<u8> = prepared
+        .heads
+        .iter()
+        .map(|h| h.width)
+        .filter(|&w| w == 4 || w == 8)
+        .collect();
+    let threads = thread_roots(loader, &widths, &mut refusals);
     let regions: Vec<_> = loader.captured_regions().collect();
     let spans: Vec<(u64, &[u8])> = regions.iter().map(|r| (r.start(), r.bytes())).collect();
     let input = super::CensusInput::new(&spans, heaps, &prepared, &threads, &code);
@@ -141,6 +155,25 @@ fn module_types(
                 continue;
             }
         };
+        checkpoint.check()?;
+        if !types.vtables.is_empty() {
+            // Types recovered is not types recovered whole: a section the
+            // scan read in part holds classes it never saw, and an object of
+            // one of those is not reported (task K2 stage GREEN part 2 — this
+            // case was silent, and only an empty answer was said).
+            let missing = unread_scanned(code, base, &types.sections_scanned);
+            if !missing.is_empty() {
+                refusals.push(refused(
+                    CENSUS_TYPES_NOT_RECOVERED,
+                    path.clone(),
+                    format!(
+                        "its types are recovered in part only: the type scan read no bytes in {} (neither the dump nor the module's file supplies them; a writable section is process state and is not taken from the file), so a class whose descriptor or vftable lies there is not known and no object of it is reported; {}",
+                        missing.join(", "),
+                        disk_outcome(code.disk_image_outcome(base)),
+                    ),
+                ));
+            }
+        }
         if types.vtables.is_empty() {
             // No types is an answer only when the scan read what it reads.
             // A module whose data sections neither the dump nor its file
@@ -168,7 +201,7 @@ fn module_types(
                 refusals.push(refused(
                     CENSUS_FUNCTIONS_NOT_RECOVERED,
                     path,
-                    format!("its function map was not built, so no construction or destruction is judged in its code: {error:#}"),
+                    format!("its function map was not built, so the census has no list of its functions and a frame in its code is judged only where a destructor or a called entry names it: {error:#}"),
                 ));
                 Vec::new()
             }
@@ -186,51 +219,123 @@ fn module_types(
 /// Every world of every listed thread whose TEB of that world proves:
 /// `[StackLimit, StackBase)` from the TEB, and the stack pointer and
 /// registers from the thread's context when the context is of that world.
-fn thread_roots(loader: &MinidumpLoader<'_>) -> Vec<ThreadRoots> {
+///
+/// `widths` are the pointer widths the dump holds a vftable of. A world of
+/// another width is passed over whole: there is nothing of it to find, so
+/// neither its threads nor a refusal about them say anything (the owner's
+/// ruling, task K2 stage GREEN part 2).
+///
+/// Every world this **drops** is said by name in `refusals` (`PE0191`): a
+/// TEB that does not prove, a `StackBase` or `StackLimit` the dump does not
+/// hold, a stack whose limit is not below its base, and an architecture
+/// whose stacks the census does not read. Before task K2 stage GREEN part 2
+/// each of those was a silent `continue`, and the objects on the dropped
+/// stack read as nowhere while the objects its thread was constructing read
+/// `live`.
+fn thread_roots(
+    loader: &MinidumpLoader<'_>,
+    widths: &BTreeSet<u8>,
+    refusals: &mut Vec<Refusal>,
+) -> Vec<ThreadRoots> {
     let presented = match loader.architecture() {
         ProcessArchitecture::X64 => TebWidth::Bits64,
         ProcessArchitecture::X86 => TebWidth::Bits32,
-        _ => return Vec::new(),
+        other => {
+            if !widths.is_empty() {
+                refusals.push(refused(
+                    CENSUS_STACK_UNBOUNDED,
+                    "every thread's stack",
+                    format!("the dump is of a {other:?} process and the census reads the stacks of the x86 and x86-64 worlds only: no thread's stack is read, no object is reported on one, and no construction or destruction is judged"),
+                ));
+            }
+            return Vec::new();
+        }
     };
     let memory = loader.memory_view();
     let words = MemoryWords(&memory);
     let listed = loader.listed_tebs();
     let mut out = Vec::new();
-    for &(thread_id, teb) in &listed {
-        for width in [presented, presented.other()] {
-            let Ok(proven) = teb_of_width(&words, thread_id, teb, width) else {
-                continue;
-            };
-            let bytes = match width {
-                TebWidth::Bits32 => 4u8,
-                TebWidth::Bits64 => 8u8,
-            };
-            let layout = width.layout();
-            let read = |at: u64| -> Option<u64> {
-                match width {
-                    TebWidth::Bits32 => memory.read_u32(at).ok().map(u64::from),
-                    TebWidth::Bits64 => memory.read_u64(at).ok(),
+    for width in [presented, presented.other()] {
+        let bytes = match width {
+            TebWidth::Bits32 => 4u8,
+            TebWidth::Bits64 => 8u8,
+        };
+        if !widths.contains(&bytes) {
+            continue;
+        }
+        let world = u32::from(bytes) * 8;
+        let drop = |refusals: &mut Vec<Refusal>, thread_id: u32, why: String| {
+            refusals.push(refused(
+                CENSUS_STACK_UNBOUNDED,
+                format!("thread {thread_id} {world}-bit stack"),
+                format!("{why}; so this world of the thread is not read: an object on its stack is reported nowhere, and nothing it is constructing or destroying is judged from it"),
+            ));
+        };
+        // Every thread's context at this width in one pass: the thread list
+        // and the system-info stream are parsed once, not once per thread.
+        let mut contexts: BTreeMap<u32, _> = loader.contexts_of_width(width).into_iter().collect();
+        for &(thread_id, teb) in &listed {
+            let (low, high) = match world_stack(&words, thread_id, teb, width) {
+                Ok(stack) => stack,
+                Err(why) => {
+                    drop(refusals, thread_id, why);
+                    continue;
                 }
             };
-            let (Some(high), Some(low)) = (
-                read(layout.stack_base(proven.address)),
-                read(layout.stack_limit(proven.address)),
-            ) else {
-                continue;
-            };
-            if low >= high {
-                continue;
-            }
             let roots = ThreadRoots::new(thread_id, bytes, (low, high));
-            out.push(match loader.thread_context_of_width(thread_id, width) {
-                Ok(of_width) => {
-                    roots.with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
-                }
-                Err(refusal) => roots.without_context(refusal.to_string()),
-            });
+            out.push(
+                match contexts
+                    .remove(&thread_id)
+                    .unwrap_or_else(|| loader.thread_context_of_width(thread_id, width))
+                {
+                    Ok(of_width) => {
+                        roots.with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
+                    }
+                    Err(refusal) => roots.without_context(refusal.to_string()),
+                },
+            );
         }
     }
     out
+}
+
+/// What one world of one thread gives the census: `[StackLimit, StackBase)`
+/// out of its proven TEB of that world, or the sentence saying why the
+/// census drops the world — the TEB does not prove, the dump does not hold
+/// `StackBase` or `StackLimit`, or the limit is not below the base. Each is a
+/// `PE0191` in [`thread_roots`]; before task K2 stage GREEN part 2 each was
+/// a silent `continue`.
+pub(super) fn world_stack(
+    words: &dyn TebWords,
+    thread_id: u32,
+    listed_teb: u64,
+    width: TebWidth,
+) -> Result<(u64, u64), String> {
+    let proven = teb_of_width(words, thread_id, listed_teb, width)
+        .map_err(|refusal| format!("its TEB of this world is not proven: {refusal}"))?;
+    let layout = width.layout();
+    let read = |at: u64| -> Option<u64> {
+        match width {
+            TebWidth::Bits32 => words.u32_at(at).map(u64::from),
+            TebWidth::Bits64 => words.u64_at(at),
+        }
+    };
+    let (Some(high), Some(low)) = (
+        read(layout.stack_base(proven.address)),
+        read(layout.stack_limit(proven.address)),
+    ) else {
+        return Err(format!(
+            "the dump does not hold StackBase or StackLimit in its TEB at {:#x}",
+            proven.address
+        ));
+    };
+    if low >= high {
+        return Err(format!(
+            "its TEB at {:#x} names StackLimit {low:#x} at or above StackBase {high:#x}, which is no stack",
+            proven.address
+        ));
+    }
+    Ok((low, high))
 }
 
 use crate::limits::MAX_PAGES_ASKED;

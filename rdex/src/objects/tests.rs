@@ -137,6 +137,50 @@ fn a_free_block_is_stale_and_a_zero_copy_is_not_live() {
         "a zeroed copy of a vptr is not an object"
     );
     assert_eq!(state_at(&census, freed), Some("stale"));
+    // What the decoy rule withheld is counted and named (`PE0196`).
+    let said: Vec<_> = census
+        .refusals
+        .iter()
+        .filter(|r| r.code == crate::diagnostics::CENSUS_OBJECT_SUPPRESSED)
+        .collect();
+    assert_eq!(said.len(), 1, "{:?}", census.refusals);
+    assert_eq!(said[0].subject, "decoy objects");
+    assert!(
+        said[0]
+            .message
+            .starts_with("1 vptr word(s) are not reported"),
+        "{}",
+        said[0].message
+    );
+    assert!(
+        said[0].message.contains(&format!("64-bit {decoy:#x}")),
+        "{}",
+        said[0].message
+    );
+
+    // An uncaptured tail is not a zero tail: the same copy with its tail
+    // outside the dump is reported, not withheld (task K2 stage GREEN
+    // part 2).
+    let short_regions = [
+        (global, image.as_slice()),
+        (live, live_bytes.as_slice()),
+        (decoy, &decoy_bytes[..8]),
+        (freed, freed_bytes.as_slice()),
+    ];
+    let census = run(&short_regions, &walked, &prepared, &[], &OwnedMemory::new());
+    assert_eq!(
+        state_at(&census, decoy),
+        Some("live"),
+        "a tail the dump does not hold suppresses nothing"
+    );
+    assert!(
+        !census
+            .refusals
+            .iter()
+            .any(|r| r.code == crate::diagnostics::CENSUS_OBJECT_SUPPRESSED),
+        "{:?}",
+        census.refusals
+    );
 }
 
 #[test]
@@ -1149,7 +1193,7 @@ fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
 
     let mut sorted = regions.to_vec();
     sorted.sort_by_key(|r| r.0);
-    let (stacks, short) = read_stacks(&threads, &Mem { regions: &sorted });
+    let (stacks, short, _) = read_stacks(&threads, &Mem { regions: &sorted });
     assert!(!short);
     let life = super::Lifecycle::new(
         &l.prepared,
@@ -1354,6 +1398,237 @@ fn an_isolated_unbounded_stack_object_is_found_by_its_neighbours() {
         !isolated_unbounded_stack(&draft(0x5000, false), &[0x5000]),
         "alone: nothing to be isolated from"
     );
+}
+
+/// The isolated-stack rule, end to end: the object it withholds is counted
+/// and named (`PE0196`).
+#[test]
+fn an_isolated_unbounded_stack_object_is_counted_and_named() {
+    let vt = 0x10_0000u64;
+    let s = 0x3000_0000u64;
+    // Two objects a page apart, so the far one is isolated and the near pair
+    // is not; the thread has no stack pointer, so the stack is unbounded.
+    let mut bytes = vec![0u8; 0x4000];
+    for at in [0usize, 0x40, 0x3000] {
+        bytes[at..at + 8].copy_from_slice(&vt.to_le_bytes());
+        bytes[at + 8] = 1;
+    }
+    let regions = [(s, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x4000))];
+    let census = run(
+        &regions,
+        &heaps(Vec::new()),
+        &prepared,
+        &threads,
+        &OwnedMemory::new(),
+    );
+    assert_eq!(
+        census.objects.iter().map(|o| o.start).collect::<Vec<_>>(),
+        vec![s, s + 0x40]
+    );
+    let said = census
+        .refusals
+        .iter()
+        .find(|r| r.code == crate::diagnostics::CENSUS_OBJECT_SUPPRESSED)
+        .unwrap_or_else(|| panic!("{:?}", census.refusals));
+    assert_eq!(said.subject, "isolated stack objects");
+    assert!(
+        said.message.contains(&format!("64-bit {:#x}", s + 0x3000)),
+        "{}",
+        said.message
+    );
+}
+
+/// Every world the census drops is said by name: a TEB that does not prove,
+/// a `StackBase`/`StackLimit` the dump does not hold, and a limit at or above
+/// the base (task K2 stage GREEN part 2 — each was a silent `continue`).
+#[test]
+fn a_world_the_census_drops_says_why() {
+    use crate::teb_worlds::{MemoryWords, TebWidth};
+    const PAGE: u64 = 0x37_4000;
+    let layout = TebWidth::Bits64.layout();
+    let say = |memory: &OwnedMemory, teb: u64| {
+        super::dump::world_stack(&MemoryWords(memory), 7, teb, TebWidth::Bits64)
+    };
+
+    // A TEB that does not prove at this width: its self-pointer is zero.
+    let mut unproven = OwnedMemory::new();
+    unproven.map(PAGE, 0x1000, Permission::ALL).unwrap();
+    let why = say(&unproven, PAGE).expect_err("the self-pointer is zero");
+    assert!(why.contains("is not proven"), "{why}");
+
+    // A proven TEB whose StackBase and StackLimit the dump does not hold:
+    // its self-pointer is the page's first word and the TIB's two pointers
+    // sit on the page below, which the dump lacks.
+    let apart = PAGE - 0x30;
+    assert!(layout.stack_base(apart) < PAGE && layout.stack_limit(apart) < PAGE);
+    let mut edge = OwnedMemory::new();
+    edge.map(PAGE, 0x1000, Permission::ALL).unwrap();
+    edge.write_u64(apart + 0x30, apart).unwrap();
+    let why = say(&edge, apart).expect_err("the TIB is not captured");
+    assert!(
+        why.contains("does not hold StackBase or StackLimit"),
+        "{why}"
+    );
+
+    // A proven TEB whose StackLimit is not below its StackBase.
+    let mut memory = OwnedMemory::new();
+    memory.map(PAGE, 0x1000, Permission::ALL).unwrap();
+    memory.write_u64(PAGE + 0x30, PAGE).unwrap();
+    let why = say(&memory, PAGE).expect_err("StackLimit 0 is not below StackBase 0");
+    assert!(why.contains("which is no stack"), "{why}");
+
+    // And the stack the TEB names, read.
+    memory
+        .write_u64(layout.stack_base(PAGE), 0x4000_0000)
+        .unwrap();
+    memory
+        .write_u64(layout.stack_limit(PAGE), 0x3fff_0000)
+        .unwrap();
+    assert_eq!(say(&memory, PAGE).unwrap(), (0x3fff_0000, 0x4000_0000));
+}
+
+/// Code the dump and the module files do not supply whole (`PE0195`): a
+/// thread frame whose return address lies in it decides nothing, so the
+/// object it holds is `live` with `object.lifecycle.unknown` rather than
+/// `in_construction`. Two shapes: the store is in the unread bytes (so the
+/// census never found it), and the store is known but the frame is in the
+/// unread section.
+#[test]
+fn code_the_dump_does_not_hold_leaves_a_held_objects_lifecycle_unknown() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let sa = 0x30_0000u64;
+    let stack_a = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (sa, stack_a.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (sa, sa + 0x10)).with_context(sa, vec![])];
+    let unknown = |prepared: &Prepared, what: &str| {
+        let census = run(&regions, &walked, prepared, &threads, &l.code);
+        let o = census.objects.iter().find(|o| o.start == a).unwrap();
+        assert_eq!(o.state, "live", "{what}");
+        assert!(
+            o.proofs.contains(&"object.lifecycle.unknown"),
+            "{what}: {:?}",
+            o.proofs
+        );
+        assert_ne!(
+            o.tier, "proven",
+            "{what}: an unknown lifecycle is not proven"
+        );
+    };
+    // (a) The store is in the unread bytes, so the catalog holds none: "no
+    // store of this head" is then no answer at all.
+    let mut no_stores = l.prepared.clone();
+    no_stores.stores.clear();
+    no_stores.unread_code = vec![(0x20_0000, 0x20_0200)];
+    unknown(&no_stores, "the store is in code the dump does not hold");
+    // (b) The stores are known and the deciding frame is in the unread
+    // section.
+    let mut unread = l.prepared.clone();
+    unread.unread_code = vec![(0x20_0000, 0x20_0100)];
+    unknown(&unread, "the frame is in code the dump does not hold");
+    // Without the unread range the same inputs decide.
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+}
+
+/// A head whose width is neither 4 nor 8 is refused by name before a word is
+/// read: `VftableHead::primary(head, 1..=3)` used to panic in the scan's word
+/// reader (task K2 stage GREEN part 2, the review's public-API panic).
+#[test]
+fn a_head_of_a_width_that_is_not_four_or_eight_is_refused_not_read() {
+    let vt = 0x10_0000u64;
+    let obj = 0x40_0000u64;
+    let bytes = object(vt);
+    let regions = [(obj, bytes.as_slice())];
+    let walked = heaps(vec![block(obj, 0x20, BlockState::Busy)]);
+    for width in [1u8, 2, 3, 5, 16] {
+        let prepared = Prepared::from_heads(vec![VftableHead::primary(vt, width)]);
+        let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+        assert!(census.objects.is_empty(), "width {width}");
+        let said = census
+            .refusals
+            .iter()
+            .find(|r| r.subject == "vftable head width")
+            .unwrap_or_else(|| panic!("width {width}: {:?}", census.refusals));
+        assert_eq!(said.code, CENSUS_ANALYSIS_CAPPED);
+        assert!(said.message.contains(&format!("width {width}")), "{said}");
+    }
+    // 4 and 8 are read as before, and say nothing.
+    let prepared = Prepared::from_heads(vec![VftableHead::primary(vt, 8)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    assert_eq!(state_at(&census, obj), Some("live"));
+    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+}
+
+/// A thread handed in for a world whose pointer is neither 4 nor 8 bytes
+/// wide is said by name, not passed over.
+#[test]
+fn a_thread_world_of_an_odd_width_is_named() {
+    let vt = 0x10_0000u64;
+    let obj = 0x40_0000u64;
+    let bytes = object(vt);
+    let regions = [(obj, bytes.as_slice())];
+    let walked = heaps(vec![block(obj, 0x20, BlockState::Busy)]);
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let threads = [ThreadRoots::new(9, 2, (0x3000, 0x4000))];
+    let census = run(&regions, &walked, &prepared, &threads, &OwnedMemory::new());
+    let said = census
+        .refusals
+        .iter()
+        .find(|r| r.subject == "thread 9 world of width 2")
+        .unwrap_or_else(|| panic!("{:?}", census.refusals));
+    assert_eq!(said.code, CENSUS_ANALYSIS_CAPPED);
+}
+
+/// A stack the dump holds one page of, declared four megabytes long: the
+/// words the dump does not hold cost no budget, so the page that is there is
+/// read and nothing is said. Before task K2 stage GREEN part 2 the gap spent
+/// [`MAX_STACK_WORDS`] on words that are not there, the captured page was
+/// never reached, and every lifecycle in the dump went unknown.
+#[test]
+fn a_sparse_stack_spends_its_budget_on_the_words_the_dump_holds() {
+    let low = 0x3000_0000u64;
+    let high = low + 0x40_0000;
+    let top = high - 0x1000;
+    let words = stack(&[0xaau64; 0x200]);
+    assert_eq!(words.len(), 0x1000);
+    let regions = [(top, words.as_slice())];
+    let mut sorted = regions.to_vec();
+    sorted.sort_by_key(|r| r.0);
+    let threads = [ThreadRoots::new(1, 8, (low, high)).with_context(low, vec![])];
+    let (stacks, short, odd) = read_stacks(&threads, &Mem { regions: &sorted });
+    assert!(odd.is_empty());
+    assert!(!short, "the gap is skipped, not charged");
+    assert_eq!(stacks[0].words.len(), 0x200);
+    assert_eq!(stacks[0].words[0], (top, 0xaa));
+}
+
+/// The reach test's per-section ceiling is said by name, and only when it
+/// truncated a section (before task K2 stage GREEN part 2 it truncated every
+/// section in silence; only the census-wide ceiling spoke).
+#[test]
+fn the_reach_tests_per_section_ceiling_is_named() {
+    let base = 0x5000_0000u64;
+    let whole = (MAX_STACK_WORDS * 4) as usize;
+    let bytes = vec![0u8; whole + 0x40];
+    let regions = [(base, bytes.as_slice())];
+    let mem = Mem { regions: &regions };
+    let starts = HashSet::from([base]);
+    let say = |end: u64| pointers_in(&mem, &[(base, end)], &starts).1;
+    let short = say(base + bytes.len() as u64);
+    assert!(short.per_range, "a section longer than the ceiling");
+    assert!(!short.total);
+    let short = say(base + whole as u64);
+    assert!(
+        !short.per_range && !short.total,
+        "a section the ceiling reaches exactly is not truncated"
+    );
+    let short = say(base + 0x40);
+    assert!(!short.per_range && !short.total);
 }
 
 /// The pool test reads only the words the dump holds between a block's

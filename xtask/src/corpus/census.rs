@@ -58,15 +58,22 @@
 //!   superseded and left out of the stale accounting and of "freed reported
 //!   live" (`Stale::reused`);
 //! - **a lifecycle rdex could not decide**: an object reported `live` with
-//!   `object.lifecycle.unknown` (its thread's stack pointer is not in the
-//!   dump) whose truth state is `in_construction` or `in_destruction` is
+//!   `object.lifecycle.unknown` whose truth state is `in_construction` or
+//!   `in_destruction` is
 //!   neither right nor wrong (`lifecycle_unknown`). Any other state reported
 //!   for such an object is judged as usual. The excusal holds only in a
-//!   dump where the census itself refused a stack or its analysis
-//!   (`PE0191`, `PE0194`): anywhere else it is a violation.
+//!   dump where the census itself refused a stack, its analysis or a
+//!   module's code (`PE0191`, `PE0194`, `PE0195`): anywhere else it is a
+//!   violation. `object.lifecycle.unknown` is set for a stack pointer the
+//!   dump does not hold, for a ceiling, for a frame no entry names, for
+//!   threads that disagree, and for code the dump does not hold — not for
+//!   the first of those alone.
 //!
-//! The census's own refusals (`crefusal`, `PE0190`..`PE0194`) are counted
-//! by code.
+//! The census's own refusals (`crefusal`, `PE0190`..`PE0196`) are counted
+//! by code. Only `PE0190`..`PE0194` can explain finding nothing
+//! ([`CENSUS_REFUSALS`]): `PE0195` names code the census could not read and
+//! `PE0196` the objects its two copy-versus-instance rules withheld, and
+//! neither excuses an empty census.
 //!
 //! Counts, and for the witness only, the addresses of the wrong and missed
 //! reports (`wrong_at`, `missed_at`): a witness's addresses are the test's
@@ -298,7 +305,8 @@ impl CensusReport {
     /// - a freed object reported live at the observed or proven tier;
     /// - a decoy reported as an object at the observed or proven tier;
     /// - a lifecycle set apart as unknown in a dump where the census refused
-    ///   no stack and no analysis (`PE0191`, `PE0194`);
+    ///   no stack, no analysis and no module's code (`PE0191`, `PE0194`,
+    ///   `PE0195`);
     /// - none of the compared truth objects found, unless a census refusal
     ///   (`PE0190`..`PE0194`) says why;
     /// - in a full-memory dump (`full_memory`), a `PE0190` naming the
@@ -359,9 +367,10 @@ impl CensusReport {
         if excused > 0
             && !self.refusals.contains_key("PE0191")
             && !self.refusals.contains_key("PE0194")
+            && !self.refusals.contains_key("PE0195")
         {
             v.push(format!(
-                "{excused} lifecycle(s) set apart as unknown, but the census refused no stack and no analysis (no PE0191, no PE0194)"
+                "{excused} lifecycle(s) set apart as unknown, but the census refused no stack, no analysis and no module's code (no PE0191, no PE0194, no PE0195)"
             ));
         }
         if self.units() > 0 && self.found() == 0 && !self.refused_any() {
@@ -377,7 +386,11 @@ impl CensusReport {
     }
 }
 
-/// The census's refusal codes (`PE0190`..`PE0194`).
+/// The census's refusal codes that can explain finding no object at all
+/// (`PE0190`..`PE0194`). `PE0195` (code the census could not read) and
+/// `PE0196` (the objects its copy-versus-instance rules withheld) are
+/// counted and printed, and excuse nothing: a check that every refusal could
+/// excuse is a check that cannot fail.
 pub(crate) const CENSUS_REFUSALS: [&str; 5] = ["PE0190", "PE0191", "PE0192", "PE0193", "PE0194"];
 
 /// The most addresses listed in `wrong_at` and in `missed_at`.

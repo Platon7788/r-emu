@@ -60,9 +60,12 @@ The gate does not run either command. It runs these instead:
   - a freed object reported live;
   - a decoy reported as an object;
   - a lifecycle set apart as unknown in a dump whose census refused no
-    stack and no analysis (no `PE0191`, no `PE0194`);
+    stack, no analysis and no module's code (no `PE0191`, no `PE0194`, no
+    `PE0195`);
   - none of the compared objects found, unless a census refusal
-    (`PE0190`..`PE0194`) explains it;
+    (`PE0190`..`PE0194`) explains it; `PE0195` (an executable section the
+    census could not read whole) and `PE0196` (the vptr words its two
+    copy-versus-instance rules withheld) are counted and excuse nothing;
   - a `PE0190` naming the witness's executable in a full-memory dump.
 
   Each wrong report and each missed object is listed with its witness
