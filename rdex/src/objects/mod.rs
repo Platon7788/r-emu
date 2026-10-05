@@ -38,8 +38,11 @@
 //! and its **lifecycle** ([`Lifecycle`]: [`LifecycleState`] with a
 //! [`LifecycleBasis`]) are reported apart. An incomplete lifecycle no longer
 //! lowers an identity's tier. The one coupling left is the class: an object
-//! whose lifecycle is not `live` holds a vptr its constructor or destructor
-//! is part-way through, so its class is said `at_least`.
+//! whose lifecycle is not `live` and that holds a vftable some known class's
+//! chain has as a base's (or whose class has no known chain) may be that
+//! class part-built or part-destroyed, so
+//! its class is said `at_least`; a leaf class's vptr names its class
+//! whatever a thread is doing.
 //!
 //! # The completeness certificate
 //!
@@ -1365,6 +1368,27 @@ pub(crate) fn census_under(
         &code_set,
         &SpanSet::of_ranges(&prepared.unread_code),
     );
+    // The heads some other class's chain holds: a base's vftable, which an
+    // object of that other class holds while it is part-built or
+    // part-destroyed. Only an object holding one has a class a lifecycle
+    // left open can make "at least" (fix round G5, R2: a leaf class's
+    // vptr names its class whatever the thread is doing).
+    let class_of_head: HashMap<u64, u64> = prepared
+        .heads
+        .iter()
+        .map(|h| (h.head, h.class_key))
+        .collect();
+    let base_heads: HashSet<u64> = prepared
+        .chain_heads
+        .iter()
+        .flat_map(|(class, chain)| {
+            chain
+                .iter()
+                .filter(|h| class_of_head.get(h).is_none_or(|c| c != class))
+                .copied()
+                .collect::<Vec<u64>>()
+        })
+        .collect();
     let mut stride = checkpoint.stride(256);
     for d in &drafts {
         if stride.tick() {
@@ -1462,9 +1486,18 @@ pub(crate) fn census_under(
                     }
                 }
             };
-            if lifecycle.state != LifecycleState::Live {
-                // Mid-lifecycle, or not assessed: the object may hold a base
-                // class's vptr, so the class named is "at least".
+            // A head whose class has no chain is a class whose hierarchy is
+            // not known: it may be a base too (fail closed).
+            let may_be_base = |h: &u64| {
+                base_heads.contains(h)
+                    || class_of_head
+                        .get(h)
+                        .is_none_or(|c| !prepared.chain_heads.contains_key(c))
+            };
+            if lifecycle.state != LifecycleState::Live && d.heads.iter().any(may_be_base) {
+                // Mid-lifecycle, or not assessed, holding a vptr that is (or
+                // may be) a known class's base's: the object may be one of
+                // that class part-built, so the class named is "at least".
                 exactness = ClassExactness::AtLeast;
             }
             Some(lifecycle)

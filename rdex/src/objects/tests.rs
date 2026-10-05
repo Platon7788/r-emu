@@ -507,7 +507,8 @@ fn a_stack_with_no_stack_pointer_judges_nothing_and_says_so() {
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
-    assert_eq!(o.exactness.name(), "at_least");
+    // A leaf class: its vptr names it whatever the thread is doing (G5).
+    assert_eq!(o.exactness.name(), "exact");
     assert!(is_unknown(o), "{o:?}");
     assert!(
         !o.proofs.iter().any(|p| p.name() == "object.reach.stack"),
@@ -1114,7 +1115,7 @@ fn an_inlined_construction_is_unknown() {
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live", "{o:?}");
     assert!(is_unknown(o), "{o:?}");
-    assert_eq!(o.exactness.name(), "at_least");
+    assert_eq!(o.exactness.name(), "exact", "a leaf class (fix round G5)");
 }
 
 /// Review finding 2: a `lea` of the head the store scan matched, then
@@ -3188,5 +3189,54 @@ fn stack_bounds_without_memory_info_must_be_captured_whole() {
     assert!(
         !captured_whole(&m, 0x1_0000, 0x1_2000, &mut spent),
         "the budget spent"
+    );
+}
+
+/// Fix round G5, R2: a lifecycle left open makes the class "at least" only
+/// where the object holds a vftable some known class has as a base's — a
+/// part-built object of that class holds it. A leaf class's vptr names its
+/// class, and an open lifecycle no longer costs its identity the tier.
+#[test]
+fn a_left_open_lifecycle_makes_only_a_base_class_at_least() {
+    let (base, derived) = (0x10_0000u64, 0x10_1000u64);
+    let a = 0x40_0000u64;
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let at = |held: u64, chains: BTreeMap<u64, Vec<u64>>| {
+        let prepared = Prepared {
+            chain_heads: chains,
+            ..Prepared::from_heads(vec![head(base, base, 0, 1), head(derived, derived, 0, 1)])
+        };
+        let oa = object(held);
+        let census = run(
+            &[(a, oa.as_slice())],
+            &walked,
+            &prepared,
+            &[],
+            &OwnedMemory::new(),
+        );
+        let o = census
+            .objects
+            .iter()
+            .find(|o| o.start == a)
+            .unwrap()
+            .clone();
+        assert!(is_unknown(&o), "no thread: nothing certified: {o:?}");
+        o.exactness.name()
+    };
+    let chains = BTreeMap::from([(base, vec![base]), (derived, vec![base, derived])]);
+    assert_eq!(
+        at(base, chains.clone()),
+        "at_least",
+        "Base: a Derived part-built"
+    );
+    assert_eq!(
+        at(derived, chains),
+        "exact",
+        "Derived: no class derives from it"
+    );
+    // No hierarchy known for the class: it may be a base (fail closed).
+    assert_eq!(
+        at(derived, BTreeMap::from([(base, vec![base])])),
+        "at_least"
     );
 }
