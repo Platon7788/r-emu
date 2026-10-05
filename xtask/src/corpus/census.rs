@@ -206,8 +206,18 @@ pub(crate) struct CensusReport {
     pub outside: usize,
     /// Census objects of a class the truth names as the toolchain's
     /// (`type_info`), by class: set apart by name, never judged (fix round
-    /// G3).
+    /// G3) — only a live global candidate at a type descriptor the module's
+    /// COLs name (fix round G4, I-4).
     pub foreign: BTreeMap<String, usize>,
+    /// The starts set apart as the toolchain's.
+    pub foreign_at: BTreeSet<u64>,
+    /// The truth names no toolchain class (a truth written before fix round
+    /// G3): the descriptor count is not checked.
+    pub t_foreign_empty: bool,
+    /// The distinct type descriptors the witness module's COLs name, as the
+    /// census lists them: on a full-memory dump each must be set apart
+    /// exactly once.
+    pub descriptors: usize,
     /// Rule B's recall, by location.
     pub b_recall: BTreeMap<String, Recall>,
     /// Rule B's precision (it has one state, live).
@@ -381,6 +391,13 @@ impl CensusReport {
                 self.lifecycle_unexcused
             ));
         }
+        if full_memory && !self.t_foreign_empty && self.foreign_at.len() != self.descriptors {
+            v.push(format!(
+                "{} type descriptor(s) set apart as type_info, but the module's COLs name {}",
+                self.foreign_at.len(),
+                self.descriptors
+            ));
+        }
         if full_memory {
             for (location, rec) in &self.recall {
                 let missed = rec.compared() - rec.found;
@@ -457,32 +474,27 @@ pub(crate) fn lifecycle_not_judged(o: &CensusObject, want: &str) -> bool {
         && o.proofs.iter().any(|p| p == LIFECYCLE_UNKNOWN)
 }
 
-/// The threads a census refusal names (`PE0191` or `PE0197`, subject
-/// `thread <id> …`): the only ones whose objects' unknown lifecycles are
-/// excused (fix round G3, I6).
-pub(crate) fn threads_named(refusals: &[(String, String)]) -> BTreeSet<u32> {
-    refusals
+/// The `(thread, start)` pairs the census's `cundecided` lines list: the
+/// objects each thread left `object.lifecycle.unknown` (fix round G4, I-5 —
+/// a refusal naming the thread used to excuse every object of the dump).
+pub(crate) fn undecided_by_thread(undecided: &[(Option<u32>, u64)]) -> BTreeSet<(u32, u64)> {
+    undecided
         .iter()
-        .filter(|(code, _)| code == "PE0191" || code == "PE0197")
-        .filter_map(|(_, subject)| {
-            subject
-                .strip_prefix("thread ")
-                .and_then(|rest| rest.split(' ').next())
-                .and_then(|id| id.parse().ok())
-        })
+        .filter_map(|&(thread, start)| thread.map(|t| (t, start)))
         .collect()
 }
 
 /// Whether `o`'s unknown lifecycle is excused: [`lifecycle_not_judged`],
-/// and a census refusal names the thread the truth parked with the object.
+/// and the census lists the object among those the thread the truth parked
+/// with it left undecided.
 pub(crate) fn lifecycle_excused(
     o: &CensusObject,
     truth: &LiveObject,
-    named: &BTreeSet<u32>,
+    named: &BTreeSet<(u32, u64)>,
 ) -> bool {
     lifecycle_not_judged(o, expected_state(truth))
         && truth.thread != 0
-        && named.contains(&truth.thread)
+        && named.contains(&(truth.thread, o.start))
 }
 
 /// `o`'s tier with its `object.reach.*` proofs removed, by rdex's own rule
@@ -550,7 +562,8 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     for (code, _) in &c.refusals {
         *r.refusals.entry(code.clone()).or_default() += 1;
     }
-    let named = threads_named(&c.refusals);
+    let named = undecided_by_thread(&c.undecided);
+    r.t_foreign_empty = t.foreign.is_empty();
     // The witness's own executable, by file name: the subject of a PE0190
     // is the module's path.
     let file_name = |path: &str| -> String {
@@ -567,6 +580,19 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
             .any(|(code, subject)| code == "PE0190" && file_name(subject) == own);
     }
     let live_at: BTreeMap<u64, &LiveObject> = t.objects.iter().map(|o| (o.address, o)).collect();
+    // The type descriptors the witness module's COLs name (fix round G4).
+    let module_range = t
+        .modules
+        .iter()
+        .find(|m| m.base == t.image_base)
+        .map_or((t.image_base, t.image_base), |m| (m.base, m.base + m.size));
+    let descriptors: BTreeSet<u64> = c
+        .type_descriptors
+        .iter()
+        .filter(|&&(w, va)| w == width && module_range.0 <= va && va < module_range.1)
+        .map(|&(_, va)| va)
+        .collect();
+    r.descriptors = descriptors.len();
     // A freed record at a live object's start was reused by it (the heap
     // handed the slot back): superseded, not a freed object of the dump.
     let reused = |fr: &super::truth::FreedObject| live_at.contains_key(&fr.address);
@@ -715,16 +741,24 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         // also holds the compiler's own classes; judging those as the
         // witness's objects invents failures the truth cannot refute. At a
         // truth object's start, though, any class is judged.
-        // Fix round G3: a class the truth names as the toolchain's
-        // (`type_info`: every RTTI type descriptor is an instance) is set
-        // apart by name; the truth does not list its instances.
+        // Fix round G3, narrowed in G4 (I-4): a report of a class the truth
+        // names as the toolchain's (`type_info`) is set apart only where it
+        // is a type descriptor — a live global candidate in the witness's
+        // image, at an address some complete object locator of the module
+        // names. Any other report of that class is judged.
         if at_truth.is_none()
             && let Some((class, _)) = t
                 .foreign
                 .iter()
                 .find(|(_, va)| o.class_vftable == Some(*va))
+            && o.location == "global"
+            && o.state == "live"
+            && o.tier == "candidate"
+            && in_module(o.start)
+            && descriptors.contains(&o.start)
         {
             *r.foreign.entry(class.clone()).or_default() += 1;
+            r.foreign_at.insert(o.start);
             continue;
         }
         // Fix round G3 (I6): any other class whose vftable lies in the
@@ -1143,6 +1177,34 @@ pub(crate) fn drop_matched_object(f: &mut Facts, t: &Truth) -> Option<String> {
     Some("dropped one census object that matched a truth object".to_string())
 }
 
+/// The injection that plants a `type_info` decoy (fix round G4, I-4): a
+/// census report of the toolchain's class on the heap, at a busy block's
+/// start no truth object holds, observed. The narrowed rule must judge it,
+/// and it is wrong.
+pub(crate) fn plant_type_info_decoy(f: &mut Facts, t: &Truth) -> Option<String> {
+    let width = truth_width(t);
+    let (_, value) = t.foreign.first()?;
+    let taken: BTreeSet<u64> = t.objects.iter().map(|o| o.address).collect();
+    let at = f
+        .blocks
+        .iter()
+        .filter(|b| b.width == width && b.state == "busy")
+        .filter_map(|b| b.user)
+        .find(|u| !taken.contains(u))?;
+    let census = f.census.as_mut()?;
+    census.objects.push(CensusObject {
+        width,
+        start: at,
+        state: "live".into(),
+        tier: "observed".into(),
+        location: "heap".into(),
+        class_vftable: Some(*value),
+        exactness: "exact".into(),
+        proofs: vec!["object.heap".into(), "object.mi".into()],
+    });
+    Some(format!("planted a type_info report on the heap at {at:#x}"))
+}
+
 /// A census object of the truth's width judged right at a truth object's
 /// start, and that truth object: what the flip injections change.
 fn right_matched<'a>(
@@ -1322,6 +1384,8 @@ mod tests {
                 (64, HEAP + 0x200, CIRCLE),
             ],
             refusals: vec![],
+            undecided: vec![],
+            type_descriptors: vec![],
         });
         (f, t)
     }
@@ -1509,26 +1573,32 @@ mod tests {
         for o in &mut c.objects[..3] {
             o.proofs.push(LIFECYCLE_UNKNOWN.into());
         }
-        // The excusal stands only beside a census refusal naming the thread
-        // the truth parked with the object (fix round G3, I6): without one,
-        // each is wrong and a violation, whatever else the census refused.
-        for refusals in [
-            vec![],
-            vec![("PE0194".to_string(), "census flow steps".to_string())],
-            vec![("PE0195".to_string(), "module 0x400000 section".to_string())],
-            vec![(
-                "PE0197".to_string(),
-                "thread 8 64-bit lifecycle".to_string(),
-            )],
-            vec![(
-                "PE0196".to_string(),
-                "thread 7 64-bit lifecycle".to_string(),
-            )],
+        // The excusal stands only where the census lists the object among
+        // those the thread the truth parked with it left undecided (fix
+        // round G4, I-5): a refusal naming the thread, another thread's
+        // list, or another object of the thread excuses nothing.
+        let (a, b) = (HEAP + 0x10, HEAP + 0x40);
+        for (refusals, undecided) in [
+            (vec![], vec![]),
+            (
+                vec![(
+                    "PE0197".to_string(),
+                    "thread 7 64-bit lifecycle".to_string(),
+                )],
+                vec![],
+            ),
+            (vec![], vec![(Some(8), a), (Some(8), b)]),
+            (vec![], vec![(Some(7), HEAP + 0x70), (None, a), (None, b)]),
+            (
+                vec![("PE0191".to_string(), "thread 7 32-bit stack".to_string())],
+                vec![],
+            ),
         ] {
             let c = f.census.as_mut().unwrap();
             c.refusals = refusals.clone();
+            c.undecided = undecided.clone();
             let r = census(&f, &t);
-            assert_eq!(r.lifecycle_unexcused.len(), 2, "{refusals:?}");
+            assert_eq!(r.lifecycle_unexcused.len(), 2, "{refusals:?} {undecided:?}");
             let v = r.violations(true);
             assert!(
                 v.iter().any(|s| s.contains(
@@ -1538,22 +1608,17 @@ mod tests {
             );
             assert!(render(&r).contains("LIFECYCLE UNEXCUSED"));
         }
-        // The thread of an object the truth has 0 for is never named.
+        // The thread of an object the truth has 0 for is never listed.
         let c = f.census.as_mut().unwrap();
-        c.refusals = vec![("PE0197".into(), "thread 0 64-bit lifecycle".into())];
+        c.refusals = vec![];
+        c.undecided = vec![(Some(0), a), (Some(0), b)];
         let mut t0 = t.clone();
         t0.objects[0].thread = 0;
         t0.objects[1].thread = 0;
         assert_eq!(census(&f, &t0).lifecycle_unexcused.len(), 2);
-        // A PE0197 naming the thread excuses; so does the PE0191 of its
-        // stack.
+        // Listed for their thread: excused.
         let c = f.census.as_mut().unwrap();
-        c.refusals = vec![("PE0197".into(), "thread 7 64-bit lifecycle".into())];
-        let r = census(&f, &t);
-        assert!(r.lifecycle_unexcused.is_empty());
-        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
-        let c = f.census.as_mut().unwrap();
-        c.refusals = vec![("PE0191".into(), "thread 7 32-bit stack".into())];
+        c.undecided = vec![(Some(7), a), (Some(7), b)];
         let r = census(&f, &t);
         assert_eq!(r.recall["heap"].found, 2);
         assert_eq!(r.recall["heap"].state_right, 0);
@@ -1651,13 +1716,58 @@ mod tests {
         assert_eq!(r.outside, 1);
         assert_eq!(r.wrong["observed live at no object of the truth"], 1);
         assert!(!r.violations(true).is_empty());
-        // The toolchain's class the truth names is set apart by name.
+        // The toolchain's class the truth names: judged on the heap (fix
+        // round G4, I-4), set apart only as a live global candidate at a type
+        // descriptor the module's COLs name.
         let mut t = t;
         t.foreign.push(("type_info".into(), UNNAMED));
+        let r = census(&f, &t);
+        assert!(r.foreign.is_empty());
+        assert_eq!(r.wrong["observed live at no object of the truth"], 1);
+        let td = IMAGE + 0x2000;
+        let c = f.census.as_mut().unwrap();
+        c.objects.retain(|o| o.start != HEAP + 0x500);
+        let mut global = cobject(td, "live", "candidate", UNNAMED, "exact");
+        global.location = "global".into();
+        c.objects.push(global.clone());
+        // Not a descriptor the COLs name: judged.
+        let r = census(&f, &t);
+        assert!(r.foreign.is_empty());
+        assert_eq!(r.wrong["candidate live at no object of the truth"], 1);
+        // Named: set apart, and the count matches the descriptors listed.
+        let c = f.census.as_mut().unwrap();
+        c.type_descriptors = vec![(64, td)];
         let r = census(&f, &t);
         assert_eq!(r.foreign["type_info"], 1);
         assert!(r.wrong.is_empty(), "{:?}", r.wrong);
         assert!(render(&r).contains(r#"set apart {"type_info": 1}"#));
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
+        // A descriptor the COLs name and the census does not report.
+        let c = f.census.as_mut().unwrap();
+        c.type_descriptors.push((64, td + 0x40));
+        let v = census(&f, &t).violations(true);
+        assert!(
+            v.iter().any(|s| s.contains("type descriptor(s) set apart")),
+            "{v:?}"
+        );
+        f.census.as_mut().unwrap().type_descriptors.pop();
+        // The injection: a type_info report planted on the heap is judged.
+        let before = census(&f, &t).wrong_total();
+        let mut g = f.clone();
+        g.blocks.push(crate::corpus::dumpfacts::BlockFact {
+            width: 64,
+            heap: HEAP,
+            address: HEAP + 0x7f0,
+            user: Some(HEAP + 0x800),
+            user_size: Some(0x18),
+            size: 0x30,
+            state: "busy".into(),
+            origin: "backend".into(),
+        });
+        assert!(plant_type_info_decoy(&mut g, &t).is_some());
+        let r = census(&g, &t);
+        assert_eq!(r.wrong_total(), before + 1);
+        assert!(!r.violations(true).is_empty());
     }
 
     /// The census's refusals are counted by code, in the witness's census

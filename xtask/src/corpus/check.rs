@@ -1032,7 +1032,8 @@ fn injection_report(
         | Injection::DropCensusObject
         | Injection::FlipCensusState
         | Injection::FlipCensusClass
-        | Injection::DropCensusRecall => {
+        | Injection::DropCensusRecall
+        | Injection::TypeInfoDecoy => {
             // The truth's comparators run on a witness only; a real
             // process has neither the comparator nor the injection.
             let Some(t) = truth else { return };
@@ -1041,7 +1042,8 @@ fn injection_report(
                 Injection::DropCensusObject
                 | Injection::FlipCensusState
                 | Injection::FlipCensusClass
-                | Injection::DropCensusRecall => C_CENSUS,
+                | Injection::DropCensusRecall
+                | Injection::TypeInfoDecoy => C_CENSUS,
                 _ => C_PROCESS,
             };
             let Some(i) = at("t0") else {
@@ -1088,7 +1090,7 @@ fn injection_report(
                 moved(floors(&base.facts), floors(&f))
             } else if matches!(
                 what,
-                Injection::FlipCensusState | Injection::FlipCensusClass
+                Injection::FlipCensusState | Injection::FlipCensusClass | Injection::TypeInfoDecoy
             ) {
                 // One more wrong report: the strict judgement saw it.
                 let wrong =

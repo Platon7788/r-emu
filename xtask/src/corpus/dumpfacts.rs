@@ -96,8 +96,14 @@ pub(crate) struct CensusFacts {
     /// input ("a vptr at a busy block's start" alone).
     pub words: Vec<(u8, u64, u64)>,
     /// `(code, subject)` of every part of the dump the census refused
-    /// (`PE0190`..`PE0196`): what it could not look at, by name.
+    /// (`PE0190`..`PE0197`): what it could not look at, by name.
     pub refusals: Vec<(String, String)>,
+    /// Task K2 fix round G4 (I-5): every object whose lifecycle the census
+    /// left unknown, `(thread, start)` (`None`: every thread at once), whole.
+    pub undecided: Vec<(Option<u32>, u64)>,
+    /// Fix round G4 (I-4): `(width, address)` of every type descriptor the
+    /// analysed modules' complete object locators name.
+    pub type_descriptors: Vec<(u8, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -322,6 +328,32 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                     c[1].parse().map_err(|_| format!("facts line {n}: width"))?,
                     hex(c[2], n)?,
                     hex(c[3], n)?,
+                ));
+            }
+            "cundecided" => {
+                want(4)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `cundecided` before `census`"))?;
+                let thread = match c[1] {
+                    "*" => None,
+                    id => Some(
+                        id.parse()
+                            .map_err(|_| format!("facts line {n}: `cundecided` thread"))?,
+                    ),
+                };
+                census.undecided.push((thread, hex(c[3], n)?));
+            }
+            "ctd" => {
+                want(3)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `ctd` before `census`"))?;
+                census.type_descriptors.push((
+                    c[1].parse().map_err(|_| format!("facts line {n}: width"))?,
+                    hex(c[2], n)?,
                 ));
             }
             "crefusal" => {

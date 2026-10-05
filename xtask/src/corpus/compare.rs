@@ -939,6 +939,7 @@ pub(crate) fn inject_truth(what: Injection, facts: &mut Facts, truth: &Truth) ->
         Injection::FlipCensusState => super::census::flip_matched_state(facts, truth),
         Injection::FlipCensusClass => super::census::flip_matched_class(facts, truth),
         Injection::DropCensusRecall => super::census::drop_matched_object(facts, truth),
+        Injection::TypeInfoDecoy => super::census::plant_type_info_decoy(facts, truth),
         _ => None,
     }
 }
@@ -976,10 +977,13 @@ pub(crate) enum Injection {
     /// dropped from a full-memory dump, which must **fail the run** (the
     /// per-location recall floor), not only move a count.
     DropCensusRecall,
+    /// Task K2 fix round G4 (I-4): a `type_info` report planted on the heap,
+    /// which the narrowed rule must judge (and find wrong).
+    TypeInfoDecoy,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 15] = [
+    pub(crate) const ALL: [Injection; 16] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
@@ -995,6 +999,7 @@ impl Injection {
         Injection::FlipCensusState,
         Injection::FlipCensusClass,
         Injection::DropCensusRecall,
+        Injection::TypeInfoDecoy,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -1014,6 +1019,7 @@ impl Injection {
             Injection::FlipCensusState => "flip-census-state",
             Injection::FlipCensusClass => "flip-census-class",
             Injection::DropCensusRecall => "drop-census-recall",
+            Injection::TypeInfoDecoy => "type-info-decoy",
         }
     }
 
@@ -1133,7 +1139,8 @@ pub(crate) fn inject_where(
         | Injection::DropCensusObject
         | Injection::FlipCensusState
         | Injection::FlipCensusClass
-        | Injection::DropCensusRecall => None,
+        | Injection::DropCensusRecall
+        | Injection::TypeInfoDecoy => None,
     }
 }
 
