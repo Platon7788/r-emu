@@ -178,7 +178,8 @@
 //! | `PE0228` | `module-set-images-overlap` | Degraded | two images of the set claim overlapping ranges, both reported with both extents and whether each is proven — the shape an over-claiming or tampered module entry has (task MODSRC fix round 1) |
 //! | `PE0229` | `module-set-ceiling` | Refused | the set reached `MAX_HIDDEN_MODULES` images and stopped before adding one, naming its base: a dump built to exhaust the reader (task MODSRC fix round 1) |
 //! | `PE0230` | `module-set-inside-a-claimed-range` | Degraded | a page-aligned `MZ`/`PE` header inside another image's **claimed** range on a dump whose memory-info list cannot say whether an image is mapped there: a module of the process and PE-like data inside that image are not told apart from these bytes, so it is a member of the set ([`ModuleProvenance::InsideClaimedRange`](crate::minidump_modules::ModuleProvenance)) and reported as undecided rather than treated as known (task MODSRC fix round 2) |
-//! | `PE0231` | `module-set-allocation-bases-unrecorded` | Degraded | the memory-info list's `AllocationBase` is not what the memory manager said — rows inside an image whose header the dump holds name another base (one writer records each region's own `BaseAddress`), or nothing could check it — so it is read as evidence nowhere in the dump: images are grouped by headers and contiguous `MEM_IMAGE` rows, and an extent's second witness is its typed run; named once per dump (task MODSRC fix round 3) |
+//! | `PE0231` | `module-set-allocation-bases-unrecorded` | Degraded | the memory-info list's `AllocationBase` is not what the memory manager said for some image — rows inside an image whose header the dump holds name another base (one writer records each region's own `BaseAddress`) — or nothing could check it: for those images it is not read as evidence (nowhere, when most images do not record it), images are grouped by headers and contiguous `MEM_IMAGE` rows, and an extent's second witness is its typed run; judged per image, named once per dump (task MODSRC fix round 3; per image since its security review). `hidden_modules` refuses on it, because its header sweep reads `AllocationBase` |
+//! | `PE0232` | `module-set-allocation-bases-inconsistent` | Degraded | the memory-info list records allocation bases for most images whose headers the dump holds and not for some, listing them: a writer either records the field or does not, so this is a sign of edited rows rather than a writer's habit; those images are judged without it (task MODSRC, security review of `81442119`) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -891,6 +892,9 @@ pub const MODULE_SET_CEILING: &str = "PE0229";
 pub const MODULE_SET_INSIDE_CLAIMED_RANGE: &str = "PE0230";
 /// `PE0231`. The dump's `AllocationBase` is not evidence: named once per dump.
 pub const MODULE_SET_ALLOCATION_BASES_UNRECORDED: &str = "PE0231";
+/// `PE0232`. Most images record `AllocationBase` and some do not: the dump is
+/// inconsistent with itself, named once with the images listed.
+pub const MODULE_SET_ALLOCATION_BASES_INCONSISTENT: &str = "PE0232";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1618,6 +1622,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "module-set-allocation-bases-unrecorded",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
+        name: "module-set-allocation-bases-inconsistent",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1715,11 +1724,11 @@ mod tests {
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
         );
         assert_eq!(known_code("PE0220"), Some("PE0220"));
-        assert_eq!(known_code("PE0231"), Some("PE0231"));
+        assert_eq!(known_code("PE0232"), Some("PE0232"));
         assert_eq!(
-            known_code("PE0232"),
+            known_code("PE0233"),
             None,
-            "MODSRC issued PE0220..PE0231 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3), nothing past it"
+            "MODSRC issued PE0220..PE0232 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review), nothing past it"
         );
         assert_eq!(
             known_code("PE0219"),

@@ -725,56 +725,381 @@ fn per_region_module(base: u64) -> Vec<InfoRow> {
         .collect()
 }
 
-/// The witness check: rows naming their own base are the unrecorded shape, rows
-/// naming the image's base are recorded, and nothing to check is unverifiable.
+/// `(recorded, unrecorded)` image counts of a witness.
+fn counts(witness: &AllocationWitness) -> (usize, usize) {
+    (witness.recorded(), witness.unrecorded())
+}
+
+/// `rows` with every `AllocationBase` set to `base` — an image that records it.
+fn recorded_at(base: u64, rows: Vec<InfoRow>) -> Vec<InfoRow> {
+    rows.into_iter()
+        .map(|mut r| {
+            r.allocation_base = base;
+            r
+        })
+        .collect()
+}
+
+/// The witness check, per image: rows naming their own base are the unrecorded
+/// shape, rows naming the image's base are recorded, a neighbour's rows are the
+/// neighbour's, and nothing to check is unverifiable.
 #[test]
 fn allocation_bases_are_checked_against_header_proven_images() {
     let base = 0x7266_0000u64;
     let images = [(base, 0x83000u64)];
 
-    let unrecorded = per_region_module(base);
+    let unrecorded = AllocationWitness::of(&per_region_module(base), &images);
+    assert_eq!(counts(&unrecorded), (0, 1));
     assert_eq!(
-        allocation_witness(&unrecorded, &images),
-        AllocationWitness::NotRecorded {
-            images: 1,
-            rows: 3,
-            own_base: 3,
-            checked: 1
-        },
+        (unrecorded.bad_rows, unrecorded.own_base),
+        (3, 3),
         "three section rows name themselves; the header row's own base is the image's"
     );
+    assert!(!unrecorded.dump_records() && !unrecorded.trusts(base));
 
-    let recorded: Vec<InfoRow> = per_region_module(base)
-        .into_iter()
-        .map(|mut r| {
-            r.allocation_base = base;
-            r
+    let recorded_rows = recorded_at(base, per_region_module(base));
+    let recorded = AllocationWitness::of(&recorded_rows, &images);
+    assert_eq!(counts(&recorded), (1, 0));
+    assert_eq!((recorded.bad_rows, recorded.own_base), (0, 0));
+    assert!(recorded.dump_records() && recorded.trusts(base));
+    assert!(
+        recorded.refusals("x").is_empty(),
+        "a recording writer is not named"
+    );
+
+    // A row naming another base that is not its own `BaseAddress` counts as bad
+    // and not as the own-base shape.
+    let mut other = recorded_rows.clone();
+    other[1].allocation_base = 0x1234_0000;
+    let witness = AllocationWitness::of(&other, &images);
+    assert_eq!((witness.bad_rows, witness.own_base), (1, 0));
+
+    // A neighbour's rows are the neighbour's: the next image, at its own base —
+    // the first image's end, exactly — naming its own allocation, does not make
+    // the first one inconsistent.
+    let mut two = recorded_rows.clone();
+    two.push(row(base + 0x83000, 0x2000, base + 0x83000, MEM_IMAGE));
+    let witness = AllocationWitness::of(&two, &[(base, 0x83000), (base + 0x83000, 0x2000)]);
+    assert_eq!(counts(&witness), (2, 0));
+    // And a row at the first image's end with no image there is no image's.
+    let mut past = recorded_rows.clone();
+    past.push(row(base + 0x83000, 0x1000, base + 0x83000, MEM_IMAGE));
+    assert_eq!(counts(&AllocationWitness::of(&past, &images)), (1, 0));
+
+    // Nothing to check against: one PE0231, said as unverifiable.
+    for witness in [
+        AllocationWitness::of(&recorded_rows, &[]),
+        AllocationWitness::of(&[row(0x1000, 0x1000, 0x1000, 0x2_0000)], &images),
+        AllocationWitness::of(&[row(base + 0x1000, 0x1000, 0x1, 0x2_0000)], &images),
+        AllocationWitness::of(
+            &[InfoRow {
+                state: 0x2000,
+                ..row(base, 0x1000, 0x1, MEM_IMAGE)
+            }],
+            &images,
+        ),
+    ] {
+        assert_eq!(
+            counts(&witness),
+            (0, 0),
+            "a private or reserved row is not checked"
+        );
+        assert!(!witness.dump_records(), "an unchecked witness is not one");
+        let entries = witness.refusals("Then this.");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].code, "PE0231");
+        assert!(entries[0].message.contains("could not be checked"));
+        assert!(entries[0].message.ends_with("Then this."));
+    }
+}
+
+/// The security review of `81442119`, finding 1: **one edited row downgrades
+/// only the image it sits in**. The other images keep the allocation witness,
+/// rows no judged image holds follow the writer, and the dump's inconsistency
+/// with itself is named once (`PE0232`) with the image listed — beside the
+/// `PE0231` summary.
+#[test]
+fn one_forged_row_downgrades_only_its_own_image_and_is_named_as_inconsistent() {
+    let bases = [0x1000_0000u64, 0x2000_0000, 0x3000_0000];
+    let images: Vec<(u64, u64)> = bases.iter().map(|&b| (b, 0x83000)).collect();
+    let mut rows: Vec<InfoRow> = bases
+        .iter()
+        .flat_map(|&b| recorded_at(b, per_region_module(b)))
+        .collect();
+    // One row of the second image names another allocation.
+    rows[5].allocation_base = 0x5555_0000;
+    let witness = AllocationWitness::of(&rows, &images);
+    assert_eq!(counts(&witness), (2, 1));
+    assert!(
+        witness.dump_records(),
+        "most images record it: the writer does"
+    );
+    assert!(witness.trusts(bases[0]) && witness.trusts(bases[2]));
+    assert!(
+        !witness.trusts(bases[1]),
+        "the edited image alone is downgraded"
+    );
+    assert!(
+        witness.trusts(0x4000_0000),
+        "an unjudged image follows the writer"
+    );
+    assert!(
+        !witness.trusts_row(&rows[4]),
+        "every row of the edited image"
+    );
+    assert!(witness.trusts_row(&rows[0]));
+    assert!(
+        witness.trusts_row(&row(0x4000_0000, 0x1000, 0x4000_0000, MEM_IMAGE)),
+        "a row no judged image holds follows the writer"
+    );
+
+    let entries = witness.refusals("Then this.");
+    let codes: Vec<&str> = entries.iter().map(|entry| entry.code).collect();
+    assert_eq!(codes, ["PE0231", "PE0232"]);
+    assert!(entries[0].message.contains("in 1 of the 3 images"));
+    assert!(entries[0].message.contains("it is still read for the rest"));
+    assert!(entries[0].message.ends_with("Then this."));
+    assert!(entries[1].message.contains("for 2 of the 3 images"));
+    assert!(
+        entries[1].message.contains("and not for 1 (0x20000000)."),
+        "{}",
+        entries[1].message
+    );
+    for entry in &entries {
+        assert_eq!(entry.severity, crate::diagnostics::Severity::Degraded);
+    }
+}
+
+/// A writer that is consistently wrong (the owner's) records the field for no
+/// image: `PE0231` once, **no** `PE0232`, and nothing unjudged is trusted. A tie
+/// is not "most".
+#[test]
+fn a_consistently_unrecording_writer_is_not_inconsistent() {
+    let bases = [0x1000_0000u64, 0x2000_0000, 0x3000_0000];
+    let images: Vec<(u64, u64)> = bases.iter().map(|&b| (b, 0x83000)).collect();
+    let rows: Vec<InfoRow> = bases.iter().flat_map(|&b| per_region_module(b)).collect();
+    let witness = AllocationWitness::of(&rows, &images);
+    assert_eq!(counts(&witness), (0, 3));
+    assert!(!witness.trusts(0x4000_0000));
+    assert!(!witness.trusts_row(&row(0x4000_0000, 0x1000, 0x4000_0000, MEM_IMAGE)));
+    let entries = witness.refusals("Then this.");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].code, "PE0231");
+    assert!(
+        entries[0]
+            .message
+            .contains("because most images do not record it either")
+    );
+    assert!(entries[0].message.contains("in 3 of the 3 images"));
+    assert!(
+        entries[0]
+            .message
+            .contains("9 MEM_IMAGE rows name an AllocationBase other than the image's own base (9 of them their own BaseAddress)")
+    );
+
+    // One image recording it and one not: a tie, so the writer does not.
+    let mut tie: Vec<InfoRow> = recorded_at(bases[0], per_region_module(bases[0]));
+    tie.extend(per_region_module(bases[1]));
+    let witness = AllocationWitness::of(&tie, &images[..2]);
+    assert_eq!(counts(&witness), (1, 1));
+    assert!(!witness.dump_records());
+    assert!(
+        witness.trusts(bases[0]),
+        "its own verdict still holds for it"
+    );
+    assert_eq!(witness.refusals("x").len(), 1);
+    // One more recording image makes it most.
+    tie.extend(recorded_at(bases[2], per_region_module(bases[2])));
+    let witness = AllocationWitness::of(&tie, &images);
+    assert!(witness.dump_records());
+    assert_eq!(witness.refusals("x").len(), 2);
+}
+
+/// `PE0232` lists at most [`INCONSISTENT_IMAGES_LISTED`] images and counts the
+/// rest.
+#[test]
+fn the_inconsistency_lists_a_bounded_number_of_images() {
+    let unrecorded = INCONSISTENT_IMAGES_LISTED as u64 + 1;
+    let total = 2 * unrecorded + 1;
+    let base_of = |index: u64| 0x1000_0000 + index * 0x10_0000;
+    let images: Vec<(u64, u64)> = (0..total).map(|i| (base_of(i), 0x83000)).collect();
+    let rows: Vec<InfoRow> = (0..total)
+        .flat_map(|i| {
+            let rows = per_region_module(base_of(i));
+            if i < unrecorded {
+                rows
+            } else {
+                recorded_at(base_of(i), rows)
+            }
         })
         .collect();
-    assert_eq!(
-        allocation_witness(&recorded, &images),
-        AllocationWitness::Recorded { images: 1 }
+    let witness = AllocationWitness::of(&rows, &images);
+    let entries = witness.refusals("x");
+    assert_eq!(entries[1].code, "PE0232");
+    let last_listed = format!(
+        "{:#x} and 1 more)",
+        base_of(INCONSISTENT_IMAGES_LISTED as u64 - 1)
     );
+    assert!(
+        entries[1].message.contains(&last_listed),
+        "{}",
+        entries[1].message
+    );
+}
 
-    // A neighbour's rows are the neighbour's: the next image, at its own base,
-    // naming its own allocation, does not make the first one inconsistent.
-    let mut two = recorded.clone();
-    two.push(row(base + 0x83000, 0x2000, base + 0x83000, MEM_IMAGE));
+/// Every row is cut at each granule header strictly inside it — never at its own
+/// base or end — each header once, in the first row that holds it; an
+/// overlapping row is kept whole, and the pieces come back sorted.
+#[test]
+fn rows_are_cut_at_granule_headers_once_each() {
+    let rows = vec![
+        row(0x10000, 0x30000, 0x10000, MEM_IMAGE),
+        // Inside the first, and holding no header of its own.
+        row(0x18000, 0x1000, 0x18000, 0x2_0000),
+        // Overlapping the first's end, and holding the next header.
+        row(0x38000, 0x10000, 0x38000, MEM_IMAGE),
+        row(0x50000, 0x20000, 0x50000, MEM_IMAGE),
+    ];
+    let headers = [0x10000u64, 0x20000, 0x30000, 0x40000, 0x50000, 0x70000];
+    let pieces = cut_at_headers(rows, &headers);
+    let shape: Vec<(u64, u64)> = pieces.iter().map(|r| (r.base, r.size)).collect();
     assert_eq!(
-        allocation_witness(&two, &[(base, 0x83000), (base + 0x83000, 0x2000)]),
-        AllocationWitness::Recorded { images: 2 }
+        shape,
+        vec![
+            (0x10000, 0x10000),
+            (0x18000, 0x1000),
+            (0x20000, 0x10000),
+            (0x30000, 0x10000),
+            (0x38000, 0x8000),
+            (0x40000, 0x8000),
+            (0x50000, 0x20000),
+        ]
     );
+    assert_eq!(pieces[1].kind, 0x2_0000, "a piece keeps its row's fields");
+    assert_eq!(pieces[2].allocation_base, 0x10000);
+    assert_eq!(pieces[5].allocation_base, 0x38000);
+    // Nothing to cut at: the rows as they are.
+    let rows = vec![row(0x10000, 0x30000, 0x10000, MEM_IMAGE)];
+    assert_eq!(cut_at_headers(rows.clone(), &[]), rows);
+    // A header cut out of one row and the base of another: one row at that base,
+    // the larger.
+    let rows = vec![
+        row(0x10000, 0x20000, 0x10000, MEM_IMAGE),
+        row(0x20000, 0x1000, 0x20000, MEM_IMAGE),
+    ];
+    let shape: Vec<(u64, u64)> = cut_at_headers(rows, &[0x20000])
+        .iter()
+        .map(|r| (r.base, r.size))
+        .collect();
+    assert_eq!(shape, vec![(0x10000, 0x10000), (0x20000, 0x10000)]);
+}
 
-    // Nothing to check against.
+/// The security review of `81442119`, finding 2 and ruling 3: one `MEM_IMAGE`
+/// row spanning a known image's end and an injected image's header (and a
+/// header whose `SizeOfImage` was raised over both) does not carry the first
+/// image's ownership across the second's header. The second is its own run, the
+/// first's typed run names it `foreign`, and the first's extent is not proven.
+#[test]
+fn a_row_spanning_another_images_header_does_not_carry_ownership_across_it() {
+    let base = 0x1000_0000u64;
+    let injected = base + 0x10_0000;
+    let rows = vec![
+        row(base, 0x1000, base, MEM_IMAGE),
+        // One edited row: from the first image's .text through the injected one.
+        row(
+            base + 0x1000,
+            0x10_0000 + 0x5000 - 0x1000,
+            base + 0x1000,
+            MEM_IMAGE,
+        ),
+    ];
+    let forged = 0x10_5000u64;
+    let known = std::collections::HashMap::from([(base, Some(forged))]);
+    let header_at = |at: u64| (at == injected).then_some(0x5000u64);
+
+    // Without the cut, this is the hole: one run, nothing foreign, proven.
+    let uncut = image_runs(&rows, &known, header_at, &[], |_| false);
+    assert_eq!(uncut.len(), 1);
+    let typed = ModuleExtent {
+        claimed: forged,
+        header: Some(forged),
+        allocation: None,
+        typed: Some(uncut[0].typed()),
+    };
+    assert!(typed.is_proven(), "the shape the finding describes");
+
+    let runs = image_runs(&rows, &known, header_at, &[injected], |_| false);
+    let shape: Vec<(u64, u64, bool, Option<u64>)> = runs
+        .iter()
+        .map(|r| (r.base, r.extent, r.known, r.foreign))
+        .collect();
     assert_eq!(
-        allocation_witness(&recorded, &[]),
-        AllocationWitness::Unverifiable
+        shape,
+        vec![
+            (base, 0x10_0000, true, Some(injected)),
+            (injected, 0x5000, false, None)
+        ]
+    );
+    let typed = ModuleExtent {
+        claimed: forged,
+        header: Some(forged),
+        allocation: None,
+        typed: Some(runs[0].typed()),
+    };
+    assert!(!typed.is_proven() && typed.is_contradicted());
+}
+
+/// Allocation bases split a run only where **both** the run's first row and the
+/// later row are recorded; a row of an image that does not record them is
+/// grouped by headers and contiguity alone.
+#[test]
+fn allocation_bases_split_runs_only_where_both_rows_are_recorded() {
+    let rows = vec![
+        row(0x10000, 0x1000, 0x10000, MEM_IMAGE),
+        row(0x11000, 0x1000, 0x99000, MEM_IMAGE),
+    ];
+    let known = std::collections::HashMap::new();
+    let all = image_runs(&rows, &known, |_| None, &[], |_| true);
+    assert_eq!(all.len(), 2, "both recorded and different: split");
+    let first_only = image_runs(
+        &rows,
+        &known,
+        |_| None,
+        &[],
+        |r: &InfoRow| r.base == 0x10000,
     );
     assert_eq!(
-        allocation_witness(&[row(0x1000, 0x1000, 0x1000, 0x2_0000)], &images),
-        AllocationWitness::Unverifiable,
-        "a private row is not a MEM_IMAGE row"
+        first_only.len(),
+        1,
+        "the later row's allocation is not read"
     );
+    let later_only = image_runs(
+        &rows,
+        &known,
+        |_| None,
+        &[],
+        |r: &InfoRow| r.base == 0x11000,
+    );
+    assert_eq!(later_only.len(), 1, "the run's allocation is not read");
+
+    // Past a header's end on a 64 KiB boundary: taken when both rows record the
+    // same allocation, not taken when either does not.
+    let rows = vec![
+        row(0x40000, 0x10000, 0x40000, MEM_IMAGE),
+        row(0x50000, 0x1000, 0x40000, MEM_IMAGE),
+    ];
+    let known = std::collections::HashMap::from([(0x40000u64, Some(0x10000u64))]);
+    let recorded = image_runs(&rows, &known, |_| None, &[], |_| true);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].extent, 0x11000);
+    let unrecorded = image_runs(
+        &rows,
+        &known,
+        |_| None,
+        &[],
+        |r: &InfoRow| r.base == 0x40000,
+    );
+    assert_eq!(unrecorded.len(), 2);
 }
 
 /// The owner's dump, in four rows: grouped by headers and contiguity, comctl32's
@@ -784,7 +1109,7 @@ fn per_region_allocation_bases_make_one_image_per_module_not_one_per_section() {
     let base = 0x7266_0000u64;
     let rows = per_region_module(base);
     let known = std::collections::HashMap::from([(base, Some(0x83000u64))]);
-    let runs = image_runs(&rows, &known, |_| None, false);
+    let runs = image_runs(&rows, &known, |_| None, &[], |_| false);
     assert_eq!(
         runs,
         vec![ImageRun {
@@ -828,7 +1153,7 @@ fn image_runs_group_by_headers_and_contiguity() {
         row(0x31000, 0x1000, 0x30000, MEM_IMAGE),
     ];
     let known = std::collections::HashMap::from([(0x30000u64, Some(0x2000u64))]);
-    let runs = image_runs(&rows, &known, |_| None, false);
+    let runs = image_runs(&rows, &known, |_| None, &[], |_| false);
     let shape: Vec<(u64, u64, bool)> = runs.iter().map(|r| (r.base, r.extent, r.known)).collect();
     assert_eq!(
         shape,
@@ -840,7 +1165,7 @@ fn image_runs_group_by_headers_and_contiguity() {
     );
 
     // Split on an allocation change only when the dump records them.
-    let runs = image_runs(&rows, &known, |_| None, true);
+    let runs = image_runs(&rows, &known, |_| None, &[], |_| true);
     assert_eq!(runs.len(), 4, "0x11000 names another allocation");
 
     // A captured PE header starts its own image. Rows past its SizeOfImage that
@@ -858,7 +1183,8 @@ fn image_runs_group_by_headers_and_contiguity() {
         &rows,
         &std::collections::HashMap::new(),
         |base| (base == 0x40000).then_some(0x2000),
-        false,
+        &[],
+        |_| false,
     );
     let shape: Vec<(u64, u64, Option<u64>)> =
         runs.iter().map(|r| (r.base, r.extent, r.header)).collect();
@@ -945,7 +1271,7 @@ fn an_image_with_64k_section_alignment_owns_its_sections_across_gaps() {
         at(0xe0000, 0x5000),
     ];
     let known = std::collections::HashMap::from([(base, Some(0xf0000u64))]);
-    let runs = image_runs(&rows, &known, |_| None, false);
+    let runs = image_runs(&rows, &known, |_| None, &[], |_| false);
     assert_eq!(runs.len(), 1, "one image, not one per section: {runs:x?}");
     assert_eq!(runs[0].extent, 0xe5000);
     assert_eq!(runs[0].foreign, None);
@@ -961,7 +1287,7 @@ fn an_image_with_64k_section_alignment_owns_its_sections_across_gaps() {
     // the rows after it are a run of their own, and the claim is contradicted.
     let mut tampered = rows.clone();
     tampered.push(row(base + 0x70000, 0x1000, base + 0x70000, 0x2_0000));
-    let runs = image_runs(&tampered, &known, |_| None, false);
+    let runs = image_runs(&tampered, &known, |_| None, &[], |_| false);
     assert_eq!(runs[0].foreign, Some(base + 0x70000));
     assert!(
         runs.len() > 1,
@@ -974,7 +1300,8 @@ fn an_image_with_64k_section_alignment_owns_its_sections_across_gaps() {
         &rows,
         &known,
         |b| (b == base + 0x80000).then_some(0x40000),
-        false,
+        &[],
+        |_| false,
     );
     assert_eq!(runs[0].foreign, Some(base + 0x80000));
     assert!(
@@ -999,7 +1326,7 @@ fn the_page_past_size_of_image_is_the_images_own() {
     ];
     let known = std::collections::HashMap::from([(base, Some(0x3b000u64))]);
     for split in [true, false] {
-        let runs = image_runs(&rows, &known, |_| None, split);
+        let runs = image_runs(&rows, &known, |_| None, &[], |_| split);
         assert_eq!(runs.len(), 1, "split {split}: {runs:x?}");
         assert_eq!(runs[0].extent, 0x3c000);
         let extent = ModuleExtent {
@@ -1019,10 +1346,27 @@ fn the_page_past_size_of_image_is_the_images_own() {
         row(0x60000, 0x1000, 0x60000, MEM_IMAGE),
     ];
     let known = std::collections::HashMap::from([(0x50000u64, Some(0x10000u64))]);
-    let runs = image_runs(&rows, &known, |_| None, false);
+    let runs = image_runs(&rows, &known, |_| None, &[], |_| false);
     let shape: Vec<(u64, u64, bool)> = runs.iter().map(|r| (r.base, r.extent, r.known)).collect();
     assert_eq!(
         shape,
         vec![(0x50000, 0x10000, true), (0x60000, 0x1000, false)]
     );
+}
+
+/// Ruling 2 of the security review of `81442119`: a proven range suppresses a
+/// header only off the allocation granularity. A header on a 64 KiB boundary
+/// inside it — where a mapping can begin — stays a candidate; one between
+/// boundaries (PE bytes in a resource, say) is skipped.
+#[test]
+fn a_proven_range_never_absorbs_a_header_on_a_granule_boundary() {
+    let base = 0x3_0000_0000u64;
+    let modules = [module(base, 0x3_0000, Some(0x3_0000), Some(0x3_0000))];
+    assert!(modules[0].extent.is_proven());
+    let bases = std::collections::HashSet::from([base]);
+    let skip = SweepSkip::new(&modules, bases, std::collections::HashSet::new());
+    assert!(skip.skips(base + 0x1000));
+    assert!(skip.skips(base + 0x2_f000));
+    assert!(!skip.skips(base + 0x1_0000));
+    assert!(!skip.skips(base + 0x2_0000));
 }

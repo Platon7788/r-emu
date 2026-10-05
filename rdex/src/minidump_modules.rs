@@ -1701,9 +1701,13 @@ impl MinidumpLoader<'_> {
     /// protection or type is known for any page), and one with a
     /// memory-info row it had to leave out of the `MEM_IMAGE` evidence (a
     /// row that ends past the address space or begins below its own
-    /// allocation). The refusal is the message of the `PE0074` / `PE0075` /
-    /// `PE0076` that [`hidden_modules_with_diagnostics`] reports while going
-    /// on with the evidences it could check.
+    /// allocation), and one whose memory-info list does not record
+    /// `AllocationBase` for every image whose header it holds (`PE0231`: the
+    /// module set's per-image witness, task MODSRC — one writer records each
+    /// region's own `BaseAddress` there). The refusal is the message of the
+    /// `PE0074` / `PE0075` / `PE0076` / `PE0231` that
+    /// [`hidden_modules_with_diagnostics`] reports while going on with the
+    /// evidences it could check.
     ///
     /// [`hidden_modules_with_diagnostics`]: Self::hidden_modules_with_diagnostics
     pub fn hidden_modules(&self) -> Result<Vec<HiddenModule>> {
@@ -1716,7 +1720,13 @@ impl MinidumpLoader<'_> {
     /// (`PE0075`, the header sweep and the `MEM_IMAGE` evidence not run) or
     /// one longer than [`MAX_MEMORY_INFO_ROWS`] (`PE0080`, the same two not
     /// run), naming each inconsistent memory-info row it left out (`PE0076`),
-    /// with a `PE0073` note per module found. `Err` only for a sweep past
+    /// and past allocation bases it cannot read (`PE0231`, with a `PE0232` when
+    /// most images record them and some do not): where the writer does not
+    /// record them the header sweep is not run — its rule reads the header's own
+    /// allocation — and the `MEM_IMAGE` evidence groups rows by headers and
+    /// region types (the module set's `image_runs`) instead of by
+    /// `AllocationBase`; where it does, the rows of an image that does not are
+    /// left out of both. A `PE0073` note per module found. `Err` only for a sweep past
     /// [`MAX_HIDDEN_MODULE_CANDIDATES`] or a result past
     /// [`MAX_HIDDEN_MODULES`].
     pub fn hidden_modules_with_diagnostics(&self) -> Result<(Vec<HiddenModule>, Diagnostics)> {
@@ -1767,8 +1777,10 @@ impl MinidumpLoader<'_> {
         let memory = MinidumpMemory::new(self.get_dump());
 
         // --- the loader's lists ---
+        let mut ldr_bases: Vec<u64> = Vec::new();
         match self.ldr_lists(&memory) {
             Ok((lists, image_base)) => {
+                ldr_bases.extend(lists.iter().flatten().map(|entry| entry.base));
                 found.extend(ldr_evidence(&lists, image_base, &listed));
                 refuse_past_the_ceiling(&found)?;
             }
@@ -1821,20 +1833,83 @@ impl MinidumpLoader<'_> {
             }
         };
         checkpoint.check()?;
+        let section_count_at = |base: u64| {
+            let mut page = [0u8; PAGE as usize];
+            memory
+                .read(base, &mut page)
+                .ok()
+                .and_then(|()| pe_header_at(&page))
+                .map(|(sections, _)| sections)
+        };
+
+        // Is `AllocationBase` evidence, image by image? The module set's own
+        // witness (`AllocationWitness`, task MODSRC fix round 3 and its security
+        // review), against the listed and `Ldr` images whose headers the dump
+        // holds: one writer records each region's own `BaseAddress` there, and
+        // grouping by it makes every section of every module an "image".
+        let header_proven: Vec<(u64, u64)> = listed
+            .iter()
+            .map(|&(base, _, _)| base)
+            .chain(ldr_bases.iter().copied())
+            .filter_map(|base| Some((base, module_set::size_of_image_at(&memory, base)?)))
+            .collect();
+        let witness = module_set::AllocationWitness::of(&rows, &header_proven);
+        let consequence = if witness.dump_records() {
+            "Those images' rows are left out of both memory-info evidences: they lie inside images the dump's lists name"
+        } else {
+            "So the header sweep (PeHeaderInRegionNotInList) was not run, because its rule — the header's own allocation has a committed executable region — reads AllocationBase; and the MEM_IMAGE evidence (ImageRegionNotInList) groups the rows by headers and region types instead of by allocation, so no image is made from an allocation base"
+        };
+        for entry in witness.refusals(consequence) {
+            diagnostics.push(entry);
+        }
+        if !witness.dump_records() {
+            // The images the region types show (`image_runs`, the module set's
+            // grouping), each one no listed module covers reported as the
+            // `MEM_IMAGE` evidence. Allocation bases split runs only for images
+            // that record them.
+            let known: std::collections::HashMap<u64, Option<u64>> = listed
+                .iter()
+                .map(|&(base, _, _)| (base, module_set::size_of_image_at(&memory, base)))
+                .collect();
+            let bases: std::collections::HashSet<u64> = known.keys().copied().collect();
+            let granule_headers = module_set::granule_headers(&memory, &bases, checkpoint)?;
+            checkpoint.check()?;
+            let runs = module_set::image_runs(
+                &rows,
+                &known,
+                |base| module_set::size_of_image_at(&memory, base),
+                &granule_headers,
+                |row| witness.trusts_row(row),
+            );
+            for run in runs {
+                if run.known || covered.contains(run.base) {
+                    continue;
+                }
+                found.push(HiddenModule {
+                    base: run.base,
+                    size: run.extent,
+                    evidence: HiddenEvidence::ImageRegionNotInList {
+                        region: (run.base, run.extent),
+                        section_count: section_count_at(run.base),
+                    },
+                });
+                refuse_past_the_ceiling(&found)?;
+            }
+            return Ok(finish(found, diagnostics));
+        }
+        // The rows whose `AllocationBase` is read.
+        let rows: Vec<InfoRow> = rows
+            .into_iter()
+            .filter(|row| witness.trusts_row(row))
+            .collect();
+
         let candidates = header_sweep(&memory, &|address| covered.contains(address), checkpoint)?;
         checkpoint.check()?;
         let from_memory_info = memory_info_evidence(
             &rows,
             &covered,
             &candidates,
-            |base| {
-                let mut page = [0u8; PAGE as usize];
-                memory
-                    .read(base, &mut page)
-                    .ok()
-                    .and_then(|()| pe_header_at(&page))
-                    .map(|(sections, _)| sections)
-            },
+            section_count_at,
             &mut diagnostics,
         );
         for module in from_memory_info {
@@ -1867,15 +1942,17 @@ impl MinidumpLoader<'_> {
 /// The strict door's rule: every diagnostic that means "an evidence was
 /// not checked in full" is a refusal — `PE0074` (the loader's lists),
 /// `PE0075` (the memory-info list), `PE0076` (a memory-info row left out
-/// of the `MEM_IMAGE` evidence, review N1) and `PE0080` (a memory-info list
-/// past `MAX_MEMORY_INFO_ROWS`, task H1). The lenient door keeps them as
-/// diagnostics beside what it found.
+/// of the `MEM_IMAGE` evidence, review N1), `PE0080` (a memory-info list
+/// past `MAX_MEMORY_INFO_ROWS`, task H1) and `PE0231` (allocation bases not
+/// read for some image, or the header sweep not run for want of them, task
+/// MODSRC). The lenient door keeps them as diagnostics beside what it found.
 fn strict(found: Vec<HiddenModule>, diagnostics: &Diagnostics) -> Result<Vec<HiddenModule>> {
     for code in [
         LDR_LIST_UNREADABLE,
         MEMORY_INFO_ABSENT,
         MEMORY_INFO_ROW_INCONSISTENT,
         MEMORY_INFO_TOO_MANY_ROWS,
+        crate::diagnostics::MODULE_SET_ALLOCATION_BASES_UNRECORDED,
     ] {
         if let Some(unchecked) = diagnostics.by_code(code).first() {
             bail!("{}", unchecked.message);
@@ -2251,6 +2328,17 @@ fn header_sweep(
     covered: &(dyn Fn(u64) -> bool + Sync),
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Vec<(u64, u16, u32)>> {
+    header_sweep_every(memory, covered, checkpoint, PAGE)
+}
+
+/// [`header_sweep`] at every multiple of `every` (a multiple of [`PAGE`])
+/// rather than every page start.
+fn header_sweep_every(
+    memory: &MinidumpMemory<'_>,
+    covered: &(dyn Fn(u64) -> bool + Sync),
+    checkpoint: &Checkpoint<'_>,
+    every: u64,
+) -> Result<Vec<(u64, u16, u32)>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let counted = AtomicUsize::new(0);
     let regions: Vec<&MemoryRegionRef<'_>> = memory.regions().collect();
@@ -2267,7 +2355,7 @@ fn header_sweep(
         // up) holds no page start: the next one does not fit in a u64.
         // `next_multiple_of` panicked there in a debug build and wrapped in
         // release (G8-1); the checked form says there is nothing to sweep.
-        let Some(mut address) = region.address.checked_next_multiple_of(PAGE) else {
+        let Some(mut address) = region.address.checked_next_multiple_of(every) else {
             return out;
         };
         let mut stride = checkpoint.stride(cancel::PER_READ);
@@ -2288,7 +2376,7 @@ fn header_sweep(
                 }
                 out.push((address, sections, size));
             }
-            let Some(next) = address.checked_add(PAGE) else {
+            let Some(next) = address.checked_add(every) else {
                 break;
             };
             address = next;

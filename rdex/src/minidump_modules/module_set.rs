@@ -76,10 +76,11 @@
 use super::*;
 
 use crate::diagnostics::{
-    MODULE_SET_ALLOCATION_BASES_UNRECORDED, MODULE_SET_CEILING, MODULE_SET_DUPLICATE_BASE,
-    MODULE_SET_EXTENT_NOT_PROVEN, MODULE_SET_IMAGES_OVERLAP, MODULE_SET_INSIDE_CLAIMED_RANGE,
-    MODULE_SET_LAYOUT_UNDECIDED, MODULE_SET_LOADER_LISTS_UNREADABLE, MODULE_SET_NO_MEMORY_INFO,
-    MODULE_SET_NOT_A_MAPPED_IMAGE, MODULE_SET_UNNAMED, MODULE_SET_WITHOUT_BYTES,
+    MODULE_SET_ALLOCATION_BASES_INCONSISTENT, MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+    MODULE_SET_CEILING, MODULE_SET_DUPLICATE_BASE, MODULE_SET_EXTENT_NOT_PROVEN,
+    MODULE_SET_IMAGES_OVERLAP, MODULE_SET_INSIDE_CLAIMED_RANGE, MODULE_SET_LAYOUT_UNDECIDED,
+    MODULE_SET_LOADER_LISTS_UNREADABLE, MODULE_SET_NO_MEMORY_INFO, MODULE_SET_NOT_A_MAPPED_IMAGE,
+    MODULE_SET_UNNAMED, MODULE_SET_WITHOUT_BYTES,
 };
 use crate::limits::MAX_MODULE_SET_NAME;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
@@ -276,11 +277,11 @@ pub struct ModuleExtent {
     /// page and it is a PE header. `None` is "not captured", not "disagrees".
     pub header: Option<u64>,
     /// The extent of the committed `MEM_IMAGE` allocation at the base, when the
-    /// dump's memory-info list names one there **and the dump records allocation
-    /// bases** (`PE0231` says when it does not; then this is `None`).
+    /// dump's memory-info list names one there **and records allocation bases for
+    /// this image** (`PE0231` says when it does not; then this is `None`).
     pub allocation: Option<u64>,
     /// What the memory-info list's **region types** say about the image, read
-    /// only when the allocation witness is unavailable (`PE0231`): where
+    /// only when the allocation witness is unavailable for it (`PE0231`): where
     /// allocation bases are recorded they say strictly more — two adjacent images
     /// are two allocations but may be one run of `MEM_IMAGE` rows — so this is
     /// `None` there. Task MODSRC fix round 3.
@@ -569,6 +570,7 @@ impl ModuleSet {
             MODULE_SET_IMAGES_OVERLAP,
             MODULE_SET_INSIDE_CLAIMED_RANGE,
             MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+            MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
         ] {
             if !self.diagnostics.by_code(code).is_empty() {
                 codes.push(code);
@@ -769,10 +771,10 @@ impl MinidumpLoader<'_> {
         // that is neither dbghelp nor cdb was found recording each region's own
         // `BaseAddress` there (the owner's L2Reborn dump: every section of every
         // module its own "allocation"), so grouping by it turned 166 modules into
-        // 919 images. Checked once per dump, against the images whose headers the
-        // dump holds; anything short of "every row of every such image names that
-        // image's base" makes the allocation witness **unavailable** — not a
-        // contradiction, and never a source of images.
+        // 919 images. Checked **per image** against the images whose headers the
+        // dump holds (the security review of `81442119`: a per-dump verdict let one
+        // edited row switch the stronger witness off everywhere). Where it is not
+        // recorded it is not a contradiction, and never a source of images.
         let header_proven: Vec<(u64, u64)> = set
             .modules
             .iter()
@@ -780,38 +782,35 @@ impl MinidumpLoader<'_> {
             .collect();
         let witness = memory_info
             .as_ref()
-            .map(|rows| allocation_witness(rows, &header_proven));
-        let bases_recorded = matches!(witness, Some(AllocationWitness::Recorded { .. }));
-        match witness {
-            Some(AllocationWitness::NotRecorded {
-                images,
-                rows,
-                own_base,
-                checked,
-            }) => diagnostics.push(Refusal::degraded(
-                "MemoryInfoListStream",
-                format!(
-                    "the memory-info list does not record allocation bases: in {images} of the {checked} images whose headers this dump holds, {rows} MEM_IMAGE rows name an AllocationBase other than the image's own base ({own_base} of them their own BaseAddress), so AllocationBase is not read as evidence anywhere in this dump. Images are grouped by their headers and the region types instead, no image is made from an allocation base, and an extent's second witness is its typed run rather than its allocation"
-                ),
-                MODULE_SET_ALLOCATION_BASES_UNRECORDED,
-            )),
-            Some(AllocationWitness::Unverifiable) => diagnostics.push(Refusal::degraded(
-                "MemoryInfoListStream",
-                "the memory-info list's AllocationBase could not be checked: no image whose header this dump holds has a MEM_IMAGE row to check it against, so AllocationBase is not read as evidence anywhere in this dump. Images are grouped by their headers and the region types instead, and an extent's second witness is its typed run rather than its allocation",
-                MODULE_SET_ALLOCATION_BASES_UNRECORDED,
-            )),
-            Some(AllocationWitness::Recorded { .. }) | None => {}
+            .map(|rows| AllocationWitness::of(rows, &header_proven));
+        if let Some(witness) = &witness {
+            for entry in witness.refusals(
+                "Where it is not read, images are grouped by their headers and the region types, no image is made from an allocation base, and an extent's second witness is its typed run rather than its allocation",
+            ) {
+                diagnostics.push(entry);
+            }
         }
+        // `AllocationBase` is evidence for this row / this image.
+        let trusts_row = |row: &InfoRow| witness.as_ref().is_some_and(|w| w.trusts_row(row));
+        let trusts = |base: u64| witness.as_ref().is_some_and(|w| w.trusts(base));
+        // The rows whose `AllocationBase` is read: those of images that record it,
+        // and, where the writer records it, those no judged image holds.
+        let trusted_rows: Vec<InfoRow> = memory_info
+            .iter()
+            .flatten()
+            .filter(|row| trusts_row(row))
+            .copied()
+            .collect();
 
         // The allocations, where they can be believed — for the allocation
-        // witness only. `image_allocations` also names the rows it must leave
-        // out (`PE0076`), which holds whichever witness is used.
+        // witness only, out of the trusted rows. `image_allocations` also names
+        // the rows it must leave out (`PE0076`) among those.
         let image_allocations_found = memory_info
             .as_ref()
-            .map(|rows| image_allocations(rows, &mut diagnostics))
+            .map(|_| image_allocations(&trusted_rows, &mut diagnostics))
             .unwrap_or_default();
         let extent_of_allocation = |base: u64| -> Option<u64> {
-            if !bases_recorded {
+            if !trusts(base) {
                 return None;
             }
             let at = image_allocations_found.partition_point(|&(allocation, _)| allocation < base);
@@ -826,23 +825,26 @@ impl MinidumpLoader<'_> {
         // takes the contiguous `MEM_IMAGE` rows up to that header's `SizeOfImage`,
         // and a run nothing starts is one "image region with no header" per
         // contiguous run — never one per row. Allocation bases split runs only
-        // where the dump is shown to record them.
+        // where they are read, and no row carries a run across a captured header
+        // on a 64 KiB boundary (`granule_headers`).
         let known: std::collections::HashMap<u64, Option<u64>> = set
             .modules
             .iter()
             .map(|module| (module.base, module.extent.header))
             .collect();
-        let runs = memory_info
-            .as_ref()
-            .map(|rows| {
+        let runs = match &memory_info {
+            Some(rows) => {
+                let granule_headers = granule_headers(&memory, &set.bases, checkpoint)?;
                 image_runs(
                     rows,
                     &known,
                     |base| size_of_image_at(&memory, base),
-                    bases_recorded,
+                    &granule_headers,
+                    |row| trusts_row(row),
                 )
-            })
-            .unwrap_or_default();
+            }
+            None => Vec::new(),
+        };
         let typed_at: std::collections::HashMap<u64, TypedRun> = runs
             .iter()
             .filter(|run| run.known)
@@ -850,7 +852,7 @@ impl MinidumpLoader<'_> {
             .collect();
         for module in &mut set.modules {
             module.extent.allocation = extent_of_allocation(module.base);
-            if memory_info.is_some() && !bases_recorded {
+            if memory_info.is_some() && !trusts(module.base) {
                 module.extent.typed = typed_at.get(&module.base).copied();
             }
         }
@@ -875,7 +877,7 @@ impl MinidumpLoader<'_> {
                         claimed: size,
                         header: run.header,
                         allocation: extent_of_allocation(run.base),
-                        typed: (!bases_recorded).then_some(run.typed()),
+                        typed: (!trusts(run.base)).then_some(run.typed()),
                     },
                     bytes: ModuleBytes {
                         captured: 0,
@@ -895,32 +897,27 @@ impl MinidumpLoader<'_> {
         // **proven** — its own header declares it and a second witness agrees — so
         // an over-claiming or tampered entry hides nothing, and on a dump with no
         // memory-info list nothing is proven and nothing is skipped. Even a proven
-        // range does not hide a header sitting at a `MEM_IMAGE` allocation base of
-        // its own — where allocation bases are recorded at all — because two
-        // images cannot own the same bytes and both are then reported with a
-        // `PE0228`.
-        let allocation_bases: std::collections::HashSet<u64> = match &memory_info {
-            Some(rows) if bases_recorded => rows.iter().map(|row| row.allocation_base).collect(),
-            // No memory-info list, or allocation bases this dump does not record:
-            // the empty set, so **no** address is an allocation base. That is the
-            // conservative reading — it can only refuse to let a candidate claim
-            // an allocation of its own, never grant one.
-            _ => std::collections::HashSet::new(),
-        };
+        // range hides no header on a 64 KiB boundary — where every mapping begins
+        // — nor one at a `MEM_IMAGE` allocation base of its own where allocation
+        // bases are read, because two images cannot own the same bytes and both
+        // are then reported with a `PE0228`.
+        let allocation_bases: std::collections::HashSet<u64> =
+            trusted_rows.iter().map(|row| row.allocation_base).collect();
         let skip = SweepSkip::new(&set.modules, set.bases.clone(), allocation_bases);
         let candidates = header_sweep(&memory, &|address| skip.skips(address), checkpoint)?;
         checkpoint.check()?;
         // Two rules, because the two kinds of dump carry different evidence.
         //
-        // **With a memory-info list that records allocation bases** the rule is
-        // the hidden-module door's own (`memory_info_evidence`, wave 6 task 8
-        // review I3): a header outside every `MEM_IMAGE` image is a module of this
-        // process when its own allocation has a committed executable region — the
-        // manual-map shape, `VirtualAlloc` plus a copy — and is PE bytes in data
-        // memory when it does not. The memory manager is the authority here and
-        // the layout is recorded beside it, never against it.
+        // **With a memory-info list whose writer records allocation bases** the
+        // rule is the hidden-module door's own (`memory_info_evidence`, wave 6 task
+        // 8 review I3): a header outside every `MEM_IMAGE` image is a module of
+        // this process when its own allocation has a committed executable region —
+        // the manual-map shape, `VirtualAlloc` plus a copy — and is PE bytes in
+        // data memory when it does not. The memory manager is the authority here
+        // and the layout is recorded beside it, never against it. Only the rows
+        // whose allocation base is read take part.
         //
-        // **Without one, or with allocation bases the dump does not record**, no
+        // **Without one, or with a writer that does not record them**, no
         // candidate's own allocation is known, so the bytes are the only evidence
         // and the layout test decides. See this module's doc for what that test
         // was calibrated against.
@@ -934,10 +931,10 @@ impl MinidumpLoader<'_> {
         // for suppressing it (`ClaimIndex`).
         let claims = ClaimIndex::new(&set.modules);
         let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
-        let executable = memory_info
+        let executable = witness
             .as_ref()
-            .filter(|_| bases_recorded)
-            .map(|rows| executable_allocations(rows, &addresses));
+            .filter(|witness| witness.dump_records())
+            .map(|_| executable_allocations(&trusted_rows, &addresses));
         for (index, &(base, section_count, size_of_image)) in candidates.iter().enumerate() {
             if set.bases.contains(&base)
                 || (in_an_image.contains(base) && !allocation_bases.contains(&base))
@@ -1206,98 +1203,188 @@ impl MinidumpLoader<'_> {
     }
 }
 
-/// What this dump's `MINIDUMP_MEMORY_INFO.AllocationBase` can be trusted for
-/// (task MODSRC fix round 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AllocationWitness {
-    /// Every committed `MEM_IMAGE` row inside every header-proven image names that
-    /// image's base as its `AllocationBase`: the field is what the memory manager
-    /// said, and it is read as evidence.
-    Recorded {
-        /// The header-proven images that had a row to check.
-        images: usize,
-    },
-    /// Some image's rows name another `AllocationBase`: the writer did not record
-    /// allocation bases, and the field is read as evidence **nowhere** in the dump.
-    NotRecorded {
-        /// Images with at least one such row.
-        images: usize,
-        /// Such rows.
-        rows: usize,
-        /// Of those rows, the ones whose `AllocationBase` is their own
-        /// `BaseAddress` — the shape the owner's L2Reborn writer has.
-        own_base: usize,
-        /// The header-proven images that had a row to check.
-        checked: usize,
-    },
-    /// No header-proven image has a `MEM_IMAGE` row to check against, so whether
-    /// the field is recorded is not known — and an unchecked witness is not one.
-    Unverifiable,
+/// What this dump's `MINIDUMP_MEMORY_INFO.AllocationBase` can be trusted for,
+/// **image by image** (task MODSRC fix round 3; per image since the security
+/// review of `81442119`).
+///
+/// Each image whose header the dump holds is judged by its own committed
+/// `MEM_IMAGE` rows: every one naming the image's base means the field is
+/// recorded *for that image*; one naming another base means it is not, *for that
+/// image only*. The earlier per-dump verdict let one edited row turn the stronger
+/// witness off for every image of the dump. A row no judged image holds is
+/// trusted when [most](Self::dump_records) judged images record the field — what
+/// the writer does — and not otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AllocationWitness {
+    /// The header-proven images, `(base, SizeOfImage)`, sorted, one per base.
+    images: Vec<(u64, u64)>,
+    /// Per image that had a committed `MEM_IMAGE` row to check: whether every
+    /// such row names the image's base.
+    verdicts: std::collections::BTreeMap<u64, bool>,
+    /// Rows naming another base than their image's.
+    bad_rows: usize,
+    /// Of those rows, the ones whose `AllocationBase` is their own
+    /// `BaseAddress` — the shape the owner's L2Reborn writer has.
+    own_base: usize,
 }
 
-/// Check `AllocationBase` against the images whose headers the dump holds,
-/// `images` as `(base, SizeOfImage)`: each committed `MEM_IMAGE` row is held to
-/// the image with the greatest base at or below it whose `[base, base +
-/// SizeOfImage)` holds it, so an image's neighbour's rows are its neighbour's.
-/// `O((rows + images) log images)`: each row is looked up once.
-fn allocation_witness(rows: &[InfoRow], images: &[(u64, u64)]) -> AllocationWitness {
-    let mut sorted: Vec<(u64, u64)> = images.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup_by_key(|&mut (base, _)| base);
-    let mut checked = std::collections::HashSet::new();
-    let mut bad_images = std::collections::HashSet::new();
-    let mut bad_rows = 0usize;
-    let mut own_base = 0usize;
-    for row in rows {
-        step();
-        if row.kind != MEM_IMAGE || row.state != MEM_COMMIT {
-            continue;
-        }
-        let at = sorted.partition_point(|&(base, _)| base <= row.base);
-        let Some(&(base, size)) = at.checked_sub(1).and_then(|index| sorted.get(index)) else {
-            continue;
+/// How many images a `PE0232` lists by base before it counts the rest.
+const INCONSISTENT_IMAGES_LISTED: usize = 32;
+
+impl AllocationWitness {
+    /// Check `AllocationBase` against the images whose headers the dump holds,
+    /// `images` as `(base, SizeOfImage)`: each committed `MEM_IMAGE` row is held
+    /// to the image with the greatest base at or below it whose `[base, base +
+    /// SizeOfImage)` holds it, so an image's neighbour's rows are its neighbour's.
+    /// `O((rows + images) log images)`: each row is looked up once.
+    pub(super) fn of(rows: &[InfoRow], images: &[(u64, u64)]) -> Self {
+        let mut sorted: Vec<(u64, u64)> = images.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup_by_key(|&mut (base, _)| base);
+        let mut witness = AllocationWitness {
+            images: sorted,
+            verdicts: std::collections::BTreeMap::new(),
+            bad_rows: 0,
+            own_base: 0,
         };
-        if u128::from(row.base) >= u128::from(base) + u128::from(size) {
-            continue;
-        }
-        checked.insert(base);
-        if row.allocation_base != base {
-            bad_images.insert(base);
-            bad_rows += 1;
-            if row.allocation_base == row.base {
-                own_base += 1;
+        for row in rows {
+            step();
+            if row.kind != MEM_IMAGE || row.state != MEM_COMMIT {
+                continue;
+            }
+            let Some(base) = witness.holder(row.base) else {
+                continue;
+            };
+            let consistent = row.allocation_base == base;
+            let verdict = witness.verdicts.entry(base).or_insert(true);
+            *verdict &= consistent;
+            if !consistent {
+                witness.bad_rows += 1;
+                if row.allocation_base == row.base {
+                    witness.own_base += 1;
+                }
             }
         }
+        witness
     }
-    if !bad_images.is_empty() {
-        AllocationWitness::NotRecorded {
-            images: bad_images.len(),
-            rows: bad_rows,
-            own_base,
-            checked: checked.len(),
+
+    /// The base of the judged image whose `[base, base + SizeOfImage)` holds
+    /// `address` — the one with the greatest base at or below it.
+    fn holder(&self, address: u64) -> Option<u64> {
+        let at = self.images.partition_point(|&(base, _)| base <= address);
+        let &(base, size) = self.images.get(at.checked_sub(1)?)?;
+        (u128::from(address) < u128::from(base) + u128::from(size)).then_some(base)
+    }
+
+    /// Images whose rows all name their base.
+    pub(super) fn recorded(&self) -> usize {
+        self.verdicts.values().filter(|&&recorded| recorded).count()
+    }
+
+    /// Images with a row naming another base.
+    pub(super) fn unrecorded(&self) -> usize {
+        self.verdicts
+            .values()
+            .filter(|&&recorded| !recorded)
+            .count()
+    }
+
+    /// The writer records the field: **more** of the judged images record it
+    /// than do not. Nothing judged is not a writer that records it — an
+    /// unchecked witness is not one.
+    pub(super) fn dump_records(&self) -> bool {
+        self.recorded() > self.unrecorded()
+    }
+
+    /// `AllocationBase` is evidence for the image at `base`: its own verdict
+    /// where it was judged, the writer's where it was not.
+    pub(super) fn trusts(&self, base: u64) -> bool {
+        self.verdicts
+            .get(&base)
+            .copied()
+            .unwrap_or_else(|| self.dump_records())
+    }
+
+    /// `row`'s `AllocationBase` is evidence: the verdict of the judged image
+    /// holding it, or the writer's for a row no judged image holds.
+    pub(super) fn trusts_row(&self, row: &InfoRow) -> bool {
+        match self.holder(row.base) {
+            Some(base) => self.trusts(base),
+            None => self.dump_records(),
         }
-    } else if checked.is_empty() {
-        AllocationWitness::Unverifiable
-    } else {
-        AllocationWitness::Recorded {
-            images: checked.len(),
+    }
+
+    /// What this witness says about the dump, for its diagnostics: a `PE0231`
+    /// when the field is not evidence somewhere (once per dump), and a `PE0232`
+    /// when the dump records it for most images and not for some — which no
+    /// writer does. `consequence` is the caller's sentence for what it does
+    /// instead where the field is not read.
+    pub(super) fn refusals(&self, consequence: &str) -> Vec<Refusal> {
+        let (recorded, unrecorded) = (self.recorded(), self.unrecorded());
+        let checked = recorded + unrecorded;
+        let mut entries = Vec::new();
+        if checked == 0 {
+            entries.push(Refusal::degraded(
+                "MemoryInfoListStream",
+                format!(
+                    "the memory-info list's AllocationBase could not be checked: no image whose header this dump holds has a MEM_IMAGE row to check it against, so AllocationBase is not read as evidence anywhere in this dump. {consequence}"
+                ),
+                MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+            ));
+            return entries;
         }
+        if unrecorded == 0 {
+            return entries;
+        }
+        let reach = if self.dump_records() {
+            "for those images, and it is still read for the rest"
+        } else {
+            "for those images, nor for any row no such image holds, because most images do not record it either"
+        };
+        entries.push(Refusal::degraded(
+            "MemoryInfoListStream",
+            format!(
+                "the memory-info list does not record allocation bases for every image: in {unrecorded} of the {checked} images whose headers this dump holds, {} MEM_IMAGE rows name an AllocationBase other than the image's own base ({} of them their own BaseAddress), so AllocationBase is not read as evidence {reach}. {consequence}",
+                self.bad_rows, self.own_base
+            ),
+            MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+        ));
+        if self.dump_records() {
+            let listed: Vec<String> = self
+                .verdicts
+                .iter()
+                .filter(|&(_, &recorded)| !recorded)
+                .take(INCONSISTENT_IMAGES_LISTED)
+                .map(|(base, _)| format!("{base:#x}"))
+                .collect();
+            let more = unrecorded.saturating_sub(listed.len());
+            entries.push(Refusal::degraded(
+                "MemoryInfoListStream",
+                format!(
+                    "the memory-info list is inconsistent with itself: it records allocation bases for {recorded} of the {checked} images whose headers this dump holds and not for {unrecorded} ({}{}). A writer either records the field or does not, so one dump doing both is a sign that rows were edited rather than a writer's habit; AllocationBase is not read for those images",
+                    listed.join(", "),
+                    if more > 0 { format!(" and {more} more") } else { String::new() }
+                ),
+                MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
+            ));
+        }
+        entries
     }
 }
 
 /// One image the memory-info list's region types show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ImageRun {
+pub(super) struct ImageRun {
     /// Where the run starts: a known base, a captured PE header, or the first
     /// row of a run nothing else starts.
-    base: u64,
+    pub(super) base: u64,
     /// Bytes from `base` to the end of the last row it owns.
-    extent: u64,
+    pub(super) extent: u64,
     /// `SizeOfImage` of a PE header at `base`, when one is captured there.
-    header: Option<u64>,
+    pub(super) header: Option<u64>,
     /// `base` is an image the set already holds (listed, `Ldr`): this run is
     /// that image's typed witness rather than an image of its own.
-    known: bool,
+    pub(super) known: bool,
     /// The first address inside its header's range that is not it — see
     /// [`TypedRun::foreign`].
     foreign: Option<u64>,
@@ -1313,7 +1400,7 @@ impl ImageRun {
 }
 
 /// Group the committed memory-info rows into images by **headers and region
-/// types**, not by `AllocationBase` (fix round 3's ruling).
+/// types**, not by `AllocationBase` alone (fix round 3's ruling).
 ///
 /// An image starts at a row that begins at a `known` base (`base ->
 /// SizeOfImage of its header`, when captured), or at a captured PE header at a 64
@@ -1321,47 +1408,66 @@ impl ImageRun {
 /// a `MEM_IMAGE` row nothing else owns. With a header it owns every `MEM_IMAGE`
 /// row up to its `SizeOfImage`, **across gaps** (64 KiB section alignment leaves
 /// unlisted space between sections); past its `SizeOfImage`, the contiguous rows
-/// of its own allocation — named so where allocation bases are recorded, and
-/// otherwise those not beginning on a 64 KiB boundary, where no other allocation
-/// can begin; without a header, the rows contiguous with it. A committed row of
-/// another type inside a header's range, and another image starting inside it,
-/// end the ownership and are recorded as `foreign`: the rows after are a run of
-/// their own, so nothing a wrong `SizeOfImage` covers is hidden by it. Where `split_on_allocation_base` — the
-/// dump is shown to record allocation bases — a row must also name the run's
-/// allocation. Rows repeated at one base (the owner's writer lists some twice)
-/// count once; reserved and free rows are part of no image and foreign to none.
-/// `O(rows log rows)`.
-fn image_runs(
+/// of its own allocation — named so where the row's allocation base is
+/// `recorded`, and otherwise those not beginning on a 64 KiB boundary, where no
+/// other allocation can begin; without a header, the rows contiguous with it. A
+/// committed row of another type inside a header's range, and another image
+/// starting inside it, end the ownership and are recorded as `foreign`: the rows
+/// after are a run of their own, so nothing a wrong `SizeOfImage` covers is
+/// hidden by it. Where both the run's first row and a later row are `recorded`, a
+/// row naming another allocation also ends the ownership.
+///
+/// **A captured header on a 64 KiB boundary is never inside a row.** Every row is
+/// cut at each address of `granule_headers` (sorted) strictly inside it
+/// ([`cut_at_headers`]), so the piece from that header on begins there and starts
+/// an image of its own: no single row — edited, or written that way — can carry
+/// one image's ownership across another image's header, and the typed witness of
+/// the first then names it `foreign` rather than confirming a range over it (the
+/// security review of `81442119`).
+///
+/// Rows repeated at one base (the owner's writer lists some twice) count once;
+/// reserved and free rows are part of no image and foreign to none.
+/// `O((rows + headers) log rows)`.
+pub(super) fn image_runs(
     rows: &[InfoRow],
     known: &std::collections::HashMap<u64, Option<u64>>,
     header_size_at: impl Fn(u64) -> Option<u64>,
-    split_on_allocation_base: bool,
+    granule_headers: &[u64],
+    recorded: impl Fn(&InfoRow) -> bool,
 ) -> Vec<ImageRun> {
-    let mut sorted: Vec<&InfoRow> = rows
+    let mut sorted: Vec<InfoRow> = rows
         .iter()
         .filter(|row| row.state == MEM_COMMIT && row.end().is_some())
+        .copied()
         .collect();
     sorted.sort_unstable_by(|a, b| a.base.cmp(&b.base).then(b.size.cmp(&a.size)));
     sorted.dedup_by_key(|row| row.base);
+    let pieces = cut_at_headers(sorted, granule_headers);
     let starts_an_image = |base: u64| -> bool {
         known.contains_key(&base)
             || (base.is_multiple_of(GRANULE) && header_size_at(base).is_some())
     };
     let mut runs: Vec<ImageRun> = Vec::new();
-    // The run being built, its header's end (when it has one), and its allocation.
-    let mut current: Option<(ImageRun, Option<u128>, u64)> = None;
-    for row in sorted {
+    // The run being built, its header's end (when it has one), and its
+    // allocation (when its first row's is recorded).
+    let mut current: Option<(ImageRun, Option<u128>, Option<u64>)> = None;
+    for row in &pieces {
         step();
         let Some(end) = row.end() else {
             continue;
         };
         let image = row.kind == MEM_IMAGE;
+        let row_allocation = recorded(row).then_some(row.allocation_base);
         let mut owned = false;
         let mut close = false;
         if let Some((run, limit, allocation)) = current.as_mut() {
             let run_end = u128::from(run.base) + u128::from(run.extent);
             let at = u128::from(row.base);
             let inside_limit = limit.is_some_and(|limit| at < limit);
+            // Both allocations recorded: whether this row is the run's.
+            let same_allocation = allocation
+                .zip(row_allocation)
+                .map(|(run_allocation, row_allocation)| run_allocation == row_allocation);
             if inside_limit || at == run_end {
                 if !image {
                     // A committed row of another type inside the image's range:
@@ -1371,16 +1477,14 @@ fn image_runs(
                         run.foreign.get_or_insert(row.base);
                         close = true;
                     }
-                } else if starts_an_image(row.base)
-                    || (split_on_allocation_base && row.allocation_base != *allocation)
-                {
+                } else if starts_an_image(row.base) || same_allocation == Some(false) {
                     // Another image begins inside this one's range.
                     if inside_limit {
                         run.foreign.get_or_insert(row.base);
                     }
                 } else if limit.is_some()
                     && !inside_limit
-                    && !split_on_allocation_base
+                    && same_allocation.is_none()
                     && row.base.is_multiple_of(GRANULE)
                 {
                     // Past the header's end, at an allocation boundary, with no
@@ -1421,13 +1525,56 @@ fn image_runs(
                 foreign: None,
             },
             limit,
-            row.allocation_base,
+            row_allocation,
         ));
     }
     if let Some((run, _, _)) = current {
         runs.push(run);
     }
     runs
+}
+
+/// `rows` (sorted by base, one per base) cut at every address of `headers`
+/// (sorted) strictly inside one: the piece from a header on begins at it, so it
+/// starts an image of its own in [`image_runs`]. Each header is cut once, in the
+/// first row that holds it — an overlapping row after it is left whole, because
+/// the piece the first row gave begins at the header all the same, and the run
+/// the overlapping row extends then names it `foreign` or reaches past its claim.
+/// Answered sorted by base, one per base (the larger at a shared base), as
+/// `rows` were. `O((rows + headers) log rows)`.
+fn cut_at_headers(rows: Vec<InfoRow>, headers: &[u64]) -> Vec<InfoRow> {
+    let mut pieces = Vec::new();
+    let mut next = 0usize;
+    for row in rows {
+        step();
+        // Every row here has an end that fits (the caller filtered on it).
+        let Some(end) = row.end() else {
+            continue;
+        };
+        let mut piece = row;
+        while headers
+            .get(next)
+            .is_some_and(|&header| header <= piece.base)
+        {
+            step();
+            next += 1;
+        }
+        while let Some(&header) = headers.get(next)
+            && header < end
+        {
+            step();
+            let mut first = piece;
+            first.size = header - piece.base;
+            pieces.push(first);
+            piece.base = header;
+            piece.size = end - header;
+            next += 1;
+        }
+        pieces.push(piece);
+    }
+    pieces.sort_unstable_by(|a, b| a.base.cmp(&b.base).then(b.size.cmp(&a.size)));
+    pieces.dedup_by_key(|row| row.base);
+    pieces
 }
 
 /// The extents of the images whose extent is **proven** — the only ranges the
@@ -1449,7 +1596,20 @@ fn proven_spans(modules: &[SetModule]) -> Spans {
 
 /// The header sweep's skip rule, as one value, so the rule tested is the rule
 /// that runs: an address the set already holds as a base, or one inside a
-/// **proven** extent that is not an allocation base of its own.
+/// **proven** extent that is neither on a 64 KiB boundary nor an allocation base
+/// of its own.
+///
+/// **Why 64 KiB** (ruling 2 of the security review of `81442119`): it is the
+/// allocation granularity. `VirtualAlloc` and the memory manager's mapping of an
+/// image section both begin on it, so a header there may begin an image of its
+/// own however the range around it was proven — a proof can be forged out of one
+/// dump's own bytes — and it is a candidate, reported with the overlap named
+/// (`PE0228`) rather than absorbed. No mapping begins anywhere else, so a header
+/// between boundaries inside a proven image is that image's bytes (a PE carried
+/// in a resource), which is what the suppression exists for. **What stays
+/// undecidable:** a header on a boundary inside a proven image may still be PE
+/// bytes that image carries at a 64 KiB-aligned offset; this dump cannot say
+/// which, and it is reported rather than suppressed.
 struct SweepSkip {
     bases: std::collections::HashSet<u64>,
     proven: Spans,
@@ -1471,7 +1631,9 @@ impl SweepSkip {
 
     fn skips(&self, address: u64) -> bool {
         self.bases.contains(&address)
-            || (self.proven.contains(address) && !self.allocation_bases.contains(&address))
+            || (self.proven.contains(address)
+                && !address.is_multiple_of(GRANULE)
+                && !self.allocation_bases.contains(&address))
     }
 }
 
@@ -1629,10 +1791,33 @@ fn named(text: &str, source: ModuleNameSource) -> Option<ModuleName> {
 
 /// `SizeOfImage` of the module mapped at `base`, when its header page is
 /// captured and is a PE header.
-fn size_of_image_at(memory: &MinidumpMemory<'_>, base: u64) -> Option<u64> {
+pub(super) fn size_of_image_at(memory: &MinidumpMemory<'_>, base: u64) -> Option<u64> {
     let mut page = [0u8; PAGE as usize];
     memory.read(base, &mut page).ok()?;
     pe_header_at(&page).map(|(_, size)| u64::from(size))
+}
+
+/// Every captured PE header on a 64 KiB boundary that is not at one of `bases`,
+/// sorted — the addresses no memory-info row may carry an image's ownership
+/// across ([`image_runs`]). The allocation granularity is the discriminator:
+/// `VirtualAlloc` and a section mapping both begin on it, so a header there may
+/// begin an image of its own, and one anywhere else cannot begin a mapping.
+/// [`header_sweep`]'s walk at that stride: one page read per 64 KiB captured, and
+/// refused past [`MAX_HIDDEN_MODULE_CANDIDATES`] like the sweep itself.
+pub(super) fn granule_headers(
+    memory: &MinidumpMemory<'_>,
+    bases: &std::collections::HashSet<u64>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<u64>> {
+    Ok(header_sweep_every(
+        memory,
+        &|address| bases.contains(&address),
+        checkpoint,
+        GRANULE,
+    )?
+    .into_iter()
+    .map(|(address, _, _)| address)
+    .collect())
 }
 
 /// [`HeaderLayout`] of the header at `base`, read out of its own page.

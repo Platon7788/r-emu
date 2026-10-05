@@ -79,7 +79,10 @@ mod oracle {
     use std::sync::OnceLock;
 
     use rdex::minidump_loader::MinidumpLoader;
-    use rdex::{HeaderLayout, ModuleNameSource, ModuleProvenance, ModuleSet, PeImage, SetModule};
+    use rdex::{
+        HeaderLayout, HiddenEvidence, HiddenModule, ModuleNameSource, ModuleProvenance, ModuleSet,
+        PeImage, SetModule,
+    };
 
     use super::dump_fixture::{
         self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY, MINIDUMP_WITH_FULL_MEMORY_INFO,
@@ -159,6 +162,18 @@ mod oracle {
         /// The full dump with every `MINIDUMP_MEMORY_INFO.AllocationBase` set to
         /// its own `BaseAddress` — the shape the owner's L2Reborn writer records.
         per_region_allocation: PathBuf,
+        /// The full dump with **one** `MEM_IMAGE` row's `AllocationBase` set to its
+        /// own `BaseAddress`: a row of the test binary's own image
+        /// (`over_claiming_base`).
+        one_forged_row: PathBuf,
+        /// `per-region-allocation.dmp` with the test binary's own image made to
+        /// swallow `adjacent_base`, a manual map placed right after it: its
+        /// module-list `SizeOfImage` and its mapped header's both raised over the
+        /// map, its last `MEM_IMAGE` row stretched over the map, and every
+        /// committed row in between and of the map freed — every row `MEM_IMAGE`
+        /// and contiguous, so only the map's own header says it is there.
+        typed_overclaim: PathBuf,
+        adjacent_base: u64,
     }
 
     /// `size` bytes of committed memory at `protection`, fresh and never freed.
@@ -209,6 +224,9 @@ mod oracle {
         // SAFETY: a host call with a null name — the process image's base.
         let own_base = unsafe { host::GetModuleHandleW(std::ptr::null()) } as u64;
         let (swallowed_base, over_claiming_size) = place_above(own_base, &mapped);
+        // And one right after the binary's own image, before any dump is written.
+        let adjacent_base = place_adjacent(own_base + own_size(own_base), &mapped);
+        let adjacent_end = adjacent_base + (mapped.len() as u64).next_multiple_of(0x1000);
 
         let full = directory.join("full.dmp");
         write_dump(&full, DUMP_TYPE, Vec::new());
@@ -232,6 +250,19 @@ mod oracle {
         raise_mapped_size_of_image(&no_info_over_claimed, own_base, over_claiming_size);
         let per_region_allocation = directory.join("per-region-allocation.dmp");
         allocation_base_per_region(&full, &per_region_allocation);
+        let one_forged_row = directory.join("one-forged-row.dmp");
+        forge_one_row(&full, &one_forged_row, own_base);
+        let typed_overclaim = directory.join("typed-overclaim.dmp");
+        swallow_with_one_row(
+            &per_region_allocation,
+            &typed_overclaim,
+            own_base,
+            own_base + own_size(own_base),
+            adjacent_end,
+        );
+        let raised = u32::try_from(adjacent_end - own_base).expect("a few MiB fit in a u32");
+        raise_size_of_image(&typed_overclaim, &typed_overclaim, own_base, raised);
+        raise_mapped_size_of_image(&typed_overclaim, own_base, raised);
 
         Fixture {
             full,
@@ -249,7 +280,151 @@ mod oracle {
             swallowed_base,
             no_info_over_claimed,
             per_region_allocation,
+            one_forged_row,
+            typed_overclaim,
+            adjacent_base,
         }
+    }
+
+    /// `SizeOfImage` of the module this process's loader reports at `base`.
+    fn own_size(base: u64) -> u64 {
+        host_modules()
+            .into_iter()
+            .find(|&(at, _)| at == base)
+            .map(|(_, size)| size)
+            .expect("the process image is a module of the process")
+    }
+
+    /// `bytes` copied into executable memory at the first free 64 KiB boundary at
+    /// or after `end`; its base.
+    fn place_adjacent(end: u64, bytes: &[u8]) -> u64 {
+        let first = end.next_multiple_of(0x1_0000);
+        for step in 0..256u64 {
+            let wanted = first + step * 0x1_0000;
+            // SAFETY: a reservation at a chosen address; null means that address
+            // is taken, and the next attempt asks for another.
+            let pointer = unsafe {
+                host::VirtualAlloc(
+                    wanted as *mut c_void,
+                    bytes.len().max(0x1000),
+                    host::MEM_COMMIT_RESERVE,
+                    host::PAGE_EXECUTE_READWRITE,
+                )
+            } as *mut u8;
+            if pointer.is_null() {
+                continue;
+            }
+            // SAFETY: a fresh allocation of at least `bytes.len()` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
+            return pointer as u64;
+        }
+        panic!("no free allocation within 16 MiB after {end:#x}");
+    }
+
+    /// `MINIDUMP_MEMORY_INFO` field offsets: `BaseAddress`, `AllocationBase`,
+    /// `RegionSize`, `State`, `Type`.
+    const ROW_BASE: usize = 0;
+    const ROW_ALLOCATION: usize = 8;
+    const ROW_SIZE: usize = 24;
+    const ROW_STATE: usize = 32;
+    const ROW_TYPE: usize = 40;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_FREE: u32 = 0x1_0000;
+    const MEM_IMAGE: u32 = 0x100_0000;
+
+    /// Copy the dump at `from` to `to`, calling `edit` on every
+    /// `MINIDUMP_MEMORY_INFO` entry's bytes in list order (the stream's layout is
+    /// in [`allocation_base_per_region`]).
+    fn edit_memory_info(
+        from: &std::path::Path,
+        to: &std::path::Path,
+        mut edit: impl FnMut(&mut [u8]),
+    ) {
+        const MEMORY_INFO_LIST_STREAM: u32 = 16;
+        let mut bytes = std::fs::read(from).expect("the dump to edit");
+        let word = |bytes: &[u8], at: usize| -> u32 {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+        };
+        let streams = word(&bytes, 8) as usize;
+        let directory = word(&bytes, 12) as usize;
+        let list = (0..streams)
+            .map(|index| directory + index * 12)
+            .find(|&at| word(&bytes, at) == MEMORY_INFO_LIST_STREAM)
+            .map(|at| word(&bytes, at + 8) as usize)
+            .expect("the full dump has a MemoryInfoListStream");
+        let header = word(&bytes, list) as usize;
+        let entry = word(&bytes, list + 4) as usize;
+        let count = u64::from_le_bytes(bytes[list + 8..list + 16].try_into().expect("eight bytes"));
+        for index in 0..count as usize {
+            let at = list + header + index * entry;
+            edit(&mut bytes[at..at + entry]);
+        }
+        std::fs::write(to, &bytes).expect("the edited dump");
+    }
+
+    fn field64(row: &[u8], at: usize) -> u64 {
+        u64::from_le_bytes(row[at..at + 8].try_into().expect("eight bytes"))
+    }
+
+    fn field32(row: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(row[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    /// Copy the dump at `from` to `to` with **one** edit: the first committed
+    /// `MEM_IMAGE` row of the image at `image` that does not begin it gets its own
+    /// `BaseAddress` as its `AllocationBase`.
+    fn forge_one_row(from: &std::path::Path, to: &std::path::Path, image: u64) {
+        let mut forged = 0;
+        edit_memory_info(from, to, |row| {
+            if forged == 0
+                && field64(row, ROW_ALLOCATION) == image
+                && field64(row, ROW_BASE) != image
+                && field32(row, ROW_STATE) == MEM_COMMIT
+                && field32(row, ROW_TYPE) == MEM_IMAGE
+            {
+                let base = row[ROW_BASE..ROW_BASE + 8].to_vec();
+                row[ROW_ALLOCATION..ROW_ALLOCATION + 8].copy_from_slice(&base);
+                forged += 1;
+            }
+        });
+        assert_eq!(forged, 1, "one row of the image at {image:#x} was edited");
+    }
+
+    /// Copy the dump at `from` to `to` with the image at `[image, image_end)` made
+    /// to own `[image_end, until)` by its rows: the `MEM_IMAGE` row holding
+    /// `image_end - 1` stretched to end at `until`, and every committed row that
+    /// begins at or after `image_end` and before `until` freed.
+    fn swallow_with_one_row(
+        from: &std::path::Path,
+        to: &std::path::Path,
+        image: u64,
+        image_end: u64,
+        until: u64,
+    ) {
+        let mut stretched = None;
+        let mut freed = 0;
+        edit_memory_info(from, to, |row| {
+            let base = field64(row, ROW_BASE);
+            let end = base + field64(row, ROW_SIZE);
+            if field32(row, ROW_STATE) != MEM_COMMIT {
+                return;
+            }
+            if stretched.is_none()
+                && base >= image
+                && base < image_end
+                && end >= image_end
+                && field32(row, ROW_TYPE) == MEM_IMAGE
+            {
+                row[ROW_SIZE..ROW_SIZE + 8].copy_from_slice(&(until - base).to_le_bytes());
+                stretched = Some(base);
+            } else if base >= image_end && base < until {
+                row[ROW_STATE..ROW_STATE + 4].copy_from_slice(&MEM_FREE.to_le_bytes());
+                row[ROW_TYPE..ROW_TYPE + 4].copy_from_slice(&0u32.to_le_bytes());
+                freed += 1;
+            }
+        });
+        assert!(stretched.is_some(), "the image's last row was stretched");
+        assert!(freed > 0, "the map's own rows were freed");
     }
 
     /// Copy the dump at `from` to `to` with every `MINIDUMP_MEMORY_INFO`'s
@@ -1154,6 +1329,239 @@ mod oracle {
                 "the undecided header at {base:#x} is named"
             );
         }
+    }
+
+    /// `hidden_modules` on `per-region-allocation.dmp`: grouping by
+    /// `AllocationBase` would make every section of every module an image no
+    /// list shows. The door reads the same per-image witness as the set: it says
+    /// `PE0231` once, stands its header sweep down (its executable-allocation
+    /// rule reads `AllocationBase`), groups `MEM_IMAGE` rows by headers and
+    /// region types, and fabricates nothing — its findings are the honest dump's
+    /// less the header sweep's. The strict door refuses with that `PE0231`.
+    #[test]
+    fn the_hidden_module_door_fabricates_no_image_from_unrecorded_allocation_bases() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let hidden = |path: &PathBuf| {
+            MinidumpLoader::load(path)
+                .expect("the dump loads")
+                .hidden_modules_with_diagnostics()
+                .expect("the lenient door answers")
+        };
+        let (honest, honest_diagnostics) = hidden(&fixture.full);
+        let (found, diagnostics) = hidden(&fixture.per_region_allocation);
+
+        assert_eq!(
+            diagnostics.by_code("PE0231").len(),
+            1,
+            "named once per dump"
+        );
+        assert!(
+            diagnostics.by_code("PE0232").is_empty(),
+            "a consistent writer"
+        );
+        assert!(honest_diagnostics.by_code("PE0231").is_empty());
+        assert!(
+            found.iter().all(|module| !matches!(
+                module.evidence,
+                HiddenEvidence::ImageRegionNotInList { .. }
+            )),
+            "no MEM_IMAGE image is made out of a module's sections: {found:x?}"
+        );
+        let without_sweep: Vec<&HiddenModule> = honest
+            .iter()
+            .filter(|module| {
+                !matches!(
+                    module.evidence,
+                    HiddenEvidence::PeHeaderInRegionNotInList { .. }
+                )
+            })
+            .collect();
+        assert_eq!(
+            found.iter().collect::<Vec<_>>(),
+            without_sweep,
+            "the Ldr evidences are the honest dump's, and nothing is added"
+        );
+        assert!(
+            honest.len() > without_sweep.len(),
+            "the honest dump's sweep finds this process's manual maps"
+        );
+        let error = MinidumpLoader::load(&fixture.per_region_allocation)
+            .expect("the dump loads")
+            .hidden_modules()
+            .expect_err("the strict door refuses a sweep it did not run");
+        assert!(
+            format!("{error:#}").contains("does not record allocation bases"),
+            "{error:#}"
+        );
+    }
+
+    /// The security review of `81442119`, finding 1, on a real dump: **one**
+    /// `MEM_IMAGE` row of the test binary's own image names another
+    /// `AllocationBase`. Only that image is downgraded — to its typed run, which
+    /// still proves it — every other listed module keeps the allocation witness,
+    /// and the dump's inconsistency with itself is named once (`PE0232`) with the
+    /// image listed. The hidden-module door judges the same way and finds what it
+    /// finds on the honest dump.
+    #[test]
+    fn one_forged_row_downgrades_only_its_own_image() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let honest = set_of(&fixture.full);
+        let set = set_of(&fixture.one_forged_row);
+        let own = format!("{:#x}", fixture.over_claiming_base);
+
+        assert_eq!(set.diagnostics.by_code("PE0231").len(), 1);
+        let inconsistent = set.diagnostics.by_code("PE0232");
+        assert_eq!(inconsistent.len(), 1, "the anomaly is named once");
+        assert!(
+            inconsistent[0]
+                .message
+                .contains(&format!("and not for 1 ({own})")),
+            "it lists the edited image: {}",
+            inconsistent[0].message
+        );
+        assert!(set.unconsulted_sources().contains(&"PE0232"));
+
+        for module in set
+            .modules
+            .iter()
+            .filter(|module| module.provenance == ModuleProvenance::Listed)
+        {
+            let twin = honest
+                .modules
+                .iter()
+                .find(|other| other.base == module.base && other.provenance == module.provenance)
+                .expect("the same module list");
+            if module.base == fixture.over_claiming_base {
+                assert_eq!(
+                    module.extent.allocation, None,
+                    "the edited image's allocation is not read"
+                );
+                assert!(
+                    module.extent.typed.is_some(),
+                    "its typed run is read instead"
+                );
+                assert!(
+                    module.extent.is_proven(),
+                    "and proves it: {:?}",
+                    module.extent
+                );
+            } else {
+                assert_eq!(
+                    module.extent, twin.extent,
+                    "the module at {:#x} keeps the allocation witness",
+                    module.base
+                );
+            }
+        }
+        let bases = |set: &ModuleSet| -> Vec<(u64, u64)> {
+            set.modules
+                .iter()
+                .map(|module| (module.base, module.size))
+                .collect()
+        };
+        assert_eq!(
+            bases(&set),
+            bases(&honest),
+            "nothing added and nothing lost"
+        );
+
+        let loader = MinidumpLoader::load(&fixture.one_forged_row).expect("the dump loads");
+        let (found, diagnostics) = loader
+            .hidden_modules_with_diagnostics()
+            .expect("the lenient door answers");
+        let (honest_found, _) = MinidumpLoader::load(&fixture.full)
+            .expect("the dump loads")
+            .hidden_modules_with_diagnostics()
+            .expect("the lenient door answers");
+        assert_eq!(
+            found, honest_found,
+            "the forged row costs the hidden door nothing"
+        );
+        assert_eq!(diagnostics.by_code("PE0231").len(), 1);
+        assert_eq!(diagnostics.by_code("PE0232").len(), 1);
+        assert!(
+            loader.hidden_modules().is_err(),
+            "and the strict door says so"
+        );
+    }
+
+    /// The security review of `81442119`, finding 2, on a real dump: allocation
+    /// bases unrecorded everywhere, the test binary's own image's module-list
+    /// `SizeOfImage` **and** mapped header raised over a manual map placed right
+    /// after it, and one `MEM_IMAGE` row stretched from the image over the map
+    /// with every row between freed — so the typed run, uncut, would confirm the
+    /// raised claim and the sweep would skip the map's header inside it. The map's
+    /// header is on a 64 KiB boundary: it cuts the row, it is an image of the set,
+    /// the raised claim is contradicted (`PE0227`) and the overlap is named
+    /// (`PE0228`).
+    #[test]
+    fn a_typed_run_never_confirms_a_claim_across_another_images_header() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let set = set_of(&fixture.typed_overclaim);
+        assert_eq!(set.diagnostics.by_code("PE0231").len(), 1);
+        assert!(set.diagnostics.by_code("PE0232").is_empty());
+
+        let injected = at_base(&set, fixture.adjacent_base).unwrap_or_else(|| {
+            panic!(
+                "the map at {:#x} after the image at {:#x} must be in the set; it said {:?}",
+                fixture.adjacent_base,
+                fixture.over_claiming_base,
+                set.diagnostics
+                    .iter()
+                    .map(|entry| entry.code)
+                    .collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            matches!(
+                injected.provenance,
+                ModuleProvenance::MappedImageRegion { .. } | ModuleProvenance::HeaderSweep { .. }
+            ),
+            "{:?}",
+            injected.provenance
+        );
+        let claiming = set
+            .all_at_base(fixture.over_claiming_base)
+            .iter()
+            .find(|module| module.provenance == ModuleProvenance::Listed)
+            .expect("the raised module-list entry is in the set");
+        assert_eq!(
+            claiming.extent.header,
+            Some(claiming.extent.claimed),
+            "both raised"
+        );
+        assert_eq!(claiming.extent.allocation, None);
+        assert_eq!(
+            claiming.extent.typed.and_then(|typed| typed.foreign),
+            Some(fixture.adjacent_base),
+            "the typed run names the map's header as not this image"
+        );
+        assert!(!claiming.extent.is_proven() && claiming.extent.is_contradicted());
+        assert!(
+            set.diagnostics
+                .by_code("PE0227")
+                .iter()
+                .any(|entry| entry.subject == format!("{:#x}", fixture.over_claiming_base)),
+            "the raised claim is named contradicted"
+        );
+        assert!(
+            set.diagnostics.by_code("PE0228").iter().any(|entry| entry
+                .message
+                .contains(&format!("{:#x}", fixture.over_claiming_base))
+                && entry
+                    .message
+                    .contains(&format!("{:#x}", fixture.adjacent_base))),
+            "the overlap names both images"
+        );
     }
 
     // =======================================================================

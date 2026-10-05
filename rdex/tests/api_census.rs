@@ -1411,6 +1411,10 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // 35):** `RDEX_REQUIRE_HEAP_ORACLE` (a `const` in
     // `heap_host_oracle.rs`), the gate of the dump heap walker held to a
     // witness process's own `HeapWalk`, x64 and WOW64 x86, block for block.
+    // **Thirty-seven since task MODSRC (2026-10-05, measured 37 on its tree over
+    // 36):** `RDEX_REQUIRE_MODULE_SET_ORACLE` (a `const` in
+    // `module_set_host_oracle.rs`), the gate of the authoritative module set held
+    // to this process's own loader and to byte-edited dumps of it.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1427,8 +1431,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        36,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 36. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        37,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 37. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")
