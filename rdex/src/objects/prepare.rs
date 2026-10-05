@@ -17,7 +17,7 @@ use super::{
 };
 use crate::cancel::{Cancelled, Checkpoint};
 use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, CENSUS_CODE_NOT_CAPTURED, Refusal};
-use crate::limits::MAX_DESTRUCTOR_FUNCTIONS;
+use crate::limits::{MAX_DESTRUCTOR_FUNCTIONS, MAX_SEED_STEPS};
 use crate::rtti::{TypeInfo, VTableKind};
 
 const EXECUTE: u32 = 0x2000_0000;
@@ -217,11 +217,8 @@ pub(crate) fn prepare_under(
     prepared.destructor_classes = walked.of;
     prepared.deleting = walked.deleting;
     prepared.seeded_classes = walked.seeded;
-    // `VptrStore::destructor` is left as found (false): nothing the census
-    // decides reads it — a frame is a destructor through
-    // `Prepared::destructor_for` — and deciding it spent the preparation's
-    // budget and could raise a `PE0194` that cut every lifecycle short (task
-    // K2 fix round G3, M4).
+    prepared.vector_deleting_classes = walked.vector;
+    prepared.seed_steps = walked.seed_steps;
     prepared.refusals = refusals;
     Ok(prepared)
 }
@@ -548,7 +545,16 @@ pub(super) struct Walked {
     /// The classes (by key) with a seed, ascending: those whose destructors
     /// the walk looked for ([`Prepared::seeded_classes`]).
     pub(super) seeded: Vec<u64>,
+    /// The classes (by key) with a vector deleting destructor, ascending
+    /// ([`Prepared::vector_deleting_classes`]).
+    pub(super) vector: Vec<u64>,
+    /// The steps the seed search spent of [`MAX_SEED_STEPS`].
+    pub(super) seed_steps: u64,
 }
+
+/// The subject of the seed search's own `PE0194`: the census does not read
+/// it as preparation cut short (fix round G4, M-4).
+pub(super) const SEED_SEARCH: &str = "deleting-destructor search";
 
 /// The destructors, class by class (task K2, ruling R2).
 ///
@@ -600,8 +606,17 @@ fn destructors(
     let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
     // Seeds, by class: every slot of every vftable, slot 0 read whole, a
     // later slot only past the cheap look, each vftable up to its first seed.
+    //
+    // The search spends a budget of its own ([`MAX_SEED_STEPS`], fix round
+    // G4, M-4): on the walk's, a large module's slots could reach the
+    // ceiling that cuts every lifecycle short. Past its own, the classes it
+    // did not reach have no seed, and their objects' lifecycles are unknown
+    // one by one.
+    let mut seed_budget = Budget::new(MAX_SEED_STEPS);
+    let mut seed_capped = false;
     let mut seeds: BTreeMap<u64, (u8, Vec<u64>)> = BTreeMap::new();
-    let mut deleting_of: BTreeMap<(u64, u8), bool> = BTreeMap::new();
+    let mut vector: Vec<u64> = Vec::new();
+    let mut deleting_of: BTreeMap<(u64, u8), (bool, bool)> = BTreeMap::new();
     let mut looked: BTreeMap<(u64, u8), bool> = BTreeMap::new();
     let mut stride = checkpoint.stride(256);
     let mut capped = None;
@@ -614,8 +629,8 @@ fn destructors(
             if slot == 0 {
                 continue;
             }
-            if !budget.take(THUNK_HOPS as u64) {
-                capped = Some(flow_steps_message("preparation"));
+            if !seed_budget.take(THUNK_HOPS as u64) {
+                seed_capped = true;
                 break 'tables;
             }
             let entry = through_thunks(slot, width, code);
@@ -626,8 +641,8 @@ fn destructors(
                 let worth = match looked.get(&(entry, width)) {
                     Some(&w) => w,
                     None => {
-                        let Some(w) = maybe_deleting(entry, width, code, budget) else {
-                            capped = Some(flow_steps_message("preparation"));
+                        let Some(w) = maybe_deleting(entry, width, code, &mut seed_budget) else {
+                            seed_capped = true;
                             break 'tables;
                         };
                         looked.insert((entry, width), w);
@@ -638,32 +653,51 @@ fn destructors(
                     continue;
                 }
             }
-            let deleting = match deleting_of.get(&(entry, width)) {
+            let (deleting, is_vector) = match deleting_of.get(&(entry, width)) {
                 Some(&d) => d,
                 None => {
-                    let Some(facts) =
-                        super::dataflow::facts_of(entry, width, code, prepared, budget)
-                    else {
-                        capped = Some(flow_steps_message("preparation"));
+                    let Some(facts) = super::dataflow::facts_of(
+                        entry,
+                        width,
+                        code,
+                        prepared,
+                        &mut seed_budget,
+                        &[],
+                    ) else {
+                        seed_capped = true;
                         break 'tables;
                     };
-                    deleting_of.insert((entry, width), facts.deleting);
-                    facts.deleting
+                    deleting_of.insert((entry, width), (facts.deleting, facts.vector));
+                    (facts.deleting, facts.vector)
                 }
             };
+            // Every slot of the shape seeds: the search goes on past the
+            // first (fix round G4, M-3 — an earlier `f(int flags)` testing
+            // its low bit used to stop it before the real one).
             if deleting {
                 let e = seeds.entry(table.class).or_insert((width, Vec::new()));
                 e.1.push(entry);
-                // A vftable has one deleting destructor.
-                break;
+                if is_vector {
+                    vector.push(table.class);
+                }
             }
         }
     }
     let deleting: Vec<u64> = deleting_of
         .iter()
-        .filter(|&(_, &d)| d)
+        .filter(|&(_, &(d, _))| d)
         .map(|(&(a, _), _)| a)
         .collect();
+    vector.sort_unstable();
+    vector.dedup();
+    if seed_capped {
+        refusals.push(refused(
+            CENSUS_ANALYSIS_CAPPED,
+            SEED_SEARCH,
+            format!("the search for deleting destructors spent its {MAX_SEED_STEPS} code-analysis steps: a class it did not reach has no seed, and an object of it a thread holds is object.lifecycle.unknown"),
+        ));
+    }
+    let seed_steps = MAX_SEED_STEPS - seed_budget.left();
     let seeded: Vec<u64> = seeds.keys().copied().collect();
     let mut of: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut calls: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -805,6 +839,8 @@ fn destructors(
         of,
         deleting,
         seeded,
+        vector,
+        seed_steps,
     })
 }
 
@@ -884,6 +920,37 @@ pub(crate) fn boundary_spans(modules: &[(u64, u64)], code: &dyn MemoryTrait) -> 
     out.sort_by_key(|s| (s.start, s.end));
     out.dedup();
     out
+}
+
+/// `boundaries` less every span that overlaps one of `analysed` (any
+/// section, executable or not): an analysed module's sections win over a
+/// boundary module's (task K2 fix round G4, I-2). `O((b + a) log a)`.
+pub(crate) fn drop_overlapping(
+    boundaries: Vec<ImageSpan>,
+    analysed: &[ImageSpan],
+) -> Vec<ImageSpan> {
+    let mut merged: Vec<(u64, u64)> = analysed
+        .iter()
+        .filter(|s| s.start < s.end)
+        .map(|s| (s.start, s.end))
+        .collect();
+    merged.sort_unstable();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in merged {
+        match ranges.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    boundaries
+        .into_iter()
+        .filter(|b| {
+            // The first merged range ending past `b.start` is the only one
+            // that can overlap it from the left.
+            let k = ranges.partition_point(|&(_, end)| end <= b.start);
+            !ranges.get(k).is_some_and(|&(start, _)| start < b.end)
+        })
+        .collect()
 }
 
 /// The heads of the stores `flow` reaches.
@@ -1181,9 +1248,8 @@ type Stores = (Vec<VptrStore>, Vec<(u64, u64)>);
 /// x86 `mov r32, head` and `mov dword [r32(+disp8)], head`.
 ///
 /// At most [`MAX_VPTR_STORES`] matches are kept; past them the scan stops
-/// and a `PE0194` in `refusals` says so. Each [`VptrStore::destructor`] is
-/// left `false`: the census decides destructors per frame
-/// ([`Prepared::destructor_for`]).
+/// and a `PE0194` in `refusals` says so. The census decides destructors per
+/// frame ([`Prepared::destructor_for`]).
 ///
 /// A section whose bytes neither the dump nor the module's file supplies is
 /// read up to the first page that is missing, and the scan of that section
@@ -1210,7 +1276,6 @@ fn find_stores(
         stores.push(VptrStore {
             at,
             head: prepared.heads[index].head,
-            destructor: false,
         });
     };
     let mut full = None;
@@ -1434,12 +1499,16 @@ mod tests {
         let mut jmp = vec![0xe9];
         jmp.extend(rel32(thunk + 5, deleting));
         put(thunk, &jmp);
-        // mov edi, edx; call dtor; test dil, 1; je +5; call delete; ret
-        put(deleting, &[0x89, 0xd7]);
-        put(deleting + 2, &call(deleting + 2, dtor));
-        put(deleting + 7, &[0x40, 0xf6, 0xc7, 0x01, 0x74, 0x05]);
-        put(deleting + 13, &call(deleting + 13, delete));
-        put(deleting + 18, &[0xc3]);
+        // mov rbx, rcx; mov edi, edx; call dtor; test dil, 1; je +8;
+        // mov rcx, rbx; call delete; ret
+        put(deleting, &[0x48, 0x89, 0xcb, 0x89, 0xd7]);
+        put(deleting + 5, &call(deleting + 5, dtor));
+        put(
+            deleting + 10,
+            &[0x40, 0xf6, 0xc7, 0x01, 0x74, 0x08, 0x48, 0x8b, 0xcb],
+        );
+        put(deleting + 19, &call(deleting + 19, delete));
+        put(deleting + 24, &[0xc3]);
         // dtor: store vt; call local_ctor; call base_dtor; ret
         put(dtor, &lea_store(dtor, vt));
         put(dtor + 10, &call(dtor + 10, local_ctor));
@@ -1699,6 +1768,32 @@ mod tests {
         );
     }
 
+    /// Fix round G4, M-3: an earlier slot `f(int flags)` that tests its
+    /// low bit and calls a function not handed `this` is not a deleting
+    /// destructor, and the search goes on to the real one in a later slot
+    /// (before, the first match seeded the walk and ended the search).
+    #[test]
+    fn an_earlier_flag_test_does_not_take_the_seeds_place() {
+        let mut w = walk_code();
+        let stealer = TEXT + 0x160;
+        // test dl,1; je +5; call delete; ret: `rcx` and `rdx` as they came.
+        let mut bytes = vec![0xf6, 0xc2, 0x01, 0x74, 0x05, 0xe8];
+        bytes.extend(rel32(stealer + 10, TEXT + 0x100));
+        bytes.push(0xc3);
+        w.memory.write(stealer, &bytes).unwrap();
+        let tables = vec![SlotTable {
+            class: w.vt,
+            width: 8,
+            slots: vec![stealer, w.thunk],
+        }];
+        let walked = walk_tables(&w, &tables);
+        assert_eq!(walked.deleting, vec![w.deleting]);
+        assert_eq!(
+            walked.of.keys().copied().collect::<Vec<_>>(),
+            vec![w.dtor, w.base_dtor]
+        );
+    }
+
     /// Ruling R2: a first slot that is an ordinary virtual function (no
     /// test of the flags argument) seeds nothing, though it calls the
     /// destructor.
@@ -1811,6 +1906,5 @@ mod tests {
             .map(|r| (r.code, r.subject.as_str()))
             .collect();
         assert_eq!(subjects, vec![(CENSUS_ANALYSIS_CAPPED, "vptr stores")]);
-        assert!(stores.iter().all(|s| !s.destructor));
     }
 }

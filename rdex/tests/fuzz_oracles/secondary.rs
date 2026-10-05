@@ -433,7 +433,7 @@ fn census_region(input: &[u8], heaps: &rdex::dump_heap::DumpHeaps) {
         for (i, head) in heads.iter().enumerate() {
             for k in 0..2 {
                 let at = CODE_BASE + offset(i * 2 + k);
-                stores.push(VptrStore::new(at, head.head, k == 1));
+                stores.push(VptrStore::new(at, head.head));
             }
             chain_heads.insert(head.class_key, vec![head.head]);
         }

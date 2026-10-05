@@ -151,11 +151,12 @@ fn main() {
             median(walks).as_secs_f64() * 1e3,
         );
         println!(
-            "  census: status {}, {} candidate words, {} unverified, {} objects, by location {by_location:?}, by state {by_state:?}, refusals {refusals:?}",
+            "  census: status {}, {} candidate words, {} unverified, {} objects, by location {by_location:?}, by state {by_state:?}, refusals {refusals:?}, deleting-destructor search {} steps",
             census.status.name(),
             census.candidates,
             census.unverified,
-            census.objects.len()
+            census.objects.len(),
+            census.seed_steps
         );
         match (before, after) {
             (Some((ws, peak0, _)), Some((_, peak, private))) => println!(

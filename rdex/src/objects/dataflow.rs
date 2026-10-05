@@ -41,7 +41,10 @@
 //! kept (the must-set), or what either holds (the may-set); code reached only
 //! by a backward branch starts knowing nothing and is **marked so** (fix
 //! round G3, C2): a call reached that way is not "stores nothing before", it
-//! is "not known". So is a call the flow never reaches (a `switch` case
+//! is "not known". So is every instruction from a loop head on — the target
+//! of a backward branch, whose back edge the address-order walk has not
+//! visited when it reaches the head (fix round G4, M-2: an `/O2` rotated loop
+//! entered forward kept its forward state). So is a call the flow never reaches (a `switch` case
 //! behind `jmp [table]`), and every call of a flow cut short or leaving
 //! through an indirect jump that is not a tail call ([`FnFacts::open`]).
 //! What this cannot follow it does not claim: an unproven store is no
@@ -107,10 +110,6 @@ pub(crate) struct CallFacts {
     /// head not here was stored by no recognised store of this function
     /// before the call.
     pub(crate) may: Vec<u64>,
-    /// The callee-saved registers (by their index in the context's
-    /// general-register order: `rax rcx rdx rbx rsp rbp rsi rdi r8..r15`)
-    /// that hold `this + k` at the call, with `k`.
-    pub(crate) this_regs: Vec<(u8, i64)>,
 }
 
 /// What [`facts_of`] reads from one function.
@@ -121,9 +120,16 @@ pub(crate) struct FnFacts {
     pub(crate) this_heads: Vec<u64>,
     /// Each call instruction the flow reaches, ascending.
     pub(crate) calls: Vec<CallFacts>,
-    /// It tests its flags argument's low bit, and a call follows the
-    /// branch on it: the deleting destructor's shape.
+    /// It tests its flags argument's low bit, and a call that receives its
+    /// `this` (`operator delete`, the destructor's body) follows the branch
+    /// on it: the deleting destructor's shape (fix round G4, M-3: a call of
+    /// anything used to do, so `virtual void f(int flags) { if (flags & 1)
+    /// g(); }` read as one).
     pub(crate) deleting: bool,
+    /// It also tests the flags argument's bit 1 (`flags & 2`): the vector
+    /// deleting destructor's array branch, which MSVC emits for a class
+    /// some `new[]` allocates (fix round G4, I-3).
+    pub(crate) vector: bool,
     /// The flow was cut short ([`Flow::truncated`](super::prepare::Flow)) or
     /// leaves through an indirect jump that is not a tail call (a register,
     /// or a table indexed by one): code the flow does not see may join any
@@ -313,48 +319,6 @@ fn is_immediate(kind: OpKind) -> bool {
     )
 }
 
-/// The register's index in a thread context's general registers
-/// ([`crate::ThreadContext::gprs`]: `rax rcx rdx rbx rsp rbp rsi rdi r8..r15`).
-pub(crate) fn gpr_index(r: Register) -> Option<u8> {
-    const ORDER: [Register; 16] = [
-        Register::RAX,
-        Register::RCX,
-        Register::RDX,
-        Register::RBX,
-        Register::RSP,
-        Register::RBP,
-        Register::RSI,
-        Register::RDI,
-        Register::R8,
-        Register::R9,
-        Register::R10,
-        Register::R11,
-        Register::R12,
-        Register::R13,
-        Register::R14,
-        Register::R15,
-    ];
-    if r == Register::None {
-        return None;
-    }
-    let r = r.full_register();
-    ORDER
-        .iter()
-        .position(|&k| k == r)
-        .and_then(|i| u8::try_from(i).ok())
-}
-
-/// The registers a call keeps: the non-volatile ones of the calling
-/// convention (x64: `rbx rbp rsi rdi r12-r15`; x86: `ebx ebp esi edi`).
-fn callee_saved(width: u8, r: Register) -> bool {
-    let r = r.full_register();
-    match r {
-        Register::RBX | Register::RBP | Register::RSI | Register::RDI => true,
-        Register::R12 | Register::R13 | Register::R14 | Register::R15 => width == 8,
-        _ => false,
-    }
-}
-
 /// The registers a call may change: the volatile ones of the calling
 /// convention (x64: `rax rcx rdx r8-r11`; x86: `eax ecx edx`).
 fn volatile(width: u8) -> &'static [Register] {
@@ -386,16 +350,43 @@ fn opens_the_flow(insn: &Instruction) -> bool {
 }
 
 /// The function at `entry`'s facts, within `budget`: `None` when it ran out.
+///
+/// Only the calls in `queries` (ascending) have their sets recorded, each
+/// set element cloned a step of `budget`: a census asks for the calls its
+/// return addresses follow, a destructor search for none.
 pub(crate) fn facts_of(
     entry: u64,
     width: u8,
     code: &dyn MemoryTrait,
     prepared: &Prepared,
     budget: &mut Budget,
+    queries: &[u64],
 ) -> Option<FnFacts> {
     let flow = flow_from(entry, width, code, prepared, budget)?;
     let bytes = read_up_to(code, entry, FLOW_WINDOW as usize);
     let bitness = if width == 8 { 64 } else { 32 };
+    // One decode of the flow, kept: the loop heads are found first.
+    let mut decoded: Vec<(u64, Instruction)> = Vec::new();
+    let mut loop_heads = std::collections::BTreeSet::new();
+    for at in flow.instructions() {
+        if !budget.take(1) {
+            return None;
+        }
+        let offset = usize::try_from(at - entry).ok()?;
+        let mut decoder = Decoder::with_ip(bitness, &bytes[offset..], at, DecoderOptions::NONE);
+        let insn = decoder.decode();
+        if !insn.is_invalid()
+            && matches!(
+                insn.flow_control(),
+                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+            )
+            && (insn.is_jcc_short_or_near() || insn.is_jmp_short_or_near())
+            && insn.near_branch_target() <= at
+        {
+            loop_heads.insert(insn.near_branch_target());
+        }
+        decoded.push((at, insn));
+    }
     let head_offset = |v: u64| -> Option<i64> {
         prepared
             .heads
@@ -414,16 +405,15 @@ pub(crate) fn facts_of(
         },
         info: InstructionInfoFactory::new(),
         call_pops: None,
+        queries: queries.to_vec(),
+        cloned: 0,
+        loop_heads,
+        vector_test: false,
     };
     let mut pops_of: std::collections::BTreeMap<u64, Option<u64>> =
         std::collections::BTreeMap::new();
-    for (k, at) in flow.instructions().enumerate() {
-        if !budget.take(1) {
-            return None;
-        }
-        let offset = usize::try_from(at - entry).ok()?;
-        let mut decoder = Decoder::with_ip(bitness, &bytes[offset..], at, DecoderOptions::NONE);
-        let insn = decoder.decode();
+    // Each instruction was charged once, when it was decoded above.
+    for (k, (at, insn)) in decoded.into_iter().enumerate() {
         if insn.is_invalid() {
             walk.state = None;
             walk.expect = None;
@@ -454,8 +444,13 @@ pub(crate) fn facts_of(
                 }
             };
         }
+        let before = walk.cloned;
         walk.step(k, at, &insn, &head_offset);
+        if !budget.take(walk.cloned - before) {
+            return None;
+        }
     }
+    walk.out.vector = walk.out.deleting && walk.vector_test;
     let mut out = walk.out;
     out.this_heads.sort_unstable();
     out.this_heads.dedup();
@@ -577,6 +572,18 @@ struct Walk {
     /// For the x86 call being visited: the bytes its callee's `ret`
     /// pops, when the call is direct and the callee's return was read.
     call_pops: Option<u64>,
+    /// The calls whose sets are recorded, ascending: the call sites before
+    /// the return addresses that point into this function (fix round G4,
+    /// I-1 — every call's sets used to be cloned, `calls × heads` a
+    /// function).
+    queries: Vec<u64>,
+    /// The set elements cloned into recorded calls: charged to the budget.
+    cloned: u64,
+    /// The targets of backward branches: a loop head, whose state from its
+    /// forward predecessors alone is not every path's (fix round G4, M-2).
+    loop_heads: std::collections::BTreeSet<u64>,
+    /// A test of the flags argument's bit 1 was seen.
+    vector_test: bool,
 }
 
 /// Where a memory operand points, relative to `this`.
@@ -658,6 +665,11 @@ impl Walk {
             });
         }
         let mut st = self.state.take().unwrap_or_else(State::unknown);
+        if self.loop_heads.contains(&at) {
+            // A loop head: a back edge the walk has not visited yet joins
+            // here, so nothing below is every path's.
+            st.known = false;
+        }
         let m = insn.mnemonic();
         let op0 = insn.op0_kind();
         let op1 = if insn.op_count() > 1 {
@@ -688,6 +700,13 @@ impl Walk {
             Mnemonic::Bt => matches!((read0, imm1), (Some(Val::Flags | Val::Low), Some(0))),
             _ => false,
         };
+        if matches!(
+            (m, read0, imm1),
+            (Mnemonic::Test | Mnemonic::And, Some(Val::Flags), Some(2))
+                | (Mnemonic::Bt, Some(Val::Flags), Some(1))
+        ) {
+            self.vector_test = true;
+        }
         let flow = insn.flow_control();
         if flow == FlowControl::ConditionalBranch {
             if st.tested {
@@ -702,26 +721,32 @@ impl Walk {
             self.out.open = true;
         }
         if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
-            if st.guard.is_some_and(|g| k - g <= GUARD_WINDOW) {
+            // The guarded call is `operator delete` handed `this` (`this + k`:
+            // `operator delete[]` gets the cookie's address): on x64 in `rcx`,
+            // with `rdx` no longer the flags (it is the size, or anything but
+            // the flags passed on); on x86 as the first stack argument of the
+            // cdecl call (`ecx` still holding `this` is only what a thiscall
+            // left there). A virtual `f(int flags)` that calls `g()` when
+            // `flags & 1` leaves `rcx`/`ecx` and `rdx` as they came, and is
+            // not one (fix round G4, M-3).
+            let gets_this = if self.width == 8 {
+                matches!(st.reg(Register::RCX), Some(Val::This(_)))
+                    && !matches!(st.reg(Register::RDX), Some(Val::Flags | Val::Low))
+            } else {
+                matches!(st.sp.and_then(|sp| st.slot(sp)), Some(Val::This(_)))
+            };
+            if st.guard.is_some_and(|g| k - g <= GUARD_WINDOW) && gets_this {
                 self.out.deleting = true;
             }
-            let mut this_regs: Vec<(u8, i64)> = st
-                .regs
-                .iter()
-                .filter(|(r, _)| callee_saved(self.width, *r))
-                .filter_map(|&(r, v)| match v {
-                    Val::This(k) => gpr_index(r).map(|i| (i, k)),
-                    _ => None,
-                })
-                .collect();
-            this_regs.sort_unstable();
-            self.out.calls.push(CallFacts {
-                at,
-                known: st.known,
-                must: st.stored.clone(),
-                may: st.may.clone(),
-                this_regs,
-            });
+            if self.queries.binary_search(&at).is_ok() {
+                self.cloned += (st.stored.len() + st.may.len()) as u64 + 1;
+                self.out.calls.push(CallFacts {
+                    at,
+                    known: st.known,
+                    must: st.stored.clone(),
+                    may: st.may.clone(),
+                });
+            }
         }
 
         // A head stored through `this`, or through another pointer that is
@@ -1085,6 +1110,12 @@ mod tests {
 
     const TEXT: u64 = 0x20_0000;
 
+    /// Every address of the test page, as the queried calls: each test
+    /// reads the calls it names.
+    fn every_call() -> Vec<u64> {
+        (TEXT..TEXT + 0x1000).collect()
+    }
+
     fn facts(bytes: &[u8], width: u8, heads: &[u64]) -> FnFacts {
         let mut memory = OwnedMemory::new();
         memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
@@ -1096,7 +1127,7 @@ mod tests {
         heads.sort_by_key(|h| (h.head, h.width));
         let prepared = Prepared::from_heads(heads);
         let mut budget = Budget::new(MAX_FLOW_STEPS);
-        facts_of(TEXT, width, &memory, &prepared, &mut budget).unwrap()
+        facts_of(TEXT, width, &memory, &prepared, &mut budget, &every_call()).unwrap()
     }
 
     fn lea_rip(reg: u8, at: u64, to: u64) -> Vec<u8> {
@@ -1162,20 +1193,35 @@ mod tests {
     /// not one, and neither is a test that guards no call.
     #[test]
     fn the_deleting_destructor_shapes() {
-        // test dl,1; je +5; call rel32; ret
-        let b = [0xf6, 0xc2, 0x01, 0x74, 0x05, 0xe8, 0, 0, 0, 0, 0xc3];
+        // test dl,1; je +10; mov edx, 18h (the size); call rel32; ret
+        let b = [
+            0xf6, 0xc2, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
         assert!(facts(&b, 8, &[]).deleting);
-        // mov edi, edx; call x; test dil, 1; je +5; call y; ret
+        // Fix round G4, M-3: the call not handed the size, `rdx` still the
+        // flags (`if (flags & 1) g();`), is not `operator delete`.
+        let b = [0xf6, 0xc2, 0x01, 0x74, 0x05, 0xe8, 0, 0, 0, 0, 0xc3];
+        assert!(!facts(&b, 8, &[]).deleting);
+        // mov rbx, rcx; mov edi, edx; call x; test dil, 1; je +8;
+        // mov rcx, rbx; call y; ret
+        let b = [
+            0x48, 0x89, 0xcb, 0x89, 0xd7, 0xe8, 0, 0, 0, 0, 0x40, 0xf6, 0xc7, 0x01, 0x74, 0x08,
+            0x48, 0x8b, 0xcb, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(facts(&b, 8, &[]).deleting);
+        // Fix round G4, M-3: the same with the guarded call not handed
+        // `this` (`virtual void f(int flags) { if (flags & 1) g(); }`).
         let b = [
             0x89, 0xd7, 0xe8, 0, 0, 0, 0, 0x40, 0xf6, 0xc7, 0x01, 0x74, 0x05, 0xe8, 0, 0, 0, 0,
             0xc3,
         ];
-        assert!(facts(&b, 8, &[]).deleting);
+        assert!(!facts(&b, 8, &[]).deleting, "g() receives no this");
         // mov [rsp+10h], edx; sub rsp, 28h; mov eax, [rsp+38h]; and eax, 1;
-        // test eax, eax; je +5; call; add rsp, 28h; ret
+        // test eax, eax; je +10; mov edx, 18h; call; add rsp, 28h; ret
         let b = [
             0x89, 0x54, 0x24, 0x10, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x44, 0x24, 0x38, 0x83, 0xe0,
-            0x01, 0x85, 0xc0, 0x74, 0x05, 0xe8, 0, 0, 0, 0, 0x48, 0x83, 0xc4, 0x28, 0xc3,
+            0x01, 0x85, 0xc0, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x48, 0x83, 0xc4,
+            0x28, 0xc3,
         ];
         assert!(facts(&b, 8, &[]).deleting);
         // test dl, 2; je; call: the array branch, not the delete.
@@ -1198,18 +1244,19 @@ mod tests {
     fn the_x86_shapes() {
         const H32: u64 = 0x0040_9a04;
         // test byte [esp+4],1; push esi; mov esi,ecx; mov dword [esi],H;
-        // je +5; call; pop esi; ret 4
+        // je +6; push esi; call; pop esi; ret 4
         let mut b = vec![0xf6, 0x44, 0x24, 0x04, 0x01, 0x56, 0x8b, 0xf1, 0xc7, 0x06];
         b.extend((H32 as u32).to_le_bytes());
-        b.extend([0x74, 0x05, 0xe8, 0, 0, 0, 0, 0x5e, 0xc2, 0x04, 0x00]);
+        b.extend([0x74, 0x06, 0x56, 0xe8, 0, 0, 0, 0, 0x5e, 0xc2, 0x04, 0x00]);
         let f = facts(&b, 4, &[H32]);
         assert!(f.deleting);
         assert_eq!(f.this_heads, vec![H32]);
         // push ebp; mov ebp,esp; push ecx; mov [ebp-4],ecx; mov eax,[ebp+8];
-        // and eax,1; je +5; call; mov eax,[ebp-4]; mov dword [eax],H; leave; ret 4
+        // and eax,1; je +8; push dword [ebp-4]; call; mov eax,[ebp-4];
+        // mov dword [eax],H; leave; ret 4
         let mut b = vec![
             0x55, 0x8b, 0xec, 0x51, 0x89, 0x4d, 0xfc, 0x8b, 0x45, 0x08, 0x83, 0xe0, 0x01, 0x74,
-            0x05, 0xe8, 0, 0, 0, 0, 0x8b, 0x45, 0xfc, 0xc7, 0x00,
+            0x08, 0xff, 0x75, 0xfc, 0xe8, 0, 0, 0, 0, 0x8b, 0x45, 0xfc, 0xc7, 0x00,
         ];
         b.extend((H32 as u32).to_le_bytes());
         b.extend([0xc9, 0xc2, 0x04, 0x00]);
@@ -1234,7 +1281,7 @@ mod tests {
         heads.sort_by_key(|h| (h.head, h.width));
         let prepared = Prepared::from_heads(heads);
         let mut budget = Budget::new(MAX_FLOW_STEPS);
-        facts_of(TEXT, width, &memory, &prepared, &mut budget).unwrap()
+        facts_of(TEXT, width, &memory, &prepared, &mut budget, &every_call()).unwrap()
     }
 
     /// Fix round G3, C1's amplifier: a head stored at `this + 16` is the
@@ -1255,18 +1302,6 @@ mod tests {
         let f = facts_at(&b, 8, &[(HEAD, 0x10)]);
         assert_eq!(f.this_heads, vec![HEAD]);
         assert_eq!(f.call(call).unwrap().must, vec![HEAD]);
-    }
-
-    /// Fix round G3, C1: a callee-saved register that holds `this` at a call
-    /// is listed with its context index; a volatile one is not.
-    #[test]
-    fn the_callee_saved_registers_holding_this_are_listed_at_each_call() {
-        // mov rbx, rcx; mov rdx, rcx; call; ret
-        let b = [0x48, 0x89, 0xcb, 0x48, 0x89, 0xca, 0xe8, 0, 0, 0, 0, 0xc3];
-        let f = facts(&b, 8, &[]);
-        let c = f.call(TEXT + 6).unwrap();
-        assert_eq!(c.this_regs, vec![(3, 0)]);
-        assert!(c.known);
     }
 
     /// Fix round G3, C2: a call reached only by a backward branch has no
@@ -1399,5 +1434,68 @@ mod tests {
         // operator delete: ret
         b.push(0xc3);
         assert!(facts(&b, 4, &[]).deleting);
+    }
+
+    /// Fix round G4, M-2: a loop head a backward branch joins (an `/O2`
+    /// rotated loop, entered forward) is not known: a call in the loop is
+    /// reached on paths the forward walk has not seen.
+    #[test]
+    fn a_call_at_a_loop_head_entered_forward_is_unknown() {
+        // 0: call (5) ; 5: dec ecx (2); 7: jne -> 0 (2); 9: ret
+        let b = [0xe8, 0, 0, 0, 0, 0xff, 0xc9, 0x75, 0xf7, 0xc3];
+        let f = facts(&b, 8, &[]);
+        assert!(!f.call(TEXT).unwrap().known);
+        // Without the back edge the same call is known.
+        let b = [0xe8, 0, 0, 0, 0, 0xff, 0xc9, 0x90, 0x90, 0xc3];
+        assert!(facts(&b, 8, &[]).call(TEXT).unwrap().known);
+    }
+
+    /// Fix round G4, I-1: only the queried calls' sets are recorded, and
+    /// each set element cloned is a step of the budget.
+    #[test]
+    fn only_the_queried_calls_are_recorded_and_their_sets_charged() {
+        // lea rax,[head]; mov [rcx],rax; then 64 calls; ret
+        let mut b = lea_rip(0, TEXT, HEAD);
+        b.extend([0x48, 0x89, 0x01]);
+        for _ in 0..64 {
+            b.extend([0xe8, 0, 0, 0, 0]);
+        }
+        b.push(0xc3);
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
+        memory.write(TEXT, &b).unwrap();
+        let prepared = Prepared::from_heads(vec![VftableHead::primary(HEAD, 8)]);
+        let run = |queries: &[u64]| {
+            let mut budget = Budget::new(MAX_FLOW_STEPS);
+            let f = facts_of(TEXT, 8, &memory, &prepared, &mut budget, queries).unwrap();
+            (f.calls.len(), MAX_FLOW_STEPS - budget.left())
+        };
+        let (none, base) = run(&[]);
+        let (one, with_one) = run(&[TEXT + 10]);
+        let all: Vec<u64> = (0..64).map(|k| TEXT + 10 + 5 * k).collect();
+        let (every, with_all) = run(&all);
+        assert_eq!((none, one, every), (0, 1, 64));
+        // must {head} + may {head} + 1 per recorded call.
+        assert_eq!(with_one - base, 3);
+        assert_eq!(with_all - base, 3 * 64);
+    }
+
+    /// Fix round G4, I-3: a deleting destructor that also tests bit 1 of its
+    /// flags (`test dl, 2`: the vector deleting destructor's array branch)
+    /// is the vector shape; the scalar one is not.
+    #[test]
+    fn the_vector_deleting_destructor_is_told_by_its_bit_one_test() {
+        // test dl,2; je +0; test dl,1; je +10; mov edx,18h; call; ret
+        let b = [
+            0xf6, 0xc2, 0x02, 0x74, 0x00, 0xf6, 0xc2, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8,
+            0, 0, 0, 0, 0xc3,
+        ];
+        let f = facts(&b, 8, &[]);
+        assert!(f.deleting && f.vector);
+        let b = [
+            0xf6, 0xc2, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        let f = facts(&b, 8, &[]);
+        assert!(f.deleting && !f.vector);
     }
 }

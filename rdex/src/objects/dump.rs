@@ -131,9 +131,14 @@ fn run(
     // inner function counted the outer frame's pointers as its own). Their
     // functions store no head the census knows, so they decide nothing.
     checkpoint.check()?;
-    prepared
-        .spans
-        .extend(super::prepare::boundary_spans(&analysed.boundaries, &code));
+    // A boundary span over an analysed module's section is dropped: the
+    // analysed one wins (fix round G4, I-2 — a forged module record over a
+    // real `.text` would otherwise add a section with no stores there).
+    let boundaries = super::prepare::drop_overlapping(
+        super::prepare::boundary_spans(&analysed.boundaries, &code),
+        &prepared.spans,
+    );
+    prepared.spans.extend(boundaries);
     prepared
         .spans
         .sort_by_key(|s| (s.start, s.end, s.executable, s.writable));
@@ -149,13 +154,35 @@ fn run(
         .map(|h| h.width)
         .filter(|&w| w == 4 || w == 8)
         .collect();
-    let threads = thread_roots(loader, &widths, &mut refusals);
+    let (threads, incomplete) = thread_roots(loader, &widths, &mut refusals);
     let regions: Vec<_> = loader.captured_regions().collect();
     let spans: Vec<(u64, &[u8])> = regions.iter().map(|r| (r.start(), r.bytes())).collect();
-    let input = super::CensusInput::new(&spans, heaps, &prepared, &threads, &code);
+    let mut input = super::CensusInput::new(&spans, heaps, &prepared, &threads, &code);
+    if incomplete {
+        input = input.with_threads_incomplete();
+    }
     let mut census = census_under(&input, checkpoint)?;
     refusals.append(&mut census.refusals);
     census.refusals = refusals;
+    // Fix round G4, I-4: the type descriptors the analysed modules' COLs
+    // name, each a `type_info` instance in `.data`.
+    let mut descriptors: Vec<(u8, u64)> = analysed
+        .modules
+        .iter()
+        .flat_map(|m| {
+            let width: u8 = if m.types.is_64_bit { 8 } else { 4 };
+            m.types
+                .vtables
+                .iter()
+                .filter_map(move |vt| match &vt.header {
+                    crate::rtti::VTableHeader::Msvc(h) => Some((width, h.type_descriptor_va)),
+                    _ => None,
+                })
+        })
+        .collect();
+    descriptors.sort_unstable();
+    descriptors.dedup();
+    census.type_descriptors = descriptors;
     Ok(census)
 }
 
@@ -492,7 +519,7 @@ fn thread_roots(
     loader: &MinidumpLoader<'_>,
     widths: &BTreeSet<u8>,
     refusals: &mut Vec<Refusal>,
-) -> Vec<ThreadRoots> {
+) -> (Vec<ThreadRoots>, bool) {
     let presented = match loader.architecture() {
         ProcessArchitecture::X64 => TebWidth::Bits64,
         ProcessArchitecture::X86 => TebWidth::Bits32,
@@ -504,28 +531,31 @@ fn thread_roots(
                     format!("the dump is of a {other:?} process and the census reads the stacks of the x86 and x86-64 worlds only: no thread's stack is read, no object is reported on one, and no construction or destruction is judged"),
                 ));
             }
-            return Vec::new();
+            return (Vec::new(), !widths.is_empty());
         }
     };
     let memory = loader.memory_view();
     let words = MemoryWords(&memory);
-    let mut listed = loader.listed_tebs();
+    let listed = loader.listed_tebs();
     // A thread ID listed twice cannot be paired with its context: the
     // contexts are found by ID, so both listings would read one thread's
     // registers, and finding them asked the loader once per duplicate, each
-    // a parse of the thread list (the re-review's I5). Each such ID is
-    // refused by name, once, and none of its listings is read.
+    // a parse of the thread list (the re-review's I5). Each such ID is named
+    // once; each of its listings keeps its stack, read whole with no context
+    // (fix round G4, I-2: dropping them made the objects they hold read
+    // `live`), so every object on it is unbounded and nothing is judged from
+    // it.
     let twice = listed_twice(&listed);
     if !twice.is_empty() && !widths.is_empty() {
         for &thread_id in &twice {
             refusals.push(refused(
                 CENSUS_STACK_UNBOUNDED,
                 format!("thread {thread_id} stacks"),
-                "the dump's thread list names this thread ID more than once, so which TEB and which context belong together cannot be said: no world of it is read, an object on its stacks is reported nowhere, and nothing it is constructing or destroying is judged from it".to_string(),
+                "the dump's thread list names this thread ID more than once, so which TEB and which context belong together cannot be said: each listing's stack is read whole, with no context, and nothing it is constructing or destroying is judged from it".to_string(),
             ));
         }
-        listed.retain(|(thread_id, _)| !twice.contains(thread_id));
     }
+    let mut incomplete = false;
     let mut out = Vec::new();
     for width in [presented, presented.other()] {
         let bytes = match width {
@@ -551,24 +581,29 @@ fn thread_roots(
                 Ok(stack) => stack,
                 Err(why) => {
                     drop(refusals, thread_id, why);
+                    incomplete = true;
                     continue;
                 }
             };
             let roots = ThreadRoots::new(thread_id, bytes, (low, high));
+            if twice.contains(&thread_id) {
+                out.push(roots);
+                continue;
+            }
             out.push(
                 match contexts
                     .remove(&thread_id)
                     .unwrap_or_else(|| loader.thread_context_of_width(thread_id, width))
                 {
-                    Ok(of_width) => {
-                        roots.with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
-                    }
+                    Ok(of_width) => roots
+                        .with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
+                        .with_ip(of_width.context.rip),
                     Err(refusal) => roots.without_context(refusal),
                 },
             );
         }
     }
-    out
+    (out, incomplete)
 }
 
 /// The thread IDs `listed` (the dump's thread list, `(id, TEB)`) names more

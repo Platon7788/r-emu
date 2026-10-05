@@ -53,14 +53,17 @@
 //! - **(a)** the thread holds a pointer to the object where `F`'s `this`
 //!   can be: a stack word in the live stack below the next return address
 //!   above `F`'s (its own frame or an inner one; on x64 also `F`'s home space
-//!   just past that return address, where `/Od` spills `this`), or a
-//!   **callee-saved** register that `F`'s own flow proves holds `this + k` at
-//!   the call it is parked at, holding the object's start plus that `k`
-//!   (fix round G3, C1: any register, and the volatile ones of the running
-//!   function, used to count). A frame is the innermost such; registers are
-//!   asked of the innermost frame that stores one of the object's heads,
-//!   and a register no flow proves leaves the object unknown. An outer
-//!   frame's pointer says nothing of what `F` works on (review finding 1).
+//!   just past that return address, where `/Od` spills `this`). A frame is
+//!   the innermost such. **A register never decides** (fix round G4, M-1): a
+//!   nonvolatile register's value at the dump is the innermost running
+//!   function's, and only an unwind of the frames below could prove `F`
+//!   saved it unchanged — the census does not unwind (rdex's x64
+//!   `virtual_unwind` needs each frame's `.pdata` entry and the thread's
+//!   whole context; x86 has no unwind data), so a callee-saved register that
+//!   holds the object where the innermost frame storing one of its heads
+//!   would decide leaves it unknown; a volatile register is no holder. An
+//!   outer frame's pointer says nothing of what `F` works on (review
+//!   finding 1).
 //!   What this does not do is track a `this` saved on the stack through
 //!   every frame, so a finished object whose pointer a callee saved in its
 //!   prologue below `F` (the source of a copy constructor parked in a
@@ -82,7 +85,14 @@
 //!   pointer (a construction inlined into a caller).
 //!
 //! An object in the deciding function's own frame was built there in place:
-//! unknown.
+//! unknown. **The thread's instruction pointer is a frame** (fix round G4,
+//! I-2): a function the thread is inside that stores one of the object's
+//! heads is not judged mid-function, so an object it may hold is unknown.
+//! And **a `live` lifecycle needs every listed thread read**: a world the
+//! census dropped (a TEB that does not prove, bounds the dump lacks, an
+//! architecture it does not read) leaves every object whose heads code
+//! stores unknown, and a thread ID listed twice keeps each listing's stack,
+//! read whole with no context, rather than being dropped.
 //!
 //! `F` is a destructor for the object when the destructor walk of some class
 //! whose chain (the class's heads and its bases') holds the object's vptr
@@ -127,7 +137,10 @@
 //! other object in it is `embedded`; with none there, a `new[]` count
 //! cookie of at least 2, with two element starts holding one class, makes
 //! every object at an element's start an `array_element` (fix round G3, I1:
-//! a count of 1 is a structure's first field as often), a pool's slots are
+//! a count of 1 is a structure's first field as often) — above the candidate
+//! tier only for a class with the vector deleting destructor, the one MSVC
+//! emits for a class some `new[]` allocates (fix round G4, I-3: a COM-style
+//! `{ ULONG cRef; CFoo a; CFoo b; }` reached `proven`) — a pool's slots are
 //! stale only through a free list walked from its header and are candidates
 //! without one, and otherwise the block is a non-polymorphic container whose
 //! objects are `embedded` candidates (rulings R3, R4). `object.heap` is the
@@ -254,25 +267,18 @@ pub struct VptrStore {
     pub at: u64,
     /// The vftable it writes.
     pub head: u64,
-    /// The function holding the store is a destructor, when the caller
-    /// says so. [`prepare`] leaves it `false`: the census decides a
-    /// destructor per frame ([`Prepared::destructor_for`]) and never reads
-    /// this (task K2 fix round G3, M4 — deciding it spent the preparation's
-    /// budget for nothing, and could cut every lifecycle short).
-    pub destructor: bool,
 }
 
 impl VptrStore {
-    /// One store of `head` at `at`, in a function the caller says is a
-    /// destructor or is not. For a caller gathering the census's inputs
-    /// itself ([`CensusInput`]); [`prepare`] finds them in the code.
+    /// One store of `head` at `at`. For a caller gathering the census's
+    /// inputs itself ([`CensusInput`]); [`prepare`] finds them in the code.
+    /// Whether the function holding it is a destructor is the census's to
+    /// decide per frame ([`Prepared::destructor_for`]): the field that said
+    /// it was removed in task K2 fix round G4 (M-6), after fix round G3 left
+    /// it always `false`.
     #[must_use]
-    pub fn new(at: u64, head: u64, destructor: bool) -> Self {
-        Self {
-            at,
-            head,
-            destructor,
-        }
+    pub fn new(at: u64, head: u64) -> Self {
+        Self { at, head }
     }
 }
 
@@ -410,6 +416,16 @@ pub struct Prepared {
     /// holds cannot be told a constructor from a destructor, and its
     /// verdict is `object.lifecycle.unknown` (fix round G3, C3).
     pub seeded_classes: Vec<u64>,
+    /// The classes (by key) whose deleting destructor also tests its flags'
+    /// bit 1 — the vector deleting destructor MSVC emits for a class some
+    /// `new[]` allocates — ascending. An array element of any other class is
+    /// held to the candidate tier: a count word then two polymorphic members
+    /// is a structure as often as a `new[]` block (fix round G4, I-3).
+    pub vector_deleting_classes: Vec<u64>,
+    /// The code-analysis steps the search for deleting destructors spent of
+    /// its own ceiling (fix round G4, M-4): the work every-slot seeding
+    /// costs, which the census's cost line reports.
+    pub seed_steps: u64,
     /// Code the census never read, `(first, one past the last)`, ascending:
     /// an executable section whose bytes neither the dump nor the module's
     /// file supplies whole (each a `PE0195` in [`refusals`](Self::refusals)),
@@ -465,6 +481,11 @@ pub struct ThreadRoots {
     /// said: the refusal itself, whose `code()` is one of `PE0200`..`PE0212`
     /// and whose sentence leads the `PE0191` message.
     pub no_context: Option<crate::wow64_context::Wow64ContextRefusal>,
+    /// The world's instruction pointer, when the dump holds it: the frame of
+    /// the function the thread is in. A function that stores one of an
+    /// object's heads is not judged mid-function, so an object it may be
+    /// working on is `object.lifecycle.unknown` (task K2 fix round G4, I-2).
+    pub ip: Option<u64>,
 }
 
 impl ThreadRoots {
@@ -478,7 +499,15 @@ impl ThreadRoots {
             sp: None,
             registers: Vec::new(),
             no_context: None,
+            ip: None,
         }
+    }
+
+    /// The same, with the world's instruction pointer.
+    #[must_use]
+    pub fn with_ip(mut self, ip: u64) -> Self {
+        self.ip = Some(ip);
+        self
     }
 
     /// The same, with the world's stack pointer and registers.
@@ -524,6 +553,12 @@ pub struct CensusInput<'a> {
     /// Code, read to tell a return address from another code pointer: the
     /// memory [`prepare`] read.
     pub code: &'a dyn MemoryTrait,
+    /// Some listed thread's world is not among `threads` (its TEB did not
+    /// prove, its stack bounds are not held, an architecture the census does
+    /// not read): a thread may be inside a constructor or a destructor of an
+    /// object unseen, so no object whose heads code stores is said to be
+    /// `live` by its lifecycle (task K2 fix round G4, I-2).
+    pub threads_incomplete: bool,
 }
 
 impl<'a> CensusInput<'a> {
@@ -542,7 +577,16 @@ impl<'a> CensusInput<'a> {
             prepared,
             threads,
             code,
+            threads_incomplete: false,
         }
+    }
+
+    /// The same, saying some listed thread's world is not among the
+    /// threads ([`CensusInput::threads_incomplete`]).
+    #[must_use]
+    pub fn with_threads_incomplete(mut self) -> Self {
+        self.threads_incomplete = true;
+        self
     }
 }
 
@@ -857,15 +901,28 @@ pub struct Census {
     /// `(width, address, value)` of every candidate word.
     pub words: Vec<(u8, u64, u64)>,
     /// What the census could not judge, each by its code: `PE0190` to
-    /// `PE0196`.
+    /// `PE0197`.
     pub refusals: Vec<Refusal>,
+    /// Every object whose lifecycle was left `object.lifecycle.unknown`, by
+    /// the thread world that left it so (`None`: every thread at once, a
+    /// ceiling or a missing world), whole: the `PE0197` messages list at most
+    /// 64 (task K2 fix round G4, I-5). `((thread, width), start)`, ascending.
+    pub undecided: Vec<(Option<(u32, u8)>, u64)>,
+    /// The `TypeDescriptor` every analysed module's complete object locators
+    /// name, `(width, address)`, ascending: the RTTI type descriptors, each an
+    /// instance of the toolchain's `type_info` (fix round G4, I-4).
+    pub type_descriptors: Vec<(u8, u64)>,
+    /// The code-analysis steps the search for deleting destructors spent
+    /// ([`Prepared::seed_steps`]; fix round G4, M-4).
+    pub seed_steps: u64,
 }
 
 pub use crate::limits::{
     MAX_CANDIDATE_WORDS, MAX_CODE_ADDRESSES, MAX_FLOW_STEPS, MAX_STORE_SCAN_BYTES, MAX_VPTR_STORES,
 };
 use crate::limits::{
-    MAX_ENTRY_TRIES, MAX_GLOBAL_WORDS, MAX_HEADER_WORDS, MAX_STACK_WORDS, MAX_TOTAL_STACK_WORDS,
+    MAX_ENTRY_TRIES, MAX_FRAME_ENTRIES, MAX_GLOBAL_WORDS, MAX_HEADER_WORDS, MAX_STACK_WORDS,
+    MAX_TOTAL_STACK_WORDS,
 };
 
 const TAIL: usize = 12;
@@ -899,6 +956,9 @@ pub fn census(input: &CensusInput<'_>) -> Census {
         objects: Vec::new(),
         words: Vec::new(),
         refusals: Vec::new(),
+        undecided: Vec::new(),
+        type_descriptors: Vec::new(),
+        seed_steps: 0,
     })
 }
 
@@ -913,6 +973,7 @@ fn in_order(p: &Prepared) -> bool {
         && p.destructors.is_sorted_by(|a, b| a < b)
         && p.deleting.is_sorted()
         && p.seeded_classes.is_sorted()
+        && p.vector_deleting_classes.is_sorted()
         && p.unread_code.is_sorted()
         && p.chain_heads.values().all(|c| c.is_sorted())
         && p.destructor_classes.values().all(|c| c.is_sorted())
@@ -931,7 +992,12 @@ fn in_order_copy(p: &Prepared) -> Prepared {
     q.spans.dedup();
     q.functions.sort_by_key(|f| (f.start, f.owner));
     q.functions.dedup_by_key(|f| f.start);
-    for list in [&mut q.destructors, &mut q.deleting, &mut q.seeded_classes] {
+    for list in [
+        &mut q.destructors,
+        &mut q.deleting,
+        &mut q.seeded_classes,
+        &mut q.vector_deleting_classes,
+    ] {
         list.sort_unstable();
         list.dedup();
     }
@@ -1120,7 +1186,23 @@ pub(crate) fn census_under(
         }
     }
     checkpoint.check()?;
-    if tag_containers(&mut drafts, &mem, checkpoint)? {
+    let in_containers = tag_containers(&mut drafts, &mem, checkpoint)?;
+    // Fix round G4, I-3: an array element is above the candidate tier only
+    // for a class whose deleting destructor is the vector one (MSVC emits it
+    // for a class some `new[]` allocates); a count word then polymorphic
+    // members is a COM-style structure as often (`{ ULONG cRef; CFoo a;
+    // CFoo b; }`), and an array's evidence plus MI alone reached `proven`.
+    for d in &mut drafts {
+        if d.state == ObjectState::ArrayElement
+            && prepared
+                .vector_deleting_classes
+                .binary_search(&d.class_key)
+                .is_err()
+        {
+            d.capped = true;
+        }
+    }
+    if in_containers {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,
             "pool headers",
@@ -1179,7 +1261,7 @@ pub(crate) fn census_under(
         .flat_map(|d| d.head_vas.iter().copied())
         .collect();
     checkpoint.check()?;
-    let life = Lifecycle::new(
+    let mut life = Lifecycle::new(
         prepared,
         &stacks,
         stacks_short,
@@ -1187,6 +1269,7 @@ pub(crate) fn census_under(
         &held,
         checkpoint,
     )?;
+    life.threads_incomplete = input.threads_incomplete;
     refusals.extend(life.refusals.iter().cloned());
 
     let mut objects = Vec::new();
@@ -1348,6 +1431,12 @@ pub(crate) fn census_under(
         objects,
         words,
         refusals,
+        undecided: undecided
+            .iter()
+            .flat_map(|(thread, (_, starts))| starts.iter().map(move |&s| (*thread, s)))
+            .collect(),
+        type_descriptors: Vec::new(),
+        seed_steps: prepared.seed_steps,
     })
 }
 
@@ -1357,7 +1446,9 @@ fn fact_width(width: u8) -> u8 {
     if width == 8 || width == 64 { 64 } else { 32 }
 }
 
-/// The `census`, `cobject`, `vword` and `crefusal` lines.
+/// The `census`, `cobject`, `vword`, `crefusal`, `cundecided` (fix round
+/// G4: every object a lifecycle was left unknown for, with its thread world)
+/// and `ctd` (the COL-named type descriptors) lines.
 pub fn write_facts(out: &mut String, census: &Census) {
     use std::fmt::Write as _;
     let _ = writeln!(
@@ -1395,6 +1486,19 @@ pub fn write_facts(out: &mut String, census: &Census) {
     for r in &census.refusals {
         let _ = writeln!(out, "crefusal\t{}\t{}", r.code, r.subject);
     }
+    for &(thread, start) in &census.undecided {
+        match thread {
+            Some((id, width)) => {
+                let _ = writeln!(out, "cundecided\t{id}\t{}\t{start:x}", fact_width(width));
+            }
+            None => {
+                let _ = writeln!(out, "cundecided\t*\t-\t{start:x}");
+            }
+        }
+    }
+    for &(width, va) in &census.type_descriptors {
+        let _ = writeln!(out, "ctd\t{}\t{va:x}", fact_width(width));
+    }
 }
 
 /// One thread's stack in one world, read.
@@ -1412,6 +1516,9 @@ struct StackWords {
     /// `(slot, value)`, ascending by slot.
     words: Vec<(u64, u64)>,
     registers: Vec<u64>,
+    /// The instruction pointer, when the stack is bounded and the dump
+    /// holds it.
+    ip: Option<u64>,
 }
 
 /// Why `t`'s stack has no live range: its stack pointer is outside the
@@ -1517,6 +1624,7 @@ fn read_stacks_under(
             } else {
                 Vec::new()
             },
+            ip: live.and(t.ip),
         });
     }
     (out, short, odd)
@@ -1596,6 +1704,12 @@ enum Why {
     NoSeed,
     /// Frames or threads disagree.
     Disagree,
+    /// The thread is inside a function that stores one of the object's
+    /// heads: it is not judged mid-function (fix round G4, I-2).
+    Running,
+    /// A listed thread's world was not read: it may be constructing or
+    /// destroying the object (fix round G4, I-2).
+    ThreadsMissing,
 }
 
 impl Why {
@@ -1611,7 +1725,7 @@ impl Why {
             }
             Self::OwnFrame => "the object lies in the deciding function's own frame",
             Self::RegisterUnproven => {
-                "only a callee-saved register holds it and the deciding function's flow does not prove that register holds its this"
+                "only a callee-saved register holds it, and the census does not unwind the frames below to prove the deciding frame's value"
             }
             Self::NotInFlow => "the parked call is not in the deciding function's decoded flow",
             Self::StateUnknown => {
@@ -1628,6 +1742,12 @@ impl Why {
                 "no destructor walk covers the class (no deleting destructor in any slot), so a destructor cannot be told from a constructor"
             }
             Self::Disagree => "frames or threads disagree",
+            Self::Running => {
+                "the thread is inside a function that stores one of its vptrs, which is not judged mid-function"
+            }
+            Self::ThreadsMissing => {
+                "a listed thread's world was not read (PE0191), and it may be constructing or destroying it"
+            }
         }
     }
 }
@@ -1709,9 +1829,6 @@ struct StackFrames {
     /// Head → every frame `(slot, verdict)` whose function stores it, in a
     /// section that holds a store of it, innermost first.
     by_head: HashMap<u64, Vec<(u64, Verdict)>>,
-    /// Slot → the callee-saved registers (by context index) its function's
-    /// flow proves hold `this + k` at the call it is parked at.
-    this_regs: HashMap<u64, Rc<[(u8, i64)]>>,
     /// The first slot a ceiling left unanalysed: nothing at or past it is
     /// known.
     capped_from: Option<u64>,
@@ -1720,6 +1837,18 @@ struct StackFrames {
     /// each may be a frame boundary, and its function is unknown (task K2 fix
     /// round G3, M5 — one such word used to cap the whole stack).
     uncertain: Vec<u64>,
+}
+
+/// What one return address's frame says, for every stack word holding it.
+enum FrameAnswer {
+    /// Nothing about any held head: the walk goes on outward.
+    Passes,
+    /// Its function cannot be named: an uncertain boundary.
+    Uncertain,
+    /// A ceiling stopped the analysis: nothing at or past it is known.
+    Capped,
+    /// Each held head it stores, with what it says of an object holding it.
+    Heads(Vec<(u64, Verdict)>),
 }
 
 /// What a code word's calls are, decoded once.
@@ -1764,20 +1893,51 @@ struct Analysis<'a> {
     entry_heads: HashMap<(u64, u8), Option<Rc<[u64]>>>,
     /// Return address → the heads whose stores reach its call by flow.
     unnamed: HashMap<(u64, u8), Option<Rc<[u64]>>>,
-    /// Entry → what its code says of its incoming `this`.
-    facts: HashMap<(u64, u8), Option<Rc<dataflow::FnFacts>>>,
+    /// `(entry, return address)` → what its code says of its incoming
+    /// `this` at the calls before that return address.
+    facts: HashMap<(u64, u8, u64), Option<Rc<dataflow::FnFacts>>>,
+    /// Return address → what its frame says of each held head it stores,
+    /// worked out once and reused for every stack word holding it (fix
+    /// round G4, M-7b).
+    frame_answers: HashMap<(u64, u8, bool), Rc<FrameAnswer>>,
+    /// `(stack slot, head)` entries kept across every stack, against
+    /// [`MAX_FRAME_ENTRIES`].
+    entries: u64,
+    /// [`MAX_FRAME_ENTRIES`] stopped a stack's frames.
+    entries_capped: bool,
 }
 
 impl Analysis<'_> {
     /// What the function at `entry` stores through its incoming `this`
     /// ([`dataflow::facts_of`]).
-    fn facts(&mut self, entry: u64, width: u8) -> Option<Rc<dataflow::FnFacts>> {
-        if let Some(facts) = self.facts.get(&(entry, width)) {
+    ///
+    /// Only the calls at `sites` (the calls a return address follows) have
+    /// their sets recorded (task K2 fix round G4, I-1), so the answer is kept
+    /// per `(entry, return address)`: the distinct return addresses are
+    /// bounded by [`MAX_CODE_ADDRESSES`] and every flow is charged to the
+    /// census's [`MAX_FLOW_STEPS`].
+    fn facts(
+        &mut self,
+        entry: u64,
+        width: u8,
+        v: u64,
+        sites: &[u64],
+    ) -> Option<Rc<dataflow::FnFacts>> {
+        if let Some(facts) = self.facts.get(&(entry, width, v)) {
             return facts.clone();
         }
-        let facts = dataflow::facts_of(entry, width, self.code, self.prepared, &mut self.budget)
-            .map(Rc::new);
-        self.facts.insert((entry, width), facts.clone());
+        let mut queries = sites.to_vec();
+        queries.sort_unstable();
+        let facts = dataflow::facts_of(
+            entry,
+            width,
+            self.code,
+            self.prepared,
+            &mut self.budget,
+            &queries,
+        )
+        .map(Rc::new);
+        self.facts.insert((entry, width, v), facts.clone());
         facts
     }
 
@@ -1974,6 +2134,133 @@ impl Analysis<'_> {
         }
     }
 
+    /// The heads the function the instruction pointer `ip` is in stores: by
+    /// its measured extent, else by the nearest entry whose flow reaches
+    /// `ip`, else by the stores whose own flow does. `None` when a ceiling
+    /// (or targets a ceiling left short) stopped it.
+    fn running_heads(&mut self, ip: u64, width: u8, targets: Option<&[u64]>) -> Option<Rc<[u64]>> {
+        let span = self.sections.of(ip)?;
+        let prepared = self.prepared;
+        if prepared.span_in(span, ip).is_some_and(|f| f.end.is_some()) {
+            return Some(match prepared.function_in(span, ip) {
+                Some(f) => self
+                    .stored_by
+                    .get(&f)
+                    .map_or_else(|| Rc::from(Vec::new()), Rc::clone),
+                None => Rc::from(Vec::new()),
+            });
+        }
+        let targets = targets?;
+        match self.identify(ip, width, &[ip], targets) {
+            Entry::Found(entry) => self.entry_heads(entry, width),
+            Entry::Capped => None,
+            Entry::None => self.unnamed_uncached(width, &[ip]),
+        }
+    }
+
+    /// What the return address `v` says of each held head its section
+    /// stores ([`FrameAnswer`]); `whole` says whether the targets are short
+    /// for want of a ceiling (a hard cap) rather than of an unread frame (an
+    /// uncertain boundary).
+    fn answer(
+        &mut self,
+        v: u64,
+        width: u8,
+        targets: Option<&[u64]>,
+        whole: bool,
+        in_span: &HashSet<u64>,
+    ) -> FrameAnswer {
+        let (heads, entry) = match self.frame(v, width, targets) {
+            Frame::Passes => return FrameAnswer::Passes,
+            Frame::Decides(entry, heads) => (heads, Some(entry)),
+            Frame::Unidentified(heads) => (heads, None),
+            Frame::NeedsTargets if whole => return FrameAnswer::Uncertain,
+            Frame::Unnameable => return FrameAnswer::Uncertain,
+            Frame::NeedsTargets | Frame::Capped => return FrameAnswer::Capped,
+        };
+        // Only the heads this section stores and some object holds: nothing
+        // else is ever asked of this frame, so a frame that stores none of
+        // them costs no data flow.
+        let mine: Vec<u64> = heads
+            .iter()
+            .copied()
+            .filter(|h| in_span.contains(h))
+            .collect();
+        if mine.is_empty() {
+            return FrameAnswer::Passes;
+        }
+        let sites: Vec<u64> = self
+            .sites
+            .get(&(v, width))
+            .map(|found| found.sites.to_vec())
+            .unwrap_or_default();
+        let facts = match entry {
+            Some(entry) => match self.facts(entry, width, v, &sites) {
+                Some(facts) => Some(facts),
+                None => return FrameAnswer::Capped,
+            },
+            None => None,
+        };
+        // The calls this frame may be parked at that the function's flow
+        // reaches: a decode of the bytes before the return address that the
+        // flow never reaches is not the call.
+        let calls: Vec<&dataflow::CallFacts> = match &facts {
+            Some(facts) => sites.iter().filter_map(|&site| facts.call(site)).collect(),
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for head in mine {
+            // Ruling R1 (b), and fix round G3 (C2, C3): the function writes
+            // the head through its incoming `this`, at the head's own
+            // offset, on every path to the call this frame is parked at; a
+            // head it writes through `this` only after that call, and
+            // through nothing on any path to it, is not yet in its object
+            // (an object holding it is another one) and the frame passes; a
+            // head it stores through another pointer (an inlined
+            // construction), or that no store it recognises writes (a `lea`
+            // compared), is not known; anything the flow cannot say — a call
+            // it does not reach, a state it did not follow (a loop head, fix
+            // round G4), a flow cut short or left through a table, a store on
+            // some paths only — leaves the object's lifecycle unknown, never
+            // "passes". A constructor is told from a destructor only for a
+            // class some destructor walk covers.
+            let verdict = match (entry, &facts) {
+                (Some(entry), Some(facts)) => {
+                    if facts.open {
+                        Verdict::Unknown(Why::OpenFlow)
+                    } else if calls.is_empty() {
+                        Verdict::Unknown(Why::NotInFlow)
+                    } else if calls.iter().any(|c| !c.known) {
+                        Verdict::Unknown(Why::StateUnknown)
+                    } else if calls.iter().all(|c| c.must.binary_search(&head).is_ok()) {
+                        let destructor = self.prepared.destructor_for(entry, head);
+                        if destructor || self.covered.contains(&head) {
+                            Verdict::Decides(destructor)
+                        } else {
+                            Verdict::Unknown(Why::NoSeed)
+                        }
+                    } else if calls.iter().all(|c| c.may.binary_search(&head).is_err())
+                        && facts.this_heads.binary_search(&head).is_ok()
+                    {
+                        // The function's own store of the head through
+                        // `this` comes after the call: an object holding it
+                        // already is another one.
+                        continue;
+                    } else {
+                        Verdict::Unknown(Why::NotProven)
+                    }
+                }
+                _ => Verdict::Unknown(Why::Unnamed),
+            };
+            out.push((head, verdict));
+        }
+        if out.is_empty() {
+            FrameAnswer::Passes
+        } else {
+            FrameAnswer::Heads(out)
+        }
+    }
+
     /// One stack's frames. `span_heads` names, per executable section (by
     /// index), the heads stored in it: a return address in a section that
     /// stores none of an object's heads passes for it, as before a decode.
@@ -2022,6 +2309,36 @@ impl Analysis<'_> {
         targets.sort_unstable();
         targets.dedup();
         let unread_words = out.uncertain.clone();
+        // The thread's instruction pointer is the innermost frame (fix round
+        // G4, I-2): a function that stores one of a held head is not judged
+        // mid-function, so its frame says `Running` (unknown) for every such
+        // head, below every stack word.
+        if s.bounded
+            && let Some(ip) = s.ip
+            && let Some(in_span) = self.sections.index_of(ip).and_then(|i| span_heads.get(&i))
+        {
+            let heads = self.running_heads(ip, s.width, whole.then_some(&targets[..]));
+            let slot = s.range.0.saturating_sub(1);
+            match heads {
+                None => {
+                    out.capped_from = Some(slot);
+                }
+                Some(heads) => {
+                    for head in heads.iter().copied().filter(|h| in_span.contains(h)) {
+                        if self.entries >= MAX_FRAME_ENTRIES {
+                            self.entries_capped = true;
+                            out.capped_from = Some(slot);
+                            break;
+                        }
+                        self.entries += 1;
+                        out.by_head
+                            .entry(head)
+                            .or_default()
+                            .push((slot, Verdict::Unknown(Why::Running)));
+                    }
+                }
+            }
+        }
         for &(slot, v) in &s.words {
             if stride.tick() {
                 return Err(crate::cancel::Cancelled);
@@ -2046,103 +2363,43 @@ impl Analysis<'_> {
                     .get(u)
                     .is_some_and(|&u| out.returns.get(r).is_none_or(|&r| u < r))
             };
-            let (heads, entry) =
-                match self.frame(v, s.width, (whole && !outer_unread).then_some(&targets[..])) {
-                    Frame::Passes => continue,
-                    Frame::Decides(entry, heads) => (heads, Some(entry)),
-                    Frame::Unidentified(heads) => (heads, None),
-                    Frame::NeedsTargets if whole => {
-                        out.uncertain.push(slot);
-                        continue;
-                    }
-                    Frame::Unnameable => {
-                        out.uncertain.push(slot);
-                        continue;
-                    }
-                    Frame::NeedsTargets | Frame::Capped => {
+            let targets_ok = whole && !outer_unread;
+            let key = (v, s.width, targets_ok);
+            let answer = match self.frame_answers.get(&key) {
+                Some(answer) => Rc::clone(answer),
+                None => {
+                    let answer = Rc::new(self.answer(
+                        v,
+                        s.width,
+                        targets_ok.then_some(&targets[..]),
+                        whole,
+                        in_span,
+                    ));
+                    self.frame_answers.insert(key, Rc::clone(&answer));
+                    answer
+                }
+            };
+            match &*answer {
+                FrameAnswer::Passes => {}
+                FrameAnswer::Uncertain => out.uncertain.push(slot),
+                FrameAnswer::Capped => {
+                    out.capped_from = Some(slot);
+                    break;
+                }
+                FrameAnswer::Heads(heads) => {
+                    // Fix round G4, M-7b: the entries this phase keeps are
+                    // `Σ return-address words × heads each stores`, so they
+                    // are held to [`MAX_FRAME_ENTRIES`] over the census.
+                    if self.entries.saturating_add(heads.len() as u64) > MAX_FRAME_ENTRIES {
+                        self.entries_capped = true;
                         out.capped_from = Some(slot);
                         break;
                     }
-                };
-            // Only the heads this section stores and some object holds:
-            // nothing else is ever asked of this frame, so a frame that
-            // stores none of them costs no data flow.
-            let mut mine = heads.iter().filter(|h| in_span.contains(h)).peekable();
-            if mine.peek().is_none() {
-                continue;
-            }
-            let facts = match entry {
-                Some(entry) => match self.facts(entry, s.width) {
-                    Some(facts) => Some(facts),
-                    None => {
-                        out.capped_from = Some(slot);
-                        break;
+                    self.entries += heads.len() as u64;
+                    for &(head, verdict) in heads {
+                        out.by_head.entry(head).or_default().push((slot, verdict));
                     }
-                },
-                None => None,
-            };
-            // The calls this frame may be parked at that the function's flow
-            // reaches: a decode of the bytes before the return address that
-            // the flow never reaches is not the call.
-            let calls: Vec<&dataflow::CallFacts> = match (&facts, self.sites.get(&(v, s.width))) {
-                (Some(facts), Some(found)) => found
-                    .sites
-                    .iter()
-                    .filter_map(|&site| facts.call(site))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            if let Some(first) = calls.first()
-                && calls.iter().all(|c| c.this_regs == first.this_regs)
-                && !first.this_regs.is_empty()
-            {
-                out.this_regs
-                    .insert(slot, Rc::from(first.this_regs.as_slice()));
-            }
-            for &head in mine {
-                // Ruling R1 (b), and fix round G3 (C2, C3): the function
-                // writes the head through its incoming `this`, at the head's
-                // own offset, on every path to the call this frame is parked
-                // at; a head it writes through `this` only after that call,
-                // and through nothing on any path to it, is not yet in its
-                // object (an object holding it is another one) and the frame
-                // passes; a head it stores through another pointer (an
-                // inlined construction), or that no store it recognises
-                // writes (a `lea` compared), is not known; anything the flow cannot
-                // say — a call it does not reach, a state it did not follow,
-                // a flow cut short or left through a table, a store on some
-                // paths only — leaves the object's lifecycle unknown, never
-                // "passes". A constructor is told from a destructor only for
-                // a class some destructor walk covers.
-                let verdict = match (entry, &facts) {
-                    (Some(entry), Some(facts)) => {
-                        if facts.open {
-                            Verdict::Unknown(Why::OpenFlow)
-                        } else if calls.is_empty() {
-                            Verdict::Unknown(Why::NotInFlow)
-                        } else if calls.iter().any(|c| !c.known) {
-                            Verdict::Unknown(Why::StateUnknown)
-                        } else if calls.iter().all(|c| c.must.binary_search(&head).is_ok()) {
-                            let destructor = self.prepared.destructor_for(entry, head);
-                            if destructor || self.covered.contains(&head) {
-                                Verdict::Decides(destructor)
-                            } else {
-                                Verdict::Unknown(Why::NoSeed)
-                            }
-                        } else if calls.iter().all(|c| c.may.binary_search(&head).is_err())
-                            && facts.this_heads.binary_search(&head).is_ok()
-                        {
-                            // The function's own store of the head through
-                            // `this` comes after the call: an object holding
-                            // it already is another one.
-                            continue;
-                        } else {
-                            Verdict::Unknown(Why::NotProven)
-                        }
-                    }
-                    _ => Verdict::Unknown(Why::Unnamed),
-                };
-                out.by_head.entry(head).or_default().push((slot, verdict));
+                }
             }
         }
         out.uncertain.sort_unstable();
@@ -2177,11 +2434,17 @@ struct Lifecycle {
     frames: Vec<StackFrames>,
     /// What a ceiling of this phase stopped.
     refusals: Vec<Refusal>,
+    /// Some listed thread's world is not read ([`CensusInput::threads_incomplete`]).
+    threads_incomplete: bool,
     /// The distinct code words analysed, and the steps spent: the work,
     /// which a test holds to what the stacks hold rather than to what
     /// they hold times the objects.
     addresses: usize,
     steps: u64,
+    /// The elements of the stacks' uncertain-boundary lists the judge
+    /// looked at, over every object: what a test holds to
+    /// `objects × log(uncertain)` (task K2 fix round G4, C-1).
+    probes: std::cell::Cell<u64>,
 }
 
 /// The context indexes of the registers a call keeps (`rbx rbp rsi rdi`,
@@ -2199,10 +2462,14 @@ impl Lifecycle {
         held: &HashSet<u64>,
         checkpoint: &crate::cancel::Checkpoint<'_>,
     ) -> Result<Self, crate::cancel::Cancelled> {
+        // The deleting-destructor search's own ceiling leaves the classes it
+        // did not reach without a seed, and each of their objects unknown
+        // by itself (`Why::NoSeed`): it does not cut every lifecycle (fix
+        // round G4, M-4).
         let stores_short = prepared
             .refusals
             .iter()
-            .any(|r| r.code == CENSUS_ANALYSIS_CAPPED);
+            .any(|r| r.code == CENSUS_ANALYSIS_CAPPED && r.subject != prepare::SEED_SEARCH);
         let unread = SpanSet::of_ranges(&prepared.unread_code);
         let code_unread = !unread.is_empty();
         let sections = prepare::CodeSpans::new(&prepared.spans);
@@ -2260,8 +2527,10 @@ impl Lifecycle {
             registers,
             frames: Vec::new(),
             refusals: Vec::new(),
+            threads_incomplete: false,
             addresses: 0,
             steps: 0,
+            probes: std::cell::Cell::new(0),
         };
         if stores_short || stacks_short || (span_heads.is_empty() && !code_unread) {
             return Ok(life);
@@ -2287,6 +2556,9 @@ impl Lifecycle {
             entry_heads: HashMap::new(),
             unnamed: HashMap::new(),
             facts: HashMap::new(),
+            frame_answers: HashMap::new(),
+            entries: 0,
+            entries_capped: false,
         };
         let mut stride = checkpoint.stride(256);
         for s in stacks {
@@ -2305,6 +2577,13 @@ impl Lifecycle {
                 CENSUS_ANALYSIS_CAPPED,
                 "census flow steps",
                 format!("{}: the frames past it are not analysed, and an object their threads hold is object.lifecycle.unknown", prepare::flow_steps_message("census")),
+            ));
+        }
+        if analysis.entries_capped {
+            life.refusals.push(refused(
+                CENSUS_ANALYSIS_CAPPED,
+                "frame entries",
+                format!("the census kept {MAX_FRAME_ENTRIES} (stack slot, head) frame entries: the frames past them are not analysed, and an object their threads hold is object.lifecycle.unknown"),
             ));
         }
         if analysis.addresses_capped {
@@ -2336,6 +2615,11 @@ impl Lifecycle {
         }
         if self.stacks_short {
             return Judged::Unknown(vec![(None, Why::StacksShort)]);
+        }
+        if self.threads_incomplete && d.heads.iter().any(|h| self.stored.contains(h)) {
+            // Fix round G4, I-2: a thread the census did not read may be in
+            // a constructor or a destructor of it: no `live` by default.
+            return Judged::Unknown(vec![(None, Why::ThreadsMissing)]);
         }
         // Per stack, the lowest slot holding a pointer to the object, and
         // the callee-saved registers holding one.
@@ -2378,6 +2662,7 @@ impl Lifecycle {
                 continue;
             };
             match judge_stack(
+                &self.probes,
                 d,
                 s,
                 f,
@@ -2423,6 +2708,7 @@ impl Lifecycle {
 /// is the lowest slot of the stack holding a pointer to it, `registers` the
 /// callee-saved registers holding one, `(value, context index)`.
 fn judge_stack(
+    probes: &std::cell::Cell<u64>,
     d: &Draft,
     s: &StackWords,
     f: &StackFrames,
@@ -2477,11 +2763,29 @@ fn judge_stack(
     } else {
         threshold.unwrap_or(u64::MAX)
     };
-    let unseen_below = |limit: u64| -> bool {
-        f.uncertain
-            .iter()
-            .any(|&u| u >= floor && u < limit && !(on_stack && d.start < u))
+    // Whether an uncertain boundary lies in `[low, high)`, clipped below an
+    // object on this stack (a boundary above it is outside its frames): a
+    // range query on the sorted list, `O(log n)` (task K2 fix round G4,
+    // C-1 — this was a scan of the list per object per stack, `objects ×
+    // uncertain` with nothing charged).
+    let clip = |high: u64| {
+        if on_stack {
+            high.min(d.start.saturating_add(1))
+        } else {
+            high
+        }
     };
+    let any_in = |low: u64, high: u64| -> bool {
+        let high = clip(high);
+        if low >= high {
+            return false;
+        }
+        let list = &f.uncertain;
+        probes.set(probes.get() + 2 * (u64::from(usize::BITS - list.len().leading_zeros())) + 2);
+        let k = list.partition_point(|&u| u < low);
+        list.get(k).is_some_and(|&u| u < high)
+    };
+    let unseen_below = |limit: u64| -> bool { any_in(floor, limit) };
     if !s.bounded {
         return if chosen.is_some() || f.capped_from.is_some() || unseen_below(u64::MAX) {
             StackSays::Unknown(Why::Unbounded)
@@ -2509,17 +2813,18 @@ fn judge_stack(
     // the holder (a register may be any inner frame's; a stack word rules
     // out the frames below its threshold), or a boundary inside the chosen
     // frame that would put the stack holder outside it.
-    let hides = |u: u64| -> bool {
-        if on_stack && d.start < u {
-            return false;
-        }
-        if u < slot {
-            registers.is_some() || threshold.is_some_and(|t| u >= t)
-        } else {
-            slot < u && u < limit && lowest.is_some_and(|low| low >= u.saturating_add(home))
-        }
+    let inner_from = if registers.is_some() {
+        Some(0)
+    } else {
+        threshold
     };
-    if f.uncertain.iter().any(|&u| hides(u)) {
+    let hidden_inner = inner_from.is_some_and(|t| any_in(t, slot));
+    // `slot < u < limit` with `u + home <= lowest`.
+    let hidden_inside = lowest.is_some_and(|low| {
+        low.checked_sub(home)
+            .is_some_and(|top| any_in(slot.saturating_add(1), limit.min(top.saturating_add(1))))
+    });
+    if hidden_inner || hidden_inside {
         return StackSays::Unknown(Why::UnreadFrame);
     }
     if on_stack && d.start < slot {
@@ -2547,19 +2852,14 @@ fn judge_stack(
         return StackSays::Nothing;
     };
     if via_register {
-        // Fix round G3, C1: a register is this frame's `this` only when the
-        // frame's flow proves that register holds `this + k` at the call,
-        // and it holds the object's start plus that `k`.
-        let proven = f.this_regs.get(&slot).is_some_and(|proof| {
-            registers.unwrap_or_default().iter().any(|&(value, index)| {
-                proof
-                    .iter()
-                    .any(|&(r, k)| r == index && value == d.start.wrapping_add(k as u64))
-            })
-        });
-        if !proven {
-            return StackSays::Unknown(Why::RegisterUnproven);
-        }
+        // Fix round G4, M-1: a nonvolatile register's value at the dump is
+        // the innermost running function's; it is the deciding frame's only
+        // where an unwind of the frames below proves the frame saved it
+        // unchanged, and the census does not unwind (rdex's x64
+        // `virtual_unwind` needs each frame's `.pdata` entry and the
+        // thread's whole context; x86 has no unwind data). So a register
+        // holder never decides: unknown.
+        return StackSays::Unknown(Why::RegisterUnproven);
     }
     match verdict {
         Verdict::Decides(destructor) => StackSays::Role(destructor),

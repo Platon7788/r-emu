@@ -1595,6 +1595,28 @@ pub(crate) const MAX_TOTAL_STACK_WORDS: u64 = 1 << 23;
 /// Enforced by `objects/dataflow.rs` (`State::set_slot`).
 pub(crate) const MAX_TRACKED_SLOTS: usize = 64;
 
+/// The most `(stack slot, head)` frame entries the object census keeps over
+/// every stack: 4,194,304. Each return-address word of a stack keeps one
+/// entry per held head its function stores, so a hostile stack of one
+/// return address repeated, into a function that stores many heads, grew
+/// them as `words × heads` (task K2 fix round G4, M-7b). Past it the frames
+/// are not analysed (`PE0194`) and an object their threads hold is
+/// `object.lifecycle.unknown`.
+///
+/// Enforced by `objects/mod.rs` (`Analysis::stack`).
+pub(crate) const MAX_FRAME_ENTRIES: u64 = 1 << 22;
+
+/// The code-analysis steps the object census's search for deleting
+/// destructors may spend, apart from the rest of the preparation: 16,777,216
+/// (task K2 fix round G4, M-4: every vftable slot is tried, and on the
+/// shared budget a large module's search could reach the ceiling that cuts
+/// every lifecycle short). Past it the classes not reached have no seed, and
+/// each of their objects' lifecycles is unknown by itself (`PE0194`, subject
+/// `deleting-destructor search`).
+///
+/// Enforced by `objects/prepare.rs` (`destructors`).
+pub(crate) const MAX_SEED_STEPS: u64 = 1 << 24;
+
 /// The most words the object census's pool test reads from heap blocks'
 /// headers, over the census: 4,194,304. Only captured words are read; heap
 /// blocks a hostile walk lets overlap would read them again for each. The
