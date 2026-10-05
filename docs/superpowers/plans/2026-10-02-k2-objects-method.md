@@ -217,17 +217,19 @@ Release build. The figure is the median of 5 `census_of_dump` calls, each after 
 
 - **`census_of_dump_is_unchanged_and_never_partial`: passes.** The census asks 134979 times. A cancel at ask 1, ask 67490 or ask 134979 answers `Cancelled`.
   - It runs in every build, the gate's debug one included. In debug it took 295 s on a host also running other cargo jobs, against 177 s for both tests in release. That is a new long pole for the gate suite.
-- **`census_of_dump_stops_within_100_ms`: passes since 2026-10-05 (stage GREEN part 2).** The largest gap is **43.6 ms** in a warm run of 21.6 s and **42.8 ms** in a cold run of 20.6 s, all of it CPU; the worst of the eight cancels answers in 52.0 ms, the median in 25.5 ms. It was **814.6 ms** before, 713 ms over the bound, which was not weakened.
-- **What the gaps were, and what fixed each** (`RDEX_CANCEL_WHERE=census_of_dump … where_the_largest_gaps_are`):
+- **`census_of_dump_stops_within_100_ms`: passes since 2026-10-05 (stage GREEN part 2).** It was **814.6 ms** before, 713 ms over a bound that was not weakened. Over five release runs on this host, which is also running the rest of the suite: largest gap **33.9 to 82.0 ms**, worst of the eight cancels **52.0 to 92.8 ms**, every run green. The spread is the host, not the code — the structural stretches the instrument names are all under 52 ms.
+- **What the gaps were, and what fixed each** (`RDEX_CANCEL_WHERE=census_of_dump … where_the_largest_gaps_are`, three rounds):
 
   | Was | Where | Now | Fix |
   |---|---|---|---|
-  | 691 ms, 117 ms | the vptr scan, one ask per captured region | 26 ms | an ask per `SCAN_POLL_BYTES` (1 MiB) of the range |
-  | 165 ms, then 213 ms once the search alone was chunked | `delay_load_stubs`: `stretches` **joins and copies** a whole section’s present runs, then one `memmem` over the result | 44 ms | the section is joined and searched a `STUB_SEARCH_CHUNK` (1 MiB) at a time, the chunks overlapping by the pattern’s length less one, so the hits are the hits of one pass (`cancel_asks.expected`: +18 asks on mshtml x64, nothing else moved) |
-  | 121 ms | the function map’s last ask is inside its fingerprint; after it came `function_spans` and then **freeing the map** — hundreds of thousands of small allocations | 33 ms | `FunctionMap::dropped_under` drops the facts in pieces with asks between them; the asks never stop the drop |
-  | 144 ms, 42 ms | `module_types`’ tail, `heads_of` over every image, and the sorts before the store scan | 32 ms | an ask per image while the heads are lifted, and one each side of every sort |
+  | 691 ms, 117 ms | the vptr scan, one ask per captured region | not in the top five | an ask per `SCAN_POLL_BYTES` (256 KiB) of the range |
+  | 165 ms, then 213 ms once the search alone was chunked | `delay_load_stubs`: `stretches` **joins and copies** a whole section’s present runs, then one `memmem` over the result | not in the top five | the section is joined and searched a `STUB_SEARCH_CHUNK` (1 MiB) at a time, the chunks overlapping by the pattern’s length less one, so the hits are the hits of one pass |
+  | 121 ms, of which 81 ms was **freeing the function map** | the map’s last ask is inside its fingerprint; `function_spans` and the free come after | 51.9 ms (its fingerprint’s own tail) + 28.2 ms | `Checkpoint::release`, so the free is the reaper’s; an ask each side of `function_spans` |
+  | 144 ms, 42 ms, then 73.6 ms in the sort alone | `module_types`’ tail, `heads_of` over every image, and **one `sort_by_key` over every module’s functions** | 28.2 ms | an ask per image, one each side of every sort, and `sorted_under` — a bottom-up merge sort asking every `SORT_CHUNK` (16,384) items, stable, tested against `sort_by_key` |
+  | 85 ms | `census_under` from the drafts loop to `Lifecycle::new`: **`pointers_in` never asked the probe** over tens of megabytes of the modules’ data | under 29 ms | an ask per 4,096 positions, and one between each piece of the work around it; `tag_containers` asks every 256 blocks |
+  | 49 ms, 82 ms under load | the tail of one module’s RTTI recovery, the free of its section copies among it | 43.6 ms | two polls in `scan::recover` and `Module::release`, as `bury` already did for a cancelled read (`cancel_asks.expected`: +2 asks per type recovery) |
 
-  The largest CPU-backed gap left is 36.1 ms, in the tail of RTTI recovery for one module.
+  Nothing in `objects/` is above **29 ms** now. The two largest left are the function map’s own fingerprint tail (51.9 ms) and the two `sink.note` summaries in `scan::recover` (43.6 ms) — both outside this task’s code, both named, both under the bound.
 - `thread_roots` asked the loader for a context per thread per world and each ask re-parsed the thread list; `MinidumpLoader::contexts_of_width` parses it and the system-info stream once for the whole pass (the review’s quadratic finding).
 
 ## Unchecked
@@ -242,6 +244,6 @@ Release build. The figure is the median of 5 `census_of_dump` calls, each after 
 - Frame boundaries are counted only from return addresses into modules with vftables.
 - Whether reachability ever demotes a false object. The witness has none at any tier, so the ablation shows it adds no precision here and cannot show more.
 - Where the census's time goes (44 to 152 MiB/s). Not profiled.
-- Whether the 36.1 ms tail of RTTI recovery, and the 43.6 ms largest gap it sits under, hold under the bound on a slower host. Measured on this one only; the margin is 2.3×.
+- Whether the 51.9 ms fingerprint tail and the 43.6 ms pair of  summaries hold under the bound on a slower host. Measured on this one only, where five runs spread from 33.9 to 82.0 ms on the gap and to 92.8 ms on a cancel: the margin is the host's, not a figure.
 
 `Also:` sources vptr words (served), the RTTI COL offset (served, exact start), P2 heads (served), K1 heap state (served), roots (registers, stacks, globals, TLS; served), a program-owned object table (refused until a sample proves its layout; COM and CRT later), lifecycle via thread stacks (served); consumers VectRE CLS (served via facade), P4 Observed tier (served), P5 field facts (served); states as tabled, all distinct; not-captured memory (refused as unknown, never "no object") | Frame change: "move truth to a table the program itself keeps": kept as an abstract proof, not as a named product.
