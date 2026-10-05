@@ -2205,6 +2205,38 @@ impl FunctionMap {
         self
     }
 
+    /// Drop the map's facts in pieces, asking `checkpoint` between them.
+    ///
+    /// A large module's map owns hundreds of thousands of small allocations
+    /// (a `Function` per entry with its names, fragments and evidence), and
+    /// freeing them is one stretch of work no ask interrupts: **81 ms** on
+    /// mshtml, measured by `rdex/tests/cancel_latency.rs` in task K2 stage
+    /// GREEN part 2, where a caller that wants only the spans drops the map
+    /// straight after taking them. The asks do not stop the drop — nothing
+    /// may leak — they only let a waiting probe be seen.
+    pub(crate) fn dropped_under(mut self, checkpoint: &Checkpoint<'_>) {
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        // The indexes first: plain tuples, one allocation each, so they are
+        // the cheap half and are dropped whole.
+        drop(std::mem::take(&mut self.ranges));
+        drop(std::mem::take(&mut self.data_segments));
+        let _ = stride.tick();
+        for f in std::mem::take(&mut self.functions) {
+            let _ = stride.tick();
+            drop(f);
+        }
+        for c in std::mem::take(&mut self.candidates) {
+            let _ = stride.tick();
+            drop(c);
+        }
+        for d in std::mem::take(&mut self.data) {
+            let _ = stride.tick();
+            drop(d);
+        }
+        let _ = stride.tick();
+        drop(self);
+    }
+
     /// [`sealed`](Self::sealed) under a build's checkpoint (task R8).
     fn sealed_with(
         mut self,

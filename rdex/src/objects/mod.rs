@@ -750,6 +750,12 @@ const TAIL: usize = 12;
 /// counted (`and N more`).
 const SUPPRESSED_LISTED: usize = 64;
 
+/// How much of a captured range the vptr scan reads between two asks of the
+/// cancel probe: 1 MiB. At the measured 44 to 152 MiB/s of the census that is
+/// 7 to 23 ms a chunk, well inside the 100 ms bound, and the ask itself is one
+/// atomic load per megabyte read.
+const SCAN_POLL_BYTES: u64 = 1 << 20;
+
 /// The bytes above a return address slot that still belong to the frame
 /// below it on x64: the four-register home space the caller leaves, where a
 /// `/Od` build spills its incoming `this` at its entry, plus the slot
@@ -819,7 +825,6 @@ pub(crate) fn census_under(
     let mut hits: Vec<(u64, usize)> = Vec::new();
     let mut stopped = false;
     'scan: for &(start, bytes) in &sorted {
-        checkpoint.check()?;
         for &width in &widths {
             let step = u64::from(width);
             // A range that reaches past the top of the address space, or whose
@@ -829,16 +834,25 @@ pub(crate) fn census_under(
                 continue;
             };
             while at.checked_add(step).is_some_and(|next| next <= end) {
-                let value = read_width(&bytes[(at - start) as usize..], width);
-                if let Some(&index) = by_head.get(&(width, value)) {
-                    if words.len() as u64 >= MAX_CANDIDATE_WORDS {
-                        stopped = true;
-                        break 'scan;
+                // One ask per chunk of the range, not one per range: the
+                // method says the scan cancels at every chunk, and until task
+                // K2 stage GREEN part 2 the code asked once per captured
+                // region, so one large region was scanned without an ask (the
+                // measured 691 ms and 117 ms gaps).
+                checkpoint.check()?;
+                let stop = at.saturating_add(SCAN_POLL_BYTES).min(end);
+                while at.checked_add(step).is_some_and(|next| next <= stop) {
+                    let value = read_width(&bytes[(at - start) as usize..], width);
+                    if let Some(&index) = by_head.get(&(width, value)) {
+                        if words.len() as u64 >= MAX_CANDIDATE_WORDS {
+                            stopped = true;
+                            break 'scan;
+                        }
+                        words.push((width, at, value));
+                        hits.push((at, index));
                     }
-                    words.push((width, at, value));
-                    hits.push((at, index));
+                    at += step;
                 }
-                at += step;
             }
         }
     }
@@ -1762,7 +1776,11 @@ impl Lifecycle {
         let sections = prepare::CodeSpans::new(&prepared.spans);
         let mut span_heads: HashMap<usize, HashSet<u64>> = HashMap::new();
         let mut stored_by: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut stride = checkpoint.stride(4096);
         for st in &prepared.stores {
+            if stride.tick() {
+                return Err(crate::cancel::Cancelled);
+            }
             if !held.contains(&st.head) {
                 continue;
             }
@@ -1775,6 +1793,7 @@ impl Lifecycle {
             }
         }
         let stored: HashSet<u64> = span_heads.values().flatten().copied().collect();
+        checkpoint.check()?;
         let mut holders: Vec<(u64, u32, u64)> = Vec::new();
         for (i, s) in stacks.iter().enumerate() {
             let i = u32::try_from(i).unwrap_or(u32::MAX);
@@ -1820,6 +1839,7 @@ impl Lifecycle {
         };
         let mut stride = checkpoint.stride(256);
         for s in stacks {
+            stride.tick();
             life.frames
                 .push(analysis.stack(s, &span_heads, &mut stride)?);
         }

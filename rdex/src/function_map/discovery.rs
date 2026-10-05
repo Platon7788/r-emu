@@ -611,8 +611,9 @@ fn walk_extent(
 /// import is bound — a dump's slot names the other module, the file's names
 /// the stub — and the code is the same in both.
 ///
-/// Asks `checkpoint` once per section and every [`cancel::PER_ITEM`] `lea`
-/// matches (task R8).
+/// Asks `checkpoint` once per section, once per [`STUB_SEARCH_CHUNK`] bytes
+/// searched, and every [`cancel::PER_ITEM`] `lea` matches (task R8; the
+/// per-chunk ask in K2 stage GREEN part 2).
 pub(super) fn delay_load_stubs(
     image: &PeImage,
     delay_slots: &BTreeSet<u32>,
@@ -640,44 +641,64 @@ pub(super) fn delay_load_stubs(
         // zero byte, so it lies inside one stretch or nowhere; a stub read
         // past a stretch reads the zero fill after it, as it did in the flat
         // image.
-        let found = bytes
-            .stretches(start..end)
-            .into_iter()
-            .flat_map(|(rva, code)| {
-                memchr::memmem::find_iter(&code, &[0x48, 0x8D, 0x05])
-                    .map(|at| rva + at - start)
-                    .collect::<Vec<usize>>()
-            });
-        for at in found {
-            if stride.tick() {
-                break;
+        //
+        // Taken a chunk at a time, with an ask between chunks: joining a
+        // whole section's present runs copies them (`stretches` owns what it
+        // joins), and the search over the result is one stretch of work the
+        // probe never saw — 213 ms on a large `.text` (task K2 stage GREEN
+        // part 2, the cancel-latency round). The chunks overlap by the
+        // pattern's length less one, so the hits are exactly the hits of one
+        // pass over the whole section; a stub found twice inserts the same
+        // pair twice, which is the same map.
+        let mut chunk = start;
+        'section: while chunk < end {
+            if checkpoint.poll() {
+                break 'section;
             }
-            let Some(stub) = (at + 12 <= end - start)
-                .then(|| bytes.read_array::<12>(start + at))
-                .flatten()
-            else {
-                continue;
-            };
-            if stub[7] != 0xE9 {
-                continue;
+            let stop = (chunk + STUB_SEARCH_CHUNK).min(end);
+            let upto = (stop + 2).min(end);
+            for (rva, code) in bytes.stretches(chunk..upto) {
+                for hit in memchr::memmem::find_iter(&code, &[0x48, 0x8D, 0x05]) {
+                    let at = rva + hit - start;
+                    if stride.tick() {
+                        break 'section;
+                    }
+                    let Some(stub) = (at + 12 <= end - start)
+                        .then(|| bytes.read_array::<12>(start + at))
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    if stub[7] != 0xE9 {
+                        continue;
+                    }
+                    let Some(rva) = u32::try_from(start + at).ok() else {
+                        continue;
+                    };
+                    let disp = i32::from_le_bytes([stub[3], stub[4], stub[5], stub[6]]);
+                    let jump = i32::from_le_bytes([stub[8], stub[9], stub[10], stub[11]]);
+                    let slot = i64::from(rva) + 7 + i64::from(disp);
+                    let merge = i64::from(rva) + 12 + i64::from(jump);
+                    let (Ok(slot), Ok(merge)) = (u32::try_from(slot), u32::try_from(merge)) else {
+                        continue;
+                    };
+                    if delay_slots.contains(&slot) && image.is_code_rva(merge) {
+                        out.insert(rva, slot);
+                    }
+                }
             }
-            let Some(rva) = u32::try_from(start + at).ok() else {
-                continue;
-            };
-            let disp = i32::from_le_bytes([stub[3], stub[4], stub[5], stub[6]]);
-            let jump = i32::from_le_bytes([stub[8], stub[9], stub[10], stub[11]]);
-            let slot = i64::from(rva) + 7 + i64::from(disp);
-            let merge = i64::from(rva) + 12 + i64::from(jump);
-            let (Ok(slot), Ok(merge)) = (u32::try_from(slot), u32::try_from(merge)) else {
-                continue;
-            };
-            if delay_slots.contains(&slot) && image.is_code_rva(merge) {
-                out.insert(rva, slot);
-            }
+            chunk = stop;
         }
     }
     out
 }
+
+/// How many bytes of a section [`delay_load_stubs`] joins and searches between
+/// two asks of the cancel probe: 1 MiB. Joining and searching a 20 MiB `.text`
+/// in one go is a stretch no ask interrupts, which is where the measured 165 ms
+/// (then 213 ms, once the search alone was chunked and the join was not) gap
+/// was.
+const STUB_SEARCH_CHUNK: usize = 1 << 20;
 
 // ===========================================================================
 // x64: code pointers the base relocations name

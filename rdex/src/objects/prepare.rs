@@ -142,12 +142,18 @@ pub(crate) fn prepare_under(
             chain_heads.entry(class).or_default().extend(chain);
         }
     }
+    let mut stride = checkpoint.stride(256);
     for chain in chain_heads.values_mut() {
+        if stride.tick() {
+            return Err(Cancelled);
+        }
         chain.sort_unstable();
         chain.dedup();
     }
+    checkpoint.check()?;
     heads.sort_by_key(|h| (h.head, h.width));
     heads.dedup_by_key(|h| (h.head, h.width));
+    checkpoint.check()?;
     let mut spans = Vec::new();
     let mut functions = Vec::new();
     let mut names: Vec<(u64, u64, String)> = Vec::new();
@@ -160,13 +166,18 @@ pub(crate) fn prepare_under(
         functions.extend_from_slice(image.functions);
     }
     // A section listed twice (two modules at one base) is one section.
+    checkpoint.check()?;
     spans.sort_by_key(|s| (s.start, s.end, s.executable, s.writable));
     spans.dedup();
+    checkpoint.check()?;
     names.sort_by_key(|n| n.0);
     names.dedup_by_key(|n| n.0);
     let names = SpanNames(names);
+    checkpoint.check()?;
     functions.sort_by_key(|f| (f.start, f.owner));
     functions.dedup_by_key(|f| f.start);
+    checkpoint.check()?;
+    checkpoint.check()?;
     let mut budget = Budget::new(MAX_FLOW_STEPS);
     let mut refusals = Vec::new();
     let mut prepared = Prepared {

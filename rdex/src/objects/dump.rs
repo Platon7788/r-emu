@@ -397,7 +397,16 @@ fn module_types(
             continue;
         }
         let functions = match FunctionMap::of_mapped_memory_with(code, base, Some(&types), &maps) {
-            Ok(map) => function_spans(&map),
+            Ok(map) => {
+                // The map's own last ask is inside its fingerprint; taking the
+                // spans out of it, and freeing it again, are this loop's work
+                // (the measured 43 ms and 81 ms stretches, task K2 stage GREEN
+                // part 2).
+                checkpoint.check()?;
+                let spans = function_spans(&map);
+                map.dropped_under(checkpoint);
+                spans
+            }
             Err(error) if crate::cancel::is_cancelled(&error) => return Err(Cancelled),
             Err(error) => {
                 refusals.push(refused(
@@ -408,6 +417,7 @@ fn module_types(
                 Vec::new()
             }
         };
+        checkpoint.check()?;
         out.push(ModuleTypes {
             base,
             size,
