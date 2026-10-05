@@ -274,6 +274,35 @@ fn a_memory_info_list_past_the_ceiling_is_refused_by_name() {
     );
 }
 
+/// The module set holds a memory-info list to the same ceiling as the hidden
+/// door: exactly [`MAX_MEMORY_INFO_ROWS`] rows are walked, one more is not,
+/// and the `PE0222` says why by the ceiling's name.
+#[test]
+fn the_module_set_walks_a_memory_info_list_up_to_the_ceiling_and_no_further() {
+    let past_the_ceiling = |set: &rdex::ModuleSet| {
+        set.diagnostics
+            .by_code("PE0222")
+            .iter()
+            .any(|entry| entry.message.contains("MAX_MEMORY_INFO_ROWS"))
+    };
+    for (count, refused) in [
+        (MAX_MEMORY_INFO_ROWS, false),
+        (MAX_MEMORY_INFO_ROWS + 1, true),
+    ] {
+        let rows: Vec<InfoRow> = (0..count as u64)
+            .map(|index| free_row(0x1_0000 + index * 0x1000))
+            .collect();
+        let file = DumpFile::write(&format!("set-rows-{count}"), &build_dump(&[], &rows));
+        let set = file.load().module_set().expect("the set is not refused");
+        assert_eq!(
+            past_the_ceiling(&set),
+            refused,
+            "{count} rows: {}",
+            set.diagnostics
+        );
+    }
+}
+
 /// More uncovered `MEM_IMAGE` allocations than [`MAX_HIDDEN_MODULES`] —
 /// each row its own allocation, no module list to cover any — is refused
 /// by name on both doors rather than returned as a list the ceiling was

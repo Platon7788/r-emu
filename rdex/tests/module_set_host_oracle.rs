@@ -1537,6 +1537,37 @@ mod oracle {
         );
     }
 
+    /// The entries that count something are said only when there is something
+    /// to count: the honest full dump holds every module's bytes (`PE0223`) and
+    /// no two images at one base (`PE0224`); the dump with no memory-info list
+    /// leaves extents unconfirmed, and says so once (`counted_entries` is held
+    /// to exact counts by its unit test).
+    #[test]
+    fn counted_entries_are_said_only_when_something_is_counted() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let honest = set_of(&fixture.full);
+        let codes = |set: &ModuleSet, code: &str| -> Vec<String> {
+            set.diagnostics
+                .by_code(code)
+                .iter()
+                .map(|entry| format!("{}: {}", entry.subject, entry.message))
+                .collect()
+        };
+        assert_eq!(codes(&honest, "PE0223"), Vec::<String>::new());
+        assert_eq!(codes(&honest, "PE0224"), Vec::<String>::new());
+        let unconfirmed = set_of(&fixture.no_memory_info);
+        let summary = unconfirmed
+            .diagnostics
+            .by_code("PE0227")
+            .into_iter()
+            .filter(|entry| entry.subject == "claimed extents")
+            .count();
+        assert_eq!(summary, 1, "{:?}", codes(&unconfirmed, "PE0227"));
+    }
+
     /// `(found, diagnostics)` of the lenient hidden-module door.
     fn hidden_of(path: &PathBuf) -> (Vec<HiddenModule>, rdex::Diagnostics) {
         MinidumpLoader::load(path)
@@ -1693,6 +1724,12 @@ mod oracle {
             "the typed run names the map's header as not this image"
         );
         assert!(!claiming.extent.is_proven() && claiming.extent.is_contradicted());
+        // The map's own run is its typed witness, and it proves the map.
+        assert!(
+            injected.extent.typed.is_some() && injected.extent.is_proven(),
+            "the injected image's extent is typed and proven: {:?}",
+            injected.extent
+        );
         assert!(
             set.diagnostics
                 .by_code("PE0227")

@@ -850,7 +850,9 @@ impl MinidumpLoader<'_> {
             .collect();
         for module in &mut set.modules {
             module.extent.allocation = extent_of_allocation(module.base);
-            if memory_info.is_some() && !trusts(module.base) {
+            // `trusts` is false without a memory-info list, and then no run is
+            // typed: the typed witness is read wherever the allocation is not.
+            if !trusts(module.base) {
                 module.extent.typed = typed_at.get(&module.base).copied();
             }
         }
@@ -914,11 +916,7 @@ impl MinidumpLoader<'_> {
         // an allocation base not read) the bytes do: the layout test, and a claim
         // the header sits inside. See this module's doc for what the layout test
         // was calibrated against.
-        let in_an_image = Spans::new(
-            runs.iter()
-                .map(|run| (run.base, u128::from(run.base) + u128::from(run.extent)))
-                .collect(),
-        );
+        let in_an_image = run_spans(&runs);
         // Every *claimed* range, for classifying a candidate inside one — never
         // for suppressing it (`ClaimIndex`).
         let claims = ClaimIndex::new(&set.modules);
@@ -931,10 +929,11 @@ impl MinidumpLoader<'_> {
         for (&(base, section_count, size_of_image), &(own, allocation)) in
             candidates.iter().zip(&witnesses)
         {
-            if set.bases.contains(&base) || in_an_image.contains(base) {
-                // It is already in the set, or inside a `MEM_IMAGE` image the
-                // region types show — every header on a 64 KiB boundary there
-                // begins an image of its own (`image_runs`), so this one does not.
+            if in_an_image.contains(base) {
+                // Inside a `MEM_IMAGE` image the region types show — every header
+                // on a 64 KiB boundary there begins an image of its own
+                // (`image_runs`), so this one does not. A base the set holds is
+                // not swept at all (`SweepSkip`).
                 continue;
             }
             let layout = header_layout(&memory, base);
@@ -942,8 +941,7 @@ impl MinidumpLoader<'_> {
             // Which image's claimed range it sits inside, where that is the only
             // thing the dump can say about it: `None` when the memory-info list
             // settles the question instead, or when nothing claims it.
-            let decided = own == Some(true) || allocation.is_some();
-            let inside = if decided {
+            let inside = if verdict.by_the_memory_manager() {
                 None
             } else {
                 claims.claimant_of(base)
@@ -957,7 +955,7 @@ impl MinidumpLoader<'_> {
             // and it is reported as undecidable rather than assumed either way
             // (the security review of b6b12774).
             let (admit, entry) = match (inside, verdict) {
-                (Some(_), _) | (None, SweptHeader::Module) => (true, None),
+                (Some(_), _) | (None, SweptHeader::Module | SweptHeader::Mapped) => (true, None),
                 (None, SweptHeader::DataMemory) => (
                     false,
                     Some(Refusal::note(
@@ -1076,77 +1074,9 @@ impl MinidumpLoader<'_> {
         for module in &mut modules {
             module.bytes = bytes_of(&captured, &memory, module.base, module.size);
         }
-        let without_bytes = modules
-            .iter()
-            .filter(|module| module.bytes.is_empty())
-            .count();
-        if without_bytes > 0 {
-            diagnostics.push(Refusal::degraded(
-                "captured bytes",
-                format!(
-                    "{without_bytes} of the {} images in this set have no captured byte, so nothing is read out of them: their name and extent are the only facts this dump carries about them, and any analysis over them is empty rather than negative",
-                    modules.len()
-                ),
-                MODULE_SET_WITHOUT_BYTES,
-            ));
-        }
-
         modules.sort_by(|a, b| a.base.cmp(&b.base).then_with(|| a.size.cmp(&b.size)));
-        for pair in modules.windows(2) {
-            if pair[0].base == pair[1].base {
-                diagnostics.push(Refusal::note(
-                    format!("{:#x}", pair[0].base),
-                    format!(
-                        "two images of this set are at {:#x}: {} by its {} ({:#x} bytes) and {} by its {} ({:#x} bytes). Both are reported rather than folded: their sources disagree about the image at that base, and one known shape of it is a WoW64 dump read as the x86-64 process it describes, which lists the process image twice",
-                        pair[0].base,
-                        pair[0].label(),
-                        pair[0].provenance.source(),
-                        pair[0].size,
-                        pair[1].label(),
-                        pair[1].provenance.source(),
-                        pair[1].size
-                    ),
-                    MODULE_SET_DUPLICATE_BASE,
-                ));
-            }
-        }
-        // An extent that something **contradicts** is one image's own story and
-        // is named per image: the tampered or stale claim this rule exists for,
-        // and rare. An extent that nothing *confirms* — the page at the base is
-        // not in the dump — is true of every module of a `MiniDumpNormal` dump,
-        // so it is counted once rather than said 121 times.
-        let mut unconfirmed = 0usize;
-        for module in &modules {
-            if module.extent.is_proven() {
-                continue;
-            }
-            if !module.extent.is_contradicted() {
-                unconfirmed += 1;
-                continue;
-            }
-            let why = module
-                .extent
-                .why_unproven()
-                .expect("an unproven extent says why");
-            diagnostics.push(Refusal::degraded(
-                format!("{:#x}", module.base),
-                format!(
-                    "the extent of the image at {:#x} (in this set by its {}) is contradicted by the image itself: {why}. Its claimed range is reported, and it suppresses no evidence of another image mapped inside it",
-                    module.base,
-                    module.provenance.source()
-                ),
-                MODULE_SET_EXTENT_NOT_PROVEN,
-            ));
-        }
-        if unconfirmed > 0 {
-            diagnostics.push(Refusal::degraded(
-                "claimed extents",
-                format!(
-                    "the extent of {unconfirmed} of the {} images in this set is not confirmed by a witness outside the claim's own source: the page at the base is not in the dump or is not a PE header, or neither the memory-info list's allocation nor its region types confirm it (a dump written without MiniDumpWithFullMemoryInfo has neither). None of those claimed ranges suppresses evidence of another image mapped inside it",
-                    modules.len()
-                ),
-                MODULE_SET_EXTENT_NOT_PROVEN,
-            ));
+        for entry in counted_entries(&modules) {
+            diagnostics.push(entry);
         }
         for (first, second) in overlapping_images(&modules) {
             let (a, b) = (&modules[first], &modules[second]);
@@ -1351,9 +1281,12 @@ impl AllocationWitness {
 /// What a swept header is, by the one rule both doors apply ([`judge_header`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SweptHeader {
-    /// A module of the process: its region or its allocation is executable, or
-    /// its bytes lie the way a loader maps an image.
+    /// A module of the process by the memory manager: its own region, or its
+    /// allocation where that is read, is executable.
     Module,
+    /// A module of the process by its bytes alone: they lie the way a loader
+    /// maps an image ([`HeaderLayout::Mapped`]).
+    Mapped,
     /// Not decided by the memory-info list nor by its bytes: reported, with a
     /// `PE0226`.
     Undecided,
@@ -1387,10 +1320,29 @@ pub(super) fn judge_header(
         return SweptHeader::DataMemory;
     }
     match layout() {
-        HeaderLayout::Mapped => SweptHeader::Module,
+        HeaderLayout::Mapped => SweptHeader::Mapped,
         HeaderLayout::FileLayout => SweptHeader::FileLayout,
         HeaderLayout::Undecided => SweptHeader::Undecided,
     }
+}
+
+impl SweptHeader {
+    /// The memory-info list decided it ([`Module`](Self::Module) or
+    /// [`DataMemory`](Self::DataMemory)); otherwise the bytes did, and a claim
+    /// the header sits inside is all else the dump can say about it.
+    pub(super) fn by_the_memory_manager(self) -> bool {
+        matches!(self, Self::Module | Self::DataMemory)
+    }
+}
+
+/// The spans of the images the region types show, `[base, base + extent)` —
+/// what both doors hold a swept header against.
+pub(super) fn run_spans(runs: &[ImageRun]) -> Spans {
+    Spans::new(
+        runs.iter()
+            .map(|run| (run.base, u128::from(run.base) + u128::from(run.extent)))
+            .collect(),
+    )
 }
 
 /// The `PE0226` both doors say for a [`SweptHeader::Undecided`] header.
@@ -1676,6 +1628,86 @@ impl SweepSkip {
     }
 }
 
+/// The entries that count or pair the images of a set **sorted by base**: one
+/// `PE0223` for the images with no captured byte, a `PE0224` per two images at
+/// one base, a `PE0227` per contradicted extent and one for the extents nothing
+/// confirms — each said only when there is something to say.
+fn counted_entries(modules: &[SetModule]) -> Vec<Refusal> {
+    let mut entries = Vec::new();
+    let without_bytes = modules
+        .iter()
+        .filter(|module| module.bytes.is_empty())
+        .count();
+    if without_bytes > 0 {
+        entries.push(Refusal::degraded(
+            "captured bytes",
+            format!(
+                "{without_bytes} of the {} images in this set have no captured byte, so nothing is read out of them: their name and extent are the only facts this dump carries about them, and any analysis over them is empty rather than negative",
+                modules.len()
+            ),
+            MODULE_SET_WITHOUT_BYTES,
+        ));
+    }
+
+    for pair in modules.windows(2) {
+        if pair[0].base == pair[1].base {
+            entries.push(Refusal::note(
+                format!("{:#x}", pair[0].base),
+                format!(
+                    "two images of this set are at {:#x}: {} by its {} ({:#x} bytes) and {} by its {} ({:#x} bytes). Both are reported rather than folded: their sources disagree about the image at that base, and one known shape of it is a WoW64 dump read as the x86-64 process it describes, which lists the process image twice",
+                    pair[0].base,
+                    pair[0].label(),
+                    pair[0].provenance.source(),
+                    pair[0].size,
+                    pair[1].label(),
+                    pair[1].provenance.source(),
+                    pair[1].size
+                ),
+                MODULE_SET_DUPLICATE_BASE,
+            ));
+        }
+    }
+    // An extent that something **contradicts** is one image's own story and
+    // is named per image: the tampered or stale claim this rule exists for,
+    // and rare. An extent that nothing *confirms* — the page at the base is
+    // not in the dump — is true of every module of a `MiniDumpNormal` dump,
+    // so it is counted once rather than said 121 times.
+    let mut unconfirmed = 0usize;
+    for module in modules {
+        if module.extent.is_proven() {
+            continue;
+        }
+        if !module.extent.is_contradicted() {
+            unconfirmed += 1;
+            continue;
+        }
+        let why = module
+            .extent
+            .why_unproven()
+            .expect("an unproven extent says why");
+        entries.push(Refusal::degraded(
+            format!("{:#x}", module.base),
+            format!(
+                "the extent of the image at {:#x} (in this set by its {}) is contradicted by the image itself: {why}. Its claimed range is reported, and it suppresses no evidence of another image mapped inside it",
+                module.base,
+                module.provenance.source()
+            ),
+            MODULE_SET_EXTENT_NOT_PROVEN,
+        ));
+    }
+    if unconfirmed > 0 {
+        entries.push(Refusal::degraded(
+            "claimed extents",
+            format!(
+                "the extent of {unconfirmed} of the {} images in this set is not confirmed by a witness outside the claim's own source: the page at the base is not in the dump or is not a PE header, or neither the memory-info list's allocation nor its region types confirm it (a dump written without MiniDumpWithFullMemoryInfo has neither). None of those claimed ranges suppresses evidence of another image mapped inside it",
+                modules.len()
+            ),
+            MODULE_SET_EXTENT_NOT_PROVEN,
+        ));
+    }
+    entries
+}
+
 /// Every claimed range, for **classifying** a header inside one — never for
 /// suppressing it. `Spans`' shape with the claimant kept: sorted by base, each
 /// entry carrying the furthest end reached by any range up to it and whose base
@@ -1812,7 +1844,7 @@ fn overlapping_images(modules: &[SetModule]) -> Vec<(usize, usize)> {
 #[inline(always)]
 fn step() {
     #[cfg(test)]
-    module_set_tests::STEPS.with(|steps| steps.set(steps.get() + 1));
+    module_set_tests::count_step();
 }
 
 /// A [`ModuleName`] from `text` when `text` is not blank; `None` when it is —
@@ -2013,8 +2045,8 @@ fn bytes_of(
         // upward only in a case the arithmetic cannot reach.
         held = held.saturating_add(u64::try_from(overlap).unwrap_or(u64::MAX));
     }
-    let mut page = [0u8; PAGE as usize];
-    let header = memory.read(base, &mut page).is_ok() && pe_header_at(&page).is_some();
+    // The one header reader both doors use (`header_at`).
+    let header = header_at(memory, base).is_some();
     ModuleBytes {
         captured: held,
         header,

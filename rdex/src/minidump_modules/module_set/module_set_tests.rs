@@ -8,6 +8,33 @@ use super::*;
 thread_local! {
     /// The work [`super::step`] counts, per test thread.
     pub(super) static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The work a test allows before [`count_step`] stops it — `u64::MAX`
+    /// unless a test sets one ([`within`]).
+    static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// One unit of work, counted, and **refused past the test's budget**: a pass
+/// that never ends fails its test by name instead of hanging it (a loop whose
+/// cursor stops advancing is the shape this catches).
+pub(super) fn count_step() {
+    let steps = STEPS.with(|steps| {
+        steps.set(steps.get() + 1);
+        steps.get()
+    });
+    let budget = BUDGET.with(std::cell::Cell::get);
+    assert!(
+        steps <= budget,
+        "the pass took more than its budget of {budget} steps"
+    );
+}
+
+/// Run `work` with the step counter reset and at most `budget` steps allowed.
+fn within<T>(budget: u64, work: impl FnOnce() -> T) -> T {
+    STEPS.with(|steps| steps.set(0));
+    BUDGET.with(|limit| limit.set(budget));
+    let out = work();
+    BUDGET.with(|limit| limit.set(u64::MAX));
+    out
 }
 
 /// Run `work` with the step counter reset, and answer what it counted.
@@ -188,33 +215,45 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
 fn the_captured_byte_count_sums_the_ranges_that_overlap_the_module() {
     // Disjoint, sorted ranges: the module spans the gap between two of them.
     let captured = [(0x1000u64, 0x2000u64), (0x3000, 0x3800), (0x9000, 0xa000)];
-    let sum = |base: u64, size: u64| -> u64 {
-        let end = u128::from(base) + u128::from(size);
-        let begin = captured
-            .partition_point(|&(start, _)| start <= base)
-            .saturating_sub(1);
-        let mut held = 0u64;
-        for &(start, stop) in &captured[begin..] {
-            if u128::from(start) >= end {
-                break;
-            }
-            if u128::from(stop) <= u128::from(base) {
-                continue;
-            }
-            held +=
-                u64::try_from(u128::from(stop).min(end) - u128::from(start).max(u128::from(base)))
-                    .unwrap();
-        }
-        held
-    };
+    let header = tiny_header(0x1000);
+    let memory = MinidumpMemory::from_sorted_regions(vec![remu64::memory::MemoryRegionRef {
+        address: 0x9000,
+        data: &header,
+        permissions: remu64::memory::Permission::READ,
+    }]);
+    let held = |base: u64, size: u64| bytes_of(&captured, &memory, base, size);
     assert_eq!(
-        sum(0x1000, 0x3000),
+        held(0x1000, 0x3000).captured,
         0x1000 + 0x800,
         "both ranges, not the gap"
     );
-    assert_eq!(sum(0x1800, 0x1000), 0x800, "a partial overlap of the first");
-    assert_eq!(sum(0x5000, 0x1000), 0, "a module the dump holds nothing of");
-    assert_eq!(sum(0x9000, 0x1000), 0x1000, "the last range, whole");
+    assert_eq!(
+        held(0x1800, 0x1000).captured,
+        0x800,
+        "a partial overlap of the first"
+    );
+    assert_eq!(
+        held(0x3400, 0x1000).captured,
+        0x400,
+        "the tail of the second"
+    );
+    assert_eq!(
+        held(0x5000, 0x1000).captured,
+        0,
+        "a module the dump holds nothing of"
+    );
+    assert_eq!(
+        held(0x9000, 0x1000).captured,
+        0x1000,
+        "the last range, whole"
+    );
+    // The header flag is the one header reader's answer.
+    assert!(held(0x9000, 0x1000).header);
+    assert!(
+        !held(0x1000, 0x1000).header,
+        "no bytes captured there in this memory"
+    );
+    assert!(!held(0x9000, 0x1000).is_empty() && held(0x5000, 0x1000).is_empty());
 }
 
 #[test]
@@ -271,30 +310,104 @@ fn an_empty_set_consulted_everything_and_a_degraded_one_names_what_it_missed() {
 
 #[test]
 fn the_provenance_and_name_source_labels_are_one_word_each() {
-    for provenance in [
-        ModuleProvenance::Listed,
-        ModuleProvenance::LoaderList {
-            which: LdrList::InLoadOrder,
-        },
-        ModuleProvenance::MappedImageRegion { region: (0, 0) },
-        ModuleProvenance::HeaderSweep {
-            section_count: 0,
-            layout: HeaderLayout::Mapped,
-        },
+    let layout = HeaderLayout::Mapped;
+    for (provenance, expected) in [
+        (ModuleProvenance::Listed, "module-list"),
+        (
+            ModuleProvenance::LoaderList {
+                which: LdrList::InLoadOrder,
+            },
+            "peb-ldr",
+        ),
+        (
+            ModuleProvenance::MappedImageRegion { region: (0, 0) },
+            "mem-image-region",
+        ),
+        (
+            ModuleProvenance::HeaderSweep {
+                section_count: 0,
+                layout,
+            },
+            "header-sweep",
+        ),
+        (
+            ModuleProvenance::InsideClaimedRange {
+                inside: 0,
+                section_count: 0,
+                layout,
+            },
+            "inside-a-claimed-range",
+        ),
     ] {
-        let source = provenance.source();
-        assert!(!source.is_empty() && !source.contains(' '), "{source:?}");
+        assert_eq!(provenance.source(), expected);
     }
-    for source in [
-        ModuleNameSource::ModuleList,
-        ModuleNameSource::LdrFullDllName,
-        ModuleNameSource::LdrBaseDllName,
-        ModuleNameSource::ExportDirectory,
-        ModuleNameSource::DebugDirectoryPdbPath,
+    for (source, expected) in [
+        (ModuleNameSource::ModuleList, "module-list"),
+        (ModuleNameSource::LdrFullDllName, "ldr-full-dll-name"),
+        (ModuleNameSource::LdrBaseDllName, "ldr-base-dll-name"),
+        (ModuleNameSource::ExportDirectory, "export-directory"),
+        (
+            ModuleNameSource::DebugDirectoryPdbPath,
+            "debug-directory-pdb",
+        ),
     ] {
-        let label = source.label();
-        assert!(!label.is_empty() && !label.contains(' '), "{label:?}");
+        assert_eq!(source.label(), expected);
     }
+}
+
+/// The typed witness's upper bound: the owned rows may end anywhere in the
+/// claim's last allocation granule — Windows 11's committed page past
+/// `SizeOfImage` included — and not one page past that granule.
+#[test]
+fn a_typed_run_past_the_claims_last_granule_does_not_confirm_it() {
+    let typed = |reach| TypedRun {
+        reach,
+        foreign: None,
+    };
+    // A claim ending mid-granule: up to the granule boundary, and no further.
+    assert!(typed(0x3c000).confirms(0x3b000));
+    assert!(typed(0x40000).confirms(0x3b000));
+    assert!(!typed(0x41000).confirms(0x3b000));
+    assert!(!typed(0x4b000).confirms(0x3b000));
+    // A claim ending on a granule boundary: exactly there.
+    assert!(typed(0x30000).confirms(0x30000));
+    assert!(!typed(0x31000).confirms(0x30000));
+    // A claim not on a page: held to its page-rounded end's granule.
+    assert!(typed(0x10000).confirms(0x2800));
+    assert!(!typed(0x11000).confirms(0x2800));
+    // And the lower bound: a whole granule short of the claim's end is short.
+    assert!(!typed(0x20000).confirms(0x30000));
+    assert!(typed(0x21000).confirms(0x30000));
+}
+
+/// `why_unproven` names the witness that is actually at fault: an allocation
+/// that reaches the claim is not the reason, so a missing header is.
+#[test]
+fn why_unproven_blames_the_allocation_only_when_it_falls_short() {
+    for allocation in [0x5000u64, 0x6000] {
+        let extent = ModuleExtent {
+            claimed: 0x5000,
+            header: None,
+            allocation: Some(allocation),
+            typed: None,
+        };
+        let why = extent.why_unproven().expect("no header: unproven");
+        assert!(why.contains("is not in the dump"), "{why}");
+        assert!(!extent.is_contradicted());
+    }
+    let short = ModuleExtent {
+        claimed: 0x5000,
+        header: None,
+        allocation: Some(0x4fff),
+        typed: None,
+    };
+    assert!(
+        short
+            .why_unproven()
+            .expect("unproven")
+            .contains("reaches past the MEM_IMAGE allocation")
+    );
+    assert!(short.is_contradicted());
 }
 
 // ===========================================================================
@@ -417,6 +530,15 @@ fn overlapping_images_are_found_without_comparing_every_pair() {
     ];
     assert_eq!(overlapping_images(&modules), vec![(1, 2), (1, 3)]);
 
+    // The holder is the image that first reached the furthest end: a later image
+    // ending at the same address does not take it over.
+    let tied = [
+        module(0x1000, 0x8000, Some(0x8000), None), // 0x1000..0x9000
+        module(0x2000, 0x7000, Some(0x7000), None), // 0x2000..0x9000, inside it
+        module(0x3000, 0x1000, Some(0x1000), None), // inside both
+    ];
+    assert_eq!(overlapping_images(&tied), vec![(0, 1), (0, 2)]);
+
     // Two images at one base are PE0224's fact, not an overlap.
     let twice = [
         module(0x1000, 0x1000, Some(0x1000), None),
@@ -473,6 +595,13 @@ fn the_sets_passes_stay_linear_on_a_hostile_shape() {
     assert!(
         building <= 4 * N,
         "building and re-asking a set of {N} images cost {building} steps, which is not linear"
+    );
+    // And the meter counts: a bound held by a counter that never moves holds
+    // nothing.
+    assert!(
+        building >= 2 * N,
+        "{building} steps for {} pushes and asks: the counter is not counting",
+        2 * N
     );
 
     // The overlap scan: one step per image, and N-1 overlaps found.
@@ -690,6 +819,9 @@ fn the_claim_index_names_the_covering_image_and_not_the_image_itself() {
     ];
     let claims = ClaimIndex::new(&modules);
     assert_eq!(claims.claimant_of(0x5000), Some(0x1000));
+    // The claim's last byte is inside it; its end is not.
+    assert_eq!(claims.claimant_of(0x8fff), Some(0x1000));
+    assert_eq!(claims.claimant_of(0x9000), None);
     assert_eq!(claims.claimant_of(0x2000), Some(0x1000));
     assert_eq!(claims.claimant_of(0x1000), None);
     assert_eq!(claims.claimant_of(0x18000), None);
@@ -961,7 +1093,9 @@ fn rows_are_cut_at_granule_headers_once_each() {
         row(0x50000, 0x20000, 0x50000, MEM_IMAGE),
     ];
     let headers = [0x10000u64, 0x20000, 0x30000, 0x40000, 0x50000, 0x70000];
-    let pieces = cut_at_headers(rows, &headers);
+    // A cursor that stops advancing loops forever; the budget turns that into a
+    // failure (4 rows and 6 headers take well under 64 steps).
+    let pieces = within(64, || cut_at_headers(rows, &headers));
     let shape: Vec<(u64, u64)> = pieces.iter().map(|r| (r.base, r.size)).collect();
     assert_eq!(
         shape,
@@ -1471,7 +1605,7 @@ fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
     for own in [None, Some(false)] {
         assert_eq!(
             judge_header(own, None, || HeaderLayout::Mapped),
-            SweptHeader::Module
+            SweptHeader::Mapped
         );
         assert_eq!(
             judge_header(own, None, || HeaderLayout::FileLayout),
@@ -1501,4 +1635,251 @@ fn an_image_runs_size_is_its_header_else_its_reach() {
     };
     assert_eq!(run(Some(0x2800)).size(), 0x2800);
     assert_eq!(run(None).size(), 0x3000);
+}
+
+/// Which judgements the memory-info list made — the ones a claimed range never
+/// reclassifies — and the spans both doors hold a swept header against.
+#[test]
+fn the_memory_manager_decides_module_and_data_and_runs_span_their_extent() {
+    for (verdict, by_memory) in [
+        (SweptHeader::Module, true),
+        (SweptHeader::DataMemory, true),
+        (SweptHeader::Mapped, false),
+        (SweptHeader::FileLayout, false),
+        (SweptHeader::Undecided, false),
+    ] {
+        assert_eq!(verdict.by_the_memory_manager(), by_memory, "{verdict:?}");
+    }
+    let run = |base, extent| ImageRun {
+        base,
+        extent,
+        header: None,
+        known: false,
+        foreign: None,
+    };
+    let spans = run_spans(&[run(0x1_0000, 0x3000), run(0x4_0000, 0x1000)]);
+    for (address, inside) in [
+        (0xffff, false),
+        (0x1_0000, true),
+        (0x1_2fff, true),
+        (0x1_3000, false),
+        (0x4_0fff, true),
+        (0x4_1000, false),
+    ] {
+        assert_eq!(spans.contains(address), inside, "{address:#x}");
+    }
+}
+
+/// Where [`mapped_image`] maps its image.
+const IMAGE_AT: u64 = 0x10_0000;
+
+/// A mapped PE32+ image of `0x2000` bytes: data directory slot `index` set to
+/// `(rva, size)` for each of `slots`, and each `(offset, bytes)` of `writes`
+/// copied in — an export directory, a debug directory, a string.
+fn mapped_image(slots: &[(usize, u32, u32)], writes: &[(usize, &[u8])]) -> Vec<u8> {
+    let lfanew = 0x80usize;
+    let optional = lfanew + 24;
+    let mut image = vec![0u8; 0x2000];
+    image[0..2].copy_from_slice(b"MZ");
+    image[0x3c..0x40].copy_from_slice(&u32::try_from(lfanew).unwrap().to_le_bytes());
+    image[lfanew..lfanew + 4].copy_from_slice(b"PE\0\0");
+    image[lfanew + 4..lfanew + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+    image[lfanew + 6..lfanew + 8].copy_from_slice(&1u16.to_le_bytes());
+    image[lfanew + 20..lfanew + 22].copy_from_slice(&0xf0u16.to_le_bytes());
+    image[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    image[optional + 56..optional + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    image[optional + 60..optional + 64].copy_from_slice(&0x400u32.to_le_bytes());
+    image[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+    for &(index, rva, size) in slots {
+        let slot = optional + 112 + index * 8;
+        image[slot..slot + 4].copy_from_slice(&rva.to_le_bytes());
+        image[slot + 4..slot + 8].copy_from_slice(&size.to_le_bytes());
+    }
+    for &(offset, bytes) in writes {
+        image[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+    image
+}
+
+/// `image` as the one captured region of a dump, at [`IMAGE_AT`].
+fn memory_of(image: &[u8]) -> MinidumpMemory<'_> {
+    MinidumpMemory::from_sorted_regions(vec![remu64::memory::MemoryRegionRef {
+        address: IMAGE_AT,
+        data: image,
+        permissions: remu64::memory::Permission::READ,
+    }])
+}
+
+/// The export directory names the image when its slot is at least the 16 bytes
+/// that reach `Name`, its `Name` RVA is set and the string is printable: one
+/// byte short of the slot, a zero RVA, a zero `Name`, a blank or a spaced name,
+/// and a name that does not end inside the cap are each no name.
+#[test]
+fn an_export_directory_names_the_image_only_when_every_part_of_it_holds() {
+    let name_at = 0x1100u32;
+    let directory = |name_rva: u32| -> Vec<u8> {
+        let mut directory = vec![0u8; 0x28];
+        directory[12..16].copy_from_slice(&name_rva.to_le_bytes());
+        directory
+    };
+    let name = |slot_size: u32, text: &[u8]| -> Option<String> {
+        let directory = directory(name_at);
+        let image = mapped_image(
+            &[(0, 0x1000, slot_size)],
+            &[(0x1000, &directory), (name_at as usize, text)],
+        );
+        export_directory_name(&memory_of(&image), IMAGE_AT)
+    };
+    assert_eq!(name(0x28, b"named.dll\0").as_deref(), Some("named.dll"));
+    assert_eq!(name(16, b"named.dll\0").as_deref(), Some("named.dll"));
+    assert_eq!(
+        name(15, b"named.dll\0"),
+        None,
+        "a slot that ends before Name"
+    );
+    assert_eq!(name(0x28, b"\0"), None, "an empty name");
+    assert_eq!(name(0x28, b"two words\0"), None, "a name with a space");
+
+    // A zero directory RVA is no directory, whatever the slot's size and
+    // whatever the DOS header holds where `Name` would then be read.
+    let image = mapped_image(
+        &[(0, 0, 0x28)],
+        &[
+            (12, &name_at.to_le_bytes()),
+            (name_at as usize, b"named.dll\0"),
+        ],
+    );
+    assert_eq!(export_directory_name(&memory_of(&image), IMAGE_AT), None);
+    // A zero `Name` RVA is no name.
+    let zero = directory(0);
+    let image = mapped_image(&[(0, 0x1000, 0x28)], &[(0x1000, &zero)]);
+    assert_eq!(export_directory_name(&memory_of(&image), IMAGE_AT), None);
+
+    // The cap: a name of exactly `MAX_MODULE_SET_NAME` bytes does not end inside
+    // it; one byte shorter does.
+    let long = |len: usize| -> Vec<u8> {
+        let mut text = vec![b'a'; len];
+        text.push(0);
+        text
+    };
+    assert_eq!(name(0x28, &long(MAX_MODULE_SET_NAME)), None);
+    assert_eq!(
+        name(0x28, &long(MAX_MODULE_SET_NAME - 1)).map(|text| text.len()),
+        Some(MAX_MODULE_SET_NAME - 1)
+    );
+}
+
+/// The debug directory's CodeView record names the build's PDB; a record whose
+/// path is blank names nothing.
+#[test]
+fn a_codeview_record_names_the_pdb_and_a_blank_one_names_nothing() {
+    let pdb = |path: &[u8]| -> Option<String> {
+        let mut record = b"RSDS".to_vec();
+        record.extend_from_slice(&[0x11; 16]);
+        record.extend_from_slice(&1u32.to_le_bytes());
+        record.extend_from_slice(path);
+        record.push(0);
+        let mut entry = vec![0u8; 28];
+        entry[12..16].copy_from_slice(&2u32.to_le_bytes());
+        entry[16..20].copy_from_slice(&u32::try_from(record.len()).unwrap().to_le_bytes());
+        entry[20..24].copy_from_slice(&0x1300u32.to_le_bytes());
+        let image = mapped_image(&[(6, 0x1200, 28)], &[(0x1200, &entry), (0x1300, &record)]);
+        pdb_path(&memory_of(&image), IMAGE_AT)
+    };
+    assert_eq!(
+        pdb(b"C:\\build\\named.pdb").as_deref(),
+        Some("C:\\build\\named.pdb")
+    );
+    assert_eq!(pdb(b"   "), None);
+    let image = mapped_image(&[], &[]);
+    assert_eq!(
+        pdb_path(&memory_of(&image), IMAGE_AT),
+        None,
+        "no debug directory"
+    );
+}
+
+/// No gap is read where there is none to read: headers that end where the first
+/// section begins, inside the page, and headers that end at the page's end
+/// with the first section past it, are both undecided — never "a zero gap".
+#[test]
+fn a_gap_that_is_empty_or_outside_the_page_is_not_a_zero_gap() {
+    assert_eq!(
+        layout_of_header_page(&header_page(0x800, 0x800, 0)),
+        HeaderLayout::Undecided
+    );
+    assert_eq!(
+        layout_of_header_page(&header_page(0x1000, 0x2000, 0)),
+        HeaderLayout::Undecided
+    );
+    assert_eq!(
+        layout_of_header_page(&header_page(0x800, 0x2000, 0)),
+        HeaderLayout::Mapped,
+        "a gap running past the page is read up to the page's end"
+    );
+}
+
+/// The counted entries say each fact once and only when there is one: images
+/// without bytes counted, two images at one base paired, a contradicted extent
+/// named per image, and the unconfirmed ones counted.
+#[test]
+fn counted_entries_count_what_there_is_and_say_nothing_otherwise() {
+    let held = |mut module: SetModule| {
+        module.bytes.captured = 0x1000;
+        module
+    };
+    // Every image held, proven, at its own base: nothing to say.
+    let clean = [
+        held(module(0x1_0000, 0x1000, Some(0x1000), Some(0x1000))),
+        held(module(0x2_0000, 0x1000, Some(0x1000), Some(0x1000))),
+    ];
+    assert_eq!(counted_entries(&clean), Vec::new());
+
+    let modules = [
+        // Not held, unconfirmed (no header).
+        module(0x1_0000, 0x1000, None, None),
+        // Held, contradicted by its header.
+        held(module(0x2_0000, 0x1000, Some(0x2000), Some(0x2000))),
+        // Held, at the same base as the next, both unconfirmed.
+        held(module(0x3_0000, 0x1000, Some(0x1000), None)),
+        held(module(0x3_0000, 0x2000, Some(0x2000), None)),
+    ];
+    let entries = counted_entries(&modules);
+    let codes: Vec<(&str, String)> = entries
+        .iter()
+        .map(|entry| (entry.code, entry.subject.clone()))
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            ("PE0223", "captured bytes".to_string()),
+            ("PE0224", "0x30000".to_string()),
+            ("PE0227", "0x20000".to_string()),
+            ("PE0227", "claimed extents".to_string()),
+        ]
+    );
+    assert!(entries[0].message.starts_with("1 of the 4 images"));
+    assert!(
+        entries[3]
+            .message
+            .contains("the extent of 3 of the 4 images")
+    );
+}
+
+/// Only committed rows take part in the region types' images: a reserved
+/// `MEM_IMAGE` row is part of no image.
+#[test]
+fn a_reserved_image_row_is_part_of_no_image() {
+    let reserved = InfoRow {
+        state: 0x2000,
+        ..row(0x10000, 0x1000, 0x10000, MEM_IMAGE)
+    };
+    let runs = image_runs(
+        &[reserved],
+        &std::collections::HashMap::new(),
+        |_| None,
+        &[],
+        |_| true,
+    );
+    assert_eq!(runs, Vec::new());
 }

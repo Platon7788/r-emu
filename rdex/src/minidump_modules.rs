@@ -37,6 +37,7 @@
 //! (`ntdll.dl_`) or as a `file.ptr` redirect is not read: such a store shows
 //! as `PE0070` "no file" for that key, which is true of what was looked at.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -2159,11 +2160,7 @@ fn memory_info_evidence(
         });
     }
 
-    let in_an_image = Spans::new(
-        runs.iter()
-            .map(|run| (run.base, u128::from(run.base) + u128::from(run.extent)))
-            .collect(),
-    );
+    let in_an_image = module_set::run_spans(runs);
     let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
     let witnesses = header_witnesses(rows, &addresses, trusts_row);
     for (&(base, sections, size_of_image), &(own, allocation)) in candidates.iter().zip(&witnesses)
@@ -2173,7 +2170,7 @@ fn memory_info_evidence(
             continue;
         }
         match module_set::judge_header(own, allocation, || layout_at(base)) {
-            module_set::SweptHeader::Module => {}
+            module_set::SweptHeader::Module | module_set::SweptHeader::Mapped => {}
             module_set::SweptHeader::Undecided => {
                 diagnostics.push(module_set::undecided_header(base, layout_at(base)));
             }
@@ -2258,7 +2255,7 @@ fn executable_allocations(rows: &[InfoRow], addresses: &[u64]) -> Vec<bool> {
 
 /// Every `AllocationBase` some committed executable row names. All rows: one
 /// whose base is not read can only add an allocation here, never take one away.
-fn executable_allocation_bases(rows: &[InfoRow]) -> std::collections::HashSet<u64> {
+fn executable_allocation_bases(rows: &[InfoRow]) -> HashSet<u64> {
     rows.iter()
         .filter(|row| {
             tick();
