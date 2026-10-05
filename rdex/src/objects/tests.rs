@@ -772,12 +772,14 @@ fn the_typed_words_project_into_the_corpus_format_unchanged() {
         undecided: Vec::new(),
         type_descriptors: Vec::new(),
         seed_steps: 0,
+        types_open: vec![TypesReason::ModulesCut, TypesReason::CodeUnread],
+        stack_bases: BTreeMap::from([("descriptor".to_string(), 3)]),
     };
     let mut out = String::new();
     write_facts(&mut out, &census);
     assert_eq!(
         out,
-        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tembedded\tobserved\tpool\tabc\tat_least\tobject.pool,object.reach.stack\tin_destruction:incomplete=ip_not_read+no_seed\nvword\t64\t20\t30\n"
+        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tembedded\tobserved\tpool\tabc\tat_least\tobject.pool,object.reach.stack\tin_destruction:incomplete=ip_not_read+no_seed\nvword\t64\t20\t30\nctypes\topen\tmodules_cut+code_unread\ncstackbase\tdescriptor\t3\n"
     );
     // Every word of every enum is the word the comparator parses.
     assert_eq!(
@@ -841,12 +843,14 @@ fn write_facts_names_each_refusal_by_its_code() {
         undecided: Vec::new(),
         type_descriptors: Vec::new(),
         seed_steps: 0,
+        types_open: Vec::new(),
+        stack_bases: BTreeMap::new(),
     };
     let mut out = String::new();
     write_facts(&mut out, &census);
     assert_eq!(
         out,
-        "census\tok\t0\t0\ncrefusal\tPE0191\tthread 7 32-bit stack\n"
+        "census\tok\t0\t0\ncrefusal\tPE0191\tthread 7 32-bit stack\nctypes\tclosed\t-\n"
     );
 }
 
@@ -3136,62 +3140,6 @@ fn a_module_imports_a_head_only_when_its_iat_says_so() {
     assert_eq!(ask(&m, &mut one), None);
 }
 
-/// Fix round G5, R1: a TEB's stack bounds are plausible only inside one
-/// reservation the memory-info list names; a forged limit below it, a base
-/// past it, or a range over a free hole is not.
-#[test]
-fn stack_bounds_are_plausible_only_inside_one_reservation() {
-    use super::dump::one_allocation;
-    // The stack: reserved 0x1000..0x9000 (guard, then committed from 0x6000),
-    // then another allocation from 0x9000; a free hole 0xa000..0xb000.
-    let rows = [
-        (0x1000, 0x5000, 0x1000),
-        (0x5000, 0x6000, 0x1000),
-        (0x6000, 0x9000, 0x1000),
-        (0x9000, 0xa000, 0x9000),
-        (0xb000, 0xc000, 0xb000),
-    ];
-    assert!(one_allocation(&rows, 0x6000, 0x9000));
-    assert!(one_allocation(&rows, 0x1000, 0x9000));
-    assert!(
-        !one_allocation(&rows, 0x6000, 0xa000),
-        "base past the reservation"
-    );
-    assert!(
-        !one_allocation(&rows, 0x800, 0x9000),
-        "limit below every row"
-    );
-    assert!(!one_allocation(&rows, 0x9800, 0xb800), "over a free hole");
-    assert!(!one_allocation(&rows, 0x9000, 0x9000), "empty");
-    assert!(!one_allocation(&[], 0x6000, 0x9000), "no rows");
-}
-
-/// Fix round G5, R1, the dump with no memory-info list: the bounds are
-/// plausible only when every byte of them is captured.
-#[test]
-fn stack_bounds_without_memory_info_must_be_captured_whole() {
-    use super::dump::captured_whole;
-    let mut m = OwnedMemory::new();
-    m.map(0x1_0000, 0x2000, Permission::ALL).unwrap();
-    m.map(0x1_3000, 0x1000, Permission::ALL).unwrap();
-    let mut asked = 0;
-    assert!(captured_whole(&m, 0x1_0000, 0x1_2000, &mut asked));
-    assert!(
-        !captured_whole(&m, 0x1_0000, 0x1_4000, &mut asked),
-        "a hole at 0x12000"
-    );
-    assert!(
-        !captured_whole(&m, 0xf000, 0x1_2000, &mut asked),
-        "a limit below"
-    );
-    assert!(!captured_whole(&m, 0x1_2000, 0x1_2000, &mut asked), "empty");
-    let mut spent = crate::limits::MAX_PAGES_ASKED;
-    assert!(
-        !captured_whole(&m, 0x1_0000, 0x1_2000, &mut spent),
-        "the budget spent"
-    );
-}
-
 /// Fix round G5, R2: a lifecycle left open makes the class "at least" only
 /// where the object holds a vftable some known class has as a base's — a
 /// part-built object of that class holds it. A leaf class's vptr names its
@@ -3238,5 +3186,177 @@ fn a_left_open_lifecycle_makes_only_a_base_class_at_least() {
     assert_eq!(
         at(derived, BTreeMap::from([(base, vec![base])])),
         "at_least"
+    );
+}
+
+/// Fix round G5b, the `TypesClosed` condition: the leaf rule names a leaf
+/// class exact under an open lifecycle only when the type recovery is proven
+/// complete. A module the ceiling cut (or any code the census did not read)
+/// may hold a class derived from it: then the class is `at_least`.
+#[test]
+fn an_open_type_recovery_keeps_a_leaf_class_at_least() {
+    let (base, derived) = (0x10_0000u64, 0x10_1000u64);
+    let a = 0x40_0000u64;
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let chains = BTreeMap::from([(base, vec![base]), (derived, vec![base, derived])]);
+    let at = |unread: Vec<(u64, u64)>, open: &[TypesReason]| {
+        let prepared = Prepared {
+            chain_heads: chains.clone(),
+            unread_code: unread,
+            ..Prepared::from_heads(vec![head(base, base, 0, 1), head(derived, derived, 0, 1)])
+        };
+        let oa = object(derived);
+        let regions = [(a, oa.as_slice())];
+        let mem = OwnedMemory::new();
+        let census = super::census(
+            &CensusInput::new(&regions, &walked, &prepared, &[], &mem).with_types_open(open),
+        );
+        let o = census
+            .objects
+            .iter()
+            .find(|o| o.start == a)
+            .unwrap()
+            .clone();
+        assert!(is_unknown(&o), "{o:?}");
+        (o.exactness.name(), census.types_open)
+    };
+    assert_eq!(
+        at(vec![], &[]),
+        ("exact", vec![]),
+        "closed: the leaf rule holds"
+    );
+    // A ceiling-cut module: its range is unread code, and the caller says so.
+    let cut = vec![(0x7000_0000, 0x7010_0000)];
+    assert_eq!(
+        at(cut.clone(), &[TypesReason::ModulesCut]),
+        (
+            "at_least",
+            vec![TypesReason::ModulesCut, TypesReason::CodeUnread]
+        )
+    );
+    // Unread code alone opens it; a refused or partial module alone too.
+    assert_eq!(at(cut, &[]).0, "at_least");
+    assert_eq!(at(vec![], &[TypesReason::TypesRefused]).0, "at_least");
+    assert_eq!(at(vec![], &[TypesReason::TypesPartial]).0, "at_least");
+    assert_eq!(at(vec![], &[TypesReason::ImportsHead]).0, "at_least");
+}
+
+/// Fix round G5b: the end of the stack's reservation is the top of the
+/// contiguous rows sharing the allocation base of the row that holds the
+/// stack pointer — and is not believed where the writer recorded each row as
+/// its own allocation.
+#[test]
+fn the_reservation_end_is_read_from_the_rows_that_share_an_allocation() {
+    use super::dump::reservation_end;
+    // reserve 0x1000..0x5000, guard 0x5000..0x6000, committed 0x6000..0x9000
+    // (allocation 0x1000), then another allocation at 0x9000.
+    let rows = [
+        (0x1000, 0x5000, 0x1000),
+        (0x5000, 0x6000, 0x1000),
+        (0x6000, 0x9000, 0x1000),
+        (0x9000, 0xa000, 0x9000),
+    ];
+    assert_eq!(reservation_end(&rows, 0x7ff0), Some(0x9000));
+    assert_eq!(
+        reservation_end(&rows, 0x9800),
+        None,
+        "a row that names itself"
+    );
+    assert_eq!(reservation_end(&rows, 0xb000), None, "no row holds it");
+    // AllocationBase = BaseAddress on every row (task MODSRC's writers).
+    let own = [(0x1000, 0x5000, 0x1000), (0x6000, 0x9000, 0x6000)];
+    assert_eq!(reservation_end(&own, 0x7000), None);
+    // An allocation base no row starts at.
+    let orphan = [(0x6000, 0x9000, 0x1000)];
+    assert_eq!(reservation_end(&orphan, 0x7000), None);
+}
+
+/// Fix round G5b: the TEB's StackBase is certified only when an independent
+/// source agrees, the scan bound is the highest any source gives, and each
+/// disagreement is its own reason.
+#[test]
+fn a_stack_base_is_certified_only_by_an_agreeing_independent_source() {
+    use super::dump::stack_base_verdict;
+    let v = stack_base_verdict(0x9000, Some(0x9000), Some(0x9000));
+    assert_eq!(
+        (v.scan_to, v.how, v.reasons.len()),
+        (0x9000, "reservation", 0)
+    );
+    let v = stack_base_verdict(0x9000, None, Some(0x9000));
+    assert_eq!((v.how, v.reasons.len()), ("descriptor", 0));
+    let v = stack_base_verdict(0x9000, None, None);
+    assert_eq!(
+        (v.how, v.reasons),
+        ("unproven", vec![LifecycleReason::StackBaseUnproven])
+    );
+    // Lowered: the scan goes to the higher base, nothing certified.
+    let v = stack_base_verdict(0x8000, Some(0x9000), Some(0x9000));
+    assert_eq!(v.scan_to, 0x9000);
+    assert_eq!(
+        v.reasons,
+        vec![
+            LifecycleReason::StackBaseDisagreesReservation,
+            LifecycleReason::StackBaseDisagreesDescriptor
+        ]
+    );
+    assert_eq!(
+        v.deltas,
+        vec!["reservation_delta=+0x1000", "descriptor_delta=+0x1000"]
+    );
+    // Raised into a neighbour: the scan reads it (more words), nothing certified.
+    let v = stack_base_verdict(0xa000, None, Some(0x9000));
+    assert_eq!((v.scan_to, v.how), (0xa000, "disagrees"));
+    assert_eq!(v.deltas, vec!["descriptor_delta=-0x1000"]);
+}
+
+/// Fix round G5b, the downward forge: a TEB StackBase lowered above the
+/// stack pointer hides the frame of the constructor the thread is parked
+/// in. Read to the TEB's base alone (what G5 did) the object is `live` on
+/// a complete basis; read to the highest base the sources give, the hidden
+/// frame is found and decides the object, on an incomplete basis.
+#[test]
+fn a_lowered_stack_base_cannot_hide_a_constructor_frame() {
+    let l = lifecycle();
+    let quiet = 0x7f00_0000u64;
+    let mut prepared = l.prepared.clone();
+    prepared
+        .spans
+        .push(ImageSpan::new(quiet, quiet + 0x1000, true, false));
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    // [s] a quiet word, [s+8] the constructor's return address, [s+0x10] the
+    // object: the real StackBase is s+0x18; the TEB says s+8.
+    let words = stack(&[0x1234, l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, words.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let (teb, descriptor) = (s + 8, s + 0x18);
+    let thread = |high: u64| {
+        [ThreadRoots::new(4, 8, (s, high))
+            .with_context(s, vec![0; 16])
+            .with_ip(quiet + 0x10)]
+    };
+    // G5: the TEB's base, nothing else asked.
+    let g5 = run(&regions, &walked, &prepared, &thread(teb), &l.code);
+    assert_eq!(life_at(&g5, a), Some("live"));
+    assert!(claims_live(&g5, a), "the hole: live on a complete basis");
+    // G5b: the verdict's bound and reasons.
+    let v = super::dump::stack_base_verdict(teb, None, Some(descriptor));
+    let reasons: Vec<(Option<u8>, LifecycleReason)> =
+        v.reasons.iter().map(|&r| (Some(8), r)).collect();
+    let t = thread(v.scan_to);
+    let census = super::census(
+        &CensusInput::new(&regions, &walked, &prepared, &t, &l.code).with_world_reasons(&reasons),
+    );
+    assert_eq!(
+        life_at(&census, a),
+        Some("in_construction"),
+        "the wider scan found the frame"
+    );
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::StackBaseDisagreesDescriptor),
+        "{:?}",
+        reasons_at(&census, a)
     );
 }

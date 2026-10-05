@@ -604,6 +604,11 @@ pub struct CensusInput<'a> {
     /// twice. Each fails that world's completeness certificate (task K2 fix
     /// round G5, ruling R1), so no object of it is reported `Live`.
     pub world_reasons: &'a [(Option<u8>, LifecycleReason)],
+    /// Why the type recovery is not proven complete (task K2 fix round
+    /// G5b, `TypesClosed`): the modules cut, refused, read in part or
+    /// importing a head. Empty is a closed world as far as the caller knows;
+    /// the census adds [`TypesReason::CodeUnread`] for any unread code.
+    pub types_open: &'a [TypesReason],
 }
 
 impl<'a> CensusInput<'a> {
@@ -623,6 +628,7 @@ impl<'a> CensusInput<'a> {
             threads,
             code,
             world_reasons: &[],
+            types_open: &[],
         }
     }
 
@@ -632,6 +638,13 @@ impl<'a> CensusInput<'a> {
     #[must_use]
     pub fn with_world_reasons(mut self, reasons: &'a [(Option<u8>, LifecycleReason)]) -> Self {
         self.world_reasons = reasons;
+        self
+    }
+
+    /// [`CensusInput::types_open`].
+    #[must_use]
+    pub fn with_types_open(mut self, reasons: &'a [TypesReason]) -> Self {
+        self.types_open = reasons;
         self
     }
 }
@@ -994,6 +1007,52 @@ pub struct Census {
     /// The code-analysis steps the search for deleting destructors spent
     /// ([`Prepared::seed_steps`]; fix round G4, M-4).
     pub seed_steps: u64,
+    /// Why the type recovery is not proven complete for the dump (task K2
+    /// fix round G5b): empty when it is ([`TypesReason`]). Only a closed
+    /// world lets a leaf class's vptr name its class while a lifecycle is
+    /// left open.
+    pub types_open: Vec<TypesReason>,
+    /// How each thread world's `StackBase` was established, counted by
+    /// source (`reservation`, `descriptor`) or by what failed
+    /// (`unproven`, `disagrees`), and each disagreement by its delta
+    /// (fix round G5b). Filled by [`census_of_dump`]; empty from
+    /// [`census`].
+    pub stack_bases: BTreeMap<String, u64>,
+}
+
+/// Why the census's type recovery is not proven complete for a dump — the
+/// `TypesClosed` condition of task K2 fix round G5b, positively established
+/// or not: with any of these a class some unread module derives from may
+/// look like a leaf, so an open lifecycle leaves every class `at_least`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum TypesReason {
+    /// A ceiling cut a module from the analysis (`PE0194`).
+    ModulesCut,
+    /// A module's types were refused (`PE0190`).
+    TypesRefused,
+    /// A module's type scan read part of its sections (`PE0190`).
+    TypesPartial,
+    /// A module with no vftable of its own imports a known head, or its
+    /// import table could not be read.
+    ImportsHead,
+    /// Code the census did not read: an executable section the dump does
+    /// not hold (`PE0195`), a cut module, an importing module.
+    CodeUnread,
+}
+
+impl TypesReason {
+    /// The word the facts carry.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ModulesCut => "modules_cut",
+            Self::TypesRefused => "types_refused",
+            Self::TypesPartial => "types_partial",
+            Self::ImportsHead => "imports_head",
+            Self::CodeUnread => "code_unread",
+        }
+    }
 }
 
 pub use crate::limits::{
@@ -1038,6 +1097,8 @@ pub fn census(input: &CensusInput<'_>) -> Census {
         undecided: Vec::new(),
         type_descriptors: Vec::new(),
         seed_steps: 0,
+        types_open: Vec::new(),
+        stack_bases: BTreeMap::new(),
     })
 }
 
@@ -1373,6 +1434,15 @@ pub(crate) fn census_under(
     // part-destroyed. Only an object holding one has a class a lifecycle
     // left open can make "at least" (fix round G5, R2: a leaf class's
     // vptr names its class whatever the thread is doing).
+    // `TypesClosed` (fix round G5b): what the caller says of the modules
+    // (cut, refused, read in part, importing a head) and, from here, any
+    // code the census did not read.
+    let mut types_open: Vec<TypesReason> = input.types_open.to_vec();
+    if !prepared.unread_code.is_empty() {
+        types_open.push(TypesReason::CodeUnread);
+    }
+    types_open.sort_unstable();
+    types_open.dedup();
     let class_of_head: HashMap<u64, u64> = prepared
         .heads
         .iter()
@@ -1487,9 +1557,13 @@ pub(crate) fn census_under(
                 }
             };
             // A head whose class has no chain is a class whose hierarchy is
-            // not known: it may be a base too (fail closed).
+            // not known: it may be a base too (fail closed). And unless the
+            // type recovery is proven complete (`TypesClosed`, fix round
+            // G5b), a class some unread module derives from looks like a
+            // leaf: every head may be a base.
             let may_be_base = |h: &u64| {
-                base_heads.contains(h)
+                !types_open.is_empty()
+                    || base_heads.contains(h)
                     || class_of_head
                         .get(h)
                         .is_none_or(|c| !prepared.chain_heads.contains_key(c))
@@ -1619,6 +1693,8 @@ pub(crate) fn census_under(
             .collect(),
         type_descriptors: Vec::new(),
         seed_steps: prepared.seed_steps,
+        types_open,
+        stack_bases: BTreeMap::new(),
     })
 }
 
@@ -1702,6 +1778,16 @@ pub fn write_facts(out: &mut String, census: &Census) {
     }
     for &(width, va) in &census.type_descriptors {
         let _ = writeln!(out, "ctd\t{}\t{va:x}", fact_width(width));
+    }
+    // Fix round G5b: `TypesClosed`, and how each StackBase was established.
+    if census.types_open.is_empty() {
+        let _ = writeln!(out, "ctypes\tclosed\t-");
+    } else {
+        let open: Vec<&str> = census.types_open.iter().map(|r| r.name()).collect();
+        let _ = writeln!(out, "ctypes\topen\t{}", open.join("+"));
+    }
+    for (how, count) in &census.stack_bases {
+        let _ = writeln!(out, "cstackbase\t{how}\t{count}");
     }
 }
 
@@ -1901,6 +1987,16 @@ pub enum LifecycleReason {
     StackBounds,
     /// A page between a thread's stack pointer and its base is not captured.
     StackGap,
+    /// No source independent of the TEB gives a thread's `StackBase`: the
+    /// dump has no memory-info list that names the stack's reservation, and
+    /// no thread-list stack descriptor for the world (task K2 fix round G5b).
+    StackBaseUnproven,
+    /// A thread's TEB `StackBase` is not the end of the stack's reservation
+    /// in the memory-info list: tamper evidence, the values in a `PE0197`.
+    StackBaseDisagreesReservation,
+    /// A thread's TEB `StackBase` is not the end of its thread-list stack
+    /// descriptor: tamper evidence, the values in a `PE0197`.
+    StackBaseDisagreesDescriptor,
     /// A thread's instruction pointer is not in an analysed module's
     /// executable code the census read.
     IpNotRead,
@@ -1965,6 +2061,9 @@ impl LifecycleReason {
             Self::NoContext => "no_context",
             Self::StackBounds => "stack_bounds",
             Self::StackGap => "stack_gap",
+            Self::StackBaseUnproven => "stack_base_unproven",
+            Self::StackBaseDisagreesReservation => "stack_base_disagrees_reservation",
+            Self::StackBaseDisagreesDescriptor => "stack_base_disagrees_descriptor",
             Self::IpNotRead => "ip_not_read",
             Self::StoresShort => "stores_short",
             Self::StacksShort => "stacks_short",
@@ -1997,6 +2096,15 @@ impl LifecycleReason {
             }
             Self::StackGap => {
                 "a page between a thread's stack pointer and its base is not captured"
+            }
+            Self::StackBaseUnproven => {
+                "no source independent of the TEB gives a thread's StackBase"
+            }
+            Self::StackBaseDisagreesReservation => {
+                "a thread's TEB StackBase is not the end of its stack's reservation"
+            }
+            Self::StackBaseDisagreesDescriptor => {
+                "a thread's TEB StackBase is not the end of its thread-list stack descriptor"
             }
             Self::IpNotRead => {
                 "a thread's instruction pointer is not in analysed code the census read"

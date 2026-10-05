@@ -35,13 +35,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use remu64::memory::MemoryTrait;
 
-use super::{
-    Census, ImageTypes, LifecycleReason, ThreadRoots, census_under, function_spans, refused,
-};
+use super::{Census, ImageTypes, LifecycleReason, ThreadRoots, TypesReason, census_under, refused};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint, HeldProbe};
 use crate::diagnostics::{
-    CENSUS_ANALYSIS_CAPPED, CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_STACK_UNBOUNDED,
-    CENSUS_TYPES_NOT_RECOVERED, Refusal,
+    CENSUS_ANALYSIS_CAPPED, CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_LIFECYCLE_UNDECIDED,
+    CENSUS_STACK_UNBOUNDED, CENSUS_TYPES_NOT_RECOVERED, Refusal,
 };
 use crate::dump_heap::DumpHeaps;
 use crate::function_map::{FunctionMap, FunctionMapOptions};
@@ -110,7 +108,16 @@ fn run(
 ) -> Result<Census, Cancelled> {
     let code = loader.memory_with_disk_images();
     let mut refusals = Vec::new();
-    let analysed = module_types(loader, &code, options, checkpoint, &mut refusals)?;
+    // Held so that a cancel later in the census frees every module's types
+    // on the reaper thread, not on the returning one (task K2 fix round
+    // G5b: on a cancel they were dropped on the thread that returns).
+    let analysed = checkpoint.heavy(module_types(
+        loader,
+        &code,
+        options,
+        checkpoint,
+        &mut refusals,
+    )?);
     let images: Vec<ImageTypes<'_>> = analysed
         .modules
         .iter()
@@ -133,6 +140,7 @@ fn run(
     // inner function counted the outer frame's pointers as its own). Their
     // functions store no head the census knows, so they decide nothing.
     checkpoint.check()?;
+    let mut imports_head = false;
     // Fix round G5: a module with no vftable of its own that holds an
     // imported vftable's address (a dllimport class, its constructor inlined
     // there) can construct objects the census knows: its code counts as
@@ -144,13 +152,19 @@ fn run(
         let heads: std::collections::HashSet<(u8, u64)> =
             prepared.heads.iter().map(|h| (h.width, h.head)).collect();
         let mut left = crate::limits::MAX_IMPORT_SLOTS;
+        let mut stride = checkpoint.stride(64);
         for &(base, size) in &analysed.boundaries {
-            checkpoint.check()?;
+            if stride.tick() {
+                return Err(Cancelled);
+            }
             match super::prepare::imports_a_head(base, size, &code, &heads, &mut left) {
                 Some(false) => {}
-                _ => prepared
-                    .unread_code
-                    .push((base, base.saturating_add(size.max(1)))),
+                _ => {
+                    imports_head = true;
+                    prepared
+                        .unread_code
+                        .push((base, base.saturating_add(size.max(1))));
+                }
             }
         }
         prepared.unread_code.sort_unstable();
@@ -179,12 +193,22 @@ fn run(
         .map(|h| h.width)
         .filter(|&w| w == 4 || w == 8)
         .collect();
-    let (threads, world_reasons) = thread_roots(loader, &widths, &mut refusals);
+    let ThreadWorlds {
+        threads,
+        reasons: world_reasons,
+        stack_bases,
+    } = thread_roots(loader, &widths, &mut refusals);
+    let mut types_open = analysed.types_open.clone();
+    if imports_head {
+        types_open.push(TypesReason::ImportsHead);
+    }
     let regions: Vec<_> = loader.captured_regions().collect();
     let spans: Vec<(u64, &[u8])> = regions.iter().map(|r| (r.start(), r.bytes())).collect();
     let input = super::CensusInput::new(&spans, heaps, &prepared, &threads, &code)
-        .with_world_reasons(&world_reasons);
+        .with_world_reasons(&world_reasons)
+        .with_types_open(&types_open);
     let mut census = census_under(&input, checkpoint)?;
+    census.stack_bases = stack_bases;
     refusals.append(&mut census.refusals);
     census.refusals = refusals;
     // Fix round G4, I-4: the type descriptors the analysed modules' COLs
@@ -217,8 +241,11 @@ struct ModuleTypes {
 }
 
 /// What [`module_types`] analysed, and the address ranges of what it did not.
+#[derive(Default)]
 struct Analysed {
     modules: Vec<ModuleTypes>,
+    /// Why the type recovery is not proven complete (fix round G5b).
+    types_open: Vec<TypesReason>,
     /// `[base, base + SizeOfImage)` of every module the ceilings cut, so the
     /// census treats their code as never read.
     not_analysed: Vec<(u64, u64)>,
@@ -394,7 +421,9 @@ fn module_types(
     }
     let (order, cut) = analysis_order(&records);
     let mut not_analysed = Vec::new();
+    let mut types_open = Vec::new();
     if !cut.is_empty() {
+        types_open.push(TypesReason::ModulesCut);
         let named: Vec<&str> = cut
             .iter()
             .take(16)
@@ -423,7 +452,8 @@ fn module_types(
             ),
         ));
     }
-    let mut out = Vec::new();
+    // A cancel part-way frees what was analysed on the reaper thread.
+    let mut out = checkpoint.heavy(Vec::new());
     let mut boundaries = Vec::new();
     for i in order {
         let Record {
@@ -435,6 +465,7 @@ fn module_types(
             Ok(types) => types,
             Err(PeRttiError::Cancelled) => return Err(Cancelled),
             Err(error) => {
+                types_open.push(TypesReason::TypesRefused);
                 refusals.push(refused(
                     CENSUS_TYPES_NOT_RECOVERED,
                     path,
@@ -452,6 +483,7 @@ fn module_types(
             // case was silent, and only an empty answer was said).
             let missing = unread_scanned(code, base, &types.sections_scanned);
             if !missing.is_empty() {
+                types_open.push(TypesReason::TypesPartial);
                 refusals.push(refused(
                     CENSUS_TYPES_NOT_RECOVERED,
                     path.clone(),
@@ -471,6 +503,7 @@ fn module_types(
             // file) is said to be unread, by name.
             let missing = unread_scanned(code, base, &types.sections_scanned);
             if !missing.is_empty() {
+                types_open.push(TypesReason::TypesPartial);
                 refusals.push(refused(
                     CENSUS_TYPES_NOT_RECOVERED,
                     path,
@@ -493,9 +526,9 @@ fn module_types(
                 // `release` is what that is for: on a call with a probe the
                 // free happens on the reaper thread, not this one.
                 checkpoint.check()?;
-                let spans = function_spans(&map);
+                let spans = super::prepare::function_spans_under(&map, checkpoint);
                 checkpoint.release(map);
-                spans
+                spans?
             }
             Err(error) if crate::cancel::is_cancelled(&error) => return Err(Cancelled),
             Err(error) => {
@@ -516,7 +549,8 @@ fn module_types(
         });
     }
     Ok(Analysed {
-        modules: out,
+        modules: std::mem::take(&mut *out),
+        types_open,
         not_analysed,
         boundaries,
     })
@@ -542,7 +576,7 @@ fn thread_roots(
     loader: &MinidumpLoader<'_>,
     widths: &BTreeSet<u8>,
     refusals: &mut Vec<Refusal>,
-) -> (Vec<ThreadRoots>, Vec<(Option<u8>, LifecycleReason)>) {
+) -> ThreadWorlds {
     let presented = match loader.architecture() {
         ProcessArchitecture::X64 => TebWidth::Bits64,
         ProcessArchitecture::X86 => TebWidth::Bits32,
@@ -554,7 +588,11 @@ fn thread_roots(
                     format!("the dump is of a {other:?} process and the census reads the stacks of the x86 and x86-64 worlds only: no thread's stack is read, no object is reported on one, and no construction or destruction is judged"),
                 ));
             }
-            return (Vec::new(), vec![(None, LifecycleReason::WorldNotRead)]);
+            return ThreadWorlds {
+                threads: Vec::new(),
+                reasons: vec![(None, LifecycleReason::WorldNotRead)],
+                stack_bases: BTreeMap::new(),
+            };
         }
     };
     let memory = loader.memory_view();
@@ -583,13 +621,14 @@ fn thread_roots(
     // `live`), so every object on it is unbounded and nothing is judged from
     // it.
     let twice = listed_twice(&listed);
-    // Fix round G5, R1: a thread's TEB stack bounds are plausible only when
-    // the memory manager says the whole of them is one reservation or, in a
-    // dump with no memory-info list, when every byte of them is captured
-    // (a full-memory dump holds every committed page). Otherwise that is not
-    // established, and the world's certificate is incomplete.
+    // Fix round G5b, R1: a thread's TEB `StackBase` is believed only when a
+    // source independent of the TEB gives the same: the end of the stack's
+    // reservation in the memory-info list, or the end of the thread list's
+    // stack descriptor (the presented world's). The scan reads up to the
+    // highest base any source gives — more words can only add frames.
     let allocations = stack_allocations(loader);
-    let mut asked = 0u64;
+    let descriptors = stack_descriptors(loader);
+    let mut stack_bases: BTreeMap<String, u64> = BTreeMap::new();
     if !twice.is_empty() {
         reasons.push((None, LifecycleReason::DuplicateThread));
     }
@@ -631,32 +670,194 @@ fn thread_roots(
                     continue;
                 }
             };
-            let plausible = match allocations.as_deref() {
-                Some(rows) => one_allocation(rows, low, high),
-                None => captured_whole(&memory, low, high, &mut asked),
+            let context = if twice.contains(&thread_id) {
+                None
+            } else {
+                Some(
+                    contexts
+                        .remove(&thread_id)
+                        .unwrap_or_else(|| loader.thread_context_of_width(thread_id, width)),
+                )
             };
-            if !plausible {
-                reasons.push((Some(bytes), LifecycleReason::StackBounds));
+            let sp = match &context {
+                Some(Ok(of_width)) => Some(of_width.context.rsp()),
+                _ => None,
+            };
+            let reservation = match (allocations.as_deref(), sp) {
+                (Some(rows), Some(sp)) => reservation_end(rows, sp),
+                _ => None,
+            };
+            let descriptor = (width == presented)
+                .then(|| descriptors.get(&thread_id).copied())
+                .flatten();
+            let verdict = stack_base_verdict(high, reservation, descriptor);
+            *stack_bases.entry(verdict.how.to_string()).or_default() += 1;
+            for d in &verdict.deltas {
+                *stack_bases.entry(d.clone()).or_default() += 1;
             }
-            let roots = ThreadRoots::new(thread_id, bytes, (low, high));
-            if twice.contains(&thread_id) {
-                out.push(roots);
-                continue;
+            if !verdict.reasons.is_empty() {
+                for &reason in &verdict.reasons {
+                    reasons.push((Some(bytes), reason));
+                }
+                if verdict.how == "disagrees" {
+                    let named = |v: Option<u64>| {
+                        v.map_or_else(|| "none".to_string(), |v| format!("{v:#x}"))
+                    };
+                    refusals.push(refused(
+                        CENSUS_LIFECYCLE_UNDECIDED,
+                        format!("thread {thread_id} {world}-bit stack base"),
+                        format!(
+                            "the sources of this thread's StackBase disagree — the TEB says {high:#x}, the memory-info list's reservation ends at {}, the thread list's stack descriptor ends at {}: the stack is read up to {:#x}, the highest, and no object of this world is said live on a complete basis",
+                            named(reservation),
+                            named(descriptor),
+                            verdict.scan_to
+                        ),
+                    ));
+                }
             }
-            out.push(
-                match contexts
-                    .remove(&thread_id)
-                    .unwrap_or_else(|| loader.thread_context_of_width(thread_id, width))
-                {
-                    Ok(of_width) => roots
-                        .with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
-                        .with_ip(of_width.context.rip),
-                    Err(refusal) => roots.without_context(refusal),
-                },
-            );
+            let roots = ThreadRoots::new(thread_id, bytes, (low, verdict.scan_to));
+            out.push(match context {
+                None => roots,
+                Some(Ok(of_width)) => roots
+                    .with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
+                    .with_ip(of_width.context.rip),
+                Some(Err(refusal)) => roots.without_context(refusal),
+            });
         }
     }
-    (out, reasons)
+    ThreadWorlds {
+        threads: out,
+        reasons,
+        stack_bases,
+    }
+}
+
+/// What [`thread_roots`] read of the threads.
+struct ThreadWorlds {
+    threads: Vec<ThreadRoots>,
+    /// What was not established about them, by world (`None`: every one).
+    reasons: Vec<(Option<u8>, LifecycleReason)>,
+    /// How each world's `StackBase` was established, counted.
+    stack_bases: BTreeMap<String, u64>,
+}
+
+/// The end of every listed thread's stack descriptor in the thread list,
+/// `start + size`, by thread ID (an ID listed twice keeps neither).
+fn stack_descriptors(loader: &MinidumpLoader<'_>) -> BTreeMap<u32, u64> {
+    let mut out: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+    if let Ok(list) = loader
+        .get_dump()
+        .get_stream::<minidump::MinidumpThreadList>()
+    {
+        for t in &list.threads {
+            let stack = &t.raw.stack;
+            let end = (stack.memory.data_size != 0)
+                .then(|| {
+                    stack
+                        .start_of_memory_range
+                        .checked_add(u64::from(stack.memory.data_size))
+                })
+                .flatten();
+            out.entry(t.raw.thread_id)
+                .and_modify(|e| *e = None)
+                .or_insert(end);
+        }
+    }
+    out.into_iter()
+        .filter_map(|(id, end)| Some((id, end?)))
+        .collect()
+}
+
+/// The end of the stack reservation holding `sp`: the top of the contiguous
+/// rows sharing the allocation base of the row that holds `sp`. `None` when
+/// no row holds it, or when the allocation witness is not trusted — the row
+/// that holds `sp` names itself as its allocation (some writers record
+/// `AllocationBase = BaseAddress`, task MODSRC), or no row starts at the
+/// allocation base it names.
+pub(super) fn reservation_end(rows: &[(u64, u64, u64)], sp: u64) -> Option<u64> {
+    let k = rows.partition_point(|r| r.0 <= sp).checked_sub(1)?;
+    let (base, end, allocation) = rows[k];
+    if sp >= end
+        || allocation >= base
+        || !rows.iter().any(|r| r.0 == allocation && r.2 == allocation)
+    {
+        return None;
+    }
+    let mut top = end;
+    for r in &rows[k + 1..] {
+        if r.0 != top || r.2 != allocation {
+            break;
+        }
+        top = r.1;
+    }
+    Some(top)
+}
+
+/// What the sources say of one thread world's `StackBase` (task K2 fix
+/// round G5b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StackBaseVerdict {
+    /// The highest base any source gives: the scan reads up to it.
+    pub scan_to: u64,
+    /// `reservation` or `descriptor` (the source that agrees with the TEB,
+    /// the reservation first), `unproven` (no source), `disagrees`.
+    pub how: &'static str,
+    /// The certificate's reasons: empty when a source agrees and none
+    /// disagrees.
+    pub reasons: Vec<LifecycleReason>,
+    /// Each disagreement as `<source>_delta=<signed hex>`, for the counts.
+    pub deltas: Vec<String>,
+}
+
+/// The TEB's `teb` base against the reservation's end and the descriptor's
+/// end, each when the dump gives one. Certified only when at least one is
+/// given and every one given equals the TEB's; the scan bound is the
+/// highest of the three whatever they say — never a disagreeing base made
+/// a certified one.
+pub(super) fn stack_base_verdict(
+    teb: u64,
+    reservation: Option<u64>,
+    descriptor: Option<u64>,
+) -> StackBaseVerdict {
+    let scan_to = [Some(teb), reservation, descriptor]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(teb);
+    let mut reasons = Vec::new();
+    let mut deltas = Vec::new();
+    let delta = |name: &str, v: u64| {
+        let d = i128::from(v) - i128::from(teb);
+        if d < 0 {
+            format!("{name}_delta=-{:#x}", -d)
+        } else {
+            format!("{name}_delta=+{d:#x}")
+        }
+    };
+    if let Some(r) = reservation.filter(|&r| r != teb) {
+        reasons.push(LifecycleReason::StackBaseDisagreesReservation);
+        deltas.push(delta("reservation", r));
+    }
+    if let Some(d) = descriptor.filter(|&d| d != teb) {
+        reasons.push(LifecycleReason::StackBaseDisagreesDescriptor);
+        deltas.push(delta("descriptor", d));
+    }
+    let how = if !reasons.is_empty() {
+        "disagrees"
+    } else if reservation.is_some() {
+        "reservation"
+    } else if descriptor.is_some() {
+        "descriptor"
+    } else {
+        reasons.push(LifecycleReason::StackBaseUnproven);
+        "unproven"
+    };
+    StackBaseVerdict {
+        scan_to,
+        how,
+        reasons,
+        deltas,
+    }
 }
 
 /// The memory-info list's rows as `(base, end, allocation base)`, sorted,
@@ -686,59 +887,6 @@ fn stack_allocations(loader: &MinidumpLoader<'_>) -> Option<Vec<(u64, u64, u64)>
         .collect();
     rows.sort_unstable();
     Some(rows)
-}
-
-/// Whether `[low, high)` (a TEB's stack limit and base) is plausible: not
-/// empty, and its first and last bytes in rows of one reservation — the
-/// same allocation base (fix round G5, R1: a forged limit or base outside
-/// the thread's stack reservation is refused, not believed).
-pub(super) fn one_allocation(rows: &[(u64, u64, u64)], low: u64, high: u64) -> bool {
-    if low >= high {
-        return false;
-    }
-    let row_of = |a: u64| {
-        let k = rows.partition_point(|r| r.0 <= a);
-        k.checked_sub(1).map(|k| rows[k]).filter(|r| a < r.1)
-    };
-    match (row_of(low), row_of(high - 1)) {
-        (Some(first), Some(last)) => first.2 == last.2,
-        _ => false,
-    }
-}
-
-/// Whether every byte of `[low, high)` reads from `memory`: a stretch at a
-/// time where the backing says, a page at a time where it does not. The
-/// pages asked, over every call, are bounded by [`MAX_PAGES_ASKED`] through
-/// `asked`; past it the answer is `false` (not established).
-pub(super) fn captured_whole(
-    memory: &dyn MemoryTrait,
-    low: u64,
-    high: u64,
-    asked: &mut u64,
-) -> bool {
-    use remu64::memory::Stretch;
-    const PAGE: u64 = 0x1000;
-    if low >= high {
-        return false;
-    }
-    let mut at = low;
-    while at < high {
-        if *asked >= MAX_PAGES_ASKED {
-            return false;
-        }
-        *asked += 1;
-        at = match memory.stretch_at(at) {
-            Stretch::Absent { .. } => return false,
-            Stretch::Held { end } | Stretch::Zero { end } => end.max(at + 1),
-            _ => {
-                if memory.read(at, &mut [0u8; 1]).is_err() {
-                    return false;
-                }
-                ((at / PAGE) + 1).saturating_mul(PAGE)
-            }
-        };
-    }
-    true
 }
 
 /// The thread IDs `listed` (the dump's thread list, `(id, TEB)`) names more

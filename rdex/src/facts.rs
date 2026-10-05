@@ -453,7 +453,8 @@ pub use crate::objects::{
     Census, CensusInput, CensusOptions, CensusStatus, ClassExactness, FunctionSpan, ImageSpan,
     ImageTypes, Lifecycle, LifecycleBasis, LifecycleReason, LifecycleState, MAX_CANDIDATE_WORDS,
     ObjectLocation, ObjectProof, ObjectState, ObjectTier, Prepared, ReportedObject, ThreadRoots,
-    VftableHead, VptrStore, census, census_of_dump, function_spans, heads_of, prepare, write_facts,
+    TypesReason, VftableHead, VptrStore, census, census_of_dump, function_spans, heads_of, prepare,
+    write_facts,
 };
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─

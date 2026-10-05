@@ -354,6 +354,65 @@ struct Asks {
     last_thread: Option<std::thread::ThreadId>,
     last_process: Option<u64>,
     largest_cpu: Option<Duration>,
+    /// Under `RDEX_LATENCY_WHERE=1` (task K2 fix round G5b): the stack of
+    /// the last ask, kept unresolved, and — for the largest gap — the rdex
+    /// frames of the ask that began it and of the one that ended it, with
+    /// their ask numbers: *where* the uncancellable stretch is, which a
+    /// loaded host cannot move.
+    prev_stack: Option<Arc<std::backtrace::Backtrace>>,
+    /// Resolved after the run (a symbol lookup inside it is itself a gap).
+    largest_where: Option<(
+        usize,
+        Option<Arc<std::backtrace::Backtrace>>,
+        Arc<std::backtrace::Backtrace>,
+    )>,
+}
+
+impl Asks {
+    /// Where the largest gap ran, resolved now that the run is over.
+    fn largest_where(&self) -> Option<String> {
+        let (count, began, ended) = self.largest_where.as_ref()?;
+        let began = began
+            .as_deref()
+            .map_or_else(|| "(the call's start)".to_string(), rdex_frames);
+        Some(format!(
+            "from ask {count} at [{began}] to ask {} at [{}]",
+            count + 1,
+            rdex_frames(ended)
+        ))
+    }
+}
+
+/// The rdex frames of `stack`, innermost first, the probe's own left out.
+fn rdex_frames(stack: &std::backtrace::Backtrace) -> String {
+    let text = stack.to_string();
+    let mut frames: Vec<String> = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        let Some((_, name)) = line.split_once(": ") else {
+            continue;
+        };
+        // The innermost rdex frame's source line: which ask it was.
+        if frames.is_empty()
+            && name.starts_with("rdex::")
+            && !name.starts_with("rdex::cancel")
+            && let Some(at) = lines.peek().and_then(|l| l.trim().strip_prefix("at "))
+        {
+            let at = at.rsplit(['/', '\\']).next().unwrap_or(at);
+            frames.push(at.to_string());
+        }
+        if name.starts_with("rdex::") && !name.starts_with("rdex::cancel") {
+            let short = name.rsplit_once("::h").map_or(name, |(n, _)| n);
+            if frames.last().is_none_or(|f| f != short) {
+                frames.push(short.to_string());
+            }
+        }
+        if frames.len() == 4 {
+            break;
+        }
+    }
+    frames.join(" < ")
 }
 
 /// The wall-clock ceiling no gap and no cancel may pass, host or not (fix
@@ -427,13 +486,17 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         last_thread: None,
         last_process: None,
         largest_cpu: None,
+        prev_stack: None,
+        largest_where: None,
     }));
+    let locate = std::env::var_os("RDEX_LATENCY_WHERE").is_some_and(|v| v == "1");
     // Calibrated before the run, so the calibration's wait is not inside it.
     let _ = cycle_rate();
     let seen = asks.clone();
     let recording: CancelProbe = Arc::new(move || {
         let cpu = thread_cycles();
         let process = process_cycles();
+        let stack = locate.then(|| Arc::new(std::backtrace::Backtrace::force_capture()));
         let mut asks = seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -441,6 +504,9 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         let gap = now.saturating_sub(asks.last);
         let this = std::thread::current().id();
         if gap > asks.largest {
+            if let Some(end) = &stack {
+                asks.largest_where = Some((asks.count, asks.prev_stack.clone(), end.clone()));
+            }
             asks.largest = gap;
             asks.largest_ends = now;
             asks.largest_cpu = match (cpu, asks.threads_cpu.get(&this)) {
@@ -486,6 +552,9 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         asks.last_thread = Some(this);
         asks.last_process = process;
         asks.count += 1;
+        if stack.is_some() {
+            asks.prev_stack = stack;
+        }
         false
     });
     {
@@ -604,6 +673,12 @@ fn stops_within_the_bound(door: &Door) {
     // and made the doors that ran next measure the disk.)
     let cold = if door.dump {
         let (asks, total) = recorded_run(door);
+        if let Some(at) = asks.largest_where() {
+            eprintln!(
+                "LATENCY WHERE {name} (cold): the largest gap ({:.2} ms) runs {at}",
+                ms(asks.largest)
+            );
+        }
         within(&asks, total, "cold");
         Some((asks, total))
     } else {
@@ -613,6 +688,12 @@ fn stops_within_the_bound(door: &Door) {
         None
     };
     let (asks, total) = recorded_run(door);
+    if let Some(at) = asks.largest_where() {
+        eprintln!(
+            "LATENCY WHERE {name}: the largest gap ({:.2} ms) runs {at}",
+            ms(asks.largest)
+        );
+    }
     within(&asks, total, "warm");
     let mut latencies: Vec<(Duration, Option<Duration>)> = Vec::new();
     let mut after_completion = 0usize;
@@ -627,12 +708,23 @@ fn stops_within_the_bound(door: &Door) {
         type Mark = (Option<(std::thread::ThreadId, u64)>, Option<u64>, bool);
         let before_true: Arc<Mutex<Mark>> = Arc::new(Mutex::new((None, None, false)));
         let mark = before_true.clone();
+        // Under `RDEX_LATENCY_WHERE=1` (fix round G5b): the stack of the
+        // ask that first answered `true`, resolved after the call.
+        let locate = std::env::var_os("RDEX_LATENCY_WHERE").is_some_and(|v| v == "1");
+        let first_true: Arc<Mutex<Option<std::backtrace::Backtrace>>> = Arc::new(Mutex::new(None));
+        let first = first_true.clone();
         let timed: CancelProbe = Arc::new(move || {
             let cancel = started.elapsed() >= at;
             let mut mark = mark
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cancel {
+                if locate && !mark.2 {
+                    *first
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(std::backtrace::Backtrace::force_capture());
+                }
                 mark.2 = true;
             } else if !mark.2 {
                 mark.0 = thread_cycles().map(|cycles| (std::thread::current().id(), cycles));
@@ -682,6 +774,19 @@ fn stops_within_the_bound(door: &Door) {
                         BOUND.as_millis(),
                         CEILING.as_millis()
                     ),
+                }
+                if let Some(stack) = first_true
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    eprintln!(
+                        "LATENCY WHERE {name}: a cancel at {:.1} ms returned {:.2} ms later ({}); its first true was asked at [{}]",
+                        ms(at),
+                        ms(latency),
+                        cpu_part(part),
+                        rdex_frames(stack)
+                    );
                 }
                 latencies.push((latency, part));
             }

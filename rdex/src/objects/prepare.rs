@@ -1477,12 +1477,29 @@ fn find_stores(
 /// span of its own owned by the function.
 #[must_use]
 pub fn function_spans(map: &crate::function_map::FunctionMap) -> Vec<FunctionSpan> {
+    crate::cancel::uncancelled(function_spans_under(
+        map,
+        &crate::cancel::Checkpoint::never(),
+    ))
+}
+
+/// [`function_spans`] asking `checkpoint` every [`crate::cancel::PER_ITEM`]
+/// functions (task K2 fix round G5b: on a large module the one pass was the
+/// census's largest stretch without an ask, 31-36 ms).
+pub(crate) fn function_spans_under(
+    map: &crate::function_map::FunctionMap,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+) -> Result<Vec<FunctionSpan>, crate::cancel::Cancelled> {
     let base = map.base();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(map.functions().len());
     // A function past the top of the address space (a base the dump
     // declares near it) is left out rather than wrapped.
     let at = |rva: u32| base.checked_add(u64::from(rva));
+    let mut stride = checkpoint.stride(crate::cancel::PER_ITEM);
     for f in map.functions() {
+        if stride.tick() {
+            return Err(crate::cancel::Cancelled);
+        }
         let Some(owner) = at(f.start) else { continue };
         let (start, end) = match &f.extent {
             Some(extent) => match (at(extent.start.min(f.start)), at(extent.end)) {
@@ -1502,7 +1519,7 @@ pub fn function_spans(map: &crate::function_map::FunctionMap) -> Vec<FunctionSpa
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
