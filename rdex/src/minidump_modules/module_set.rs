@@ -61,14 +61,25 @@
 //! hidden-module door's rule does (a `MEM_IMAGE` allocation, or a header whose own
 //! allocation has a committed executable region), and the layout is recorded
 //! beside it.
+//!
+//! **Missing evidence is never agreement.** Every `?`, `.ok()`, `unwrap_or` and
+//! `is_none_or` in this module is on the conservative side of its question: a read
+//! that fails makes an extent *unproven*, a layout *undecided*, a name *absent*
+//! and a module's captured bytes *fewer*, never the reverse. `is_proven` says so
+//! explicitly — it needs **both** witnesses, so a dump with no memory-info list
+//! proves nothing and suppresses nothing (the security review of `b6b12774`
+//! found the earlier `is_none_or` form counting a missing allocation as
+//! agreement, which left one dump's own two numbers as the whole proof). The four
+//! sites where the direction is not obvious from the expression carry a comment
+//! saying which way they fall.
 
 use super::*;
 
 use crate::diagnostics::{
     MODULE_SET_CEILING, MODULE_SET_DUPLICATE_BASE, MODULE_SET_EXTENT_NOT_PROVEN,
-    MODULE_SET_IMAGES_OVERLAP, MODULE_SET_LAYOUT_UNDECIDED, MODULE_SET_LOADER_LISTS_UNREADABLE,
-    MODULE_SET_NO_MEMORY_INFO, MODULE_SET_NOT_A_MAPPED_IMAGE, MODULE_SET_UNNAMED,
-    MODULE_SET_WITHOUT_BYTES,
+    MODULE_SET_IMAGES_OVERLAP, MODULE_SET_INSIDE_CLAIMED_RANGE, MODULE_SET_LAYOUT_UNDECIDED,
+    MODULE_SET_LOADER_LISTS_UNREADABLE, MODULE_SET_NO_MEMORY_INFO, MODULE_SET_NOT_A_MAPPED_IMAGE,
+    MODULE_SET_UNNAMED, MODULE_SET_WITHOUT_BYTES,
 };
 use crate::limits::MAX_EXPORT_NAME;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
@@ -120,6 +131,27 @@ pub enum ModuleProvenance {
         /// the whole evidence when the dump has no memory-info list.
         layout: HeaderLayout,
     },
+    /// A page-aligned `MZ`/`PE` header **inside another image's claimed range**,
+    /// on a dump whose memory-info list cannot say whether an image is mapped
+    /// there — so whether it is a module of this process or PE-like data inside
+    /// that image (an `MZ` in a resource, a stub in `.rsrc`) is **undecidable**
+    /// from this dump.
+    ///
+    /// It is in the set rather than skipped, with a `PE0230` naming it, because
+    /// "inside a range some source claims" is what an over-claiming or tampered
+    /// entry hides an injected module behind. A consumer that will read the bytes
+    /// of every member filters this variant out; one looking for an injected
+    /// module reads it. With a memory-info list the question is decided instead —
+    /// by the allocation base — and this variant is not used.
+    InsideClaimedRange {
+        /// The base of the image whose claimed range covers it.
+        inside: u64,
+        /// `NumberOfSections` of the header found.
+        section_count: u16,
+        /// How the bytes lie. Evidence, not a verdict: an embedded PE *file* is
+        /// `FileLayout` and so is a file read into memory.
+        layout: HeaderLayout,
+    },
 }
 
 impl ModuleProvenance {
@@ -130,6 +162,7 @@ impl ModuleProvenance {
             Self::LoaderList { .. } => "peb-ldr",
             Self::MappedImageRegion { .. } => "mem-image-region",
             Self::HeaderSweep { .. } => "header-sweep",
+            Self::InsideClaimedRange { .. } => "inside-a-claimed-range",
         }
     }
 }
@@ -249,41 +282,68 @@ pub struct ModuleExtent {
 
 impl ModuleExtent {
     /// Something other than the claim agrees with it: the header mapped at the
-    /// base declares the same `SizeOfImage`, and the memory manager's
-    /// allocation — where the dump names one — reaches at least that far. An
-    /// extent nothing confirms is **not** proven, and an unproven extent
-    /// suppresses nothing.
+    /// base declares the same `SizeOfImage`, **and** the memory manager's
+    /// `MEM_IMAGE` allocation at that base reaches at least that far.
+    ///
+    /// A missing witness is **not** agreement (the security review of
+    /// `b6b12774`). The earlier form passed a claim whose allocation the dump
+    /// does not name, which left `header == claimed` as the whole proof — and the
+    /// header page and the `MINIDUMP_MODULE` are both bytes of the same dump, so
+    /// whoever can forge one can forge the other. Two numbers from one source are
+    /// one witness, and a dump with no memory-info list gives no second one: on
+    /// such a dump **nothing** is proven here, and the sweep suppresses nothing.
     pub fn is_proven(&self) -> bool {
         self.header == Some(self.claimed)
-            && self.allocation.is_none_or(|extent| extent >= self.claimed)
+            && self.allocation.is_some_and(|extent| extent >= self.claimed)
     }
 
-    /// What disagrees, for a message; `None` when [`is_proven`](Self::is_proven).
+    /// Why the claim is not proven — a witness contradicts it, or a witness is
+    /// missing — for a message; `None` when [`is_proven`](Self::is_proven).
     pub fn why_unproven(&self) -> Option<String> {
         if self.is_proven() {
             return None;
         }
         Some(match (self.header, self.allocation) {
-            (None, _) => format!(
-                "the claim of {:#x} bytes is the only evidence of this image's extent: the page at its base is not in the dump, or is not a PE header, so nothing confirms the claim",
-                self.claimed
-            ),
             (Some(header), _) if header != self.claimed => format!(
                 "the claim of {:#x} bytes disagrees with the SizeOfImage the header at this base declares ({header:#x})",
                 self.claimed
             ),
-            (Some(_), Some(allocation)) => format!(
+            (_, Some(allocation)) if allocation < self.claimed => format!(
                 "the claim of {:#x} bytes reaches past the MEM_IMAGE allocation at this base ({allocation:#x} bytes)",
                 self.claimed
             ),
-            (Some(_), None) => format!("the claim of {:#x} bytes is not confirmed", self.claimed),
+            (None, _) => format!(
+                "the page at this base is not in the dump, or is not a PE header, so the image's own bytes do not confirm the claim of {:#x} bytes",
+                self.claimed
+            ),
+            (Some(_), None) => format!(
+                "the dump's memory-info list names no MEM_IMAGE allocation at this base, so nothing outside the claim's own source confirms it: the claim of {:#x} bytes and the header's SizeOfImage are both bytes of this dump",
+                self.claimed
+            ),
+            // Both witnesses agree, which `is_proven` already answered: the guards
+            // above cover every disagreement, so this arm exists for the compiler
+            // rather than for a dump. Worded as a fact rather than a panic — a
+            // reader does not abort over its own exhaustiveness.
+            (Some(_), Some(_)) => format!(
+                "the claim of {:#x} bytes is confirmed by both witnesses, so it is proven",
+                self.claimed
+            ),
         })
+    }
+
+    /// A witness **contradicts** the claim, rather than merely being missing. A
+    /// contradiction is one image's own story and is named per image; a missing
+    /// witness is true of every module of a dump with no memory-info list and is
+    /// counted once.
+    pub fn is_contradicted(&self) -> bool {
+        self.header.is_some_and(|header| header != self.claimed)
+            || self.allocation.is_some_and(|extent| extent < self.claimed)
     }
 }
 
 /// How much of a module the dump holds. A module with `captured == 0` is an
 /// entry nothing can be read out of — the shape a consumer renders as a bare
-/// address — and the set reports the count of them as `PE0224`.
+/// address — and the set reports the count of them as `PE0223`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -409,9 +469,10 @@ impl ModuleSet {
     /// `PE0222` when the dump carries no usable memory-info list, `PE0076` when
     /// a memory-info row had to be left out of the `MEM_IMAGE` evidence,
     /// `PE0226` when a swept header was left undecided, `PE0227` when an
-    /// image's extent rests on its claim alone, `PE0228` when two images of the
-    /// set overlap — so a caller can say "this answer is as complete as this
-    /// dump allows" and name what was missing.
+    /// image's extent is not proven, `PE0228` when two images of the set
+    /// overlap, `PE0230` when a header inside another image's claimed range
+    /// could not be decided — so a caller can say "this answer is as complete as
+    /// this dump allows" and name what was missing.
     pub fn unconsulted_sources(&self) -> Vec<&'static str> {
         let mut codes = Vec::new();
         for code in [
@@ -421,6 +482,7 @@ impl ModuleSet {
             MODULE_SET_LAYOUT_UNDECIDED,
             MODULE_SET_EXTENT_NOT_PROVEN,
             MODULE_SET_IMAGES_OVERLAP,
+            MODULE_SET_INSIDE_CLAIMED_RANGE,
         ] {
             if !self.diagnostics.by_code(code).is_empty() {
                 codes.push(code);
@@ -629,6 +691,10 @@ impl MinidumpLoader<'_> {
             module.extent.allocation = extent_of_allocation(module.base);
         }
         for &(base, extent) in &image_regions {
+            // The allocation's extent when the header is not readable: a
+            // *claim*, and `ModuleExtent.header` is then `None`, so the extent is
+            // unproven and suppresses nothing. Falling back the other way — no
+            // size at all — would make the region invisible.
             let size = size_of_image_at(&memory, base).unwrap_or(extent);
             if set.already_holds(base, size) {
                 continue;
@@ -661,11 +727,12 @@ impl MinidumpLoader<'_> {
         // What the sweep may skip, and what it may not. A header **at** a base
         // the set already holds is that image. A header *inside* another image's
         // range is skipped only when that image's extent is **proven** — its own
-        // header declares it and the memory manager, where asked, agrees — so an
-        // over-claiming or tampered entry hides nothing; and even a proven range
-        // does not hide a header sitting at a `MEM_IMAGE` allocation base of its
-        // own, because two images cannot own the same bytes and both are then
-        // reported with a `PE0228`.
+        // header declares it and the memory manager's allocation at that base
+        // reaches that far — so an over-claiming or tampered entry hides nothing,
+        // and on a dump with no memory-info list nothing is proven and nothing is
+        // skipped. Even a proven range does not hide a header sitting at a
+        // `MEM_IMAGE` allocation base of its own, because two images cannot own
+        // the same bytes and both are then reported with a `PE0228`.
         let proven = Spans::new(
             set.modules
                 .iter()
@@ -681,12 +748,17 @@ impl MinidumpLoader<'_> {
         let allocation_bases: std::collections::HashSet<u64> = memory_info
             .as_ref()
             .map(|rows| rows.iter().map(|row| row.allocation_base).collect())
+            // No memory-info list: the empty set, so **no** address is an
+            // allocation base. That is the conservative reading — it can only
+            // refuse to let a candidate claim an allocation of its own, never
+            // grant one — and on such a dump `proven` and `in_an_image` are empty
+            // too, so nothing is suppressed on the strength of it.
             .unwrap_or_default();
         let bases = set.bases.clone();
         let candidates = header_sweep(
             &memory,
             &|address| {
-                bases.contains_key(&address)
+                bases.contains(&address)
                     || (proven.contains(address) && !allocation_bases.contains(&address))
             },
             checkpoint,
@@ -711,12 +783,49 @@ impl MinidumpLoader<'_> {
                 .map(|&(base, extent)| (base, u128::from(base) + u128::from(extent)))
                 .collect(),
         );
+        // Every *claimed* range, for classifying a candidate inside one — never
+        // for suppressing it. Where the memory-info list can be asked, the
+        // allocation decides and this is not consulted.
+        //
+        // `Spans`' shape with the claimant kept: sorted by base, each entry
+        // carrying the furthest end reached by any range up to it and whose base
+        // that was. So "which claimed range covers this address" is one binary
+        // search — a scan per candidate would be quadratic, and a dump is free to
+        // claim one range per module.
+        let claims: Vec<(u64, u128, u64)> = {
+            let mut sorted: Vec<(u64, u128)> = set
+                .modules
+                .iter()
+                .map(|module| {
+                    (
+                        module.base,
+                        u128::from(module.base) + u128::from(module.size),
+                    )
+                })
+                .collect();
+            sorted.sort_unstable();
+            let mut reach = Vec::new();
+            let mut furthest = (0u128, 0u64);
+            for &(base, end) in &sorted {
+                if end > furthest.0 {
+                    furthest = (end, base);
+                }
+                reach.push((base, furthest.0, furthest.1));
+            }
+            reach
+        };
+        let claiming_base = |address: u64| -> Option<u64> {
+            let at = claims.partition_point(|&(base, _, _)| base <= address);
+            let (_, reach, claimant) = *claims.get(at.checked_sub(1)?)?;
+            // The claimant itself is not "inside its own claimed range".
+            (reach > u128::from(address) && claimant != address).then_some(claimant)
+        };
         let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
         let executable = memory_info
             .as_ref()
             .map(|rows| executable_allocations(rows, &addresses));
         for (index, &(base, section_count, size_of_image)) in candidates.iter().enumerate() {
-            if set.bases.contains_key(&base)
+            if set.bases.contains(&base)
                 || (in_an_image.contains(base) && !allocation_bases.contains(&base))
             {
                 // It is already in the set, or it is inside a `MEM_IMAGE`
@@ -724,6 +833,14 @@ impl MinidumpLoader<'_> {
                 continue;
             }
             let layout = header_layout(&memory, base);
+            // Which image's claimed range it sits inside, where that is the only
+            // thing the dump can say about it: `None` when the memory-info list
+            // settles the question instead, or when nothing claims it.
+            let inside = if executable.is_some() {
+                None
+            } else {
+                claiming_base(base)
+            };
             // `(is a module of this process, what to say about it)`. A header can
             // be admitted *and* carry an entry: an undecided layout is in the
             // set with its own `PE0226`, because the invariant is that nothing
@@ -746,41 +863,68 @@ impl MinidumpLoader<'_> {
                         )
                     }
                 }
-                None => match layout {
-                    HeaderLayout::Mapped => (true, None),
-                    HeaderLayout::FileLayout => (
-                        false,
-                        Some(Refusal::note(
-                            format!("{base:#x}"),
-                            format!(
-                                "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
-                                layout.why()
-                            ),
-                            MODULE_SET_NOT_A_MAPPED_IMAGE,
-                        )),
-                    ),
-                    HeaderLayout::Undecided => (
-                        true,
-                        Some(Refusal::degraded(
-                            format!("{base:#x}"),
-                            format!(
-                                "the image at {base:#x} is in this set by its bytes alone and whether a loader mapped them is not decided: {}, and this dump carries no memory-info list to ask. It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
-                                layout.why()
-                            ),
-                            MODULE_SET_LAYOUT_UNDECIDED,
-                        )),
-                    ),
+                // No memory-info list: no page's allocation, protection or type
+                // is known, so nothing was proven and the sweep skipped nothing.
+                // A header inside another image's *claimed* range is therefore
+                // undecidable — a mapped image, or PE-like data inside that image
+                // — and it is reported as undecidable rather than assumed either
+                // way (the security review of b6b12774).
+                None => match inside {
+                    Some(_) => (true, None),
+                    None => match layout {
+                        HeaderLayout::Mapped => (true, None),
+                        HeaderLayout::FileLayout => (
+                            false,
+                            Some(Refusal::note(
+                                format!("{base:#x}"),
+                                format!(
+                                    "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
+                                    layout.why()
+                                ),
+                                MODULE_SET_NOT_A_MAPPED_IMAGE,
+                            )),
+                        ),
+                        HeaderLayout::Undecided => (
+                            true,
+                            Some(Refusal::degraded(
+                                format!("{base:#x}"),
+                                format!(
+                                    "the image at {base:#x} is in this set by its bytes alone and whether a loader mapped them is not decided: {}, and this dump carries no memory-info list to ask. It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
+                                    layout.why()
+                                ),
+                                MODULE_SET_LAYOUT_UNDECIDED,
+                            )),
+                        ),
+                    },
                 },
             };
             if admit {
+                let provenance = match inside {
+                    Some(inside) => ModuleProvenance::InsideClaimedRange {
+                        inside,
+                        section_count,
+                        layout,
+                    },
+                    None => ModuleProvenance::HeaderSweep {
+                        section_count,
+                        layout,
+                    },
+                };
+                if let Some(inside) = inside {
+                    diagnostics.push(Refusal::degraded(
+                        format!("{base:#x}"),
+                        format!(
+                            "a page-aligned MZ/PE header at {base:#x} inside the claimed range of the image at {inside:#x}, on a dump whose memory-info list cannot say whether an image is mapped there: a module of this process and PE-like data inside that image ({}) are not told apart from these bytes, so it is reported as a member of the set and as undecided rather than treated as known",
+                            layout.why()
+                        ),
+                        MODULE_SET_INSIDE_CLAIMED_RANGE,
+                    ));
+                }
                 set.push(
                     SetModule {
                         base,
                         size: u64::from(size_of_image),
-                        provenance: ModuleProvenance::HeaderSweep {
-                            section_count,
-                            layout,
-                        },
+                        provenance,
                         name: None,
                         extent: ModuleExtent {
                             claimed: u64::from(size_of_image),
@@ -837,6 +981,10 @@ impl MinidumpLoader<'_> {
         let mut captured: Vec<(u64, u64)> = self
             .get_memory_regions()
             .values()
+            // A captured range whose end does not fit in a `u64` is left out, so
+            // a module overlapping it is reported with *fewer* captured bytes
+            // than the dump holds — and `PE0223` over-reports rather than
+            // under-reports what nothing can be read out of.
             .filter_map(|&(base, size)| Some((base, base.checked_add(u64::try_from(size).ok()?)?)))
             .collect();
         captured.sort_unstable();
@@ -887,7 +1035,7 @@ impl MinidumpLoader<'_> {
             if module.extent.is_proven() {
                 continue;
             }
-            if module.extent.header.is_none() {
+            if !module.extent.is_contradicted() {
                 unconfirmed += 1;
                 continue;
             }
@@ -909,7 +1057,7 @@ impl MinidumpLoader<'_> {
             diagnostics.push(Refusal::degraded(
                 "claimed extents",
                 format!(
-                    "the extent of {unconfirmed} of the {} images in this set rests on its claim alone: the page at each base is not in the dump, or is not a PE header, so nothing confirms the SizeOfImage the source declared. None of those claimed ranges suppresses evidence of another image mapped inside it",
+                    "the extent of {unconfirmed} of the {} images in this set is not confirmed by a witness outside the claim's own source: the page at the base is not in the dump or is not a PE header, or the memory-info list names no MEM_IMAGE allocation there (a dump written without MiniDumpWithFullMemoryInfo names none anywhere). None of those claimed ranges suppresses evidence of another image mapped inside it",
                     modules.len()
                 ),
                 MODULE_SET_EXTENT_NOT_PROVEN,
@@ -943,33 +1091,38 @@ impl MinidumpLoader<'_> {
     }
 }
 
-/// The set while it is being built: the modules, and their bases indexed with
-/// the extents already held at each, so "is this already in the set" is a hash
-/// look-up rather than a scan of everything added so far.
+/// The set while it is being built: the modules, with their bases and their
+/// `(base, claim)` pairs indexed, so "is this already in the set" is one hash
+/// look-up — not a scan of everything added so far, and not a scan of the claims
+/// at one base either, because a dump is free to put every entry it has at the
+/// same base.
 struct Building {
     modules: Vec<SetModule>,
-    /// base -> the claimed extents already held at that base.
-    bases: std::collections::HashMap<u64, Vec<u64>>,
+    /// Every base in the set.
+    bases: std::collections::HashSet<u64>,
+    /// Every `(base, claimed extent)` in the set.
+    claims: std::collections::HashSet<(u64, u64)>,
 }
 
 impl Building {
     fn new() -> Self {
         Building {
             modules: Vec::new(),
-            bases: std::collections::HashMap::new(),
+            bases: std::collections::HashSet::new(),
+            claims: std::collections::HashSet::new(),
         }
     }
 
     /// Whether this image is already in the set: the **same base** with a
     /// **consistent extent** — the same claim, or a claim of zero, which names
     /// no extent at all. Containment in another image's claimed range is never a
-    /// reason, which is the whole point (see [`ModuleExtent`]).
+    /// reason, which is the whole point (see [`ModuleExtent`]). `O(1)`.
     fn already_holds(&self, base: u64, size: u64) -> bool {
         step();
-        match self.bases.get(&base) {
-            Some(held) => size == 0 || held.contains(&size),
-            None => false,
+        if size == 0 {
+            return self.bases.contains(&base);
         }
+        self.claims.contains(&(base, size))
     }
 
     /// Add `module`, **refusing before the set grows** past
@@ -993,10 +1146,8 @@ impl Building {
             diagnostics.push(entry);
             bail!("{message}");
         }
-        self.bases
-            .entry(module.base)
-            .or_default()
-            .push(module.extent.claimed);
+        self.bases.insert(module.base);
+        self.claims.insert((module.base, module.extent.claimed));
         self.modules.push(module);
         Ok(())
     }
@@ -1022,6 +1173,8 @@ fn overlapping_images(modules: &[SetModule]) -> Vec<(usize, usize)> {
             // An equal base is `PE0224`'s fact, not this one's.
             found.push((holder, index));
         }
+        // Not evidence: the first image of the scan is the furthest reached so
+        // far, by definition.
         if furthest.is_none_or(|(_, reach)| end > reach) {
             furthest = Some((index, end));
         }
@@ -1200,6 +1353,9 @@ fn bytes_of(
             continue;
         }
         let overlap = u128::from(stop).min(end) - u128::from(start).max(u128::from(base));
+        // `overlap` is a difference of two `u128`s each built from a `u64`, so
+        // it always fits; the fallback is for the compiler, and it saturates
+        // upward only in a case the arithmetic cannot reach.
         held = held.saturating_add(u64::try_from(overlap).unwrap_or(u64::MAX));
     }
     let mut page = [0u8; PAGE as usize];

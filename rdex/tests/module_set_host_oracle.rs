@@ -32,13 +32,23 @@
 //! `PEB.Ldr` and no module bytes, so its set is the module list alone with a
 //! `PE0221`, a `PE0222` and a `PE0223`, and [`ModuleSet::is_complete`] is false.
 //!
-//! And the evasion fix round 1 closed: a fourth dump is this process's full one
-//! with **one byte-level edit** — the `SizeOfImage` of the test binary's own
-//! `MINIDUMP_MODULE` raised so that its claimed range swallows a manual map
-//! placed 1 GiB above it. A reader that treats "inside a claimed range" as
-//! "already known" loses that image without a word; this one keeps it, and says
-//! `PE0227` (the claim its own header contradicts) and `PE0228` (two images
-//! overlapping) beside it.
+//! And the evasion the fix rounds closed, in two more dumps, each this process's
+//! own with byte-level edits:
+//!
+//! - **`over-claimed.dmp`**, the full dump with the `SizeOfImage` of the test
+//!   binary's own `MINIDUMP_MODULE` raised so that its claimed range swallows a
+//!   manual map placed 1 GiB above it. A reader that treats "inside a claimed
+//!   range" as "already known" loses that image without a word; this one keeps it,
+//!   and says `PE0227` (the claim its own header contradicts) and `PE0228` (two
+//!   images overlapping) beside it.
+//! - **`no-memory-info-over-claimed.dmp`**, the dump written *without* a
+//!   memory-info list, with the same entry raised **and the mapped header's own
+//!   `SizeOfImage` raised to match** — two numbers from one source, which round 1
+//!   would have called a proven extent and skipped every candidate inside. With no
+//!   memory-info list there is no second witness, so nothing is proven, nothing is
+//!   suppressed, and the image inside is a set member with
+//!   [`ModuleProvenance::InsideClaimedRange`] and a `PE0230` saying the question is
+//!   undecidable from this dump.
 //!
 //! **Windows on x86-64**; `RDEX_REQUIRE_MODULE_SET_ORACLE=1` turns a skip into a
 //! failure.
@@ -143,6 +153,9 @@ mod oracle {
         /// The base whose entry was edited, and the manual map inside its claim.
         over_claiming_base: u64,
         swallowed_base: u64,
+        /// The no-memory-info dump with both the entry's and the mapped header's
+        /// `SizeOfImage` raised — one source agreeing with itself.
+        no_info_over_claimed: PathBuf,
     }
 
     /// `size` bytes of committed memory at `protection`, fresh and never freed.
@@ -196,12 +209,24 @@ mod oracle {
 
         let full = directory.join("full.dmp");
         write_dump(&full, DUMP_TYPE, Vec::new());
-        let over_claimed = directory.join("over-claimed.dmp");
-        raise_size_of_image(&full, &over_claimed, own_base, over_claiming_size);
         let no_memory_info = directory.join("no-memory-info.dmp");
         write_dump(&no_memory_info, MINIDUMP_WITH_FULL_MEMORY, Vec::new());
         let normal = directory.join("normal.dmp");
         write_dump(&normal, MINIDUMP_NORMAL, Vec::new());
+
+        let over_claimed = directory.join("over-claimed.dmp");
+        raise_size_of_image(&full, &over_claimed, own_base, over_claiming_size);
+        // The same edit on the dump with no memory-info list, **and** the mapped
+        // header's own SizeOfImage raised to agree with it: one source's two
+        // numbers, which must still not be a proof.
+        let no_info_over_claimed = directory.join("no-memory-info-over-claimed.dmp");
+        raise_size_of_image(
+            &no_memory_info,
+            &no_info_over_claimed,
+            own_base,
+            over_claiming_size,
+        );
+        raise_mapped_size_of_image(&no_info_over_claimed, own_base, over_claiming_size);
 
         Fixture {
             full,
@@ -217,7 +242,58 @@ mod oracle {
             over_claimed,
             over_claiming_base: own_base,
             swallowed_base,
+            no_info_over_claimed,
         }
+    }
+
+    /// Raise the `SizeOfImage` of the **mapped header** at `base`, in place, in the
+    /// dump at `path`: the second of the two numbers one source holds.
+    ///
+    /// A full-memory dump keeps its bytes in `Memory64ListStream` (9): a `u64`
+    /// range count, a `u64` `BaseRva`, that many `(StartOfMemoryRange, DataSize)`
+    /// `u64` pairs, and then every range's bytes end to end from `BaseRva`.
+    fn raise_mapped_size_of_image(path: &std::path::Path, base: u64, size: u32) {
+        const MEMORY64_LIST_STREAM: u32 = 9;
+        let mut bytes = std::fs::read(path).expect("the dump to edit");
+        let word = |bytes: &[u8], at: usize| -> u32 {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+        };
+        let long = |bytes: &[u8], at: usize| -> u64 {
+            u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+        };
+        let streams = word(&bytes, 8) as usize;
+        let directory = word(&bytes, 12) as usize;
+        let mut list = None;
+        for index in 0..streams {
+            let at = directory + index * 12;
+            if word(&bytes, at) == MEMORY64_LIST_STREAM {
+                list = Some(word(&bytes, at + 8) as usize);
+                break;
+            }
+        }
+        let list = list.expect("a full-memory dump has a Memory64ListStream");
+        let ranges = long(&bytes, list) as usize;
+        let mut offset = long(&bytes, list + 8);
+        // The guest address of the field: SizeOfImage is at +56 of the optional
+        // header, which begins at e_lfanew + 24.
+        let at_guest = |bytes: &[u8], file_offset: u64| -> u64 {
+            let lfanew = u64::from(word(bytes, (file_offset + 0x3c) as usize));
+            file_offset + lfanew + 24 + 56
+        };
+        for index in 0..ranges {
+            let descriptor = list + 16 + index * 16;
+            let start = long(&bytes, descriptor);
+            let length = long(&bytes, descriptor + 8);
+            if base >= start && base < start + length {
+                let header_at = offset + (base - start);
+                let field = at_guest(&bytes, header_at) as usize;
+                bytes[field..field + 4].copy_from_slice(&size.to_le_bytes());
+                std::fs::write(path, &bytes).expect("the edited dump");
+                return;
+            }
+            offset += length;
+        }
+        panic!("the dump holds no bytes of the image at {base:#x}");
     }
 
     /// `bytes` copied into executable memory at the first free 64 KiB-aligned
@@ -816,6 +892,100 @@ mod oracle {
                 .iter()
                 .all(|entry| !entry.message.contains(&base)),
             "the unedited module overlaps nothing"
+        );
+    }
+
+    /// The fail-open case the round-2 review found: **no memory-info list**, the
+    /// module entry's `SizeOfImage` and the mapped header's own raised to agree.
+    /// One source confirming itself is not a proof, so nothing is proven, nothing
+    /// is suppressed, and the image inside the claim is a set member with
+    /// `InsideClaimedRange` and a `PE0230`.
+    #[test]
+    fn two_numbers_from_one_source_do_not_prove_a_range_with_no_memory_info_list() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let set = set_of(&fixture.no_info_over_claimed);
+
+        // The claim and the header agree, and the dump names no allocation.
+        let claiming = set
+            .all_at_base(fixture.over_claiming_base)
+            .iter()
+            .find(|module| module.provenance == ModuleProvenance::Listed)
+            .expect("the edited module-list entry is in the set");
+        assert_eq!(claiming.extent.header, Some(claiming.extent.claimed));
+        assert_eq!(claiming.extent.allocation, None);
+        assert!(
+            !claiming.extent.is_proven(),
+            "one source's two numbers are one witness: {:?}",
+            claiming.extent
+        );
+        assert!(
+            !claiming.extent.is_contradicted(),
+            "nothing contradicts it either; it is simply unconfirmed"
+        );
+
+        // And the image inside its claimed range is a member of the set, named as
+        // undecidable rather than skipped.
+        let swallowed = at_base(&set, fixture.swallowed_base).unwrap_or_else(|| {
+            panic!(
+                "the image at {:#x} is inside a claim no second witness confirms, so it must be in the set; it holds {} modules and said {:?}",
+                fixture.swallowed_base,
+                set.modules.len(),
+                set.diagnostics
+                    .iter()
+                    .map(|entry| entry.code)
+                    .collect::<Vec<_>>()
+            )
+        });
+        match swallowed.provenance {
+            ModuleProvenance::InsideClaimedRange { inside, .. } => assert_eq!(
+                inside, fixture.over_claiming_base,
+                "it names the image whose claim covers it"
+            ),
+            ref other => panic!("expected InsideClaimedRange, got {other:?}"),
+        }
+        assert_eq!(
+            set.diagnostics
+                .by_code("PE0230")
+                .into_iter()
+                .filter(|entry| entry.subject == format!("{:#x}", fixture.swallowed_base))
+                .count(),
+            1,
+            "the undecidable candidate is named once"
+        );
+        assert!(!set.is_complete());
+        assert!(set.unconsulted_sources().contains(&"PE0230"));
+    }
+
+    /// The same shape **with** a memory-info list: the memory manager is the second
+    /// witness, the image inside the claim is at a `MEM_IMAGE` allocation base or an
+    /// executable allocation of its own, and it is a separate image rather than an
+    /// undecidable one.
+    #[test]
+    fn with_a_memory_info_list_the_image_inside_the_claim_is_a_separate_image() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let set = set_of(&fixture.over_claimed);
+        let swallowed = at_base(&set, fixture.swallowed_base)
+            .expect("the image inside the raised claim is in the set");
+        assert!(
+            !matches!(
+                swallowed.provenance,
+                ModuleProvenance::InsideClaimedRange { .. }
+            ),
+            "with a memory-info list the question is decided, not deferred: {:?}",
+            swallowed.provenance
+        );
+        assert!(
+            set.diagnostics
+                .by_code("PE0230")
+                .iter()
+                .all(|entry| entry.subject != format!("{:#x}", fixture.swallowed_base)),
+            "a decided candidate is not reported as undecidable"
         );
     }
 

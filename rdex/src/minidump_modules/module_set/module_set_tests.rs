@@ -228,6 +228,7 @@ fn every_module_set_code_is_in_the_registry_at_the_severity_it_is_raised_at() {
         (MODULE_SET_EXTENT_NOT_PROVEN, Severity::Degraded),
         (MODULE_SET_IMAGES_OVERLAP, Severity::Degraded),
         (MODULE_SET_CEILING, Severity::Refused),
+        (MODULE_SET_INSIDE_CLAIMED_RANGE, Severity::Degraded),
     ] {
         assert_eq!(
             known_code(code),
@@ -297,25 +298,51 @@ fn the_provenance_and_name_source_labels_are_one_word_each() {
 // Fix round 1, issue 1: a claimed range never suppresses evidence
 // ===========================================================================
 
-/// An extent is proven only when something other than the claim agrees with it.
+/// Proof needs **both** witnesses, and a missing one is not agreement — the
+/// fail-open form the security review of `b6b12774` found.
 #[test]
-fn a_claim_nothing_confirms_is_not_a_proven_extent() {
-    // The claim alone: the header page is not in the dump.
+fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
+    // Neither witness: the header page is not in the dump and the dump names no
+    // allocation.
     let bare = ModuleExtent {
         claimed: 0x1000_0000,
         header: None,
         allocation: None,
     };
     assert!(!bare.is_proven());
-    assert!(bare.why_unproven().unwrap().contains("the only evidence"));
+    assert!(
+        !bare.is_contradicted(),
+        "nothing contradicts it; nothing confirms it"
+    );
+    assert!(bare.why_unproven().unwrap().contains("do not confirm"));
+
+    // **The fail-open case.** The header agrees and the dump names no allocation:
+    // one source's two numbers, which is one witness. Not proven.
+    let one_witness = ModuleExtent {
+        claimed: 0x1000_0000,
+        header: Some(0x1000_0000),
+        allocation: None,
+    };
+    assert!(
+        !one_witness.is_proven(),
+        "a forged entry plus a forged header is not a proof"
+    );
+    assert!(!one_witness.is_contradicted());
+    assert!(
+        one_witness
+            .why_unproven()
+            .unwrap()
+            .contains("names no MEM_IMAGE allocation at this base")
+    );
 
     // The header disagrees — the over-claiming entry this rule exists for.
     let over = ModuleExtent {
         claimed: 0x1000_0000,
         header: Some(0x5000),
-        allocation: None,
+        allocation: Some(0x5000),
     };
     assert!(!over.is_proven());
+    assert!(over.is_contradicted());
     assert!(over.why_unproven().unwrap().contains("disagrees"));
 
     // The header agrees and the memory manager does not reach that far.
@@ -325,45 +352,52 @@ fn a_claim_nothing_confirms_is_not_a_proven_extent() {
         allocation: Some(0x2000),
     };
     assert!(!past.is_proven());
+    assert!(past.is_contradicted());
     assert!(past.why_unproven().unwrap().contains("reaches past"));
 
     // Proven: the header agrees, and the allocation reaches at least that far.
-    for allocation in [None, Some(0x5000), Some(0x8000)] {
+    for allocation in [0x5000, 0x8000] {
         let proven = ModuleExtent {
             claimed: 0x5000,
             header: Some(0x5000),
-            allocation,
+            allocation: Some(allocation),
         };
-        assert!(proven.is_proven(), "{allocation:?}");
+        assert!(proven.is_proven(), "{allocation:#x}");
+        assert!(!proven.is_contradicted());
         assert!(proven.why_unproven().is_none());
     }
 }
 
 /// A `ModuleListStream` entry claiming a range that covers an injected image
 /// does not suppress it: the claim is unproven, so it contributes nothing to
-/// what the sweep may skip.
+/// what the sweep may skip. And a dump with **no** memory-info list proves
+/// nothing at all, so it suppresses nothing at all.
 #[test]
 fn an_over_claiming_module_entry_suppresses_nothing() {
     let injected = 0x1_0000_1000u64;
-    // One listed entry at 0x1_0000_0000 claiming 0x1000_0000 bytes — it covers
-    // `injected` — whose own header declares 0x5000.
-    let over = module(0x1_0000_0000, 0x1000_0000, Some(0x5000), None);
-    // And one honest entry whose claim its header confirms.
-    let honest = module(0x2_0000_0000, 0x5000, Some(0x5000), None);
-    let modules = [over, honest];
+    let proven_spans = |modules: &[SetModule]| {
+        Spans::new(
+            modules
+                .iter()
+                .filter(|module| module.extent.is_proven())
+                .map(|module| {
+                    (
+                        module.base,
+                        u128::from(module.base) + u128::from(module.size),
+                    )
+                })
+                .collect(),
+        )
+    };
 
-    let proven = Spans::new(
-        modules
-            .iter()
-            .filter(|module| module.extent.is_proven())
-            .map(|module| {
-                (
-                    module.base,
-                    u128::from(module.base) + u128::from(module.size),
-                )
-            })
-            .collect(),
-    );
+    // A dump with a memory-info list. One over-claiming entry (its header says
+    // 0x5000, the allocation says 0x5000, the claim says 0x1000_0000) and one
+    // honest entry both witnesses confirm.
+    let with_info = [
+        module(0x1_0000_0000, 0x1000_0000, Some(0x5000), Some(0x5000)),
+        module(0x2_0000_0000, 0x5000, Some(0x5000), Some(0x5000)),
+    ];
+    let proven = proven_spans(&with_info);
     assert!(
         !proven.contains(injected),
         "an injected image inside an over-claimed range must stay a candidate"
@@ -374,7 +408,24 @@ fn an_over_claiming_module_entry_suppresses_nothing() {
     );
     assert!(
         proven.contains(0x2_0000_0000 + 0x100),
-        "an honest module's proven range is what the sweep may skip"
+        "an honest module both witnesses confirm is what the sweep may skip"
+    );
+
+    // The same dump written **without** a memory-info list: no allocation is
+    // named anywhere, so the honest module is unproven too and the suppression
+    // set is empty. A forged entry plus a forged header buys nothing.
+    let without_info = [
+        module(0x1_0000_0000, 0x1000_0000, Some(0x1000_0000), None),
+        module(0x2_0000_0000, 0x5000, Some(0x5000), None),
+    ];
+    let proven = proven_spans(&without_info);
+    assert!(
+        !proven.contains(injected),
+        "a claim the dump cannot confirm from outside its own source suppresses nothing"
+    );
+    assert!(
+        !proven.contains(0x2_0000_0000 + 0x100),
+        "with no memory-info list nothing is proven, so nothing is skipped"
     );
 }
 
@@ -484,6 +535,32 @@ fn the_sets_passes_stay_linear_on_a_hostile_shape() {
         scan <= 2 * N,
         "the overlap scan over {N} images cost {scan} steps, which is not linear"
     );
+
+    // The other hostile shape: **every** image at one base, each with a claim of
+    // its own. A dedup that scans the claims already held at a base is quadratic
+    // here, and nothing about distinct bases would have shown it.
+    let mut piled = Building::new();
+    let mut piled_diagnostics = Diagnostics::new();
+    let (_, pile) = counting(|| {
+        for index in 0..N {
+            piled
+                .push(
+                    module(0, index * 0x1000 + 0x1000, None, None),
+                    &mut piled_diagnostics,
+                )
+                .unwrap();
+        }
+        for index in 0..N {
+            assert!(piled.already_holds(0, index * 0x1000 + 0x1000));
+        }
+        // A claim nothing holds at that base, and the zero claim that matches any.
+        assert!(!piled.already_holds(0, 7));
+        assert!(piled.already_holds(0, 0));
+    });
+    assert!(
+        pile <= 4 * N + 8,
+        "building and re-asking {N} images at one base cost {pile} steps, which is not linear"
+    );
 }
 
 /// The ceiling stops the set **before** it grows past it, and says so by name
@@ -560,4 +637,89 @@ fn an_unproven_extent_and_an_overlap_make_the_set_incomplete() {
         assert!(!set.is_complete(), "{code}");
         assert!(set.unconsulted_sources().contains(&code), "{code}");
     }
+}
+
+/// The undecidable candidate: a header inside another image's claimed range on a
+/// dump with no memory-info list is a member of the set with its own provenance
+/// and its own code, not a skipped address.
+#[test]
+fn a_header_inside_a_claimed_range_is_a_member_with_its_own_provenance() {
+    let provenance = ModuleProvenance::InsideClaimedRange {
+        inside: 0x1_0000_0000,
+        section_count: 4,
+        layout: HeaderLayout::Undecided,
+    };
+    assert_eq!(provenance.source(), "inside-a-claimed-range");
+    let module = SetModule {
+        base: 0x1_0000_1000,
+        size: 0x2000,
+        provenance,
+        name: None,
+        extent: ModuleExtent {
+            claimed: 0x2000,
+            header: Some(0x2000),
+            allocation: None,
+        },
+        bytes: ModuleBytes {
+            captured: 0x2000,
+            header: true,
+        },
+    };
+    assert_eq!(module.label(), "0x100001000");
+    assert!(
+        !module.extent.is_proven(),
+        "its own extent has one witness too"
+    );
+
+    let mut set = ModuleSet::default();
+    set.diagnostics.push(Refusal::degraded(
+        "0x100001000",
+        "measured",
+        MODULE_SET_INSIDE_CLAIMED_RANGE,
+    ));
+    assert!(!set.is_complete());
+    assert!(
+        set.unconsulted_sources()
+            .contains(&MODULE_SET_INSIDE_CLAIMED_RANGE)
+    );
+}
+
+/// The claimed-range index answers which image covers an address by binary
+/// search, and a module is never "inside its own claimed range".
+#[test]
+fn the_claimed_range_index_names_the_covering_image_and_not_the_image_itself() {
+    // The shape `module_set_under` builds: sorted `(base, end, furthest claimant)`.
+    let build = |ranges: &[(u64, u64)]| -> Vec<(u64, u128, u64)> {
+        let mut sorted: Vec<(u64, u128)> = ranges
+            .iter()
+            .map(|&(base, size)| (base, u128::from(base) + u128::from(size)))
+            .collect();
+        sorted.sort_unstable();
+        let mut reach = Vec::new();
+        let mut furthest = (0u128, 0u64);
+        for &(base, end) in &sorted {
+            if end > furthest.0 {
+                furthest = (end, base);
+            }
+            reach.push((base, furthest.0, furthest.1));
+        }
+        reach
+    };
+    let claims = build(&[(0x1000, 0x8000), (0x2000, 0x1000), (0x20000, 0x1000)]);
+    let claiming_base = |address: u64| -> Option<u64> {
+        let at = claims.partition_point(|&(base, _, _)| base <= address);
+        let (_, reach, claimant) = *claims.get(at.checked_sub(1)?)?;
+        (reach > u128::from(address) && claimant != address).then_some(claimant)
+    };
+    // Inside the big range, at a page that is not a claimed base.
+    assert_eq!(claiming_base(0x5000), Some(0x1000));
+    // A claimed base inside the big range: covered by the big one, and it is not
+    // the big one itself.
+    assert_eq!(claiming_base(0x2000), Some(0x1000));
+    // The big range's own base is not inside its own range.
+    assert_eq!(claiming_base(0x1000), None);
+    // Clear of everything.
+    assert_eq!(claiming_base(0x18000), None);
+    assert_eq!(claiming_base(0x20000), None);
+    assert_eq!(claiming_base(0), None);
 }
