@@ -244,6 +244,6 @@ Release build. The figure is the median of 5 `census_of_dump` calls, each after 
 - Frame boundaries are counted only from return addresses into modules with vftables.
 - Whether reachability ever demotes a false object. The witness has none at any tier, so the ablation shows it adds no precision here and cannot show more.
 - Where the census's time goes (44 to 152 MiB/s). Not profiled.
-- Whether the 51.9 ms fingerprint tail and the 43.6 ms pair of  summaries hold under the bound on a slower host. Measured on this one only, where five runs spread from 33.9 to 82.0 ms on the gap and to 92.8 ms on a cancel: the margin is the host's, not a figure.
+- Whether the 51.9 ms fingerprint tail and the 43.6 ms pair of `sink.note` summaries hold under the bound on a slower host. Measured on this one only, where five runs spread from 33.9 to 82.0 ms on the gap and to 92.8 ms on a cancel: the margin is the host's, not a figure.
 
 `Also:` sources vptr words (served), the RTTI COL offset (served, exact start), P2 heads (served), K1 heap state (served), roots (registers, stacks, globals, TLS; served), a program-owned object table (refused until a sample proves its layout; COM and CRT later), lifecycle via thread stacks (served); consumers VectRE CLS (served via facade), P4 Observed tier (served), P5 field facts (served); states as tabled, all distinct; not-captured memory (refused as unknown, never "no object") | Frame change: "move truth to a table the program itself keeps": kept as an abstract proof, not as a named product.
