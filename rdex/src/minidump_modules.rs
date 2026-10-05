@@ -1833,83 +1833,59 @@ impl MinidumpLoader<'_> {
             }
         };
         checkpoint.check()?;
-        let section_count_at = |base: u64| {
-            let mut page = [0u8; PAGE as usize];
-            memory
-                .read(base, &mut page)
-                .ok()
-                .and_then(|()| pe_header_at(&page))
-                .map(|(sections, _)| sections)
-        };
-
         // Is `AllocationBase` evidence, image by image? The module set's own
         // witness (`AllocationWitness`, task MODSRC fix round 3 and its security
-        // review), against the listed and `Ldr` images whose headers the dump
+        // reviews), against the listed and `Ldr` images whose headers the dump
         // holds: one writer records each region's own `BaseAddress` there, and
         // grouping by it makes every section of every module an "image".
-        let header_proven: Vec<(u64, u64)> = listed
+        let known: std::collections::HashMap<u64, Option<u64>> = listed
             .iter()
             .map(|&(base, _, _)| base)
             .chain(ldr_bases.iter().copied())
-            .filter_map(|base| Some((base, module_set::size_of_image_at(&memory, base)?)))
+            .map(|base| (base, module_set::size_of_image_at(&memory, base)))
+            .collect();
+        let header_proven: Vec<(u64, u64)> = known
+            .iter()
+            .filter_map(|(&base, &size)| Some((base, size?)))
             .collect();
         let witness = module_set::AllocationWitness::of(&rows, &header_proven);
-        let consequence = if witness.dump_records() {
-            "Those images' rows are left out of both memory-info evidences: they lie inside images the dump's lists name"
-        } else {
-            "So the header sweep (PeHeaderInRegionNotInList) was not run, because its rule — the header's own allocation has a committed executable region — reads AllocationBase; and the MEM_IMAGE evidence (ImageRegionNotInList) groups the rows by headers and region types instead of by allocation, so no image is made from an allocation base"
-        };
-        for entry in witness.refusals(consequence) {
+        for entry in witness.refusals(module_set::WITNESS_CONSEQUENCE) {
             diagnostics.push(entry);
         }
-        if !witness.dump_records() {
-            // The images the region types show (`image_runs`, the module set's
-            // grouping), each one no listed module covers reported as the
-            // `MEM_IMAGE` evidence. Allocation bases split runs only for images
-            // that record them.
-            let known: std::collections::HashMap<u64, Option<u64>> = listed
-                .iter()
-                .map(|&(base, _, _)| (base, module_set::size_of_image_at(&memory, base)))
-                .collect();
-            let bases: std::collections::HashSet<u64> = known.keys().copied().collect();
-            let granule_headers = module_set::granule_headers(&memory, &bases, checkpoint)?;
-            checkpoint.check()?;
-            let runs = module_set::image_runs(
-                &rows,
-                &known,
-                |base| module_set::size_of_image_at(&memory, base),
-                &granule_headers,
-                |row| witness.trusts_row(row),
-            );
-            for run in runs {
-                if run.known || covered.contains(run.base) {
-                    continue;
-                }
-                found.push(HiddenModule {
-                    base: run.base,
-                    size: run.extent,
-                    evidence: HiddenEvidence::ImageRegionNotInList {
-                        region: (run.base, run.extent),
-                        section_count: section_count_at(run.base),
-                    },
-                });
-                refuse_past_the_ceiling(&found)?;
-            }
-            return Ok(finish(found, diagnostics));
-        }
-        // The rows whose `AllocationBase` is read.
-        let rows: Vec<InfoRow> = rows
-            .into_iter()
+        // The rows that `image_allocations` holds to their allocation, for the
+        // `PE0076` it names; no image of this door is built from it.
+        let trusted_rows: Vec<InfoRow> = rows
+            .iter()
             .filter(|row| witness.trusts_row(row))
+            .copied()
             .collect();
+        image_allocations(&trusted_rows, &mut diagnostics);
 
+        // The images the region types show — the module set's grouping
+        // (`image_runs`), every row taking part: by allocation where both rows'
+        // allocation bases are read, by headers and contiguity where they are
+        // not, and cut at every captured header on a 64 KiB boundary. A row is
+        // never dropped for an untrusted allocation base (the security review of
+        // `94a83ba4`): missing evidence is not agreement.
+        let granule_headers = module_set::granule_headers(&memory, checkpoint)?;
+        checkpoint.check()?;
+        let runs = module_set::image_runs(
+            &rows,
+            &known,
+            |base| module_set::size_of_image_at(&memory, base),
+            &granule_headers,
+            |row| witness.trusts_row(row),
+        );
         let candidates = header_sweep(&memory, &|address| covered.contains(address), checkpoint)?;
         checkpoint.check()?;
         let from_memory_info = memory_info_evidence(
             &rows,
+            &runs,
             &covered,
             &candidates,
-            section_count_at,
+            |row| witness.trusts_row(row),
+            |base| module_set::header_at(&memory, base),
+            |base| module_set::header_layout(&memory, base),
             &mut diagnostics,
         );
         for module in from_memory_info {
@@ -2139,54 +2115,69 @@ impl Spans {
     }
 }
 
-/// The two memory-info evidences, from the rows, the listed modules
-/// (`covered`) and the header sweep's `candidates` (sorted, as
-/// [`header_sweep`] returns them): one [`HiddenEvidence::ImageRegionNotInList`]
-/// per `MEM_IMAGE` allocation no module covers, in base order, then one
-/// [`HiddenEvidence::PeHeaderInRegionNotInList`] per candidate outside every
-/// image allocation whose own allocation has an executable region.
-/// `section_count_at` reads the header page of an image allocation.
+/// The two memory-info evidences, from the rows, the images the region types
+/// show (`runs`, [`module_set::image_runs`]), the listed modules (`covered`) and
+/// the header sweep's `candidates` (sorted, as [`header_sweep`] returns them):
+/// one [`HiddenEvidence::ImageRegionNotInList`] per image no module covers, in
+/// base order, then one [`HiddenEvidence::PeHeaderInRegionNotInList`] per
+/// candidate outside every image that [`module_set::judge_header`] calls a
+/// module — or cannot decide, which is reported too, with a `PE0226`.
+/// `trusts_row` says whose `AllocationBase` is read; `header_at` and
+/// `layout_at` read a header the way the sweep did.
 ///
-/// Every step is `O(log n)` or amortised constant over sorted input, so
-/// the pass is `O((rows + modules + candidates) log rows)` — the unit test
+/// Every step is `O(log n)` or amortised constant over sorted input, so the
+/// pass is `O((rows + runs + modules + candidates) log rows)` — the unit test
 /// `the_memory_info_pass_is_n_log_n_by_count` holds it to that by counting
 /// (G8-2: a linear `find` per row made it quadratic in the rows).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pass's inputs are the door's evidence, each named; a struct would only rename them"
+)]
 fn memory_info_evidence(
     rows: &[InfoRow],
+    runs: &[module_set::ImageRun],
     covered: &Spans,
     candidates: &[(u64, u16, u32)],
-    section_count_at: impl Fn(u64) -> Option<u16>,
+    trusts_row: impl Fn(&InfoRow) -> bool,
+    header_at: impl Fn(u64) -> Option<(u16, u32)>,
+    layout_at: impl Fn(u64) -> module_set::HeaderLayout,
     diagnostics: &mut Diagnostics,
 ) -> Vec<HiddenModule> {
     let mut found = Vec::new();
-    let image_allocations = image_allocations(rows, diagnostics);
-    for &(base, extent) in &image_allocations {
+    for run in runs {
         tick();
-        if covered.contains(base) {
+        if covered.contains(run.base) {
             continue;
         }
         found.push(HiddenModule {
-            base,
-            size: extent,
+            base: run.base,
+            size: run.size(),
             evidence: HiddenEvidence::ImageRegionNotInList {
-                region: (base, extent),
-                section_count: section_count_at(base),
+                region: (run.base, run.extent),
+                section_count: header_at(run.base).map(|(sections, _)| sections),
             },
         });
     }
 
     let in_an_image = Spans::new(
-        image_allocations
-            .iter()
-            .map(|&(base, extent)| (base, u128::from(base) + u128::from(extent)))
+        runs.iter()
+            .map(|run| (run.base, u128::from(run.base) + u128::from(run.extent)))
             .collect(),
     );
     let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
-    let executable = executable_allocations(rows, &addresses);
-    for (&(base, sections, size_of_image), executable) in candidates.iter().zip(executable) {
+    let witnesses = header_witnesses(rows, &addresses, trusts_row);
+    for (&(base, sections, size_of_image), &(own, allocation)) in candidates.iter().zip(&witnesses)
+    {
         tick();
-        if in_an_image.contains(base) || !executable {
+        if in_an_image.contains(base) {
             continue;
+        }
+        match module_set::judge_header(own, allocation, || layout_at(base)) {
+            module_set::SweptHeader::Module => {}
+            module_set::SweptHeader::Undecided => {
+                diagnostics.push(module_set::undecided_header(base, layout_at(base)));
+            }
+            module_set::SweptHeader::DataMemory | module_set::SweptHeader::FileLayout => continue,
         }
         found.push(HiddenModule {
             base,
@@ -2252,10 +2243,63 @@ fn image_allocations(rows: &[InfoRow], diagnostics: &mut Diagnostics) -> Vec<(u6
 
 /// For each address of `addresses` (ascending), whether the allocation it
 /// lies in — the `AllocationBase` of the **first row in the list's order**
-/// that holds it — has a committed executable region. The candidate's own
-/// allocation, not whatever its header's `SizeOfImage` reaches (review I3:
-/// a data-only header whose declared size runs into a neighbouring
+/// that holds it ([`holding_rows`]) — has a committed executable region. The
+/// candidate's own allocation, not whatever its header's `SizeOfImage` reaches
+/// (review I3: a data-only header whose declared size runs into a neighbouring
 /// allocation's code is not a mapped image).
+#[cfg(test)]
+fn executable_allocations(rows: &[InfoRow], addresses: &[u64]) -> Vec<bool> {
+    let executable = executable_allocation_bases(rows);
+    holding_rows(rows, addresses)
+        .into_iter()
+        .map(|row| row.is_some_and(|index| executable.contains(&rows[index].allocation_base)))
+        .collect()
+}
+
+/// Every `AllocationBase` some committed executable row names. All rows: one
+/// whose base is not read can only add an allocation here, never take one away.
+fn executable_allocation_bases(rows: &[InfoRow]) -> std::collections::HashSet<u64> {
+    rows.iter()
+        .filter(|row| {
+            tick();
+            is_executable(row)
+        })
+        .map(|row| row.allocation_base)
+        .collect()
+}
+
+/// A committed row with an executable protection.
+fn is_executable(row: &InfoRow) -> bool {
+    row.state == MEM_COMMIT && row.protection & PAGE_EXECUTE_ANY != 0
+}
+
+/// For each address of `addresses` (ascending), what the memory-info list says
+/// about a header there, for [`module_set::judge_header`]: whether the region
+/// holding it is executable, and whether its allocation is — the latter only
+/// where `trusts_row` reads that row's `AllocationBase`. Both `None` where no
+/// row holds it.
+fn header_witnesses(
+    rows: &[InfoRow],
+    addresses: &[u64],
+    trusts_row: impl Fn(&InfoRow) -> bool,
+) -> Vec<(Option<bool>, Option<bool>)> {
+    let executable = executable_allocation_bases(rows);
+    holding_rows(rows, addresses)
+        .into_iter()
+        .map(|row| {
+            let Some(row) = row.map(|index| &rows[index]) else {
+                return (None, None);
+            };
+            (
+                Some(is_executable(row)),
+                trusts_row(row).then(|| executable.contains(&row.allocation_base)),
+            )
+        })
+        .collect()
+}
+
+/// For each address of `addresses` (ascending), the index of the **first row in
+/// the list's order** that holds it.
 ///
 /// One sweep over the rows by base, keeping the rows that begin at or
 /// below the current address in a min-heap by list position: a row whose
@@ -2263,18 +2307,10 @@ fn image_allocations(rows: &[InfoRow], diagnostics: &mut Diagnostics) -> Vec<(u6
 /// dropped when it reaches the top, and the top is then the first row in
 /// list order that holds the address — the answer a linear `find` per
 /// address gave, in `O((rows + addresses) log rows)` (G8-2).
-fn executable_allocations(rows: &[InfoRow], addresses: &[u64]) -> Vec<bool> {
+fn holding_rows(rows: &[InfoRow], addresses: &[u64]) -> Vec<Option<usize>> {
     use std::cmp::Reverse;
-    use std::collections::{BinaryHeap, HashSet};
+    use std::collections::BinaryHeap;
 
-    let executable: HashSet<u64> = rows
-        .iter()
-        .filter(|row| {
-            tick();
-            row.state == MEM_COMMIT && row.protection & PAGE_EXECUTE_ANY != 0
-        })
-        .map(|row| row.allocation_base)
-        .collect();
     let mut by_base: Vec<usize> = (0..rows.len()).collect();
     by_base.sort_unstable_by(|&a, &b| {
         tick();
@@ -2298,10 +2334,7 @@ fn executable_allocations(rows: &[InfoRow], addresses: &[u64]) -> Vec<bool> {
             }
             open.pop();
         }
-        answers.push(
-            open.peek()
-                .is_some_and(|&Reverse(index)| executable.contains(&rows[index].allocation_base)),
-        );
+        answers.push(open.peek().map(|&Reverse(index)| index));
     }
     answers
 }
@@ -2329,6 +2362,13 @@ fn header_sweep(
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Vec<(u64, u16, u32)>> {
     header_sweep_every(memory, covered, checkpoint, PAGE)
+}
+
+/// The bytes a PE header at `offset` of a captured region's `data` is read
+/// from, by the sweep and by every other header reader of both doors
+/// (`module_set::header_at`): up to one page, never past the region.
+fn header_slice(data: &[u8], offset: usize) -> &[u8] {
+    &data[offset..offset.saturating_add(PAGE as usize).min(data.len())]
 }
 
 /// [`header_sweep`] at every multiple of `every` (a multiple of [`PAGE`])
@@ -2367,8 +2407,7 @@ fn header_sweep_every(
             if counted.load(Ordering::Relaxed) > MAX_HIDDEN_MODULE_CANDIDATES || stride.tick() {
                 break;
             }
-            let end = offset.saturating_add(PAGE as usize).min(region.data.len());
-            if let Some((sections, size)) = pe_header_at(&region.data[offset..end])
+            if let Some((sections, size)) = pe_header_at(header_slice(region.data, offset))
                 && !covered(address)
             {
                 if counted.fetch_add(1, Ordering::Relaxed) >= MAX_HIDDEN_MODULE_CANDIDATES {
@@ -2448,9 +2487,19 @@ mod tests {
                 [(base, 3, 0x2000), (base + 0x2000, 3, 0x2000)]
             })
             .collect();
+        let runs = runs_of(&rows);
         let mut diagnostics = Diagnostics::new();
         STEPS.with(|steps| steps.set(0));
-        let found = memory_info_evidence(&rows, &covered, &candidates, |_| None, &mut diagnostics);
+        let found = memory_info_evidence(
+            &rows,
+            &runs,
+            &covered,
+            &candidates,
+            |_| true,
+            |_| None,
+            |_| HeaderLayout::Undecided,
+            &mut diagnostics,
+        );
         (STEPS.with(|steps| steps.get()), found.len())
     }
 
@@ -2588,12 +2637,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The images the region types show, every allocation base read — what the
+    /// door builds for a dump whose writer records them.
+    fn runs_of(rows: &[InfoRow]) -> Vec<module_set::ImageRun> {
+        module_set::image_runs(
+            rows,
+            &std::collections::HashMap::new(),
+            |_| None,
+            &[],
+            |_| true,
+        )
+    }
+
     /// The whole memory-info pass, by the **linear rules H1 replaced** — the
-    /// pre-H1 `image_allocations` (linear merge), `covered` (linear `any`)
-    /// and `executable_allocation` (linear `find`), assembled in the same
-    /// order — kept here as the reference the indexed pass is held to.
+    /// `covered` and in-an-image tests (linear `any`) and the holding row
+    /// (linear `find`), over the same images and the same judgement, assembled
+    /// in the same order — kept here as the reference the indexed pass is held
+    /// to.
     fn memory_info_evidence_linear(
         rows: &[InfoRow],
+        runs: &[module_set::ImageRun],
         listed: &[(u64, u64)],
         candidates: &[(u64, u16, u32)],
     ) -> Vec<HiddenModule> {
@@ -2602,61 +2665,45 @@ mod tests {
                 .iter()
                 .any(|&(base, size)| address >= base && address.wrapping_sub(base) < size)
         };
-        // image_allocations, linear.
-        let mut image: Vec<(u64, u64)> = Vec::new();
-        for row in rows {
-            if row.kind != MEM_IMAGE || row.state != MEM_COMMIT {
-                continue;
-            }
-            let Some(extent) = row
-                .end()
-                .filter(|_| row.base >= row.allocation_base)
-                .and_then(|end| end.checked_sub(row.allocation_base))
-            else {
-                continue;
-            };
-            match image
-                .iter_mut()
-                .find(|(base, _)| *base == row.allocation_base)
-            {
-                Some((_, known)) => *known = (*known).max(extent),
-                None => image.push((row.allocation_base, extent)),
-            }
-        }
-        image.sort_by_key(|&(base, _)| base);
-        let executable = |address: u64| -> bool {
-            let Some(allocation) = rows
-                .iter()
-                .find(|row| row.base <= address && row.end().is_some_and(|end| address < end))
-                .map(|row| row.allocation_base)
-            else {
-                return false;
-            };
-            rows.iter().any(|row| {
-                row.allocation_base == allocation
-                    && row.state == MEM_COMMIT
-                    && row.protection & PAGE_EXECUTE_ANY != 0
-            })
-        };
         let mut found = Vec::new();
-        for &(base, extent) in &image {
-            if covered(base) {
+        for run in runs {
+            if covered(run.base) {
                 continue;
             }
             found.push(HiddenModule {
-                base,
-                size: extent,
+                base: run.base,
+                size: run.size(),
                 evidence: HiddenEvidence::ImageRegionNotInList {
-                    region: (base, extent),
+                    region: (run.base, run.extent),
                     section_count: None,
                 },
             });
         }
         for &(base, sections, size_of_image) in candidates {
-            let in_an_image = image
+            let in_an_image = runs
                 .iter()
-                .any(|&(alloc, extent)| base >= alloc && base - alloc < extent);
-            if in_an_image || !executable(base) {
+                .any(|run| base >= run.base && base - run.base < run.extent);
+            if in_an_image {
+                continue;
+            }
+            let holding = rows
+                .iter()
+                .find(|row| row.base <= base && row.end().is_some_and(|end| base < end));
+            let own = holding
+                .map(|row| row.state == MEM_COMMIT && row.protection & PAGE_EXECUTE_ANY != 0);
+            // The holding row's allocation, linear: any committed executable row
+            // naming it.
+            let allocation = holding.map(|holding| {
+                rows.iter().any(|row| {
+                    row.allocation_base == holding.allocation_base
+                        && row.state == MEM_COMMIT
+                        && row.protection & PAGE_EXECUTE_ANY != 0
+                })
+            });
+            if matches!(
+                module_set::judge_header(own, allocation, || HeaderLayout::Undecided),
+                module_set::SweptHeader::DataMemory | module_set::SweptHeader::FileLayout
+            ) {
                 continue;
             }
             found.push(HiddenModule {
@@ -2750,10 +2797,19 @@ mod tests {
                     .map(|&(base, size)| (base, u128::from(base) + u128::from(size)))
                     .collect(),
             );
+            let runs = runs_of(&rows);
             let mut diagnostics = Diagnostics::new();
-            let indexed =
-                memory_info_evidence(&rows, &covered, &candidates, |_| None, &mut diagnostics);
-            let linear = memory_info_evidence_linear(&rows, &listed, &candidates);
+            let indexed = memory_info_evidence(
+                &rows,
+                &runs,
+                &covered,
+                &candidates,
+                |_| true,
+                |_| None,
+                |_| HeaderLayout::Undecided,
+                &mut diagnostics,
+            );
+            let linear = memory_info_evidence_linear(&rows, &runs, &listed, &candidates);
             assert_eq!(
                 indexed,
                 linear,
@@ -3067,6 +3123,54 @@ mod tests {
     /// I3: the allocation that counts is the candidate's own, by
     /// `AllocationBase` — a neighbour's code does not make a data-only header
     /// a mapped image, however far its `SizeOfImage` claims to reach.
+    /// What the memory-info list says about a header, for the one judgement
+    /// both doors make: its own region's protection always, its allocation's
+    /// only where that row's `AllocationBase` is read, and nothing where no row
+    /// holds it.
+    #[test]
+    fn a_headers_witnesses_are_its_own_region_and_its_read_allocation() {
+        let row = |base: u64, allocation_base: u64, protection: u32| InfoRow {
+            base,
+            allocation_base,
+            size: 0x1000,
+            state: MEM_COMMIT,
+            protection,
+            kind: 0x2_0000,
+        };
+        let rows = [
+            row(0x10_0000, 0x10_0000, 0x04),
+            row(0x10_1000, 0x10_0000, 0x20),
+            row(0x20_0000, 0x20_0000, 0x40),
+            row(0x30_0000, 0x30_0000, 0x04),
+            InfoRow {
+                state: 0x2000,
+                ..row(0x40_0000, 0x40_0000, 0x20)
+            },
+        ];
+        let addresses = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000];
+        assert_eq!(
+            header_witnesses(&rows, &addresses, |_| true),
+            [
+                (Some(false), Some(true)),
+                (Some(true), Some(true)),
+                (Some(false), Some(false)),
+                (Some(false), Some(false)),
+                (None, None),
+            ]
+        );
+        assert_eq!(
+            header_witnesses(&rows, &addresses, |row| row.base != 0x10_0000),
+            [
+                (Some(false), None),
+                (Some(true), Some(true)),
+                (Some(false), Some(false)),
+                (Some(false), Some(false)),
+                (None, None),
+            ],
+            "an allocation base not read says nothing about the allocation"
+        );
+    }
+
     #[test]
     fn only_the_candidates_own_allocation_can_make_it_executable() {
         const PRIVATE: u32 = 0x2_0000;

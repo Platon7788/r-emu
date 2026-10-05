@@ -1370,3 +1370,135 @@ fn a_proven_range_never_absorbs_a_header_on_a_granule_boundary() {
     assert!(!skip.skips(base + 0x1_0000));
     assert!(!skip.skips(base + 0x2_0000));
 }
+
+/// A minimal PE header — `MZ`, `e_lfanew` 0x40, `PE\0\0`, 3 sections,
+/// `SizeOfImage` 0x5000 — in `len` bytes.
+fn tiny_header(len: usize) -> Vec<u8> {
+    let mut page = vec![0u8; len];
+    page[0..2].copy_from_slice(b"MZ");
+    page[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    page[0x40..0x44].copy_from_slice(b"PE\0\0");
+    page[0x46..0x48].copy_from_slice(&3u16.to_le_bytes());
+    page[0x90..0x94].copy_from_slice(&0x5000u32.to_le_bytes());
+    page
+}
+
+/// The security review of `94a83ba4`, finding 2: every reader of a PE header
+/// in both doors — the sweep, a known base's `SizeOfImage`, the section count,
+/// the layout — sees the **same bytes** for one address. Before, the sweep read
+/// the page's slice of its own captured region and the others read a whole
+/// page across regions: a header on a page the dump holds in part was a sweep
+/// finding with no `SizeOfImage`, and one split across two adjacent regions
+/// had a `SizeOfImage` and was no sweep finding.
+#[test]
+fn every_header_reader_sees_the_bytes_the_sweep_sees() {
+    let partial = tiny_header(0x200);
+    let whole = tiny_header(0x1000);
+    let (first, rest) = whole.split_at(0x40);
+    let regions = vec![
+        // A page the dump holds in part.
+        remu64::memory::MemoryRegionRef {
+            address: 0x1_0000,
+            data: &partial,
+            permissions: remu64::memory::Permission::READ,
+        },
+        // One page split across two adjacent captured regions.
+        remu64::memory::MemoryRegionRef {
+            address: 0x2_0000,
+            data: first,
+            permissions: remu64::memory::Permission::READ,
+        },
+        remu64::memory::MemoryRegionRef {
+            address: 0x2_0040,
+            data: rest,
+            permissions: remu64::memory::Permission::READ,
+        },
+    ];
+    let memory = MinidumpMemory::from_sorted_regions(regions);
+    let swept = header_sweep(&memory, &|_| false, &Checkpoint::never()).expect("a small sweep");
+    for address in [0x1_0000u64, 0x2_0000] {
+        let by_sweep = swept
+            .iter()
+            .find(|&&(base, _, _)| base == address)
+            .map(|&(_, _, size)| u64::from(size));
+        assert_eq!(
+            size_of_image_at(&memory, address),
+            by_sweep,
+            "the sweep and SizeOfImage disagree about the header at {address:#x}"
+        );
+        assert_eq!(
+            header_at(&memory, address),
+            swept
+                .iter()
+                .find(|&&(base, _, _)| base == address)
+                .map(|&(_, sections, size)| (sections, size)),
+            "the sweep and the section count disagree about the header at {address:#x}"
+        );
+    }
+    assert_eq!(swept, vec![(0x1_0000, 3, 0x5000)]);
+    // The layout is read out of the same bytes: the partial page's gap is
+    // readable, the split page has no header to read.
+    assert_eq!(
+        header_layout(&memory, 0x1_0000),
+        layout_of_header_page(&partial)
+    );
+    assert_eq!(header_layout(&memory, 0x2_0000), HeaderLayout::Undecided);
+    assert_eq!(header_layout(&memory, 0x3_0000), HeaderLayout::Undecided);
+    assert_eq!(header_at(&memory, 0x3_0000), None, "nothing captured there");
+}
+
+/// One judgement for a swept header, in both doors: an executable own region or
+/// allocation admits it, only a read allocation calls it data, and the layout
+/// decides — and is asked — only where neither does.
+#[test]
+fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
+    let never =
+        || -> HeaderLayout { panic!("the layout is not asked when the memory manager decides") };
+    assert_eq!(judge_header(Some(true), None, never), SweptHeader::Module);
+    assert_eq!(
+        judge_header(Some(true), Some(false), never),
+        SweptHeader::Module
+    );
+    assert_eq!(
+        judge_header(Some(false), Some(true), never),
+        SweptHeader::Module
+    );
+    assert_eq!(judge_header(None, Some(true), never), SweptHeader::Module);
+    assert_eq!(
+        judge_header(Some(false), Some(false), never),
+        SweptHeader::DataMemory
+    );
+    for own in [None, Some(false)] {
+        assert_eq!(
+            judge_header(own, None, || HeaderLayout::Mapped),
+            SweptHeader::Module
+        );
+        assert_eq!(
+            judge_header(own, None, || HeaderLayout::FileLayout),
+            SweptHeader::FileLayout
+        );
+        assert_eq!(
+            judge_header(own, None, || HeaderLayout::Undecided),
+            SweptHeader::Undecided
+        );
+    }
+    let entry = undecided_header(0x1234_0000, HeaderLayout::Undecided);
+    assert_eq!(entry.code, "PE0226");
+    assert_eq!(entry.subject, "0x12340000");
+    assert!(entry.message.contains(HeaderLayout::Undecided.why()));
+}
+
+/// An image run's size is its header's `SizeOfImage` where one is captured,
+/// else the bytes its rows reach.
+#[test]
+fn an_image_runs_size_is_its_header_else_its_reach() {
+    let run = |header| ImageRun {
+        base: 0x10000,
+        extent: 0x3000,
+        header,
+        known: false,
+        foreign: None,
+    };
+    assert_eq!(run(Some(0x2800)).size(), 0x2800);
+    assert_eq!(run(None).size(), 0x3000);
+}

@@ -784,9 +784,7 @@ impl MinidumpLoader<'_> {
             .as_ref()
             .map(|rows| AllocationWitness::of(rows, &header_proven));
         if let Some(witness) = &witness {
-            for entry in witness.refusals(
-                "Where it is not read, images are grouped by their headers and the region types, no image is made from an allocation base, and an extent's second witness is its typed run rather than its allocation",
-            ) {
+            for entry in witness.refusals(WITNESS_CONSEQUENCE) {
                 diagnostics.push(entry);
             }
         }
@@ -834,7 +832,7 @@ impl MinidumpLoader<'_> {
             .collect();
         let runs = match &memory_info {
             Some(rows) => {
-                let granule_headers = granule_headers(&memory, &set.bases, checkpoint)?;
+                let granule_headers = granule_headers(&memory, checkpoint)?;
                 image_runs(
                     rows,
                     &known,
@@ -861,7 +859,7 @@ impl MinidumpLoader<'_> {
             // and `ModuleExtent.header` is then `None`, so the extent is
             // unproven and suppresses nothing. Falling back the other way — no
             // size at all — would make the region invisible.
-            let size = run.header.unwrap_or(run.extent);
+            let size = run.size();
             if set.already_holds(run.base, size) {
                 continue;
             }
@@ -906,48 +904,46 @@ impl MinidumpLoader<'_> {
         let skip = SweepSkip::new(&set.modules, set.bases.clone(), allocation_bases);
         let candidates = header_sweep(&memory, &|address| skip.skips(address), checkpoint)?;
         checkpoint.check()?;
-        // Two rules, because the two kinds of dump carry different evidence.
-        //
-        // **With a memory-info list whose writer records allocation bases** the
-        // rule is the hidden-module door's own (`memory_info_evidence`, wave 6 task
-        // 8 review I3): a header outside every `MEM_IMAGE` image is a module of
-        // this process when its own allocation has a committed executable region —
-        // the manual-map shape, `VirtualAlloc` plus a copy — and is PE bytes in
-        // data memory when it does not. The memory manager is the authority here
-        // and the layout is recorded beside it, never against it. Only the rows
-        // whose allocation base is read take part.
-        //
-        // **Without one, or with a writer that does not record them**, no
-        // candidate's own allocation is known, so the bytes are the only evidence
-        // and the layout test decides. See this module's doc for what that test
+        // One rule for both doors (`judge_header`, the security review of
+        // `94a83ba4`): a header outside every `MEM_IMAGE` image is a module of this
+        // process when the region holding it is executable, or when its own
+        // allocation has a committed executable region where that allocation's
+        // base is read — the manual-map shape, `VirtualAlloc` plus a copy — and is
+        // PE bytes in data memory when the allocation is read and has none. Where
+        // the memory-info list does not decide it (no list, no row holding it, or
+        // an allocation base not read) the bytes do: the layout test, and a claim
+        // the header sits inside. See this module's doc for what the layout test
         // was calibrated against.
         let in_an_image = Spans::new(
             runs.iter()
                 .map(|run| (run.base, u128::from(run.base) + u128::from(run.extent)))
                 .collect(),
         );
-        let allocation_bases = &skip.allocation_bases;
         // Every *claimed* range, for classifying a candidate inside one — never
         // for suppressing it (`ClaimIndex`).
         let claims = ClaimIndex::new(&set.modules);
         let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
-        let executable = witness
-            .as_ref()
-            .filter(|witness| witness.dump_records())
-            .map(|_| executable_allocations(&trusted_rows, &addresses));
-        for (index, &(base, section_count, size_of_image)) in candidates.iter().enumerate() {
-            if set.bases.contains(&base)
-                || (in_an_image.contains(base) && !allocation_bases.contains(&base))
-            {
-                // It is already in the set, or it is inside a `MEM_IMAGE`
-                // allocation the set holds and is not an allocation base itself.
+        let witnesses = header_witnesses(
+            memory_info.as_deref().unwrap_or_default(),
+            &addresses,
+            |row| trusts_row(row),
+        );
+        for (&(base, section_count, size_of_image), &(own, allocation)) in
+            candidates.iter().zip(&witnesses)
+        {
+            if set.bases.contains(&base) || in_an_image.contains(base) {
+                // It is already in the set, or inside a `MEM_IMAGE` image the
+                // region types show — every header on a 64 KiB boundary there
+                // begins an image of its own (`image_runs`), so this one does not.
                 continue;
             }
             let layout = header_layout(&memory, base);
+            let verdict = judge_header(own, allocation, || layout);
             // Which image's claimed range it sits inside, where that is the only
             // thing the dump can say about it: `None` when the memory-info list
             // settles the question instead, or when nothing claims it.
-            let inside = if executable.is_some() {
+            let decided = own == Some(true) || allocation.is_some();
+            let inside = if decided {
                 None
             } else {
                 claims.claimant_of(base)
@@ -955,59 +951,36 @@ impl MinidumpLoader<'_> {
             // `(is a module of this process, what to say about it)`. A header can
             // be admitted *and* carry an entry: an undecided layout is in the
             // set with its own `PE0226`, because the invariant is that nothing
-            // disappears in silence and not that everything is certain.
-            let (admit, entry) = match &executable {
-                Some(executable) => {
-                    if executable[index] {
-                        (true, None)
-                    } else {
-                        (
-                            false,
-                            Some(Refusal::note(
-                                format!("{base:#x}"),
-                                format!(
-                                    "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE allocation covers, and its own allocation has no committed executable region: these are PE bytes in data memory and not a module of this process ({})",
-                                    layout.why()
-                                ),
-                                MODULE_SET_NOT_A_MAPPED_IMAGE,
-                            )),
-                        )
-                    }
-                }
-                // No memory-info list: no page's allocation, protection or type
-                // is known, so nothing was proven and the sweep skipped nothing.
-                // A header inside another image's *claimed* range is therefore
-                // undecidable — a mapped image, or PE-like data inside that image
-                // — and it is reported as undecidable rather than assumed either
-                // way (the security review of b6b12774).
-                None => match inside {
-                    Some(_) => (true, None),
-                    None => match layout {
-                        HeaderLayout::Mapped => (true, None),
-                        HeaderLayout::FileLayout => (
-                            false,
-                            Some(Refusal::note(
-                                format!("{base:#x}"),
-                                format!(
-                                    "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
-                                    layout.why()
-                                ),
-                                MODULE_SET_NOT_A_MAPPED_IMAGE,
-                            )),
+            // disappears in silence and not that everything is certain. A header
+            // inside another image's *claimed* range that nothing else decides is
+            // undecidable — a mapped image, or PE-like data inside that image —
+            // and it is reported as undecidable rather than assumed either way
+            // (the security review of b6b12774).
+            let (admit, entry) = match (inside, verdict) {
+                (Some(_), _) | (None, SweptHeader::Module) => (true, None),
+                (None, SweptHeader::DataMemory) => (
+                    false,
+                    Some(Refusal::note(
+                        format!("{base:#x}"),
+                        format!(
+                            "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE image covers, and neither its own region nor its own allocation has a committed executable region: these are PE bytes in data memory and not a module of this process ({})",
+                            layout.why()
                         ),
-                        HeaderLayout::Undecided => (
-                            true,
-                            Some(Refusal::degraded(
-                                format!("{base:#x}"),
-                                format!(
-                                    "the image at {base:#x} is in this set by its bytes alone and whether a loader mapped them is not decided: {}, and this dump carries no memory-info list to ask. It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
-                                    layout.why()
-                                ),
-                                MODULE_SET_LAYOUT_UNDECIDED,
-                            )),
+                        MODULE_SET_NOT_A_MAPPED_IMAGE,
+                    )),
+                ),
+                (None, SweptHeader::FileLayout) => (
+                    false,
+                    Some(Refusal::note(
+                        format!("{base:#x}"),
+                        format!(
+                            "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
+                            layout.why()
                         ),
-                    },
-                },
+                        MODULE_SET_NOT_A_MAPPED_IMAGE,
+                    )),
+                ),
+                (None, SweptHeader::Undecided) => (true, Some(undecided_header(base, layout))),
             };
             if admit {
                 let provenance = match inside {
@@ -1228,6 +1201,9 @@ pub(super) struct AllocationWitness {
     own_base: usize,
 }
 
+/// What both doors do where `AllocationBase` is not read, said in the `PE0231`.
+pub(super) const WITNESS_CONSEQUENCE: &str = "Where it is not read, rows are grouped into images by their headers and region types, no image is made from an allocation base, an extent's second witness is its typed run rather than its allocation, and a swept header is judged by its own region's protection and its layout rather than by its allocation";
+
 /// How many images a `PE0232` lists by base before it counts the rest.
 const INCONSISTENT_IMAGES_LISTED: usize = 32;
 
@@ -1372,6 +1348,63 @@ impl AllocationWitness {
     }
 }
 
+/// What a swept header is, by the one rule both doors apply ([`judge_header`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SweptHeader {
+    /// A module of the process: its region or its allocation is executable, or
+    /// its bytes lie the way a loader maps an image.
+    Module,
+    /// Not decided by the memory-info list nor by its bytes: reported, with a
+    /// `PE0226`.
+    Undecided,
+    /// PE bytes in data memory: its allocation is read and has no committed
+    /// executable region, and neither has its own region.
+    DataMemory,
+    /// A PE file's bytes read into memory, by the layout test, where the
+    /// memory-info list does not decide it.
+    FileLayout,
+}
+
+/// Whether a page-aligned PE header outside every `MEM_IMAGE` image is a module
+/// of the process — **one** function for both doors (the security review of
+/// `94a83ba4`). `own_region_executable` is the protection of the first
+/// memory-info row holding it; `allocation_executable` is whether its own
+/// allocation has a committed executable region, `None` where that allocation's
+/// base is not read ([`AllocationWitness`]) or no row holds it. Either one
+/// executable admits it — an `AllocationBase` edited to name a data allocation
+/// cannot hide a header whose own region is executable — and only a read
+/// allocation can say it is data. Where neither decides, `layout` does, and it
+/// is asked only then.
+pub(super) fn judge_header(
+    own_region_executable: Option<bool>,
+    allocation_executable: Option<bool>,
+    layout: impl FnOnce() -> HeaderLayout,
+) -> SweptHeader {
+    if own_region_executable == Some(true) || allocation_executable == Some(true) {
+        return SweptHeader::Module;
+    }
+    if allocation_executable == Some(false) {
+        return SweptHeader::DataMemory;
+    }
+    match layout() {
+        HeaderLayout::Mapped => SweptHeader::Module,
+        HeaderLayout::FileLayout => SweptHeader::FileLayout,
+        HeaderLayout::Undecided => SweptHeader::Undecided,
+    }
+}
+
+/// The `PE0226` both doors say for a [`SweptHeader::Undecided`] header.
+pub(super) fn undecided_header(base: u64, layout: HeaderLayout) -> Refusal {
+    Refusal::degraded(
+        format!("{base:#x}"),
+        format!(
+            "the image at {base:#x} is reported by its bytes alone and whether a loader mapped them is not decided: {}, and the memory-info list does not decide it (this dump carries none, no row of it holds the header, or that row's allocation base is not read and its own region is not executable). It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
+            layout.why()
+        ),
+        MODULE_SET_LAYOUT_UNDECIDED,
+    )
+}
+
 /// One image the memory-info list's region types show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ImageRun {
@@ -1391,6 +1424,12 @@ pub(super) struct ImageRun {
 }
 
 impl ImageRun {
+    /// The image's size, for both doors: its header's `SizeOfImage` where one is
+    /// captured at its base, else the bytes its rows reach.
+    pub(super) fn size(&self) -> u64 {
+        self.header.unwrap_or(self.extent)
+    }
+
     fn typed(&self) -> TypedRun {
         TypedRun {
             reach: self.extent,
@@ -1789,49 +1828,56 @@ fn named(text: &str, source: ModuleNameSource) -> Option<ModuleName> {
     })
 }
 
-/// `SizeOfImage` of the module mapped at `base`, when its header page is
-/// captured and is a PE header.
+/// `SizeOfImage` of the module mapped at `base`, when its header is captured
+/// ([`header_at`]).
 pub(super) fn size_of_image_at(memory: &MinidumpMemory<'_>, base: u64) -> Option<u64> {
-    let mut page = [0u8; PAGE as usize];
-    memory.read(base, &mut page).ok()?;
-    pe_header_at(&page).map(|(_, size)| u64::from(size))
+    header_at(memory, base).map(|(_, size)| u64::from(size))
 }
 
-/// Every captured PE header on a 64 KiB boundary that is not at one of `bases`,
-/// sorted — the addresses no memory-info row may carry an image's ownership
-/// across ([`image_runs`]). The allocation granularity is the discriminator:
-/// `VirtualAlloc` and a section mapping both begin on it, so a header there may
-/// begin an image of its own, and one anywhere else cannot begin a mapping.
-/// [`header_sweep`]'s walk at that stride: one page read per 64 KiB captured, and
-/// refused past [`MAX_HIDDEN_MODULE_CANDIDATES`] like the sweep itself.
+/// Every captured PE header on a 64 KiB boundary, sorted — the addresses no
+/// memory-info row may carry an image's ownership across ([`image_runs`]). The
+/// allocation granularity is the discriminator: `VirtualAlloc` and a section
+/// mapping both begin on it, so a header there may begin an image of its own,
+/// and one anywhere else cannot begin a mapping. [`header_sweep`]'s walk at that
+/// stride, reading what [`header_at`] reads: one page read per 64 KiB captured,
+/// and refused past [`MAX_HIDDEN_MODULE_CANDIDATES`] like the sweep itself.
 pub(super) fn granule_headers(
     memory: &MinidumpMemory<'_>,
-    bases: &std::collections::HashSet<u64>,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Vec<u64>> {
-    Ok(header_sweep_every(
-        memory,
-        &|address| bases.contains(&address),
-        checkpoint,
-        GRANULE,
-    )?
-    .into_iter()
-    .map(|(address, _, _)| address)
-    .collect())
+    Ok(header_sweep_every(memory, &|_| false, checkpoint, GRANULE)?
+        .into_iter()
+        .map(|(address, _, _)| address)
+        .collect())
 }
 
-/// [`HeaderLayout`] of the header at `base`, read out of its own page.
+/// The bytes every PE-header reader of both doors sees at `address`: from it up
+/// to one page, inside the one captured region that holds it — exactly the slice
+/// [`header_sweep`] reads ([`header_slice`]). One rule, so the sweep, a known
+/// base's `SizeOfImage`, a region's section count and the layout test cannot
+/// disagree about one header (the security review of `94a83ba4`: a page held in
+/// part was a sweep finding with no `SizeOfImage`, and one split across two
+/// regions had a `SizeOfImage` and was no sweep finding).
+fn header_bytes<'m>(memory: &'m MinidumpMemory<'_>, address: u64) -> Option<&'m [u8]> {
+    let region = memory.find_region(address)?;
+    let offset = usize::try_from(address - region.address).ok()?;
+    Some(header_slice(region.data, offset))
+}
+
+/// `(NumberOfSections, SizeOfImage)` of the PE header at `address`, read out of
+/// [`header_bytes`].
+pub(super) fn header_at(memory: &MinidumpMemory<'_>, address: u64) -> Option<(u16, u32)> {
+    pe_header_at(header_bytes(memory, address)?)
+}
+
+/// [`HeaderLayout`] of the header at `base`, read out of [`header_bytes`].
 ///
 /// `SizeOfHeaders` is at `+60` of the optional header and the section table
 /// follows `SizeOfOptionalHeader` bytes after it, both in PE32 and PE32+; a
-/// table, a field or a gap outside the header page is
-/// [`HeaderLayout::Undecided`] rather than a guess.
-fn header_layout(memory: &MinidumpMemory<'_>, base: u64) -> HeaderLayout {
-    let mut page = [0u8; PAGE as usize];
-    if memory.read(base, &mut page).is_err() {
-        return HeaderLayout::Undecided;
-    }
-    layout_of_header_page(&page)
+/// table, a field or a gap outside those bytes is [`HeaderLayout::Undecided`]
+/// rather than a guess.
+pub(super) fn header_layout(memory: &MinidumpMemory<'_>, base: u64) -> HeaderLayout {
+    header_bytes(memory, base).map_or(HeaderLayout::Undecided, layout_of_header_page)
 }
 
 /// [`header_layout`] over bytes already read — the testable core.
