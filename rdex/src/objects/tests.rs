@@ -50,6 +50,12 @@ fn heaps(blocks: Vec<HeapBlock>) -> DumpHeaps {
     )
 }
 
+/// `lea rax, [rip+to]` at `at`.
+fn lea_rax(at: u64, to: u64) -> [u8; 7] {
+    let d = (to.wrapping_sub(at + 7) as u32).to_le_bytes();
+    [0x48, 0x8d, 0x05, d[0], d[1], d[2], d[3]]
+}
+
 /// `bytes` at `at`, in a memory mapped a page around them.
 fn code_at(at: u64, bytes: &[u8]) -> OwnedMemory {
     let mut memory = OwnedMemory::new();
@@ -167,11 +173,17 @@ fn two_vfptrs_are_one_object_and_a_member_is_embedded() {
     assert_eq!(inner.location, "embedded");
 }
 
+/// Ruling R3: the cookie's count gives the element size; a pool slot is
+/// stale when a free list walked from the header goes through it and ends
+/// in null.
 #[test]
 fn an_array_cookie_marks_elements_and_a_pool_free_list_marks_stale() {
     let vt = 0x10_0000u64;
+    // A class whose second vftable sits at 8: its object in a free slot
+    // keeps that vptr while the slot's first word is the list's link.
+    let (two, two_b) = (0x10_0100u64, 0x10_0110u64);
     let arr = 0x50_0000u64;
-    let mut bytes = vec![0u8; 0x30];
+    let mut bytes = vec![0u8; 0x28];
     bytes[0..8].copy_from_slice(&2u64.to_le_bytes());
     bytes[8..16].copy_from_slice(&vt.to_le_bytes());
     bytes[0x18..0x20].copy_from_slice(&vt.to_le_bytes());
@@ -179,14 +191,22 @@ fn an_array_cookie_marks_elements_and_a_pool_free_list_marks_stale() {
     let mut pool_bytes = vec![0u8; 0x80];
     let slot0 = pool + 0x20;
     let slot1 = pool + 0x40;
+    let slot2 = pool + 0x60;
+    // Header: the free list's head is slot1; slot1 links to slot2, which
+    // ends it.
     pool_bytes[8..16].copy_from_slice(&slot1.to_le_bytes());
     pool_bytes[0x20..0x28].copy_from_slice(&vt.to_le_bytes());
     pool_bytes[0x28] = 1;
-    pool_bytes[0x40..0x48].copy_from_slice(&vt.to_le_bytes());
+    pool_bytes[0x40..0x48].copy_from_slice(&slot2.to_le_bytes());
+    pool_bytes[0x48..0x50].copy_from_slice(&two_b.to_le_bytes());
     let regions = [(arr, bytes.as_slice()), (pool, pool_bytes.as_slice())];
-    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let prepared = Prepared::from_heads(vec![
+        head(vt, vt, 0, 1),
+        head(two, two, 0, 2),
+        head(two_b, two, 8, 2),
+    ]);
     let walked = heaps(vec![
-        block(arr, 0x30, BlockState::Busy),
+        block(arr, 0x28, BlockState::Busy),
         block(pool, 0x80, BlockState::Busy),
     ]);
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
@@ -200,6 +220,7 @@ fn an_array_cookie_marks_elements_and_a_pool_free_list_marks_stale() {
     let stale = census.objects.iter().find(|o| o.start == slot1).unwrap();
     assert_eq!(stale.state, "stale");
     assert_eq!(stale.location, "pool");
+    assert_eq!(stale.exactness, "at_least");
     assert_eq!(state_at(&census, slot0), Some("live"));
 }
 
@@ -220,9 +241,12 @@ fn lifecycle() -> Lifecycle {
     let text = 0x20_0000u64;
     let ctor = text;
     let dtor = text + 0x100;
-    // ctor: lea rax,[rip+..] (the store), call rel32, nop..; dtor alike.
+    // ctor: lea rax,[rip+vt]; mov [rcx],rax (the store through `this`);
+    // call rel32 at +0x10; nop..; dtor alike.
     let mut bytes = vec![0x90u8; 0x200];
     for f in [0usize, 0x100] {
+        bytes[f..f + 7].copy_from_slice(&lea_rax(text + f as u64, vt));
+        bytes[f + 7..f + 10].copy_from_slice(&[0x48, 0x89, 0x01]);
         bytes[f + 0x10] = 0xe8;
         bytes[f + 0x11..f + 0x15].copy_from_slice(&0u32.to_le_bytes());
     }
@@ -231,12 +255,12 @@ fn lifecycle() -> Lifecycle {
         heads: vec![head(vt, vt, 0, 1)],
         stores: vec![
             VptrStore {
-                at: ctor + 2,
+                at: ctor,
                 head: vt,
                 destructor: false,
             },
             VptrStore {
-                at: dtor + 2,
+                at: dtor,
                 head: vt,
                 destructor: true,
             },
@@ -252,7 +276,9 @@ fn lifecycle() -> Lifecycle {
             FunctionSpan::new(dtor, Some(dtor + 0x100)),
         ],
         destructors: vec![dtor],
-        refusals: Vec::new(),
+        destructor_classes: BTreeMap::from([(dtor, vec![vt])]),
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        ..Prepared::default()
     };
     Lifecycle {
         vt,
@@ -601,7 +627,9 @@ fn missed_start() -> MissedStart {
             FunctionSpan::new(parked, None),
         ],
         destructors: vec![dtor],
-        refusals: Vec::new(),
+        destructor_classes: BTreeMap::from([(dtor, vec![vt])]),
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        ..Prepared::default()
     };
     MissedStart {
         vt,
@@ -661,9 +689,10 @@ fn an_unnamed_function_that_stores_the_vptr_leaves_the_lifecycle_unknown() {
     assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
 }
 
-/// An object in the deciding function's own frame was built there in
-/// place: that function does not judge it. One past the next return
-/// address above is in an outer frame, and is judged.
+/// Ruling R1: an object in the deciding function's own frame was built
+/// there in place, and that function cannot say whether it is under
+/// construction: unknown (it used to stay live). An object in an outer
+/// frame, held from inside the deciding frame, is judged.
 #[test]
 fn a_function_does_not_judge_an_object_in_its_own_frame() {
     let l = lifecycle();
@@ -676,17 +705,327 @@ fn a_function_does_not_judge_an_object_in_its_own_frame() {
     let census = run(&regions, &heaps(vec![]), &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
     assert_eq!((o.state, o.location), ("live", "stack"), "{o:?}");
-    assert!(
-        !o.proofs.iter().any(|p| p.starts_with("object.lifecycle")),
-        "{o:?}"
-    );
-    // [s] ctor return; [s+8] another return address: the frame boundary;
-    // [s+0x10] the object, in the outer frame.
-    let outer = stack(&[l.ctor_ret, l.dtor_ret, l.vt, 1, s + 0x10]);
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    // [s] ctor return, [s+8] a pointer to the object; [s+0x10] another
+    // return address: the frame boundary; then the caller's home space;
+    // [s+0x40] the object, in the outer frame.
+    let mut words = vec![l.ctor_ret, s + 0x40, l.dtor_ret, 0, 0, 0, 0, 0];
+    words.extend([l.vt, 1]);
+    let outer = stack(&words);
     let regions = [(s, outer.as_slice())];
-    let threads = [ThreadRoots::new(1, 8, (s, s + 0x28)).with_context(s, vec![])];
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x50)).with_context(s, vec![])];
     let census = run(&regions, &heaps(vec![]), &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, s + 0x10), Some("in_construction"));
+    assert_eq!(state_at(&census, s + 0x40), Some("in_construction"));
+}
+
+/// Ruling R1 (a), review finding 1: a frame decides only for an object a
+/// register or its own (or an inner) frame points to. Of two objects of
+/// one class, the one the inner constructor's frame holds is under
+/// construction; the one only an outer frame holds is not judged by the
+/// inner frame, but by the outer frame that holds it.
+#[test]
+fn a_holder_in_an_outer_frame_does_not_decide() {
+    let l = lifecycle();
+    let (done, building) = (0x40_0000u64, 0x40_1000u64);
+    let (od, ob) = (object(l.vt), object(l.vt));
+    let s = 0x30_0000u64;
+    // [s] ctor return; [s+8] the object it builds; [s+0x10] the caller's
+    // return (the boundary), its home space, then [s+0x40] the caller's
+    // pointer to the finished object.
+    let words = [l.ctor_ret, building, l.dtor_ret, 0, 0, 0, 0, 0, done];
+    let bytes = stack(&words);
+    let regions = [
+        (done, od.as_slice()),
+        (building, ob.as_slice()),
+        (s, bytes.as_slice()),
+    ];
+    let walked = heaps(vec![
+        block(done, 0x20, BlockState::Busy),
+        block(building, 0x20, BlockState::Busy),
+    ]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x48)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, building), Some("in_construction"));
+    // The outer frame (the destructor's, which stores the head too) holds
+    // the finished one: past the home space, so the inner frame does not
+    // decide; the outer one does, and its pointer is in its own frame.
+    let o = census.objects.iter().find(|o| o.start == done).unwrap();
+    assert_eq!(o.state, "in_destruction", "{o:?}");
+}
+
+/// Ruling R1 (b): a function that stores the head, but not through its
+/// incoming `this` (a construction inlined into a caller: the store goes
+/// through `operator new`'s result), leaves the object unknown, never in
+/// construction.
+#[test]
+fn an_inlined_construction_is_unknown() {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    // call operator new (rel 0); lea rdx,[vt]; mov [rax],rdx; call park
+    let mut b = vec![0x90u8; 0x100];
+    b[0..5].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+    let d = (vt.wrapping_sub(text + 5 + 7) as u32).to_le_bytes();
+    b[5..12].copy_from_slice(&[0x48, 0x8d, 0x15, d[0], d[1], d[2], d[3]]);
+    b[12..15].copy_from_slice(&[0x48, 0x89, 0x10]);
+    b[0x20..0x25].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+    let code = code_at(text, &b);
+    let prepared = Prepared {
+        heads: vec![head(vt, vt, 0, 1)],
+        stores: vec![VptrStore {
+            at: text + 5,
+            head: vt,
+            destructor: false,
+        }],
+        spans: vec![ImageSpan {
+            start: text,
+            end: text + 0x100,
+            executable: true,
+            writable: false,
+        }],
+        functions: vec![FunctionSpan::new(text, Some(text + 0x100))],
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        ..Prepared::default()
+    };
+    let a = 0x40_0000u64;
+    let oa = object(vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[text + 0x25, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &prepared, &threads, &code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, "live", "{o:?}");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(o.exactness, "at_least");
+}
+
+/// Review finding 2: a `lea` of the head the store scan matched, then
+/// compared with the object's word and never stored, is not a store: the
+/// function says nothing it can prove, and the object is not under
+/// construction.
+#[test]
+fn a_lea_and_a_compare_is_not_a_store() {
+    let mut l = lifecycle();
+    // The constructor's `mov [rcx], rax` becomes `cmp [rcx], rax`.
+    let mut b = vec![0u8; 0x10];
+    l.code.read(0x20_0000, &mut b).unwrap();
+    b[7..10].copy_from_slice(&[0x48, 0x39, 0x01]);
+    l.code.write(0x20_0000, &b).unwrap();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_ne!(o.state, "in_construction", "{o:?}");
+    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+}
+
+/// Ruling R2, review finding 3: a constructor a destructor calls for a
+/// local of another class is in no destructor walk of that class, so an
+/// object parked in it is under construction, not destruction.
+#[test]
+fn a_constructor_called_from_a_destructor_is_not_a_destructor_for_its_object() {
+    let mut l = lifecycle();
+    // The constructor is in the walk of another class only.
+    let other = 0x10_0800u64;
+    l.prepared.destructor_classes = BTreeMap::from([
+        (0x20_0100, vec![l.vt]),
+        (0x20_0000, vec![other]),
+    ]);
+    l.prepared.destructors = vec![0x20_0000, 0x20_0100];
+    l.prepared.chain_heads = BTreeMap::from([(l.vt, vec![l.vt]), (other, vec![other])]);
+    assert!(l.prepared.is_destructor(0x20_0000));
+    assert!(!l.prepared.destructor_for(0x20_0000, l.vt));
+    assert!(l.prepared.destructor_for(0x20_0100, l.vt));
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+}
+
+/// Ruling R3: an array whose element has a polymorphic member: every
+/// object at an element's start (the cookie's count gives the size) is an
+/// array element, and each member inside is embedded.
+#[test]
+fn a_cookie_array_whose_element_has_a_polymorphic_member() {
+    let (cell, member) = (0x10_0000u64, 0x10_0100u64);
+    let arr = 0x50_0000u64;
+    // count 3; each element 0x20: [vptr cell][z][member vptr][k].
+    let mut bytes = vec![0u8; 8 + 3 * 0x20];
+    bytes[0..8].copy_from_slice(&3u64.to_le_bytes());
+    for k in 0..3 {
+        let e = 8 + k * 0x20;
+        bytes[e..e + 8].copy_from_slice(&cell.to_le_bytes());
+        bytes[e + 8] = 1;
+        bytes[e + 0x10..e + 0x18].copy_from_slice(&member.to_le_bytes());
+        bytes[e + 0x18] = 6;
+    }
+    let regions = [(arr, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(cell, cell, 0, 1), head(member, member, 0, 1)]);
+    let walked = heaps(vec![block(arr, bytes.len() as u64, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    for k in 0..3u64 {
+        let e = arr + 8 + k * 0x20;
+        let o = census.objects.iter().find(|o| o.start == e).unwrap();
+        assert_eq!((o.state, o.location), ("array_element", "array"), "{o:?}");
+        let m = census.objects.iter().find(|o| o.start == e + 0x10).unwrap();
+        assert_eq!((m.state, m.location), ("embedded", "embedded"), "{m:?}");
+    }
+}
+
+/// Ruling R3, review finding 7: a header word pointing at a live slot is
+/// not a free list (its first word is the object's vptr, not a link): the
+/// slot stays live.
+#[test]
+fn a_header_pointer_to_a_live_slot_is_not_a_free_list() {
+    let vt = 0x10_0000u64;
+    let pool = 0x60_0000u64;
+    let mut bytes = vec![0u8; 0x80];
+    let (slot0, slot1) = (pool + 0x20, pool + 0x40);
+    bytes[8..16].copy_from_slice(&slot1.to_le_bytes());
+    for at in [0x20usize, 0x40] {
+        bytes[at..at + 8].copy_from_slice(&vt.to_le_bytes());
+        bytes[at + 8] = 1;
+    }
+    let regions = [(pool, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let walked = heaps(vec![block(pool, 0x80, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    for slot in [slot0, slot1] {
+        let o = census.objects.iter().find(|o| o.start == slot).unwrap();
+        assert_eq!((o.state, o.location), ("live", "pool"), "{o:?}");
+        // The pool's busy block does not say the slot is in use.
+        assert_eq!(o.tier, "candidate", "{o:?}");
+    }
+}
+
+/// Ruling R4: objects in a block no object starts at (a structure, a byte
+/// buffer: a member and a copied image are byte for byte alike) are
+/// embedded and held to the candidate tier, an MI image included.
+#[test]
+fn a_non_polymorphic_container_holds_embedded_candidates() {
+    let primary = 0x10_0000u64;
+    let second = 0x10_0010u64;
+    let buf = 0x40_0000u64;
+    let mut bytes = vec![0u8; 0x60];
+    // A plain word at the start, then a two-vfptr image at +0x10.
+    bytes[0..8].copy_from_slice(&0x1234u64.to_le_bytes());
+    bytes[0x10..0x18].copy_from_slice(&primary.to_le_bytes());
+    bytes[0x20..0x28].copy_from_slice(&second.to_le_bytes());
+    bytes[0x28] = 1;
+    let regions = [(buf, bytes.as_slice())];
+    let prepared =
+        Prepared::from_heads(vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)]);
+    let walked = heaps(vec![block(buf, 0x60, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let o = census.objects.iter().find(|o| o.start == buf + 0x10).unwrap();
+    assert_eq!((o.state, o.location, o.tier), ("embedded", "embedded", "candidate"), "{o:?}");
+}
+
+/// Ruling R5: a stale object is "at least" the class its stale vptr names,
+/// even with every table of the class found.
+#[test]
+fn a_stale_object_is_at_least() {
+    let primary = 0x10_0000u64;
+    let second = 0x10_0010u64;
+    let freed = 0x40_0000u64;
+    let mut bytes = vec![0u8; 0x40];
+    bytes[0..8].copy_from_slice(&primary.to_le_bytes());
+    bytes[0x10..0x18].copy_from_slice(&second.to_le_bytes());
+    let regions = [(freed, bytes.as_slice())];
+    let prepared =
+        Prepared::from_heads(vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)]);
+    let walked = heaps(vec![block(freed, 0x40, BlockState::Free)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let o = census.objects.iter().find(|o| o.start == freed).unwrap();
+    assert_eq!((o.state, o.exactness), ("stale", "at_least"), "{o:?}");
+    assert_eq!(o.class_vftable, primary);
+    assert_ne!(o.tier, "proven");
+}
+
+/// Ruling R6: proven needs the class exact, a legal start and every vptr in
+/// the block; a range listed twice is one hit, not MI.
+#[test]
+fn proven_needs_exact_a_legal_start_and_distinct_hits() {
+    let primary = 0x10_0000u64;
+    let second = 0x10_0010u64;
+    let obj = 0x40_0000u64;
+    let mut bytes = vec![0u8; 0x40];
+    bytes[0..8].copy_from_slice(&primary.to_le_bytes());
+    bytes[0x10..0x18].copy_from_slice(&second.to_le_bytes());
+    bytes[0x18] = 1;
+    let heads3 = vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)];
+    let tier = |regions: &[(u64, &[u8])], blocks: Vec<HeapBlock>, heads: Vec<VftableHead>| {
+        let census = run(regions, &heaps(blocks), &Prepared::from_heads(heads), &[], &OwnedMemory::new());
+        census.objects.iter().find(|o| o.start == obj).map(|o| o.tier)
+    };
+    let regions = [(obj, bytes.as_slice())];
+    assert_eq!(
+        tier(&regions, vec![block(obj, 0x40, BlockState::Busy)], heads3.clone()),
+        Some("proven")
+    );
+    // A class of three tables, two found: not exact.
+    let mut partial = heads3.clone();
+    for h in &mut partial {
+        h.class_tables = 3;
+    }
+    assert_ne!(
+        tier(&regions, vec![block(obj, 0x40, BlockState::Busy)], partial),
+        Some("proven")
+    );
+    // The block ends before the second vptr.
+    assert_ne!(
+        tier(&regions, vec![block(obj, 0x10, BlockState::Busy)], heads3.clone()),
+        Some("proven")
+    );
+    // One vptr, its range listed twice: one hit, no MI.
+    let one = vec![head(primary, primary, 0, 1)];
+    let mut single = bytes.clone();
+    single[0x10..0x18].fill(0);
+    let regions2 = [(obj, single.as_slice()), (obj, single.as_slice())];
+    let census = run(
+        &regions2,
+        &heaps(vec![block(obj, 0x40, BlockState::Busy)]),
+        &Prepared::from_heads(one),
+        &[],
+        &OwnedMemory::new(),
+    );
+    let o = census.objects.iter().find(|o| o.start == obj).unwrap();
+    assert!(!o.proofs.contains(&"object.mi"), "{o:?}");
+    assert_ne!(o.tier, "proven");
+}
+
+/// Ruling R7: an object's own location is no pointer to it. A stack
+/// object nothing points to is not reached; a word elsewhere equal to its
+/// start or to a vptr's address is.
+#[test]
+fn reach_is_from_a_pointer_not_from_the_location() {
+    let vt = 0x10_0000u64;
+    let s = 0x30_0000u64;
+    let words = stack(&[0, vt, 1, 0]);
+    let regions = [(s, words.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x20)).with_context(s, vec![])];
+    let census = run(&regions, &heaps(vec![]), &prepared, &threads, &OwnedMemory::new());
+    let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
+    assert!(!o.proofs.iter().any(|p| p.starts_with("object.reach")), "{o:?}");
+    assert_eq!(o.tier, "candidate", "a stack object alone is one proof");
+    let words = stack(&[0, vt, 1, s + 8]);
+    let regions = [(s, words.as_slice())];
+    let census = run(&regions, &heaps(vec![]), &prepared, &threads, &OwnedMemory::new());
+    let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
+    assert!(o.proofs.contains(&"object.reach.stack"), "{o:?}");
+    assert_eq!(o.tier, "candidate", "a reach proof is not counted toward the tier");
 }
 
 /// A module whose scanned sections the memory does not hold is named; one

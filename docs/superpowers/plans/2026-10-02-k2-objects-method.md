@@ -21,7 +21,7 @@ The winner is an **evidence-graph classifier**. Every captured word that equals 
   - Edge: MiniDumpNormal and PrivateReadWrite dumps (memory lost), objects mid-construction, arrays from `new[]`.
   - Hard cases: vtable-like words in data, cyclic pointer graphs, large dumps.
 - **Requirements.**
-  - Precision of the Live tier is at least 99.5% on the witness, and 100% for Proven.
+  - **Tier policy (ruling R8, 2026-10-03).** On every witness cell: `proven` precision 100%; `observed` precision at least 99.5%, judged on state and class. A wrong state or class at observed or proven, a freed object reported live at observed or proven, or a decoy reported at observed or proven fails the run. The `candidate` tier has no threshold: its precision and the truth objects found there are printed per cell, and each wrong candidate is counted and listed by address (`candidate wrong: N`). Each cell prints its tier distribution, so a census that pushes everything into candidate is visible. `xtask/src/corpus/census.rs` (`violations`) enforces exactly this.
   - Recall is reported per location (heap, stack, global, pool), never pooled.
   - Stale objects are never reported as live.
   - Work is linear in captured bytes and cancellable.

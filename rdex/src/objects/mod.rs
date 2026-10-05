@@ -26,13 +26,34 @@
 //!
 //! # Construction and destruction
 //!
-//! An object is under construction or destruction when one thread's live
-//! stack (or its registers) holds a pointer to it **and** a return address
-//! into a function that stores one of the vptrs the object holds. That
-//! function is a destructor when a vftable's first slot reaches it within a
-//! few direct calls ([`Prepared::is_destructor`]), else a constructor. The
-//! innermost such frame decides. A return address is a code word the
-//! instruction before which is a call.
+//! An object is under construction or destruction (task K2, ruling R1) when
+//! one thread has a return address into a function `F` that stores one of
+//! the vptrs the object holds, and:
+//!
+//! - **(a)** the thread's pointer to the object is in a register, or in the
+//!   live stack below the next return address above `F`'s (its own frame or
+//!   an inner one; on x64 also `F`'s home space just past that return
+//!   address, where `/Od` spills `this`): an outer frame's pointer says
+//!   nothing of what `F` works on (review finding 1);
+//! - **(b)** `F` writes that vptr through its incoming `this`, by its own
+//!   flow from its entry, through plain copies and stack spills of `this`
+//!   ([`dataflow`]): a `lea` of the head that no store writes is not a store
+//!   (review finding 2). When `F` stores the head but (b) is not proven (a
+//!   construction inlined into a caller), the verdict is
+//!   `object.lifecycle.unknown`, never a state.
+//!
+//! Frames are taken innermost first; one that fails (a), or whose stack
+//! object lies in a frame inner to it, is passed over. An object in the
+//! deciding function's own frame was built there in place: unknown.
+//!
+//! `F` is a destructor for the object when the destructor walk of some class
+//! whose chain (the class's heads and its bases') holds the object's vptr
+//! reached `F` ([`Prepared::destructor_for`], ruling R2): the walk is
+//! seeded only from first slots proven deleting destructors and admits
+//! only functions that store a head of that chain, so a constructor a
+//! destructor calls for a local of another class is not a destructor for
+//! that local (review finding 3). Otherwise `F` is a constructor. A return
+//! address is a code word the instruction before which is a call.
 //!
 //! The function a return address is in is named by the map's measured
 //! extent when it has one (x64 `.pdata`). A map of starts alone (x86) is
@@ -45,10 +66,18 @@
 //! call a store of the object's vptr does reach by flow, is in a function
 //! that stores the vptr and cannot be named: `object.lifecycle.unknown`.
 //!
-//! A function does not judge an object in its own frame: when the object
-//! lies above the deciding return address's slot and below the next
-//! return address above it, the function built the object in place, and
-//! the object stays `live`.
+//! # Containers, stale objects and tiers
+//!
+//! In a busy block the object at the user start owns the block and every
+//! other object in it is `embedded`; with none there, a `new[]` count
+//! cookie makes every object at an element's start an `array_element`, a
+//! pool's slots are stale only through a free list walked from its header,
+//! and otherwise the block is a non-polymorphic container whose objects are
+//! `embedded` candidates (rulings R3, R4). A stale object is always "at
+//! least" the class its stale vptr names (R5). `proven` needs the class
+//! exact, a legal start and every vptr in the block (R6); a reach proof
+//! comes only from a pointer to the object, never its own location, and is
+//! information rather than a proof toward the tier (R7).
 //!
 //! # Bounds
 //!
@@ -67,6 +96,7 @@
 //! [`census_of_dump`] is the door for a dump; [`census`] is the same rule
 //! over inputs a caller gathered.
 
+mod dataflow;
 mod dump;
 mod prepare;
 #[cfg(test)]
@@ -222,8 +252,21 @@ pub struct Prepared {
     pub spans: Vec<ImageSpan>,
     /// The functions, ascending by start.
     pub functions: Vec<FunctionSpan>,
-    /// The destructors' starts, ascending.
+    /// The destructors' starts, ascending: every function some class's
+    /// destructor walk reached (the keys of
+    /// [`destructor_classes`](Self::destructor_classes)).
     pub destructors: Vec<u64>,
+    /// Each destructor → the classes (by key, ascending) whose walk reached
+    /// it. A function is a destructor for an object only through a class
+    /// whose chain holds the object's current head
+    /// ([`Prepared::destructor_for`]).
+    pub destructor_classes: BTreeMap<u64, Vec<u64>>,
+    /// Each class (by key) → its chain: its own heads and those of every
+    /// base the RTTI hierarchy lists, ascending.
+    pub chain_heads: BTreeMap<u64, Vec<u64>>,
+    /// The vftables' first slots (past `jmp` thunks) proven to have the
+    /// deleting destructor's shape, ascending: the walk's only seeds.
+    pub deleting: Vec<u64>,
     /// What preparation could not finish: each a `PE0194` naming the
     /// ceiling it reached. While one is here the stores or the destructors
     /// are not all known, and an object a thread holds is
@@ -546,7 +589,12 @@ pub(crate) fn census_under(
         .filter(|s| s.writable && !s.executable)
         .map(|s| (s.start, s.end))
         .collect();
-    let starts: HashSet<u64> = drafts.iter().map(|d| d.start).collect();
+    // A pointer to an object is a word equal to its start or to one of its
+    // vptrs' addresses (task K2, ruling R7).
+    let starts: HashSet<u64> = drafts
+        .iter()
+        .flat_map(|d| std::iter::once(d.start).chain(d.vptr_at.iter().copied()))
+        .collect();
     let (global_set, globals_short) = pointers_in(&mem, &data_spans, &starts);
     if globals_short {
         refusals.push(refused(
@@ -603,13 +651,18 @@ pub(crate) fn census_under(
                 }
             }
         }
-        if stack_set.contains(&d.start) || (d.place == Place::Stack && d.bounded) {
+        // Reached: a word elsewhere points to it. Its own location is no
+        // pointer to it (ruling R7).
+        let pointed = |set: &dyn Fn(u64) -> bool| {
+            set(d.start) || d.vptr_at.iter().any(|&a| set(a))
+        };
+        if pointed(&|a| stack_set.contains(&a)) {
             proofs.push("object.reach.stack");
         }
-        if global_set.contains(&d.start) || d.place == Place::Global {
+        if pointed(&|a| global_set.contains(&a)) {
             proofs.push("object.reach.global");
         }
-        if register_set.contains(&d.start) {
+        if pointed(&|a| register_set.contains(&a)) {
             proofs.push("object.reach.register");
         }
         if d.place == Place::Stack && !d.bounded {
@@ -617,7 +670,7 @@ pub(crate) fn census_under(
         }
         proofs.sort_unstable();
         proofs.dedup();
-        let tier = tier_of(&proofs, d.head_vas.len(), state);
+        let tier = tier_of(d, &proofs, state, exactness);
         objects.push(ReportedObject {
             width: d.width,
             start: d.start,
@@ -774,8 +827,8 @@ enum Frame {
     /// It is not a return address, or its function stores no vptr: the
     /// walk goes on outward.
     Passes,
-    /// Its function stores these heads: a destructor (`true`) or not.
-    Decides(Rc<[u64]>, bool),
+    /// Its function, from this entry, stores these heads.
+    Decides(u64, Rc<[u64]>),
     /// A store of each of these heads reaches its call by flow, but no
     /// entry the census knows does: it is in a function that stores the
     /// vptr, and which function that is cannot be said.
@@ -784,12 +837,25 @@ enum Frame {
     Capped,
 }
 
-/// What the innermost frame that stores one of an object's heads says.
-#[derive(Clone, Copy)]
+/// What a frame that stores one of an object's heads says of an object
+/// holding that head.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
-    /// A destructor (`true`) or not.
+    /// Its function stores the head through its incoming `this`: a
+    /// destructor for that head (`true`, [`Prepared::destructor_for`]) or a
+    /// constructor.
     Decides(bool),
-    Unidentified,
+    /// Its function stores the head, but not provably through its `this`
+    /// (a construction inlined into a caller, unusual code), or it cannot
+    /// be named.
+    Unknown,
+}
+
+impl Verdict {
+    /// One frame's verdicts on several heads an object holds.
+    fn and(self, other: Self) -> Self {
+        if self == other { self } else { Self::Unknown }
+    }
 }
 
 /// One stack's frames, analysed once for every object it holds.
@@ -798,9 +864,9 @@ struct StackFrames {
     /// The slots of its return addresses (a code word a call precedes),
     /// ascending: the frame boundaries.
     returns: Vec<u64>,
-    /// Head → the innermost frame `(slot, verdict)` whose function stores
-    /// it, in a section that holds a store of it.
-    first: HashMap<u64, (u64, Verdict)>,
+    /// Head → every frame `(slot, verdict)` whose function stores it, in a
+    /// section that holds a store of it, innermost first.
+    by_head: HashMap<u64, Vec<(u64, Verdict)>>,
     /// The first slot a ceiling left unanalysed: nothing at or past it is
     /// known.
     capped_from: Option<u64>,
@@ -838,9 +904,23 @@ struct Analysis<'a> {
     entry_heads: HashMap<(u64, u8), Option<Rc<[u64]>>>,
     /// Return address → the heads whose stores reach its call by flow.
     unnamed: HashMap<(u64, u8), Option<Rc<[u64]>>>,
+    /// Entry → what its code says of its incoming `this`.
+    facts: HashMap<(u64, u8), Option<Rc<dataflow::FnFacts>>>,
 }
 
 impl Analysis<'_> {
+    /// What the function at `entry` stores through its incoming `this`
+    /// ([`dataflow::facts_of`]).
+    fn facts(&mut self, entry: u64, width: u8) -> Option<Rc<dataflow::FnFacts>> {
+        if let Some(facts) = self.facts.get(&(entry, width)) {
+            return facts.clone();
+        }
+        let facts = dataflow::facts_of(entry, width, self.code, self.prepared, &mut self.budget)
+            .map(Rc::new);
+        self.facts.insert((entry, width), facts.clone());
+        facts
+    }
+
     fn sites(&mut self, v: u64, width: u8) -> Option<Rc<Sites>> {
         if let Some(found) = self.sites.get(&(v, width)) {
             return Some(Rc::clone(found));
@@ -1008,7 +1088,7 @@ impl Analysis<'_> {
         {
             return match prepared.function_in(span, v) {
                 Some(f) => match self.stored_by.get(&f) {
-                    Some(heads) => Frame::Decides(Rc::clone(heads), prepared.is_destructor(f)),
+                    Some(heads) => Frame::Decides(f, Rc::clone(heads)),
                     None => Frame::Passes,
                 },
                 None => Frame::Passes,
@@ -1022,7 +1102,7 @@ impl Analysis<'_> {
             Entry::Found(entry) => match self.entry_heads(entry, width) {
                 None => Frame::Capped,
                 Some(heads) if heads.is_empty() => Frame::Passes,
-                Some(heads) => Frame::Decides(heads, prepared.is_destructor(entry)),
+                Some(heads) => Frame::Decides(entry, heads),
             },
             Entry::Capped => Frame::Capped,
             Entry::None => match self.unnamed(v, width, &found.sites) {
@@ -1077,17 +1157,51 @@ impl Analysis<'_> {
             let Some(in_span) = self.sections.index_of(v).and_then(|i| span_heads.get(&i)) else {
                 continue;
             };
-            let (heads, verdict) = match self.frame(v, s.width, whole.then_some(&targets[..])) {
+            let (heads, entry) = match self.frame(v, s.width, whole.then_some(&targets[..])) {
                 Frame::Passes => continue,
-                Frame::Decides(heads, destructor) => (heads, Verdict::Decides(destructor)),
-                Frame::Unidentified(heads) => (heads, Verdict::Unidentified),
+                Frame::Decides(entry, heads) => (heads, Some(entry)),
+                Frame::Unidentified(heads) => (heads, None),
                 Frame::Capped => {
                     out.capped_from = Some(slot);
                     break;
                 }
             };
+            let facts = match entry {
+                Some(entry) => match self.facts(entry, s.width) {
+                    Some(facts) => Some(facts),
+                    None => {
+                        out.capped_from = Some(slot);
+                        break;
+                    }
+                },
+                None => None,
+            };
+            // The heads stored through `this` on every path to this call.
+            let mut before: Vec<u64> = Vec::new();
+            if let (Some(facts), Some(found)) = (&facts, self.sites.get(&(v, s.width))) {
+                for site in found.sites.iter() {
+                    if let Ok(i) = facts.before_call.binary_search_by_key(site, |&(at, _)| at) {
+                        before.extend_from_slice(&facts.before_call[i].1);
+                    }
+                }
+            }
             for &head in heads.iter().filter(|h| in_span.contains(h)) {
-                out.first.entry(head).or_insert((slot, verdict));
+                // Ruling R1 (b): the function writes the head through its
+                // incoming `this` before the call this frame is parked at;
+                // a store it cannot be shown to make there leaves the
+                // object's lifecycle unknown. A head it writes through
+                // `this` only after the call is not yet in its object: an
+                // object holding it is another one, and this frame passes.
+                let verdict = match (entry, &facts) {
+                    (Some(entry), Some(facts)) if before.contains(&head) => {
+                        Verdict::Decides(self.prepared.destructor_for(entry, head))
+                    }
+                    (Some(_), Some(facts)) if facts.this_heads.binary_search(&head).is_ok() => {
+                        continue;
+                    }
+                    _ => Verdict::Unknown,
+                };
+                out.by_head.entry(head).or_default().push((slot, verdict));
             }
         }
         Ok(out)
@@ -1103,8 +1217,9 @@ struct Lifecycle {
     stacks_short: bool,
     /// The heads with a store in an executable section.
     stored: HashSet<u64>,
-    /// `(value, stack)` for every word and register of every stack, sorted.
-    holders: Vec<(u64, u32)>,
+    /// `(value, stack, slot)` for every word and register (slot 0) of every
+    /// stack, sorted.
+    holders: Vec<(u64, u32, u64)>,
     /// Per stack, by index.
     frames: Vec<StackFrames>,
     /// What a ceiling of this phase stopped.
@@ -1141,11 +1256,11 @@ impl Lifecycle {
             }
         }
         let stored: HashSet<u64> = span_heads.values().flatten().copied().collect();
-        let mut holders: Vec<(u64, u32)> = Vec::new();
+        let mut holders: Vec<(u64, u32, u64)> = Vec::new();
         for (i, s) in stacks.iter().enumerate() {
             let i = u32::try_from(i).unwrap_or(u32::MAX);
-            holders.extend(s.words.iter().map(|&(_, v)| (v, i)));
-            holders.extend(s.registers.iter().map(|&r| (r, i)));
+            holders.extend(s.words.iter().map(|&(slot, v)| (v, i, slot)));
+            holders.extend(s.registers.iter().map(|&r| (r, i, 0)));
         }
         holders.sort_unstable();
         holders.dedup();
@@ -1180,6 +1295,7 @@ impl Lifecycle {
             flows: HashMap::new(),
             entry_heads: HashMap::new(),
             unnamed: HashMap::new(),
+            facts: HashMap::new(),
         };
         let mut stride = checkpoint.stride(256);
         for s in stacks {
@@ -1205,8 +1321,15 @@ impl Lifecycle {
         Ok(life)
     }
 
-    /// Construction or destruction, by the innermost frame of a thread that
-    /// holds the object: see the module doc.
+    /// Construction or destruction (task K2, ruling R1; see the module
+    /// doc). For each thread whose stack or registers hold a pointer to the
+    /// object, the frames whose functions store one of its heads are taken
+    /// innermost first. A frame decides only when the pointer is in a
+    /// register or in the live stack below the next return address above
+    /// it (its own frame or an inner one: an outer frame's pointer says
+    /// nothing of what this function works on), and the object is not in an
+    /// inner frame. An object in the deciding function's own frame, a store
+    /// not proven through `this`, and a ceiling are each unknown.
     fn judge(&self, d: &Draft, stacks: &[StackWords]) -> Judged {
         if !self.stores_short && !d.head_vas.iter().any(|h| self.stored.contains(h)) {
             return Judged::None;
@@ -1214,21 +1337,21 @@ impl Lifecycle {
         if self.stacks_short {
             return Judged::Unknown;
         }
-        let mut holding: Vec<u32> = Vec::new();
+        // Per stack, the lowest slot holding a pointer to the object.
+        let mut holding: BTreeMap<u32, u64> = BTreeMap::new();
         for &value in d.vptr_at.iter().chain(std::iter::once(&d.start)) {
-            let from = self.holders.partition_point(|&(v, _)| v < value);
-            holding.extend(
-                self.holders[from..]
-                    .iter()
-                    .take_while(|&&(v, _)| v == value)
-                    .map(|&(_, i)| i),
-            );
+            let from = self.holders.partition_point(|&(v, _, _)| v < value);
+            for &(_, i, slot) in self.holders[from..]
+                .iter()
+                .take_while(|&&(v, _, _)| v == value)
+            {
+                let lowest = holding.entry(i).or_insert(slot);
+                *lowest = (*lowest).min(slot);
+            }
         }
-        holding.sort_unstable();
-        holding.dedup();
         let mut roles = BTreeSet::new();
         let mut unknown = false;
-        for i in holding {
+        for (i, lowest) in holding {
             let Some(s) = stacks.get(i as usize) else {
                 continue;
             };
@@ -1239,39 +1362,68 @@ impl Lifecycle {
                 unknown = true;
                 continue;
             };
-            let innermost = d
+            let mut frames: Vec<(u64, Verdict)> = d
                 .head_vas
                 .iter()
-                .filter_map(|h| f.first.get(h))
-                .min_by_key(|&&(slot, _)| slot)
-                .copied();
-            let Some((slot, verdict)) = innermost else {
-                if f.capped_from.is_some() {
-                    unknown = true;
+                .filter_map(|h| f.by_head.get(h))
+                .flatten()
+                .copied()
+                .collect();
+            frames.sort_unstable_by_key(|&(slot, _)| slot);
+            let on_stack = s.range.0 <= d.start && d.start < s.range.1;
+            let mut decided = false;
+            let mut k = 0;
+            while k < frames.len() {
+                let slot = frames[k].0;
+                let mut verdict = frames[k].1;
+                k += 1;
+                while k < frames.len() && frames[k].0 == slot {
+                    verdict = verdict.and(frames[k].1);
+                    k += 1;
                 }
-                continue;
-            };
-            if s.bounded && slot < d.start && d.start < s.range.1 {
-                if f.capped_from.is_some_and(|c| c < d.start) {
+                if !s.bounded || f.capped_from.is_some_and(|c| c <= slot) {
+                    unknown = true;
+                    decided = true;
+                    break;
+                }
+                let next = f.returns.partition_point(|&r| r <= slot);
+                let limit = f.returns.get(next).copied().unwrap_or(u64::MAX);
+                if f.capped_from.is_some_and(|c| c < limit) {
                     // A ceiling hides whether a frame boundary lies between.
                     unknown = true;
+                    decided = true;
+                    break;
+                }
+                if on_stack && d.start < slot {
+                    // In a frame inner to this function's: not its `this`.
                     continue;
                 }
-                // The object lies above the deciding return address and
-                // below the next one: the deciding function's own frame.
-                // That function built it in place, and does not say whether
-                // it is under construction.
-                let next = f.returns.partition_point(|&r| r <= slot);
-                if f.returns.get(next).is_none_or(|&r| r >= d.start) {
+                // The function's own words reach past the return address
+                // above it by its x64 home space, where `/Od` spills its
+                // `this` (`mov [rsp+8], rcx` at the entry).
+                let home = if d.width == 8 { 8 + 0x20 } else { 0 };
+                if lowest >= limit.saturating_add(home) {
+                    // Only an outer frame holds the object.
                     continue;
                 }
+                decided = true;
+                if on_stack && d.start < limit {
+                    // The function's own frame: it built the object in
+                    // place, and does not say whether it is under
+                    // construction.
+                    unknown = true;
+                    break;
+                }
+                match verdict {
+                    Verdict::Decides(destructor) => {
+                        roles.insert(destructor);
+                    }
+                    Verdict::Unknown => unknown = true,
+                }
+                break;
             }
-            match verdict {
-                _ if !s.bounded => unknown = true,
-                Verdict::Decides(destructor) => {
-                    roles.insert(destructor);
-                }
-                Verdict::Unidentified => unknown = true,
+            if !decided && f.capped_from.is_some() {
+                unknown = true;
             }
         }
         match (roles.len(), unknown) {
@@ -1299,6 +1451,15 @@ struct Draft {
     bounded: bool,
     proofs: Vec<&'static str>,
     user: Option<u64>,
+    /// The block's user bytes, when the heap walk measured them.
+    user_size: Option<u64>,
+    /// Another class's vptr lies at the same start.
+    conflict: bool,
+    /// The start is legal for its place: a busy block's user start, an
+    /// array element's start, a bounded stack or a module's data.
+    legal: bool,
+    /// Held to the candidate tier: inside a non-polymorphic container.
+    capped: bool,
     /// Not reported: a ceiling stopped the test that would have said what
     /// it is.
     withheld: bool,
@@ -1484,8 +1645,12 @@ fn draft_of(
     class_tables: &HashMap<u64, u16>,
     at: &Where<'_>,
 ) -> Option<Draft> {
+    // One hit per (address, head): a range listed twice is one word.
+    let mut group: Vec<(u64, usize)> = group.to_vec();
+    group.sort_unstable_by_key(|&(a, i)| (a, prepared.heads[i].head));
+    group.dedup_by_key(|&mut (a, i)| (a, prepared.heads[i].head));
     let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
-    for &(_, index) in group {
+    for &(_, index) in &group {
         *counts.entry(prepared.heads[index].class_key).or_default() += 1;
     }
     let (&class_key, _) = counts
@@ -1500,8 +1665,10 @@ fn draft_of(
     let head_vas: Vec<u64> = mine.iter().map(|&(_, i)| prepared.heads[i].head).collect();
     let vptr_at: Vec<u64> = mine.iter().map(|&(a, _)| a).collect();
     let seen_head = *head_vas.first().unwrap_or(&class_key);
-    let exact = head_vas.len() as u16 >= class_tables && class_tables > 0;
-    let (place, user, bounded) = locate(start, width, at)?;
+    let (place, user, user_size, bounded) = locate(start, width, at)?;
+    // A stale object is "at least" the class its stale vptr names: a
+    // destructor chain rewrites vptrs (ruling R5).
+    let exact = head_vas.len() as u16 >= class_tables && class_tables > 0 && place != Place::Free;
     let (state, location, proof) = match place {
         Place::Free => ("stale", "heap", "object.heap.free"),
         Place::Busy => ("live", "heap", "object.heap"),
@@ -1527,40 +1694,71 @@ fn draft_of(
         bounded,
         proofs,
         user,
+        user_size,
+        conflict: counts.len() > 1,
+        legal: match place {
+            Place::Busy => user == Some(start),
+            Place::Stack | Place::Global => true,
+            Place::Free | Place::None => false,
+        },
+        capped: false,
         withheld: false,
     })
 }
 
-/// Where `start` is: a heap block, a stack, a module's data. `None` for an
-/// object on a stack below its thread's stack pointer: a frame that has
-/// returned.
-fn locate(start: u64, width: u8, at: &Where<'_>) -> Option<(Place, Option<u64>, bool)> {
+/// Where `start` is: a heap block (with its user start and size), a stack,
+/// a module's data. `None` for an object on a stack below its thread's
+/// stack pointer: a frame that has returned.
+fn locate(
+    start: u64,
+    width: u8,
+    at: &Where<'_>,
+) -> Option<(Place, Option<u64>, Option<u64>, bool)> {
     if let HeapPlace::Block(_, block) = at.heaps.place_at(start) {
         return match block.state {
-            BlockState::Free => Some((Place::Free, block.user_address, false)),
+            BlockState::Free => Some((Place::Free, block.user_address, block.user_size, false)),
             BlockState::Busy => Some((
                 Place::Busy,
                 block.user_address.or(Some(block.address)),
+                block.user_size,
                 false,
             )),
-            BlockState::Internal(_) => Some((Place::None, None, false)),
+            BlockState::Internal(_) => Some((Place::None, None, None, false)),
         };
     }
     match at.stacks.at(width, start) {
-        OnStack::Live(bounded) => return Some((Place::Stack, None, bounded)),
+        OnStack::Live(bounded) => return Some((Place::Stack, None, None, bounded)),
         // Below the stack pointer: a frame that has returned.
         OnStack::Returned => return None,
         OnStack::Off => {}
     }
     if at.data.contains(start) {
-        return Some((Place::Global, None, false));
+        return Some((Place::Global, None, None, false));
     }
-    Some((Place::None, None, false))
+    Some((Place::None, None, None, false))
 }
 
-/// Tags arrays, pools and embedded objects. `true` when
-/// [`MAX_HEADER_WORDS`] stopped the pool test: the drafts of the blocks
-/// past it are withheld.
+/// Who owns each busy block's objects (task K2, rulings R3 and R4). `true`
+/// when [`MAX_HEADER_WORDS`] stopped the pool test: the drafts of the
+/// blocks past it are withheld.
+///
+/// - **An object at the block's user start** owns the block; every other
+///   object inside it is `embedded`.
+/// - **An array from `new[]`**: no object at the user start, and the word
+///   there is a count `N` with the rest of the block `N` elements of one
+///   size (`(user_size − width) / N`, at least a word). Every object at an
+///   element's start is an `array_element`, whether or not every element
+///   was captured; every other object inside is `embedded`.
+/// - **A pool**: objects at one stride past a header longer than a word.
+///   A slot is stale only when a free list walked from a header word goes
+///   through slot starts, each link the slot's first word, ending in null,
+///   with no cycle and no more links than slots: a header word that points
+///   at a slot alone proves nothing (review finding 7). The pool's busy
+///   block does not say a slot is in use.
+/// - **Otherwise** the block is a non-polymorphic container (a structure, a
+///   byte buffer): every object in it is `embedded` and held to the
+///   candidate tier. A copied image is byte for byte a legal member, and
+///   nothing in memory tells them apart.
 fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
     let mut header_words = MAX_HEADER_WORDS;
     let mut capped = false;
@@ -1572,73 +1770,151 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
             by_user.entry((d.width, user)).or_default().push(i);
         }
     }
-    for indexes in by_user.values() {
-        if indexes.len() < 2 {
+    let embed = |d: &mut Draft| {
+        d.location = "embedded";
+        d.state = "embedded";
+        d.legal = false;
+        d.proofs.push("object.embedded");
+    };
+    for (&(width, user), indexes) in &by_user {
+        let size = drafts[indexes[0]].user_size;
+        if indexes.iter().any(|&i| drafts[i].start == user) {
+            for &i in indexes {
+                if drafts[i].start != user {
+                    embed(&mut drafts[i]);
+                }
+            }
             continue;
         }
-        let width = drafts[indexes[0]].width;
-        let Some(user) = drafts[indexes[0]].user else {
+        if let Some(element) = array_element_size(mem, user, size, width, indexes, drafts) {
+            let first = user + u64::from(width);
+            for &i in indexes {
+                let d = &mut drafts[i];
+                if d.start >= first && (d.start - first) % element == 0 {
+                    d.location = "array";
+                    d.state = "array_element";
+                    d.legal = true;
+                    d.proofs.push("object.array");
+                } else {
+                    embed(d);
+                }
+            }
             continue;
-        };
+        }
         let mut starts: Vec<u64> = indexes.iter().map(|&i| drafts[i].start).collect();
         starts.sort_unstable();
         starts.dedup();
-        if starts.len() < 2 {
+        let stride = starts.get(1).map_or(0, |s| s - starts[0]);
+        let uniform =
+            starts.len() >= 2 && stride != 0 && starts.windows(2).all(|w| w[1] - w[0] == stride);
+        let first = starts[0];
+        if uniform && first.saturating_sub(user) > u64::from(width) {
+            let Some(heads) = header_slots(mem, user, first, width, &mut header_words) else {
+                capped = true;
+                for &i in indexes {
+                    drafts[i].withheld = true;
+                }
+                continue;
+            };
+            let end = size.map(|s| user.saturating_add(s));
+            let free = free_slots(mem, &heads, first, stride, end, width);
+            for &i in indexes {
+                let d = &mut drafts[i];
+                d.location = "pool";
+                d.legal = false;
+                d.proofs.push("object.pool");
+                let in_free = free
+                    .range(..=d.start)
+                    .next_back()
+                    .is_some_and(|&slot| d.start < slot + stride);
+                if in_free {
+                    d.state = "stale";
+                    d.exactness = "at_least";
+                    d.proofs.retain(|p| *p != "object.heap");
+                    d.proofs.push("object.heap.free");
+                }
+            }
             continue;
         }
-        let stride = starts[1] - starts[0];
-        let uniform = stride != 0 && starts.windows(2).all(|w| w[1] - w[0] == stride);
-        if uniform {
-            let first = starts[0];
-            let header = first.saturating_sub(user);
-            let count = mem.word(user, width).unwrap_or(0);
-            if header == u64::from(width) && count == starts.len() as u64 {
-                for &i in indexes {
-                    drafts[i].location = "array";
-                    drafts[i].state = "array_element";
-                    drafts[i].proofs.push("object.array");
-                }
-                continue;
-            }
-            if header > u64::from(width) {
-                let Some(free) = header_slots(mem, user, first, width, &mut header_words) else {
-                    capped = true;
-                    for &i in indexes {
-                        drafts[i].withheld = true;
-                    }
-                    continue;
-                };
-                for &i in indexes {
-                    drafts[i].location = "pool";
-                    drafts[i].proofs.push("object.pool");
-                    if free.contains(&drafts[i].start) {
-                        drafts[i].state = "stale";
-                        drafts[i].exactness = "at_least";
-                        drafts[i].proofs.retain(|p| *p != "object.heap");
-                        drafts[i].proofs.push("object.heap.free");
-                    }
-                }
-                continue;
-            }
-        }
-        // Several objects in one block, not an array and not a pool: the
-        // one at the block's start contains the others.
-        let owner_start = indexes
-            .iter()
-            .copied()
-            .find(|&i| drafts[i].start == user)
-            .map(|i| drafts[i].start)
-            .or_else(|| indexes.iter().map(|&i| drafts[i].start).min());
         for &i in indexes {
-            if Some(drafts[i].start) == owner_start {
-                continue;
-            }
-            drafts[i].location = "embedded";
-            drafts[i].state = "embedded";
-            drafts[i].proofs.push("object.embedded");
+            embed(&mut drafts[i]);
+            drafts[i].capped = true;
         }
     }
     capped
+}
+
+/// The element size of the `new[]` array whose count cookie is the word at
+/// `user`, when the block's objects are one class at element starts.
+fn array_element_size(
+    mem: &Mem<'_>,
+    user: u64,
+    size: Option<u64>,
+    width: u8,
+    indexes: &[usize],
+    drafts: &[Draft],
+) -> Option<u64> {
+    let w = u64::from(width);
+    let count = mem.word(user, width)?;
+    let body = size?.checked_sub(w)?;
+    if count == 0 || body % count != 0 {
+        return None;
+    }
+    let element = body / count;
+    if element < w {
+        return None;
+    }
+    let first = user + w;
+    let at_elements: Vec<&Draft> = indexes
+        .iter()
+        .map(|&i| &drafts[i])
+        .filter(|d| d.start >= first && (d.start - first) % element == 0)
+        .collect();
+    let class = at_elements.first()?.class_key;
+    at_elements
+        .iter()
+        .all(|d| d.class_key == class)
+        .then_some(element)
+}
+
+/// The pool slots a free list walked from `heads` (header words) proves
+/// free: each link a slot's start `first + k·stride` below `end`, read as
+/// the slot's first word, the list ending in null, with no cycle and no
+/// more links than slots. A list that leaves the slots, cycles or cannot
+/// be read proves nothing.
+fn free_slots(
+    mem: &Mem<'_>,
+    heads: &BTreeSet<u64>,
+    first: u64,
+    stride: u64,
+    end: Option<u64>,
+    width: u8,
+) -> BTreeSet<u64> {
+    let slots = match end {
+        Some(end) => end.saturating_sub(first) / stride,
+        None => return BTreeSet::new(),
+    };
+    let is_slot = |p: u64| p >= first && (p - first) % stride == 0 && (p - first) / stride < slots;
+    let mut free = BTreeSet::new();
+    for &head in heads {
+        let mut walked = BTreeSet::new();
+        let mut at = head;
+        let proven = loop {
+            if !is_slot(at) || walked.contains(&at) || walked.len() as u64 >= slots {
+                break false;
+            }
+            walked.insert(at);
+            match mem.word(at, width) {
+                Some(0) => break true,
+                Some(next) => at = next,
+                None => break false,
+            }
+        };
+        if proven {
+            free.extend(walked);
+        }
+    }
+    free
 }
 
 /// The words at or above `first` in `[user, first)`, read a word at a time
@@ -1725,38 +2001,67 @@ fn suppress_decoy(d: &Draft, strong_tail: &HashMap<(u8, u64), bool>, mem: &Mem<'
     !tail_nonzero(mem, d.start, d.width)
 }
 
-fn tier_of(proofs: &[&str], hits: usize, state: &str) -> &'static str {
+/// An object's tier (task K2, rulings R6 and R7).
+///
+/// - **Proven**: the class named exactly (all its tables found at their
+///   offsets), two or more of its vptrs (after the hits are deduplicated by
+///   address and head), no other class's vptr at the same start, a legal
+///   start (a busy block's user start or an array element's start; any
+///   start of a bounded stack or a module's data), every vptr inside the
+///   block's user bytes, and no lifecycle said or left unknown.
+/// - **Observed**: two independent proofs among the context (`object.heap`,
+///   `.stack`, `.global`, `.heap.free`), MI consistency, the container
+///   (`object.array`, `.pool`, `.embedded`) and a lifecycle verdict. A
+///   reach proof is information, not a proof of the object (the measured
+///   ablation: it added no precision), and neither is a lifecycle left
+///   unknown or an unbounded stack. A pool slot's busy block says the pool
+///   is in use, not the slot, so `object.heap` does not count there.
+/// - **Candidate**: the rest, and always an object inside a non-polymorphic
+///   container (ruling R4: a copied image is byte for byte a member) or on
+///   a stack whose pointer the dump does not hold.
+fn tier_of(d: &Draft, proofs: &[&str], state: &str, exactness: &str) -> &'static str {
+    if d.capped || (d.place == Place::Stack && !d.bounded) {
+        return "candidate";
+    }
     let lifecycle = proofs.iter().any(|p| p.starts_with("object.lifecycle"));
-    let unbounded = proofs.contains(&"object.stack.unbounded");
-    let mi = proofs.contains(&"object.mi");
-    let context = proofs.iter().any(|p| {
-        matches!(
-            *p,
-            "object.heap"
-                | "object.stack"
-                | "object.global"
-                | "object.array"
-                | "object.pool"
-                | "object.embedded"
-        )
-    });
-    if mi
-        && hits >= 2
-        && context
+    let inside = match d.place {
+        Place::Busy => match (d.user, d.user_size) {
+            (Some(user), Some(size)) => d
+                .vptr_at
+                .iter()
+                .all(|&a| a >= user && a.saturating_add(u64::from(d.width)) <= user.saturating_add(size)),
+            _ => false,
+        },
+        Place::Stack | Place::Global => true,
+        Place::Free | Place::None => false,
+    };
+    if d.head_vas.len() >= 2
+        && exactness == "exact"
+        && !d.conflict
+        && d.legal
+        && inside
         && !lifecycle
-        && !unbounded
-        && matches!(state, "live" | "embedded" | "array_element")
+        && matches!(state, "live" | "array_element")
     {
         return "proven";
     }
-    if unbounded {
-        return "candidate";
-    }
-    if proofs.len() >= 2 {
-        "observed"
-    } else {
-        "candidate"
-    }
+    let counted = proofs
+        .iter()
+        .filter(|p| match **p {
+            "object.heap" => d.location != "pool",
+            "object.stack"
+            | "object.global"
+            | "object.heap.free"
+            | "object.mi"
+            | "object.array"
+            | "object.pool"
+            | "object.embedded"
+            | "object.lifecycle.ctor"
+            | "object.lifecycle.dtor" => true,
+            _ => false,
+        })
+        .count();
+    if counted >= 2 { "observed" } else { "candidate" }
 }
 
 fn object_start(addr: u64, head: &VftableHead, mem: &Mem<'_>) -> u64 {

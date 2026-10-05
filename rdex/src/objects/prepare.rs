@@ -6,7 +6,7 @@
 //! so a dump that did not capture a module's pages is answered from the
 //! module's file when the caller hands [`crate::MinidumpLoader::memory_with_disk_images`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use remu64::memory::MemoryTrait;
@@ -131,8 +131,16 @@ pub(crate) fn prepare_under(
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Prepared, Cancelled> {
     let mut heads = Vec::new();
+    let mut chain_heads: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for image in images {
         heads.extend(heads_of(image.types));
+        for (class, chain) in chains_of(image.types) {
+            chain_heads.entry(class).or_default().extend(chain);
+        }
+    }
+    for chain in chain_heads.values_mut() {
+        chain.sort_unstable();
+        chain.dedup();
     }
     heads.sort_by_key(|h| (h.head, h.width));
     heads.dedup_by_key(|h| (h.head, h.width));
@@ -150,18 +158,63 @@ pub(crate) fn prepare_under(
     functions.dedup_by_key(|f| f.start);
     let mut budget = Budget::new(MAX_FLOW_STEPS);
     let mut refusals = Vec::new();
-    let destructors = destructors(&heads, &spans, code, checkpoint, &mut budget, &mut refusals)?;
     let mut prepared = Prepared {
         heads,
-        stores: Vec::new(),
         spans,
         functions,
-        destructors,
-        refusals: Vec::new(),
+        chain_heads,
+        ..Prepared::default()
     };
-    prepared.stores = find_stores(&prepared, code, checkpoint, &mut budget, &mut refusals)?;
+    prepared.stores = find_stores(&prepared, code, checkpoint, &mut refusals)?;
+    let walked = destructors(&prepared, code, checkpoint, &mut budget, &mut refusals)?;
+    prepared.destructors = walked.of.keys().copied().collect();
+    prepared.destructor_classes = walked.of;
+    prepared.deleting = walked.deleting;
+    mark_destructor_stores(&mut prepared, code, checkpoint, &mut budget, &mut refusals)?;
     prepared.refusals = refusals;
     Ok(prepared)
+}
+
+/// Each class of `info` with a vftable, by its key (as [`heads_of`] names
+/// it), with its chain: its own heads and those of every class the RTTI
+/// hierarchy lists as its base, transitively.
+fn chains_of(info: &TypeInfo) -> Vec<(u64, Vec<u64>)> {
+    let mut by_class: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, vt) in info.vtables.iter().enumerate() {
+        if !matches!(vt.kind, VTableKind::Complete) {
+            continue;
+        }
+        let Some(class) = vt.class else { continue };
+        by_class.entry(class.0).or_default().push(i);
+    }
+    let heads = |class: u32| -> Vec<u64> {
+        by_class
+            .get(&class)
+            .map(|v| v.iter().map(|&i| info.vtables[i].va).collect())
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for (&class, indexes) in &by_class {
+        let Some(first) = indexes
+            .iter()
+            .copied()
+            .min_by_key(|&i| (info.vtables[i].subobject_offset, info.vtables[i].va))
+        else {
+            continue;
+        };
+        let mut chain = heads(class);
+        for base in info
+            .hierarchy
+            .try_all_bases(crate::rtti::ClassId(class))
+            .unwrap_or(&[])
+        {
+            chain.extend(heads(base.base.0));
+        }
+        chain.sort_unstable();
+        chain.dedup();
+        out.push((info.vtables[first].va, chain));
+    }
+    out
 }
 
 /// The heads [`prepare`] would take from `info` alone.
@@ -290,10 +343,26 @@ impl Prepared {
     }
 
     /// Whether `function` (a start [`function_of`](Self::function_of)
-    /// answers) is a destructor: reached from a vftable's first slot.
+    /// answers) is a destructor of some class: reached by the walk from a
+    /// deleting destructor.
     #[must_use]
     pub fn is_destructor(&self, function: u64) -> bool {
         self.destructors.binary_search(&function).is_ok()
+    }
+
+    /// Whether `function` destroys an object that holds `head`: some class
+    /// whose walk reached `function` has `head` in its chain (task K2,
+    /// ruling R2). A constructor a destructor calls for another object is
+    /// in no walk of that object's classes.
+    #[must_use]
+    pub fn destructor_for(&self, function: u64, head: u64) -> bool {
+        self.destructor_classes.get(&function).is_some_and(|classes| {
+            classes.iter().any(|c| {
+                self.chain_heads
+                    .get(c)
+                    .is_some_and(|chain| chain.binary_search(&head).is_ok())
+            })
+        })
     }
 }
 
@@ -341,66 +410,201 @@ impl<'a> CodeSpans<'a> {
     }
 }
 
-/// Every function reached from a vftable's first slot within
-/// [`DESTRUCTOR_DEPTH`] direct calls, past `jmp` thunks, in an executable
-/// section of the modules: the destructors. Sorted.
+/// What the destructor walk found.
+pub(super) struct Walked {
+    /// Each destructor → the classes (by key) whose walk reached it.
+    pub(super) of: BTreeMap<u64, Vec<u64>>,
+    /// The first slots proven to be deleting destructors, past thunks.
+    pub(super) deleting: Vec<u64>,
+}
+
+/// The destructors, class by class (task K2, ruling R2).
 ///
-/// The walk visits at most [`MAX_DESTRUCTOR_FUNCTIONS`] functions and
-/// decodes within `budget`; past either it stops, and a `PE0194` in
-/// `refusals` says the list is short. The frontier is a stack whose
-/// popped entry pushes at most one target per call in its first
-/// [`DESTRUCTOR_BYTES`], and nothing past [`DESTRUCTOR_DEPTH`]: it holds
-/// the first slots and at most that many calls per level.
+/// A walk is seeded only from a vftable's first slot (past `jmp` thunks)
+/// whose code has the deleting destructor's shape
+/// ([`dataflow::facts_of`](super::dataflow::facts_of)): a slot 0 that is an
+/// ordinary virtual function seeds nothing. From class `C`'s seeds it
+/// follows direct calls within [`DESTRUCTOR_DEPTH`], and admits only a
+/// function that stores a head of `C` or of one of `C`'s bases (its chain,
+/// [`Prepared::chain_heads`]): a constructor a destructor calls for another
+/// object (a local it builds) stores another class's heads and is not
+/// admitted. The walk is breadth first, so each function is reached at its
+/// least depth whatever the order of the calls.
+///
+/// It visits at most [`MAX_DESTRUCTOR_FUNCTIONS`] (class, function) pairs
+/// and decodes within `budget`; past either it stops, and a `PE0194` in
+/// `refusals` says the list is short.
 fn destructors(
-    heads: &[VftableHead],
-    spans: &[ImageSpan],
+    prepared: &Prepared,
     code: &dyn MemoryTrait,
     checkpoint: &Checkpoint<'_>,
     budget: &mut Budget,
     refusals: &mut Vec<Refusal>,
-) -> Result<Vec<u64>, Cancelled> {
-    let sections = CodeSpans::new(spans);
+) -> Result<Walked, Cancelled> {
+    let sections = CodeSpans::new(&prepared.spans);
     let executable = |a: u64| sections.index_of(a).is_some();
-    let mut seen = BTreeSet::new();
-    let mut frontier: Vec<(u64, u8, usize)> = heads
+    // Heads stored by each measured function, by its owner.
+    let mut measured: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for st in &prepared.stores {
+        if let Some(span) = sections.of(st.at)
+            && prepared
+                .span_in(span, st.at)
+                .is_some_and(|f| f.end.is_some())
+            && let Some(f) = prepared.function_in(span, st.at)
+        {
+            measured.entry(f).or_default().push(st.head);
+        }
+    }
+    let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
+    // Seeds, by class.
+    let mut seeds: BTreeMap<u64, (u8, Vec<u64>)> = BTreeMap::new();
+    let mut slots: Vec<(u64, u8, u64)> = prepared
+        .heads
         .iter()
         .filter(|h| h.slot0 != 0)
-        .map(|h| (h.slot0, h.width, 0))
+        .map(|h| (h.slot0, h.width, h.class_key))
         .collect();
-    frontier.sort_unstable();
-    frontier.dedup();
+    slots.sort_unstable();
+    slots.dedup();
+    let mut deleting_of: BTreeMap<(u64, u8), bool> = BTreeMap::new();
     let mut stride = checkpoint.stride(256);
     let mut capped = None;
-    while let Some((at, width, depth)) = frontier.pop() {
+    for &(slot0, width, class) in &slots {
         if stride.tick() {
             return Err(Cancelled);
-        }
-        if seen.len() >= MAX_DESTRUCTOR_FUNCTIONS {
-            capped = Some(format!(
-                "the destructor walk stopped at {MAX_DESTRUCTOR_FUNCTIONS} functions"
-            ));
-            break;
         }
         if !budget.take(THUNK_HOPS as u64) {
             capped = Some(flow_steps_message("preparation"));
             break;
         }
-        let entry = through_thunks(at, width, code);
-        if !executable(entry) || !seen.insert(entry) {
+        let entry = through_thunks(slot0, width, code);
+        if !executable(entry) {
             continue;
         }
-        if depth >= DESTRUCTOR_DEPTH {
-            continue;
-        }
-        let Some(targets) = direct_calls(entry, width, code, budget) else {
-            capped = Some(flow_steps_message("preparation"));
-            break;
+        let deleting = match deleting_of.get(&(entry, width)) {
+            Some(&d) => d,
+            None => {
+                let Some(facts) = super::dataflow::facts_of(entry, width, code, prepared, budget)
+                else {
+                    capped = Some(flow_steps_message("preparation"));
+                    break;
+                };
+                deleting_of.insert((entry, width), facts.deleting);
+                facts.deleting
+            }
         };
-        for target in targets {
-            if executable(target) {
-                frontier.push((target, width, depth + 1));
+        if deleting {
+            let e = seeds.entry(class).or_insert((width, Vec::new()));
+            e.1.push(entry);
+        }
+    }
+    let deleting: Vec<u64> = deleting_of
+        .iter()
+        .filter(|&(_, &d)| d)
+        .map(|(&(a, _), _)| a)
+        .collect();
+    let mut of: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut calls: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut stored: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut pairs = 0usize;
+    'classes: for (&class, (width, entries)) in &seeds {
+        if capped.is_some() {
+            break;
+        }
+        let width = *width;
+        let chain: &[u64] = prepared
+            .chain_heads
+            .get(&class)
+            .map_or(&[], Vec::as_slice);
+        let mut depth: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &e in entries {
+            if depth.insert(e, 0).is_none() {
+                queue.push_back(e);
             }
         }
+        while let Some(f) = queue.pop_front() {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            pairs += 1;
+            if pairs > MAX_DESTRUCTOR_FUNCTIONS {
+                capped = Some(format!(
+                    "the destructor walk stopped at {MAX_DESTRUCTOR_FUNCTIONS} (class, function) pairs"
+                ));
+                break 'classes;
+            }
+            let d = depth[&f];
+            if d >= DESTRUCTOR_DEPTH {
+                continue;
+            }
+            let targets = if let Some(t) = calls.get(&f) {
+                t.clone()
+            } else {
+                let Some(t) = direct_calls(f, width, code, budget) else {
+                    capped = Some(flow_steps_message("preparation"));
+                    break 'classes;
+                };
+                let mut entries = Vec::new();
+                for target in t {
+                    if !budget.take(THUNK_HOPS as u64) {
+                        capped = Some(flow_steps_message("preparation"));
+                        break 'classes;
+                    }
+                    let e = through_thunks(target, width, code);
+                    if executable(e) {
+                        entries.push(e);
+                    }
+                }
+                entries.sort_unstable();
+                entries.dedup();
+                calls.insert(f, entries.clone());
+                entries
+            };
+            for e in targets {
+                if depth.contains_key(&e) {
+                    // Breadth first: an entry already reached was reached
+                    // at a depth no greater than this one.
+                    continue;
+                }
+                let heads = if let Some(h) = stored.get(&e) {
+                    h.clone()
+                } else {
+                    let h = if let Some(h) = measured.get(&e) {
+                        h.clone()
+                    } else if sections
+                        .of(e)
+                        .and_then(|span| prepared.span_in(span, e))
+                        .is_some_and(|s| s.start == e && s.end.is_some())
+                    {
+                        // A measured function with no store.
+                        Vec::new()
+                    } else {
+                        let Some(flow) = flow_from(e, width, code, prepared, budget) else {
+                            capped = Some(flow_steps_message("preparation"));
+                            break 'classes;
+                        };
+                        heads_in_flow(&flow, &prepared.stores)
+                    };
+                    stored.insert(e, h.clone());
+                    h
+                };
+                let admitted = heads
+                    .iter()
+                    .any(|h| chain.binary_search(h).is_ok() && width_of.get(h) == Some(&width));
+                if admitted {
+                    depth.insert(e, d + 1);
+                    queue.push_back(e);
+                }
+            }
+        }
+        for f in depth.into_keys() {
+            of.entry(f).or_default().push(class);
+        }
+    }
+    for classes in of.values_mut() {
+        classes.sort_unstable();
+        classes.dedup();
     }
     if let Some(message) = capped {
         refusals.push(refused(
@@ -409,7 +613,24 @@ fn destructors(
             format!("{message}: the destructors past it are not known, so no construction or destruction is judged"),
         ));
     }
-    Ok(seen.into_iter().collect())
+    Ok(Walked { of, deleting })
+}
+
+/// The heads of the stores `flow` reaches.
+pub(super) fn heads_in_flow(flow: &Flow, stores: &[VptrStore]) -> Vec<u64> {
+    let mut heads = Vec::new();
+    for at in flow.instructions() {
+        let first = stores.partition_point(|st| st.at < at);
+        heads.extend(
+            stores[first..]
+                .iter()
+                .take_while(|st| st.at == at)
+                .map(|st| st.head),
+        );
+    }
+    heads.sort_unstable();
+    heads.dedup();
+    heads
 }
 
 /// What a refusal says when a phase's [`MAX_FLOW_STEPS`] ran out.
@@ -678,14 +899,12 @@ fn sections(base: u64, size: u64, code: &dyn MemoryTrait) -> Vec<ImageSpan> {
 /// x86 `mov r32, head` and `mov dword [r32(+disp8)], head`.
 ///
 /// At most [`MAX_VPTR_STORES`] matches are kept; past them the scan stops
-/// and a `PE0194` in `refusals` says so. Each store's
-/// [`VptrStore::destructor`] is decided within `budget`; past it the rest
-/// read `false`, and a `PE0194` says that too.
+/// and a `PE0194` in `refusals` says so. [`mark_destructor_stores`] then
+/// decides each [`VptrStore::destructor`].
 fn find_stores(
     prepared: &Prepared,
     code: &dyn MemoryTrait,
     checkpoint: &Checkpoint<'_>,
-    budget: &mut Budget,
     refusals: &mut Vec<Refusal>,
 ) -> Result<Vec<VptrStore>, Cancelled> {
     let mut by_width: BTreeMap<u8, BTreeMap<u64, usize>> = BTreeMap::new();
@@ -804,20 +1023,41 @@ fn find_stores(
     }
     stores.sort_by_key(|s| (s.at, s.head));
     stores.dedup_by_key(|s| (s.at, s.head));
+    Ok(stores)
+}
+
+/// Each store's [`VptrStore::destructor`], within `budget`: past it the
+/// rest read `false`, and a `PE0194` in `refusals` says so.
+fn mark_destructor_stores(
+    prepared: &mut Prepared,
+    code: &dyn MemoryTrait,
+    checkpoint: &Checkpoint<'_>,
+    budget: &mut Budget,
+    refusals: &mut Vec<Refusal>,
+) -> Result<(), Cancelled> {
     let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
     let mut flows = BTreeMap::new();
-    let sections = CodeSpans::new(&prepared.spans);
     let mut stride = checkpoint.stride(256);
     let mut undecided = 0u64;
-    for store in &mut stores {
-        if stride.tick() {
-            return Err(Cancelled);
+    let mut marks = Vec::with_capacity(prepared.stores.len());
+    {
+        let sections = CodeSpans::new(&prepared.spans);
+        for store in &prepared.stores {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            let width = width_of.get(&store.head).copied().unwrap_or(8);
+            match prepared.store_in_destructor(store.at, width, code, &sections, &mut flows, budget) {
+                Some(destructor) => marks.push(destructor),
+                None => {
+                    undecided += 1;
+                    marks.push(false);
+                }
+            }
         }
-        let width = width_of.get(&store.head).copied().unwrap_or(8);
-        match prepared.store_in_destructor(store.at, width, code, &sections, &mut flows, budget) {
-            Some(destructor) => store.destructor = destructor,
-            None => undecided += 1,
-        }
+    }
+    for (store, destructor) in prepared.stores.iter_mut().zip(marks) {
+        store.destructor = destructor;
     }
     if undecided > 0 {
         refusals.push(refused(
@@ -829,7 +1069,7 @@ fn find_stores(
             ),
         ));
     }
-    Ok(stores)
+    Ok(())
 }
 
 /// A function map's functions as the census's spans: each function's
@@ -886,57 +1126,156 @@ mod tests {
         (to.wrapping_sub(from_end) as u32).to_le_bytes()
     }
 
-    /// slot0 is an incremental-linking `jmp` to the scalar deleting
-    /// destructor, which calls the class's destructor, which calls its
-    /// base's: all three are destructors, the thunk is not a function of
-    /// its own, and a function only the constructor calls is not one.
-    #[test]
-    fn the_destructor_walk_follows_thunks_and_direct_calls() {
+    /// The walk's code: an incremental-linking thunk to a scalar deleting
+    /// destructor (`mov edi, edx; call dtor; test dil, 1; je; call delete`),
+    /// the class's destructor (stores its head, calls its base's and a
+    /// local's constructor), the base's destructor (stores the base's head),
+    /// the local's constructor (stores another class's head), and an
+    /// ordinary virtual function.
+    struct WalkCode {
+        memory: OwnedMemory,
+        prepared: Prepared,
+        thunk: u64,
+        deleting: u64,
+        dtor: u64,
+        base_dtor: u64,
+        local_ctor: u64,
+        plain: u64,
+        vt: u64,
+    }
+
+    fn walk_code() -> WalkCode {
         let thunk = TEXT;
         let deleting = TEXT + 0x10;
         let dtor = TEXT + 0x40;
         let base_dtor = TEXT + 0x80;
-        let ctor = TEXT + 0xc0;
-        let unrelated = TEXT + 0x100;
+        let local_ctor = TEXT + 0xc0;
+        let delete = TEXT + 0x100;
+        let plain = TEXT + 0x140;
+        let (vt, base_vt, local_vt) = (TEXT + 0x800, TEXT + 0x900, TEXT + 0xa00);
         let mut b = vec![0xccu8; 0x200];
-        b[0] = 0xe9;
-        b[1..5].copy_from_slice(&rel32(thunk + 5, deleting));
-        let o = (deleting - TEXT) as usize;
-        b[o] = 0xe8;
-        b[o + 1..o + 5].copy_from_slice(&rel32(deleting + 5, dtor));
-        b[o + 5] = 0xc3;
-        let o = (dtor - TEXT) as usize;
-        b[o] = 0xe8;
-        b[o + 1..o + 5].copy_from_slice(&rel32(dtor + 5, base_dtor));
-        b[o + 5] = 0xc3;
-        b[(base_dtor - TEXT) as usize] = 0xc3;
-        let o = (ctor - TEXT) as usize;
-        b[o] = 0xe8;
-        b[o + 1..o + 5].copy_from_slice(&rel32(ctor + 5, unrelated));
-        b[o + 5] = 0xc3;
-        b[(unrelated - TEXT) as usize] = 0xc3;
+        let mut put = |at: u64, bytes: &[u8]| {
+            let o = (at - TEXT) as usize;
+            b[o..o + bytes.len()].copy_from_slice(bytes);
+        };
+        let lea_store = |at: u64, head: u64| -> Vec<u8> {
+            // lea rax, [rip+head]; mov [rcx], rax
+            let mut v = vec![0x48, 0x8d, 0x05];
+            v.extend(rel32(at + 7, head));
+            v.extend([0x48, 0x89, 0x01]);
+            v
+        };
+        let call = |at: u64, to: u64| -> Vec<u8> {
+            let mut v = vec![0xe8];
+            v.extend(rel32(at + 5, to));
+            v
+        };
+        let mut jmp = vec![0xe9];
+        jmp.extend(rel32(thunk + 5, deleting));
+        put(thunk, &jmp);
+        // mov edi, edx; call dtor; test dil, 1; je +5; call delete; ret
+        put(deleting, &[0x89, 0xd7]);
+        put(deleting + 2, &call(deleting + 2, dtor));
+        put(deleting + 7, &[0x40, 0xf6, 0xc7, 0x01, 0x74, 0x05]);
+        put(deleting + 13, &call(deleting + 13, delete));
+        put(deleting + 18, &[0xc3]);
+        // dtor: store vt; call local_ctor; call base_dtor; ret
+        put(dtor, &lea_store(dtor, vt));
+        put(dtor + 10, &call(dtor + 10, local_ctor));
+        put(dtor + 15, &call(dtor + 15, base_dtor));
+        put(dtor + 20, &[0xc3]);
+        put(base_dtor, &lea_store(base_dtor, base_vt));
+        put(base_dtor + 10, &[0xc3]);
+        put(local_ctor, &lea_store(local_ctor, local_vt));
+        put(local_ctor + 10, &[0xc3]);
+        put(delete, &[0xc3]);
+        // An ordinary virtual function: it calls the destructor, but tests
+        // no flags.
+        put(plain, &call(plain, dtor));
+        put(plain + 5, &[0xc3]);
         let memory = text(&b);
-        let mut h = VftableHead::primary(0x10_0000, 8);
+        let mut h = VftableHead::primary(vt, 8);
         h.slot0 = thunk;
-        let spans = [ImageSpan {
-            start: TEXT,
-            end: TEXT + 0x200,
-            executable: true,
-            writable: false,
-        }];
+        let mut base = VftableHead::primary(base_vt, 8);
+        base.slot0 = plain;
+        let local = VftableHead::primary(local_vt, 8);
+        let mut prepared = Prepared {
+            heads: vec![h, base, local],
+            spans: vec![ImageSpan {
+                start: TEXT,
+                end: TEXT + 0x200,
+                executable: true,
+                writable: false,
+            }],
+            chain_heads: BTreeMap::from([
+                (vt, vec![vt, base_vt]),
+                (base_vt, vec![base_vt]),
+                (local_vt, vec![local_vt]),
+            ]),
+            ..Prepared::default()
+        };
+        let mut refusals = Vec::new();
+        prepared.stores =
+            find_stores(&prepared, &memory, &Checkpoint::never(), &mut refusals).unwrap();
+        assert_eq!(prepared.stores.len(), 3);
+        WalkCode {
+            memory,
+            prepared,
+            thunk,
+            deleting,
+            dtor,
+            base_dtor,
+            local_ctor,
+            plain,
+            vt,
+        }
+    }
+
+    fn walk(w: &WalkCode) -> Walked {
         let mut budget = Budget::new(MAX_FLOW_STEPS);
         let mut refusals = Vec::new();
-        let found = destructors(
-            &[h],
-            &spans,
-            &memory,
+        let walked = destructors(
+            &w.prepared,
+            &w.memory,
             &Checkpoint::never(),
             &mut budget,
             &mut refusals,
         )
         .unwrap();
-        assert_eq!(found, vec![deleting, dtor, base_dtor]);
         assert!(refusals.is_empty(), "{refusals:?}");
+        walked
+    }
+
+    /// Ruling R2: the walk is seeded from a first slot proven a deleting
+    /// destructor (past its thunk), follows direct calls, and admits only
+    /// functions that store a head of the class's chain: the class's and
+    /// its base's destructors are destructors of the class; the constructor
+    /// of a local the destructor builds is not (review finding 3), nor is
+    /// `operator delete`, which stores nothing.
+    #[test]
+    fn the_destructor_walk_follows_thunks_and_admits_the_chain_only() {
+        let w = walk_code();
+        let walked = walk(&w);
+        assert_eq!(walked.deleting, vec![w.deleting]);
+        assert_eq!(
+            walked.of.keys().copied().collect::<Vec<_>>(),
+            vec![w.deleting, w.dtor, w.base_dtor]
+        );
+        assert!(walked.of.values().all(|c| c == &vec![w.vt]));
+        assert!(!walked.of.contains_key(&w.local_ctor));
+        assert!(!walked.of.contains_key(&w.thunk));
+    }
+
+    /// Ruling R2: a first slot that is an ordinary virtual function (no
+    /// test of the flags argument) seeds nothing, though it calls the
+    /// destructor.
+    #[test]
+    fn a_first_slot_that_is_not_a_deleting_destructor_seeds_nothing() {
+        let mut w = walk_code();
+        w.prepared.heads[0].slot0 = w.plain;
+        let walked = walk(&w);
+        assert!(walked.deleting.is_empty());
+        assert!(walked.of.is_empty(), "{:?}", walked.of);
     }
 
     #[test]
@@ -1025,14 +1364,18 @@ mod tests {
         let steps = 1u64 << 16;
         let mut budget = Budget::new(steps);
         let mut refusals = Vec::new();
-        let stores = find_stores(
-            &prepared,
+        let mut prepared = prepared;
+        prepared.stores =
+            find_stores(&prepared, &memory, &Checkpoint::never(), &mut refusals).unwrap();
+        mark_destructor_stores(
+            &mut prepared,
             &memory,
             &Checkpoint::never(),
             &mut budget,
             &mut refusals,
         )
         .unwrap();
+        let stores = &prepared.stores;
         assert_eq!(stores.len(), MAX_VPTR_STORES);
         let subjects: Vec<_> = refusals
             .iter()
