@@ -2311,6 +2311,11 @@ fn header_sweep(
     Ok(found)
 }
 
+mod module_set;
+pub use module_set::{
+    HeaderLayout, ModuleBytes, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet, SetModule,
+};
+
 #[cfg(test)]
 mod outcome_tests;
 

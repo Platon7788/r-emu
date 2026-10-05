@@ -1474,6 +1474,17 @@ pub const MAX_LFH_KEY_CANDIDATES: u64 = 1 << 16;
 /// Enforced by `dump_heap/discover.rs`.
 pub const MAX_HEAP_IMAGE_SECTIONS: u64 = 96;
 
+/// The most bytes of an `IMAGE_EXPORT_DIRECTORY.Name` string read when the
+/// module set asks an unnamed image what it calls itself: 256. A DLL name is a
+/// file name — `MAX_PATH` is 260 and the longest in `System32` on this host is
+/// under 50 — and the string is read out of guest memory, where an image built
+/// to exhaust the reader can declare a `Name` RVA pointing at a megabyte with no
+/// NUL. A string this reader does not finish inside the cap is no name, and the
+/// image is reported by address with a `PE0220` (task MODSRC).
+///
+/// Enforced by `minidump_modules/module_set.rs`.
+pub const MAX_EXPORT_NAME: usize = 256;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1692,6 +1703,8 @@ mod tests {
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",
             "MAX_ECHO",
+            // Task MODSRC (the authoritative module set).
+            "MAX_EXPORT_NAME",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

@@ -167,6 +167,13 @@
 //! | `PE0178` | `teb-no-such-world` | Refused | [`TebRefusal::NoSuchWorld`](crate::teb_worlds::TebRefusal) — the dump's TEBs show the process has no world of that width (task PEB-TEB64 fix round 1) |
 //! | `PE0179` | `teb-listed-widths-disagree` | Refused | [`TebRefusal::ListedWidthsDisagree`](crate::teb_worlds::TebRefusal) — the thread list holds proven TEBs of both widths, so an uncaptured one's width is not decided (task PEB-TEB64 fix round 1) |
 //! | `PE0180` | `teb-unverified` | Note | a TEB used at [`TebProof::Unverified`](crate::teb_worlds::TebProof) — the thread list's address taken by the standard writers' convention because no listed TEB of any thread is captured — recorded at every use ([`ProvenTeb::unverified_note`](crate::teb_worlds::ProvenTeb::unverified_note)) (task PEB-TEB64 fix round 1) |
+//! | `PE0220` | `module-set-unnamed` | Degraded | an image of [`ModuleSet`](crate::minidump_modules::ModuleSet) that no source names — the module list does not hold it, no `Ldr` entry was read for it, its export directory names no DLL and its debug directory carries no PDB path; reported by address, never as named (task MODSRC) |
+//! | `PE0221` | `module-set-loader-lists-unreadable` | Degraded | `PEB.Ldr` could not be read, so no image is in the set by its loader entry and no name in it comes from `FullDllName` or `BaseDllName` (task MODSRC) |
+//! | `PE0222` | `module-set-no-memory-info` | Degraded | the dump carries no usable `MemoryInfoListStream`, so no image is in the set by its `MEM_IMAGE` region and a swept header's region type is not known (task MODSRC) |
+//! | `PE0223` | `module-set-without-bytes` | Degraded | images of the set the dump holds no byte of, counted in one entry: nothing is read out of them, so an analysis over them is empty rather than negative (task MODSRC) |
+//! | `PE0224` | `module-set-duplicate-base` | Note | two images of the set at one base — the shape a WoW64 dump read as the x86-64 process it describes has, where the process image is listed twice (task MODSRC) |
+//! | `PE0225` | `module-set-not-a-mapped-image` | Note | a page-aligned `MZ`/`PE` header no source covers that is **not** a module of the process: the memory manager maps no image there, or its bytes lie in file layout (task MODSRC) |
+//! | `PE0226` | `module-set-layout-undecided` | Degraded | a page-aligned `MZ`/`PE` header no source covers whose [`HeaderLayout`](crate::minidump_modules::HeaderLayout) is undecided on a dump with no memory-info list to ask — whether it is a module is not known (task MODSRC) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -845,6 +852,29 @@ pub const TEB_LISTED_WIDTHS_DISAGREE: &str = "PE0179";
 /// `PE0180`. A note, not a refusal: a TEB used at its lowest tier.
 pub const TEB_UNVERIFIED: &str = "PE0180";
 
+// Task MODSRC's block, `PE0220`..`PE0226` — the authoritative module set
+// (`minidump_modules::module_set`). It starts at `PE0220` rather than at the
+// next free number because wave B's `PE0190`..`PE0194` and `PE0200`..`PE0212`
+// were issued in parallel on another branch: codes are never renumbered, so
+// each strand takes a block of its own.
+
+/// `PE0220`. An image of the set no source names.
+pub const MODULE_SET_UNNAMED: &str = "PE0220";
+/// `PE0221`. `PEB.Ldr` was not readable, so that source was not consulted.
+pub const MODULE_SET_LOADER_LISTS_UNREADABLE: &str = "PE0221";
+/// `PE0222`. No usable memory-info list, so the `MEM_IMAGE` source was not
+/// consulted and a swept header's region type is not known.
+pub const MODULE_SET_NO_MEMORY_INFO: &str = "PE0222";
+/// `PE0223`. Images of the set the dump holds no byte of, counted once.
+pub const MODULE_SET_WITHOUT_BYTES: &str = "PE0223";
+/// `PE0224`. A note: two images of the set at one base.
+pub const MODULE_SET_DUPLICATE_BASE: &str = "PE0224";
+/// `PE0225`. A note: a page-aligned PE header that is not a module.
+pub const MODULE_SET_NOT_A_MAPPED_IMAGE: &str = "PE0225";
+/// `PE0226`. A page-aligned PE header whose layout is undecided, on a dump with
+/// no memory-info list to ask.
+pub const MODULE_SET_LAYOUT_UNDECIDED: &str = "PE0226";
+
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
 /// means. `PE1xxx` is [`LoadNote::CODES`]; `PE2xxx` is reserved.
@@ -1511,6 +1541,41 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "teb-unverified",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: MODULE_SET_UNNAMED,
+        name: "module-set-unnamed",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_LOADER_LISTS_UNREADABLE,
+        name: "module-set-loader-lists-unreadable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_NO_MEMORY_INFO,
+        name: "module-set-no-memory-info",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_WITHOUT_BYTES,
+        name: "module-set-without-bytes",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_DUPLICATE_BASE,
+        name: "module-set-duplicate-base",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MODULE_SET_NOT_A_MAPPED_IMAGE,
+        name: "module-set-not-a-mapped-image",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MODULE_SET_LAYOUT_UNDECIDED,
+        name: "module-set-layout-undecided",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1606,6 +1671,18 @@ mod tests {
             known_code("PE0181"),
             None,
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
+        );
+        assert_eq!(known_code("PE0220"), Some("PE0220"));
+        assert_eq!(known_code("PE0226"), Some("PE0226"));
+        assert_eq!(
+            known_code("PE0227"),
+            None,
+            "MODSRC issued PE0220..PE0226, nothing past it"
+        );
+        assert_eq!(
+            known_code("PE0219"),
+            None,
+            "MODSRC's block starts at PE0220; PE0190..PE0194 and PE0200..PE0212 are another strand's and PE0213..PE0219 are unissued"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

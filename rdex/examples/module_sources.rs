@@ -147,6 +147,18 @@ struct Row {
     /// The witness truth's modules: total, found by base in the module list,
     /// found by base in the union of the module list and the proven images.
     truth: Option<(usize, usize, usize)>,
+    /// What `MinidumpLoader::module_set` — the door task MODSRC added — answers
+    /// on the same dump: its size, its modules by provenance, how many it could
+    /// not name, and its diagnostic codes. Printed beside the hand-rolled
+    /// measurement so the door is checked against what the measurement decided
+    /// rather than against itself.
+    set_modules: usize,
+    set_provenance: BTreeMap<&'static str, usize>,
+    set_unnamed: usize,
+    set_name_sources: BTreeMap<&'static str, usize>,
+    set_codes: BTreeMap<&'static str, usize>,
+    /// The truth's modules the set holds, over the truth's total.
+    set_truth: Option<(usize, usize)>,
 }
 
 fn main() {
@@ -181,7 +193,7 @@ fn main() {
         if rtti { "with RTTI" } else { "no RTTI" }
     );
     println!(
-        "leg\tdump\tlisted\tname-shapes\tdup-bases\tlisted-parsed\thidden\tswept-outside\toutside-list\toutside+no-ldr\tname-sources\trtti\trefusals\ttruth"
+        "leg\tdump\tlisted\tname-shapes\tdup-bases\tlisted-parsed\thidden\tswept-outside\toutside-list\toutside+no-ldr\tname-sources\trtti\trefusals\ttruth\tset\tset-provenance\tset-names\tset-codes\tset-truth"
     );
     let mut rows = Vec::new();
     for (leg, path) in &dumps {
@@ -419,6 +431,33 @@ fn measure(leg: &str, path: &Path, rtti: bool) -> anyhow::Result<Row> {
         (truth_bases.len(), in_list, in_union)
     });
 
+    let set = loader.module_set()?;
+    let mut set_provenance: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut set_name_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut set_unnamed = 0usize;
+    for module in &set.modules {
+        *set_provenance
+            .entry(module.provenance.source())
+            .or_default() += 1;
+        match &module.name {
+            Some(name) => *set_name_sources.entry(name.source.label()).or_default() += 1,
+            None => set_unnamed += 1,
+        }
+    }
+    let mut set_codes: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for entry in set.diagnostics.iter() {
+        *set_codes.entry(entry.code).or_default() += 1;
+    }
+    let set_truth = truth_of(path).map(|bases| {
+        (
+            bases
+                .iter()
+                .filter(|base| set.by_base(**base).is_some())
+                .count(),
+            bases.len(),
+        )
+    });
+
     Ok(Row {
         leg: leg.to_string(),
         dump,
@@ -441,6 +480,12 @@ fn measure(leg: &str, path: &Path, rtti: bool) -> anyhow::Result<Row> {
         rtti_rttiless,
         refusals,
         truth,
+        set_modules: set.modules.len(),
+        set_provenance,
+        set_unnamed,
+        set_name_sources,
+        set_codes,
+        set_truth,
     })
 }
 
@@ -812,8 +857,24 @@ fn print_row(row: &Row) {
         "{} images, {} parsed, {} vtables, {} rttiless",
         row.rtti_images, row.rtti_ok, row.rtti_vtables, row.rtti_rttiless
     );
+    let join = |map: &BTreeMap<&'static str, usize>| -> String {
+        or_dash(
+            map.iter()
+                .map(|(key, count)| format!("{key}={count}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    };
+    let set_provenance = join(&row.set_provenance);
+    let set_names = format!("{} [{}]", row.set_unnamed, join(&row.set_name_sources));
+    let set_codes = join(&row.set_codes);
+    let set_truth = match row.set_truth {
+        Some((held, total)) => format!("{held}/{total}"),
+        None => "-".to_string(),
+    };
+    let set_modules = row.set_modules;
     println!(
-        "{}\t{}\t{}\t{shapes}\t{}\t{listed_parsed} [{capture}]\t{} [{evidence}]\t{swept} [{swept_shapes}]\t{}\t{}\t{sources}\t{rtti}\t{refusals}\t{truth}",
+        "{}\t{}\t{}\t{shapes}\t{}\t{listed_parsed} [{capture}]\t{} [{evidence}]\t{swept} [{swept_shapes}]\t{}\t{}\t{sources}\t{rtti}\t{refusals}\t{truth}\t{set_modules}\t{set_provenance}\tunnamed {set_names}\t{set_codes}\t{set_truth}",
         row.leg,
         row.dump,
         row.listed,
@@ -926,6 +987,48 @@ fn totals(rows: &[Row]) {
     if truth_total > 0 {
         println!(
             "witness truth modules: {truth_total}; in the module list {truth_in_list}; in the union {truth_in_union}"
+        );
+    }
+
+    // What the door itself answered, over the same dumps.
+    let mut set_total = 0usize;
+    let mut set_unnamed = 0usize;
+    let mut set_provenance: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut set_name_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut set_codes: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut set_truth = (0usize, 0usize);
+    for row in rows {
+        set_total += row.set_modules;
+        set_unnamed += row.set_unnamed;
+        for (key, count) in &row.set_provenance {
+            *set_provenance.entry(key).or_default() += count;
+        }
+        for (key, count) in &row.set_name_sources {
+            *set_name_sources.entry(key).or_default() += count;
+        }
+        for (key, count) in &row.set_codes {
+            *set_codes.entry(key).or_default() += count;
+        }
+        if let Some((held, total)) = row.set_truth {
+            set_truth.0 += held;
+            set_truth.1 += total;
+        }
+    }
+    println!("\n# MinidumpLoader::module_set over the same dumps");
+    println!("modules in the sets: {set_total} ({set_unnamed} named by no source)");
+    for (key, count) in &set_provenance {
+        println!("  provenance {key}: {count}");
+    }
+    for (key, count) in &set_name_sources {
+        println!("  name source {key}: {count}");
+    }
+    for (key, count) in &set_codes {
+        println!("  diagnostic {key}: {count}");
+    }
+    if set_truth.1 > 0 {
+        println!(
+            "witness truth modules the sets hold: {}/{}",
+            set_truth.0, set_truth.1
         );
     }
 }
