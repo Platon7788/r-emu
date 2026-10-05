@@ -842,6 +842,13 @@ impl Walk {
         if explicit && matches!(st.reg(base), Some(Val::This(_))) {
             return;
         }
+        // A write through `fs:` or `gs:` is to the thread's TEB (the x86
+        // SEH registration's `mov fs:[0], eax`), never this frame's slots:
+        // it used to clear them after `lea eax, [ebp-0Ch]`, and every x86
+        // `/O1` vector deleting destructor lost its flags (fix round G4).
+        if explicit && matches!(insn.memory_segment(), Register::FS | Register::GS) {
+            return;
+        }
         if st.escaped {
             st.slots.clear();
         }
@@ -1497,5 +1504,23 @@ mod tests {
         ];
         let f = facts(&b, 8, &[]);
         assert!(f.deleting && !f.vector);
+    }
+
+    /// Fix round G4: the x86 SEH registration (`lea eax, [ebp-0Ch];
+    /// mov fs:[0], eax`) at a vector deleting destructor's entry writes the
+    /// TEB, not a slot: the flags argument at `[ebp+8]` is still read, so its
+    /// bit-1 and low-bit tests are found.
+    #[test]
+    fn an_seh_registration_does_not_forget_the_flags() {
+        // push ebp; mov ebp,esp; lea eax,[ebp-0Ch]; mov fs:[0],eax;
+        // mov esi,ecx; mov edi,[ebp+8]; and edi,1; test byte [ebp+8],2;
+        // je +0; test edi,edi; je +6; push esi; call; ret 4
+        let b = [
+            0x55, 0x8b, 0xec, 0x8d, 0x45, 0xf4, 0x64, 0xa3, 0, 0, 0, 0, 0x8b, 0xf1, 0x8b, 0x7d,
+            0x08, 0x83, 0xe7, 0x01, 0xf6, 0x45, 0x08, 0x02, 0x74, 0x00, 0x85, 0xff, 0x74, 0x06,
+            0x56, 0xe8, 0, 0, 0, 0, 0xc2, 0x04, 0x00,
+        ];
+        let f = facts(&b, 4, &[]);
+        assert!(f.deleting && f.vector);
     }
 }
