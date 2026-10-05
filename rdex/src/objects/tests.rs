@@ -83,7 +83,7 @@ fn state_at(census: &Census, start: u64) -> Option<&'static str> {
         .objects
         .iter()
         .find(|o| o.start == start)
-        .map(|o| o.state)
+        .map(|o| o.state.name())
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn a_free_block_is_stale_and_a_zero_copy_is_not_live() {
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
     let at = |a: u64| census.objects.iter().find(|o| o.start == a);
     assert_eq!(
-        at(global).map(|o| (o.state, o.location)),
+        at(global).map(|o| (o.state.name(), o.location.name())),
         Some(("live", "global"))
     );
     assert_eq!(state_at(&census, live), Some("live"));
@@ -204,17 +204,17 @@ fn two_vfptrs_are_one_object_and_a_member_is_embedded() {
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
     assert_eq!(census.objects.len(), 2, "{:?}", census.objects);
     let owner = census.objects.iter().find(|o| o.start == obj).unwrap();
-    assert_eq!(owner.state, "live");
-    assert_eq!(owner.tier, "proven");
-    assert_eq!(owner.exactness, "exact");
+    assert_eq!(owner.state.name(), "live");
+    assert_eq!(owner.tier.name(), "proven");
+    assert_eq!(owner.exactness.name(), "exact");
     assert_eq!(owner.class_vftable, primary);
     let inner = census
         .objects
         .iter()
         .find(|o| o.start == obj + 0x20)
         .unwrap();
-    assert_eq!(inner.state, "embedded");
-    assert_eq!(inner.location, "embedded");
+    assert_eq!(inner.state.name(), "embedded");
+    assert_eq!(inner.location.name(), "embedded");
 }
 
 /// Ruling R3: the cookie's count gives the element size; a pool slot is
@@ -257,14 +257,14 @@ fn an_array_cookie_marks_elements_and_a_pool_free_list_marks_stale() {
     let elements: Vec<_> = census
         .objects
         .iter()
-        .filter(|o| o.location == "array")
+        .filter(|o| o.location.name() == "array")
         .collect();
     assert_eq!(elements.len(), 2, "{:?}", census.objects);
-    assert!(elements.iter().all(|o| o.state == "array_element"));
+    assert!(elements.iter().all(|o| o.state.name() == "array_element"));
     let stale = census.objects.iter().find(|o| o.start == slot1).unwrap();
-    assert_eq!(stale.state, "stale");
-    assert_eq!(stale.location, "pool");
-    assert_eq!(stale.exactness, "at_least");
+    assert_eq!(stale.state.name(), "stale");
+    assert_eq!(stale.location.name(), "pool");
+    assert_eq!(stale.exactness.name(), "at_least");
     assert_eq!(state_at(&census, slot0), Some("live"));
 }
 
@@ -406,7 +406,7 @@ fn a_frame_below_the_stack_pointer_has_returned() {
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     assert_eq!(state_at(&census, a), Some("in_construction"));
     let on_stack = census.objects.iter().find(|o| o.start == s + 0x10);
-    assert_eq!(on_stack.map(|o| o.location), Some("stack"));
+    assert_eq!(on_stack.map(|o| o.location.name()), Some("stack"));
 }
 
 /// A code pointer that no call precedes is not a return address.
@@ -438,10 +438,18 @@ fn a_stack_with_no_stack_pointer_judges_nothing_and_says_so() {
     let threads = [ThreadRoots::new(7, 8, (s, s + 0x10))];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "live");
-    assert_eq!(o.exactness, "at_least");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
-    assert!(!o.proofs.contains(&"object.reach.stack"), "{o:?}");
+    assert_eq!(o.state.name(), "live");
+    assert_eq!(o.exactness.name(), "at_least");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
+    assert!(
+        !o.proofs.iter().any(|p| p.name() == "object.reach.stack"),
+        "{o:?}"
+    );
     assert_eq!(census.refusals.len(), 1);
     assert_eq!(census.refusals[0].code, CENSUS_STACK_UNBOUNDED);
     assert!(census.refusals[0].subject.contains("thread 7"));
@@ -459,11 +467,19 @@ fn an_unbounded_stack_says_why_it_has_no_stack_pointer() {
     let bytes = stack(&[l.ctor_ret, a]);
     let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
     let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
-    let why = "PE0204: thread 7's TEB64 is not proven";
+    // The typed refusal the census keeps; its sentence leads with its code.
+    let refused_teb64 = crate::wow64_context::Wow64ContextRefusal::Teb64NotProven {
+        thread_id: 7,
+        refusal: crate::teb_worlds::TebRefusal::NotCaptured {
+            thread_id: 7,
+            teb: 0x37_4000,
+        },
+    };
+    let why = refused_teb64.to_string();
     let cases = [
         (
-            ThreadRoots::new(7, 8, (s, s + 0x10)).without_context(why.to_string()),
-            why.to_string(),
+            ThreadRoots::new(7, 8, (s, s + 0x10)).without_context(refused_teb64.clone()),
+            why.clone(),
         ),
         (
             ThreadRoots::new(7, 8, (s, s + 0x10)).with_context(s + 0x20, vec![a]),
@@ -481,7 +497,12 @@ fn an_unbounded_stack_says_why_it_has_no_stack_pointer() {
     for (roots, lead) in cases {
         let census = run(&regions, &walked, &l.prepared, &[roots], &l.code);
         let o = census.objects.iter().find(|o| o.start == a).unwrap();
-        assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+        assert!(
+            o.proofs
+                .iter()
+                .any(|p| p.name() == "object.lifecycle.unknown"),
+            "{o:?}"
+        );
         assert_eq!(census.refusals.len(), 1, "{:?}", census.refusals);
         let r = &census.refusals[0];
         assert_eq!(r.code, CENSUS_STACK_UNBOUNDED);
@@ -501,7 +522,10 @@ fn an_unbounded_stack_says_why_it_has_no_stack_pointer() {
 fn a_context_given_after_a_refusal_bounds_the_stack() {
     let s = 0x30_0000u64;
     let roots = ThreadRoots::new(7, 8, (s, s + 0x10))
-        .without_context("PE0208: no CPU area".to_string())
+        .without_context(crate::wow64_context::Wow64ContextRefusal::SlotZero {
+            thread_id: 7,
+            teb64: 0x37_4000,
+        })
         .with_context(s, vec![1]);
     assert_eq!(roots.no_context, None);
     assert_eq!(roots.sp, Some(s));
@@ -529,8 +553,13 @@ fn threads_that_disagree_leave_the_object_unknown() {
     ];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "live");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(o.state.name(), "live");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
 }
 
 /// A register holds the object as well as a stack word does.
@@ -546,14 +575,112 @@ fn a_register_holds_the_object_for_its_thread() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![0, a])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "in_destruction");
-    assert!(o.proofs.contains(&"object.reach.register"), "{o:?}");
+    assert_eq!(o.state.name(), "in_destruction");
+    assert!(
+        o.proofs.iter().any(|p| p.name() == "object.reach.register"),
+        "{o:?}"
+    );
+}
+
+/// The proofs are declared in the order their names sort, so the derived
+/// `Ord` — which `census_under` sorts the proofs by — writes the corpus
+/// format's `proofs` field in exactly the order the `&'static str`s did
+/// before the enum existed (task K2 stage GREEN part 2).
+#[test]
+fn the_proofs_sort_as_their_names_do() {
+    let declared: Vec<&str> = ObjectProof::ALL.iter().map(|p| p.name()).collect();
+    let mut sorted = declared.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted, declared,
+        "declare them in the order their names sort"
+    );
+    let distinct: BTreeSet<&str> = declared.iter().copied().collect();
+    assert_eq!(distinct.len(), declared.len(), "two proofs share a name");
+    let mut reversed = ObjectProof::ALL;
+    reversed.reverse();
+    reversed.sort_unstable();
+    assert_eq!(reversed, ObjectProof::ALL);
+}
+
+/// Every typed word projects into the corpus format as the string it replaced:
+/// `write_facts` is the projection, and the comparator and the committed facts
+/// read the same bytes as before.
+#[test]
+fn the_typed_words_project_into_the_corpus_format_unchanged() {
+    let census = Census {
+        status: CensusStatus::RefusedCap,
+        candidates: 3,
+        unverified: 1,
+        objects: vec![ReportedObject {
+            width: 4,
+            start: 0x1234,
+            state: ObjectState::InDestruction,
+            tier: ObjectTier::Observed,
+            location: ObjectLocation::Pool,
+            class_vftable: 0xabc,
+            exactness: ClassExactness::AtLeast,
+            proofs: vec![
+                ObjectProof::LifecycleDtor,
+                ObjectProof::Pool,
+                ObjectProof::ReachStack,
+            ],
+        }],
+        words: vec![(8, 0x20, 0x30)],
+        refusals: Vec::new(),
+    };
+    let mut out = String::new();
+    write_facts(&mut out, &census);
+    assert_eq!(
+        out,
+        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tin_destruction\tobserved\tpool\tabc\tat_least\tobject.lifecycle.dtor,object.pool,object.reach.stack\nvword\t64\t20\t30\n"
+    );
+    // Every word of every enum is the word the comparator parses.
+    assert_eq!(
+        (
+            ObjectState::Live.name(),
+            ObjectState::Stale.name(),
+            ObjectState::InConstruction.name(),
+            ObjectState::Embedded.name(),
+            ObjectState::ArrayElement.name()
+        ),
+        (
+            "live",
+            "stale",
+            "in_construction",
+            "embedded",
+            "array_element"
+        )
+    );
+    assert_eq!(
+        (
+            ObjectTier::Proven.name(),
+            ObjectTier::Candidate.name(),
+            ObjectLocation::Heap.name(),
+            ObjectLocation::Global.name(),
+            ObjectLocation::Array.name(),
+            ClassExactness::Exact.name(),
+            CensusStatus::Ok.name()
+        ),
+        (
+            "proven",
+            "candidate",
+            "heap",
+            "global",
+            "array",
+            "exact",
+            "ok"
+        )
+    );
+    // And each one prints as its name.
+    assert_eq!(ObjectTier::Observed.to_string(), "observed");
+    assert_eq!(ObjectProof::HeapFree.to_string(), "object.heap.free");
 }
 
 #[test]
 fn write_facts_names_each_refusal_by_its_code() {
     let census = Census {
-        status: "ok",
+        status: CensusStatus::Ok,
         candidates: 0,
         unverified: 0,
         objects: Vec::new(),
@@ -600,7 +727,7 @@ fn ranges_and_stacks_at_the_top_of_the_address_space_do_not_overflow() {
         &threads,
         &OwnedMemory::new(),
     );
-    assert_eq!(census.status, "ok");
+    assert_eq!(census.status.name(), "ok");
 }
 
 /// An x86-shaped map (starts alone) that missed the constructor's start:
@@ -729,8 +856,13 @@ fn an_unnamed_function_that_stores_the_vptr_leaves_the_lifecycle_unknown() {
     let threads = [ThreadRoots::new(1, 4, (s, s + 8)).with_context(s, vec![])];
     let census = run(&regions, &walked, &m.prepared, &threads, &m.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "live");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(o.state.name(), "live");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
 }
 
 /// Ruling R1: an object in the deciding function's own frame was built
@@ -748,8 +880,17 @@ fn a_function_does_not_judge_an_object_in_its_own_frame() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x20)).with_context(s, vec![])];
     let census = run(&regions, &heaps(vec![]), &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
-    assert_eq!((o.state, o.location), ("live", "stack"), "{o:?}");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(
+        (o.state.name(), o.location.name()),
+        ("live", "stack"),
+        "{o:?}"
+    );
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
     // [s] ctor return, [s+8] a pointer to the object; [s+0x10] another
     // return address: the frame boundary; then the caller's home space;
     // [s+0x40] the object, in the outer frame.
@@ -794,7 +935,7 @@ fn a_holder_in_an_outer_frame_does_not_decide() {
     // the finished one: past the home space, so the inner frame does not
     // decide; the outer one does, and its pointer is in its own frame.
     let o = census.objects.iter().find(|o| o.start == done).unwrap();
-    assert_eq!(o.state, "in_destruction", "{o:?}");
+    assert_eq!(o.state.name(), "in_destruction", "{o:?}");
 }
 
 /// Ruling R1 (b): a function that stores the head, but not through its
@@ -839,9 +980,14 @@ fn an_inlined_construction_is_unknown() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
     let census = run(&regions, &walked, &prepared, &threads, &code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "live", "{o:?}");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
-    assert_eq!(o.exactness, "at_least");
+    assert_eq!(o.state.name(), "live", "{o:?}");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
+    assert_eq!(o.exactness.name(), "at_least");
 }
 
 /// Review finding 2: a `lea` of the head the store scan matched, then
@@ -865,8 +1011,13 @@ fn a_lea_and_a_compare_is_not_a_store() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_ne!(o.state, "in_construction", "{o:?}");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_ne!(o.state.name(), "in_construction", "{o:?}");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
 }
 
 /// Ruling R2, review finding 3: a constructor a destructor calls for a
@@ -919,9 +1070,17 @@ fn a_cookie_array_whose_element_has_a_polymorphic_member() {
     for k in 0..3u64 {
         let e = arr + 8 + k * 0x20;
         let o = census.objects.iter().find(|o| o.start == e).unwrap();
-        assert_eq!((o.state, o.location), ("array_element", "array"), "{o:?}");
+        assert_eq!(
+            (o.state.name(), o.location.name()),
+            ("array_element", "array"),
+            "{o:?}"
+        );
         let m = census.objects.iter().find(|o| o.start == e + 0x10).unwrap();
-        assert_eq!((m.state, m.location), ("embedded", "embedded"), "{m:?}");
+        assert_eq!(
+            (m.state.name(), m.location.name()),
+            ("embedded", "embedded"),
+            "{m:?}"
+        );
     }
 }
 
@@ -945,9 +1104,13 @@ fn a_header_pointer_to_a_live_slot_is_not_a_free_list() {
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
     for slot in [slot0, slot1] {
         let o = census.objects.iter().find(|o| o.start == slot).unwrap();
-        assert_eq!((o.state, o.location), ("live", "pool"), "{o:?}");
+        assert_eq!(
+            (o.state.name(), o.location.name()),
+            ("live", "pool"),
+            "{o:?}"
+        );
         // The pool's busy block does not say the slot is in use.
-        assert_eq!(o.tier, "candidate", "{o:?}");
+        assert_eq!(o.tier.name(), "candidate", "{o:?}");
     }
 }
 
@@ -978,7 +1141,7 @@ fn a_non_polymorphic_container_holds_embedded_candidates() {
         .find(|o| o.start == buf + 0x10)
         .unwrap();
     assert_eq!(
-        (o.state, o.location, o.tier),
+        (o.state.name(), o.location.name(), o.tier.name()),
         ("embedded", "embedded", "candidate"),
         "{o:?}"
     );
@@ -1002,9 +1165,13 @@ fn a_stale_object_is_at_least() {
     let walked = heaps(vec![block(freed, 0x40, BlockState::Free)]);
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
     let o = census.objects.iter().find(|o| o.start == freed).unwrap();
-    assert_eq!((o.state, o.exactness), ("stale", "at_least"), "{o:?}");
+    assert_eq!(
+        (o.state.name(), o.exactness.name()),
+        ("stale", "at_least"),
+        "{o:?}"
+    );
     assert_eq!(o.class_vftable, primary);
-    assert_ne!(o.tier, "proven");
+    assert_ne!(o.tier.name(), "proven");
 }
 
 /// Ruling R6: proven needs the class exact, a legal start and every vptr in
@@ -1031,7 +1198,7 @@ fn proven_needs_exact_a_legal_start_and_distinct_hits() {
             .objects
             .iter()
             .find(|o| o.start == obj)
-            .map(|o| o.tier)
+            .map(|o| o.tier.name())
     };
     let regions = [(obj, bytes.as_slice())];
     assert_eq!(
@@ -1073,8 +1240,8 @@ fn proven_needs_exact_a_legal_start_and_distinct_hits() {
         &OwnedMemory::new(),
     );
     let o = census.objects.iter().find(|o| o.start == obj).unwrap();
-    assert!(!o.proofs.contains(&"object.mi"), "{o:?}");
-    assert_ne!(o.tier, "proven");
+    assert!(!o.proofs.iter().any(|p| p.name() == "object.mi"), "{o:?}");
+    assert_ne!(o.tier.name(), "proven");
 }
 
 /// Ruling R7: an object's own location is no pointer to it. A stack
@@ -1097,10 +1264,16 @@ fn reach_is_from_a_pointer_not_from_the_location() {
     );
     let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
     assert!(
-        !o.proofs.iter().any(|p| p.starts_with("object.reach")),
+        !o.proofs
+            .iter()
+            .any(|p| p.name().starts_with("object.reach")),
         "{o:?}"
     );
-    assert_eq!(o.tier, "candidate", "a stack object alone is one proof");
+    assert_eq!(
+        o.tier.name(),
+        "candidate",
+        "a stack object alone is one proof"
+    );
     let words = stack(&[0, vt, 1, s + 8]);
     let regions = [(s, words.as_slice())];
     let census = run(
@@ -1111,9 +1284,13 @@ fn reach_is_from_a_pointer_not_from_the_location() {
         &OwnedMemory::new(),
     );
     let o = census.objects.iter().find(|o| o.start == s + 8).unwrap();
-    assert!(o.proofs.contains(&"object.reach.stack"), "{o:?}");
+    assert!(
+        o.proofs.iter().any(|p| p.name() == "object.reach.stack"),
+        "{o:?}"
+    );
     assert_eq!(
-        o.tier, "candidate",
+        o.tier.name(),
+        "candidate",
         "a reach proof is not counted toward the tier"
     );
 }
@@ -1185,9 +1362,15 @@ fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
     let census = run(&regions, &heaps(blocks), &l.prepared, &threads, &l.code);
     assert_eq!(census.objects.len(), OBJECTS as usize);
     assert!(
-        census.objects.iter().all(|o| o.state == "in_construction"),
+        census
+            .objects
+            .iter()
+            .all(|o| o.state.name() == "in_construction"),
         "{:?}",
-        census.objects.iter().find(|o| o.state != "in_construction")
+        census
+            .objects
+            .iter()
+            .find(|o| o.state.name() != "in_construction")
     );
     assert!(census.refusals.is_empty(), "{:?}", census.refusals);
 
@@ -1279,8 +1462,13 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
     let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
     let census = run(&regions, &walked, &prepared, &threads, &code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "live");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(o.state.name(), "live");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
     let capped: Vec<_> = census
         .refusals
         .iter()
@@ -1313,8 +1501,13 @@ fn a_preparation_cut_short_judges_nothing_and_says_so() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, "live");
-    assert!(o.proofs.contains(&"object.lifecycle.unknown"), "{o:?}");
+    assert_eq!(o.state.name(), "live");
+    assert!(
+        o.proofs
+            .iter()
+            .any(|p| p.name() == "object.lifecycle.unknown"),
+        "{o:?}"
+    );
     assert_eq!(census.refusals.len(), 1);
     assert_eq!(census.refusals[0].subject, "vptr stores");
 }
@@ -1372,9 +1565,9 @@ fn an_isolated_unbounded_stack_object_is_found_by_its_neighbours() {
         seen_head: 0,
         head_vas: Vec::new(),
         vptr_at: Vec::new(),
-        exactness: "exact",
-        state: "live",
-        location: "stack",
+        exactness: ClassExactness::Exact,
+        state: ObjectState::Live,
+        location: ObjectLocation::Stack,
         place: Place::Stack,
         bounded,
         proofs: Vec::new(),
@@ -1508,14 +1701,17 @@ fn code_the_dump_does_not_hold_leaves_a_held_objects_lifecycle_unknown() {
     let unknown = |prepared: &Prepared, what: &str| {
         let census = run(&regions, &walked, prepared, &threads, &l.code);
         let o = census.objects.iter().find(|o| o.start == a).unwrap();
-        assert_eq!(o.state, "live", "{what}");
+        assert_eq!(o.state.name(), "live", "{what}");
         assert!(
-            o.proofs.contains(&"object.lifecycle.unknown"),
+            o.proofs
+                .iter()
+                .any(|p| p.name() == "object.lifecycle.unknown"),
             "{what}: {:?}",
             o.proofs
         );
         assert_ne!(
-            o.tier, "proven",
+            o.tier.name(),
+            "proven",
             "{what}: an unknown lifecycle is not proven"
         );
     };

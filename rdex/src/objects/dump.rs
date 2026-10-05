@@ -291,7 +291,7 @@ fn thread_roots(
                     Ok(of_width) => {
                         roots.with_context(of_width.context.rsp(), of_width.context.gprs().to_vec())
                     }
-                    Err(refusal) => roots.without_context(refusal.to_string()),
+                    Err(refusal) => roots.without_context(refusal),
                 },
             );
         }

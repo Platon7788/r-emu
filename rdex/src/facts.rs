@@ -211,7 +211,17 @@
 //!   [`heads_of`] is its heads from one [`TypeInfo`]; [`VftableHead`],
 //!   [`VptrStore`] and [`ImageSpan`] are its parts; [`write_facts`] is the
 //!   `census` / `cobject` / `vword` / `crefusal` lines.
-//!   [`MAX_CANDIDATE_WORDS`] is the ceiling. Every struct is
+//!   [`MAX_CANDIDATE_WORDS`] is the ceiling. A [`ReportedObject`]'s words are
+//!   typed: [`ObjectState`], [`ObjectTier`], [`ObjectLocation`],
+//!   [`ClassExactness`] and [`ObjectProof`], with [`CensusStatus`] on the
+//!   [`Census`]; each has a `name()`, and [`write_facts`] is their string
+//!   projection, so the corpus format is unchanged (stage GREEN part 2).
+//!   [`ObjectTier`] is the method's three tiers and not
+//!   [`Tier`](crate::evidence::Tier): that one carries an
+//!   [`ObservedEvidence`](crate::evidence::ObservedEvidence) inside `Observed`
+//!   and has an `Inferred` tier the census never uses, while a census
+//!   object's `observed` names no witness. [`ThreadRoots`]`::no_context` holds
+//!   the [`Wow64ContextRefusal`] itself. Every struct and every enum is
 //!   `#[non_exhaustive]`. No program-owned object table is read.
 //!   Also in version 19 (task WOW64-CTX, folded in before it is published):
 //!   a thread's register file at a width, what
@@ -440,7 +450,8 @@ pub use crate::teb_worlds::{
 
 // ── Live C++ objects in a dump (task K2). No program-owned object table. ───
 pub use crate::objects::{
-    Census, CensusInput, CensusOptions, FunctionSpan, ImageSpan, ImageTypes, MAX_CANDIDATE_WORDS,
+    Census, CensusInput, CensusOptions, CensusStatus, ClassExactness, FunctionSpan, ImageSpan,
+    ImageTypes, MAX_CANDIDATE_WORDS, ObjectLocation, ObjectProof, ObjectState, ObjectTier,
     Prepared, ReportedObject, ThreadRoots, VftableHead, VptrStore, census, census_of_dump,
     function_spans, heads_of, prepare, write_facts,
 };

@@ -126,6 +126,31 @@ pub enum ContextSource {
     /// The dump's own record of the thread at the presented width (the
     /// exception stream's copy for the thread it names, else the thread
     /// list's) — what `get_thread_context` reads.
+    ///
+    /// # The moment this is of, and why it is not the other one's
+    ///
+    /// **This is fault time for the faulting thread and write time for every
+    /// other**, because the exception stream's copy is the one the writer took
+    /// at the fault. [`CpuArea`](Self::CpuArea) and
+    /// [`CompatibilityModeFrame`](Self::CompatibilityModeFrame) are **write
+    /// time**: the thread list's 64-bit record decides which of them answers,
+    /// and the CPU area holds what `wow64cpu` last spilled. So a WOW64 thread
+    /// asked for both of its worlds can answer from two different instants,
+    /// and the one that differs is the faulting thread's.
+    ///
+    /// Stated rather than evened out (task K2 stage GREEN part 2, the
+    /// review's follow-up 10). Making both write time would throw away the
+    /// register file an analyst opening a crash dump wants first — the state
+    /// at the fault — and it is also what `get_thread_context` has always
+    /// answered, so changing it here would make two doors of rdex disagree
+    /// about one thread. Making both fault time is not available: no writer
+    /// records a 32-bit `CONTEXT` for a WOW64 thread at all, so there is
+    /// nothing of that world to take from the exception stream. The object
+    /// census reads only the stack pointer and the registers out of either,
+    /// and a stack pointer from the fault is the better root for the thread
+    /// that faulted; where the two worlds of one thread disagree about an
+    /// object, the census says `object.lifecycle.unknown` rather than pick
+    /// one.
     Recorded,
     /// The WOW64 CPU area named by the thread's proven TEB64.
     CpuArea {

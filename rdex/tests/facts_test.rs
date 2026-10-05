@@ -62,6 +62,9 @@ const SEMVER_BASELINE: &str = include_str!("../semver-baseline.rev");
 const VECTRE_IMPORTS: &str = include_str!("vectre_imports.recorded");
 const THIS_TEST: &str = include_str!("facts_test.rs");
 const XTASK_SOURCE: &str = include_str!("../../xtask/src/facts.rs");
+/// What the consumer was told, §6 of it: the facade's version, its item count
+/// and one row per version.
+const HANDOFF: &str = include_str!("../../docs/VECTRE-HANDOFF.md");
 
 /// The one external module the facade may take items from: remu64's two
 /// memory types. Any wider prefix could re-export a module.
@@ -511,6 +514,59 @@ fn the_facade_its_record_its_version_and_the_baseline_agree() {
         facade.version,
         facade.paths.len(),
         baseline_of(SEMVER_BASELINE)
+    );
+}
+
+/// `docs/VECTRE-HANDOFF.md` §6 carries the facade's version and item count and
+/// a table with one row per version. Nothing derived either until task K2
+/// stage GREEN part 2: the sentence said "Version 19, 267 items" while the
+/// record held 275, version 16's row said 216 where its own `+21` makes 223,
+/// and versions 17, 18 and 19 had no row at all. This test is the authority
+/// now — every number comes from `rdex/facts.recorded`.
+#[test]
+fn the_handoff_says_the_facade_version_and_item_count_the_record_does() {
+    let facade = check(
+        FACADE_SOURCE,
+        FACADE_RECORD,
+        baseline_of(SEMVER_BASELINE),
+        &real_submodules,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let want = format!(
+        "**Version {}, {} items**",
+        facade.version,
+        facade.paths.len()
+    );
+    assert!(
+        HANDOFF.contains(&want),
+        "docs/VECTRE-HANDOFF.md section 6 must carry `{want}`: the facade's own version and the number of items rdex/facts.recorded folds to. Write that sentence rather than a count made by hand"
+    );
+    let blocks = parse_record(FACADE_RECORD).unwrap_or_else(|e| panic!("{e}"));
+    let mut running = 0usize;
+    for block in &blocks {
+        running = running + block.added.len() - block.removed.len();
+        let row = format!("| {} | ", block.version);
+        let found = HANDOFF
+            .lines()
+            .find(|line| line.starts_with(&row))
+            .unwrap_or_else(|| {
+                panic!(
+                    "docs/VECTRE-HANDOFF.md section 6's version table has no row `{row}…` for version {} of rdex/facts.recorded; every version it records is a row there",
+                    block.version
+                )
+            });
+        let items = format!("{running} items");
+        assert!(
+            found.contains(&items),
+            "the row of version {} must say `{items}` (the facade holds that many once this block is folded in); it says: {found}",
+            block.version
+        );
+    }
+    assert_eq!(
+        running,
+        facade.paths.len(),
+        "the record's blocks fold to {running} items and the facade re-exports {}",
+        facade.paths.len()
     );
 }
 

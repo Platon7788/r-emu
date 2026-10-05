@@ -340,9 +340,9 @@ pub struct ThreadRoots {
     /// The world's general registers; empty when the dump holds none.
     pub registers: Vec<u64>,
     /// Why the world has no stack pointer, when the reader that was asked
-    /// said (a [`Wow64ContextRefusal`](crate::wow64_context::Wow64ContextRefusal)'s
-    /// sentence, which leads with its code). It leads the `PE0191` message.
-    pub no_context: Option<String>,
+    /// said: the refusal itself, whose `code()` is one of `PE0200`..`PE0212`
+    /// and whose sentence leads the `PE0191` message.
+    pub no_context: Option<crate::wow64_context::Wow64ContextRefusal>,
 }
 
 impl ThreadRoots {
@@ -370,10 +370,10 @@ impl ThreadRoots {
 
     /// The same, saying why the world has no stack pointer.
     #[must_use]
-    pub fn without_context(mut self, reason: String) -> Self {
+    pub fn without_context(mut self, refusal: crate::wow64_context::Wow64ContextRefusal) -> Self {
         self.sp = None;
         self.registers = Vec::new();
-        self.no_context = Some(reason);
+        self.no_context = Some(refusal);
         self
     }
 
@@ -424,7 +424,279 @@ impl<'a> CensusInput<'a> {
     }
 }
 
-/// One reported object, in the words `corpus_facts` writes.
+/// What an object is (task K2; the states the method keeps distinct).
+///
+/// `rdex::evidence` has no vocabulary for this: it names a fact's tier, not
+/// what a C++ object in a dump is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ObjectState {
+    /// In use: a busy block, a global, or a stack frame; the start legal and
+    /// the vfptrs consistent.
+    Live,
+    /// A freed object's remains. The class is "at least" what its vptr names.
+    Stale,
+    /// A thread is inside a constructor that writes one of its vptrs through
+    /// its incoming `this`.
+    InConstruction,
+    /// The same, inside a destructor.
+    InDestruction,
+    /// A member subobject, or an object inside a container the census cannot
+    /// tell from a structure with that member.
+    Embedded,
+    /// An element of an array from `new[]`.
+    ArrayElement,
+}
+
+impl ObjectState {
+    /// The word the facts carry (`live`, `stale`, `in_construction`,
+    /// `in_destruction`, `embedded`, `array_element`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Stale => "stale",
+            Self::InConstruction => "in_construction",
+            Self::InDestruction => "in_destruction",
+            Self::Embedded => "embedded",
+            Self::ArrayElement => "array_element",
+        }
+    }
+}
+
+/// How well an object is proven (task K2, rulings R6 and R7; see
+/// [`tier_of`]).
+///
+/// This is **not** [`crate::evidence::Tier`]: that one carries an
+/// [`ObservedEvidence`](crate::evidence::ObservedEvidence) inside `Observed`
+/// (the dump or the emulation run a fact was seen in) and has an `Inferred`
+/// tier the census never uses. A census object's `observed` is "two
+/// independent proofs of the object", which names no witness, so the method's
+/// three tiers are their own type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ObjectTier {
+    /// The class named exactly, two or more of its vptrs, a legal start,
+    /// every vptr inside the block, and no lifecycle said or left unknown.
+    Proven,
+    /// Two independent proofs.
+    Observed,
+    /// One proof, or an object inside a non-polymorphic container, or one on
+    /// a stack whose pointer the dump does not hold.
+    Candidate,
+}
+
+impl ObjectTier {
+    /// The word the facts carry (`proven`, `observed`, `candidate`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Proven => "proven",
+            Self::Observed => "observed",
+            Self::Candidate => "candidate",
+        }
+    }
+}
+
+/// Where an object was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ObjectLocation {
+    /// A heap block, busy or free.
+    Heap,
+    /// A thread's stack.
+    Stack,
+    /// A module's writable data.
+    Global,
+    /// A slot of a pool: one busy block holding many objects at a stride.
+    Pool,
+    /// An element of an array from `new[]`.
+    Array,
+    /// Inside another object, or inside a container the census cannot tell
+    /// from a structure with that member.
+    Embedded,
+}
+
+impl ObjectLocation {
+    /// The word the facts carry (`heap`, `stack`, `global`, `pool`, `array`,
+    /// `embedded`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Heap => "heap",
+            Self::Stack => "stack",
+            Self::Global => "global",
+            Self::Pool => "pool",
+            Self::Array => "array",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
+/// Whether the class named is the complete class or a base of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ClassExactness {
+    /// Every vftable the class has was found at its offset.
+    Exact,
+    /// A base class of the object's: a stale vptr, or a lifecycle the census
+    /// could not decide, leaves the complete class unknowable.
+    AtLeast,
+}
+
+impl ClassExactness {
+    /// The word the facts carry (`exact`, `at_least`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::AtLeast => "at_least",
+        }
+    }
+}
+
+/// One thing the census knows about an object. **The variants are declared in
+/// the order their [`name`](Self::name)s sort**, so the derived `Ord` is the
+/// order the facts' `proofs` field has always been written in; the test
+/// `the_proofs_sort_as_their_names_do` holds them there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ObjectProof {
+    /// `object.array`: at an element's start inside a `new[]` array.
+    Array,
+    /// `object.embedded`: inside another object, or inside a container.
+    Embedded,
+    /// `object.global`: in a module's writable data.
+    Global,
+    /// `object.heap`: at a busy block's user start.
+    Heap,
+    /// `object.heap.free`: in a free block.
+    HeapFree,
+    /// `object.lifecycle.ctor`: a thread is in a constructor of it.
+    LifecycleCtor,
+    /// `object.lifecycle.dtor`: a thread is in a destructor of it.
+    LifecycleDtor,
+    /// `object.lifecycle.unknown`: a thread holds it and what that thread is
+    /// doing to it could not be decided. Never a proof toward the tier.
+    LifecycleUnknown,
+    /// `object.mi`: every vfptr the class's hierarchy places holds a vtable
+    /// of the same complete class.
+    Mi,
+    /// `object.pool`: a slot of a pool.
+    Pool,
+    /// `object.reach.global`: a word of a module's data points at it.
+    /// Information, not a proof toward the tier (ruling R7, the measured
+    /// ablation).
+    ReachGlobal,
+    /// `object.reach.register`: a thread's register holds a pointer to it.
+    /// Information only.
+    ReachRegister,
+    /// `object.reach.stack`: a word of some stack points at it. Information
+    /// only.
+    ReachStack,
+    /// `object.stack`: on a thread's stack.
+    Stack,
+    /// `object.stack.unbounded`: on a stack whose pointer the dump does not
+    /// hold, so a returned frame's temporary cannot be told from a live
+    /// frame's object. Never a proof toward the tier.
+    StackUnbounded,
+}
+
+impl ObjectProof {
+    /// The rule id the facts carry.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Array => "object.array",
+            Self::Embedded => "object.embedded",
+            Self::Global => "object.global",
+            Self::Heap => "object.heap",
+            Self::HeapFree => "object.heap.free",
+            Self::LifecycleCtor => "object.lifecycle.ctor",
+            Self::LifecycleDtor => "object.lifecycle.dtor",
+            Self::LifecycleUnknown => "object.lifecycle.unknown",
+            Self::Mi => "object.mi",
+            Self::Pool => "object.pool",
+            Self::ReachGlobal => "object.reach.global",
+            Self::ReachRegister => "object.reach.register",
+            Self::ReachStack => "object.reach.stack",
+            Self::Stack => "object.stack",
+            Self::StackUnbounded => "object.stack.unbounded",
+        }
+    }
+
+    /// Every proof, in the declared order (which is the order their names
+    /// sort, and the order the facts write them in).
+    pub const ALL: [Self; 15] = [
+        Self::Array,
+        Self::Embedded,
+        Self::Global,
+        Self::Heap,
+        Self::HeapFree,
+        Self::LifecycleCtor,
+        Self::LifecycleDtor,
+        Self::LifecycleUnknown,
+        Self::Mi,
+        Self::Pool,
+        Self::ReachGlobal,
+        Self::ReachRegister,
+        Self::ReachStack,
+        Self::Stack,
+        Self::StackUnbounded,
+    ];
+
+    /// Whether this is a verdict about a lifecycle (either way, or that the
+    /// census could not decide).
+    const fn lifecycle(self) -> bool {
+        matches!(
+            self,
+            Self::LifecycleCtor | Self::LifecycleDtor | Self::LifecycleUnknown
+        )
+    }
+}
+
+/// Whether a census is whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum CensusStatus {
+    /// Every captured word was scanned.
+    Ok,
+    /// [`MAX_CANDIDATE_WORDS`] stopped the scan: the objects past them are
+    /// not reported, and a `PE0193` says so.
+    RefusedCap,
+}
+
+impl CensusStatus {
+    /// The word the facts carry (`ok`, `refused:cap`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::RefusedCap => "refused:cap",
+        }
+    }
+}
+
+macro_rules! display_by_name {
+    ($($t:ty),* $(,)?) => {
+        $(impl std::fmt::Display for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.name())
+            }
+        })*
+    };
+}
+
+display_by_name!(
+    ObjectState,
+    ObjectTier,
+    ObjectLocation,
+    ClassExactness,
+    ObjectProof,
+    CensusStatus,
+);
+
+/// One reported object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReportedObject {
@@ -432,27 +704,26 @@ pub struct ReportedObject {
     pub width: u8,
     /// The complete object's start.
     pub start: u64,
-    /// `live`, `stale`, `in_construction`, `in_destruction`, `embedded`,
-    /// `array_element`.
-    pub state: &'static str,
-    /// `proven`, `observed`, `candidate`.
-    pub tier: &'static str,
-    /// `heap`, `stack`, `global`, `pool`, `array`, `embedded`.
-    pub location: &'static str,
+    /// What it is.
+    pub state: ObjectState,
+    /// How well it is proven.
+    pub tier: ObjectTier,
+    /// Where it was found.
+    pub location: ObjectLocation,
     /// The vftable of the class named, at that class's first vfptr.
     pub class_vftable: u64,
-    /// `exact` or `at_least`.
-    pub exactness: &'static str,
-    /// The proofs' rule ids.
-    pub proofs: Vec<&'static str>,
+    /// Whether the class named is the complete class.
+    pub exactness: ClassExactness,
+    /// What the census knows about it, ascending.
+    pub proofs: Vec<ObjectProof>,
 }
 
 /// The census of one dump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Census {
-    /// `ok`, or `refused:cap` when [`MAX_CANDIDATE_WORDS`] stopped the scan.
-    pub status: &'static str,
+    /// Whether the scan read every captured word.
+    pub status: CensusStatus,
     /// Vptr-like words.
     pub candidates: u64,
     /// Of those, words no proof made an object.
@@ -490,7 +761,7 @@ const HOME_SPACE: u64 = 8 + 4 * 8;
 #[must_use]
 pub fn census(input: &CensusInput<'_>) -> Census {
     census_under(input, &crate::cancel::Checkpoint::never()).unwrap_or_else(|_| Census {
-        status: "ok",
+        status: CensusStatus::Ok,
         candidates: 0,
         unverified: 0,
         objects: Vec::new(),
@@ -751,22 +1022,25 @@ pub(crate) fn census_under(
         let mut state = d.state;
         let mut exactness = d.exactness;
         let mut proofs = d.proofs.clone();
-        if matches!(state, "live" | "array_element" | "embedded") {
+        if matches!(
+            state,
+            ObjectState::Live | ObjectState::ArrayElement | ObjectState::Embedded
+        ) {
             match life.judge(d, &stacks) {
                 Judged::None => {}
                 Judged::Unknown => {
-                    exactness = "at_least";
-                    proofs.push("object.lifecycle.unknown");
+                    exactness = ClassExactness::AtLeast;
+                    proofs.push(ObjectProof::LifecycleUnknown);
                 }
                 Judged::Construction => {
-                    state = "in_construction";
-                    exactness = "at_least";
-                    proofs.push("object.lifecycle.ctor");
+                    state = ObjectState::InConstruction;
+                    exactness = ClassExactness::AtLeast;
+                    proofs.push(ObjectProof::LifecycleCtor);
                 }
                 Judged::Destruction => {
-                    state = "in_destruction";
-                    exactness = "at_least";
-                    proofs.push("object.lifecycle.dtor");
+                    state = ObjectState::InDestruction;
+                    exactness = ClassExactness::AtLeast;
+                    proofs.push(ObjectProof::LifecycleDtor);
                 }
             }
         }
@@ -774,16 +1048,16 @@ pub(crate) fn census_under(
         // pointer to it (ruling R7).
         let pointed = |set: &dyn Fn(u64) -> bool| set(d.start) || d.vptr_at.iter().any(|&a| set(a));
         if pointed(&|a| stack_set.contains(&a)) {
-            proofs.push("object.reach.stack");
+            proofs.push(ObjectProof::ReachStack);
         }
         if pointed(&|a| global_set.contains(&a)) {
-            proofs.push("object.reach.global");
+            proofs.push(ObjectProof::ReachGlobal);
         }
         if pointed(&|a| register_set.contains(&a)) {
-            proofs.push("object.reach.register");
+            proofs.push(ObjectProof::ReachRegister);
         }
         if d.place == Place::Stack && !d.bounded {
-            proofs.push("object.stack.unbounded");
+            proofs.push(ObjectProof::StackUnbounded);
         }
         proofs.sort_unstable();
         proofs.dedup();
@@ -794,7 +1068,7 @@ pub(crate) fn census_under(
             state,
             tier,
             location: d.location,
-            class_vftable: if exactness == "exact" {
+            class_vftable: if exactness == ClassExactness::Exact {
                 d.class_key
             } else {
                 d.seen_head
@@ -816,7 +1090,11 @@ pub(crate) fn census_under(
         &isolated,
     ));
     Ok(Census {
-        status: if stopped { "refused:cap" } else { "ok" },
+        status: if stopped {
+            CensusStatus::RefusedCap
+        } else {
+            CensusStatus::Ok
+        },
         candidates: words.len() as u64,
         unverified: words.len() as u64 - used.min(words.len() as u64),
         objects,
@@ -837,24 +1115,30 @@ pub fn write_facts(out: &mut String, census: &Census) {
     let _ = writeln!(
         out,
         "census\t{}\t{:x}\t{:x}",
-        census.status, census.candidates, census.unverified
+        census.status.name(),
+        census.candidates,
+        census.unverified
     );
     for o in &census.objects {
         let proofs = if o.proofs.is_empty() {
             "-".to_string()
         } else {
-            o.proofs.join(",")
+            o.proofs
+                .iter()
+                .map(|p| p.name())
+                .collect::<Vec<_>>()
+                .join(",")
         };
         let _ = writeln!(
             out,
             "cobject\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{proofs}",
             fact_width(o.width),
             o.start,
-            o.state,
-            o.tier,
-            o.location,
+            o.state.name(),
+            o.tier.name(),
+            o.location.name(),
             o.class_vftable,
-            o.exactness
+            o.exactness.name()
         );
     }
     for &(width, address, value) in &census.words {
@@ -890,7 +1174,7 @@ fn unbounded_because(t: &ThreadRoots) -> String {
             "the stack pointer {sp:#x} is outside the stack [{:#x}, {:#x})",
             t.stack.0, t.stack.1
         ),
-        (None, Some(reason)) => reason.clone(),
+        (None, Some(refusal)) => refusal.to_string(),
         (None, None) => "the dump holds no stack pointer for this world".to_string(),
     }
 }
@@ -1662,13 +1946,13 @@ struct Draft {
     head_vas: Vec<u64>,
     /// Where each of the object's vptrs is.
     vptr_at: Vec<u64>,
-    exactness: &'static str,
-    state: &'static str,
-    location: &'static str,
+    exactness: ClassExactness,
+    state: ObjectState,
+    location: ObjectLocation,
     place: Place,
     /// For a stack object: whether its thread's stack pointer is known.
     bounded: bool,
-    proofs: Vec<&'static str>,
+    proofs: Vec<ObjectProof>,
     user: Option<u64>,
     /// The block's user bytes, when the heap walk measured them.
     user_size: Option<u64>,
@@ -1908,15 +2192,23 @@ fn draft_of(
     // destructor chain rewrites vptrs (ruling R5).
     let exact = head_vas.len() as u16 >= class_tables && class_tables > 0 && place != Place::Free;
     let (state, location, proof) = match place {
-        Place::Free => ("stale", "heap", "object.heap.free"),
-        Place::Busy => ("live", "heap", "object.heap"),
-        Place::Stack => ("live", "stack", "object.stack"),
-        Place::Global => ("live", "global", "object.global"),
+        Place::Free => (
+            ObjectState::Stale,
+            ObjectLocation::Heap,
+            ObjectProof::HeapFree,
+        ),
+        Place::Busy => (ObjectState::Live, ObjectLocation::Heap, ObjectProof::Heap),
+        Place::Stack => (ObjectState::Live, ObjectLocation::Stack, ObjectProof::Stack),
+        Place::Global => (
+            ObjectState::Live,
+            ObjectLocation::Global,
+            ObjectProof::Global,
+        ),
         Place::None => return None,
     };
     let mut proofs = vec![proof];
     if head_vas.len() >= 2 {
-        proofs.push("object.mi");
+        proofs.push(ObjectProof::Mi);
     }
     Some(Draft {
         width,
@@ -1925,7 +2217,11 @@ fn draft_of(
         seen_head,
         head_vas,
         vptr_at,
-        exactness: if exact { "exact" } else { "at_least" },
+        exactness: if exact {
+            ClassExactness::Exact
+        } else {
+            ClassExactness::AtLeast
+        },
         state,
         location,
         place,
@@ -2009,10 +2305,10 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
         }
     }
     let embed = |d: &mut Draft| {
-        d.location = "embedded";
-        d.state = "embedded";
+        d.location = ObjectLocation::Embedded;
+        d.state = ObjectState::Embedded;
         d.legal = false;
-        d.proofs.push("object.embedded");
+        d.proofs.push(ObjectProof::Embedded);
     };
     for (&(width, user), indexes) in &by_user {
         let size = drafts[indexes[0]].user_size;
@@ -2029,10 +2325,10 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
             for &i in indexes {
                 let d = &mut drafts[i];
                 if d.start >= first && (d.start - first).is_multiple_of(element) {
-                    d.location = "array";
-                    d.state = "array_element";
+                    d.location = ObjectLocation::Array;
+                    d.state = ObjectState::ArrayElement;
                     d.legal = true;
-                    d.proofs.push("object.array");
+                    d.proofs.push(ObjectProof::Array);
                 } else {
                     embed(d);
                 }
@@ -2068,18 +2364,18 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
             };
             for &i in indexes {
                 let d = &mut drafts[i];
-                d.location = "pool";
+                d.location = ObjectLocation::Pool;
                 d.legal = false;
-                d.proofs.push("object.pool");
+                d.proofs.push(ObjectProof::Pool);
                 let in_free = free
                     .range(..=d.start)
                     .next_back()
                     .is_some_and(|&slot| d.start < slot + stride);
                 if in_free {
-                    d.state = "stale";
-                    d.exactness = "at_least";
-                    d.proofs.retain(|p| *p != "object.heap");
-                    d.proofs.push("object.heap.free");
+                    d.state = ObjectState::Stale;
+                    d.exactness = ClassExactness::AtLeast;
+                    d.proofs.retain(|p| *p != ObjectProof::Heap);
+                    d.proofs.push(ObjectProof::HeapFree);
                 }
             }
             continue;
@@ -2243,7 +2539,10 @@ fn isolated_unbounded_stack(d: &Draft, stack_starts: &[u64]) -> bool {
 }
 
 fn suppress_decoy(d: &Draft, strong_tail: &HashMap<(u8, u64), bool>, mem: &Mem<'_>) -> bool {
-    if d.place != Place::Busy || d.head_vas.len() != 1 || d.location != "heap" || d.state != "live"
+    if d.place != Place::Busy
+        || d.head_vas.len() != 1
+        || d.location != ObjectLocation::Heap
+        || d.state != ObjectState::Live
     {
         return false;
     }
@@ -2277,11 +2576,16 @@ fn suppress_decoy(d: &Draft, strong_tail: &HashMap<(u8, u64), bool>, mem: &Mem<'
 /// - **Candidate**: the rest, and always an object inside a non-polymorphic
 ///   container (ruling R4: a copied image is byte for byte a member) or on
 ///   a stack whose pointer the dump does not hold.
-fn tier_of(d: &Draft, proofs: &[&str], state: &str, exactness: &str) -> &'static str {
+fn tier_of(
+    d: &Draft,
+    proofs: &[ObjectProof],
+    state: ObjectState,
+    exactness: ClassExactness,
+) -> ObjectTier {
     if d.capped || (d.place == Place::Stack && !d.bounded) {
-        return "candidate";
+        return ObjectTier::Candidate;
     }
-    let lifecycle = proofs.iter().any(|p| p.starts_with("object.lifecycle"));
+    let lifecycle = proofs.iter().any(|p| p.lifecycle());
     let inside = match d.place {
         Place::Busy => match (d.user, d.user_size) {
             (Some(user), Some(size)) => d.vptr_at.iter().all(|&a| {
@@ -2293,35 +2597,42 @@ fn tier_of(d: &Draft, proofs: &[&str], state: &str, exactness: &str) -> &'static
         Place::Free | Place::None => false,
     };
     if d.head_vas.len() >= 2
-        && exactness == "exact"
+        && exactness == ClassExactness::Exact
         && !d.conflict
         && d.legal
         && inside
         && !lifecycle
-        && matches!(state, "live" | "array_element")
+        && matches!(state, ObjectState::Live | ObjectState::ArrayElement)
     {
-        return "proven";
+        return ObjectTier::Proven;
     }
     let counted = proofs
         .iter()
         .filter(|p| match **p {
-            "object.heap" => d.location != "pool",
-            "object.stack"
-            | "object.global"
-            | "object.heap.free"
-            | "object.mi"
-            | "object.array"
-            | "object.pool"
-            | "object.embedded"
-            | "object.lifecycle.ctor"
-            | "object.lifecycle.dtor" => true,
-            _ => false,
+            // A pool slot's busy block says the pool is in use, not the slot.
+            ObjectProof::Heap => d.location != ObjectLocation::Pool,
+            ObjectProof::Stack
+            | ObjectProof::Global
+            | ObjectProof::HeapFree
+            | ObjectProof::Mi
+            | ObjectProof::Array
+            | ObjectProof::Pool
+            | ObjectProof::Embedded
+            | ObjectProof::LifecycleCtor
+            | ObjectProof::LifecycleDtor => true,
+            // A reach proof is information, not a proof of the object, and
+            // neither is a lifecycle left unknown or an unbounded stack.
+            ObjectProof::LifecycleUnknown
+            | ObjectProof::ReachGlobal
+            | ObjectProof::ReachRegister
+            | ObjectProof::ReachStack
+            | ObjectProof::StackUnbounded => false,
         })
         .count();
     if counted >= 2 {
-        "observed"
+        ObjectTier::Observed
     } else {
-        "candidate"
+        ObjectTier::Candidate
     }
 }
 

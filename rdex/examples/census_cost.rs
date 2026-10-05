@@ -129,8 +129,8 @@ fn main() {
         let mut by_location: BTreeMap<&str, usize> = BTreeMap::new();
         let mut by_state: BTreeMap<&str, usize> = BTreeMap::new();
         for o in &census.objects {
-            *by_location.entry(o.location).or_default() += 1;
-            *by_state.entry(o.state).or_default() += 1;
+            *by_location.entry(o.location.name()).or_default() += 1;
+            *by_state.entry(o.state.name()).or_default() += 1;
         }
         let mut refusals: BTreeMap<&str, usize> = BTreeMap::new();
         for r in &census.refusals {
@@ -152,7 +152,7 @@ fn main() {
         );
         println!(
             "  census: status {}, {} candidate words, {} unverified, {} objects, by location {by_location:?}, by state {by_state:?}, refusals {refusals:?}",
-            census.status,
+            census.status.name(),
             census.candidates,
             census.unverified,
             census.objects.len()
