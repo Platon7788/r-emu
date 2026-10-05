@@ -1031,7 +1031,8 @@ fn injection_report(
         | Injection::DropThread
         | Injection::DropCensusObject
         | Injection::FlipCensusState
-        | Injection::FlipCensusClass => {
+        | Injection::FlipCensusClass
+        | Injection::DropCensusRecall => {
             // The truth's comparators run on a witness only; a real
             // process has neither the comparator nor the injection.
             let Some(t) = truth else { return };
@@ -1039,7 +1040,8 @@ fn injection_report(
                 Injection::ChangeWord => C_OBJECTS,
                 Injection::DropCensusObject
                 | Injection::FlipCensusState
-                | Injection::FlipCensusClass => C_CENSUS,
+                | Injection::FlipCensusClass
+                | Injection::DropCensusRecall => C_CENSUS,
                 _ => C_PROCESS,
             };
             let Some(i) = at("t0") else {
@@ -1073,6 +1075,17 @@ fn injection_report(
                 let missed =
                     |g: &crate::corpus::dumpfacts::Facts| super::census::census(g, t).missed();
                 moved(missed(&base.facts), missed(&f))
+            } else if what == Injection::DropCensusRecall {
+                // The run fails: a recall-floor violation the base did not
+                // have. `t0` is a full-memory dump.
+                let floors = |g: &crate::corpus::dumpfacts::Facts| {
+                    super::census::census(g, t)
+                        .violations(true)
+                        .iter()
+                        .filter(|v| v.starts_with(super::census::RECALL_FLOOR))
+                        .count()
+                };
+                moved(floors(&base.facts), floors(&f))
             } else if matches!(
                 what,
                 Injection::FlipCensusState | Injection::FlipCensusClass

@@ -938,6 +938,7 @@ pub(crate) fn inject_truth(what: Injection, facts: &mut Facts, truth: &Truth) ->
         Injection::DropCensusObject => super::census::drop_matched_object(facts, truth),
         Injection::FlipCensusState => super::census::flip_matched_state(facts, truth),
         Injection::FlipCensusClass => super::census::flip_matched_class(facts, truth),
+        Injection::DropCensusRecall => super::census::drop_matched_object(facts, truth),
         _ => None,
     }
 }
@@ -971,10 +972,14 @@ pub(crate) enum Injection {
     /// Task K2, stage RED: one census object judged right given another
     /// class of the witness's, named exact.
     FlipCensusClass,
+    /// Task K2 fix round G3: one census object that matched a truth object
+    /// dropped from a full-memory dump, which must **fail the run** (the
+    /// per-location recall floor), not only move a count.
+    DropCensusRecall,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 14] = [
+    pub(crate) const ALL: [Injection; 15] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
@@ -989,6 +994,7 @@ impl Injection {
         Injection::DropCensusObject,
         Injection::FlipCensusState,
         Injection::FlipCensusClass,
+        Injection::DropCensusRecall,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -1007,6 +1013,7 @@ impl Injection {
             Injection::DropCensusObject => "drop-census-object",
             Injection::FlipCensusState => "flip-census-state",
             Injection::FlipCensusClass => "flip-census-class",
+            Injection::DropCensusRecall => "drop-census-recall",
         }
     }
 
@@ -1125,7 +1132,8 @@ pub(crate) fn inject_where(
         | Injection::DropThread
         | Injection::DropCensusObject
         | Injection::FlipCensusState
-        | Injection::FlipCensusClass => None,
+        | Injection::FlipCensusClass
+        | Injection::DropCensusRecall => None,
     }
 }
 
@@ -1224,6 +1232,7 @@ mod tests {
             freed: vec![],
             globals: vec![],
             decoys: vec![],
+            foreign: vec![],
             arrays: vec![],
             vftables: vec![],
             chains: BTreeMap::new(),
@@ -1606,6 +1615,7 @@ mod tests {
             reach: "referenced".into(),
             container: 0,
             index: -1,
+            thread: 0,
         });
         truth.modules.push(Module {
             path: "w.exe".into(),

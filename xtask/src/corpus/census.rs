@@ -59,21 +59,28 @@
 //!   live" (`Stale::reused`);
 //! - **a lifecycle rdex could not decide**: an object reported `live` with
 //!   `object.lifecycle.unknown` whose truth state is `in_construction` or
-//!   `in_destruction` is
-//!   neither right nor wrong (`lifecycle_unknown`). Any other state reported
-//!   for such an object is judged as usual. The excusal holds only in a
-//!   dump where the census itself refused a stack, its analysis or a
-//!   module's code (`PE0191`, `PE0194`, `PE0195`): anywhere else it is a
-//!   violation. `object.lifecycle.unknown` is set for a stack pointer the
-//!   dump does not hold, for a ceiling, for a frame no entry names, for
-//!   threads that disagree, and for code the dump does not hold — not for
-//!   the first of those alone.
+//!   `in_destruction` is neither right nor wrong (`lifecycle_unknown`) —
+//!   **only when a census refusal names the thread the truth parked with it**
+//!   (`PE0191` or `PE0197`, subject `thread <id> …`; task K2 fix round G3,
+//!   the re-review's I6: any `PE0191`/`PE0194`/`PE0195` anywhere used to
+//!   excuse every unknown lifecycle in the dump). Without such a refusal it
+//!   is wrong, and a violation at every tier. Any other state reported for
+//!   such an object is judged as usual.
 //!
-//! The census's own refusals (`crefusal`, `PE0190`..`PE0196`) are counted
+//! The census's own refusals (`crefusal`, `PE0190`..`PE0197`) are counted
 //! by code. Only `PE0190`..`PE0194` can explain finding nothing
-//! ([`CENSUS_REFUSALS`]): `PE0195` names code the census could not read and
-//! `PE0196` the objects its two copy-versus-instance rules withheld, and
-//! neither excuses an empty census.
+//! ([`CENSUS_REFUSALS`]): `PE0195` names code the census could not read,
+//! `PE0196` the objects its two copy-versus-instance rules withheld and
+//! `PE0197` the lifecycles it left undecided, and none excuses an empty
+//! census.
+//!
+//! **Recall has a floor** (fix round G3, I6): on a full-memory dump every
+//! location's truth objects compared must all be found
+//! ([`RECALL_TOLERANCE`] = 0 missed, set from the measured GREEN figures,
+//! 58/58 per leg), so a census that loses an object fails the run instead of
+//! moving a count. And **every report whose vftable lies in the witness's
+//! module is judged**, its class named by the truth or not: one at no truth
+//! object is wrong.
 //!
 //! Counts, and for the witness only, the addresses of the wrong and missed
 //! reports (`wrong_at`, `missed_at`): a witness's addresses are the test's
@@ -197,6 +204,10 @@ pub(crate) struct CensusReport {
     pub reached_from: BTreeMap<String, usize>,
     /// Census objects whose class is not the witness's own: not judged.
     pub outside: usize,
+    /// Census objects of a class the truth names as the toolchain's
+    /// (`type_info`), by class: set apart by name, never judged (fix round
+    /// G3).
+    pub foreign: BTreeMap<String, usize>,
     /// Rule B's recall, by location.
     pub b_recall: BTreeMap<String, Recall>,
     /// Rule B's precision (it has one state, live).
@@ -229,6 +240,10 @@ pub(crate) struct CensusReport {
     /// Each truth object compared and not found: its address, class,
     /// storage and state.
     pub missed_at: Vec<String>,
+    /// Reports `live` with `object.lifecycle.unknown` for an object the
+    /// truth has mid-lifecycle, with no census refusal naming the thread the
+    /// truth parked with it: judged wrong, and each a violation.
+    pub lifecycle_unexcused: Vec<String>,
     /// The starts of the reports judged right at a truth object's start,
     /// with their tiers: what the flip injections change.
     pub right_at: Vec<(u64, String)>,
@@ -284,11 +299,6 @@ impl CensusReport {
         self.precision.values().map(|p| p.wrong).sum()
     }
 
-    /// Reports whose lifecycle was set apart (`object.lifecycle.unknown`).
-    pub(crate) fn lifecycle_excused(&self) -> usize {
-        self.precision.values().map(|p| p.lifecycle_unknown).sum()
-    }
-
     /// Whether the census refused part of this dump by a code that can
     /// explain finding nothing (`PE0190`..`PE0194`).
     fn refused_any(&self) -> bool {
@@ -304,9 +314,10 @@ impl CensusReport {
     ///   tier's precision (state and class) below 99.5%;
     /// - a freed object reported live at the observed or proven tier;
     /// - a decoy reported as an object at the observed or proven tier;
-    /// - a lifecycle set apart as unknown in a dump where the census refused
-    ///   no stack, no analysis and no module's code (`PE0191`, `PE0194`,
-    ///   `PE0195`);
+    /// - a lifecycle set apart as unknown with no census refusal naming the
+    ///   thread the truth parked with the object (fix round G3);
+    /// - in a full-memory dump, any location whose compared truth objects
+    ///   are not all found (more than [`RECALL_TOLERANCE`] missed);
     /// - none of the compared truth objects found, unless a census refusal
     ///   (`PE0190`..`PE0194`; `PE0195` and `PE0196` do not) says why;
     /// - in a full-memory dump (`full_memory`), a `PE0190` naming the
@@ -363,15 +374,24 @@ impl CensusReport {
                 self.decoys_as_objects
             ));
         }
-        let excused = self.lifecycle_excused();
-        if excused > 0
-            && !self.refusals.contains_key("PE0191")
-            && !self.refusals.contains_key("PE0194")
-            && !self.refusals.contains_key("PE0195")
-        {
+        if !self.lifecycle_unexcused.is_empty() {
             v.push(format!(
-                "{excused} lifecycle(s) set apart as unknown, but the census refused no stack, no analysis and no module's code (no PE0191, no PE0194, no PE0195)"
+                "{} lifecycle(s) set apart as unknown with no census refusal naming the thread parked with the object: {:?}",
+                self.lifecycle_unexcused.len(),
+                self.lifecycle_unexcused
             ));
+        }
+        if full_memory {
+            for (location, rec) in &self.recall {
+                let missed = rec.compared() - rec.found;
+                if missed > RECALL_TOLERANCE {
+                    v.push(format!(
+                        "{RECALL_FLOOR} {location}: {}/{} found, {missed} missed (tolerance {RECALL_TOLERANCE})",
+                        rec.found,
+                        rec.compared()
+                    ));
+                }
+            }
         }
         if self.units() > 0 && self.found() == 0 && !self.refused_any() {
             v.push(format!(
@@ -396,6 +416,16 @@ pub(crate) const CENSUS_REFUSALS: [&str; 5] = ["PE0190", "PE0191", "PE0192", "PE
 /// The most addresses listed in `wrong_at` and in `missed_at`.
 const MAX_LISTED: usize = 128;
 
+/// The truth objects of one location a full-memory dump's census may miss:
+/// none. Set from the measured GREEN figures (task K2 stage GREEN part 2:
+/// 58/58 on every full cell of every leg, every location whole); a census
+/// that loses one fails the run (fix round G3, I6).
+pub(crate) const RECALL_TOLERANCE: usize = 0;
+
+/// How a recall-floor violation begins: what the `drop-census-recall`
+/// injection looks for.
+pub(crate) const RECALL_FLOOR: &str = "recall below its floor:";
+
 /// The method's floor on the observed tier's precision (state and class)
 /// on the witness (ruling R8). The proven tier's is 100%; the candidate
 /// tier has none.
@@ -418,13 +448,41 @@ pub(crate) fn expected_state(o: &LiveObject) -> &'static str {
 /// the dump does not hold — not the first of those alone.
 pub(crate) const LIFECYCLE_UNKNOWN: &str = "object.lifecycle.unknown";
 
-/// Whether `o`'s state is set apart rather than judged against `want`:
-/// reported `live` with [`LIFECYCLE_UNKNOWN`] for an object the truth has
-/// in construction or destruction. Nothing else is excused.
+/// Whether `o` is reported `live` with [`LIFECYCLE_UNKNOWN`] for an object
+/// the truth has in construction or destruction: set apart rather than
+/// judged when [`lifecycle_excused`] says a refusal names its thread.
 pub(crate) fn lifecycle_not_judged(o: &CensusObject, want: &str) -> bool {
     o.state == "live"
         && matches!(want, "in_construction" | "in_destruction")
         && o.proofs.iter().any(|p| p == LIFECYCLE_UNKNOWN)
+}
+
+/// The threads a census refusal names (`PE0191` or `PE0197`, subject
+/// `thread <id> …`): the only ones whose objects' unknown lifecycles are
+/// excused (fix round G3, I6).
+pub(crate) fn threads_named(refusals: &[(String, String)]) -> BTreeSet<u32> {
+    refusals
+        .iter()
+        .filter(|(code, _)| code == "PE0191" || code == "PE0197")
+        .filter_map(|(_, subject)| {
+            subject
+                .strip_prefix("thread ")
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|id| id.parse().ok())
+        })
+        .collect()
+}
+
+/// Whether `o`'s unknown lifecycle is excused: [`lifecycle_not_judged`],
+/// and a census refusal names the thread the truth parked with the object.
+pub(crate) fn lifecycle_excused(
+    o: &CensusObject,
+    truth: &LiveObject,
+    named: &BTreeSet<u32>,
+) -> bool {
+    lifecycle_not_judged(o, expected_state(truth))
+        && truth.thread != 0
+        && named.contains(&truth.thread)
 }
 
 /// `o`'s tier with its `object.reach.*` proofs removed, by rdex's own rule
@@ -436,6 +494,11 @@ pub(crate) fn lifecycle_not_judged(o: &CensusObject, want: &str) -> bool {
 pub(crate) fn tier_without_reach(o: &CensusObject) -> &'static str {
     if o.tier == "proven" {
         return "proven";
+    }
+    // Ruling L1 (fix round G3): a lifecycle state is a candidate whatever
+    // it holds.
+    if matches!(o.state.as_str(), "in_construction" | "in_destruction") {
+        return "candidate";
     }
     let proofs: Vec<&String> = o
         .proofs
@@ -487,6 +550,7 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
     for (code, _) in &c.refusals {
         *r.refusals.entry(code.clone()).or_default() += 1;
     }
+    let named = threads_named(&c.refusals);
     // The witness's own executable, by file name: the subject of a PE0190
     // is the module's path.
     let file_name = |path: &str| -> String {
@@ -564,7 +628,7 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         let want = expected_state(o);
         if found.state == want {
             rec.state_right += 1;
-        } else if lifecycle_not_judged(found, want) {
+        } else if lifecycle_excused(found, o, &named) {
             rec.lifecycle_unknown += 1;
         }
         match (class_name(found.class_vftable), found.exactness.as_str()) {
@@ -651,7 +715,26 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         // also holds the compiler's own classes; judging those as the
         // witness's objects invents failures the truth cannot refute. At a
         // truth object's start, though, any class is judged.
-        if at_truth.is_none() && !o.class_vftable.is_some_and(|va| class_of.contains_key(&va)) {
+        // Fix round G3: a class the truth names as the toolchain's
+        // (`type_info`: every RTTI type descriptor is an instance) is set
+        // apart by name; the truth does not list its instances.
+        if at_truth.is_none()
+            && let Some((class, _)) = t
+                .foreign
+                .iter()
+                .find(|(_, va)| o.class_vftable == Some(*va))
+        {
+            *r.foreign.entry(class.clone()).or_default() += 1;
+            continue;
+        }
+        // Fix round G3 (I6): any other class whose vftable lies in the
+        // witness's module is the witness's, named by the truth or not, and
+        // judged.
+        if at_truth.is_none()
+            && !o
+                .class_vftable
+                .is_some_and(|va| class_of.contains_key(&va) || in_module(va))
+        {
             r.outside += 1;
             continue;
         }
@@ -659,7 +742,18 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         let outcome = if let Some(truth) = at_truth {
             let want = expected_state(truth);
             truth_said = format!("{want} {} ({})", truth.class, truth.storage);
-            if o.state != want && !lifecycle_not_judged(o, want) {
+            if lifecycle_not_judged(o, want) && !lifecycle_excused(o, truth, &named) {
+                if r.lifecycle_unexcused.len() < MAX_LISTED {
+                    r.lifecycle_unexcused.push(format!(
+                        "{:#x} {} (thread {})",
+                        o.start, truth.class, truth.thread
+                    ));
+                }
+                Outcome::Wrong(format!(
+                    "{} with object.lifecycle.unknown for a {want} object, its thread named by no refusal",
+                    o.state
+                ))
+            } else if o.state != want && !lifecycle_not_judged(o, want) {
                 Outcome::Wrong(format!("{} for a {want} object", o.state))
             } else if let Some(why) = class_judged(o, &truth.class) {
                 Outcome::Wrong(why)
@@ -871,8 +965,8 @@ pub(crate) fn render(r: &CensusReport) -> String {
     };
     let _ = write!(
         s,
-        "status {}, {} candidate words, {} unverified, {} objects outside the witness's classes, refusals {:?}",
-        r.status, r.candidates, r.unverified, r.outside, r.refusals
+        "status {}, {} candidate words, {} unverified, {} objects outside the witness's module, the toolchain's set apart {:?}, refusals {:?}",
+        r.status, r.candidates, r.unverified, r.outside, r.foreign, r.refusals
     );
     for (location, rec) in &r.recall {
         let _ = write!(
@@ -938,6 +1032,9 @@ pub(crate) fn render(r: &CensusReport) -> String {
     }
     for line in &r.missed_at {
         let _ = write!(s, "\n       MISSED {line}");
+    }
+    for line in &r.lifecycle_unexcused {
+        let _ = write!(s, "\n       LIFECYCLE UNEXCUSED {line}");
     }
     let _ = write!(
         s,
@@ -1121,6 +1218,7 @@ mod tests {
             reach: "referenced".into(),
             container: 0,
             index: -1,
+            thread: 0,
         }
     }
 
@@ -1165,6 +1263,7 @@ mod tests {
                 value: CIRCLE,
                 class: "Circle".into(),
             }],
+            foreign: vec![],
             arrays: vec![],
             vftables: vec![],
             chains: BTreeMap::new(),
@@ -1404,18 +1503,55 @@ mod tests {
         let (mut f, mut t) = world();
         t.objects[0].state = "in_construction".into();
         t.objects[1].state = "in_destruction".into();
+        t.objects[0].thread = 7;
+        t.objects[1].thread = 7;
         let c = f.census.as_mut().unwrap();
         for o in &mut c.objects[..3] {
             o.proofs.push(LIFECYCLE_UNKNOWN.into());
         }
-        // The excusal stands only beside the census's own refusal of a
-        // stack (or of its analysis): without it, it is a violation.
+        // The excusal stands only beside a census refusal naming the thread
+        // the truth parked with the object (fix round G3, I6): without one,
+        // each is wrong and a violation, whatever else the census refused.
+        for refusals in [
+            vec![],
+            vec![("PE0194".to_string(), "census flow steps".to_string())],
+            vec![("PE0195".to_string(), "module 0x400000 section".to_string())],
+            vec![(
+                "PE0197".to_string(),
+                "thread 8 64-bit lifecycle".to_string(),
+            )],
+            vec![(
+                "PE0196".to_string(),
+                "thread 7 64-bit lifecycle".to_string(),
+            )],
+        ] {
+            let c = f.census.as_mut().unwrap();
+            c.refusals = refusals.clone();
+            let r = census(&f, &t);
+            assert_eq!(r.lifecycle_unexcused.len(), 2, "{refusals:?}");
+            let v = r.violations(true);
+            assert!(
+                v.iter().any(|s| s.contains(
+                    "2 lifecycle(s) set apart as unknown with no census refusal naming the thread"
+                )),
+                "{refusals:?}: {v:?}"
+            );
+            assert!(render(&r).contains("LIFECYCLE UNEXCUSED"));
+        }
+        // The thread of an object the truth has 0 for is never named.
+        let c = f.census.as_mut().unwrap();
+        c.refusals = vec![("PE0197".into(), "thread 0 64-bit lifecycle".into())];
+        let mut t0 = t.clone();
+        t0.objects[0].thread = 0;
+        t0.objects[1].thread = 0;
+        assert_eq!(census(&f, &t0).lifecycle_unexcused.len(), 2);
+        // A PE0197 naming the thread excuses; so does the PE0191 of its
+        // stack.
+        let c = f.census.as_mut().unwrap();
+        c.refusals = vec![("PE0197".into(), "thread 7 64-bit lifecycle".into())];
         let r = census(&f, &t);
-        let v = r.violations(true);
-        assert!(
-            v.iter().any(|s| s.contains("2 lifecycle(s) set apart")),
-            "{v:?}"
-        );
+        assert!(r.lifecycle_unexcused.is_empty());
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
         let c = f.census.as_mut().unwrap();
         c.refusals = vec![("PE0191".into(), "thread 7 32-bit stack".into())];
         let r = census(&f, &t);
@@ -1457,6 +1593,71 @@ mod tests {
             r.wrong["proven in_destruction for a in_construction object"],
             1
         );
+    }
+
+    /// Fix round G3, I6: on a full-memory dump a location with a truth
+    /// object compared and not found fails the run (tolerance 0); on another
+    /// dump it is counted and listed only.
+    #[test]
+    fn recall_has_a_floor_on_a_full_memory_dump() {
+        let (mut f, t) = world();
+        assert!(census(&f, &t).violations(true).is_empty());
+        let c = f.census.as_mut().unwrap();
+        c.objects.retain(|o| o.start != HEAP + 0x70);
+        let r = census(&f, &t);
+        assert_eq!(r.recall["stack"].found, 0);
+        let v = r.violations(true);
+        assert_eq!(
+            v,
+            vec![format!(
+                "{RECALL_FLOOR} stack: 0/1 found, 1 missed (tolerance {RECALL_TOLERANCE})"
+            )]
+        );
+        assert!(r.violations(false).is_empty(), "{:?}", r.violations(false));
+        // The injection that drops a found object is what makes it fire.
+        let (mut g, t) = world();
+        let before = census(&g, &t)
+            .violations(true)
+            .iter()
+            .filter(|v| v.starts_with(RECALL_FLOOR))
+            .count();
+        assert!(drop_matched_object(&mut g, &t).is_some());
+        let after = census(&g, &t)
+            .violations(true)
+            .iter()
+            .filter(|v| v.starts_with(RECALL_FLOOR))
+            .count();
+        assert_eq!((before, after), (0, 1));
+    }
+
+    /// Fix round G3, I6: a report whose vftable lies in the witness's
+    /// module is judged though the truth names no class for it: at no truth
+    /// object it is wrong. One outside the module is not judged.
+    #[test]
+    fn a_report_of_a_class_in_the_witness_module_is_judged() {
+        let (mut f, t) = world();
+        const UNNAMED: u64 = IMAGE + 0x3000;
+        let c = f.census.as_mut().unwrap();
+        c.objects
+            .push(cobject(HEAP + 0x500, "live", "observed", UNNAMED, "exact"));
+        c.objects.push(cobject(
+            HEAP + 0x600,
+            "live",
+            "observed",
+            0x7ff0_0000,
+            "exact",
+        ));
+        let r = census(&f, &t);
+        assert_eq!(r.outside, 1);
+        assert_eq!(r.wrong["observed live at no object of the truth"], 1);
+        assert!(!r.violations(true).is_empty());
+        // The toolchain's class the truth names is set apart by name.
+        let mut t = t;
+        t.foreign.push(("type_info".into(), UNNAMED));
+        let r = census(&f, &t);
+        assert_eq!(r.foreign["type_info"], 1);
+        assert!(r.wrong.is_empty(), "{:?}", r.wrong);
+        assert!(render(&r).contains(r#"set apart {"type_info": 1}"#));
     }
 
     /// The census's refusals are counted by code, in the witness's census
@@ -1655,12 +1856,19 @@ mod tests {
             v.iter().any(|s| s.contains("witness's own executable")),
             "{v:?}"
         );
-        // Another module's PE0190 is not the witness's.
+        // Another module's PE0190 is not the witness's. It explains finding
+        // nothing on a dump that lost memory; on a full-memory dump the
+        // recall floor still fails every location it emptied (fix round G3,
+        // I6: a refusal of another module's types does not excuse the
+        // witness's objects).
         let c = f.census.as_mut().unwrap();
         c.refusals = vec![("PE0190".into(), r"C:\Windows\System32\ntdll.dll".into())];
         let r = census(&f, &t);
         assert!(!r.witness_types_refused);
-        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
+        assert!(r.violations(false).is_empty(), "{:?}", r.violations(false));
+        let v = r.violations(true);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().all(|s| s.starts_with(RECALL_FLOOR)), "{v:?}");
     }
 
     /// Rule 12: each flip injection turns a right report wrong, so the

@@ -62,6 +62,10 @@ pub(crate) struct LiveObject {
     pub container: u64,
     /// Task K2: the element's index in its array, -1 otherwise.
     pub index: i64,
+    /// Task K2 fix round G3: the thread parked with it mid-lifecycle (the
+    /// one inside its constructor or destructor); 0 for a live object, and
+    /// in a truth written before it was recorded.
+    pub thread: u32,
 }
 
 impl LiveObject {
@@ -136,6 +140,10 @@ pub(crate) struct Truth {
     pub freed: Vec<FreedObject>,
     pub globals: Vec<Global>,
     pub decoys: Vec<Decoy>,
+    /// Task K2 fix round G3: the toolchain's classes whose vftables lie in
+    /// the witness's module and whose instances the truth does not list
+    /// (`type_info`), `(class, vftable)`; none in a truth written before.
+    pub foreign: Vec<(String, u64)>,
     /// Task K2: the `new[]` blocks (none in a truth written before them).
     pub arrays: Vec<ArrayBlock>,
     /// Every class's vftables, the bases' too.
@@ -261,6 +269,13 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
                 }
                 Some(_) => return Err("object: `index` is not a number".to_string()),
             };
+            let thread = match o.get("thread") {
+                None => 0,
+                Some(Json::Int(n)) => {
+                    u32::try_from(*n).map_err(|_| "object: `thread` is out of range")?
+                }
+                Some(_) => return Err("object: `thread` is not a number".to_string()),
+            };
             let state = optional_text("state", "live")?;
             if !matches!(
                 state.as_str(),
@@ -278,6 +293,7 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
                 reach: optional_text("reach", "")?,
                 container,
                 index,
+                thread,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -317,6 +333,14 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    // Fix round G3's foreign classes: optional, as below.
+    let foreign = match v.get("foreign") {
+        None => Vec::new(),
+        Some(_) => array(&v, "foreign")?
+            .iter()
+            .map(|f| Ok((text(f, "class", "foreign")?, hex(f, "value", "foreign")?)))
+            .collect::<Result<Vec<_>, String>>()?,
+    };
     // Task K2's new[] blocks: optional, as above.
     let arrays = match v.get("arrays") {
         None => Vec::new(),
@@ -403,6 +427,7 @@ pub(crate) fn read(text_in: &str) -> Result<Truth, String> {
         freed,
         globals,
         decoys,
+        foreign,
         arrays,
         vftables,
         chains,
