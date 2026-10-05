@@ -220,9 +220,31 @@ reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check
 # with the test that kills it (the final runs' verdicts are the evidence),
 # and four by deletion — their code is gone, so `generated` counts them and
 # the final `--list` does not. Line numbers are the first run's.
+#
+# THE CLAIMED-RANGE RULING (the coordinator on 8a1ef053): the hidden-module
+# door no longer lets a listed module's claimed range cover anything; it uses
+# the module set's `SweepSkip`, `ClaimIndex` and a new shared `call_header`,
+# and both doors take an extent's second witnesses from a new shared
+# `ExtentWitnesses`. Measured by a run scoped to what that change touched:
+#
+#   git diff 8a1ef053 -- rdex/src/minidump_modules/module_set.rs \
+#                        rdex/src/minidump_modules.rs > diff-claims.patch
+#   cargo mutants -j 3 --timeout 600 --build-timeout 1200 -p rdex
+#                 --in-diff diff-claims.patch
+#                 -C --lib -C --test=module_set_host_oracle
+#                 -C --test=hidden_modules_test -C --test=hostile_input_test
+#                 --cargo-test-arg=--no-fail-fast
+#
+# 25 mutants: 17 caught, 8 unviable, of which 3 were VOID (LNK1104) and were
+# re-measured serially by name (3 caught); the other 5 are rustc rejections.
+# No survivor and no timeout. Its counts are added to the blocks below: 17
+# mutants of `module_set.rs` (15 caught, 2 unviable) and 8 of
+# `minidump_modules.rs` (5 caught, 3 unviable). The mutants of the lines
+# that change moved (the allocation-extent closure, the candidate match) keep
+# their verdicts in the earlier counts, where they were measured.
 file: rdex/src/minidump_modules/module_set.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs
-counts: generated=340 caught=273 missed=39 unviable=27 timeout=1 unmeasured=0
+measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs
+counts: generated=357 caught=288 missed=39 unviable=29 timeout=1 unmeasured=0
 note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
 survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
 reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
@@ -309,5 +331,5 @@ reason: CLOSED 2026-10-05 (found by the second run, its line number). Only commi
 # `memory_info_evidence` (a run is reported when no listed module covers it,
 # known or not) before these runs, and is not in their scope.
 file: rdex/src/minidump_modules.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs
-counts: generated=51 caught=48 missed=0 unviable=3 timeout=0 unmeasured=0
+measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053
+counts: generated=59 caught=53 missed=0 unviable=6 timeout=0 unmeasured=0

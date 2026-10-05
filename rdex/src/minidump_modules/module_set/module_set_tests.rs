@@ -1883,3 +1883,130 @@ fn a_reserved_image_row_is_part_of_no_image() {
     );
     assert_eq!(runs, Vec::new());
 }
+
+/// The one call both doors make on a swept header: a claim decides only what
+/// the memory manager did not, and makes it undecided (`PE0230`); otherwise the
+/// verdict's own entry.
+#[test]
+fn a_header_call_defers_to_the_memory_manager_and_names_a_claim_undecided() {
+    let claims = ClaimIndex::new(&[module(0x10_0000, 0x10_0000, None, None)]);
+    let inside = 0x10_8000u64;
+    let call = call_header(inside, Some(true), None, HeaderLayout::Undecided, &claims);
+    assert_eq!((call.admit, call.inside, call.entry), (true, None, None));
+    let call = call_header(
+        inside,
+        Some(false),
+        Some(false),
+        HeaderLayout::Mapped,
+        &claims,
+    );
+    assert_eq!((call.admit, call.inside), (false, None));
+    assert_eq!(call.entry.map(|entry| entry.code), Some("PE0225"));
+    for layout in [
+        HeaderLayout::Mapped,
+        HeaderLayout::FileLayout,
+        HeaderLayout::Undecided,
+    ] {
+        let call = call_header(inside, None, None, layout, &claims);
+        assert_eq!(
+            (call.admit, call.inside),
+            (true, Some(0x10_0000)),
+            "{layout:?}"
+        );
+        let entry = call.entry.expect("named");
+        assert_eq!(entry.code, "PE0230");
+        assert_eq!(entry.subject, "0x108000");
+        assert!(entry.message.contains("the image at 0x100000"));
+    }
+    let outside = 0x30_0000u64;
+    let call = call_header(outside, None, None, HeaderLayout::Mapped, &claims);
+    assert_eq!((call.admit, call.inside, call.entry), (true, None, None));
+    let call = call_header(outside, None, None, HeaderLayout::FileLayout, &claims);
+    assert_eq!(
+        (call.admit, call.entry.map(|entry| entry.code)),
+        (false, Some("PE0225"))
+    );
+    let call = call_header(outside, None, None, HeaderLayout::Undecided, &claims);
+    assert_eq!(
+        (call.admit, call.entry.map(|entry| entry.code)),
+        (true, Some("PE0226"))
+    );
+}
+
+/// The second witnesses of an extent: the allocation exactly at the base, only
+/// where its allocation bases are read; the typed run of a held image where
+/// they are not.
+#[test]
+fn extent_witnesses_read_the_allocation_where_trusted_and_the_typed_run_elsewhere() {
+    let (a, b) = (0x1000_0000u64, 0x2000_0000u64);
+    let mut rows = recorded_at(a, per_region_module(a));
+    rows.extend(per_region_module(b));
+    rows.extend(recorded_at(0x4000_0000, per_region_module(0x4000_0000)));
+    let images = [(a, 0x83000), (b, 0x83000), (0x4000_0000, 0x83000)];
+    let witness = AllocationWitness::of(&rows, &images);
+    let run = |base, extent, header, known| ImageRun {
+        base,
+        extent,
+        header,
+        known,
+        foreign: None,
+    };
+    let runs = [
+        run(a, 0x83000, Some(0x83000), true),
+        run(b, 0x83000, Some(0x83000), true),
+        run(0x3000_0000, 0x1000, None, false),
+    ];
+    let allocations = vec![(a, 0x83000), (a + 0x10_0000, 0x1000), (b, 0x83000)];
+    let seconds = ExtentWitnesses::new(Some(&witness), allocations, &runs);
+    assert!(seconds.trusts(a) && !seconds.trusts(b));
+    assert_eq!(seconds.allocation(a), Some(0x83000));
+    assert_eq!(
+        seconds.allocation(a + 0x1000),
+        None,
+        "not at an allocation base"
+    );
+    assert_eq!(
+        seconds.allocation(a + 0x10_0000),
+        Some(0x1000),
+        "the next one"
+    );
+    assert_eq!(
+        seconds.allocation(b),
+        None,
+        "allocation bases not read there"
+    );
+    let extent = seconds.extent(a, 0x83000, Some(0x83000));
+    assert_eq!((extent.allocation, extent.typed), (Some(0x83000), None));
+    let extent = seconds.extent(b, 0x83000, Some(0x83000));
+    assert_eq!(extent.allocation, None);
+    assert_eq!(
+        extent.typed,
+        Some(runs[1].typed()),
+        "the typed run of a held image"
+    );
+    assert!(extent.is_proven());
+    assert_eq!(
+        seconds.extent(0x3000_0000, 0x1000, None).typed,
+        None,
+        "a run no source holds is not typed here"
+    );
+    let none = ExtentWitnesses::new(None, Vec::new(), &runs);
+    assert!(!none.trusts(a));
+    assert_eq!(none.allocation(a), None);
+}
+
+/// A captured header on a 64 KiB boundary begins a mapping; a headerless run, or
+/// a header off the boundary, does not.
+#[test]
+fn only_a_header_on_a_granule_begins_a_mapping() {
+    let run = |base, header| ImageRun {
+        base,
+        extent: 0x1000,
+        header,
+        known: false,
+        foreign: None,
+    };
+    assert!(run(0x1_0000, Some(0x1000)).begins_a_mapping());
+    assert!(!run(0x1_0000, None).begins_a_mapping());
+    assert!(!run(0x1_1000, Some(0x1000)).begins_a_mapping());
+}

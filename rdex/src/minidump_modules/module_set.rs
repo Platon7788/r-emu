@@ -790,7 +790,6 @@ impl MinidumpLoader<'_> {
         }
         // `AllocationBase` is evidence for this row / this image.
         let trusts_row = |row: &InfoRow| witness.as_ref().is_some_and(|w| w.trusts_row(row));
-        let trusts = |base: u64| witness.as_ref().is_some_and(|w| w.trusts(base));
         // The rows whose `AllocationBase` is read: those of images that record it,
         // and, where the writer records it, those no judged image holds.
         let trusted_rows: Vec<InfoRow> = memory_info
@@ -807,16 +806,6 @@ impl MinidumpLoader<'_> {
             .as_ref()
             .map(|_| image_allocations(&trusted_rows, &mut diagnostics))
             .unwrap_or_default();
-        let extent_of_allocation = |base: u64| -> Option<u64> {
-            if !trusts(base) {
-                return None;
-            }
-            let at = image_allocations_found.partition_point(|&(allocation, _)| allocation < base);
-            image_allocations_found
-                .get(at)
-                .filter(|&&(allocation, _)| allocation == base)
-                .map(|&(_, extent)| extent)
-        };
 
         // The images the region types show, grouped by headers and contiguity
         // (`image_runs`): a run starts at a known base or at a captured PE header,
@@ -843,18 +832,10 @@ impl MinidumpLoader<'_> {
             }
             None => Vec::new(),
         };
-        let typed_at: std::collections::HashMap<u64, TypedRun> = runs
-            .iter()
-            .filter(|run| run.known)
-            .map(|run| (run.base, run.typed()))
-            .collect();
+        let seconds = ExtentWitnesses::new(witness.as_ref(), image_allocations_found, &runs);
         for module in &mut set.modules {
-            module.extent.allocation = extent_of_allocation(module.base);
-            // `trusts` is false without a memory-info list, and then no run is
-            // typed: the typed witness is read wherever the allocation is not.
-            if !trusts(module.base) {
-                module.extent.typed = typed_at.get(&module.base).copied();
-            }
+            module.extent =
+                seconds.extent(module.base, module.extent.claimed, module.extent.header);
         }
         for run in runs.iter().filter(|run| !run.known) {
             // The run's own extent when the header is not readable: a *claim*,
@@ -876,8 +857,8 @@ impl MinidumpLoader<'_> {
                     extent: ModuleExtent {
                         claimed: size,
                         header: run.header,
-                        allocation: extent_of_allocation(run.base),
-                        typed: (!trusts(run.base)).then_some(run.typed()),
+                        allocation: seconds.allocation(run.base),
+                        typed: (!seconds.trusts(run.base)).then_some(run.typed()),
                     },
                     bytes: ModuleBytes {
                         captured: 0,
@@ -937,49 +918,11 @@ impl MinidumpLoader<'_> {
                 continue;
             }
             let layout = header_layout(&memory, base);
-            let verdict = judge_header(own, allocation, || layout);
-            // Which image's claimed range it sits inside, where that is the only
-            // thing the dump can say about it: `None` when the memory-info list
-            // settles the question instead, or when nothing claims it.
-            let inside = if verdict.by_the_memory_manager() {
-                None
-            } else {
-                claims.claimant_of(base)
-            };
-            // `(is a module of this process, what to say about it)`. A header can
-            // be admitted *and* carry an entry: an undecided layout is in the
-            // set with its own `PE0226`, because the invariant is that nothing
-            // disappears in silence and not that everything is certain. A header
-            // inside another image's *claimed* range that nothing else decides is
-            // undecidable — a mapped image, or PE-like data inside that image —
-            // and it is reported as undecidable rather than assumed either way
-            // (the security review of b6b12774).
-            let (admit, entry) = match (inside, verdict) {
-                (Some(_), _) | (None, SweptHeader::Module | SweptHeader::Mapped) => (true, None),
-                (None, SweptHeader::DataMemory) => (
-                    false,
-                    Some(Refusal::note(
-                        format!("{base:#x}"),
-                        format!(
-                            "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE image covers, and neither its own region nor its own allocation has a committed executable region: these are PE bytes in data memory and not a module of this process ({})",
-                            layout.why()
-                        ),
-                        MODULE_SET_NOT_A_MAPPED_IMAGE,
-                    )),
-                ),
-                (None, SweptHeader::FileLayout) => (
-                    false,
-                    Some(Refusal::note(
-                        format!("{base:#x}"),
-                        format!(
-                            "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
-                            layout.why()
-                        ),
-                        MODULE_SET_NOT_A_MAPPED_IMAGE,
-                    )),
-                ),
-                (None, SweptHeader::Undecided) => (true, Some(undecided_header(base, layout))),
-            };
+            let HeaderCall {
+                admit,
+                inside,
+                entry,
+            } = call_header(base, own, allocation, layout, &claims);
             if admit {
                 let provenance = match inside {
                     Some(inside) => ModuleProvenance::InsideClaimedRange {
@@ -992,16 +935,6 @@ impl MinidumpLoader<'_> {
                         layout,
                     },
                 };
-                if let Some(inside) = inside {
-                    diagnostics.push(Refusal::degraded(
-                        format!("{base:#x}"),
-                        format!(
-                            "a page-aligned MZ/PE header at {base:#x} inside the claimed range of the image at {inside:#x}, on a dump whose memory-info list cannot say whether an image is mapped there: a module of this process and PE-like data inside that image ({}) are not told apart from these bytes, so it is reported as a member of the set and as undecided rather than treated as known",
-                            layout.why()
-                        ),
-                        MODULE_SET_INSIDE_CLAIMED_RANGE,
-                    ));
-                }
                 set.push(
                     SetModule {
                         base,
@@ -1011,7 +944,7 @@ impl MinidumpLoader<'_> {
                         extent: ModuleExtent {
                             claimed: u64::from(size_of_image),
                             header: Some(u64::from(size_of_image)),
-                            allocation: extent_of_allocation(base),
+                            allocation: seconds.allocation(base),
                             typed: None,
                         },
                         bytes: ModuleBytes {
@@ -1357,6 +1290,151 @@ pub(super) fn undecided_header(base: u64, layout: HeaderLayout) -> Refusal {
     )
 }
 
+/// What one door does with a swept header outside every `MEM_IMAGE` image
+/// ([`call_header`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct HeaderCall {
+    /// It is a module of the process, or may be one and is reported as
+    /// undecided.
+    pub(super) admit: bool,
+    /// The image whose **claimed** range holds it, where that claim is all the
+    /// dump can say about it besides the bytes: the header is then undecidable
+    /// (`PE0230`), never absorbed into the claim and never assumed separate.
+    pub(super) inside: Option<u64>,
+    /// What to say about it: `PE0230` inside a claim, `PE0226` undecided,
+    /// `PE0225` not a module; `None` for a module the memory manager or the
+    /// layout decided.
+    pub(super) entry: Option<Refusal>,
+}
+
+/// The one call both doors make on a swept header at `base` that no image's
+/// **proven** extent absorbed ([`SweepSkip`]) and no `MEM_IMAGE` image holds:
+/// [`judge_header`] on its witnesses and `layout`, and — where the memory-info
+/// list did not decide it — the claimed range it sits inside (`claims`), which
+/// makes it undecidable rather than known either way (the security review of
+/// b6b12774). A claimed range never suppresses it.
+pub(super) fn call_header(
+    base: u64,
+    own: Option<bool>,
+    allocation: Option<bool>,
+    layout: HeaderLayout,
+    claims: &ClaimIndex,
+) -> HeaderCall {
+    let verdict = judge_header(own, allocation, || layout);
+    let inside = if verdict.by_the_memory_manager() {
+        None
+    } else {
+        claims.claimant_of(base)
+    };
+    let (admit, entry) = match (inside, verdict) {
+        (Some(inside), _) => (
+            true,
+            Some(Refusal::degraded(
+                format!("{base:#x}"),
+                format!(
+                    "a page-aligned MZ/PE header at {base:#x} inside the claimed range of the image at {inside:#x}, which no second witness proves, on a dump whose memory-info list cannot say whether an image is mapped there: a module of this process and PE-like data inside that image ({}) are not told apart from these bytes, so it is reported as undecided rather than treated as known either way",
+                    layout.why()
+                ),
+                MODULE_SET_INSIDE_CLAIMED_RANGE,
+            )),
+        ),
+        (None, SweptHeader::Module | SweptHeader::Mapped) => (true, None),
+        (None, SweptHeader::DataMemory) => (
+            false,
+            Some(Refusal::note(
+                format!("{base:#x}"),
+                format!(
+                    "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE image covers, and neither its own region nor its own allocation has a committed executable region: these are PE bytes in data memory and not a module of this process ({})",
+                    layout.why()
+                ),
+                MODULE_SET_NOT_A_MAPPED_IMAGE,
+            )),
+        ),
+        (None, SweptHeader::FileLayout) => (
+            false,
+            Some(Refusal::note(
+                format!("{base:#x}"),
+                format!(
+                    "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
+                    layout.why()
+                ),
+                MODULE_SET_NOT_A_MAPPED_IMAGE,
+            )),
+        ),
+        (None, SweptHeader::Undecided) => (true, Some(undecided_header(base, layout))),
+    };
+    HeaderCall {
+        admit,
+        inside,
+        entry,
+    }
+}
+
+/// The second witnesses of an image's extent, for both doors: the `MEM_IMAGE`
+/// allocation at its base where [`AllocationWitness`] reads that image's
+/// allocation bases, and its typed run ([`TypedRun`]) where it does not.
+pub(super) struct ExtentWitnesses<'w> {
+    witness: Option<&'w AllocationWitness>,
+    /// `(AllocationBase, extent)` of the trusted rows, sorted by base.
+    allocations: Vec<(u64, u64)>,
+    /// The typed run of each image a source already holds (`run.known`).
+    typed_at: std::collections::HashMap<u64, TypedRun>,
+}
+
+impl<'w> ExtentWitnesses<'w> {
+    pub(super) fn new(
+        witness: Option<&'w AllocationWitness>,
+        allocations: Vec<(u64, u64)>,
+        runs: &[ImageRun],
+    ) -> Self {
+        ExtentWitnesses {
+            witness,
+            allocations,
+            typed_at: runs
+                .iter()
+                .filter(|run| run.known)
+                .map(|run| (run.base, run.typed()))
+                .collect(),
+        }
+    }
+
+    /// `AllocationBase` is evidence for the image at `base` (false with no
+    /// memory-info list).
+    pub(super) fn trusts(&self, base: u64) -> bool {
+        self.witness.is_some_and(|witness| witness.trusts(base))
+    }
+
+    /// The extent of the trusted `MEM_IMAGE` allocation at `base`.
+    pub(super) fn allocation(&self, base: u64) -> Option<u64> {
+        if !self.trusts(base) {
+            return None;
+        }
+        let at = self
+            .allocations
+            .partition_point(|&(allocation, _)| allocation < base);
+        self.allocations
+            .get(at)
+            .filter(|&&(allocation, _)| allocation == base)
+            .map(|&(_, extent)| extent)
+    }
+
+    /// The extent of an image a source holds at `base`, with its witnesses: the
+    /// allocation where it is read, the typed run where it is not (and no run is
+    /// typed without a memory-info list).
+    pub(super) fn extent(&self, base: u64, claimed: u64, header: Option<u64>) -> ModuleExtent {
+        ModuleExtent {
+            claimed,
+            header,
+            allocation: self.allocation(base),
+            typed: if self.trusts(base) {
+                None
+            } else {
+                self.typed_at.get(&base).copied()
+            },
+        }
+    }
+}
+
 /// One image the memory-info list's region types show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ImageRun {
@@ -1372,7 +1450,7 @@ pub(super) struct ImageRun {
     pub(super) known: bool,
     /// The first address inside its header's range that is not it — see
     /// [`TypedRun::foreign`].
-    foreign: Option<u64>,
+    pub(super) foreign: Option<u64>,
 }
 
 impl ImageRun {
@@ -1380,6 +1458,12 @@ impl ImageRun {
     /// captured at its base, else the bytes its rows reach.
     pub(super) fn size(&self) -> u64 {
         self.header.unwrap_or(self.extent)
+    }
+
+    /// A captured PE header begins it on a 64 KiB boundary — where a mapping of
+    /// its own can begin — so no range, claimed or proven, absorbs it.
+    pub(super) fn begins_a_mapping(&self) -> bool {
+        self.header.is_some() && self.base.is_multiple_of(GRANULE)
     }
 
     fn typed(&self) -> TypedRun {
@@ -1601,14 +1685,14 @@ fn proven_spans(modules: &[SetModule]) -> Spans {
 /// undecidable:** a header on a boundary inside a proven image may still be PE
 /// bytes that image carries at a 64 KiB-aligned offset; this dump cannot say
 /// which, and it is reported rather than suppressed.
-struct SweepSkip {
+pub(super) struct SweepSkip {
     bases: std::collections::HashSet<u64>,
     proven: Spans,
     allocation_bases: std::collections::HashSet<u64>,
 }
 
 impl SweepSkip {
-    fn new(
+    pub(super) fn new(
         modules: &[SetModule],
         bases: std::collections::HashSet<u64>,
         allocation_bases: std::collections::HashSet<u64>,
@@ -1620,7 +1704,7 @@ impl SweepSkip {
         }
     }
 
-    fn skips(&self, address: u64) -> bool {
+    pub(super) fn skips(&self, address: u64) -> bool {
         self.bases.contains(&address)
             || (self.proven.contains(address)
                 && !address.is_multiple_of(GRANULE)
@@ -1712,12 +1796,12 @@ fn counted_entries(modules: &[SetModule]) -> Vec<Refusal> {
 /// suppressing it. `Spans`' shape with the claimant kept: sorted by base, each
 /// entry carrying the furthest end reached by any range up to it and whose base
 /// that was, so "which claimed range covers this address" is one binary search.
-struct ClaimIndex {
+pub(super) struct ClaimIndex {
     reach: Vec<(u64, u128, u64)>,
 }
 
 impl ClaimIndex {
-    fn new(modules: &[SetModule]) -> Self {
+    pub(super) fn new(modules: &[SetModule]) -> Self {
         let mut sorted: Vec<(u64, u128)> = modules
             .iter()
             .map(|module| {
@@ -1741,7 +1825,7 @@ impl ClaimIndex {
 
     /// The base of the image whose claimed range covers `address`, never
     /// `address` itself.
-    fn claimant_of(&self, address: u64) -> Option<u64> {
+    pub(super) fn claimant_of(&self, address: u64) -> Option<u64> {
         let at = self.reach.partition_point(|&(base, _, _)| base <= address);
         let (_, reach, claimant) = *self.reach.get(at.checked_sub(1)?)?;
         (reach > u128::from(address) && claimant != address).then_some(claimant)

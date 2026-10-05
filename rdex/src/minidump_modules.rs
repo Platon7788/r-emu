@@ -1691,9 +1691,18 @@ impl MinidumpLoader<'_> {
     /// Five kinds of evidence ([`HiddenEvidence`]): the dump's module list
     /// against `PEB.Ldr`, the three `Ldr` lists against each other, a sweep
     /// of every captured page start for an `MZ`/`PE` header no module
-    /// covers whose own allocation (its `AllocationBase`) has a committed
-    /// executable region, and the `MEM_IMAGE` regions of the memory-info
-    /// list no module covers. Sorted by base.
+    /// covers that the module set's rule calls a module (`judge_header`: its
+    /// own region, or its allocation where that is read, is executable; else
+    /// its layout), and the `MEM_IMAGE` regions of the memory-info list no
+    /// module covers. Sorted by base.
+    ///
+    /// **Covers** means a listed base, or a listed module's **proven** extent
+    /// (its header declares the claim and a second witness agrees) off a 64
+    /// KiB boundary — never its claimed range alone, which an enlarged
+    /// `SizeOfImage` would turn into a hiding place. What sits inside a claim
+    /// nothing proves, and that the memory manager does not decide, is named
+    /// undecided (`PE0230`) rather than reported or dropped; a captured header
+    /// on a 64 KiB boundary is never covered by any range.
     ///
     /// **Refuses** a dump it cannot check in full: one whose `PEB.Ldr` it
     /// cannot read (the loader's lists live in `ntdll`'s data and the
@@ -1769,12 +1778,6 @@ impl MinidumpLoader<'_> {
                 (module.base_address(), module.size(), name)
             })
             .collect();
-        let covered = Spans::new(
-            listed
-                .iter()
-                .map(|&(base, size, _)| (base, u128::from(base) + u128::from(size)))
-                .collect(),
-        );
         let memory = MinidumpMemory::new(self.get_dump());
 
         // --- the loader's lists ---
@@ -1853,14 +1856,16 @@ impl MinidumpLoader<'_> {
         for entry in witness.refusals(module_set::WITNESS_CONSEQUENCE) {
             diagnostics.push(entry);
         }
-        // The rows that `image_allocations` holds to their allocation, for the
-        // `PE0076` it names; no image of this door is built from it.
+        // The rows whose `AllocationBase` is read, held to their allocation: a
+        // listed module's second witness where its image records allocation
+        // bases, and the `PE0076` for a row that cannot belong to its own. No
+        // image of this door is built from them.
         let trusted_rows: Vec<InfoRow> = rows
             .iter()
             .filter(|row| witness.trusts_row(row))
             .copied()
             .collect();
-        image_allocations(&trusted_rows, &mut diagnostics);
+        let allocations = image_allocations(&trusted_rows, &mut diagnostics);
 
         // The images the region types show — the module set's grouping
         // (`image_runs`), every row taking part: by allocation where both rows'
@@ -1877,12 +1882,43 @@ impl MinidumpLoader<'_> {
             &granule_headers,
             |row| witness.trusts_row(row),
         );
-        let candidates = header_sweep(&memory, &|address| covered.contains(address), checkpoint)?;
+
+        // What a listed module covers — the module set's rule, one function
+        // (`SweepSkip`, `ClaimIndex`; the coordinator's ruling on `8a1ef053`): a
+        // listed module's **claimed** range never suppresses evidence. A header
+        // or an image is absorbed only at a listed base, or inside a listed
+        // module's **proven** extent (its header declares the claim and a second
+        // witness agrees) and not on a 64 KiB boundary, where a mapping of its own
+        // may begin. Inside a claim nothing proves, it is undecided (`PE0230`),
+        // never silent.
+        let seconds = module_set::ExtentWitnesses::new(Some(&witness), allocations, &runs);
+        let listed_modules: Vec<module_set::SetModule> = listed
+            .iter()
+            .map(|&(base, size, _)| module_set::SetModule {
+                base,
+                size,
+                provenance: module_set::ModuleProvenance::Listed,
+                name: None,
+                extent: seconds.extent(base, size, known.get(&base).copied().flatten()),
+                bytes: module_set::ModuleBytes {
+                    captured: 0,
+                    header: false,
+                },
+            })
+            .collect();
+        let skip = module_set::SweepSkip::new(
+            &listed_modules,
+            listed.iter().map(|&(base, _, _)| base).collect(),
+            trusted_rows.iter().map(|row| row.allocation_base).collect(),
+        );
+        let claims = module_set::ClaimIndex::new(&listed_modules);
+        let candidates = header_sweep(&memory, &|address| skip.skips(address), checkpoint)?;
         checkpoint.check()?;
         let from_memory_info = memory_info_evidence(
             &rows,
             &runs,
-            &covered,
+            &skip,
+            &claims,
             &candidates,
             |row| witness.trusts_row(row),
             |base| module_set::header_at(&memory, base),
@@ -2117,13 +2153,21 @@ impl Spans {
 }
 
 /// The two memory-info evidences, from the rows, the images the region types
-/// show (`runs`, [`module_set::image_runs`]), the listed modules (`covered`) and
-/// the header sweep's `candidates` (sorted, as [`header_sweep`] returns them):
-/// one [`HiddenEvidence::ImageRegionNotInList`] per image no module covers, in
-/// base order, then one [`HiddenEvidence::PeHeaderInRegionNotInList`] per
-/// candidate outside every image that [`module_set::judge_header`] calls a
-/// module — or cannot decide, which is reported too, with a `PE0226`.
-/// `trusts_row` says whose `AllocationBase` is read; `header_at` and
+/// show (`runs`, [`module_set::image_runs`]), what the listed modules cover
+/// (`skip`, `claims`) and the header sweep's `candidates` (sorted, as
+/// [`header_sweep`] returns them): one [`HiddenEvidence::ImageRegionNotInList`]
+/// per image no listed module covers, in base order, then one
+/// [`HiddenEvidence::PeHeaderInRegionNotInList`] per candidate outside every
+/// image that [`module_set::call_header`] admits — with its `PE0226` when it is
+/// undecided.
+///
+/// **Covered** is the module set's rule ([`module_set::SweepSkip`]): a listed
+/// base, or a listed module's **proven** extent off a 64 KiB boundary. A claimed
+/// range covers nothing (the coordinator's ruling on `8a1ef053`): an image or a
+/// header inside one that nothing proves is not a finding and not silence either
+/// — it is named undecided (`PE0230`) — except that an image whose captured
+/// header sits on a 64 KiB boundary is never absorbed by any range and is a
+/// finding. `trusts_row` says whose `AllocationBase` is read; `header_at` and
 /// `layout_at` read a header the way the sweep did.
 ///
 /// Every step is `O(log n)` or amortised constant over sorted input, so the
@@ -2137,7 +2181,8 @@ impl Spans {
 fn memory_info_evidence(
     rows: &[InfoRow],
     runs: &[module_set::ImageRun],
-    covered: &Spans,
+    skip: &module_set::SweepSkip,
+    claims: &module_set::ClaimIndex,
     candidates: &[(u64, u16, u32)],
     trusts_row: impl Fn(&InfoRow) -> bool,
     header_at: impl Fn(u64) -> Option<(u16, u32)>,
@@ -2147,7 +2192,20 @@ fn memory_info_evidence(
     let mut found = Vec::new();
     for run in runs {
         tick();
-        if covered.contains(run.base) {
+        if skip.skips(run.base) {
+            continue;
+        }
+        if let Some(inside) = claims.claimant_of(run.base)
+            && !run.begins_a_mapping()
+        {
+            diagnostics.push(Refusal::degraded(
+                format!("{:#x}", run.base),
+                format!(
+                    "a MEM_IMAGE region at {:#x} ({:#x} bytes) inside the claimed range of the listed module at {inside:#x}, which no second witness proves: whether it is that module's own section or another image is not told apart by this dump, so it is reported as undecided rather than as hidden or as covered",
+                    run.base, run.extent
+                ),
+                crate::diagnostics::MODULE_SET_INSIDE_CLAIMED_RANGE,
+            ));
             continue;
         }
         found.push(HiddenModule {
@@ -2166,15 +2224,18 @@ fn memory_info_evidence(
     for (&(base, sections, size_of_image), &(own, allocation)) in candidates.iter().zip(&witnesses)
     {
         tick();
-        if in_an_image.contains(base) {
+        if skip.skips(base) || in_an_image.contains(base) {
             continue;
         }
-        match module_set::judge_header(own, allocation, || layout_at(base)) {
-            module_set::SweptHeader::Module | module_set::SweptHeader::Mapped => {}
-            module_set::SweptHeader::Undecided => {
-                diagnostics.push(module_set::undecided_header(base, layout_at(base)));
-            }
-            module_set::SweptHeader::DataMemory | module_set::SweptHeader::FileLayout => continue,
+        let call = module_set::call_header(base, own, allocation, layout_at(base), claims);
+        if !call.admit {
+            continue;
+        }
+        if let Some(entry) = call.entry {
+            diagnostics.push(entry);
+        }
+        if call.inside.is_some() {
+            continue;
         }
         found.push(HiddenModule {
             base,
@@ -2470,14 +2531,10 @@ mod tests {
                 kind: if index % 3 == 0 { MEM_IMAGE } else { 0x2_0000 },
             })
             .collect();
-        let covered = Spans::new(
-            (0..n / 2)
-                .map(|index| {
-                    let base = 0x1000_0000 + index * 0x8000;
-                    (base, u128::from(base) + 0x2000)
-                })
-                .collect(),
-        );
+        let listed: Vec<(u64, u64, bool)> = (0..n / 2)
+            .map(|index| (0x1000_0000 + index * 0x8000, 0x2000, index % 2 == 0))
+            .collect();
+        let (skip, claims) = cover_of(&listed);
         let candidates: Vec<(u64, u16, u32)> = (0..n)
             .flat_map(|index| {
                 let base = 0x1000_0000 + index * 0x4000;
@@ -2490,7 +2547,8 @@ mod tests {
         let found = memory_info_evidence(
             &rows,
             &runs,
-            &covered,
+            &skip,
+            &claims,
             &candidates,
             |_| true,
             |_| None,
@@ -2634,6 +2692,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What listed modules `(base, claimed, proven)` cover, as the door builds it:
+    /// a proven one's header and allocation both declare its claim, an unproven
+    /// one's are not captured.
+    fn cover_of(listed: &[(u64, u64, bool)]) -> (module_set::SweepSkip, module_set::ClaimIndex) {
+        let modules: Vec<module_set::SetModule> = listed
+            .iter()
+            .map(|&(base, size, proven)| module_set::SetModule {
+                base,
+                size,
+                provenance: module_set::ModuleProvenance::Listed,
+                name: None,
+                extent: module_set::ModuleExtent {
+                    claimed: size,
+                    header: proven.then_some(size),
+                    allocation: proven.then_some(size),
+                    typed: None,
+                },
+                bytes: module_set::ModuleBytes {
+                    captured: 0,
+                    header: false,
+                },
+            })
+            .collect();
+        (
+            module_set::SweepSkip::new(
+                &modules,
+                listed.iter().map(|&(base, _, _)| base).collect(),
+                std::collections::HashSet::new(),
+            ),
+            module_set::ClaimIndex::new(&modules),
+        )
+    }
+
     /// The images the region types show, every allocation base read — what the
     /// door builds for a dump whose writer records them.
     fn runs_of(rows: &[InfoRow]) -> Vec<module_set::ImageRun> {
@@ -2654,17 +2745,28 @@ mod tests {
     fn memory_info_evidence_linear(
         rows: &[InfoRow],
         runs: &[module_set::ImageRun],
-        listed: &[(u64, u64)],
+        listed: &[(u64, u64, bool)],
         candidates: &[(u64, u16, u32)],
     ) -> Vec<HiddenModule> {
-        let covered = |address: u64| {
+        let inside = |address: u64, base: u64, size: u64| {
+            address >= base && u128::from(address) < u128::from(base) + u128::from(size)
+        };
+        // A listed base, or a proven extent off a 64 KiB boundary.
+        let absorbed = |address: u64| {
+            listed.iter().any(|&(base, size, proven)| {
+                base == address
+                    || (proven && inside(address, base, size) && !address.is_multiple_of(0x1_0000))
+            })
+        };
+        let claimed = |address: u64| {
             listed
                 .iter()
-                .any(|&(base, size)| address >= base && address.wrapping_sub(base) < size)
+                .any(|&(base, size, _)| base != address && inside(address, base, size))
         };
         let mut found = Vec::new();
         for run in runs {
-            if covered(run.base) {
+            let mapping = run.header.is_some() && run.base.is_multiple_of(0x1_0000);
+            if absorbed(run.base) || (claimed(run.base) && !mapping) {
                 continue;
             }
             found.push(HiddenModule {
@@ -2680,7 +2782,7 @@ mod tests {
             let in_an_image = runs
                 .iter()
                 .any(|run| base >= run.base && base - run.base < run.extent);
-            if in_an_image {
+            if in_an_image || absorbed(base) {
                 continue;
             }
             let holding = rows
@@ -2697,10 +2799,12 @@ mod tests {
                         && row.protection & PAGE_EXECUTE_ANY != 0
                 })
             });
+            let verdict = module_set::judge_header(own, allocation, || HeaderLayout::Undecided);
             if matches!(
-                module_set::judge_header(own, allocation, || HeaderLayout::Undecided),
+                verdict,
                 module_set::SweptHeader::DataMemory | module_set::SweptHeader::FileLayout
-            ) {
+            ) || (!verdict.by_the_memory_manager() && claimed(base))
+            {
                 continue;
             }
             found.push(HiddenModule {
@@ -2771,10 +2875,10 @@ mod tests {
                 });
             }
             // A module list covering some allocations.
-            let mut listed: Vec<(u64, u64)> = Vec::new();
+            let mut listed: Vec<(u64, u64, bool)> = Vec::new();
             for &base in &bases {
                 if next() % 2 == 0 {
-                    listed.push((base, (1 + next() % 8) * 0x1000));
+                    listed.push((base, (1 + next() % 0x18) * 0x1000, next() % 2 == 0));
                 }
             }
             // Header candidates at page starts, ascending (as header_sweep
@@ -2788,18 +2892,14 @@ mod tests {
             candidates.sort_unstable();
             candidates.dedup_by_key(|&mut (base, _, _)| base);
 
-            let covered = Spans::new(
-                listed
-                    .iter()
-                    .map(|&(base, size)| (base, u128::from(base) + u128::from(size)))
-                    .collect(),
-            );
+            let (skip, claims) = cover_of(&listed);
             let runs = runs_of(&rows);
             let mut diagnostics = Diagnostics::new();
             let indexed = memory_info_evidence(
                 &rows,
                 &runs,
-                &covered,
+                &skip,
+                &claims,
                 &candidates,
                 |_| true,
                 |_| None,
@@ -3166,6 +3266,92 @@ mod tests {
             ],
             "an allocation base not read says nothing about the allocation"
         );
+    }
+
+    /// The coordinator's ruling on `8a1ef053`, at the unit seam: a listed
+    /// module's **claimed** range covers nothing. Inside a claim nothing
+    /// proves, an image region is undecided (`PE0230`, no finding) unless a
+    /// captured header begins it on a 64 KiB boundary, which is a finding; a
+    /// header the memory manager calls a module is a finding, one it does not
+    /// decide is undecided. A proven extent absorbs what is inside it off the
+    /// boundary, and nothing on it.
+    #[test]
+    fn a_claimed_range_covers_nothing_and_a_proven_one_nothing_on_a_granule() {
+        let image = |base: u64, header: Option<u64>| module_set::ImageRun {
+            base,
+            extent: 0x1000,
+            header,
+            known: false,
+            foreign: None,
+        };
+        let row = |base: u64, protection: u32| InfoRow {
+            base,
+            allocation_base: base,
+            size: 0x1000,
+            state: MEM_COMMIT,
+            protection,
+            kind: 0x2_0000,
+        };
+        // Unproven: 0x100_0000 claims 16 MiB. Proven: 0x400_0000, 0x40_0000 bytes.
+        let (skip, claims) = cover_of(&[
+            (0x100_0000, 0x100_0000, false),
+            (0x400_0000, 0x40_0000, true),
+        ]);
+        let runs = [
+            // Inside the claim, no header: undecided.
+            image(0x100_1000, None),
+            // A header on a granule inside the claim: a finding.
+            image(0x110_0000, Some(0x1000)),
+            // A header off a granule inside the claim: undecided.
+            image(0x110_1000, Some(0x1000)),
+            // Inside the proven extent: absorbed.
+            image(0x400_1000, None),
+            // A header on a granule inside it: a finding.
+            image(0x410_0000, Some(0x1000)),
+        ];
+        let rows = [
+            // Executable: the memory manager calls it a module.
+            row(0x120_0000, 0x40),
+            // Not executable, allocation unread: undecided inside the claim.
+            row(0x121_0000, 0x04),
+            // Inside the proven extent, on a granule.
+            row(0x402_0000, 0x40),
+            // Inside it, off a granule: absorbed.
+            row(0x402_1000, 0x40),
+        ];
+        let candidates = [
+            (0x120_0000, 1, 0x1000),
+            (0x121_0000, 1, 0x1000),
+            (0x402_0000, 1, 0x1000),
+            (0x402_1000, 1, 0x1000),
+        ];
+        let mut diagnostics = Diagnostics::new();
+        let found = memory_info_evidence(
+            &rows,
+            &runs,
+            &skip,
+            &claims,
+            &candidates,
+            |_| false,
+            |_| None,
+            |_| HeaderLayout::Undecided,
+            &mut diagnostics,
+        );
+        let bases: Vec<u64> = found.iter().map(|module| module.base).collect();
+        assert_eq!(bases, [0x110_0000, 0x410_0000, 0x120_0000, 0x402_0000]);
+        let undecided: Vec<String> = diagnostics
+            .by_code("PE0230")
+            .iter()
+            .map(|entry| entry.subject.clone())
+            .collect();
+        assert_eq!(undecided, ["0x1001000", "0x1101000", "0x1210000"]);
+        assert!(
+            diagnostics.by_code("PE0230")[0]
+                .message
+                .contains("inside the claimed range of the listed module at 0x1000000"),
+            "{diagnostics}"
+        );
+        assert!(diagnostics.by_code("PE0226").is_empty(), "{diagnostics}");
     }
 
     #[test]

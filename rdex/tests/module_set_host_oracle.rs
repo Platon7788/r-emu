@@ -1568,6 +1568,54 @@ mod oracle {
         assert_eq!(summary, 1, "{:?}", codes(&unconfirmed, "PE0227"));
     }
 
+    /// The coordinator's ruling on `8a1ef053`: a listed module's **claimed**
+    /// range never suppresses evidence in the detection door either.
+    /// `over-claimed.dmp` raises the test binary's own `SizeOfImage` in the
+    /// module list over a manual map on a 64 KiB boundary 1 GiB above it; its
+    /// header still declares the real size, so nothing proves the claim. Both
+    /// doors of `hidden_modules` must still report the map — on `8a1ef053`
+    /// the claimed range hid it from the sweep.
+    #[test]
+    fn an_over_claiming_module_entry_hides_no_manual_map_from_hidden_modules() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let is_the_map = |module: &HiddenModule| {
+            module.base == fixture.swallowed_base
+                && matches!(
+                    module.evidence,
+                    HiddenEvidence::PeHeaderInRegionNotInList { .. }
+                )
+        };
+        let (honest, _) = hidden_of(&fixture.full);
+        assert!(
+            honest.iter().any(is_the_map),
+            "the honest dump reports the map at {:#x}",
+            fixture.swallowed_base
+        );
+        let (found, diagnostics) = hidden_of(&fixture.over_claimed);
+        assert!(
+            found.iter().any(is_the_map),
+            "the lenient door must report the map at {:#x} inside the raised claim of {:#x}: {found:x?}\n{diagnostics}",
+            fixture.swallowed_base,
+            fixture.over_claiming_base
+        );
+        let strict = MinidumpLoader::load(&fixture.over_claimed)
+            .expect("the dump loads")
+            .hidden_modules()
+            .expect("the strict door answers a dump it could check in full");
+        assert!(
+            strict.iter().any(is_the_map),
+            "the strict door must report it too: {strict:x?}"
+        );
+        assert_eq!(
+            found.len(),
+            honest.len(),
+            "the raised claim adds nothing and hides nothing"
+        );
+    }
+
     /// `(found, diagnostics)` of the lenient hidden-module door.
     fn hidden_of(path: &PathBuf) -> (Vec<HiddenModule>, rdex::Diagnostics) {
         MinidumpLoader::load(path)
