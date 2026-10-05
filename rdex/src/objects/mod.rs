@@ -194,6 +194,20 @@ pub struct VptrStore {
     pub destructor: bool,
 }
 
+impl VptrStore {
+    /// One store of `head` at `at`, in a function the caller says is a
+    /// destructor or is not. For a caller gathering the census's inputs
+    /// itself ([`CensusInput`]); [`prepare`] finds them in the code.
+    #[must_use]
+    pub fn new(at: u64, head: u64, destructor: bool) -> Self {
+        Self {
+            at,
+            head,
+            destructor,
+        }
+    }
+}
+
 /// One section of a module, as the census uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -206,6 +220,21 @@ pub struct ImageSpan {
     pub executable: bool,
     /// `IMAGE_SCN_MEM_WRITE`.
     pub writable: bool,
+}
+
+impl ImageSpan {
+    /// One section, `[start, end)`, with the two characteristics the census
+    /// reads. For a caller gathering the census's inputs itself
+    /// ([`CensusInput`]); [`prepare`] reads them from each module's headers.
+    #[must_use]
+    pub fn new(start: u64, end: u64, executable: bool, writable: bool) -> Self {
+        Self {
+            start,
+            end,
+            executable,
+            writable,
+        }
+    }
 }
 
 /// One function, or one chained fragment of one, as the census uses it.

@@ -1600,6 +1600,66 @@ mod oracle {
         assert_eq!(refusal.code(), "PE0203", "{refusal}");
     }
 
+    /// **WOW64-CTX, `PE0205` on a real dump.** A thread of a process that is
+    /// not WoW64, asked for its 32-bit world: its TEB64 proves by its own
+    /// self-pointer, and the place a TEB32 sibling would be holds no TEB, so
+    /// the reader refuses `NotShownWow64` rather than read whatever is there.
+    ///
+    /// Until task K2 stage GREEN part 2 that variant was reached only by the
+    /// unit tests of `wow64_context.rs`, over memory they build; this is a
+    /// dump of this very test process, written by `MiniDumpWriteDump` with
+    /// full memory so the TEB is captured.
+    #[test]
+    fn a_native_thread_asked_for_its_32_bit_world_is_refused_not_shown_wow64() {
+        let Some(fixture) = fixture() else { return };
+        let path = fixture.dump64.with_file_name("native-full.dmp");
+        dump_fixture::write_dump(&path, dump_fixture::MINIDUMP_WITH_FULL_MEMORY, Vec::new());
+        let loader = MinidumpLoader::load(&path).expect("a dump of this 64-bit process");
+        assert_eq!(loader.wow64_view(), Wow64View::Native);
+
+        // The presented world answers, so the dump and the thread are sound.
+        let tid = unsafe { crate::dump_fixture::win32::GetCurrentThreadId() };
+        let native = loader
+            .thread_context_of_width(tid, TebWidth::Bits64)
+            .unwrap_or_else(|refusal| panic!("the presented world must answer: {refusal}"));
+        assert_eq!(native.source, ContextSource::Recorded);
+        assert_ne!(native.context.rsp(), 0);
+
+        // The 32-bit world of a thread that has none: PE0205, by name.
+        let refusal = loader
+            .thread_context_of_width(tid, TebWidth::Bits32)
+            .expect_err("this process has no 32-bit world");
+        assert!(
+            matches!(refusal, Wow64ContextRefusal::NotShownWow64 { .. }),
+            "{refusal}"
+        );
+        assert_eq!(refusal.code(), "PE0205");
+        // The refusal names the thread and leads with its code, because the
+        // object census carries this sentence into its own `PE0191`.
+        let said = refusal.to_string();
+        assert!(said.starts_with("PE0205"), "{said}");
+        assert!(said.contains(&tid.to_string()), "{said}");
+
+        // Every other thread of the dump is refused the same way, none
+        // answered: a 64-bit process has one world.
+        for other in loader.thread_ids() {
+            let refusal = loader
+                .thread_context_of_width(other, TebWidth::Bits32)
+                .expect_err("no thread of a native process has a 32-bit world");
+            assert_eq!(
+                refusal.code(),
+                if matches!(refusal, Wow64ContextRefusal::Teb64NotProven { .. }) {
+                    // A thread whose TEB the writer did not capture is
+                    // refused earlier, by name.
+                    "PE0204"
+                } else {
+                    "PE0205"
+                },
+                "thread {other}: {refusal}"
+            );
+        }
+    }
+
     /// A WOW64 thread stopped **while executing 32-bit code**, and the dump
     /// a 64-bit writer took of it.
     pub struct SpinFixture {
