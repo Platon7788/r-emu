@@ -1,6 +1,6 @@
 # K2 method: live objects in a dump, without fabrication
 
-Status: **method, 2026-10-02; implemented and measured green, 2026-10-05 (stage GREEN, then its part 2: the review's silent failures, the typed facade, the cancel latency and the security review's cap defeat).** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds every truth object at every location, and every state and class it reports at the proven and observed tiers is right; its two honest limits sit at the candidate tier, counted and listed (see Measured again, 2026-10-05). The 2026-10-03 figures below were taken before the code review's counter-examples were in the witness, and the stage-RED witness refuted some of them: read them as the ranking's evidence, not as today's accuracy. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
+Status: **method, 2026-10-02; implemented and measured green, 2026-10-05 (stage GREEN, then its part 2: the review's silent failures, the typed facade, the cancel latency and the security review's cap defeat; then fix round G3: a lifecycle is a hypothesis held at `candidate`, ruling L1, and the re-review's fail-closed closures — see Measured again, fix round G3).** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds every truth object at every location, and every state and class it reports at the proven and observed tiers is right; its two honest limits sit at the candidate tier, counted and listed (see Measured again, 2026-10-05). The 2026-10-03 figures below were taken before the code review's counter-examples were in the witness, and the stage-RED witness refuted some of them: read them as the ranking's evidence, not as today's accuracy. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
 
 **Scope (owner, 2026-10-03).** K2 is a generic C++ object census. It is validated on the DUMP-CORPUS witnesses, where the truth is exact, and on ordinary process samples (Notepad++, 7-Zip, Notepad, Calculator). Application-specific object tables, and dumps outside that sample set, are out of scope. The "registry" proof below is an abstract extension point only.
 
@@ -11,6 +11,7 @@ The winner is an **evidence-graph classifier**. Every captured word that equals 
   - The naive scan fails precision. The P0 census read three back-to-back vtables as one run, and a stale vptr counted as live.
   - Heap-start-only fails recall on stacks, globals, arrays and a custom pool allocator.
 - **What would overturn it.** On the witness corpus, the cheap rule "vptr at a busy block's start" reaches the same recall and precision as the full classifier. In that case the extra proofs are cost without benefit, and the cheap rule becomes the whole method.
+- **Lifecycle is a hypothesis (fix round G3, ruling L1).** What a thread is doing to an object — `in_construction`, `in_destruction` — never rises above `candidate`; its proofs stay listed, so the hypothesis and its chain are visible. **Why:** three review rounds each found a critical wrong lifecycle verdict from an ordinary MSVC code shape (an inline constructor, a slot-0 that is not the destructor, a copy constructor's source, a `switch` case, a virtual destructor in a later slot). The analysis's domain is every shape a compiler emits, and the tier thresholds (proven 100%, observed ≥ 99.5%) cannot rest on an open domain. **Falsifier:** if a consumer needs lifecycle at `observed`, the full analysis is the route — `this`-slot tracking through every frame's stack, a may-analysis of every path, seeds in any slot — with the re-review's C1–C3 witness cases (`Whole9`, `Switch10`, `Later11`) as its acceptance.
 
 ## Reference fixed before ranking
 - **Truth.**
@@ -21,6 +22,8 @@ The winner is an **evidence-graph classifier**. Every captured word that equals 
   - Edge: MiniDumpNormal and PrivateReadWrite dumps (memory lost), objects mid-construction, arrays from `new[]`.
   - Hard cases: vtable-like words in data, cyclic pointer graphs, large dumps.
 - **Requirements.**
+  - **Lifecycle (ruling L1, fix round G3).** An object the lifecycle analysis puts in construction or destruction is reported at `candidate`, never higher, with its lifecycle proof listed; `object.lifecycle.unknown` keeps its meaning, and every unknown one is named, per thread, in a `PE0197`. The comparator excuses an unknown lifecycle only where a census refusal names the thread the truth parked with the object.
+  - **Recall floor (fix round G3).** On a full-memory witness cell every location's compared truth objects must all be found: tolerance 0, set from the measured GREEN figures (58/58 per leg). A census that loses one fails the run.
   - **Tier policy (ruling R8, 2026-10-03).** On every witness cell: `proven` precision 100%; `observed` precision at least 99.5%, judged on state and class. A wrong state or class at observed or proven, a freed object reported live at observed or proven, or a decoy reported at observed or proven fails the run. The `candidate` tier has no threshold: its precision and the truth objects found there are printed per cell, and each wrong candidate is counted and listed by address (`candidate wrong: N`). Each cell prints its tier distribution, so a census that pushes everything into candidate is visible. `xtask/src/corpus/census.rs` (`violations`) enforces exactly this.
   - Recall is reported per location (heap, stack, global, pool), never pooled.
   - Stale objects are never reported as live.
@@ -32,7 +35,7 @@ The winner is an **evidence-graph classifier**. Every captured word that equals 
 |---|---|---|
 | `Live` | In use | A busy K1 block, or a global, a stack frame, or a registry entry; start offset legal; all of its vfptrs consistent |
 | `Stale` | A freed object's remains | The K1 block is **free**. The class is "at least X": the destructor chain rewrote the vptr to a base class (DUMP-CORPUS: 5 of 6 freed witness objects), so the complete class is unknowable |
-| `InConstruction` / `InDestruction` | Captured mid-lifecycle | A busy block holds a base vptr, and some thread's stack has a return address inside that class's constructor or destructor (P2 knows those functions) |
+| `InConstruction` / `InDestruction` | Captured mid-lifecycle | A busy block holds a base vptr, and some thread's stack has a return address inside that class's constructor or destructor (P2 knows those functions). **A hypothesis: always `candidate`** (ruling L1) |
 | `Embedded` | A member subobject | The vptr lies inside another object's extent, at an offset that is not one of the container's base offsets |
 | `ArrayElement` | Created by `new[]` | A count cookie, then elements at sizeof stride |
 | `Unverified` | A vptr-like word only | No proof beyond equality to a vtable head. **Never counted as an object** |
@@ -78,6 +81,42 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
+
+## Measured again (2026-10-05, fix round G3)
+
+The re-review (at `074255d5`) found three critical lifecycle failures (C1 a holder not tied to the deciding frame's `this`, C2 "not proven stored" read as "provably not stored", C3 no deleting-destructor seed outside slot 0) and six important ones (I1–I6). The witness gained five cases first, each with classes of its own and its truth: `Whole9`/`Part9` (a copy constructor parked inside its member's copy), `Switch10` (a constructor parked in a `switch` case, two vfptrs), `Later11` (a virtual destructor in slot 2, parked inside it), `Counted12` (`size_t n = 1` then a polymorphic member) and `Owner13` (a copied vptr in a polymorphic owner's `char buf[]`, a decoy). The truth also records the thread parked with each mid-lifecycle object, and names `type_info` as the toolchain's class whose instances (the RTTI type descriptors) it does not list.
+
+**Mechanisms, read from each leg's disassembly** (`dumpbin /disasm`): `Whole9`'s copy constructor stores its vptr, then calls `Part9`'s copy constructor with the source kept in a callee-saved register (`rbx` on x64 `/O1` `/O2`, `esi` on x86) or the `/Od` frame, which `Part9`'s prologue saves below; `Switch10` dispatches through a jump table on x64 `/O2` (`jmp rcx`), x64 `/Od` (`jmp rax`) and every x86 level (`jmp dword ptr [eax*4+table]`), and through a tree of compares on x64 `/O1` (even at twenty-four cases), so on the `x64` and `x64-segment` legs the call is in the flow; `Later11`'s vftable has the scalar deleting destructor in slot 2 (`test bl, 1` x64, `test byte ptr [esp+8], 1` x86), which inlines `~Later11` and calls `~Late11`.
+
+**RED** — `074255d5`'s census on the new witness, `cargo xtask corpus-check --refresh-facts`: 332 violations. One full cell per leg (`00-*-full-t0`):
+
+| Leg | proven | observed | wrong at proven / observed |
+|---|---|---|---|
+| x64 | 16/16 | 24/28 | `Counted12`'s member array_element; `Whole9` source in_construction; `Owner13`'s decoy embedded; `Later11` in_construction |
+| x64-o2 | 16/17 | 23/27 | the same four, and `Switch10` live **proven** |
+| x64-od | 16/17 | 22/27 | the same five, and the source's `Part9` in_construction |
+| x64-segment | 16/16 | 23/27 | the first four |
+| x86 | 16/17 | 21/26 | the six of x64-od |
+| x86-o2 | 16/17 | 21/26 | the six of x64-od |
+| x86-od | 16/17 | 22/26 | the five of x64-o2 |
+
+**GREEN** — the fixes below, the corpus rebuilt, `corpus-check --refresh-facts`: **0 violations** over 106 dumps, 3982 census units compared; `--inject all`: 28 census injections reported of 28 (the new `drop-census-recall` 7 of 7, each failing the run through the recall floor), every comparator 0 not reported, 0 skipped. One full cell per leg:
+
+| Leg | proven | observed | candidate | candidate wrong | lifecycle unknown (truth mid-lifecycle) | `PE0197` |
+|---|---|---|---|---|---|---|
+| x64 | 16/16 | 1/1 | 52/56 | 4 | 0 | 3 |
+| x64-o2 | 16/16 | 0/0 (1 excused) | 53/59 | 6 | 1 (`Switch10`) | 4 |
+| x64-od | 16/16 | 1/1 (1 excused) | 55/60 | 5 | 1 (`Switch10`) | 1 |
+| x64-segment | 16/16 | 0/0 | 53/57 | 4 | 0 | 3 |
+| x86 | 15/15 | 1/1 (1 excused) | 52/57 | 5 | 1 (`Switch10`) | 6 |
+| x86-o2 | 16/16 | 0/0 (1 excused) | 52/57 | 5 | 1 (`Switch10`) | 5 |
+| x86-od | 15/15 | 1/1 (1 excused) | 52/56 | 4 | 2 (`Switch10`, `Later11`) | 8 |
+
+- **Recall 66/66 on every full cell**: heap 32, embedded 10, array 8, stack 7, pool 5, global 4.
+- **Lifecycle, at candidate (ruling L1), over the 44 full cells:** in_construction 460/590 right (78.0%), in_destruction 248/248. The wrong in_construction reports are all C1's residue: the copy constructor's finished source `Whole9` (every leg) and its `Part9` (x64-od, x86, x86-o2). The original `Built` pair still holds: 44/44 in construction, 44/44 in destruction.
+- **The candidate tier's other wrong reports** are the honest limits as before: freed `Shape`s whose reused block begins with a base vptr (1 to 3 per cell), the `Gadget` copied into a byte buffer, and now `Owner13`'s copied word (embedded, candidate — I2 took `object.heap` from it).
+- `type_info`: 42 instances per cell set apart by name.
+- **Cost:** `cancel_latency` (release, `--test-threads 1`): run 19.9 s (19.4 s before), 137,486 asks, largest gap 65.4 ms, worst of eight cancels 24.8 ms. The refresh of the 106 dumps took 22 min against 13 min before on this host (shared with a mutation sweep), the slot-by-slot seed search on the real modules among the suspects; not profiled.
 
 ## Measured again (2026-10-05, stage GREEN part 2)
 
@@ -241,7 +280,11 @@ Release build. The figure is the median of 5 `census_of_dump` calls, each after 
 - A freed object whose block was reused keeps a stale vptr that reads as live or as a candidate. This is the census's honest limit: a busy block says the memory is in use, not that the vptr in it is current. On the witness it happens once per full cell on x64 and x64-o2 (live on a reused busy block), and in 3 of 7 legs as an array element.
 - Type descriptors in a writable `.data` section are not served from the module's file. That is PE0190 on every module in the Normal, Filter and PrivateReadWrite cells, so those cells find 0 objects even where memory was captured: 37 of 41 objects under PrivateReadWrite, and 4 stack objects under Normal and Filter. Follow-up: RTTI-FROM-FILE.
 - On x86, functions reachable only through jump tables cannot be proven by flow. Their lifecycle is unknown, never wrong.
-- Frame boundaries are counted only from return addresses into modules with vftables.
+- Frame boundaries come from every module the census analysed, those with no vftable included (fix round G3, I4); a module the ceilings cut, or code the dump does not hold, is an uncertain boundary. `MinidumpLoader::module_set()` (task MODSRC, another branch) will supply every module; until then the boundaries are the `list_modules()` records the census analysed.
+- **A `this` saved on the stack is not tracked through the frames** (the re-review's C1, its cheap part done in fix round G3: a register counts only when the frame's flow proves it holds `this`). So a finished object whose pointer a callee saved below the deciding frame — the source of a copy constructor parked in its member's copy (`Whole9` on every leg, its `Part9` on four) — still reads `in_construction`, at `candidate`. The full this-slot tracking is the follow-up L1 names.
+- **x64 `/O1` makes no jump table** even at twenty-four dense cases (a tree of compares), so on the `x64` and `x64-segment` legs `Switch10`'s parked call is in the flow and is decided, not unknown; the jump-table shape is measured on the other five legs.
+- **Volatile registers of a WOW64 CPU area may be stale** (the re-review's M8, unverified). Since fix round G3 the census reads only the callee-saved registers, and only with a flow's proof, so a stale volatile one cannot decide; whether the callee-saved ones of that area are current is not checked.
+- `type_info`'s instances (the RTTI type descriptors in the witness's `.data`) are objects of a class in the witness's module that the truth does not list. The comparator sets them apart by name (`foreign` in the truth) rather than judging them; they are true objects of the toolchain's, not the witness's.
 - Whether reachability ever demotes a false object. The witness has none at any tier, so the ablation shows it adds no precision here and cannot show more.
 - Where the census's time goes (44 to 152 MiB/s). Not profiled.
 - Whether the 51.9 ms fingerprint tail and the 43.6 ms pair of `sink.note` summaries hold under the bound on a slower host. Measured on this one only, where five runs spread from 33.9 to 82.0 ms on the gap and to 92.8 ms on a cancel: the margin is the host's, not a figure.

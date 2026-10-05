@@ -59,14 +59,29 @@ The gate does not run either command. It runs these instead:
   - the live state's precision below 99.5%;
   - a freed object reported live;
   - a decoy reported as an object;
-  - a lifecycle set apart as unknown in a dump whose census refused no
-    stack, no analysis and no module's code (no `PE0191`, no `PE0194`, no
-    `PE0195`);
+  - a lifecycle set apart as unknown (`live` with
+    `object.lifecycle.unknown` for an object the truth has in construction
+    or destruction) with no census refusal naming **the thread the truth
+    parked with that object** (`PE0191` or `PE0197`, subject `thread <id>
+    …`; task K2 fix round G3 — any `PE0191`/`PE0194`/`PE0195` anywhere used
+    to excuse every one), at any tier (`LIFECYCLE UNEXCUSED`);
+  - on a full-memory dump, any location whose compared truth objects are
+    not all found (`RECALL_TOLERANCE` = 0, set from the measured GREEN
+    figures, 58/58 per leg; fix round G3);
   - none of the compared objects found, unless a census refusal
     (`PE0190`..`PE0194`) explains it; `PE0195` (an executable section the
-    census could not read whole) and `PE0196` (the vptr words its two
-    copy-versus-instance rules withheld) are counted and excuse nothing;
+    census could not read whole), `PE0196` (the vptr words its two
+    copy-versus-instance rules withheld) and `PE0197` (the lifecycles it
+    left undecided) are counted and excuse nothing;
   - a `PE0190` naming the witness's executable in a full-memory dump.
+
+  Every report whose vftable lies in the witness's module is judged, its
+  class named by the truth or not (fix round G3), except the toolchain's
+  classes the truth names in `foreign` — `type_info`, whose instances are
+  the RTTI type descriptors in `.data` — which are counted by name and set
+  apart. Since fix round G3 an `in_construction` or `in_destruction` report
+  is always at the candidate tier (ruling L1), so a wrong lifecycle is
+  counted and listed, not a failure.
 
   Each wrong report and each missed object is listed with its witness
   address (`WRONG`, `MISSED`).
@@ -164,6 +179,9 @@ The process itself took it at the park point. It records:
 - each freed object's former address;
 - every class's vftables with each vfptr's destructor chain;
 - globals, and a decoy vptr stored as data;
+- the thread parked with each object it holds mid-lifecycle (fix round
+  G3), and the toolchain's classes in the witness's module whose instances
+  it does not list (`foreign`: `type_info`);
 - modules and threads.
 
 What `corpus-check` holds to it:
@@ -247,3 +265,4 @@ difference:
 | a dropped census object | census vs truth (an object missed) |
 | a flipped census state | census vs truth (a wrong report) |
 | a flipped census class | census vs truth (a wrong report) |
+| a dropped census object on a full-memory dump (`drop-census-recall`) | census vs truth (a recall-floor violation: the run fails) |
