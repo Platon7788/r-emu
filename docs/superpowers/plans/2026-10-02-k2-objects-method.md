@@ -82,6 +82,31 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
 
+## Measured again (2026-10-05, fix round G4)
+
+An independent review of G3 and a security review found one critical item (C-1: the uncertain-boundary tests scanned a stack's list per object, `objects × uncertain` with nothing charged, about `2^39` on a hostile dump), five important ones (I-1 call sets cloned at every call; I-2 a lifecycle reported `live` while a thread, a world or the running function was not looked at; I-3 a COM-style `{ ULONG cRef; CFoo a; CFoo b; }` read as a proven array; I-4 the `type_info` exclusion over-broad; I-5 the lifecycle excuse per thread, not per object) and seven minor ones. Two witness cases came first: `Steal14`/`Stolen14` (a virtual `f(int flags)` testing its low bit and calling `g()`, in slot 0 before the virtual destructor; x64 `/O1` `test dl,1; je; call`, x86 `test byte ptr [esp+4],1`, `/Od` the spill and `and eax,1`) and `Com15` (two `CFoo15` of two vfptrs after `ULONG cRef = 2`, never `new[]`'d).
+
+**RED** — G3's code (`850017a9`, built from an exported copy of the tree) on the new corpus: 88 violations, every one `CFoo15` reported `array_element` at **proven** (two per full cell); `Stolen14` read `in_construction` (at candidate) on every leg, the earlier `f` having taken the seed's place.
+
+**GREEN** — `corpus-check --refresh-facts`: **0 violations**, 106 dumps, 4142 census units compared; `--inject all`: 35 census injections reported of 35 (the new `type-info-decoy` 7 of 7: a `type_info` report planted on the heap is judged, and wrong), every comparator 0 not reported, 0 skipped. One full cell per leg:
+
+| Leg | proven | observed | candidate | candidate wrong | lifecycle unknown (truth mid-lifecycle) |
+|---|---|---|---|---|---|
+| x64 | 16/16 | 1/1 | 56/63 | 7 | 0 |
+| x64-o2 | 16/16 | 0/0 (1 excused) | 53/60 | 7 | 4 (`Logger`, `Switch10`, `Later11`, `Stolen14`) |
+| x64-od | 16/16 | 1/1 (1 excused) | 54/63 | 9 | 1 (`Switch10`) |
+| x64-segment | 16/16 | 0/0 | 54/60 | 6 | 0 |
+| x86 | 15/15 | 1/1 (1 excused) | 51/58 | 7 | 1 (`Switch10`) |
+| x86-o2 | 16/16 | 0/0 (1 excused) | 50/57 | 7 | 4 (`Logger`, `Switch10`, `Later11`, `Stolen14`) |
+| x86-od | 13/13 | 1/1 (1 excused) | 53/59 | 6 | 2 (`Switch10`, `Later11`) |
+
+- **Recall 69/69 on every full cell**: heap 33, embedded 12, array 8, stack 7, pool 5, global 4.
+- **Lifecycle at candidate, 44 full cells:** in_construction 217/282 (77.0%), in_destruction 142/142; `Built`'s pair 44/44 and 44/44. The wrong in_construction reports are still only C1's residue (`Whole9`'s source, its `Part9` on three legs). The `/O2` legs' new unknowns are register holders (M-1: a register never decides now).
+- **New candidate wrong:** `CFoo15` ×2 per cell as `array_element` (I-3 holds it at candidate; the truth is embedded).
+- **`type_info`**: 47 descriptors set apart per cell, exactly the COL-named ones the census lists.
+- x86-od's proven count is 13: its vector deleting destructors are not proven, so its `Widget` array elements stay candidates (fail closed; the shape there was not traced).
+- **Cost** (the host shared with another agent's work, so these are not an idle measure): `cancel_latency` run 19.5 s, 137,557 asks, largest gap 39.4 ms, worst of eight cancels 26.7 ms. The 106-dump refresh took 22 min. `census_cost` on calculator `00` full, three rounds each, same host and load: G3 median 10.3 s (min 10.2), G4 median 14.1 s (min 12.1); the deleting-destructor search spent 419,696 of its 16,777,216 steps. Where the rest of the difference goes was not profiled.
+
 ## Measured again (2026-10-05, fix round G3)
 
 The re-review (at `074255d5`) found three critical lifecycle failures (C1 a holder not tied to the deciding frame's `this`, C2 "not proven stored" read as "provably not stored", C3 no deleting-destructor seed outside slot 0) and six important ones (I1–I6). The witness gained five cases first, each with classes of its own and its truth: `Whole9`/`Part9` (a copy constructor parked inside its member's copy), `Switch10` (a constructor parked in a `switch` case, two vfptrs), `Later11` (a virtual destructor in slot 2, parked inside it), `Counted12` (`size_t n = 1` then a polymorphic member) and `Owner13` (a copied vptr in a polymorphic owner's `char buf[]`, a decoy). The truth also records the thread parked with each mid-lifecycle object, and names `type_info` as the toolchain's class whose instances (the RTTI type descriptors) it does not list.
@@ -113,7 +138,7 @@ The re-review (at `074255d5`) found three critical lifecycle failures (C1 a hold
 | x86-od | 15/15 | 1/1 (1 excused) | 52/56 | 4 | 2 (`Switch10`, `Later11`) | 8 |
 
 - **Recall 66/66 on every full cell**: heap 32, embedded 10, array 8, stack 7, pool 5, global 4.
-- **Lifecycle, at candidate (ruling L1), over the 44 full cells:** in_construction 460/590 right (78.0%), in_destruction 248/248. The wrong in_construction reports are all C1's residue: the copy constructor's finished source `Whole9` (every leg) and its `Part9` (x64-od, x86, x86-o2). The original `Built` pair still holds: 44/44 in construction, 44/44 in destruction.
+- **Lifecycle, at candidate (ruling L1), over the 44 full cells:** in_construction 230/295 right (78.0%), in_destruction 124/124. (Corrected in fix round G4: the first count summed the ablation lines of the report too, and said 460/590 and 248/248.) The wrong in_construction reports are all C1's residue: the copy constructor's finished source `Whole9` (every leg) and its `Part9` (x64-od, x86, x86-o2). The original `Built` pair still holds: 44/44 in construction, 44/44 in destruction.
 - **The candidate tier's other wrong reports** are the honest limits as before: freed `Shape`s whose reused block begins with a base vptr (1 to 3 per cell), the `Gadget` copied into a byte buffer, and now `Owner13`'s copied word (embedded, candidate — I2 took `object.heap` from it).
 - `type_info`: 42 instances per cell set apart by name.
 - **Cost:** `cancel_latency` (release, `--test-threads 1`): run 19.9 s (19.4 s before), 137,486 asks, largest gap 65.4 ms, worst of eight cancels 24.8 ms. The refresh of the 106 dumps took 22 min against 13 min before on this host (shared with a mutation sweep), the slot-by-slot seed search on the real modules among the suspects; not profiled.
@@ -281,7 +306,7 @@ Release build. The figure is the median of 5 `census_of_dump` calls, each after 
 - Type descriptors in a writable `.data` section are not served from the module's file. That is PE0190 on every module in the Normal, Filter and PrivateReadWrite cells, so those cells find 0 objects even where memory was captured: 37 of 41 objects under PrivateReadWrite, and 4 stack objects under Normal and Filter. Follow-up: RTTI-FROM-FILE.
 - On x86, functions reachable only through jump tables cannot be proven by flow. Their lifecycle is unknown, never wrong.
 - Frame boundaries come from every module the census analysed, those with no vftable included (fix round G3, I4); a module the ceilings cut, or code the dump does not hold, is an uncertain boundary. `MinidumpLoader::module_set()` (task MODSRC, another branch) will supply every module; until then the boundaries are the `list_modules()` records the census analysed.
-- **A `this` saved on the stack is not tracked through the frames** (the re-review's C1, its cheap part done in fix round G3: a register counts only when the frame's flow proves it holds `this`). So a finished object whose pointer a callee saved below the deciding frame — the source of a copy constructor parked in its member's copy (`Whole9` on every leg, its `Part9` on four) — still reads `in_construction`, at `candidate`. The full this-slot tracking is the follow-up L1 names.
+- **A `this` saved on the stack is not tracked through the frames** (the re-review's C1). Since fix round G4 no register decides at all (M-1): proving a nonvolatile register is the deciding frame's would take unwinding the frames below (rdex's x64 `virtual_unwind` needs each frame's `.pdata` entry and the thread's context; x86 has none), which this round did not build. So a finished object whose pointer a callee saved below the deciding frame — the source of a copy constructor parked in its member's copy (`Whole9` on every leg, its `Part9` on four) — still reads `in_construction`, at `candidate`. The full this-slot tracking is the follow-up L1 names.
 - **x64 `/O1` makes no jump table** even at twenty-four dense cases (a tree of compares), so on the `x64` and `x64-segment` legs `Switch10`'s parked call is in the flow and is decided, not unknown; the jump-table shape is measured on the other five legs.
 - **Volatile registers of a WOW64 CPU area may be stale** (the re-review's M8, unverified). Since fix round G3 the census reads only the callee-saved registers, and only with a flow's proof, so a stale volatile one cannot decide; whether the callee-saved ones of that area are current is not checked.
 - `type_info`'s instances (the RTTI type descriptors in the witness's `.data`) are objects of a class in the witness's module that the truth does not list. The comparator sets them apart by name (`foreign` in the truth) rather than judging them; they are true objects of the toolchain's, not the witness's.
