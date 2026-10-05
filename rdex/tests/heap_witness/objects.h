@@ -56,6 +56,11 @@ typedef struct {
     ULONG_PTR container;
     /* Task K2. The element's index in its array, -1 otherwise. */
     int index;
+    /* Task K2, fix round G3. The thread that holds it mid-lifecycle (the
+     * one parked inside its constructor or destructor), 0 for a live
+     * object: the comparator excuses an undecided lifecycle only when a
+     * census refusal names this thread. */
+    DWORD thread;
 } WitnessObject;
 
 /* A freed object: where it was, what it was, and how it was freed. The
@@ -121,6 +126,20 @@ extern WitnessDecoy witness_decoys[WITNESS_MAX_OBJECTS];
 extern int witness_decoys_count;
 extern WitnessArray witness_arrays[WITNESS_MAX_OBJECTS];
 extern int witness_arrays_count;
+
+/* Task K2 fix round G3. A class of the toolchain's, not the witness's,
+ * whose vftable lies in the witness's module and whose instances the truth
+ * does not enumerate: `type_info` (every RTTI type descriptor in .data is
+ * one). The comparator sets reports of it apart by name instead of judging
+ * them. The value is WITNESS_ENC-encoded. */
+typedef struct {
+    const char *cls;
+    ULONG_PTR value;
+} WitnessForeign;
+
+#define WITNESS_MAX_FOREIGN 4
+extern WitnessForeign witness_foreign[WITNESS_MAX_FOREIGN];
+extern int witness_foreign_count;
 /* The private heap the objects use, for the truth. */
 extern HANDLE witness_object_heap;
 

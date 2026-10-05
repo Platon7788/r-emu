@@ -48,6 +48,8 @@ WitnessDecoy witness_decoys[WITNESS_MAX_OBJECTS];
 int witness_decoys_count;
 WitnessArray witness_arrays[WITNESS_MAX_OBJECTS];
 int witness_arrays_count;
+WitnessForeign witness_foreign[WITNESS_MAX_FOREIGN];
+int witness_foreign_count;
 HANDLE witness_object_heap;
 
 namespace {
@@ -248,6 +250,8 @@ void live_as(const T *p, const char *storage, const char *state, const char *rea
     o->reach = reach;
     o->container = container ? WITNESS_ENC(container) : 0;
     o->index = index;
+    /* Mid-lifecycle objects are recorded by the thread that parks with them. */
+    o->thread = strcmp(state, "live") != 0 ? GetCurrentThreadId() : 0;
 }
 
 template <class T> void live(const T *p, const char *storage, const char *reach) {
@@ -478,7 +482,7 @@ __declspec(noinline) void start_lifecycle_threads() {
  * the shapes are whatever MSVC makes of ordinary C++, and which mechanism
  * each build produced is read from its disassembly, not assumed. */
 
-HANDLE g_red_ready[5];
+HANDLE g_red_ready[8];
 
 /* Signal `ready` and wait forever: the frames below this one are parked. */
 __declspec(noinline) void park_here(HANDLE ready) {
@@ -741,6 +745,253 @@ __declspec(noinline) void make_copy_decoy() {
     }
 }
 
+/* ---- Task K2, fix round G3: the re-review's counter-examples ------------
+ *
+ * Each has classes of its own, and each parks the same way as the cases
+ * above: started alone, recorded from inside the parked thread, waiting on
+ * g_never. Plain C++; which mechanism each build produced is read from its
+ * disassembly. */
+
+/* 9. (C1) A copy constructor parked inside its member's copy: Whole9's copy
+ * constructor stores its vptr, then copies `part` through Part9's copy
+ * constructor, which parks; the source is used after the member copy, so the
+ * copying frame holds it (a callee-saved register, or the frame). Truth: the
+ * copy and its Part9 in construction, the source and its Part9 live. */
+struct Part9 {
+    static const char *const kName;
+    Part9() {}
+    Part9(const Part9 &o);
+    virtual ~Part9() {}
+    virtual int part() const { return q; }
+    volatile int q = 3;
+};
+const char *const Part9::kName = "Part9";
+
+struct Whole9 {
+    static const char *const kName;
+    Whole9() {}
+    Whole9(const Whole9 &o);
+    virtual ~Whole9() {}
+    virtual int whole() const { return y + z + part.part(); }
+    volatile int y = 4;
+    Part9 part;
+    volatile int z = 5;
+};
+const char *const Whole9::kName = "Whole9";
+
+volatile DWORD g_copy_tid;
+ULONG_PTR g_copy_src_enc, g_copy_dst_enc;
+
+__declspec(noinline) Part9::Part9(const Part9 &o) : q(o.q) {
+    if (g_copy_tid && GetCurrentThreadId() == g_copy_tid) {
+        const Whole9 *dst = reinterpret_cast<const Whole9 *>(WITNESS_DEC(g_copy_dst_enc));
+        const Whole9 *src = reinterpret_cast<const Whole9 *>(WITNESS_DEC(g_copy_src_enc));
+        live_as(dst, "heap", "in_construction", "referenced", nullptr, -1);
+        live_as(this, "embedded", "in_construction", "embedded", dst, -1);
+        live(src, "heap", "referenced");
+        live_as(&src->part, "embedded", "live", "embedded", src, -1);
+        park_here(g_red_ready[5]);
+        /* Used after the park, so a frame holds it. */
+        q = q + 1;
+    }
+}
+
+__declspec(noinline) Whole9::Whole9(const Whole9 &o) : y(o.y), part(o.part) { z = o.z + 1; }
+
+DWORD WINAPI copy_thread(void *) {
+    Whole9 *src = new Whole9();
+    kept[kept_count++] = src;
+    g_copy_src_enc = WITNESS_ENC(src);
+    void *raw = operator new(sizeof(Whole9));
+    g_copy_dst_enc = WITNESS_ENC(raw);
+    g_copy_tid = GetCurrentThreadId();
+    Whole9 *dst = new (raw) Whole9(*src);
+    return static_cast<DWORD>(dst->whole());
+}
+
+/* 10. (C2) A constructor that stores its two vptrs and parks inside a case
+ * of a switch dense enough for a jump table (twelve cases, each its own
+ * call: seven made a chain of compares at /O1). Truth: in construction. */
+struct SwA {
+    static const char *const kName;
+    virtual ~SwA() {}
+    virtual int a() const { return ia; }
+    int ia = 1;
+};
+const char *const SwA::kName = "SwA";
+
+struct SwB {
+    static const char *const kName;
+    virtual ~SwB() {}
+    virtual int b() const { return ib; }
+    int ib = 2;
+};
+const char *const SwB::kName = "SwB";
+
+struct Switch10 : SwA, SwB {
+    static const char *const kName;
+    explicit Switch10(int mode = 0);
+    int a() const override { return s; }
+    int b() const override { return s + 1; }
+    volatile int s = 0;
+};
+const char *const Switch10::kName = "Switch10";
+
+int vfptrs_of(const Switch10 *p, ULONG_PTR *out) {
+    out[0] = offset_of(p, static_cast<const SwA *>(p));
+    out[1] = offset_of(p, static_cast<const SwB *>(p));
+    return 2;
+}
+
+volatile int g_switch_mode;
+__declspec(noinline) int sw0() { return 10; }
+__declspec(noinline) int sw1() { return 11; }
+__declspec(noinline) int sw2() { return 12; }
+__declspec(noinline) int sw3() { return 13; }
+__declspec(noinline) int sw4() { return 14; }
+__declspec(noinline) int sw5() { return 15; }
+__declspec(noinline) int sw7() { return 17; }
+__declspec(noinline) int sw8() { return 18; }
+__declspec(noinline) int sw9() { return 19; }
+__declspec(noinline) int sw10() { return 20; }
+__declspec(noinline) int sw11() { return 21; }
+
+__declspec(noinline) void park_switch(const Switch10 *self) {
+    live_as(self, "heap", "in_construction", "referenced", nullptr, -1);
+    park_here(g_red_ready[6]);
+}
+
+__declspec(noinline) Switch10::Switch10(int mode) {
+    switch (mode) {
+    case 0: s = sw0(); break;
+    case 1: s = sw1(); break;
+    case 2: s = sw2(); break;
+    case 3: s = sw3(); break;
+    case 4: s = sw4(); break;
+    case 5: s = sw5(); break;
+    case 6: park_switch(this); break;
+    case 7: s = sw7(); break;
+    case 8: s = sw8(); break;
+    case 9: s = sw9(); break;
+    case 10: s = sw10(); break;
+    case 11: s = sw11(); break;
+    default: s = -1; break;
+    }
+    s = s + 2;
+}
+
+DWORD WINAPI switch_thread(void *) {
+    Switch10 *p = new Switch10(g_switch_mode);
+    return static_cast<DWORD>(p->s);
+}
+
+/* 11. (C3) A virtual destructor that is not the vftable's first slot: the
+ * thread parks inside ~Late11 while deleting a Later11. Truth: in
+ * destruction, holding Late11's vptr. */
+struct Late11 {
+    static const char *const kName;
+    virtual int first() const { return 1; }
+    virtual int second() const { return v; }
+    virtual ~Late11();
+    volatile int v = 3;
+};
+const char *const Late11::kName = "Late11";
+
+struct Later11 : Late11 {
+    static const char *const kName;
+    int first() const override { return w; }
+    ~Later11() { w = 0; }
+    volatile int w = 5;
+};
+const char *const Later11::kName = "Later11";
+
+volatile DWORD g_late_tid;
+
+__declspec(noinline) Late11::~Late11() {
+    if (g_late_tid && GetCurrentThreadId() == g_late_tid) {
+        live_as(static_cast<const Later11 *>(this), "heap", "in_destruction", "referenced", nullptr, -1);
+        park_here(g_red_ready[7]);
+    }
+    v = 0;
+}
+
+DWORD WINAPI late_thread(void *arg) {
+    g_late_tid = GetCurrentThreadId();
+    delete static_cast<Late11 *>(arg);
+    return 0;
+}
+
+/* 12. (I1) A structure whose first word is 1, then a polymorphic member: the
+ * shape of a new[] block of one element. Truth: the member, embedded. */
+struct Poly12 {
+    static const char *const kName;
+    virtual ~Poly12() {}
+    virtual int p() const { return k; }
+    int k = 12;
+};
+const char *const Poly12::kName = "Poly12";
+
+struct Counted12 {
+    size_t n = 1;
+    Poly12 p;
+};
+
+__declspec(noinline) void make_counted12() {
+    Counted12 *c = new Counted12();
+    kept[kept_count++] = c;
+    live_as(&c->p, "embedded", "live", "embedded", c, -1);
+}
+
+/* 13. (I2) A polymorphic owner whose byte buffer holds a copied vptr word.
+ * Truth: the owner live, the word a decoy. */
+struct Copied13 {
+    static const char *const kName;
+    virtual ~Copied13() {}
+    virtual int c() const { return c13; }
+    int c13 = 13;
+};
+const char *const Copied13::kName = "Copied13";
+
+struct Owner13 {
+    static const char *const kName;
+    virtual ~Owner13() {}
+    virtual int o() const { return k; }
+    int k = 1;
+    alignas(8) char buf[48];
+};
+const char *const Owner13::kName = "Owner13";
+
+__declspec(noinline) ULONG_PTR copied13_vptr() {
+    Copied13 tmp;
+    return word_at(&tmp, 0);
+}
+
+__declspec(noinline) void make_owner13() {
+    Owner13 *o = new Owner13();
+    memset(o->buf, 0, sizeof o->buf);
+    ULONG_PTR word = copied13_vptr();
+    memcpy(o->buf + 8, &word, sizeof word);
+    kept[kept_count++] = o;
+    live(o, "heap", "referenced");
+    if (witness_decoys_count < WITNESS_MAX_OBJECTS) {
+        WitnessDecoy *d = &witness_decoys[witness_decoys_count++];
+        d->address = WITNESS_ENC(o->buf + 8);
+        d->value = WITNESS_ENC(word);
+        d->cls = Copied13::kName;
+    }
+}
+
+static Chain part9_chain[] = {{"Part9"}};
+static Chain whole9_chain[] = {{"Whole9"}};
+static Chain swa_chain[] = {{"SwA"}};
+static Chain swb_chain[] = {{"SwB"}};
+static Chain switch10_chain[] = {{"Switch10", "SwA"}, {"Switch10", "SwB"}};
+static Chain late11_chain[] = {{"Late11"}};
+static Chain later11_chain[] = {{"Later11", "Late11"}};
+static Chain poly12_chain[] = {{"Poly12"}};
+static Chain copied13_chain[] = {{"Copied13"}};
+static Chain owner13_chain[] = {{"Owner13"}};
+
 static Chain base2_chain[] = {{"Base2"}};
 static Chain widget2_chain[] = {{"Widget2", "Base2"}};
 static Chain phase2_chain[] = {{"Phase2"}};
@@ -769,6 +1020,16 @@ __declspec(noinline) void red_vftables() {
     vftables_of<Member>(member_chain);
     vftables_of<Cell>(cell_chain);
     vftables_of<Item>(item_chain);
+    vftables_of<Part9>(part9_chain);
+    vftables_of<Whole9>(whole9_chain);
+    vftables_of<SwA>(swa_chain);
+    vftables_of<SwB>(swb_chain);
+    vftables_of<Switch10>(switch10_chain);
+    vftables_of<Late11>(late11_chain);
+    vftables_of<Later11>(later11_chain);
+    vftables_of<Poly12>(poly12_chain);
+    vftables_of<Copied13>(copied13_chain);
+    vftables_of<Owner13>(owner13_chain);
 }
 
 /* One thread at a time: started, parked, then the next. */
@@ -790,6 +1051,12 @@ __declspec(noinline) void start_red_threads() {
     g_holder2_enc = WITNESS_ENC(dying);
     start_one(holder2_thread, dying, 3);
     start_one(final_thread, nullptr, 4);
+    /* Task K2, fix round G3. */
+    start_one(copy_thread, nullptr, 5);
+    g_switch_mode = 6;
+    start_one(switch_thread, nullptr, 6);
+    Later11 *late = new Later11();
+    start_one(late_thread, late, 7);
 }
 
 /* The heap cases: the array of Cells with their members, the Holder3, and
@@ -799,6 +1066,9 @@ __declspec(noinline) void make_red_heap() {
     for (int i = 0; i < 3; i++) live_as(&cells[i].m, "embedded", "live", "embedded", &cells[i], -1);
     make_holder3();
     make_copy_decoy();
+    /* Task K2, fix round G3. */
+    make_counted12();
+    make_owner13();
 }
 
 __declspec(noinline) int park_in_this_frame(int (*park)(void)) {
@@ -820,6 +1090,13 @@ __declspec(noinline) int park_in_this_frame(int (*park)(void)) {
 } // namespace
 
 extern "C" int witness_objects_park(int (*park)(void)) {
+    /* Task K2 fix round G3: `type_info`'s vftable, from a type descriptor of
+     * this module: the toolchain's class, every descriptor an instance. */
+    if (witness_foreign_count < WITNESS_MAX_FOREIGN) {
+        WitnessForeign *f = &witness_foreign[witness_foreign_count++];
+        f->cls = "type_info";
+        f->value = WITNESS_ENC(word_at(&typeid(Shape), 0));
+    }
     vftables_of<Shape>(shape_chain);
     vftables_of<Circle>(circle_chain);
     vftables_of<Rect>(rect_chain);

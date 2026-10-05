@@ -441,7 +441,7 @@ static int write_truth(const char *path) {
         put_string(o->reach);
         puts_raw(",\"container\":");
         put_hex(o->container ? WITNESS_DEC(o->container) : 0);
-        n = sprintf_s(e, sizeof e, ",\"index\":%d", o->index);
+        n = sprintf_s(e, sizeof e, ",\"index\":%d,\"thread\":%lu", o->index, (unsigned long)o->thread);
         put(e, n);
         puts_raw(",\"vfptrs\":[");
         for (int v = 0; v < o->vfptrs; v++) {
@@ -500,6 +500,17 @@ static int write_truth(const char *path) {
         put_hex(WITNESS_DEC(d->value));
         puts_raw(",\"class\":");
         put_string(d->cls);
+        puts_raw("}");
+    }
+#endif
+    puts_raw("],\n\"foreign\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_foreign_count; i++) {
+        const WitnessForeign *f = &witness_foreign[i];
+        puts_raw(i ? ",\n{\"class\":" : "\n{\"class\":");
+        put_string(f->cls);
+        puts_raw(",\"value\":");
+        put_hex(WITNESS_DEC(f->value));
         puts_raw("}");
     }
 #endif
