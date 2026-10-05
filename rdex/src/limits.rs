@@ -1606,11 +1606,16 @@ pub(crate) const MAX_HEADER_WORDS: u64 = 1 << 22;
 
 /// The most words the object census reads from the modules' writable data
 /// to say an object is reached from a global: 67,108,864 positions, each
-/// read as a 64-bit and a 32-bit word. Each section is read up to
-/// [`MAX_STACK_WORDS`] positions and over its captured bytes only; this
-/// bounds the sections together, which a hostile module list can repeat.
-/// Past it a `PE0194` says the `object.reach.global` proofs are not all
-/// given: a proof left out lowers a tier, it never names a state.
+/// read as a 64-bit and a 32-bit word, over the captured bytes only. **It is
+/// the only bound there is** — over every writable section together, which a
+/// hostile module list can repeat — and each hop over a range the dump does
+/// not hold spends one of it, so a sparse section's walk is not free either
+/// (task K2 stage GREEN part 2, A5). There was a share of
+/// [`MAX_STACK_WORDS`] positions a section as well; it is gone, because a
+/// real `.data` reached it on every corpus cell and the `PE0194` saying so
+/// would have excused two of the comparator's violation checks on every
+/// dump. Past this one, a `PE0194` says the `object.reach.global` proofs are
+/// not all given: a proof left out lowers a tier, it never names a state.
 ///
 /// Enforced by `objects/mod.rs` (`pointers_in`).
 pub(crate) const MAX_GLOBAL_WORDS: u64 = 1 << 26;

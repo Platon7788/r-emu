@@ -1,6 +1,6 @@
 # K2 method: live objects in a dump, without fabrication
 
-Status: **method, 2026-10-02; implemented and measured green, 2026-10-05.** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds every truth object at every location, and every state and class it reports at the proven and observed tiers is right; its two honest limits sit at the candidate tier, counted and listed (see Measured again, 2026-10-05). The 2026-10-03 figures below were taken before the code review's counter-examples were in the witness, and the stage-RED witness refuted some of them: read them as the ranking's evidence, not as today's accuracy. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
+Status: **method, 2026-10-02; implemented and measured green, 2026-10-05 (stage GREEN, then its part 2: the review's silent failures, the typed facade, the cancel latency and the security review's cap defeat).** It was derived with the `reframing-hard-problems` skill at the Full tier, with an adversarial pass. The ranking is **measured** (2026-10-03, see Measured below). Over the 44 full-memory witness cells, the classifier finds every truth object at every location, and every state and class it reports at the proven and observed tiers is right; its two honest limits sit at the candidate tier, counted and listed (see Measured again, 2026-10-05). The 2026-10-03 figures below were taken before the code review's counter-examples were in the witness, and the stage-RED witness refuted some of them: read them as the ranking's evidence, not as today's accuracy. Rule B finds 924 of 1804 (heap only) with 836 of 978 right, so the falsifier does not fire. Reachability adds no precision and is dropped as a tier proof. It builds on K1 (heaps), P2 (RTTI-less vtables), P4 (`rdex::evidence`) and DUMP-CORPUS (truth).
 
 **Scope (owner, 2026-10-03).** K2 is a generic C++ object census. It is validated on the DUMP-CORPUS witnesses, where the truth is exact, and on ordinary process samples (Notepad++, 7-Zip, Notepad, Calculator). Application-specific object tables, and dumps outside that sample set, are out of scope. The "registry" proof below is an abstract extension point only.
 
@@ -79,7 +79,27 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
 
-## Measured again (2026-10-05, stage GREEN)
+## Measured again (2026-10-05, stage GREEN part 2)
+
+The code review's silent-failure, API and latency findings are in, and the background security review's cap defeat with them. `cargo xtask corpus-check --refresh-facts` is **green on every cell** again: no violation anywhere, over 106 dumps, 3564 census units compared, and `--inject all` reports all 21 census injections. **Every number of the stage-GREEN table below is unchanged** — the fixes name what was silent and bound what was unbounded; they do not move an answer on a healthy dump.
+
+| Leg | proven | observed | candidate | candidate wrong | recall | census refusals |
+|---|---|---|---|---|---|---|
+| x64 | 16/16 (100%) | 20/20 (100%) | 31/34 (91.2%) | 3 | 58/58 | PE0196 ×1 |
+| x64-o2 | 16/16 | 20/20 | 33/36 (91.7%) | 3 | 58/58 | PE0196 ×1 |
+| x64-od | 16/16 | 20/20 | 32/34 (94.1%) | 2 | 58/58 | PE0196 ×1 |
+| x64-segment | 16/16 | 19/19 | 28/30 (93.3%) | 2 | 58/58 | PE0196 ×1 |
+| x86 | 16/16 | 19/19 | 28/30 (93.3%) | 2 | 58/58 | PE0196 ×1 |
+| x86-o2 | 16/16 | 19/19 | 26/28 (92.9%) | 2 | 58/58 | PE0196 ×1 |
+| x86-od | 16/16 | 19/19 | 28/30 (93.3%) | 2 | 58/58 | PE0196 ×1 |
+
+- **`object.lifecycle.unknown`: still 0** on every witness cell, and recall still 100% per location (heap 27/27, stack 7/7, global 4/4, pool 5/5, array 8/8, embedded 7/7).
+- **The `PE0191` noise is gone.** 18 cells carried 11 empty `PE0191` each — the 64-bit world's stacks of WOW64 threads in a 32-bit writer's dump, a world that dump holds no vftable of. By the owner's ruling such a world is passed over whole: no threads, no refusal, nothing to find. 0 `PE0191` over the whole corpus.
+- **The one refusal a healthy cell now carries is `PE0196`**, the decoy the witness plants: the census says which vptr words its copy-versus-instance rules withheld, instead of dropping them in silence. It excuses nothing in the comparator.
+- **One `PE0190` fewer** on the 9 cells that had 19: a module listed twice at one base is analysed once now, so it is refused once.
+- **A `PE0194` that nearly got through.** Saying the reach test's per-section ceiling put a `PE0194` on 59 of the 106 cells (a real `.data` over 1 MiB reaches it), and in the comparator a `PE0194` stands for “the census refused its analysis” — which would have excused the unknown-lifecycle check and the found-nothing check on every dump with a large module. The share is gone instead; `MAX_GLOBAL_WORDS` is the only bound, over every section together, and it is said when reached.
+
+## Measured again (2026-10-05, stage GREEN part 1)
 
 The rulings R1-R8 (the code review's counter-examples, this file's stage-RED witness) are implemented and `cargo xtask corpus-check --refresh-facts` is **green on every cell**: no violation anywhere, over 106 dumps, 3564 census units compared. `--inject all` reports all 21 census injections. The numbers below are one full cell per leg (`00-*-full-t0`); the other full cells of each leg are identical, and the Normal, Filter and PrivateReadWrite cells still find nothing (PE0190, unchanged: see Writer sensitivity).
 
