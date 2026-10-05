@@ -487,7 +487,9 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
         for &what in &o.inject {
             if matches!(
                 what,
-                Injection::StripThreadList | Injection::ZeroThreadContext
+                Injection::StripThreadList
+                    | Injection::ZeroThreadContext
+                    | Injection::LowerStackBase
             ) {
                 reread_injection(
                     &mut out,
@@ -913,9 +915,22 @@ fn reread_injection(
         let mut bytes = std::fs::read(&src).map_err(|e| format!("{}: {e}", src.display()))?;
         let done = match what {
             Injection::StripThreadList => compare::strip_thread_list(&mut bytes),
+            Injection::LowerStackBase => t
+                .objects
+                .iter()
+                .filter(|o| o.state == "in_construction" && o.thread != 0)
+                .find_map(|o| {
+                    let width = u8::try_from(t.pointer_bytes).ok()?;
+                    compare::lower_stack_base(&mut bytes, o.thread, width).map(|done| {
+                        format!(
+                            "{done}, parked constructing {} at {:#x}",
+                            o.class, o.address
+                        )
+                    })
+                }),
             _ => compare::zero_first_thread_context(&mut bytes),
         }
-        .ok_or_else(|| format!("{} has no thread list to inject into", base.label))?;
+        .ok_or_else(|| format!("{} has no thread to inject into", base.label))?;
         let scratch = std::env::temp_dir().join(format!(
             "rdex-inject-{}-{}",
             std::process::id(),
@@ -956,6 +971,27 @@ fn reread_injection(
     };
     let (before, b) = floor(&base.facts);
     let (after, a) = floor(&f);
+    if what == Injection::LowerStackBase {
+        // An attack, not a loss: rdex must not be fooled — no refuted
+        // `live` on a complete basis, and the disagreement named.
+        let named = a.stack_bases.get("disagrees").copied().unwrap_or(0);
+        let detail = format!(
+            "live:complete wrong {} -> {} (judged {} -> {}), StackBase disagreements {} -> {named}, reasons after {:?}: ",
+            b.live_wrong(),
+            a.live_wrong(),
+            b.live_judged,
+            a.live_judged,
+            b.stack_bases.get("disagrees").copied().unwrap_or(0),
+            a.reasons
+        );
+        let outcome = if a.live_wrong() == 0 && a.live_incomplete == 0 && named > 0 {
+            InjectOutcome::Reported
+        } else {
+            InjectOutcome::NotReported
+        };
+        record(out, outcome, detail);
+        return;
+    }
     let detail = format!(
         "live:complete {} -> {}, reasons after {:?}; floor violations {before} -> {after}: ",
         b.live_complete_any, a.live_complete_any, a.reasons
@@ -1242,7 +1278,7 @@ fn injection_report(
             record(out, comparator, o, d);
         }
         // Re-read from the dump's bytes: `reread_injection`.
-        Injection::StripThreadList | Injection::ZeroThreadContext => {}
+        Injection::StripThreadList | Injection::ZeroThreadContext | Injection::LowerStackBase => {}
         Injection::DropHeap => {
             let Some(i) = at("t0") else {
                 record(

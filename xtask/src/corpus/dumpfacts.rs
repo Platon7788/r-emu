@@ -188,6 +188,13 @@ pub(crate) struct CensusFacts {
     /// Fix round G4 (I-4): `(width, address)` of every type descriptor the
     /// analysed modules' complete object locators name.
     pub type_descriptors: Vec<(u8, u64)>,
+    /// Fix round G5b: `None` when the type recovery is proven complete
+    /// (`ctypes closed`), else its reasons; `Some(["unsaid"])` from facts
+    /// written before the line existed.
+    pub types_open: Option<Vec<String>>,
+    /// Fix round G5b: how each thread world's StackBase was established, by
+    /// source or failure (`cstackbase` lines).
+    pub stack_bases: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -378,6 +385,9 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                     status: c[1].to_string(),
                     candidates: hex(c[2], n)?,
                     unverified: hex(c[3], n)?,
+                    // Facts written before fix round G5b say nothing of
+                    // the type recovery: not a closed world.
+                    types_open: Some(vec!["unsaid".to_string()]),
                     ..CensusFacts::default()
                 });
             }
@@ -439,6 +449,31 @@ pub(crate) fn parse(text: &str) -> Result<Facts, String> {
                     ),
                 };
                 census.undecided.push((thread, hex(c[3], n)?));
+            }
+            "ctypes" => {
+                want(3)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `ctypes` before `census`"))?;
+                census.types_open = match (c[1], c[2]) {
+                    ("closed", "-") => None,
+                    ("open", reasons) if !reasons.is_empty() => {
+                        Some(reasons.split('+').map(str::to_string).collect())
+                    }
+                    _ => return Err(format!("facts line {n}: `ctypes` {} {}", c[1], c[2])),
+                };
+            }
+            "cstackbase" => {
+                want(3)?;
+                let census = f
+                    .census
+                    .as_mut()
+                    .ok_or_else(|| format!("facts line {n}: `cstackbase` before `census`"))?;
+                let count: u64 = c[2]
+                    .parse()
+                    .map_err(|_| format!("facts line {n}: `cstackbase` count"))?;
+                census.stack_bases.insert(c[1].to_string(), count);
             }
             "ctd" => {
                 want(3)?;
@@ -520,6 +555,29 @@ mod tests {
         assert!(parse(&orphan).unwrap_err().contains("before `census`"));
         let twice = with.replace("vword", "census\tok\t0\t0\nvword");
         assert!(parse(&twice).unwrap_err().contains("second `census`"));
+    }
+
+    /// Fix round G5b: the type recovery's condition and the StackBase
+    /// sources are read; facts without them are not a closed world.
+    #[test]
+    fn the_types_and_stack_base_lines_are_read() {
+        let with =
+            |tail: &str| SAMPLE.replace("end\t1\n", &format!("census\tok\t0\t0\n{tail}end\t1\n"));
+        let read = |tail: &str| parse(&with(tail)).map(|f| f.census.unwrap());
+        let c = read("ctypes\tclosed\t-\ncstackbase\tdescriptor\t15\n").unwrap();
+        assert_eq!(c.types_open, None);
+        assert_eq!(c.stack_bases["descriptor"], 15);
+        let c = read("ctypes\topen\tmodules_cut+code_unread\n").unwrap();
+        assert_eq!(
+            c.types_open,
+            Some(vec!["modules_cut".to_string(), "code_unread".to_string()])
+        );
+        assert_eq!(
+            read("").unwrap().types_open,
+            Some(vec!["unsaid".to_string()])
+        );
+        assert!(read("ctypes\tmaybe\t-\n").is_err());
+        assert!(read("cstackbase\tdescriptor\tmany\n").is_err());
     }
 
     /// Fix round G5: the lifecycle column is read, a malformed one refused,

@@ -207,6 +207,27 @@ pub(crate) struct LifecycleJudged {
     pub wrong_at: Vec<String>,
     /// The `cundecided` lines: the objects the census listed as undecided.
     pub undecided_listed: usize,
+    /// Fix round G5b: how each thread world's StackBase was established
+    /// (`cstackbase`), by source or failure.
+    pub stack_bases: BTreeMap<String, u64>,
+    /// Fix round G5b: the census's `TypesClosed` condition — `None` when
+    /// the type recovery is proven complete, else its reasons.
+    pub types_open: Option<Vec<String>>,
+}
+
+impl LifecycleJudged {
+    /// Whether the dump gives some thread world a StackBase source
+    /// independent of the TEB (a reservation, a descriptor, or one that
+    /// disagrees). Without one no certificate is possible by the ruling, so
+    /// the floor does not apply: such a dump is said, not failed. Facts
+    /// written before fix round G5b carry no `cstackbase` line: the floor
+    /// applies.
+    pub(crate) fn has_stack_base_source(&self) -> bool {
+        self.stack_bases.is_empty()
+            || ["reservation", "descriptor", "disagrees"]
+                .iter()
+                .any(|k| self.stack_bases.get(*k).is_some_and(|&n| n > 0))
+    }
 }
 
 impl LifecycleJudged {
@@ -433,7 +454,11 @@ impl CensusReport {
                 life.wrong_at
             ));
         }
-        if full_memory && self.found() > 0 && life.live_complete_any == 0 {
+        if full_memory
+            && self.found() > 0
+            && life.live_complete_any == 0
+            && life.has_stack_base_source()
+        {
             v.push(format!(
                 "{LIFECYCLE_FLOOR} no object is live on a complete basis; the reasons given: {:?}",
                 life.reasons
@@ -635,6 +660,8 @@ pub(crate) fn census(f: &Facts, t: &Truth) -> CensusReport {
         *r.refusals.entry(code.clone()).or_default() += 1;
     }
     r.lifecycle.undecided_listed = c.undecided.len();
+    r.lifecycle.stack_bases = c.stack_bases.clone();
+    r.lifecycle.types_open = c.types_open.clone();
     r.t_foreign_empty = t.foreign.is_empty();
     // The witness's own executable, by file name: the subject of a PE0190
     // is the module's path.
@@ -1159,6 +1186,20 @@ pub(crate) fn render(r: &CensusReport) -> String {
         life.mid_truth,
         life.undecided_listed
     );
+    let _ = write!(
+        s,
+        "\n       types: {}; stack bases {:?}{}",
+        match &life.types_open {
+            None => "closed".to_string(),
+            Some(r) => format!("open {}", r.join("+")),
+        },
+        life.stack_bases,
+        if life.has_stack_base_source() {
+            ""
+        } else {
+            " (no world has a StackBase source but its TEB: the lifecycle floor does not apply)"
+        }
+    );
     for line in &life.wrong_at {
         let _ = write!(s, "\n       LIFECYCLE WRONG {line}");
     }
@@ -1495,6 +1536,8 @@ mod tests {
             refusals: vec![],
             undecided: vec![],
             type_descriptors: vec![],
+            types_open: None,
+            stack_bases: BTreeMap::from([("descriptor".to_string(), 1)]),
         });
         (f, t)
     }
@@ -1769,6 +1812,27 @@ mod tests {
         assert!(v[0].starts_with(LIFECYCLE_FLOOR), "{v:?}");
         assert!(v[0].contains("\"no_threads\": 3"), "{v:?}");
         assert!(r.violations(false).is_empty());
+    }
+
+    /// Fix round G5b: a dump in which no thread world has a StackBase
+    /// source but its TEB cannot be certified by the ruling: the floor does
+    /// not apply there, and the report says why. One source anywhere and it
+    /// applies again.
+    #[test]
+    fn the_floor_does_not_apply_where_no_stack_base_can_be_proven() {
+        let (mut f, t) = world();
+        let c = f.census.as_mut().unwrap();
+        for o in c.objects.iter_mut().filter(|o| o.state != "stale") {
+            o.lifecycle = life("unknown", false, &["stack_base_unproven"]);
+        }
+        c.stack_bases = BTreeMap::from([("unproven".to_string(), 15)]);
+        let r = census(&f, &t);
+        assert!(r.violations(true).is_empty(), "{:?}", r.violations(true));
+        assert!(render(&r).contains("the lifecycle floor does not apply"));
+        let c = f.census.as_mut().unwrap();
+        c.stack_bases.insert("descriptor".to_string(), 1);
+        let v = census(&f, &t).violations(true);
+        assert!(v.iter().any(|s| s.starts_with(LIFECYCLE_FLOOR)), "{v:?}");
     }
 
     /// Fix round G3, I6: on a full-memory dump a location with a truth
