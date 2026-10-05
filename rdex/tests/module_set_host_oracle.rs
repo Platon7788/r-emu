@@ -32,6 +32,14 @@
 //! `PEB.Ldr` and no module bytes, so its set is the module list alone with a
 //! `PE0221`, a `PE0222` and a `PE0223`, and [`ModuleSet::is_complete`] is false.
 //!
+//! And the evasion fix round 1 closed: a fourth dump is this process's full one
+//! with **one byte-level edit** — the `SizeOfImage` of the test binary's own
+//! `MINIDUMP_MODULE` raised so that its claimed range swallows a manual map
+//! placed 1 GiB above it. A reader that treats "inside a claimed range" as
+//! "already known" loses that image without a word; this one keeps it, and says
+//! `PE0227` (the claim its own header contradicts) and `PE0228` (two images
+//! overlapping) beside it.
+//!
 //! **Windows on x86-64**; `RDEX_REQUIRE_MODULE_SET_ORACLE=1` turns a skip into a
 //! failure.
 
@@ -80,6 +88,7 @@ mod oracle {
         }
         unsafe extern "system" {
             pub fn VirtualAlloc(a: *mut c_void, s: usize, k: u32, p: u32) -> *mut c_void;
+            pub fn GetModuleHandleW(name: *const u16) -> super::Handle;
             pub fn K32EnumProcessModules(
                 process: super::Handle,
                 modules: *mut super::Handle,
@@ -128,6 +137,12 @@ mod oracle {
         /// layout the test can decide.
         manual32_base: u64,
         manual32_sections: u16,
+        /// The full dump with the test binary's own `SizeOfImage` raised so that
+        /// its claimed range covers `swallowed_base`.
+        over_claimed: PathBuf,
+        /// The base whose entry was edited, and the manual map inside its claim.
+        over_claiming_base: u64,
+        swallowed_base: u64,
     }
 
     /// `size` bytes of committed memory at `protection`, fresh and never freed.
@@ -173,8 +188,16 @@ mod oracle {
         let manual32_base =
             copy_into_fresh_memory(&image32.image().to_flat(), host::PAGE_EXECUTE_READWRITE);
 
+        // A manual map at a chosen address: 1 GiB above the test binary's own
+        // base, so one `u32` `SizeOfImage` can be made to claim right over it.
+        // SAFETY: a host call with a null name — the process image's base.
+        let own_base = unsafe { host::GetModuleHandleW(std::ptr::null()) } as u64;
+        let (swallowed_base, over_claiming_size) = place_above(own_base, &mapped);
+
         let full = directory.join("full.dmp");
         write_dump(&full, DUMP_TYPE, Vec::new());
+        let over_claimed = directory.join("over-claimed.dmp");
+        raise_size_of_image(&full, &over_claimed, own_base, over_claiming_size);
         let no_memory_info = directory.join("no-memory-info.dmp");
         write_dump(&no_memory_info, MINIDUMP_WITH_FULL_MEMORY, Vec::new());
         let normal = directory.join("normal.dmp");
@@ -191,7 +214,90 @@ mod oracle {
             file_in_code_base,
             manual32_base,
             manual32_sections: image32.sections().len() as u16,
+            over_claimed,
+            over_claiming_base: own_base,
+            swallowed_base,
         }
+    }
+
+    /// `bytes` copied into executable memory at the first free 64 KiB-aligned
+    /// address at least 1 GiB above `base`, and the `SizeOfImage` a module at
+    /// `base` would need to claim in order to cover it. Answers `(base of the
+    /// copy, that size)`.
+    fn place_above(base: u64, bytes: &[u8]) -> (u64, u32) {
+        for step in 0..64u64 {
+            let wanted = base + 0x4000_0000 + step * 0x1_0000;
+            // SAFETY: a reservation at a chosen address; null means that address
+            // is taken, and the next attempt asks for another.
+            let pointer = unsafe {
+                host::VirtualAlloc(
+                    wanted as *mut c_void,
+                    bytes.len().max(0x1000),
+                    host::MEM_COMMIT_RESERVE,
+                    host::PAGE_EXECUTE_READWRITE,
+                )
+            } as *mut u8;
+            if pointer.is_null() {
+                continue;
+            }
+            // SAFETY: a fresh allocation of at least `bytes.len()` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len()) };
+            let at = pointer as u64;
+            let needed = at - base + bytes.len() as u64 + 0x1000;
+            return (
+                at,
+                u32::try_from(needed).expect("1 GiB and a DLL fit in a u32 SizeOfImage"),
+            );
+        }
+        panic!("no free allocation 1 GiB above {base:#x} in 64 attempts");
+    }
+
+    /// Copy the dump at `from` to `to` with one edit: the `SizeOfImage` of the
+    /// `MINIDUMP_MODULE` whose `BaseOfImage` is `base`, raised to `size`.
+    ///
+    /// The format, read by hand so the edit is exactly one field: a
+    /// `MINIDUMP_HEADER` (`Signature`, `Version`, `NumberOfStreams`,
+    /// `StreamDirectoryRva`), a directory of `(StreamType, DataSize, Rva)`
+    /// triples, and `ModuleListStream` (4) holding a `u32` count and that many
+    /// 108-byte records whose `BaseOfImage` is at `+0` and `SizeOfImage` at `+8`.
+    fn raise_size_of_image(from: &std::path::Path, to: &std::path::Path, base: u64, size: u32) {
+        const MODULE_LIST_STREAM: u32 = 4;
+        const MODULE_RECORD: usize = 108;
+        let mut bytes = std::fs::read(from).expect("the dump to edit");
+        let word = |bytes: &[u8], at: usize| -> u32 {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+        };
+        assert_eq!(&bytes[0..4], b"MDMP", "a minidump begins with MDMP");
+        let streams = word(&bytes, 8) as usize;
+        let directory = word(&bytes, 12) as usize;
+        let mut modules = None;
+        for index in 0..streams {
+            let at = directory + index * 12;
+            if word(&bytes, at) == MODULE_LIST_STREAM {
+                modules = Some(word(&bytes, at + 8) as usize);
+                break;
+            }
+        }
+        let modules = modules.expect("the dump has a ModuleListStream");
+        let count = word(&bytes, modules) as usize;
+        let mut edited = 0;
+        for index in 0..count {
+            let record = modules + 4 + index * MODULE_RECORD;
+            let at = u64::from_le_bytes(
+                bytes[record..record + 8]
+                    .try_into()
+                    .expect("eight bytes of BaseOfImage"),
+            );
+            if at == base {
+                bytes[record + 8..record + 12].copy_from_slice(&size.to_le_bytes());
+                edited += 1;
+            }
+        }
+        assert_eq!(
+            edited, 1,
+            "exactly one MINIDUMP_MODULE must be at {base:#x}; {edited} were"
+        );
+        std::fs::write(to, &bytes).expect("the edited dump");
     }
 
     fn fixture() -> &'static Fixture {
@@ -572,6 +678,145 @@ mod oracle {
         );
         assert!(!without_info.is_complete());
         assert!(without_info.unconsulted_sources().contains(&"PE0226"));
+    }
+
+    // =======================================================================
+    // Fix round 1: a claimed range never suppresses evidence of another image
+    // =======================================================================
+
+    /// The fourth dump: one `SizeOfImage` raised so that the test binary's own
+    /// claimed range covers a manual map 1 GiB above it. The map stays in the
+    /// set, the over-claiming module's extent is reported unproven (`PE0227`),
+    /// and the overlap is named (`PE0228`).
+    #[test]
+    fn an_over_claiming_module_entry_does_not_swallow_an_image_mapped_inside_it() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+
+        // First: the honest dump holds both as separate images at their own bases.
+        let honest = set_of(&fixture.full);
+        assert!(
+            at_base(&honest, fixture.swallowed_base).is_some(),
+            "the placed manual map at {:#x} must be in the honest dump's set",
+            fixture.swallowed_base
+        );
+
+        let set = set_of(&fixture.over_claimed);
+        let swallowed = at_base(&set, fixture.swallowed_base).unwrap_or_else(|| {
+            panic!(
+                "the image at {:#x} is inside the raised claim of the module at {:#x}, and a claimed range must not suppress it; the set holds {} modules and said {:?}",
+                fixture.swallowed_base,
+                fixture.over_claiming_base,
+                set.modules.len(),
+                set.diagnostics
+                    .iter()
+                    .map(|entry| entry.code)
+                    .collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            matches!(
+                swallowed.provenance,
+                ModuleProvenance::HeaderSweep { .. } | ModuleProvenance::MappedImageRegion { .. }
+            ),
+            "it is in the set by its own bytes or its own region: {:?}",
+            swallowed.provenance
+        );
+
+        // Two images are now at that base: the module list's raised claim and the
+        // loader's honest entry, because dedup is on an equal base **with a
+        // consistent extent** and these two extents disagree. Both are reported,
+        // and the raised one is named unproven.
+        let at_that_base = set.all_at_base(fixture.over_claiming_base);
+        assert_eq!(
+            at_that_base.len(),
+            2,
+            "the raised claim and the loader's honest entry are both images of the set: {:?}",
+            at_that_base
+                .iter()
+                .map(|module| (module.provenance.source(), module.size))
+                .collect::<Vec<_>>()
+        );
+        let claiming = at_that_base
+            .iter()
+            .find(|module| module.provenance == ModuleProvenance::Listed)
+            .expect("the edited module-list entry is still in the set");
+        assert!(
+            !claiming.extent.is_proven(),
+            "a claim its own header contradicts is not a proven extent: {:?}",
+            claiming.extent
+        );
+        assert!(
+            at_that_base.iter().any(|module| matches!(
+                module.provenance,
+                ModuleProvenance::LoaderList { .. }
+            ) && module.extent.is_proven()),
+            "the loader's entry for the same image carries the real extent, and it is proven"
+        );
+        assert!(
+            !set.diagnostics
+                .by_code("PE0224")
+                .iter()
+                .all(|entry| entry.subject != format!("{:#x}", fixture.over_claiming_base)),
+            "two images at one base are named by PE0224"
+        );
+        assert_eq!(
+            set.diagnostics
+                .by_code("PE0227")
+                .into_iter()
+                .filter(|entry| entry.subject == format!("{:#x}", fixture.over_claiming_base))
+                .count(),
+            1,
+            "the raised claim must be named once as unproven"
+        );
+
+        // And the overlap itself is named, with both extents.
+        let overlaps = set.diagnostics.by_code("PE0228");
+        assert!(
+            overlaps.iter().any(|entry| entry
+                .message
+                .contains(&format!("{:#x}", fixture.over_claiming_base))
+                && entry
+                    .message
+                    .contains(&format!("{:#x}", fixture.swallowed_base))),
+            "PE0228 must name both images of the overlap; it said {:?}",
+            overlaps
+                .iter()
+                .map(|entry| &entry.message)
+                .collect::<Vec<_>>()
+        );
+        assert!(!set.is_complete());
+        assert!(set.unconsulted_sources().contains(&"PE0227"));
+        assert!(set.unconsulted_sources().contains(&"PE0228"));
+    }
+
+    /// The honest dump of the same process says neither `PE0227` nor `PE0228` for
+    /// the module whose claim the other dump raised — so the two codes are
+    /// evidence of the edit and not of every dump.
+    #[test]
+    fn an_unedited_dump_reports_no_unproven_extent_for_the_module_the_other_raised() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let set = set_of(&fixture.full);
+        let base = format!("{:#x}", fixture.over_claiming_base);
+        assert!(
+            set.diagnostics
+                .by_code("PE0227")
+                .iter()
+                .all(|entry| entry.subject != base),
+            "the unedited module's claim is confirmed by its own header"
+        );
+        assert!(
+            set.diagnostics
+                .by_code("PE0228")
+                .iter()
+                .all(|entry| !entry.message.contains(&base)),
+            "the unedited module overlaps nothing"
+        );
     }
 
     // =======================================================================

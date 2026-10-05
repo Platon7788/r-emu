@@ -1,7 +1,41 @@
 //! Unit tests for the module set (task MODSRC) — one per provenance, one per
-//! refusal, and the layout test against hand-built header pages.
+//! refusal, the layout test against hand-built header pages, and the two rules
+//! of fix round 1: a claimed range never suppresses evidence of another image,
+//! and the ceiling bounds the work rather than the answer.
 
 use super::*;
+
+thread_local! {
+    /// The work [`super::step`] counts, per test thread.
+    pub(super) static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `work` with the step counter reset, and answer what it counted.
+fn counting<T>(work: impl FnOnce() -> T) -> (T, u64) {
+    STEPS.with(|steps| steps.set(0));
+    let out = work();
+    (out, STEPS.with(std::cell::Cell::get))
+}
+
+/// A module of the set, with `claimed` as its size and `header` / `allocation`
+/// as whatever confirms it.
+fn module(base: u64, claimed: u64, header: Option<u64>, allocation: Option<u64>) -> SetModule {
+    SetModule {
+        base,
+        size: claimed,
+        provenance: ModuleProvenance::Listed,
+        name: None,
+        extent: ModuleExtent {
+            claimed,
+            header,
+            allocation,
+        },
+        bytes: ModuleBytes {
+            captured: 0,
+            header: false,
+        },
+    }
+}
 
 /// A header page of a PE32+ image: `SizeOfHeaders` at `headers`, one section at
 /// `VirtualAddress` `first_va`, and `gap_filler` written into
@@ -109,6 +143,11 @@ fn a_module_with_no_name_is_labelled_by_its_address_and_says_so() {
             layout: HeaderLayout::Mapped,
         },
         name: None,
+        extent: ModuleExtent {
+            claimed: 0x1000,
+            header: Some(0x1000),
+            allocation: None,
+        },
         bytes: ModuleBytes {
             captured: 0x1000,
             header: true,
@@ -128,6 +167,11 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
         size: 0x1000,
         provenance: ModuleProvenance::Listed,
         name: None,
+        extent: ModuleExtent {
+            claimed: 0x1000,
+            header: None,
+            allocation: None,
+        },
         bytes: ModuleBytes {
             captured: 0,
             header: false,
@@ -181,6 +225,9 @@ fn every_module_set_code_is_in_the_registry_at_the_severity_it_is_raised_at() {
         (MODULE_SET_DUPLICATE_BASE, Severity::Note),
         (MODULE_SET_NOT_A_MAPPED_IMAGE, Severity::Note),
         (MODULE_SET_LAYOUT_UNDECIDED, Severity::Degraded),
+        (MODULE_SET_EXTENT_NOT_PROVEN, Severity::Degraded),
+        (MODULE_SET_IMAGES_OVERLAP, Severity::Degraded),
+        (MODULE_SET_CEILING, Severity::Refused),
     ] {
         assert_eq!(
             known_code(code),
@@ -243,5 +290,274 @@ fn the_provenance_and_name_source_labels_are_one_word_each() {
     ] {
         let label = source.label();
         assert!(!label.is_empty() && !label.contains(' '), "{label:?}");
+    }
+}
+
+// ===========================================================================
+// Fix round 1, issue 1: a claimed range never suppresses evidence
+// ===========================================================================
+
+/// An extent is proven only when something other than the claim agrees with it.
+#[test]
+fn a_claim_nothing_confirms_is_not_a_proven_extent() {
+    // The claim alone: the header page is not in the dump.
+    let bare = ModuleExtent {
+        claimed: 0x1000_0000,
+        header: None,
+        allocation: None,
+    };
+    assert!(!bare.is_proven());
+    assert!(bare.why_unproven().unwrap().contains("the only evidence"));
+
+    // The header disagrees — the over-claiming entry this rule exists for.
+    let over = ModuleExtent {
+        claimed: 0x1000_0000,
+        header: Some(0x5000),
+        allocation: None,
+    };
+    assert!(!over.is_proven());
+    assert!(over.why_unproven().unwrap().contains("disagrees"));
+
+    // The header agrees and the memory manager does not reach that far.
+    let past = ModuleExtent {
+        claimed: 0x5000,
+        header: Some(0x5000),
+        allocation: Some(0x2000),
+    };
+    assert!(!past.is_proven());
+    assert!(past.why_unproven().unwrap().contains("reaches past"));
+
+    // Proven: the header agrees, and the allocation reaches at least that far.
+    for allocation in [None, Some(0x5000), Some(0x8000)] {
+        let proven = ModuleExtent {
+            claimed: 0x5000,
+            header: Some(0x5000),
+            allocation,
+        };
+        assert!(proven.is_proven(), "{allocation:?}");
+        assert!(proven.why_unproven().is_none());
+    }
+}
+
+/// A `ModuleListStream` entry claiming a range that covers an injected image
+/// does not suppress it: the claim is unproven, so it contributes nothing to
+/// what the sweep may skip.
+#[test]
+fn an_over_claiming_module_entry_suppresses_nothing() {
+    let injected = 0x1_0000_1000u64;
+    // One listed entry at 0x1_0000_0000 claiming 0x1000_0000 bytes — it covers
+    // `injected` — whose own header declares 0x5000.
+    let over = module(0x1_0000_0000, 0x1000_0000, Some(0x5000), None);
+    // And one honest entry whose claim its header confirms.
+    let honest = module(0x2_0000_0000, 0x5000, Some(0x5000), None);
+    let modules = [over, honest];
+
+    let proven = Spans::new(
+        modules
+            .iter()
+            .filter(|module| module.extent.is_proven())
+            .map(|module| {
+                (
+                    module.base,
+                    u128::from(module.base) + u128::from(module.size),
+                )
+            })
+            .collect(),
+    );
+    assert!(
+        !proven.contains(injected),
+        "an injected image inside an over-claimed range must stay a candidate"
+    );
+    assert!(
+        !proven.contains(0x1_0000_0000 + 0x100),
+        "not even the over-claiming module's first page is a proven extent"
+    );
+    assert!(
+        proven.contains(0x2_0000_0000 + 0x100),
+        "an honest module's proven range is what the sweep may skip"
+    );
+}
+
+/// An `Ldr` entry inside an over-claimed listed range stays in the set: dedup is
+/// on an equal base with a consistent extent, never on containment.
+#[test]
+fn an_ldr_entry_inside_another_claimed_range_is_a_separate_image() {
+    let mut set = Building::new();
+    let mut diagnostics = Diagnostics::new();
+    // A listed entry claiming 0x1000_0000 bytes from 0x1_0000_0000.
+    set.push(
+        module(0x1_0000_0000, 0x1000_0000, Some(0x5000), None),
+        &mut diagnostics,
+    )
+    .unwrap();
+
+    // An Ldr entry at a base well inside that claimed range.
+    assert!(
+        !set.already_holds(0x1_0400_0000, 0x3000),
+        "containment in a claimed range is not a reason to drop an image"
+    );
+    // The same base with the same claim is the same image.
+    assert!(set.already_holds(0x1_0000_0000, 0x1000_0000));
+    // The same base with a different claim is not: both are reported (PE0224).
+    assert!(!set.already_holds(0x1_0000_0000, 0x3000));
+    // A claim of zero names no extent, so it is consistent with whatever is held.
+    assert!(set.already_holds(0x1_0000_0000, 0));
+    assert!(!set.already_holds(0x9_0000_0000, 0));
+}
+
+/// Overlapping images are found, one pair per image, and an equal base is left
+/// to `PE0224` rather than reported twice.
+#[test]
+fn overlapping_images_are_found_without_comparing_every_pair() {
+    // Sorted by base, as the set is when this runs.
+    let modules = [
+        module(0x1000, 0x1000, Some(0x1000), None), // 0x1000..0x2000
+        module(0x2000, 0x8000, Some(0x8000), None), // 0x2000..0xa000  the holder
+        module(0x3000, 0x1000, Some(0x1000), None), // inside it
+        module(0x9000, 0x1000, Some(0x1000), None), // inside it too
+        module(0xb000, 0x1000, Some(0x1000), None), // clear of everything
+    ];
+    assert_eq!(overlapping_images(&modules), vec![(1, 2), (1, 3)]);
+
+    // Two images at one base are PE0224's fact, not an overlap.
+    let twice = [
+        module(0x1000, 0x1000, Some(0x1000), None),
+        module(0x1000, 0x2000, Some(0x2000), None),
+    ];
+    assert_eq!(overlapping_images(&twice), Vec::new());
+
+    // Nothing overlapping, nothing reported.
+    let clear = [
+        module(0x1000, 0x1000, Some(0x1000), None),
+        module(0x2000, 0x1000, Some(0x1000), None),
+    ];
+    assert_eq!(overlapping_images(&clear), Vec::new());
+}
+
+/// An image at the very top of the address space does not wrap the overlap scan.
+#[test]
+fn the_overlap_scan_does_not_wrap_at_the_top_of_the_address_space() {
+    let modules = [
+        module(u64::MAX - 0x1fff, 0x2000, Some(0x2000), None),
+        module(u64::MAX - 0xfff, 0x1000, Some(0x1000), None),
+    ];
+    assert_eq!(overlapping_images(&modules), vec![(0, 1)]);
+}
+
+// ===========================================================================
+// Fix round 1, issue 2: the ceiling bounds the work, and the passes are linear
+// ===========================================================================
+
+/// The dedup look-up and the overlap scan stay linear in the set on the hostile
+/// shape — every image at a different base inside one enormous claimed range —
+/// counted in units of work rather than timed, so the test says the same thing
+/// on a loaded host.
+#[test]
+fn the_sets_passes_stay_linear_on_a_hostile_shape() {
+    const N: u64 = 20_000;
+    // `N` images, each inside the first one's claimed range.
+    let mut modules = vec![module(0, N * 0x2000, Some(N * 0x2000), None)];
+    for index in 1..N {
+        modules.push(module(index * 0x2000, 0x1000, Some(0x1000), None));
+    }
+
+    // The dedup look-up: one step per ask, whatever the set holds.
+    let mut set = Building::new();
+    let mut diagnostics = Diagnostics::new();
+    let (_, building) = counting(|| {
+        for module in &modules {
+            set.push(module.clone(), &mut diagnostics).unwrap();
+        }
+        for module in &modules {
+            assert!(set.already_holds(module.base, module.size));
+        }
+    });
+    assert!(
+        building <= 4 * N,
+        "building and re-asking a set of {N} images cost {building} steps, which is not linear"
+    );
+
+    // The overlap scan: one step per image, and N-1 overlaps found.
+    let (overlaps, scan) = counting(|| overlapping_images(&modules));
+    assert_eq!(overlaps.len(), (N - 1) as usize);
+    assert!(
+        scan <= 2 * N,
+        "the overlap scan over {N} images cost {scan} steps, which is not linear"
+    );
+}
+
+/// The ceiling stops the set **before** it grows past it, and says so by name
+/// and by code — a ceiling that refuses an answer already built bounds the
+/// answer and not the work.
+#[test]
+fn the_ceiling_refuses_before_the_set_grows_past_it() {
+    let mut set = Building::new();
+    let mut diagnostics = Diagnostics::new();
+    for index in 0..MAX_HIDDEN_MODULES {
+        set.push(
+            module(index as u64 * 0x1000, 0x1000, None, None),
+            &mut diagnostics,
+        )
+        .expect("every image up to the ceiling is added");
+    }
+    assert_eq!(set.modules.len(), MAX_HIDDEN_MODULES);
+
+    let refused = set
+        .push(module(0xdead_0000, 0x1000, None, None), &mut diagnostics)
+        .expect_err("the image past the ceiling is refused");
+    assert_eq!(
+        set.modules.len(),
+        MAX_HIDDEN_MODULES,
+        "the set must not grow past its ceiling before refusing"
+    );
+    let text = refused.to_string();
+    assert!(text.contains("MAX_HIDDEN_MODULES"), "{text}");
+    assert!(text.contains("0xdead0000"), "{text}");
+    let entries = diagnostics.by_code(MODULE_SET_CEILING);
+    assert_eq!(
+        entries.len(),
+        1,
+        "the refusal is in the diagnostics by code"
+    );
+    assert_eq!(entries[0].severity, crate::diagnostics::Severity::Refused);
+    assert_eq!(entries[0].subject, "0xdead0000");
+}
+
+/// `by_base` and `all_at_base` answer out of a sorted set by binary search, and
+/// find both images at a repeated base.
+#[test]
+fn by_base_answers_a_sorted_set_and_finds_every_image_at_one_base() {
+    let mut modules = vec![
+        module(0x1000, 0x1000, None, None),
+        module(0x2000, 0x1000, None, None),
+        module(0x2000, 0x4000, None, None),
+        module(0x9000, 0x1000, None, None),
+    ];
+    modules.sort_by(|a, b| a.base.cmp(&b.base).then_with(|| a.size.cmp(&b.size)));
+    let set = ModuleSet {
+        modules,
+        diagnostics: Diagnostics::new(),
+    };
+    assert_eq!(set.by_base(0x1000).map(|m| m.size), Some(0x1000));
+    assert_eq!(set.by_base(0x2000).map(|m| m.size), Some(0x1000));
+    assert_eq!(set.all_at_base(0x2000).len(), 2);
+    assert_eq!(set.all_at_base(0x1000).len(), 1);
+    assert!(set.all_at_base(0x5000).is_empty());
+    assert!(set.by_base(0x5000).is_none());
+    // And `containing` answers out of the whole set, overlaps included.
+    assert_eq!(set.containing(0x3000).map(|m| m.base), Some(0x2000));
+    assert!(set.containing(0x8000).is_none());
+}
+
+/// An unproven extent and an overlap are both in `unconsulted_sources`, so a
+/// consumer that asks "is this answer as good as this dump allows" is told no.
+#[test]
+fn an_unproven_extent_and_an_overlap_make_the_set_incomplete() {
+    for code in [MODULE_SET_EXTENT_NOT_PROVEN, MODULE_SET_IMAGES_OVERLAP] {
+        let mut set = ModuleSet::default();
+        set.diagnostics
+            .push(Refusal::degraded("0x1000", "measured", code));
+        assert!(!set.is_complete(), "{code}");
+        assert!(set.unconsulted_sources().contains(&code), "{code}");
     }
 }

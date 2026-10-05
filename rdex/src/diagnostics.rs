@@ -174,6 +174,9 @@
 //! | `PE0224` | `module-set-duplicate-base` | Note | two images of the set at one base — the shape a WoW64 dump read as the x86-64 process it describes has, where the process image is listed twice (task MODSRC) |
 //! | `PE0225` | `module-set-not-a-mapped-image` | Note | a page-aligned `MZ`/`PE` header no source covers that is **not** a module of the process: the memory manager maps no image there, or its bytes lie in file layout (task MODSRC) |
 //! | `PE0226` | `module-set-layout-undecided` | Degraded | a page-aligned `MZ`/`PE` header no source covers whose [`HeaderLayout`](crate::minidump_modules::HeaderLayout) is undecided on a dump with no memory-info list to ask — whether it is a module is not known (task MODSRC) |
+//! | `PE0227` | `module-set-extent-not-proven` | Degraded | an image whose extent rests on its claim alone — the header at its base does not declare it, or the `MEM_IMAGE` allocation does not reach that far ([`ModuleExtent`](crate::minidump_modules::ModuleExtent)); its claimed range suppresses no evidence of another image inside it (task MODSRC fix round 1) |
+//! | `PE0228` | `module-set-images-overlap` | Degraded | two images of the set claim overlapping ranges, both reported with both extents and whether each is proven — the shape an over-claiming or tampered module entry has (task MODSRC fix round 1) |
+//! | `PE0229` | `module-set-ceiling` | Refused | the set reached `MAX_HIDDEN_MODULES` images and stopped before adding one, naming its base: a dump built to exhaust the reader (task MODSRC fix round 1) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -874,6 +877,13 @@ pub const MODULE_SET_NOT_A_MAPPED_IMAGE: &str = "PE0225";
 /// `PE0226`. A page-aligned PE header whose layout is undecided, on a dump with
 /// no memory-info list to ask.
 pub const MODULE_SET_LAYOUT_UNDECIDED: &str = "PE0226";
+/// `PE0227`. An image whose extent rests on its claim alone.
+pub const MODULE_SET_EXTENT_NOT_PROVEN: &str = "PE0227";
+/// `PE0228`. Two images of the set claim overlapping ranges.
+pub const MODULE_SET_IMAGES_OVERLAP: &str = "PE0228";
+/// `PE0229`. The set reached its ceiling and stopped, naming the base it did not
+/// add.
+pub const MODULE_SET_CEILING: &str = "PE0229";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1576,6 +1586,21 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "module-set-layout-undecided",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: MODULE_SET_EXTENT_NOT_PROVEN,
+        name: "module-set-extent-not-proven",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_IMAGES_OVERLAP,
+        name: "module-set-images-overlap",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_CEILING,
+        name: "module-set-ceiling",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1673,11 +1698,11 @@ mod tests {
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
         );
         assert_eq!(known_code("PE0220"), Some("PE0220"));
-        assert_eq!(known_code("PE0226"), Some("PE0226"));
+        assert_eq!(known_code("PE0229"), Some("PE0229"));
         assert_eq!(
-            known_code("PE0227"),
+            known_code("PE0230"),
             None,
-            "MODSRC issued PE0220..PE0226, nothing past it"
+            "MODSRC issued PE0220..PE0229 (PE0227..PE0229 in its fix round 1), nothing past it"
         );
         assert_eq!(
             known_code("PE0219"),

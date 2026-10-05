@@ -65,7 +65,8 @@
 use super::*;
 
 use crate::diagnostics::{
-    MODULE_SET_DUPLICATE_BASE, MODULE_SET_LAYOUT_UNDECIDED, MODULE_SET_LOADER_LISTS_UNREADABLE,
+    MODULE_SET_CEILING, MODULE_SET_DUPLICATE_BASE, MODULE_SET_EXTENT_NOT_PROVEN,
+    MODULE_SET_IMAGES_OVERLAP, MODULE_SET_LAYOUT_UNDECIDED, MODULE_SET_LOADER_LISTS_UNREADABLE,
     MODULE_SET_NO_MEMORY_INFO, MODULE_SET_NOT_A_MAPPED_IMAGE, MODULE_SET_UNNAMED,
     MODULE_SET_WITHOUT_BYTES,
 };
@@ -221,6 +222,65 @@ pub struct ModuleName {
     pub source: ModuleNameSource,
 }
 
+/// A module's extent, and whether anything but the claim proves it.
+///
+/// **Why this exists.** A claimed extent is a number in a structure, and a
+/// structure can be wrong or tampered with: one `ModuleListStream` entry whose
+/// `SizeOfImage` claims a gigabyte swallows every image mapped under it, and a
+/// reader that treats "inside a claimed range" as "already known" loses them
+/// all without a word. So a claimed range **never** suppresses evidence of
+/// another image here, and a claim is only called proven when something other
+/// than the claim agrees with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct ModuleExtent {
+    /// The size the source claimed — `SizeOfImage` of a `MINIDUMP_MODULE` or an
+    /// `LDR_DATA_TABLE_ENTRY`, the allocation's extent for a `MEM_IMAGE` region
+    /// with no readable header.
+    pub claimed: u64,
+    /// `SizeOfImage` of the header mapped at the base, when the dump holds that
+    /// page and it is a PE header. `None` is "not captured", not "disagrees".
+    pub header: Option<u64>,
+    /// The extent of the committed `MEM_IMAGE` allocation at the base, when the
+    /// dump's memory-info list names one there.
+    pub allocation: Option<u64>,
+}
+
+impl ModuleExtent {
+    /// Something other than the claim agrees with it: the header mapped at the
+    /// base declares the same `SizeOfImage`, and the memory manager's
+    /// allocation — where the dump names one — reaches at least that far. An
+    /// extent nothing confirms is **not** proven, and an unproven extent
+    /// suppresses nothing.
+    pub fn is_proven(&self) -> bool {
+        self.header == Some(self.claimed)
+            && self.allocation.is_none_or(|extent| extent >= self.claimed)
+    }
+
+    /// What disagrees, for a message; `None` when [`is_proven`](Self::is_proven).
+    pub fn why_unproven(&self) -> Option<String> {
+        if self.is_proven() {
+            return None;
+        }
+        Some(match (self.header, self.allocation) {
+            (None, _) => format!(
+                "the claim of {:#x} bytes is the only evidence of this image's extent: the page at its base is not in the dump, or is not a PE header, so nothing confirms the claim",
+                self.claimed
+            ),
+            (Some(header), _) if header != self.claimed => format!(
+                "the claim of {:#x} bytes disagrees with the SizeOfImage the header at this base declares ({header:#x})",
+                self.claimed
+            ),
+            (Some(_), Some(allocation)) => format!(
+                "the claim of {:#x} bytes reaches past the MEM_IMAGE allocation at this base ({allocation:#x} bytes)",
+                self.claimed
+            ),
+            (Some(_), None) => format!("the claim of {:#x} bytes is not confirmed", self.claimed),
+        })
+    }
+}
+
 /// How much of a module the dump holds. A module with `captured == 0` is an
 /// entry nothing can be read out of — the shape a consumer renders as a bare
 /// address — and the set reports the count of them as `PE0224`.
@@ -254,6 +314,10 @@ pub struct SetModule {
     pub size: u64,
     /// Which source showed it.
     pub provenance: ModuleProvenance,
+    /// `size` with what confirms it. An image whose extent is not proven is
+    /// reported with a `PE0227`, and its claimed range suppresses no evidence of
+    /// another image.
+    pub extent: ModuleExtent,
     /// Its name and where the name came from, or `None` — and then a `PE0220`
     /// in the set's diagnostics names the base and the sources that were asked.
     pub name: Option<ModuleName>,
@@ -298,9 +362,20 @@ pub struct ModuleSet {
 }
 
 impl ModuleSet {
-    /// The module at exactly `base`.
+    /// The first module at exactly `base`. `O(log n)`: the set is sorted by
+    /// base. Two images may share a base (`PE0224`), and this answers the one
+    /// with the smaller extent, which is the order
+    /// [`modules`](Self::modules) holds them in.
     pub fn by_base(&self, base: u64) -> Option<&SetModule> {
-        self.modules.iter().find(|module| module.base == base)
+        let at = self.modules.partition_point(|module| module.base < base);
+        self.modules.get(at).filter(|module| module.base == base)
+    }
+
+    /// Every module at exactly `base`, in extent order.
+    pub fn all_at_base(&self, base: u64) -> &[SetModule] {
+        let from = self.modules.partition_point(|module| module.base < base);
+        let to = self.modules.partition_point(|module| module.base <= base);
+        &self.modules[from..to]
     }
 
     /// The first module whose `[base, base + size)` holds `address`. Unlike
@@ -308,6 +383,10 @@ impl ModuleSet {
     /// which answers out of the module list alone, this answers out of the whole
     /// set — so an address in a manually mapped image resolves here and not
     /// there.
+    /// **`O(n)`** in the set's size, because images may overlap (`PE0228`) and
+    /// an interval cover cannot be binary-searched by base alone. A caller
+    /// resolving many addresses builds its own index over
+    /// [`modules`](Self::modules), which is sorted by base.
     pub fn containing(&self, address: u64) -> Option<&SetModule> {
         self.modules.iter().find(|module| module.contains(address))
     }
@@ -325,11 +404,13 @@ impl ModuleSet {
             .collect()
     }
 
-    /// The codes of the sources this set could not consult in full — `PE0221`
-    /// when the loader's lists were unreadable, `PE0222` when the dump carries
-    /// no usable memory-info list, `PE0076` when a memory-info row had to be
-    /// left out of the `MEM_IMAGE` evidence, `PE0226` when a swept header was
-    /// left undecided — so a caller can say "this answer is as complete as this
+    /// The codes of the sources this set could not consult in full, or whose
+    /// answers disagree — `PE0221` when the loader's lists were unreadable,
+    /// `PE0222` when the dump carries no usable memory-info list, `PE0076` when
+    /// a memory-info row had to be left out of the `MEM_IMAGE` evidence,
+    /// `PE0226` when a swept header was left undecided, `PE0227` when an
+    /// image's extent rests on its claim alone, `PE0228` when two images of the
+    /// set overlap — so a caller can say "this answer is as complete as this
     /// dump allows" and name what was missing.
     pub fn unconsulted_sources(&self) -> Vec<&'static str> {
         let mut codes = Vec::new();
@@ -338,6 +419,8 @@ impl ModuleSet {
             MODULE_SET_LOADER_LISTS_UNREADABLE,
             MODULE_SET_NO_MEMORY_INFO,
             MODULE_SET_LAYOUT_UNDECIDED,
+            MODULE_SET_EXTENT_NOT_PROVEN,
+            MODULE_SET_IMAGES_OVERLAP,
         ] {
             if !self.diagnostics.by_code(code).is_empty() {
                 codes.push(code);
@@ -353,13 +436,6 @@ impl ModuleSet {
     pub fn is_complete(&self) -> bool {
         self.unconsulted_sources().is_empty()
     }
-}
-
-/// One `MINIDUMP_MODULE`, the module list flattened the way this door needs it.
-struct Listed {
-    base: u64,
-    size: u64,
-    path: String,
 }
 
 impl MinidumpLoader<'_> {
@@ -416,46 +492,72 @@ impl MinidumpLoader<'_> {
     fn module_set_under(&self, checkpoint: &Checkpoint<'_>) -> Result<ModuleSet> {
         let mut diagnostics = Diagnostics::new();
         let memory = MinidumpMemory::new(self.get_dump());
+        let mut set = Building::new();
 
         // --- the dump's own stream ---
-        let listed: Vec<Listed> = self
-            .get_modules()
-            .iter()
-            .map(|module| Listed {
-                base: module.base_address(),
-                size: module.size(),
-                path: module.code_file().to_string(),
-            })
-            .collect();
-        let mut modules: Vec<SetModule> = Vec::new();
-        for entry in &listed {
-            modules.push(SetModule {
-                base: entry.base,
-                size: entry.size,
-                provenance: ModuleProvenance::Listed,
-                name: named(&entry.path, ModuleNameSource::ModuleList),
-                bytes: ModuleBytes {
-                    captured: 0,
-                    header: false,
+        //
+        // Every listed module, with its claimed extent and the `SizeOfImage` the
+        // header at its base declares. The header read is what makes a claim
+        // checkable; `allocation` is filled once the memory-info list is read.
+        for module in self.get_modules() {
+            let base = module.base_address();
+            let claimed = module.size();
+            set.push(
+                SetModule {
+                    base,
+                    size: claimed,
+                    provenance: ModuleProvenance::Listed,
+                    name: named(&module.code_file(), ModuleNameSource::ModuleList),
+                    extent: ModuleExtent {
+                        claimed,
+                        header: size_of_image_at(&memory, base),
+                        allocation: None,
+                    },
+                    bytes: ModuleBytes {
+                        captured: 0,
+                        header: false,
+                    },
                 },
-            });
+                &mut diagnostics,
+            )?;
         }
-        let covered = Spans::new(
-            listed
-                .iter()
-                .map(|entry| (entry.base, u128::from(entry.base) + u128::from(entry.size)))
-                .collect(),
-        );
+        checkpoint.check()?;
 
         // --- the loader's lists ---
-        let mut ldr: Vec<(LdrList, LdrEntry)> = Vec::new();
         match self.ldr_lists(&memory) {
             Ok((lists, _image_base)) => {
                 for (which, entries) in LdrList::ALL.iter().zip(&lists) {
                     for entry in entries {
-                        if !ldr.iter().any(|(_, held)| held.base == entry.base) {
-                            ldr.push((*which, entry.clone()));
+                        // Dedup on an equal base with a consistent extent, and on
+                        // nothing else. An entry inside another source's *claimed*
+                        // range is a separate image until something proves
+                        // otherwise: the unlink an anti-dump routine performs and
+                        // an over-claiming module list are the same shape to a
+                        // reader that drops what another range covers.
+                        if set.already_holds(entry.base, entry.size) {
+                            continue;
                         }
+                        set.push(
+                            SetModule {
+                                base: entry.base,
+                                size: entry.size,
+                                provenance: ModuleProvenance::LoaderList { which: *which },
+                                name: named(&entry.full_name, ModuleNameSource::LdrFullDllName)
+                                    .or_else(|| {
+                                        named(&entry.name, ModuleNameSource::LdrBaseDllName)
+                                    }),
+                                extent: ModuleExtent {
+                                    claimed: entry.size,
+                                    header: size_of_image_at(&memory, entry.base),
+                                    allocation: None,
+                                },
+                                bytes: ModuleBytes {
+                                    captured: 0,
+                                    header: false,
+                                },
+                            },
+                            &mut diagnostics,
+                        )?;
                     }
                 }
             }
@@ -467,23 +569,6 @@ impl MinidumpLoader<'_> {
                 MODULE_SET_LOADER_LISTS_UNREADABLE,
             )),
         }
-        for (which, entry) in &ldr {
-            if covered.contains(entry.base) {
-                continue;
-            }
-            modules.push(SetModule {
-                base: entry.base,
-                size: entry.size,
-                provenance: ModuleProvenance::LoaderList { which: *which },
-                name: named(&entry.full_name, ModuleNameSource::LdrFullDllName)
-                    .or_else(|| named(&entry.name, ModuleNameSource::LdrBaseDllName)),
-                bytes: ModuleBytes {
-                    captured: 0,
-                    header: false,
-                },
-            });
-        }
-        refuse_past_the_set_ceiling(&modules)?;
         checkpoint.check()?;
 
         // --- the memory manager's view ---
@@ -530,37 +615,61 @@ impl MinidumpLoader<'_> {
                 MODULE_SET_NO_MEMORY_INFO,
             )),
         }
-        let in_an_image = Spans::new(
+        // The memory manager's extent for a base, so a claim can be checked
+        // against it: `O(log n)` per look-up over a list sorted by base, which
+        // is what `image_allocations` answers.
+        let extent_of_allocation = |base: u64| -> Option<u64> {
+            let at = image_regions.partition_point(|&(allocation, _)| allocation < base);
             image_regions
-                .iter()
-                .map(|&(base, extent)| (base, u128::from(base) + u128::from(extent)))
-                .collect(),
-        );
+                .get(at)
+                .filter(|&&(allocation, _)| allocation == base)
+                .map(|&(_, extent)| extent)
+        };
+        for module in &mut set.modules {
+            module.extent.allocation = extent_of_allocation(module.base);
+        }
         for &(base, extent) in &image_regions {
-            if covered.contains(base) || modules.iter().any(|module| module.base == base) {
+            let size = size_of_image_at(&memory, base).unwrap_or(extent);
+            if set.already_holds(base, size) {
                 continue;
             }
-            let size = size_of_image_at(&memory, base).unwrap_or(extent);
-            modules.push(SetModule {
-                base,
-                size,
-                provenance: ModuleProvenance::MappedImageRegion {
-                    region: (base, extent),
+            set.push(
+                SetModule {
+                    base,
+                    size,
+                    provenance: ModuleProvenance::MappedImageRegion {
+                        region: (base, extent),
+                    },
+                    name: None,
+                    extent: ModuleExtent {
+                        claimed: size,
+                        header: size_of_image_at(&memory, base),
+                        allocation: Some(extent),
+                    },
+                    bytes: ModuleBytes {
+                        captured: 0,
+                        header: false,
+                    },
                 },
-                name: None,
-                bytes: ModuleBytes {
-                    captured: 0,
-                    header: false,
-                },
-            });
+                &mut diagnostics,
+            )?;
         }
-        refuse_past_the_set_ceiling(&modules)?;
         checkpoint.check()?;
 
         // --- the bytes ---
-        let known = Spans::new(
-            modules
+        //
+        // What the sweep may skip, and what it may not. A header **at** a base
+        // the set already holds is that image. A header *inside* another image's
+        // range is skipped only when that image's extent is **proven** — its own
+        // header declares it and the memory manager, where asked, agrees — so an
+        // over-claiming or tampered entry hides nothing; and even a proven range
+        // does not hide a header sitting at a `MEM_IMAGE` allocation base of its
+        // own, because two images cannot own the same bytes and both are then
+        // reported with a `PE0228`.
+        let proven = Spans::new(
+            set.modules
                 .iter()
+                .filter(|module| module.extent.is_proven())
                 .map(|module| {
                     (
                         module.base,
@@ -569,7 +678,19 @@ impl MinidumpLoader<'_> {
                 })
                 .collect(),
         );
-        let candidates = header_sweep(&memory, &|address| known.contains(address), checkpoint)?;
+        let allocation_bases: std::collections::HashSet<u64> = memory_info
+            .as_ref()
+            .map(|rows| rows.iter().map(|row| row.allocation_base).collect())
+            .unwrap_or_default();
+        let bases = set.bases.clone();
+        let candidates = header_sweep(
+            &memory,
+            &|address| {
+                bases.contains_key(&address)
+                    || (proven.contains(address) && !allocation_bases.contains(&address))
+            },
+            checkpoint,
+        )?;
         checkpoint.check()?;
         // Two rules, because the two kinds of dump carry different evidence.
         //
@@ -584,14 +705,22 @@ impl MinidumpLoader<'_> {
         // **Without one** no page's allocation, protection or type is known, so
         // the bytes are the only evidence and the layout test decides. See this
         // module's doc for what that test was calibrated against.
+        let in_an_image = Spans::new(
+            image_regions
+                .iter()
+                .map(|&(base, extent)| (base, u128::from(base) + u128::from(extent)))
+                .collect(),
+        );
         let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
         let executable = memory_info
             .as_ref()
             .map(|rows| executable_allocations(rows, &addresses));
         for (index, &(base, section_count, size_of_image)) in candidates.iter().enumerate() {
-            if in_an_image.contains(base) {
-                // The memory manager already put this base in the set, or it is
-                // inside an image that is in it.
+            if set.bases.contains_key(&base)
+                || (in_an_image.contains(base) && !allocation_bases.contains(&base))
+            {
+                // It is already in the set, or it is inside a `MEM_IMAGE`
+                // allocation the set holds and is not an allocation base itself.
                 continue;
             }
             let layout = header_layout(&memory, base);
@@ -644,26 +773,35 @@ impl MinidumpLoader<'_> {
                 },
             };
             if admit {
-                modules.push(SetModule {
-                    base,
-                    size: u64::from(size_of_image),
-                    provenance: ModuleProvenance::HeaderSweep {
-                        section_count,
-                        layout,
+                set.push(
+                    SetModule {
+                        base,
+                        size: u64::from(size_of_image),
+                        provenance: ModuleProvenance::HeaderSweep {
+                            section_count,
+                            layout,
+                        },
+                        name: None,
+                        extent: ModuleExtent {
+                            claimed: u64::from(size_of_image),
+                            header: Some(u64::from(size_of_image)),
+                            allocation: extent_of_allocation(base),
+                        },
+                        bytes: ModuleBytes {
+                            captured: 0,
+                            header: true,
+                        },
                     },
-                    name: None,
-                    bytes: ModuleBytes {
-                        captured: 0,
-                        header: true,
-                    },
-                });
-                refuse_past_the_set_ceiling(&modules)?;
+                    &mut diagnostics,
+                )?;
             }
             if let Some(entry) = entry {
                 diagnostics.push(entry);
             }
         }
         checkpoint.check()?;
+
+        let mut modules = set.modules;
 
         // --- names the sources above did not give, out of the image's own bytes ---
         for module in &mut modules {
@@ -726,16 +864,76 @@ impl MinidumpLoader<'_> {
                 diagnostics.push(Refusal::note(
                     format!("{:#x}", pair[0].base),
                     format!(
-                        "two images of this set are at {:#x}: {} by its {} and {} by its {}. A WoW64 dump read as the x86-64 process it describes lists the process image twice, so this is the dump's shape rather than a duplicate to fold",
+                        "two images of this set are at {:#x}: {} by its {} ({:#x} bytes) and {} by its {} ({:#x} bytes). A WoW64 dump read as the x86-64 process it describes lists the process image twice, so this is the dump's shape rather than a duplicate to fold",
                         pair[0].base,
                         pair[0].label(),
                         pair[0].provenance.source(),
+                        pair[0].size,
                         pair[1].label(),
-                        pair[1].provenance.source()
+                        pair[1].provenance.source(),
+                        pair[1].size
                     ),
                     MODULE_SET_DUPLICATE_BASE,
                 ));
             }
+        }
+        // An extent that something **contradicts** is one image's own story and
+        // is named per image: the tampered or stale claim this rule exists for,
+        // and rare. An extent that nothing *confirms* — the page at the base is
+        // not in the dump — is true of every module of a `MiniDumpNormal` dump,
+        // so it is counted once rather than said 121 times.
+        let mut unconfirmed = 0usize;
+        for module in &modules {
+            if module.extent.is_proven() {
+                continue;
+            }
+            if module.extent.header.is_none() {
+                unconfirmed += 1;
+                continue;
+            }
+            let why = module
+                .extent
+                .why_unproven()
+                .expect("an unproven extent says why");
+            diagnostics.push(Refusal::degraded(
+                format!("{:#x}", module.base),
+                format!(
+                    "the extent of the image at {:#x} (in this set by its {}) is contradicted by the image itself: {why}. Its claimed range is reported, and it suppresses no evidence of another image mapped inside it",
+                    module.base,
+                    module.provenance.source()
+                ),
+                MODULE_SET_EXTENT_NOT_PROVEN,
+            ));
+        }
+        if unconfirmed > 0 {
+            diagnostics.push(Refusal::degraded(
+                "claimed extents",
+                format!(
+                    "the extent of {unconfirmed} of the {} images in this set rests on its claim alone: the page at each base is not in the dump, or is not a PE header, so nothing confirms the SizeOfImage the source declared. None of those claimed ranges suppresses evidence of another image mapped inside it",
+                    modules.len()
+                ),
+                MODULE_SET_EXTENT_NOT_PROVEN,
+            ));
+        }
+        for (first, second) in overlapping_images(&modules) {
+            let (a, b) = (&modules[first], &modules[second]);
+            diagnostics.push(Refusal::degraded(
+                format!("{:#x}", b.base),
+                format!(
+                    "two images of this set overlap: {} at {:#x} by its {} claims {:#x} bytes (extent {}) and {} at {:#x} by its {} claims {:#x} bytes (extent {}). Both are reported — an image inside another's claimed range is a separate image here, which is what an over-claiming or tampered entry would otherwise hide",
+                    a.label(),
+                    a.base,
+                    a.provenance.source(),
+                    a.size,
+                    if a.extent.is_proven() { "proven" } else { "unproven" },
+                    b.label(),
+                    b.base,
+                    b.provenance.source(),
+                    b.size,
+                    if b.extent.is_proven() { "proven" } else { "unproven" }
+                ),
+                MODULE_SET_IMAGES_OVERLAP,
+            ));
         }
 
         Ok(ModuleSet {
@@ -743,6 +941,100 @@ impl MinidumpLoader<'_> {
             diagnostics,
         })
     }
+}
+
+/// The set while it is being built: the modules, and their bases indexed with
+/// the extents already held at each, so "is this already in the set" is a hash
+/// look-up rather than a scan of everything added so far.
+struct Building {
+    modules: Vec<SetModule>,
+    /// base -> the claimed extents already held at that base.
+    bases: std::collections::HashMap<u64, Vec<u64>>,
+}
+
+impl Building {
+    fn new() -> Self {
+        Building {
+            modules: Vec::new(),
+            bases: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Whether this image is already in the set: the **same base** with a
+    /// **consistent extent** — the same claim, or a claim of zero, which names
+    /// no extent at all. Containment in another image's claimed range is never a
+    /// reason, which is the whole point (see [`ModuleExtent`]).
+    fn already_holds(&self, base: u64, size: u64) -> bool {
+        step();
+        match self.bases.get(&base) {
+            Some(held) => size == 0 || held.contains(&size),
+            None => false,
+        }
+    }
+
+    /// Add `module`, **refusing before the set grows** past
+    /// [`MAX_HIDDEN_MODULES`]: the ceiling bounds the work and not only the
+    /// answer, and the refusal is pushed as a `Refused` entry before it is
+    /// returned, so a caller holding the diagnostics of a partial read sees it
+    /// by code.
+    fn push(&mut self, module: SetModule, diagnostics: &mut Diagnostics) -> Result<()> {
+        step();
+        if self.modules.len() >= MAX_HIDDEN_MODULES {
+            let entry = Refusal::new(
+                crate::diagnostics::Severity::Refused,
+                format!("{:#x}", module.base),
+                format!(
+                    "the module set reached MAX_HIDDEN_MODULES ({MAX_HIDDEN_MODULES}) images and stopped before adding the one at {:#x}; a dump built to exhaust the reader is refused rather than listed",
+                    module.base
+                ),
+                MODULE_SET_CEILING,
+            );
+            let message = entry.message.clone();
+            diagnostics.push(entry);
+            bail!("{message}");
+        }
+        self.bases
+            .entry(module.base)
+            .or_default()
+            .push(module.extent.claimed);
+        self.modules.push(module);
+        Ok(())
+    }
+}
+
+/// Pairs `(holder, inside)` of images of the set whose ranges intersect, at most
+/// one pair per image, over a slice **sorted by base**.
+///
+/// Linear in the set, by the running furthest end: an image whose base is below
+/// the furthest end reached so far overlaps whichever image reached it. A
+/// pairwise scan is quadratic, and a dump is free to be built out of nothing but
+/// overlapping images.
+fn overlapping_images(modules: &[SetModule]) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    let mut furthest: Option<(usize, u128)> = None;
+    for (index, module) in modules.iter().enumerate() {
+        step();
+        let end = u128::from(module.base) + u128::from(module.size);
+        if let Some((holder, reach)) = furthest
+            && u128::from(module.base) < reach
+            && modules[holder].base != module.base
+        {
+            // An equal base is `PE0224`'s fact, not this one's.
+            found.push((holder, index));
+        }
+        if furthest.is_none_or(|(_, reach)| end > reach) {
+            furthest = Some((index, end));
+        }
+    }
+    found
+}
+
+/// One unit of work in the set's own passes, counted by the unit tests that hold
+/// them to linear work on a hostile shape. Nothing outside `cfg(test)`.
+#[inline(always)]
+fn step() {
+    #[cfg(test)]
+    module_set_tests::STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
 /// A [`ModuleName`] from `text` when `text` is not blank; `None` when it is —
@@ -756,17 +1048,6 @@ fn named(text: &str, source: ModuleNameSource) -> Option<ModuleName> {
         text: text.to_string(),
         source,
     })
-}
-
-/// Refuse a set that has grown past [`MAX_HIDDEN_MODULES`] — the ceiling the
-/// hidden-module door uses for the same reason.
-fn refuse_past_the_set_ceiling(modules: &[SetModule]) -> Result<()> {
-    if modules.len() > MAX_HIDDEN_MODULES {
-        bail!(
-            "the module set grew past MAX_HIDDEN_MODULES ({MAX_HIDDEN_MODULES}) images and stopped; a dump built to exhaust the reader is refused rather than listed"
-        );
-    }
-    Ok(())
 }
 
 /// `SizeOfImage` of the module mapped at `base`, when its header page is

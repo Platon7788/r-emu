@@ -2313,7 +2313,8 @@ fn header_sweep(
 
 mod module_set;
 pub use module_set::{
-    HeaderLayout, ModuleBytes, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet, SetModule,
+    HeaderLayout, ModuleBytes, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
+    ModuleSet, SetModule,
 };
 
 #[cfg(test)]
