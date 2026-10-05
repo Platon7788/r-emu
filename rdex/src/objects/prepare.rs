@@ -922,6 +922,80 @@ pub(crate) fn boundary_spans(modules: &[(u64, u64)], code: &dyn MemoryTrait) -> 
     out
 }
 
+/// Whether the module at `base` (`size` bytes) imports one of `heads`: a
+/// slot of its import address table (data directory 12) holds a vftable
+/// address the census knows — a `__declspec(dllimport)` class, whose
+/// inlined constructor in that module loads the slot (`mov rax,
+/// [__imp_??_7…]`) and stores it (task K2 fix round G5: such a module has
+/// no vftable of its own, so its frames were boundaries that decide
+/// nothing, and an object under construction there read `live`).
+///
+/// `Some(false)` is said only when it is established: the headers read, and
+/// either no import directory at all or every slot of the IAT read and none
+/// a head. An unreadable header, an import directory with no IAT, an IAT
+/// that is not wholly captured, or `left` (a step per slot) running out is
+/// `None`, which the caller treats as an import.
+pub(crate) fn imports_a_head(
+    base: u64,
+    size: u64,
+    code: &dyn MemoryTrait,
+    heads: &std::collections::HashSet<(u8, u64)>,
+    left: &mut u64,
+) -> Option<bool> {
+    let dos = read_up_to(code, base, 0x40);
+    if dos.len() < 0x40 || dos[0] != b'M' || dos[1] != b'Z' {
+        return None;
+    }
+    let lfanew = u64::from(u32::from_le_bytes([
+        dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f],
+    ]));
+    let opt_at = base.checked_add(lfanew)?.checked_add(0x18)?;
+    let magic = read_up_to(code, opt_at, 2);
+    let (width, dirs_at): (u8, u64) = match magic.as_slice() {
+        [0x0b, 0x01] => (4, 96),
+        [0x0b, 0x02] => (8, 112),
+        _ => return None,
+    };
+    let count = read_up_to(code, opt_at.checked_add(dirs_at - 4)?, 4);
+    let count = u32::from_le_bytes(count.as_slice().try_into().ok()?);
+    let dir = |k: u32| -> Option<(u64, u64)> {
+        if k >= count.min(16) {
+            return Some((0, 0));
+        }
+        let row = read_up_to(code, opt_at.checked_add(dirs_at + 8 * u64::from(k))?, 8);
+        let row: [u8; 8] = row.as_slice().try_into().ok()?;
+        Some((
+            u64::from(u32::from_le_bytes([row[0], row[1], row[2], row[3]])),
+            u64::from(u32::from_le_bytes([row[4], row[5], row[6], row[7]])),
+        ))
+    };
+    let (import_rva, import_size) = dir(1)?;
+    let (iat_rva, iat_size) = dir(12)?;
+    if iat_rva == 0 || iat_size == 0 {
+        // No IAT: established only when there are no imports either.
+        return (import_rva == 0 && import_size == 0).then_some(false);
+    }
+    if iat_rva.checked_add(iat_size)? > size {
+        return None;
+    }
+    let slots = iat_size / u64::from(width);
+    *left = left.checked_sub(slots)?;
+    let bytes = read_up_to(
+        code,
+        base.checked_add(iat_rva)?,
+        usize::try_from(iat_size).ok()?,
+    );
+    if (bytes.len() as u64) < iat_size {
+        return None;
+    }
+    let found = bytes.chunks_exact(usize::from(width)).any(|slot| {
+        let mut word = [0u8; 8];
+        word[..slot.len()].copy_from_slice(slot);
+        heads.contains(&(width, u64::from_le_bytes(word)))
+    });
+    Some(found)
+}
+
 /// `boundaries` less every span that overlaps one of `analysed` (any
 /// section, executable or not): an analysed module's sections win over a
 /// boundary module's (task K2 fix round G4, I-2). `O((b + a) log a)`.

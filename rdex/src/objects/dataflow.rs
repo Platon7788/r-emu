@@ -364,6 +364,10 @@ pub(crate) fn facts_of(
 ) -> Option<FnFacts> {
     let flow = flow_from(entry, width, code, prepared, budget)?;
     let bytes = read_up_to(code, entry, FLOW_WINDOW as usize);
+    // The window read is work too: a step per 64 bytes (fix round G5).
+    if !budget.take(bytes.len() as u64 / 64) {
+        return None;
+    }
     let bitness = if width == 8 { 64 } else { 32 };
     // One decode of the flow, kept: the loop heads are found first.
     let mut decoded: Vec<(u64, Instruction)> = Vec::new();
@@ -375,12 +379,17 @@ pub(crate) fn facts_of(
         let offset = usize::try_from(at - entry).ok()?;
         let mut decoder = Decoder::with_ip(bitness, &bytes[offset..], at, DecoderOptions::NONE);
         let insn = decoder.decode();
+        // Every near branch with a target: `jcc`, `jmp`, and `loop`,
+        // `loopcc`, `jrcxz`/`jecxz` (fix round G5: those were missed).
         if !insn.is_invalid()
             && matches!(
                 insn.flow_control(),
                 FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
             )
-            && (insn.is_jcc_short_or_near() || insn.is_jmp_short_or_near())
+            && matches!(
+                insn.op0_kind(),
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            )
             && insn.near_branch_target() <= at
         {
             loop_heads.insert(insn.near_branch_target());
@@ -1522,5 +1531,17 @@ mod tests {
         ];
         let f = facts(&b, 4, &[]);
         assert!(f.deleting && f.vector);
+    }
+
+    /// Fix round G5, M-2: a `loop`, `loopcc` or `jrcxz` back to a call makes
+    /// that call a loop head too.
+    #[test]
+    fn a_loop_instruction_back_edge_makes_a_loop_head() {
+        // 0: call (5); 5: loop -> 0 (2: E2 F9); 7: ret
+        let b = [0xe8, 0, 0, 0, 0, 0xe2, 0xf9, 0xc3];
+        assert!(!facts(&b, 8, &[]).call(TEXT).unwrap().known);
+        // 0: call; 5: jrcxz -> 0 (E3 F9); 7: ret
+        let b = [0xe8, 0, 0, 0, 0, 0xe3, 0xf9, 0xc3];
+        assert!(!facts(&b, 8, &[]).call(TEXT).unwrap().known);
     }
 }

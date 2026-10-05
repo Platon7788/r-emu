@@ -396,6 +396,10 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + objects::FunctionSpan
 + objects::ImageSpan
 + objects::ImageTypes
++ objects::Lifecycle
++ objects::LifecycleBasis
++ objects::LifecycleReason
++ objects::LifecycleState
 + objects::MAX_CANDIDATE_WORDS
 + objects::ObjectLocation
 + objects::ObjectProof

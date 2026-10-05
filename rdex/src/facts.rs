@@ -451,9 +451,9 @@ pub use crate::teb_worlds::{
 // ── Live C++ objects in a dump (task K2). No program-owned object table. ───
 pub use crate::objects::{
     Census, CensusInput, CensusOptions, CensusStatus, ClassExactness, FunctionSpan, ImageSpan,
-    ImageTypes, MAX_CANDIDATE_WORDS, ObjectLocation, ObjectProof, ObjectState, ObjectTier,
-    Prepared, ReportedObject, ThreadRoots, VftableHead, VptrStore, census, census_of_dump,
-    function_spans, heads_of, prepare, write_facts,
+    ImageTypes, Lifecycle, LifecycleBasis, LifecycleReason, LifecycleState, MAX_CANDIDATE_WORDS,
+    ObjectLocation, ObjectProof, ObjectState, ObjectTier, Prepared, ReportedObject, ThreadRoots,
+    VftableHead, VptrStore, census, census_of_dump, function_spans, heads_of, prepare, write_facts,
 };
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─

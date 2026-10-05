@@ -31,10 +31,53 @@
 //! the one case passed over in silence, because there is nothing in it to
 //! find.
 //!
+//! # Identity and lifecycle are two answers
+//!
+//! Task K2 fix round G5, ruling R2: an object's **identity** (where it is,
+//! which class, live in its block or stale — [`ObjectState`], [`ObjectTier`])
+//! and its **lifecycle** ([`Lifecycle`]: [`LifecycleState`] with a
+//! [`LifecycleBasis`]) are reported apart. An incomplete lifecycle no longer
+//! lowers an identity's tier. The one coupling left is the class: an object
+//! whose lifecycle is not `live` holds a vptr its constructor or destructor
+//! is part-way through, so its class is said `at_least`.
+//!
+//! # The completeness certificate
+//!
+//! Ruling R1, a whitelist: **`Live` is said only on a `Complete` basis**, and
+//! the basis is complete only when every condition below was positively
+//! established for the object's thread world; anything not established is
+//! `Incomplete` with its [`LifecycleReason`]s, and the state is `Unknown`
+//! (never `Live` on an incomplete basis). Per world:
+//!
+//! - the thread list present and not empty (`no_threads`), every thread a
+//!   thread-info list names in it (`thread_missing`), no thread ID twice
+//!   (`duplicate_thread`), the world's TEB of each thread proven and its
+//!   bounds held (`world_not_read`);
+//! - each thread's context read at the world's width (`no_context`), its
+//!   stack bounds plausible — `StackLimit` below `StackBase`, both in one
+//!   reservation of the memory-info list or, with no such list, every byte
+//!   between them captured — and its stack pointer within them
+//!   (`stack_bounds`); every word from the stack pointer to `StackBase` read
+//!   (`stack_gap`); its instruction pointer in an executable section whose
+//!   code the census read (`ip_not_read`);
+//! - and, per object, no uncertain boundary below a holder (the reasons the
+//!   frame analysis gives), no running function that stores one of the
+//!   class's heads (`running`: the innermost frame's `this` may be in a
+//!   volatile register), and no parked frame that decides.
+//!
+//! A module with no vftable of its own whose import address table holds a
+//! head the census knows (a `__declspec(dllimport)` class, its constructor
+//! inlined there) counts as unread code, as does one whose IAT cannot be
+//! read, so a frame in it is uncertain and an instruction pointer in it fails
+//! the certificate (`MAX_IMPORT_SLOTS` in `limits.rs`). **Not checked:** a
+//! forged `StackBase` raised into a captured neighbour of a full-memory dump
+//! with no memory-info list reads as plausible.
+//!
 //! # Construction and destruction
 //!
 //! **A lifecycle state is a hypothesis, and never rises above `candidate`**
-//! (task K2 fix round G3, ruling L1). Three review rounds each found a
+//! (task K2 fix round G3, ruling L1; since G5 the candidate grade is the
+//! lifecycle's own, not the identity's). Three review rounds each found a
 //! critical wrong verdict from an ordinary MSVC code shape — the analysis's
 //! domain is every shape a compiler emits, and the method's thresholds
 //! (`proven` 100%, `observed` 99.5%) cannot rest on it. So an object this
@@ -88,11 +131,10 @@
 //! unknown. **The thread's instruction pointer is a frame** (fix round G4,
 //! I-2): a function the thread is inside that stores one of the object's
 //! heads is not judged mid-function, so an object it may hold is unknown.
-//! And **a `live` lifecycle needs every listed thread read**: a world the
-//! census dropped (a TEB that does not prove, bounds the dump lacks, an
-//! architecture it does not read) leaves every object whose heads code
-//! stores unknown, and a thread ID listed twice keeps each listing's stack,
-//! read whole with no context, rather than being dropped.
+//! And **a `live` lifecycle needs the certificate** above: a world the
+//! census dropped or read in part leaves every object of it unknown, and a
+//! thread ID listed twice keeps each listing's stack, read whole with no
+//! context, rather than being dropped.
 //!
 //! `F` is a destructor for the object when the destructor walk of some class
 //! whose chain (the class's heads and its bases') holds the object's vptr
@@ -553,12 +595,12 @@ pub struct CensusInput<'a> {
     /// Code, read to tell a return address from another code pointer: the
     /// memory [`prepare`] read.
     pub code: &'a dyn MemoryTrait,
-    /// Some listed thread's world is not among `threads` (its TEB did not
-    /// prove, its stack bounds are not held, an architecture the census does
-    /// not read): a thread may be inside a constructor or a destructor of an
-    /// object unseen, so no object whose heads code stores is said to be
-    /// `live` by its lifecycle (task K2 fix round G4, I-2).
-    pub threads_incomplete: bool,
+    /// What the caller found missing about the threads, by world (`None`:
+    /// every world): no thread list, a thread the `ThreadInfoList` names and
+    /// the `ThreadList` lacks, a world it could not read, a thread ID listed
+    /// twice. Each fails that world's completeness certificate (task K2 fix
+    /// round G5, ruling R1), so no object of it is reported `Live`.
+    pub world_reasons: &'a [(Option<u8>, LifecycleReason)],
 }
 
 impl<'a> CensusInput<'a> {
@@ -577,20 +619,26 @@ impl<'a> CensusInput<'a> {
             prepared,
             threads,
             code,
-            threads_incomplete: false,
+            world_reasons: &[],
         }
     }
 
-    /// The same, saying some listed thread's world is not among the
-    /// threads ([`CensusInput::threads_incomplete`]).
+    /// The same, with what the caller found missing about the threads, by
+    /// world: `(Some(width), reason)` for one, `(None, reason)` for every
+    /// world ([`CensusInput::world_reasons`]).
     #[must_use]
-    pub fn with_threads_incomplete(mut self) -> Self {
-        self.threads_incomplete = true;
+    pub fn with_world_reasons(mut self, reasons: &'a [(Option<u8>, LifecycleReason)]) -> Self {
+        self.world_reasons = reasons;
         self
     }
 }
 
-/// What an object is (task K2; the states the method keeps distinct).
+/// What an object is (task K2; the states the method keeps distinct) — its
+/// identity and placement. What a thread may be doing to it is its
+/// [`Lifecycle`], apart (task K2 fix round G5, ruling R2: the construction and
+/// destruction states used to live here, so a lifecycle the census could not
+/// assess lowered the object's identity tier, and a `live` with no assessment
+/// read like one).
 ///
 /// `rdex::evidence` has no vocabulary for this: it names a fact's tier, not
 /// what a C++ object in a dump is.
@@ -602,11 +650,6 @@ pub enum ObjectState {
     Live,
     /// A freed object's remains. The class is "at least" what its vptr names.
     Stale,
-    /// A thread is inside a constructor that writes one of its vptrs through
-    /// its incoming `this`.
-    InConstruction,
-    /// The same, inside a destructor.
-    InDestruction,
     /// A member subobject, or an object inside a container the census cannot
     /// tell from a structure with that member.
     Embedded,
@@ -615,15 +658,13 @@ pub enum ObjectState {
 }
 
 impl ObjectState {
-    /// The word the facts carry (`live`, `stale`, `in_construction`,
-    /// `in_destruction`, `embedded`, `array_element`).
+    /// The word the facts carry (`live`, `stale`, `embedded`,
+    /// `array_element`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Live => "live",
             Self::Stale => "stale",
-            Self::InConstruction => "in_construction",
-            Self::InDestruction => "in_destruction",
             Self::Embedded => "embedded",
             Self::ArrayElement => "array_element",
         }
@@ -740,13 +781,6 @@ pub enum ObjectProof {
     Heap,
     /// `object.heap.free`: in a free block.
     HeapFree,
-    /// `object.lifecycle.ctor`: a thread is in a constructor of it.
-    LifecycleCtor,
-    /// `object.lifecycle.dtor`: a thread is in a destructor of it.
-    LifecycleDtor,
-    /// `object.lifecycle.unknown`: a thread holds it and what that thread is
-    /// doing to it could not be decided. Never a proof toward the tier.
-    LifecycleUnknown,
     /// `object.mi`: every vfptr the class's hierarchy places holds a vtable
     /// of the same complete class.
     Mi,
@@ -780,9 +814,6 @@ impl ObjectProof {
             Self::Global => "object.global",
             Self::Heap => "object.heap",
             Self::HeapFree => "object.heap.free",
-            Self::LifecycleCtor => "object.lifecycle.ctor",
-            Self::LifecycleDtor => "object.lifecycle.dtor",
-            Self::LifecycleUnknown => "object.lifecycle.unknown",
             Self::Mi => "object.mi",
             Self::Pool => "object.pool",
             Self::ReachGlobal => "object.reach.global",
@@ -795,15 +826,12 @@ impl ObjectProof {
 
     /// Every proof, in the declared order (which is the order their names
     /// sort, and the order the facts write them in).
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 12] = [
         Self::Array,
         Self::Embedded,
         Self::Global,
         Self::Heap,
         Self::HeapFree,
-        Self::LifecycleCtor,
-        Self::LifecycleDtor,
-        Self::LifecycleUnknown,
         Self::Mi,
         Self::Pool,
         Self::ReachGlobal,
@@ -812,15 +840,6 @@ impl ObjectProof {
         Self::Stack,
         Self::StackUnbounded,
     ];
-
-    /// Whether this is a verdict about a lifecycle (either way, or that the
-    /// census could not decide).
-    const fn lifecycle(self) -> bool {
-        matches!(
-            self,
-            Self::LifecycleCtor | Self::LifecycleDtor | Self::LifecycleUnknown
-        )
-    }
 }
 
 /// Whether a census is whole.
@@ -882,8 +901,65 @@ pub struct ReportedObject {
     pub class_vftable: u64,
     /// Whether the class named is the complete class.
     pub exactness: ClassExactness,
-    /// What the census knows about it, ascending.
+    /// What the census knows about it, ascending: its identity's proofs.
     pub proofs: Vec<ObjectProof>,
+    /// What a thread may be doing to it, with what that rests on (task K2
+    /// fix round G5, ruling R2); `None` for a freed object's remains, which
+    /// no thread is constructing or destroying.
+    pub lifecycle: Option<Lifecycle>,
+}
+
+/// What a thread may be doing to an object (task K2 fix round G5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LifecycleState {
+    /// No thread is constructing or destroying it. Reported **only** with
+    /// [`LifecycleBasis::Complete`]: every thread of its world was read
+    /// whole and none is inside a constructor or a destructor of it — a
+    /// claim held to the 100% bar.
+    Live,
+    /// A thread is inside a constructor of it: a hypothesis of the code
+    /// analysis, candidate-grade whatever the basis (ruling L1).
+    InConstruction,
+    /// The same, inside a destructor.
+    InDestruction,
+    /// Not assessed: the reasons are in [`LifecycleBasis::Incomplete`].
+    Unknown,
+}
+
+impl LifecycleState {
+    /// The word the facts carry (`live`, `in_construction`,
+    /// `in_destruction`, `unknown`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::InConstruction => "in_construction",
+            Self::InDestruction => "in_destruction",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What a lifecycle verdict rests on (task K2 fix round G5, ruling R1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LifecycleBasis {
+    /// Every condition of the completeness certificate was positively
+    /// established for the object's world, and the analysis decided.
+    Complete,
+    /// What was not established or not decided, each once, ascending.
+    Incomplete(Vec<LifecycleReason>),
+}
+
+/// An object's lifecycle: its state and its basis (task K2 fix round G5).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Lifecycle {
+    /// The verdict.
+    pub state: LifecycleState,
+    /// What it rests on.
+    pub basis: LifecycleBasis,
 }
 
 /// The census of one dump.
@@ -1261,7 +1337,7 @@ pub(crate) fn census_under(
         .flat_map(|d| d.head_vas.iter().copied())
         .collect();
     checkpoint.check()?;
-    let mut life = Lifecycle::new(
+    let life = LifeAnalysis::new(
         prepared,
         &stacks,
         stacks_short,
@@ -1269,7 +1345,6 @@ pub(crate) fn census_under(
         &held,
         checkpoint,
     )?;
-    life.threads_incomplete = input.threads_incomplete;
     refusals.extend(life.refusals.iter().cloned());
 
     let mut objects = Vec::new();
@@ -1280,6 +1355,16 @@ pub(crate) fn census_under(
     // unknown and the objects it was left unknown for: each is a `PE0197`
     // naming the thread (task K2 fix round G3).
     let mut undecided: BTreeMap<Option<(u32, u8)>, Undecided> = BTreeMap::new();
+    // Per world, the objects only its incomplete certificate left unknown.
+    let mut uncertified: BTreeMap<u8, Vec<u64>> = BTreeMap::new();
+    let certs = certificates(
+        &widths,
+        &stacks,
+        stacks_short,
+        input.world_reasons,
+        &code_set,
+        &SpanSet::of_ranges(&prepared.unread_code),
+    );
     let mut stride = checkpoint.stride(256);
     for d in &drafts {
         if stride.tick() {
@@ -1299,19 +1384,46 @@ pub(crate) fn census_under(
             isolated.push((d.width, d.start));
             continue;
         }
-        let mut state = d.state;
+        let state = d.state;
         let mut exactness = d.exactness;
         let mut proofs = d.proofs.clone();
-        if matches!(
-            state,
-            ObjectState::Live | ObjectState::ArrayElement | ObjectState::Embedded
-        ) {
-            match life.judge(d, &stacks) {
-                Judged::None => {}
+        // Fix round G5, rulings R1 and R2: the lifecycle is its own verdict,
+        // with its basis. `Live` only on a complete certificate for the
+        // object's world and nothing found; everything else says why.
+        let lifecycle = if state == ObjectState::Stale {
+            None
+        } else {
+            let cert = certs.get(&d.width);
+            let cert_reasons: Vec<LifecycleReason> = cert
+                .map(|c| c.reasons.keys().copied().collect())
+                .unwrap_or_else(|| vec![LifecycleReason::NoThreads]);
+            let incomplete = |mut extra: Vec<LifecycleReason>| {
+                extra.extend(cert_reasons.iter().copied());
+                extra.sort_unstable();
+                extra.dedup();
+                LifecycleBasis::Incomplete(extra)
+            };
+            let basis_of_decided = || {
+                if cert_reasons.is_empty() {
+                    LifecycleBasis::Complete
+                } else {
+                    incomplete(Vec::new())
+                }
+            };
+            let running = d.heads.iter().any(|h| life.running.contains(h));
+            let lifecycle = match life.judge(d, &stacks) {
+                Judged::Construction => Lifecycle {
+                    state: LifecycleState::InConstruction,
+                    basis: basis_of_decided(),
+                },
+                Judged::Destruction => Lifecycle {
+                    state: LifecycleState::InDestruction,
+                    basis: basis_of_decided(),
+                },
                 Judged::Unknown(why) => {
-                    exactness = ClassExactness::AtLeast;
-                    proofs.push(ObjectProof::LifecycleUnknown);
+                    let mut reasons = Vec::new();
                     for (stack, reason) in why {
+                        reasons.push(reason);
                         let key = stack
                             .and_then(|i| stacks.get(i))
                             .map(|s| (s.thread_id, s.width));
@@ -1321,19 +1433,42 @@ pub(crate) fn census_under(
                             e.1.push(d.start);
                         }
                     }
+                    if running {
+                        reasons.push(LifecycleReason::Running);
+                    }
+                    Lifecycle {
+                        state: LifecycleState::Unknown,
+                        basis: incomplete(reasons),
+                    }
                 }
-                Judged::Construction => {
-                    state = ObjectState::InConstruction;
-                    exactness = ClassExactness::AtLeast;
-                    proofs.push(ObjectProof::LifecycleCtor);
+                Judged::None if running => {
+                    let e = undecided.entry(None).or_default();
+                    e.0.insert(LifecycleReason::Running);
+                    e.1.push(d.start);
+                    Lifecycle {
+                        state: LifecycleState::Unknown,
+                        basis: incomplete(vec![LifecycleReason::Running]),
+                    }
                 }
-                Judged::Destruction => {
-                    state = ObjectState::InDestruction;
-                    exactness = ClassExactness::AtLeast;
-                    proofs.push(ObjectProof::LifecycleDtor);
+                Judged::None if cert_reasons.is_empty() => Lifecycle {
+                    state: LifecycleState::Live,
+                    basis: LifecycleBasis::Complete,
+                },
+                Judged::None => {
+                    uncertified.entry(d.width).or_default().push(d.start);
+                    Lifecycle {
+                        state: LifecycleState::Unknown,
+                        basis: incomplete(Vec::new()),
+                    }
                 }
+            };
+            if lifecycle.state != LifecycleState::Live {
+                // Mid-lifecycle, or not assessed: the object may hold a base
+                // class's vptr, so the class named is "at least".
+                exactness = ClassExactness::AtLeast;
             }
-        }
+            Some(lifecycle)
+        };
         // Reached: a word elsewhere points to it. Its own location is no
         // pointer to it (ruling R7).
         let pointed = |set: &dyn Fn(u64) -> bool| set(d.start) || d.vptr_at.iter().any(|&a| set(a));
@@ -1351,18 +1486,9 @@ pub(crate) fn census_under(
         }
         proofs.sort_unstable();
         proofs.dedup();
-        // Ruling L1 (fix round G3): what a thread is doing to an object is a
-        // hypothesis of the lifecycle analysis, whose domain (every code
-        // shape a compiler emits) three review rounds kept finding open; it
-        // never rises above `candidate`. Its proofs stay listed.
-        let tier = if matches!(
-            state,
-            ObjectState::InConstruction | ObjectState::InDestruction
-        ) {
-            ObjectTier::Candidate
-        } else {
-            tier_of(d, &proofs, state, exactness)
-        };
+        // The tier speaks for identity alone (fix round G5, ruling R2); a
+        // lifecycle state is candidate-grade in its own type (ruling L1).
+        let tier = tier_of(d, &proofs, state, exactness);
         objects.push(ReportedObject {
             width: d.width,
             start: d.start,
@@ -1376,6 +1502,7 @@ pub(crate) fn census_under(
             },
             exactness,
             proofs,
+            lifecycle,
         });
         used += d.head_vas.len() as u64;
     }
@@ -1415,6 +1542,28 @@ pub(crate) fn census_under(
             ),
         ));
     }
+    for (width, starts) in &uncertified {
+        let Some(cert) = certs.get(width) else {
+            continue;
+        };
+        let reasons: Vec<String> = cert
+            .reasons
+            .iter()
+            .map(|(r, n)| format!("{} (x{n})", r.says()))
+            .collect();
+        refusals.push(refused(
+            CENSUS_LIFECYCLE_UNDECIDED,
+            format!("{}-bit lifecycle certificate", u32::from(*width) * 8),
+            format!(
+                "the completeness certificate of this world is not established, so none of its {} object(s) is reported live and each lifecycle is unknown: {}",
+                starts.len(),
+                reasons.join("; ")
+            ),
+        ));
+        for &start in starts {
+            undecided.entry(None).or_default().1.push(start);
+        }
+    }
     refusals.extend(suppression(
         "isolated stack objects",
         "each is alone on a stack whose pointer the dump does not hold, where a temporary a returned function left behind cannot be told from a live frame's object",
@@ -1446,6 +1595,27 @@ fn fact_width(width: u8) -> u8 {
     if width == 8 || width == 64 { 64 } else { 32 }
 }
 
+/// An object's lifecycle as the facts carry it (task K2 fix round G5): `-`
+/// for none (a freed object), else `<state>:complete` or
+/// `<state>:incomplete=<reason>+<reason>…`.
+fn lifecycle_fact(lifecycle: Option<&Lifecycle>) -> String {
+    match lifecycle {
+        None => "-".to_string(),
+        Some(l) => match &l.basis {
+            LifecycleBasis::Complete => format!("{}:complete", l.state.name()),
+            LifecycleBasis::Incomplete(reasons) => format!(
+                "{}:incomplete={}",
+                l.state.name(),
+                reasons
+                    .iter()
+                    .map(|r| r.name())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            ),
+        },
+    }
+}
+
 /// The `census`, `cobject`, `vword`, `crefusal`, `cundecided` (fix round
 /// G4: every object a lifecycle was left unknown for, with its thread world)
 /// and `ctd` (the COL-named type descriptors) lines.
@@ -1470,14 +1640,15 @@ pub fn write_facts(out: &mut String, census: &Census) {
         };
         let _ = writeln!(
             out,
-            "cobject\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{proofs}",
+            "cobject\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{proofs}\t{}",
             fact_width(o.width),
             o.start,
             o.state.name(),
             o.tier.name(),
             o.location.name(),
             o.class_vftable,
-            o.exactness.name()
+            o.exactness.name(),
+            lifecycle_fact(o.lifecycle.as_ref())
         );
     }
     for &(width, address, value) in &census.words {
@@ -1519,6 +1690,11 @@ struct StackWords {
     /// The instruction pointer, when the stack is bounded and the dump
     /// holds it.
     ip: Option<u64>,
+    /// Every word of `range` was read: no page the dump lacks, no ceiling
+    /// (task K2 fix round G5: a gap used to be stepped over in silence).
+    read_whole: bool,
+    /// The dump holds the world's stack pointer (inside the stack or not).
+    sp_known: bool,
 }
 
 /// Why `t`'s stack has no live range: its stack pointer is outside the
@@ -1570,11 +1746,14 @@ fn read_stacks_under(
         let mut at = range.0.checked_next_multiple_of(step).unwrap_or(u64::MAX);
         let allowed = per_stack.min(total);
         let mut left = allowed;
+        let mut read_whole = true;
         'words: while at.checked_add(step).is_some_and(|next| next <= range.1) {
             let Some((held, held_end)) = mem.range_from(at) else {
+                read_whole = false;
                 break;
             };
             if held > at {
+                read_whole = false;
                 // Past what the dump does not hold, on the stride: the words
                 // that are not there cost nothing, but **the hop does**, one
                 // of the budget. A hop clears a whole gap, so a sparse stack
@@ -1597,16 +1776,19 @@ fn read_stacks_under(
             while at.checked_add(step).is_some_and(|next| next <= stop) {
                 if left == 0 {
                     short = true;
+                    read_whole = false;
                     break 'words;
                 }
-                if let Some(v) = mem.word(at, t.width) {
-                    words.push((at, v));
+                match mem.word(at, t.width) {
+                    Some(v) => words.push((at, v)),
+                    None => read_whole = false,
                 }
                 at += step;
                 left -= 1;
             }
             if at < held_end && at.checked_add(step).is_some_and(|next| next <= range.1) {
                 // The word straddles the range's end: no range holds it whole.
+                read_whole = false;
                 at += step;
             }
         }
@@ -1625,6 +1807,8 @@ fn read_stacks_under(
                 Vec::new()
             },
             ip: live.and(t.ip),
+            read_whole,
+            sp_known: t.sp.is_some(),
         });
     }
     (out, short, odd)
@@ -1659,10 +1843,34 @@ fn suppression(subject: &'static str, why: &str, found: &[(u8, u64)]) -> Option<
     ))
 }
 
-/// Why a lifecycle was left unknown. Each is named in the `PE0197` of the
-/// thread whose frames said it (task K2 fix round G3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Why {
+/// Why a lifecycle was not assessed (task K2 fix rounds G3 to G5): a
+/// condition of the completeness certificate that was not positively
+/// established for the object's world, or what a thread's frames could not
+/// decide. Named in [`LifecycleBasis::Incomplete`] and in the `PE0197`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum LifecycleReason {
+    /// The dump lists no thread of the world (no `ThreadList` stream, or an
+    /// empty one).
+    NoThreads,
+    /// The `ThreadInfoList` stream names a thread the `ThreadList` lacks.
+    ThreadMissing,
+    /// A listed thread's world was not read: its TEB of that world does not
+    /// prove, the dump lacks its stack bounds, or the architecture is one
+    /// the census does not read.
+    WorldNotRead,
+    /// A thread ID is listed more than once.
+    DuplicateThread,
+    /// A thread's context was not read at the world's width.
+    NoContext,
+    /// A thread's stack bounds are not plausible: the limit not below the
+    /// base, or the stack pointer outside them.
+    StackBounds,
+    /// A page between a thread's stack pointer and its base is not captured.
+    StackGap,
+    /// A thread's instruction pointer is not in an analysed module's
+    /// executable code the census read.
+    IpNotRead,
     /// Preparation stopped short: the stores or the destructors are not all
     /// known (`PE0194`).
     StoresShort,
@@ -1707,15 +1915,59 @@ enum Why {
     /// The thread is inside a function that stores one of the object's
     /// heads: it is not judged mid-function (fix round G4, I-2).
     Running,
-    /// A listed thread's world was not read: it may be constructing or
-    /// destroying the object (fix round G4, I-2).
-    ThreadsMissing,
 }
 
-impl Why {
+/// The name the code below uses for the reasons a thread's frames give.
+type Why = LifecycleReason;
+
+impl LifecycleReason {
+    /// The word the facts carry.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoThreads => "no_threads",
+            Self::ThreadMissing => "thread_missing",
+            Self::WorldNotRead => "world_not_read",
+            Self::DuplicateThread => "duplicate_thread",
+            Self::NoContext => "no_context",
+            Self::StackBounds => "stack_bounds",
+            Self::StackGap => "stack_gap",
+            Self::IpNotRead => "ip_not_read",
+            Self::StoresShort => "stores_short",
+            Self::StacksShort => "stacks_short",
+            Self::Unbounded => "unbounded",
+            Self::Capped => "capped",
+            Self::UnreadFrame => "unread_frame",
+            Self::OwnFrame => "own_frame",
+            Self::RegisterUnproven => "register_unproven",
+            Self::NotInFlow => "not_in_flow",
+            Self::StateUnknown => "state_unknown",
+            Self::OpenFlow => "open_flow",
+            Self::NotProven => "not_proven",
+            Self::Unnamed => "unnamed",
+            Self::NoSeed => "no_seed",
+            Self::Disagree => "disagree",
+            Self::Running => "running",
+        }
+    }
+
     /// The words the `PE0197` message carries.
     const fn says(self) -> &'static str {
         match self {
+            Self::NoThreads => "the dump lists no thread of this world",
+            Self::ThreadMissing => "the ThreadInfoList names a thread the ThreadList lacks",
+            Self::WorldNotRead => "a listed thread's world was not read (PE0191)",
+            Self::DuplicateThread => "a thread ID is listed more than once",
+            Self::NoContext => "a thread's context was not read at this width",
+            Self::StackBounds => {
+                "a thread's stack bounds are not plausible or its stack pointer is outside them"
+            }
+            Self::StackGap => {
+                "a page between a thread's stack pointer and its base is not captured"
+            }
+            Self::IpNotRead => {
+                "a thread's instruction pointer is not in analysed code the census read"
+            }
             Self::StoresShort => "the preparation stopped short (PE0194)",
             Self::StacksShort => "a stack was read in part (PE0194)",
             Self::Unbounded => "the stack pointer is not known (PE0191)",
@@ -1745,9 +1997,6 @@ impl Why {
             Self::Running => {
                 "the thread is inside a function that stores one of its vptrs, which is not judged mid-function"
             }
-            Self::ThreadsMissing => {
-                "a listed thread's world was not read (PE0191), and it may be constructing or destroying it"
-            }
         }
     }
 }
@@ -1755,6 +2004,23 @@ impl Why {
 /// Per thread world, the reasons its frames left lifecycles unknown and the
 /// starts of the objects they were left unknown for: one `PE0197`.
 type Undecided = (BTreeSet<Why>, Vec<u64>);
+
+/// One world's completeness certificate (task K2 fix round G5, ruling R1):
+/// `complete` only when every condition was positively established; each
+/// one that was not is a reason, with how many threads failed it. A
+/// condition nobody established is a reason by construction — the
+/// certificate starts from what was seen, not from what went wrong.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Certificate {
+    /// Reason → how many threads (or how many times) it held.
+    reasons: BTreeMap<LifecycleReason, u64>,
+}
+
+impl Certificate {
+    fn fail(&mut self, reason: LifecycleReason) {
+        *self.reasons.entry(reason).or_default() += 1;
+    }
+}
 
 enum Judged {
     None,
@@ -1893,41 +2159,53 @@ struct Analysis<'a> {
     entry_heads: HashMap<(u64, u8), Option<Rc<[u64]>>>,
     /// Return address → the heads whose stores reach its call by flow.
     unnamed: HashMap<(u64, u8), Option<Rc<[u64]>>>,
-    /// `(entry, return address)` → what its code says of its incoming
-    /// `this` at the calls before that return address.
-    facts: HashMap<(u64, u8, u64), Option<Rc<dataflow::FnFacts>>>,
-    /// Return address → what its frame says of each held head it stores,
-    /// worked out once and reused for every stack word holding it (fix
-    /// round G4, M-7b).
-    frame_answers: HashMap<(u64, u8, bool), Rc<FrameAnswer>>,
+    /// Entry → what its code says of its incoming `this` at every call a
+    /// return address on any stack follows (task K2 fix round G5: one flow
+    /// per entry, all its queries at once).
+    facts: HashMap<(u64, u8), Option<Rc<dataflow::FnFacts>>>,
+    /// Entry → the call sites the return addresses into it follow, gathered
+    /// by a first pass over every stack before any flow is read.
+    queries: HashMap<(u64, u8), BTreeSet<u64>>,
+    /// The first pass: gather queries, decide nothing.
+    collecting: bool,
+    /// The data flows read, one per entry: what a test holds to the entries
+    /// rather than to the return addresses.
+    fact_flows: usize,
+    /// `(return address, width, targets known, the stack's direct-call
+    /// targets within the flow window below it)` → what its frame says of
+    /// each held head it stores, worked out once and reused for every stack
+    /// word holding it (fix round G4, M-7b; the targets joined the key in G5:
+    /// an unmeasured frame is named by them).
+    frame_answers: HashMap<(u64, u8, bool, Vec<u64>), Rc<FrameAnswer>>,
     /// `(stack slot, head)` entries kept across every stack, against
     /// [`MAX_FRAME_ENTRIES`].
     entries: u64,
     /// [`MAX_FRAME_ENTRIES`] stopped a stack's frames.
     entries_capped: bool,
+    /// The held heads stored by a function some thread's instruction pointer
+    /// is in ([`LifeAnalysis::running`]).
+    running: HashSet<u64>,
 }
 
 impl Analysis<'_> {
     /// What the function at `entry` stores through its incoming `this`
     /// ([`dataflow::facts_of`]).
     ///
-    /// Only the calls at `sites` (the calls a return address follows) have
-    /// their sets recorded (task K2 fix round G4, I-1), so the answer is kept
-    /// per `(entry, return address)`: the distinct return addresses are
-    /// bounded by [`MAX_CODE_ADDRESSES`] and every flow is charged to the
-    /// census's [`MAX_FLOW_STEPS`].
-    fn facts(
-        &mut self,
-        entry: u64,
-        width: u8,
-        v: u64,
-        sites: &[u64],
-    ) -> Option<Rc<dataflow::FnFacts>> {
-        if let Some(facts) = self.facts.get(&(entry, width, v)) {
+    /// Only the calls the first pass gathered for `entry` (the calls the
+    /// return addresses into it follow) have their sets recorded (fix round
+    /// G4, I-1), and the flow is read **once per entry** with all of them
+    /// (fix round G5): the work is `entries × (window + instructions + set
+    /// elements)`, every part charged to the census's [`MAX_FLOW_STEPS`].
+    fn facts(&mut self, entry: u64, width: u8) -> Option<Rc<dataflow::FnFacts>> {
+        if let Some(facts) = self.facts.get(&(entry, width)) {
             return facts.clone();
         }
-        let mut queries = sites.to_vec();
-        queries.sort_unstable();
+        let queries: Vec<u64> = self
+            .queries
+            .get(&(entry, width))
+            .map(|q| q.iter().copied().collect())
+            .unwrap_or_default();
+        self.fact_flows += 1;
         let facts = dataflow::facts_of(
             entry,
             width,
@@ -1937,7 +2215,7 @@ impl Analysis<'_> {
             &queries,
         )
         .map(Rc::new);
-        self.facts.insert((entry, width, v), facts.clone());
+        self.facts.insert((entry, width), facts.clone());
         facts
     }
 
@@ -2194,8 +2472,17 @@ impl Analysis<'_> {
             .get(&(v, width))
             .map(|found| found.sites.to_vec())
             .unwrap_or_default();
+        if self.collecting {
+            if let Some(entry) = entry {
+                self.queries
+                    .entry((entry, width))
+                    .or_default()
+                    .extend(sites.iter().copied());
+            }
+            return FrameAnswer::Passes;
+        }
         let facts = match entry {
-            Some(entry) => match self.facts(entry, width, v, &sites) {
+            Some(entry) => match self.facts(entry, width) {
                 Some(facts) => Some(facts),
                 None => return FrameAnswer::Capped,
             },
@@ -2309,34 +2596,21 @@ impl Analysis<'_> {
         targets.sort_unstable();
         targets.dedup();
         let unread_words = out.uncertain.clone();
-        // The thread's instruction pointer is the innermost frame (fix round
-        // G4, I-2): a function that stores one of a held head is not judged
-        // mid-function, so its frame says `Running` (unknown) for every such
-        // head, below every stack word.
+        // The thread's instruction pointer (task K2 fix round G5, ruling R1):
+        // the heads the function it is in stores are running, class-wide —
+        // an object of such a class is not judged mid-function whatever holds
+        // it (a `this` only in a volatile register held nothing). A function
+        // the census cannot name in a section storing held heads counts as
+        // storing every one of them.
         if s.bounded
             && let Some(ip) = s.ip
             && let Some(in_span) = self.sections.index_of(ip).and_then(|i| span_heads.get(&i))
         {
-            let heads = self.running_heads(ip, s.width, whole.then_some(&targets[..]));
-            let slot = s.range.0.saturating_sub(1);
-            match heads {
-                None => {
-                    out.capped_from = Some(slot);
-                }
-                Some(heads) => {
-                    for head in heads.iter().copied().filter(|h| in_span.contains(h)) {
-                        if self.entries >= MAX_FRAME_ENTRIES {
-                            self.entries_capped = true;
-                            out.capped_from = Some(slot);
-                            break;
-                        }
-                        self.entries += 1;
-                        out.by_head
-                            .entry(head)
-                            .or_default()
-                            .push((slot, Verdict::Unknown(Why::Running)));
-                    }
-                }
+            match self.running_heads(ip, s.width, whole.then_some(&targets[..])) {
+                Some(heads) => self
+                    .running
+                    .extend(heads.iter().copied().filter(|h| in_span.contains(h))),
+                None => self.running.extend(in_span.iter().copied()),
             }
         }
         for &(slot, v) in &s.words {
@@ -2364,7 +2638,14 @@ impl Analysis<'_> {
                     .is_some_and(|&u| out.returns.get(r).is_none_or(|&r| u < r))
             };
             let targets_ok = whole && !outer_unread;
-            let key = (v, s.width, targets_ok);
+            let near: Vec<u64> = if targets_ok {
+                let low = targets.partition_point(|&t| t < v.saturating_sub(prepare::FLOW_WINDOW));
+                let high = targets.partition_point(|&t| t <= v);
+                targets[low..high].to_vec()
+            } else {
+                Vec::new()
+            };
+            let key = (v, s.width, targets_ok, near);
             let answer = match self.frame_answers.get(&key) {
                 Some(answer) => Rc::clone(answer),
                 None => {
@@ -2375,7 +2656,9 @@ impl Analysis<'_> {
                         whole,
                         in_span,
                     ));
-                    self.frame_answers.insert(key, Rc::clone(&answer));
+                    if !self.collecting {
+                        self.frame_answers.insert(key, Rc::clone(&answer));
+                    }
                     answer
                 }
             };
@@ -2409,7 +2692,7 @@ impl Analysis<'_> {
 }
 
 /// Construction and destruction, decided once per stack.
-struct Lifecycle {
+struct LifeAnalysis {
     /// Preparation stopped short: the stores or the destructors are not
     /// all known.
     stores_short: bool,
@@ -2434,13 +2717,18 @@ struct Lifecycle {
     frames: Vec<StackFrames>,
     /// What a ceiling of this phase stopped.
     refusals: Vec<Refusal>,
-    /// Some listed thread's world is not read ([`CensusInput::threads_incomplete`]).
-    threads_incomplete: bool,
+    /// The heads stored by a function some thread's instruction pointer is
+    /// in: an object of a class with one is not judged mid-function, whatever
+    /// holds it (task K2 fix round G5, ruling R1 — a `this` only in a volatile
+    /// register held nothing before).
+    running: HashSet<u64>,
     /// The distinct code words analysed, and the steps spent: the work,
     /// which a test holds to what the stacks hold rather than to what
     /// they hold times the objects.
     addresses: usize,
     steps: u64,
+    /// The data flows read for the frames, one per entry (fix round G5).
+    fact_flows: usize,
     /// The elements of the stacks' uncertain-boundary lists the judge
     /// looked at, over every object: what a test holds to
     /// `objects × log(uncertain)` (task K2 fix round G4, C-1).
@@ -2453,7 +2741,7 @@ fn callee_saved_index(width: u8, index: usize) -> bool {
     matches!(index, 3 | 5 | 6 | 7) || (width == 8 && (12..=15).contains(&index))
 }
 
-impl Lifecycle {
+impl LifeAnalysis {
     fn new(
         prepared: &Prepared,
         stacks: &[StackWords],
@@ -2527,7 +2815,8 @@ impl Lifecycle {
             registers,
             frames: Vec::new(),
             refusals: Vec::new(),
-            threads_incomplete: false,
+            running: HashSet::new(),
+            fact_flows: 0,
             addresses: 0,
             steps: 0,
             probes: std::cell::Cell::new(0),
@@ -2556,11 +2845,25 @@ impl Lifecycle {
             entry_heads: HashMap::new(),
             unnamed: HashMap::new(),
             facts: HashMap::new(),
+            queries: HashMap::new(),
+            collecting: true,
+            fact_flows: 0,
             frame_answers: HashMap::new(),
             entries: 0,
             entries_capped: false,
+            running: HashSet::new(),
         };
         let mut stride = checkpoint.stride(256);
+        // The first pass gathers, per entry, the calls the return addresses
+        // into it follow; the second reads each entry's flow once with all
+        // of them (fix round G5).
+        for s in stacks {
+            if stride.tick() {
+                return Err(crate::cancel::Cancelled);
+            }
+            analysis.stack(s, &span_heads, &mut stride)?;
+        }
+        analysis.collecting = false;
         for s in stacks {
             // One ask before each stack, so a dump of many short stacks is
             // asked about as often as one of a few long ones.
@@ -2570,6 +2873,8 @@ impl Lifecycle {
             life.frames
                 .push(analysis.stack(s, &span_heads, &mut stride)?);
         }
+        life.fact_flows = analysis.fact_flows;
+        life.running = std::mem::take(&mut analysis.running);
         life.addresses = analysis.sites.len();
         life.steps = MAX_FLOW_STEPS - analysis.budget.left();
         if analysis.budget.capped() {
@@ -2615,11 +2920,6 @@ impl Lifecycle {
         }
         if self.stacks_short {
             return Judged::Unknown(vec![(None, Why::StacksShort)]);
-        }
-        if self.threads_incomplete && d.heads.iter().any(|h| self.stored.contains(h)) {
-            // Fix round G4, I-2: a thread the census did not read may be in
-            // a constructor or a destructor of it: no `live` by default.
-            return Judged::Unknown(vec![(None, Why::ThreadsMissing)]);
         }
         // Per stack, the lowest slot holding a pointer to the object, and
         // the callee-saved registers holding one.
@@ -2704,7 +3004,74 @@ impl Lifecycle {
     }
 }
 
-/// What one stack's frames say of `d` (see [`Lifecycle::judge`]). `lowest`
+/// Each world's completeness certificate (task K2 fix round G5, ruling R1):
+/// a world's objects are `Live` only when every condition below was
+/// positively established for it. `widths` are the worlds the census has
+/// heads of; `world_reasons` what the caller found missing
+/// ([`CensusInput::world_reasons`]); `code` the executable sections the
+/// census analysed, `unread` the code it never read.
+///
+/// The conditions, per world: at least one thread, no reason the caller
+/// gave, every thread ID once, no stack read in part; and per thread, a
+/// context read at this width with its stack pointer inside plausible bounds,
+/// every word from the stack pointer to the base captured, and the
+/// instruction pointer in analysed code the census read. `O(threads ×
+/// log(sections))`; the reasons are a map over the variants, so bounded.
+fn certificates(
+    widths: &BTreeSet<u8>,
+    stacks: &[StackWords],
+    stacks_short: bool,
+    world_reasons: &[(Option<u8>, LifecycleReason)],
+    code: &SpanSet,
+    unread: &SpanSet,
+) -> BTreeMap<u8, Certificate> {
+    let mut out = BTreeMap::new();
+    for &width in widths {
+        let mut cert = Certificate::default();
+        for &(w, reason) in world_reasons {
+            if w.is_none_or(|w| w == width) {
+                cert.fail(reason);
+            }
+        }
+        if stacks_short {
+            cert.fail(LifecycleReason::StacksShort);
+        }
+        let mine: Vec<&StackWords> = stacks.iter().filter(|s| s.width == width).collect();
+        if mine.is_empty() {
+            cert.fail(LifecycleReason::NoThreads);
+        }
+        let mut ids: Vec<u32> = mine.iter().map(|s| s.thread_id).collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|w| w[0] == w[1]) {
+            cert.fail(LifecycleReason::DuplicateThread);
+        }
+        for s in mine {
+            if s.whole.0 >= s.whole.1 {
+                cert.fail(LifecycleReason::StackBounds);
+                continue;
+            }
+            if !s.bounded {
+                cert.fail(if s.sp_known {
+                    LifecycleReason::StackBounds
+                } else {
+                    LifecycleReason::NoContext
+                });
+                continue;
+            }
+            if !s.read_whole {
+                cert.fail(LifecycleReason::StackGap);
+            }
+            match s.ip {
+                Some(ip) if code.contains(ip) && !unread.contains(ip) => {}
+                _ => cert.fail(LifecycleReason::IpNotRead),
+            }
+        }
+        out.insert(width, cert);
+    }
+    out
+}
+
+/// What one stack's frames say of `d` (see [`LifeAnalysis::judge`]). `lowest`
 /// is the lowest slot of the stack holding a pointer to it, `registers` the
 /// callee-saved registers holding one, `(value, context index)`.
 fn judge_stack(
@@ -3558,7 +3925,6 @@ fn tier_of(
     if d.capped || (d.place == Place::Stack && !d.bounded) {
         return ObjectTier::Candidate;
     }
-    let lifecycle = proofs.iter().any(|p| p.lifecycle());
     let inside = match d.place {
         Place::Busy => match (d.user, d.user_size) {
             (Some(user), Some(size)) => d.vptr_at.iter().all(|&a| {
@@ -3574,7 +3940,6 @@ fn tier_of(
         && !d.conflict
         && d.legal
         && inside
-        && !lifecycle
         && matches!(state, ObjectState::Live | ObjectState::ArrayElement)
     {
         return ObjectTier::Proven;
@@ -3590,13 +3955,10 @@ fn tier_of(
             | ObjectProof::Mi
             | ObjectProof::Array
             | ObjectProof::Pool
-            | ObjectProof::Embedded
-            | ObjectProof::LifecycleCtor
-            | ObjectProof::LifecycleDtor => true,
+            | ObjectProof::Embedded => true,
             // A reach proof is information, not a proof of the object, and
             // neither is a lifecycle left unknown or an unbounded stack.
-            ObjectProof::LifecycleUnknown
-            | ObjectProof::ReachGlobal
+            ObjectProof::ReachGlobal
             | ObjectProof::ReachRegister
             | ObjectProof::ReachStack
             | ObjectProof::StackUnbounded => false,

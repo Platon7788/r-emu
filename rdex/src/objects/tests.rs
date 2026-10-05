@@ -85,12 +85,74 @@ fn run(
     census(&CensusInput::new(regions, heaps, prepared, threads, code))
 }
 
+/// [`run`] with one quiet thread added, whose completeness certificate holds
+/// (task K2 fix round G5): its context read, its one-word stack captured,
+/// its instruction pointer in an executable section that stores nothing. A
+/// census with no thread asserts no `Live`, and with it no exact class.
+fn run_certified(
+    regions: &[(u64, &[u8])],
+    heaps: &DumpHeaps,
+    prepared: &Prepared,
+    code: &dyn MemoryTrait,
+) -> Census {
+    const QUIET_CODE: u64 = 0x7f00_0000;
+    const QUIET_STACK: u64 = 0x7e00_0000;
+    let width = prepared.heads.first().map_or(8, |h| h.width);
+    let mut prepared = prepared.clone();
+    prepared
+        .spans
+        .push(ImageSpan::new(QUIET_CODE, QUIET_CODE + 0x1000, true, false));
+    let word = vec![0u8; usize::from(width)];
+    let mut all: Vec<(u64, &[u8])> = regions.to_vec();
+    all.push((QUIET_STACK, word.as_slice()));
+    let thread = [
+        ThreadRoots::new(99, width, (QUIET_STACK, QUIET_STACK + u64::from(width)))
+            .with_context(QUIET_STACK, vec![0; 16])
+            .with_ip(QUIET_CODE + 0x10),
+    ];
+    run(&all, heaps, &prepared, &thread, code)
+}
+
+/// The census's refusals but the certificate's own `PE0197` (a fixture
+/// with no thread, or with threads whose instruction pointer it does not
+/// give, has an incomplete certificate by construction).
+fn refusals_but_certificate(census: &Census) -> Vec<&Refusal> {
+    census
+        .refusals
+        .iter()
+        .filter(|r| !r.subject.ends_with("lifecycle certificate"))
+        .collect()
+}
+
 fn state_at(census: &Census, start: u64) -> Option<&'static str> {
     census
         .objects
         .iter()
         .find(|o| o.start == start)
         .map(|o| o.state.name())
+}
+
+/// The lifecycle state of the object at `start` (task K2 fix round G5): its
+/// own verdict, apart from the identity [`state_at`] names.
+fn life_at(census: &Census, start: u64) -> Option<&'static str> {
+    census
+        .objects
+        .iter()
+        .find(|o| o.start == start)
+        .and_then(|o| o.lifecycle.as_ref())
+        .map(|l| l.state.name())
+}
+
+/// The object's lifecycle state's name, `-` for none.
+fn life_name(o: &ReportedObject) -> &'static str {
+    o.lifecycle.as_ref().map_or("-", |l| l.state.name())
+}
+
+/// Whether the object's lifecycle is unknown (not assessed).
+fn is_unknown(o: &ReportedObject) -> bool {
+    o.lifecycle
+        .as_ref()
+        .is_some_and(|l| l.state == LifecycleState::Unknown)
 }
 
 #[test]
@@ -208,7 +270,7 @@ fn two_vfptrs_are_one_object_and_a_member_is_embedded() {
         head(member, member, 0, 1),
     ]);
     let walked = heaps(vec![block(obj, 0x40, BlockState::Busy)]);
-    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let census = run_certified(&regions, &walked, &prepared, &OwnedMemory::new());
     assert_eq!(census.objects.len(), 2, "{:?}", census.objects);
     let owner = census.objects.iter().find(|o| o.start == obj).unwrap();
     assert_eq!(owner.state.name(), "live");
@@ -277,7 +339,7 @@ fn an_array_cookie_marks_elements_and_a_pool_free_list_marks_stale() {
 
 /// A class's constructor and destructor, both storing its vftable, each
 /// with a call whose return address a parked thread's stack holds.
-struct Lifecycle {
+struct LifecycleFixture {
     vt: u64,
     ctor_ret: u64,
     dtor_ret: u64,
@@ -287,7 +349,7 @@ struct Lifecycle {
     code: OwnedMemory,
 }
 
-fn lifecycle() -> Lifecycle {
+fn lifecycle() -> LifecycleFixture {
     let vt = 0x10_0000u64;
     let text = 0x20_0000u64;
     let ctor = text;
@@ -326,7 +388,7 @@ fn lifecycle() -> Lifecycle {
         seeded_classes: vec![vt],
         ..Prepared::default()
     };
-    Lifecycle {
+    LifecycleFixture {
         vt,
         ctor_ret: ctor + 0x15,
         dtor_ret: dtor + 0x15,
@@ -374,9 +436,13 @@ fn each_thread_decides_construction_or_destruction_of_the_object_it_holds() {
         ThreadRoots::new(2, 8, (sb, sb + 0x10)).with_context(sb, vec![]),
     ];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
-    assert_eq!(state_at(&census, b), Some("in_destruction"));
-    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    assert_eq!(life_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, b), Some("in_destruction"));
+    assert!(
+        refusals_but_certificate(&census).is_empty(),
+        "{:?}",
+        census.refusals
+    );
 }
 
 /// Words below the stack pointer are frames that have returned: a return
@@ -406,7 +472,7 @@ fn a_frame_below_the_stack_pointer_has_returned() {
     // The same words above the stack pointer decide.
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
     let on_stack = census.objects.iter().find(|o| o.start == s + 0x10);
     assert_eq!(on_stack.map(|o| o.location.name()), Some("stack"));
 }
@@ -442,12 +508,7 @@ fn a_stack_with_no_stack_pointer_judges_nothing_and_says_so() {
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
     assert_eq!(o.exactness.name(), "at_least");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
     assert!(
         !o.proofs.iter().any(|p| p.name() == "object.reach.stack"),
         "{o:?}"
@@ -503,12 +564,7 @@ fn an_unbounded_stack_says_why_it_has_no_stack_pointer() {
     for (roots, lead) in cases {
         let census = run(&regions, &walked, &l.prepared, &[roots], &l.code);
         let o = census.objects.iter().find(|o| o.start == a).unwrap();
-        assert!(
-            o.proofs
-                .iter()
-                .any(|p| p.name() == "object.lifecycle.unknown"),
-            "{o:?}"
-        );
+        assert!(is_unknown(o), "{o:?}");
         assert_eq!(census.refusals.len(), 2, "{:?}", census.refusals);
         assert_eq!(census.refusals[1].subject, "thread 7 64-bit lifecycle");
         let r = &census.refusals[0];
@@ -561,12 +617,7 @@ fn threads_that_disagree_leave_the_object_unknown() {
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
     // Each thread that held it is named: its verdict was not the census's.
     let named: Vec<&str> = census
         .refusals
@@ -606,7 +657,7 @@ fn a_thread_overruled_by_an_undecided_one_is_named() {
     let regions = [regions[0], regions[1], (sb, stack_b.as_slice())];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
     let named: Vec<&str> = census
         .refusals
         .iter()
@@ -641,7 +692,7 @@ fn a_register_holds_the_object_for_its_thread() {
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live", "{o:?}");
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
     assert!(
         o.proofs.iter().any(|p| p.name() == "object.reach.register"),
         "{o:?}"
@@ -661,7 +712,11 @@ fn a_register_holds_the_object_for_its_thread() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, in_register(1))];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     assert_eq!(state_at(&census, a), Some("live"));
-    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    assert!(
+        refusals_but_certificate(&census).is_empty(),
+        "{:?}",
+        census.refusals
+    );
 }
 
 /// The proofs are declared in the order their names sort, so the derived
@@ -697,16 +752,19 @@ fn the_typed_words_project_into_the_corpus_format_unchanged() {
         objects: vec![ReportedObject {
             width: 4,
             start: 0x1234,
-            state: ObjectState::InDestruction,
+            state: ObjectState::Embedded,
             tier: ObjectTier::Observed,
             location: ObjectLocation::Pool,
             class_vftable: 0xabc,
             exactness: ClassExactness::AtLeast,
-            proofs: vec![
-                ObjectProof::LifecycleDtor,
-                ObjectProof::Pool,
-                ObjectProof::ReachStack,
-            ],
+            proofs: vec![ObjectProof::Pool, ObjectProof::ReachStack],
+            lifecycle: Some(Lifecycle {
+                state: LifecycleState::InDestruction,
+                basis: LifecycleBasis::Incomplete(vec![
+                    LifecycleReason::IpNotRead,
+                    LifecycleReason::NoSeed,
+                ]),
+            }),
         }],
         words: vec![(8, 0x20, 0x30)],
         refusals: Vec::new(),
@@ -718,23 +776,27 @@ fn the_typed_words_project_into_the_corpus_format_unchanged() {
     write_facts(&mut out, &census);
     assert_eq!(
         out,
-        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tin_destruction\tobserved\tpool\tabc\tat_least\tobject.lifecycle.dtor,object.pool,object.reach.stack\nvword\t64\t20\t30\n"
+        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tembedded\tobserved\tpool\tabc\tat_least\tobject.pool,object.reach.stack\tin_destruction:incomplete=ip_not_read+no_seed\nvword\t64\t20\t30\n"
     );
     // Every word of every enum is the word the comparator parses.
     assert_eq!(
         (
             ObjectState::Live.name(),
             ObjectState::Stale.name(),
-            ObjectState::InConstruction.name(),
             ObjectState::Embedded.name(),
-            ObjectState::ArrayElement.name()
+            ObjectState::ArrayElement.name(),
+            LifecycleState::Live.name(),
+            LifecycleState::InConstruction.name(),
+            LifecycleState::Unknown.name()
         ),
         (
             "live",
             "stale",
-            "in_construction",
             "embedded",
-            "array_element"
+            "array_element",
+            "live",
+            "in_construction",
+            "unknown"
         )
     );
     assert_eq!(
@@ -919,7 +981,7 @@ fn a_start_alone_map_does_not_put_a_constructor_in_the_destructor_before_it() {
         "the nearest start is the destructor"
     );
     let census = run(&regions, &walked, &m.prepared, &threads, &m.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
 }
 
 /// With nothing on the stack naming the constructor, the return address is
@@ -938,12 +1000,7 @@ fn an_unnamed_function_that_stores_the_vptr_leaves_the_lifecycle_unknown() {
     let census = run(&regions, &walked, &m.prepared, &threads, &m.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
 }
 
 /// Ruling R1: an object in the deciding function's own frame was built
@@ -966,12 +1023,7 @@ fn a_function_does_not_judge_an_object_in_its_own_frame() {
         ("live", "stack"),
         "{o:?}"
     );
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
     // [s] ctor return, [s+8] a pointer to the object; [s+0x10] another
     // return address: the frame boundary; then the caller's home space;
     // [s+0x40] the object, in the outer frame.
@@ -981,7 +1033,7 @@ fn a_function_does_not_judge_an_object_in_its_own_frame() {
     let regions = [(s, outer.as_slice())];
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x50)).with_context(s, vec![])];
     let census = run(&regions, &heaps(vec![]), &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, s + 0x40), Some("in_construction"));
+    assert_eq!(life_at(&census, s + 0x40), Some("in_construction"));
 }
 
 /// Ruling R1 (a), review finding 1: a frame decides only for an object a
@@ -1011,12 +1063,12 @@ fn a_holder_in_an_outer_frame_does_not_decide() {
     ]);
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x48)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, building), Some("in_construction"));
+    assert_eq!(life_at(&census, building), Some("in_construction"));
     // The outer frame (the destructor's, which stores the head too) holds
     // the finished one: past the home space, so the inner frame does not
     // decide; the outer one does, and its pointer is in its own frame.
     let o = census.objects.iter().find(|o| o.start == done).unwrap();
-    assert_eq!(o.state.name(), "in_destruction", "{o:?}");
+    assert_eq!(life_name(o), "in_destruction", "{o:?}");
 }
 
 /// Ruling R1 (b): a function that stores the head, but not through its
@@ -1061,12 +1113,7 @@ fn an_inlined_construction_is_unknown() {
     let census = run(&regions, &walked, &prepared, &threads, &code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live", "{o:?}");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
     assert_eq!(o.exactness.name(), "at_least");
 }
 
@@ -1091,13 +1138,8 @@ fn a_lea_and_a_compare_is_not_a_store() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_ne!(o.state.name(), "in_construction", "{o:?}");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert_ne!(life_name(o), "in_construction", "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
 }
 
 /// Ruling R2, review finding 3: a constructor a destructor calls for a
@@ -1123,7 +1165,7 @@ fn a_constructor_called_from_a_destructor_is_not_a_destructor_for_its_object() {
     let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
 }
 
 /// Ruling R3: an array whose element has a polymorphic member: every
@@ -1267,11 +1309,10 @@ fn proven_needs_exact_a_legal_start_and_distinct_hits() {
     bytes[0x18] = 1;
     let heads3 = vec![head(primary, primary, 0, 2), head(second, primary, 0x10, 2)];
     let tier = |regions: &[(u64, &[u8])], blocks: Vec<HeapBlock>, heads: Vec<VftableHead>| {
-        let census = run(
+        let census = run_certified(
             regions,
             &heaps(blocks),
             &Prepared::from_heads(heads),
-            &[],
             &OwnedMemory::new(),
         );
         census
@@ -1445,20 +1486,24 @@ fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
         census
             .objects
             .iter()
-            .all(|o| o.state.name() == "in_construction"),
+            .all(|o| life_name(o) == "in_construction"),
         "{:?}",
         census
             .objects
             .iter()
-            .find(|o| o.state.name() != "in_construction")
+            .find(|o| life_name(o) != "in_construction")
     );
-    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    assert!(
+        refusals_but_certificate(&census).is_empty(),
+        "{:?}",
+        census.refusals
+    );
 
     let mut sorted = regions.to_vec();
     sorted.sort_by_key(|r| r.0);
     let (stacks, short, _) = read_stacks(&threads, &Mem { regions: &sorted });
     assert!(!short);
-    let life = super::Lifecycle::new(
+    let life = super::LifeAnalysis::new(
         &l.prepared,
         &stacks,
         short,
@@ -1477,7 +1522,7 @@ fn a_long_stack_is_analysed_once_for_every_object_it_holds() {
     // deciding function's own flow, to prove it stores the head through its
     // incoming `this`: one data-flow pass, bounded by that function's
     // length, whatever the number of objects it decides for — the judge is
-    // built before any object is looked at, and [`Lifecycle::new`] never
+    // built before any object is looked at, and [`LifeAnalysis::new`] never
     // sees them.
     const CTOR_BYTES: u64 = 0x100;
     assert!(
@@ -1545,12 +1590,7 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
     let census = run(&regions, &walked, &prepared, &threads, &code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
     let capped: Vec<_> = census
         .refusals
         .iter()
@@ -1566,8 +1606,12 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
     // Below the ceiling the same thread decides.
     let threads = [ThreadRoots::new(2, 8, (s2, s2 + b2.len() as u64)).with_context(s2, vec![])];
     let census = run(&regions, &walked, &prepared, &threads, &code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
-    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    assert_eq!(life_at(&census, a), Some("in_construction"));
+    assert!(
+        refusals_but_certificate(&census).is_empty(),
+        "{:?}",
+        census.refusals
+    );
 }
 
 /// A preparation that stopped short leaves every held object unknown, and
@@ -1590,12 +1634,7 @@ fn a_preparation_cut_short_judges_nothing_and_says_so() {
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
-    assert!(
-        o.proofs
-            .iter()
-            .any(|p| p.name() == "object.lifecycle.unknown"),
-        "{o:?}"
-    );
+    assert!(is_unknown(o), "{o:?}");
     assert_eq!(census.refusals.len(), 2, "{:?}", census.refusals);
     assert_eq!(census.refusals[0].subject, "vptr stores");
     assert_eq!(census.refusals[1].subject, "thread 1 64-bit lifecycle");
@@ -1623,6 +1662,8 @@ fn the_stack_index_answers_as_the_walk_of_the_threads() {
         words: Vec::new(),
         registers: Vec::new(),
         ip: None,
+        read_whole: true,
+        sp_known: bounded,
     };
     let stacks = [
         words((0x1800, 0x2000), (0x1000, 0x2000), true),
@@ -1800,13 +1841,7 @@ fn code_the_dump_does_not_hold_leaves_a_held_objects_lifecycle_unknown() {
         let census = run(&regions, &walked, prepared, &threads, &l.code);
         let o = census.objects.iter().find(|o| o.start == a).unwrap();
         assert_eq!(o.state.name(), "live", "{what}");
-        assert!(
-            o.proofs
-                .iter()
-                .any(|p| p.name() == "object.lifecycle.unknown"),
-            "{what}: {:?}",
-            o.proofs
-        );
+        assert!(is_unknown(o), "{what}: {:?}", o.proofs);
         assert_ne!(
             o.tier.name(),
             "proven",
@@ -1826,7 +1861,7 @@ fn code_the_dump_does_not_hold_leaves_a_held_objects_lifecycle_unknown() {
     unknown(&unread, "the frame is in code the dump does not hold");
     // Without the unread range the same inputs decide.
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
 }
 
 /// A head whose width is neither 4 nor 8 is refused by name before a word is
@@ -1855,7 +1890,11 @@ fn a_head_of_a_width_that_is_not_four_or_eight_is_refused_not_read() {
     let prepared = Prepared::from_heads(vec![VftableHead::primary(vt, 8)]);
     let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
     assert_eq!(state_at(&census, obj), Some("live"));
-    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    assert!(
+        refusals_but_certificate(&census).is_empty(),
+        "{:?}",
+        census.refusals
+    );
 }
 
 /// A thread handed in for a world whose pointer is neither 4 nor 8 bytes
@@ -2151,7 +2190,7 @@ fn one_function_census(bytes: &[u8], words: &[u64], seeded: bool) -> (Census, u6
 fn assert_undecided(census: &Census, a: u64, why: &str) {
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live", "{o:?}");
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
     let r = census
         .refusals
         .iter()
@@ -2196,7 +2235,7 @@ fn a_call_the_flow_does_not_reach_is_unknown_not_passed() {
     let mut b = store_vt();
     b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
     let (census, a) = one_function_census(&b, &[0x20_000f, u64::MAX], true);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
 }
 
 /// Fix round G3, C2: a call reached only by a backward branch is reached
@@ -2230,9 +2269,9 @@ fn a_lifecycle_state_is_a_candidate() {
     b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
     let (census, a) = one_function_census(&b, &[0x20_000f, u64::MAX], true);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state, ObjectState::InConstruction);
+    assert_eq!(life_name(o), "in_construction");
     assert_eq!(o.tier, ObjectTier::Candidate);
-    assert!(o.proofs.contains(&ObjectProof::LifecycleCtor), "{o:?}");
+
     assert!(o.proofs.contains(&ObjectProof::Heap), "{o:?}");
 }
 
@@ -2258,7 +2297,7 @@ fn a_return_address_into_a_module_without_types_ends_the_frame() {
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &code);
     assert_eq!(
-        state_at(&census, done),
+        life_at(&census, done),
         Some("in_construction"),
         "no boundary: the constructor's frame reaches the pointer"
     );
@@ -2268,7 +2307,11 @@ fn a_return_address_into_a_module_without_types_ends_the_frame() {
         .push(ImageSpan::new(other, other + 0x1000, true, false));
     let census = run(&regions, &walked, &prepared, &threads, &code);
     assert_eq!(state_at(&census, done), Some("live"));
-    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    assert!(
+        refusals_but_certificate(&census).is_empty(),
+        "{:?}",
+        census.refusals
+    );
 }
 
 /// Fix round G3, M5: a word in code the census did not read caps the frames
@@ -2288,14 +2331,14 @@ fn unread_code_leaves_unknown_only_what_it_may_hide() {
     let regions = [(a, oa.as_slice()), (s, outer.as_slice())];
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
     // The unread word inside: it may be the frame working on the object.
     let inner = stack(&[unread + 5, l.ctor_ret, a]);
     let regions = [(a, oa.as_slice()), (s, inner.as_slice())];
     let threads = [ThreadRoots::new(1, 8, (s, s + 0x18)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
     let r = census
         .refusals
         .iter()
@@ -2323,7 +2366,7 @@ fn a_deep_stack_of_frames_storing_the_head_decides_by_the_holders_frame() {
     let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
     let threads = [ThreadRoots::new(1, 8, (s, s + bytes.len() as u64)).with_context(s, vec![])];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_destruction"));
+    assert_eq!(life_at(&census, a), Some("in_destruction"));
 }
 
 /// Fix round G3, I1: a `size_t` of 1 then a polymorphic member is a
@@ -2456,7 +2499,7 @@ fn a_prepared_out_of_order_is_sorted_not_searched_wrong() {
     let sorted = in_order_copy(&shuffled);
     assert!(in_order(&sorted));
     let census = run(&regions, &walked, &shuffled, &threads, &l.code);
-    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(life_at(&census, a), Some("in_construction"));
     assert_eq!(
         census,
         run(&regions, &walked, &sorted, &threads, &l.code),
@@ -2553,7 +2596,7 @@ fn an_x86_frame_no_flow_reaches_is_uncertain_not_passed() {
     let census = run(&regions, &walked, &prepared, &threads, &code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live", "{o:?}");
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
     let r = census
         .refusals
         .iter()
@@ -2565,7 +2608,7 @@ fn an_x86_frame_no_flow_reaches_is_uncertain_not_passed() {
 // ---- Task K2 fix round G4 ----------------------------------------------
 
 /// A heap draft of one head at `start`, for the tests that drive
-/// [`Lifecycle::judge`] directly.
+/// [`LifeAnalysis::judge`] directly.
 fn heap_draft(start: u64, vt: u64) -> Draft {
     Draft {
         width: 8,
@@ -2612,7 +2655,7 @@ fn the_uncertain_boundaries_are_a_range_query_per_object() {
     let regions = [(s, bytes.as_slice())];
     let threads = [ThreadRoots::new(1, 8, (s, s + bytes.len() as u64)).with_context(s, vec![])];
     let (stacks, short, _) = read_stacks(&threads, &Mem { regions: &regions });
-    let life = super::Lifecycle::new(
+    let life = super::LifeAnalysis::new(
         &l.prepared,
         &stacks,
         short,
@@ -2633,44 +2676,75 @@ fn the_uncertain_boundaries_are_a_range_query_per_object() {
     );
 }
 
-/// Fix round G4, I-2 (b): a listed thread whose world the census did not
-/// read may be inside a constructor or a destructor: an object whose heads
-/// code stores is unknown — not `live` — and the `PE0197` for every thread
-/// says why; an object of a class no code stores stays live.
+/// Fix round G5, ruling R1: `Live` rests on a complete certificate. One
+/// thread, its context read, its stack whole from its stack pointer to its
+/// base, its instruction pointer in analysed code that stores no held head:
+/// the object no frame decides is `Live` with a complete basis. Each reason
+/// the caller gives about the threads (no thread list, a world not read, a
+/// thread the ThreadInfoList names and the ThreadList lacks) fails it, and
+/// the object is `Unknown` with that reason, its identity unchanged.
 #[test]
-fn a_missing_thread_world_leaves_a_stored_class_unknown() {
+fn live_rests_on_a_complete_certificate() {
     let l = lifecycle();
-    let other = 0x11_0000u64;
-    let (a, b) = (0x40_0000u64, 0x40_1000u64);
-    let (oa, ob) = (object(l.vt), object(other));
-    let regions = [(a, oa.as_slice()), (b, ob.as_slice())];
-    let walked = heaps(vec![
-        block(a, 0x20, BlockState::Busy),
-        block(b, 0x20, BlockState::Busy),
-    ]);
+    let other_code = 0x50_0000u64;
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[0x1234]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
     let mut prepared = l.prepared.clone();
-    prepared.heads.push(head(other, other, 0, 1));
-    let input = CensusInput::new(&regions, &walked, &prepared, &[], &l.code);
-    let census = census(&input.with_threads_incomplete());
+    prepared
+        .spans
+        .push(ImageSpan::new(other_code, other_code + 0x1000, true, false));
+    let t = [ThreadRoots::new(4, 8, (s, s + 8))
+        .with_context(s, vec![0; 16])
+        .with_ip(other_code + 0x10)];
+    let census = run(&regions, &walked, &prepared, &t, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
-    assert_eq!(o.state.name(), "live");
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
-    let ob = census.objects.iter().find(|o| o.start == b).unwrap();
-    assert!(
-        !ob.proofs.contains(&ObjectProof::LifecycleUnknown),
-        "{ob:?}"
+    assert_eq!(
+        o.lifecycle,
+        Some(Lifecycle {
+            state: LifecycleState::Live,
+            basis: LifecycleBasis::Complete
+        })
     );
-    let r = census
-        .refusals
-        .iter()
-        .find(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
-        .unwrap();
-    assert_eq!(r.subject, "every thread lifecycle");
-    assert!(r.message.contains("was not read"), "{}", r.message);
-    assert_eq!(census.undecided, vec![(None, a)]);
-    // Every world read: the same object is live.
-    let census = run(&regions, &walked, &prepared, &[], &l.code);
-    assert!(census.undecided.is_empty());
+    let proven_tier = o.tier;
+    for reason in [
+        LifecycleReason::NoThreads,
+        LifecycleReason::WorldNotRead,
+        LifecycleReason::ThreadMissing,
+        LifecycleReason::DuplicateThread,
+    ] {
+        let reasons = [(None, reason)];
+        let input = CensusInput::new(&regions, &walked, &prepared, &t, &l.code)
+            .with_world_reasons(&reasons);
+        let census = super::census(&input);
+        let o = census.objects.iter().find(|o| o.start == a).unwrap();
+        assert_eq!(
+            o.lifecycle,
+            Some(Lifecycle {
+                state: LifecycleState::Unknown,
+                basis: LifecycleBasis::Incomplete(vec![reason])
+            }),
+            "{reason:?}"
+        );
+        assert_eq!(o.state.name(), "live", "identity unchanged");
+        let _ = proven_tier;
+        assert!(
+            census
+                .refusals
+                .iter()
+                .any(|r| r.subject == "64-bit lifecycle certificate"),
+            "{:?}",
+            census.refusals
+        );
+    }
+    // A world reason for the other width leaves this one complete.
+    let reasons = [(Some(4), LifecycleReason::WorldNotRead)];
+    let input =
+        CensusInput::new(&regions, &walked, &prepared, &t, &l.code).with_world_reasons(&reasons);
+    assert_eq!(life_at(&super::census(&input), a), Some("live"));
 }
 
 /// Fix round G4, I-2 (c): the instruction pointer is the innermost frame.
@@ -2692,20 +2766,37 @@ fn a_thread_inside_a_constructor_leaves_its_object_unknown() {
     let census = run(&regions, &walked, &l.prepared, &inside, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "live");
-    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    assert!(is_unknown(o), "{o:?}");
     let r = census
         .refusals
         .iter()
         .find(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
         .unwrap();
     assert!(r.message.contains("inside a function"), "{}", r.message);
-    assert_eq!(census.undecided, vec![(Some((4, 8)), a)]);
-    // The instruction pointer outside every section: nothing is judged.
+    // Class-wide since fix round G5: whatever holds it.
+    assert_eq!(census.undecided, vec![(None, a)]);
+    let basis = |census: &Census| {
+        census
+            .objects
+            .iter()
+            .find(|o| o.start == a)
+            .and_then(|o| o.lifecycle.clone())
+            .map(|l| l.basis)
+    };
+    assert_eq!(
+        basis(&census),
+        Some(LifecycleBasis::Incomplete(vec![LifecycleReason::Running]))
+    );
+    // The instruction pointer outside every section: not running, but not
+    // in code the census read either, so the certificate fails.
     let outside = [ThreadRoots::new(4, 8, (s, s + 8))
         .with_context(s, vec![])
         .with_ip(0x7700_0000)];
     let census = run(&regions, &walked, &l.prepared, &outside, &l.code);
-    assert!(census.undecided.is_empty(), "{:?}", census.refusals);
+    assert_eq!(
+        basis(&census),
+        Some(LifecycleBasis::Incomplete(vec![LifecycleReason::IpNotRead]))
+    );
 }
 
 /// Fix round G4, I-2 (d): a boundary module's section that overlaps an
@@ -2720,4 +2811,382 @@ fn a_boundary_span_over_an_analysed_section_is_dropped() {
     let beside = ImageSpan::new(0x40_9000, 0x40_a000, true, false);
     let kept = prepare::drop_overlapping(vec![forged, straddling, beside], &[data, text]);
     assert_eq!(kept, vec![beside]);
+}
+
+// ---- Task K2 fix round G5: the verifier's probes, as RED tests ------------
+
+/// Whether the census claims the object is not mid-lifecycle: `live` with
+/// no lifecycle doubt.
+fn claims_live(census: &Census, a: u64) -> bool {
+    life_at(census, a) == Some("live")
+}
+
+/// The reasons the object's lifecycle was not assessed.
+fn reasons_at(census: &Census, a: u64) -> Vec<LifecycleReason> {
+    match census
+        .objects
+        .iter()
+        .find(|o| o.start == a)
+        .and_then(|o| o.lifecycle.clone())
+        .map(|l| l.basis)
+    {
+        Some(LifecycleBasis::Incomplete(reasons)) => reasons,
+        _ => Vec::new(),
+    }
+}
+
+/// G5 (a): a thread running inside the constructor, `this` only in `rcx`.
+#[test]
+fn g5_a_running_constructor_with_this_in_a_volatile_register() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[0x1234]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let mut regs = vec![0u64; 16];
+    regs[1] = a;
+    let t = [ThreadRoots::new(4, 8, (s, s + 8))
+        .with_context(s, regs)
+        .with_ip(l.ctor_ret - 2)];
+    let census = run(&regions, &walked, &l.prepared, &t, &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::Running),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}
+
+/// G5 (b): a thread with no context; its stack does not hold the object.
+#[test]
+fn g5_b_a_thread_without_context() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[0x1234, 0x5678]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let t = [ThreadRoots::new(4, 8, (s, s + 16))];
+    let census = run(&regions, &walked, &l.prepared, &t, &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::NoContext),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}
+
+/// G5 (c): no thread at all (no ThreadList stream).
+#[test]
+fn g5_c_no_threads() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let regions = [(a, oa.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let census = run(&regions, &walked, &l.prepared, &[], &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::NoThreads),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}
+
+/// G5 (d): the stack's inner words are not captured; the object is held
+/// above the gap.
+#[test]
+fn g5_d_a_gap_in_a_bounded_stack() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[a]);
+    let regions = [(a, oa.as_slice()), (s + 0x10, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let t = [ThreadRoots::new(4, 8, (s, s + 0x18))
+        .with_context(s, vec![0; 16])
+        .with_ip(0x7700_0000)];
+    let census = run(&regions, &walked, &l.prepared, &t, &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::StackGap),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}
+
+/// G5 (e): the instruction pointer in code the census never read, `this`
+/// on the stack.
+#[test]
+fn g5_e_ip_in_unread_code() {
+    let mut l = lifecycle();
+    let unread = 0x70_0000u64;
+    l.prepared.unread_code = vec![(unread, unread + 0x1000)];
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[a, 0x1234]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let t = [ThreadRoots::new(4, 8, (s, s + 16))
+        .with_context(s, vec![0; 16])
+        .with_ip(unread + 0x10)];
+    let census = run(&regions, &walked, &l.prepared, &t, &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::IpNotRead),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}
+
+/// G5 (b): one thread ID listed twice: its two listings carry no context.
+#[test]
+fn g5_b_a_duplicated_thread_id() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let (s1, s2) = (0x30_0000u64, 0x31_0000u64);
+    let w1 = stack(&[0x1234]);
+    let w2 = stack(&[0x5678]);
+    let regions = [(a, oa.as_slice()), (s1, w1.as_slice()), (s2, w2.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let t = [
+        ThreadRoots::new(4, 8, (s1, s1 + 8))
+            .with_context(s1, vec![0; 16])
+            .with_ip(0x7700_0000),
+        ThreadRoots::new(4, 8, (s2, s2 + 8))
+            .with_context(s2, vec![0; 16])
+            .with_ip(0x7700_0000),
+    ];
+    let census = run(&regions, &walked, &l.prepared, &t, &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::DuplicateThread),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}
+
+/// Fix round G5 (the I-1 cost): the return addresses into one function, on
+/// any number of stacks, share one data flow of it — the first pass gathers
+/// every call they follow, the second reads the flow once with all of them.
+#[test]
+fn one_flow_per_entry_whatever_the_return_addresses() {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    // lea rax,[vt]; mov [rcx],rax; then 8 calls; ret
+    let mut b = lea_rax(text, vt).to_vec();
+    b.extend([0x48, 0x89, 0x01]);
+    for _ in 0..8 {
+        b.extend([0xe8, 0, 0, 0, 0]);
+    }
+    b.push(0xc3);
+    let code = code_at(text, &b);
+    let prepared = Prepared {
+        heads: vec![head(vt, vt, 0, 1)],
+        stores: vec![VptrStore::new(text, vt)],
+        spans: vec![ImageSpan::new(text, text + 0x1000, true, false)],
+        functions: vec![FunctionSpan::new(text, Some(text + 0x1000))],
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        seeded_classes: vec![vt],
+        ..Prepared::default()
+    };
+    let heap = 0x100_0000u64;
+    let mut stacks_bytes = Vec::new();
+    for k in 0..8u64 {
+        stacks_bytes.push(stack(&[text + 15 + 5 * k, heap + 0x20 * k]));
+    }
+    let regions: Vec<(u64, &[u8])> = stacks_bytes
+        .iter()
+        .enumerate()
+        .map(|(k, b)| (0x3000_0000 + 0x1000 * k as u64, b.as_slice()))
+        .collect();
+    let threads: Vec<ThreadRoots> = (0..8u64)
+        .map(|k| {
+            let s = 0x3000_0000 + 0x1000 * k;
+            ThreadRoots::new(10 + k as u32, 8, (s, s + 16)).with_context(s, vec![])
+        })
+        .collect();
+    let (stacks, short, _) = read_stacks(&threads, &Mem { regions: &regions });
+    let life = super::LifeAnalysis::new(
+        &prepared,
+        &stacks,
+        short,
+        &code,
+        &HashSet::from([vt]),
+        &crate::cancel::Checkpoint::never(),
+    )
+    .unwrap();
+    assert_eq!(life.fact_flows, 1, "one flow for the one entry");
+    for k in 0..8u64 {
+        let d = heap_draft(heap + 0x20 * k, vt);
+        assert!(matches!(life.judge(&d, &stacks), Judged::Construction));
+    }
+}
+
+/// Fix round G5, the dllimport hypothesis: a module with no vftable of its
+/// own whose code stores an imported head (`mov rax,[__imp_??_7…]; mov
+/// [rcx],rax` — a dllimport class's constructor inlined there). Its frames
+/// are boundaries that store nothing the census knows, so a frame parked
+/// there decides nothing: the object read `live`. Its code counted as unread
+/// (what `dump.rs` does for a module whose IAT holds a known head), the frame
+/// is an uncertain boundary and `live` is not claimed.
+#[test]
+fn a_frame_in_a_module_importing_a_head_does_not_leave_the_object_live() {
+    let l = lifecycle();
+    let bnd = 0x60_0000u64;
+    let iat = bnd + 0x800;
+    // mov rax,[rip+iat]; mov [rcx],rax; mov rbx,rcx; nop; call rel32 at +0x10
+    let mut bytes = vec![0x90u8; 0x100];
+    let disp = (iat as i64 - (bnd as i64 + 7)) as i32;
+    bytes[..3].copy_from_slice(&[0x48, 0x8b, 0x05]);
+    bytes[3..7].copy_from_slice(&disp.to_le_bytes());
+    bytes[7..10].copy_from_slice(&[0x48, 0x89, 0x01]);
+    bytes[10..13].copy_from_slice(&[0x48, 0x89, 0xcb]);
+    bytes[0x10] = 0xe8;
+    bytes[0x11..0x15].copy_from_slice(&0u32.to_le_bytes());
+    let mut code = l.code;
+    code.map(bnd, 0x1000, Permission::ALL).unwrap();
+    code.write(bnd, &bytes).unwrap();
+    code.write(iat, &l.vt.to_le_bytes()).unwrap();
+    let quiet = 0x7f00_0000u64;
+    let mut prepared = l.prepared.clone();
+    prepared
+        .spans
+        .push(ImageSpan::new(bnd, bnd + 0x100, true, false));
+    prepared
+        .spans
+        .push(ImageSpan::new(quiet, quiet + 0x1000, true, false));
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    // The constructor inlined in the boundary module, parked in its call.
+    let words = stack(&[bnd + 0x15, a]);
+    let regions = [(a, oa.as_slice()), (s, words.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let t = [ThreadRoots::new(4, 8, (s, s + 16))
+        .with_context(s, vec![0; 16])
+        .with_ip(quiet + 0x10)];
+    let census = run(&regions, &walked, &prepared, &t, &code);
+    assert!(
+        claims_live(&census, a),
+        "the hypothesis: without the import read, the boundary frame passes: {:?}",
+        life_at(&census, a)
+    );
+    prepared.unread_code = vec![(bnd, bnd + 0x1000)];
+    let census = run(&regions, &walked, &prepared, &t, &code);
+    assert!(!claims_live(&census, a), "{:?}", life_at(&census, a));
+}
+
+/// A minimal PE32+ header at `base` whose import directory and IAT (one
+/// 16-byte table at RVA 0x200) are given.
+fn pe_with_iat(base: u64, iat: Option<[u64; 2]>, imports: bool) -> OwnedMemory {
+    let mut img = vec![0u8; 0x1000];
+    img[0] = b'M';
+    img[1] = b'Z';
+    img[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    img[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let opt = 0x58usize;
+    img[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let dir = |k: usize| opt + 112 + 8 * k;
+    if imports {
+        img[dir(1)..dir(1) + 4].copy_from_slice(&0x300u32.to_le_bytes());
+        img[dir(1) + 4..dir(1) + 8].copy_from_slice(&0x28u32.to_le_bytes());
+    }
+    if let Some(slots) = iat {
+        img[dir(12)..dir(12) + 4].copy_from_slice(&0x200u32.to_le_bytes());
+        img[dir(12) + 4..dir(12) + 8].copy_from_slice(&16u32.to_le_bytes());
+        img[0x200..0x208].copy_from_slice(&slots[0].to_le_bytes());
+        img[0x208..0x210].copy_from_slice(&slots[1].to_le_bytes());
+    }
+    code_at(base, &img)
+}
+
+/// What decides the case above in a dump: the module's IAT is read, and a
+/// slot holding a known head (or anything not established) counts it.
+#[test]
+fn a_module_imports_a_head_only_when_its_iat_says_so() {
+    let base = 0x60_0000u64;
+    let heads = HashSet::from([(8u8, 0x10_0000u64)]);
+    let ask = |m: &OwnedMemory, left: &mut u64| {
+        super::prepare::imports_a_head(base, 0x1000, m, &heads, left)
+    };
+    let mut left = 100;
+    let m = pe_with_iat(base, Some([0x10_0000, 0]), true);
+    assert_eq!(ask(&m, &mut left), Some(true));
+    let m = pe_with_iat(base, Some([0x7ff0_0000_1000, 0]), true);
+    assert_eq!(ask(&m, &mut left), Some(false));
+    assert_eq!(left, 100 - 4, "a step per slot read");
+    // No imports at all: established.
+    let m = pe_with_iat(base, None, false);
+    assert_eq!(ask(&m, &mut left), Some(false));
+    // Imports with no IAT, no header, a budget spent: not established.
+    let m = pe_with_iat(base, None, true);
+    assert_eq!(ask(&m, &mut left), None);
+    assert_eq!(ask(&OwnedMemory::new(), &mut left), None);
+    let m = pe_with_iat(base, Some([0x7ff0_0000_1000, 0]), true);
+    let mut one = 1;
+    assert_eq!(ask(&m, &mut one), None);
+}
+
+/// Fix round G5, R1: a TEB's stack bounds are plausible only inside one
+/// reservation the memory-info list names; a forged limit below it, a base
+/// past it, or a range over a free hole is not.
+#[test]
+fn stack_bounds_are_plausible_only_inside_one_reservation() {
+    use super::dump::one_allocation;
+    // The stack: reserved 0x1000..0x9000 (guard, then committed from 0x6000),
+    // then another allocation from 0x9000; a free hole 0xa000..0xb000.
+    let rows = [
+        (0x1000, 0x5000, 0x1000),
+        (0x5000, 0x6000, 0x1000),
+        (0x6000, 0x9000, 0x1000),
+        (0x9000, 0xa000, 0x9000),
+        (0xb000, 0xc000, 0xb000),
+    ];
+    assert!(one_allocation(&rows, 0x6000, 0x9000));
+    assert!(one_allocation(&rows, 0x1000, 0x9000));
+    assert!(
+        !one_allocation(&rows, 0x6000, 0xa000),
+        "base past the reservation"
+    );
+    assert!(
+        !one_allocation(&rows, 0x800, 0x9000),
+        "limit below every row"
+    );
+    assert!(!one_allocation(&rows, 0x9800, 0xb800), "over a free hole");
+    assert!(!one_allocation(&rows, 0x9000, 0x9000), "empty");
+    assert!(!one_allocation(&[], 0x6000, 0x9000), "no rows");
+}
+
+/// Fix round G5, R1, the dump with no memory-info list: the bounds are
+/// plausible only when every byte of them is captured.
+#[test]
+fn stack_bounds_without_memory_info_must_be_captured_whole() {
+    use super::dump::captured_whole;
+    let mut m = OwnedMemory::new();
+    m.map(0x1_0000, 0x2000, Permission::ALL).unwrap();
+    m.map(0x1_3000, 0x1000, Permission::ALL).unwrap();
+    let mut asked = 0;
+    assert!(captured_whole(&m, 0x1_0000, 0x1_2000, &mut asked));
+    assert!(
+        !captured_whole(&m, 0x1_0000, 0x1_4000, &mut asked),
+        "a hole at 0x12000"
+    );
+    assert!(
+        !captured_whole(&m, 0xf000, 0x1_2000, &mut asked),
+        "a limit below"
+    );
+    assert!(!captured_whole(&m, 0x1_2000, 0x1_2000, &mut asked), "empty");
+    let mut spent = crate::limits::MAX_PAGES_ASKED;
+    assert!(
+        !captured_whole(&m, 0x1_0000, 0x1_2000, &mut spent),
+        "the budget spent"
+    );
 }

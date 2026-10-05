@@ -1617,6 +1617,17 @@ pub(crate) const MAX_FRAME_ENTRIES: u64 = 1 << 22;
 /// Enforced by `objects/prepare.rs` (`destructors`).
 pub(crate) const MAX_SEED_STEPS: u64 = 1 << 24;
 
+/// The import address table slots the object census reads, over every
+/// module with no vftable of its own, to find one that imports a vftable it
+/// knows: 1,048,576 (task K2 fix round G5 — a `__declspec(dllimport)`
+/// class's constructor inlined in such a module stores the imported head).
+/// Past it every module not yet read counts as importing one: its code is
+/// unread, a frame in it an uncertain boundary, an instruction pointer in
+/// it an incomplete lifecycle certificate (`ip_not_read`).
+///
+/// Enforced by `objects/prepare.rs` (`imports_a_head`).
+pub(crate) const MAX_IMPORT_SLOTS: u64 = 1 << 20;
+
 /// The most words the object census's pool test reads from heap blocks'
 /// headers, over the census: 4,194,304. Only captured words are read; heap
 /// blocks a hostile walk lets overlap would read them again for each. The

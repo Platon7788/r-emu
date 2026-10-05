@@ -35,7 +35,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use remu64::memory::MemoryTrait;
 
-use super::{Census, ImageTypes, ThreadRoots, census_under, function_spans, refused};
+use super::{
+    Census, ImageTypes, LifecycleReason, ThreadRoots, census_under, function_spans, refused,
+};
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint, HeldProbe};
 use crate::diagnostics::{
     CENSUS_ANALYSIS_CAPPED, CENSUS_FUNCTIONS_NOT_RECOVERED, CENSUS_STACK_UNBOUNDED,
@@ -131,6 +133,29 @@ fn run(
     // inner function counted the outer frame's pointers as its own). Their
     // functions store no head the census knows, so they decide nothing.
     checkpoint.check()?;
+    // Fix round G5: a module with no vftable of its own that holds an
+    // imported vftable's address (a dllimport class, its constructor inlined
+    // there) can construct objects the census knows: its code counts as
+    // unread — a frame in it is an uncertain boundary, an instruction pointer
+    // in it fails the certificate. What is not established (no readable
+    // header, an IAT not wholly captured, the slot budget spent) counts the
+    // same way.
+    {
+        let heads: std::collections::HashSet<(u8, u64)> =
+            prepared.heads.iter().map(|h| (h.width, h.head)).collect();
+        let mut left = crate::limits::MAX_IMPORT_SLOTS;
+        for &(base, size) in &analysed.boundaries {
+            checkpoint.check()?;
+            match super::prepare::imports_a_head(base, size, &code, &heads, &mut left) {
+                Some(false) => {}
+                _ => prepared
+                    .unread_code
+                    .push((base, base.saturating_add(size.max(1)))),
+            }
+        }
+        prepared.unread_code.sort_unstable();
+        prepared.unread_code.dedup();
+    }
     // A boundary span over an analysed module's section is dropped: the
     // analysed one wins (fix round G4, I-2 — a forged module record over a
     // real `.text` would otherwise add a section with no stores there).
@@ -154,13 +179,11 @@ fn run(
         .map(|h| h.width)
         .filter(|&w| w == 4 || w == 8)
         .collect();
-    let (threads, incomplete) = thread_roots(loader, &widths, &mut refusals);
+    let (threads, world_reasons) = thread_roots(loader, &widths, &mut refusals);
     let regions: Vec<_> = loader.captured_regions().collect();
     let spans: Vec<(u64, &[u8])> = regions.iter().map(|r| (r.start(), r.bytes())).collect();
-    let mut input = super::CensusInput::new(&spans, heaps, &prepared, &threads, &code);
-    if incomplete {
-        input = input.with_threads_incomplete();
-    }
+    let input = super::CensusInput::new(&spans, heaps, &prepared, &threads, &code)
+        .with_world_reasons(&world_reasons);
     let mut census = census_under(&input, checkpoint)?;
     refusals.append(&mut census.refusals);
     census.refusals = refusals;
@@ -519,7 +542,7 @@ fn thread_roots(
     loader: &MinidumpLoader<'_>,
     widths: &BTreeSet<u8>,
     refusals: &mut Vec<Refusal>,
-) -> (Vec<ThreadRoots>, bool) {
+) -> (Vec<ThreadRoots>, Vec<(Option<u8>, LifecycleReason)>) {
     let presented = match loader.architecture() {
         ProcessArchitecture::X64 => TebWidth::Bits64,
         ProcessArchitecture::X86 => TebWidth::Bits32,
@@ -531,12 +554,26 @@ fn thread_roots(
                     format!("the dump is of a {other:?} process and the census reads the stacks of the x86 and x86-64 worlds only: no thread's stack is read, no object is reported on one, and no construction or destruction is judged"),
                 ));
             }
-            return (Vec::new(), !widths.is_empty());
+            return (Vec::new(), vec![(None, LifecycleReason::WorldNotRead)]);
         }
     };
     let memory = loader.memory_view();
     let words = MemoryWords(&memory);
     let listed = loader.listed_tebs();
+    // Fix round G5, ruling R1: what is missing about the threads is said,
+    // so that no world's certificate is complete by default.
+    let mut reasons: Vec<(Option<u8>, LifecycleReason)> = Vec::new();
+    if listed.is_empty() {
+        reasons.push((None, LifecycleReason::NoThreads));
+    }
+    let listed_ids: BTreeSet<u32> = listed.iter().map(|&(id, _)| id).collect();
+    if loader
+        .thread_info()
+        .iter()
+        .any(|info| !listed_ids.contains(&info.thread_id))
+    {
+        reasons.push((None, LifecycleReason::ThreadMissing));
+    }
     // A thread ID listed twice cannot be paired with its context: the
     // contexts are found by ID, so both listings would read one thread's
     // registers, and finding them asked the loader once per duplicate, each
@@ -546,6 +583,16 @@ fn thread_roots(
     // `live`), so every object on it is unbounded and nothing is judged from
     // it.
     let twice = listed_twice(&listed);
+    // Fix round G5, R1: a thread's TEB stack bounds are plausible only when
+    // the memory manager says the whole of them is one reservation or, in a
+    // dump with no memory-info list, when every byte of them is captured
+    // (a full-memory dump holds every committed page). Otherwise that is not
+    // established, and the world's certificate is incomplete.
+    let allocations = stack_allocations(loader);
+    let mut asked = 0u64;
+    if !twice.is_empty() {
+        reasons.push((None, LifecycleReason::DuplicateThread));
+    }
     if !twice.is_empty() && !widths.is_empty() {
         for &thread_id in &twice {
             refusals.push(refused(
@@ -555,7 +602,6 @@ fn thread_roots(
             ));
         }
     }
-    let mut incomplete = false;
     let mut out = Vec::new();
     for width in [presented, presented.other()] {
         let bytes = match width {
@@ -581,10 +627,17 @@ fn thread_roots(
                 Ok(stack) => stack,
                 Err(why) => {
                     drop(refusals, thread_id, why);
-                    incomplete = true;
+                    reasons.push((Some(bytes), LifecycleReason::WorldNotRead));
                     continue;
                 }
             };
+            let plausible = match allocations.as_deref() {
+                Some(rows) => one_allocation(rows, low, high),
+                None => captured_whole(&memory, low, high, &mut asked),
+            };
+            if !plausible {
+                reasons.push((Some(bytes), LifecycleReason::StackBounds));
+            }
             let roots = ThreadRoots::new(thread_id, bytes, (low, high));
             if twice.contains(&thread_id) {
                 out.push(roots);
@@ -603,7 +656,89 @@ fn thread_roots(
             );
         }
     }
-    (out, incomplete)
+    (out, reasons)
+}
+
+/// The memory-info list's rows as `(base, end, allocation base)`, sorted,
+/// the free ones left out; `None` when the dump has no such list or it has
+/// more than [`crate::limits::MAX_MEMORY_INFO_ROWS`] rows.
+fn stack_allocations(loader: &MinidumpLoader<'_>) -> Option<Vec<(u64, u64, u64)>> {
+    const MEM_FREE: u32 = 0x1_0000;
+    let infos = loader
+        .get_dump()
+        .get_stream::<minidump::MinidumpMemoryInfoList>()
+        .ok()?;
+    let max = crate::limits::MAX_MEMORY_INFO_ROWS;
+    if infos.iter().take(max + 1).count() > max {
+        return None;
+    }
+    let mut rows: Vec<(u64, u64, u64)> = infos
+        .iter()
+        .filter(|info| info.raw.state != MEM_FREE)
+        .map(|info| {
+            let base = info.raw.base_address;
+            (
+                base,
+                base.saturating_add(info.raw.region_size),
+                info.raw.allocation_base,
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    Some(rows)
+}
+
+/// Whether `[low, high)` (a TEB's stack limit and base) is plausible: not
+/// empty, and its first and last bytes in rows of one reservation — the
+/// same allocation base (fix round G5, R1: a forged limit or base outside
+/// the thread's stack reservation is refused, not believed).
+pub(super) fn one_allocation(rows: &[(u64, u64, u64)], low: u64, high: u64) -> bool {
+    if low >= high {
+        return false;
+    }
+    let row_of = |a: u64| {
+        let k = rows.partition_point(|r| r.0 <= a);
+        k.checked_sub(1).map(|k| rows[k]).filter(|r| a < r.1)
+    };
+    match (row_of(low), row_of(high - 1)) {
+        (Some(first), Some(last)) => first.2 == last.2,
+        _ => false,
+    }
+}
+
+/// Whether every byte of `[low, high)` reads from `memory`: a stretch at a
+/// time where the backing says, a page at a time where it does not. The
+/// pages asked, over every call, are bounded by [`MAX_PAGES_ASKED`] through
+/// `asked`; past it the answer is `false` (not established).
+pub(super) fn captured_whole(
+    memory: &dyn MemoryTrait,
+    low: u64,
+    high: u64,
+    asked: &mut u64,
+) -> bool {
+    use remu64::memory::Stretch;
+    const PAGE: u64 = 0x1000;
+    if low >= high {
+        return false;
+    }
+    let mut at = low;
+    while at < high {
+        if *asked >= MAX_PAGES_ASKED {
+            return false;
+        }
+        *asked += 1;
+        at = match memory.stretch_at(at) {
+            Stretch::Absent { .. } => return false,
+            Stretch::Held { end } | Stretch::Zero { end } => end.max(at + 1),
+            _ => {
+                if memory.read(at, &mut [0u8; 1]).is_err() {
+                    return false;
+                }
+                ((at / PAGE) + 1).saturating_mul(PAGE)
+            }
+        };
+    }
+    true
 }
 
 /// The thread IDs `listed` (the dump's thread list, `(id, TEB)`) names more
