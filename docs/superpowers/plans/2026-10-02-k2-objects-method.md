@@ -35,13 +35,14 @@ The winner is an **evidence-graph classifier**. Every captured word that equals 
 |---|---|---|
 | `Live` | In use | A busy K1 block, or a global, a stack frame, or a registry entry; start offset legal; all of its vfptrs consistent |
 | `Stale` | A freed object's remains | The K1 block is **free**. The class is "at least X": the destructor chain rewrote the vptr to a base class (DUMP-CORPUS: 5 of 6 freed witness objects), so the complete class is unknowable |
-| `InConstruction` / `InDestruction` | Captured mid-lifecycle | A busy block holds a base vptr, and some thread's stack has a return address inside that class's constructor or destructor (P2 knows those functions). **A hypothesis: always `candidate`** (ruling L1) |
 | `Embedded` | A member subobject | The vptr lies inside another object's extent, at an offset that is not one of the container's base offsets |
 | `ArrayElement` | Created by `new[]` | A count cookie, then elements at sizeof stride |
 | `Unverified` | A vptr-like word only | No proof beyond equality to a vtable head. **Never counted as an object** |
 | `NotCaptured` | Memory the dump lacks | The truth is the dump's memory list (as in K1). "Unknown" is never "no object" |
 
 Each state also carries the dump's world (32- or 64-bit) and its tier from `rdex::evidence` (`Proven` / `Observed` / `Candidate`).
+
+**The lifecycle is a second answer, not a state** (fix round G5, ruling R2). Each object that is not stale also carries a `Lifecycle`: a state — `Live`, `InConstruction`, `InDestruction` or `Unknown` — and a basis — `Complete`, or `Incomplete` with its reasons. `InConstruction` / `InDestruction` mean a thread's stack has a return address inside a function that stores one of the object's heads through its `this` (a hypothesis, candidate grade: ruling L1). **`Live` is said only on a `Complete` basis**: a completeness certificate per thread world, every condition of which was positively established (ruling R1, a whitelist; the conditions are in `rdex/src/objects/mod.rs`). Anything not established is `Unknown` with the reasons. The lifecycle does not move the identity's tier; the one coupling left is the class, `at_least` while the lifecycle is not `Live` and the object holds a vftable some known class has as a base's (or of a class whose chain is not known).
 
 ## The pipeline (one pass, then O(1) per candidate)
 1. **Vtable set.** RTTI vftables give the class and **the subobject offset from the COL** (`vtable[-1]` → COL → `offset`). P2's RTTI-less heads give the constructor's `k`. `??_7` exports add more. A hash set covers every module of both worlds.
@@ -81,6 +82,64 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
+
+## Measured again (2026-10-05, fix round G5)
+
+Two rulings. **R1, a whitelist:** `Live` only from a completeness certificate per thread world whose every condition was positively established. These conditions are needed for a world:
+
+- the thread list is present and not empty;
+- every thread a thread-info list names is in it, and no ID appears twice;
+- each TEB is proven;
+- each thread's context is read at the world's width;
+- `StackLimit`/`StackBase` are plausible: one reservation of the memory-info list, or, when the dump has none, every byte between them captured;
+- the stack pointer lies within them, and every word from it to `StackBase` was read;
+- the instruction pointer lies in code the census read.
+
+Each object also needs no uncertain boundary below a holder, no running function storing one of its class's heads, and no deciding parked frame. **R2:** identity and lifecycle are two answers (`ReportedObject::lifecycle`), and an open lifecycle no longer lowers the identity tier. The only coupling is the class: `at_least` while the lifecycle is not `Live` and the object holds a vftable a known class has as a base's.
+
+Also in this round:
+
+- one data flow per entry, with every query, gathered by a first pass; the window is charged a step per 64 bytes;
+- the frame-answer key carries the direct-call targets near the return address;
+- `loop`/`loopcc`/`jrcxz` back edges make loop heads;
+- a module with no vftable whose IAT holds a known head (a dllimport class) counts as unread code (`MAX_IMPORT_SLOTS` = 2^20).
+
+**The dllimport hypothesis held at the unit level.** A frame parked in such a module's inlined constructor passed as a boundary, and the object read `live` (`a_frame_in_a_module_importing_a_head_does_not_leave_the_object_live` asserts it before the fix). No witness DLL was built.
+
+**RED:**
+
+- the six verifier probes (a running constructor with `this` in a volatile register, a thread without context, no threads, a gap in a bounded stack, IP in unread code, a duplicated thread ID) failed 6/6 on `d2873e46`;
+- the new comparator's two injections, with `d2873e46`'s extractor (`RDEX_CORPUS_FACTS_EXE`): 14/14 NOT REPORTED. Stripping the thread list *raised* its `live` count (311 → 319 on x64): with no thread, nothing could be seen constructing;
+- the new comparator over the old facts found no refuted `live` on the corpus (2303/2303).
+
+**GREEN:** `corpus-check --refresh-facts --inject all`: 0 violations, 106 dumps, 4142 census units, injections 49/49 reported for the census (the two new ones 14/14: `live:complete` → 0, reasons `no_threads` or `no_context`). Over the 44 full cells:
+
+| Leg | cells | recall | proven | observed | candidate |
+|---|---|---|---|---|---|
+| x64 | 5 | 345/345 | 85/85 | 5/5 | 280/310 |
+| x64-o2 | 5 | 345/345 | 85/85 | 0/0 | 285/315 |
+| x64-od | 5 | 345/345 | 85/85 | 5/5 | 280/315 |
+| x64-segment | 5 | 345/345 | 85/85 | 0/0 | 270/295 |
+| x86 | 8 | 552/552 | 136/136 | 0/0 | 424/464 |
+| x86-o2 | 8 | 552/552 | 136/136 | 0/0 | 440/480 |
+| x86-od | 8 | 552/552 | 120/120 | 0/0 | 440/480 |
+
+| Leg | Live+Complete at truth objects | in_construction | in_destruction | unknown at truth objects (reasons, over all objects) |
+|---|---|---|---|---|
+| x64 | 270/270 | 30/35 | 20/20 | 20 (state_unknown 10, not_proven 5, own_frame 5) |
+| x64-o2 | 270/270 | 20/25 | 10/10 | 40 (state_unknown 20, open_flow 10, not_proven 5, own_frame 5) |
+| x64-od | 285/285 | 25/35 | 20/20 | 5 (open_flow 5) |
+| x64-segment | 270/270 | 30/35 | 20/20 | 20 (state_unknown 10, not_proven 5, own_frame 5) |
+| x86 | 392/392 | 40/56 | 32/32 | 72 (unread_frame 40, own_frame 16, unnamed 16, not_proven 8) |
+| x86-o2 | 408/408 | 32/48 | 16/16 | 80 (state_unknown 24, own_frame 16, unnamed 16, unread_frame 16, not_proven 8) |
+| x86-od | 408/408 | 40/48 | 24/24 | 72 (unread_frame 72, disagree 8) |
+
+- Every phase is on a complete basis (all 44 cells certified).
+- `live` on an incomplete basis: 0.
+- Totals: in_construction 217/282, in_destruction 142/142, `Live`+Complete 2303/2303.
+- The four real processes' `00` full dumps certify: every lifecycle there is `live:complete` but 2 `state_unknown`.
+
+**Not checked:** in a full-memory dump with no memory-info list, a forged `StackBase` raised into a captured neighbouring allocation reads as plausible.
 
 ## Measured again (2026-10-05, fix round G4)
 
