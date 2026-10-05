@@ -29,6 +29,7 @@ fn module(base: u64, claimed: u64, header: Option<u64>, allocation: Option<u64>)
             claimed,
             header,
             allocation,
+            typed: None,
         },
         bytes: ModuleBytes {
             captured: 0,
@@ -147,6 +148,7 @@ fn a_module_with_no_name_is_labelled_by_its_address_and_says_so() {
             claimed: 0x1000,
             header: Some(0x1000),
             allocation: None,
+            typed: None,
         },
         bytes: ModuleBytes {
             captured: 0x1000,
@@ -171,6 +173,7 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
             claimed: 0x1000,
             header: None,
             allocation: None,
+            typed: None,
         },
         bytes: ModuleBytes {
             captured: 0,
@@ -308,6 +311,7 @@ fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
         claimed: 0x1000_0000,
         header: None,
         allocation: None,
+        typed: None,
     };
     assert!(!bare.is_proven());
     assert!(
@@ -322,6 +326,7 @@ fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
         claimed: 0x1000_0000,
         header: Some(0x1000_0000),
         allocation: None,
+        typed: None,
     };
     assert!(
         !one_witness.is_proven(),
@@ -332,7 +337,7 @@ fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
         one_witness
             .why_unproven()
             .unwrap()
-            .contains("names no MEM_IMAGE allocation at this base")
+            .contains("names no MEM_IMAGE allocation and types no MEM_IMAGE run")
     );
 
     // The header disagrees — the over-claiming entry this rule exists for.
@@ -340,6 +345,7 @@ fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
         claimed: 0x1000_0000,
         header: Some(0x5000),
         allocation: Some(0x5000),
+        typed: None,
     };
     assert!(!over.is_proven());
     assert!(over.is_contradicted());
@@ -350,6 +356,7 @@ fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
         claimed: 0x5000,
         header: Some(0x5000),
         allocation: Some(0x2000),
+        typed: None,
     };
     assert!(!past.is_proven());
     assert!(past.is_contradicted());
@@ -361,72 +368,12 @@ fn a_claim_one_witness_does_not_confirm_is_not_a_proven_extent() {
             claimed: 0x5000,
             header: Some(0x5000),
             allocation: Some(allocation),
+            typed: None,
         };
         assert!(proven.is_proven(), "{allocation:#x}");
         assert!(!proven.is_contradicted());
         assert!(proven.why_unproven().is_none());
     }
-}
-
-/// A `ModuleListStream` entry claiming a range that covers an injected image
-/// does not suppress it: the claim is unproven, so it contributes nothing to
-/// what the sweep may skip. And a dump with **no** memory-info list proves
-/// nothing at all, so it suppresses nothing at all.
-#[test]
-fn an_over_claiming_module_entry_suppresses_nothing() {
-    let injected = 0x1_0000_1000u64;
-    let proven_spans = |modules: &[SetModule]| {
-        Spans::new(
-            modules
-                .iter()
-                .filter(|module| module.extent.is_proven())
-                .map(|module| {
-                    (
-                        module.base,
-                        u128::from(module.base) + u128::from(module.size),
-                    )
-                })
-                .collect(),
-        )
-    };
-
-    // A dump with a memory-info list. One over-claiming entry (its header says
-    // 0x5000, the allocation says 0x5000, the claim says 0x1000_0000) and one
-    // honest entry both witnesses confirm.
-    let with_info = [
-        module(0x1_0000_0000, 0x1000_0000, Some(0x5000), Some(0x5000)),
-        module(0x2_0000_0000, 0x5000, Some(0x5000), Some(0x5000)),
-    ];
-    let proven = proven_spans(&with_info);
-    assert!(
-        !proven.contains(injected),
-        "an injected image inside an over-claimed range must stay a candidate"
-    );
-    assert!(
-        !proven.contains(0x1_0000_0000 + 0x100),
-        "not even the over-claiming module's first page is a proven extent"
-    );
-    assert!(
-        proven.contains(0x2_0000_0000 + 0x100),
-        "an honest module both witnesses confirm is what the sweep may skip"
-    );
-
-    // The same dump written **without** a memory-info list: no allocation is
-    // named anywhere, so the honest module is unproven too and the suppression
-    // set is empty. A forged entry plus a forged header buys nothing.
-    let without_info = [
-        module(0x1_0000_0000, 0x1000_0000, Some(0x1000_0000), None),
-        module(0x2_0000_0000, 0x5000, Some(0x5000), None),
-    ];
-    let proven = proven_spans(&without_info);
-    assert!(
-        !proven.contains(injected),
-        "a claim the dump cannot confirm from outside its own source suppresses nothing"
-    );
-    assert!(
-        !proven.contains(0x2_0000_0000 + 0x100),
-        "with no memory-info list nothing is proven, so nothing is skipped"
-    );
 }
 
 /// An `Ldr` entry inside an over-claimed listed range stays in the set: dedup is
@@ -659,6 +606,7 @@ fn a_header_inside_a_claimed_range_is_a_member_with_its_own_provenance() {
             claimed: 0x2000,
             header: Some(0x2000),
             allocation: None,
+            typed: None,
         },
         bytes: ModuleBytes {
             captured: 0x2000,
@@ -684,42 +632,397 @@ fn a_header_inside_a_claimed_range_is_a_member_with_its_own_provenance() {
     );
 }
 
-/// The claimed-range index answers which image covers an address by binary
-/// search, and a module is never "inside its own claimed range".
+// ===========================================================================
+// Fix round 3: the code itself, not copies of it
+// ===========================================================================
+
+/// The sweep's skip rule as it runs (`SweepSkip`): an over-claiming entry
+/// suppresses nothing, an honest proven one suppresses what is inside it except
+/// an allocation base of its own, and with no second witness nothing is skipped.
 #[test]
-fn the_claimed_range_index_names_the_covering_image_and_not_the_image_itself() {
-    // The shape `module_set_under` builds: sorted `(base, end, furthest claimant)`.
-    let build = |ranges: &[(u64, u64)]| -> Vec<(u64, u128, u64)> {
-        let mut sorted: Vec<(u64, u128)> = ranges
-            .iter()
-            .map(|&(base, size)| (base, u128::from(base) + u128::from(size)))
-            .collect();
-        sorted.sort_unstable();
-        let mut reach = Vec::new();
-        let mut furthest = (0u128, 0u64);
-        for &(base, end) in &sorted {
-            if end > furthest.0 {
-                furthest = (end, base);
-            }
-            reach.push((base, furthest.0, furthest.1));
-        }
-        reach
+fn the_sweep_skips_only_inside_a_proven_extent_and_never_an_allocation_base() {
+    let injected = 0x1_0000_1000u64;
+    let modules = [
+        // Over-claims: its header and its allocation say 0x5000.
+        module(0x1_0000_0000, 0x1000_0000, Some(0x5000), Some(0x5000)),
+        // Honest: both witnesses confirm it.
+        module(0x2_0000_0000, 0x5000, Some(0x5000), Some(0x5000)),
+    ];
+    let bases: std::collections::HashSet<u64> = modules.iter().map(|m| m.base).collect();
+    let skip = SweepSkip::new(&modules, bases.clone(), std::collections::HashSet::new());
+    assert!(skip.skips(0x1_0000_0000), "a known base is that image");
+    assert!(
+        !skip.skips(injected),
+        "an injected image inside an over-claimed range stays a candidate"
+    );
+    assert!(
+        skip.skips(0x2_0000_1000),
+        "inside an honest, proven extent the sweep may skip"
+    );
+    assert!(!skip.skips(0x2_0000_5000), "past its end it may not");
+
+    // An allocation base of its own inside a proven range is never skipped.
+    let skip = SweepSkip::new(
+        &modules,
+        bases.clone(),
+        std::collections::HashSet::from([0x2_0000_1000]),
+    );
+    assert!(!skip.skips(0x2_0000_1000));
+
+    // No second witness anywhere: nothing is proven, nothing inside is skipped.
+    let unwitnessed = [
+        module(0x1_0000_0000, 0x1000_0000, Some(0x1000_0000), None),
+        module(0x2_0000_0000, 0x5000, Some(0x5000), None),
+    ];
+    let skip = SweepSkip::new(&unwitnessed, bases, std::collections::HashSet::new());
+    assert!(!skip.skips(injected));
+    assert!(!skip.skips(0x2_0000_1000));
+}
+
+/// `ClaimIndex` names the image whose claimed range covers an address, and never
+/// an image as inside its own range.
+#[test]
+fn the_claim_index_names_the_covering_image_and_not_the_image_itself() {
+    let modules = [
+        module(0x1000, 0x8000, None, None),
+        module(0x2000, 0x1000, None, None),
+        module(0x20000, 0x1000, None, None),
+    ];
+    let claims = ClaimIndex::new(&modules);
+    assert_eq!(claims.claimant_of(0x5000), Some(0x1000));
+    assert_eq!(claims.claimant_of(0x2000), Some(0x1000));
+    assert_eq!(claims.claimant_of(0x1000), None);
+    assert_eq!(claims.claimant_of(0x18000), None);
+    assert_eq!(claims.claimant_of(0x20000), None);
+    assert_eq!(claims.claimant_of(0), None);
+}
+
+/// A memory-info row as the tests build them: committed, typed `kind`.
+fn row(base: u64, size: u64, allocation_base: u64, kind: u32) -> InfoRow {
+    InfoRow {
+        base,
+        allocation_base,
+        size,
+        state: MEM_COMMIT,
+        protection: 0x20,
+        kind,
+    }
+}
+
+/// comctl32 in the owner's L2Reborn dump, as cdb printed it: four `MEM_IMAGE`
+/// rows (header R, `.text` RX, data RW, resources R) — and this writer records
+/// each row's own `BaseAddress` as its `AllocationBase`.
+fn per_region_module(base: u64) -> Vec<InfoRow> {
+    let sections = [
+        (0, 0x1000),
+        (0x1000, 0x76000),
+        (0x77000, 0x3000),
+        (0x7a000, 0x9000),
+    ];
+    sections
+        .iter()
+        .map(|&(offset, size)| row(base + offset, size, base + offset, MEM_IMAGE))
+        .collect()
+}
+
+/// The witness check: rows naming their own base are the unrecorded shape, rows
+/// naming the image's base are recorded, and nothing to check is unverifiable.
+#[test]
+fn allocation_bases_are_checked_against_header_proven_images() {
+    let base = 0x7266_0000u64;
+    let images = [(base, 0x83000u64)];
+
+    let unrecorded = per_region_module(base);
+    assert_eq!(
+        allocation_witness(&unrecorded, &images),
+        AllocationWitness::NotRecorded {
+            images: 1,
+            rows: 3,
+            own_base: 3,
+            checked: 1
+        },
+        "three section rows name themselves; the header row's own base is the image's"
+    );
+
+    let recorded: Vec<InfoRow> = per_region_module(base)
+        .into_iter()
+        .map(|mut r| {
+            r.allocation_base = base;
+            r
+        })
+        .collect();
+    assert_eq!(
+        allocation_witness(&recorded, &images),
+        AllocationWitness::Recorded { images: 1 }
+    );
+
+    // A neighbour's rows are the neighbour's: the next image, at its own base,
+    // naming its own allocation, does not make the first one inconsistent.
+    let mut two = recorded.clone();
+    two.push(row(base + 0x83000, 0x2000, base + 0x83000, MEM_IMAGE));
+    assert_eq!(
+        allocation_witness(&two, &[(base, 0x83000), (base + 0x83000, 0x2000)]),
+        AllocationWitness::Recorded { images: 2 }
+    );
+
+    // Nothing to check against.
+    assert_eq!(
+        allocation_witness(&recorded, &[]),
+        AllocationWitness::Unverifiable
+    );
+    assert_eq!(
+        allocation_witness(&[row(0x1000, 0x1000, 0x1000, 0x2_0000)], &images),
+        AllocationWitness::Unverifiable,
+        "a private row is not a MEM_IMAGE row"
+    );
+}
+
+/// The owner's dump, in four rows: grouped by headers and contiguity, comctl32's
+/// sections are **one** image — the known one — and nothing is fabricated.
+#[test]
+fn per_region_allocation_bases_make_one_image_per_module_not_one_per_section() {
+    let base = 0x7266_0000u64;
+    let rows = per_region_module(base);
+    let known = std::collections::HashMap::from([(base, Some(0x83000u64))]);
+    let runs = image_runs(&rows, &known, |_| None, false);
+    assert_eq!(
+        runs,
+        vec![ImageRun {
+            base,
+            extent: 0x83000,
+            header: Some(0x83000),
+            known: true,
+            foreign: None
+        }],
+        "one image, typed over exactly its SizeOfImage"
+    );
+    let typed = ModuleExtent {
+        claimed: 0x83000,
+        header: Some(0x83000),
+        allocation: None,
+        typed: Some(runs[0].typed()),
     };
-    let claims = build(&[(0x1000, 0x8000), (0x2000, 0x1000), (0x20000, 0x1000)]);
-    let claiming_base = |address: u64| -> Option<u64> {
-        let at = claims.partition_point(|&(base, _, _)| base <= address);
-        let (_, reach, claimant) = *claims.get(at.checked_sub(1)?)?;
-        (reach > u128::from(address) && claimant != address).then_some(claimant)
+    assert!(
+        typed.is_proven(),
+        "the typed run is the second witness here"
+    );
+
+    // The pre-round-3 grouping, by AllocationBase, is the defect: four images.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(image_allocations(&rows, &mut diagnostics).len(), 4);
+}
+
+/// Runs nothing starts: one per contiguous stretch, never one per row; split
+/// at a gap, at a row of another type, at a known base and at a PE header; and,
+/// only where allocation bases are recorded, at an allocation change.
+#[test]
+fn image_runs_group_by_headers_and_contiguity() {
+    // Two headerless rows back to back, a gap, one more, a private row, then a
+    // known image.
+    let rows = vec![
+        row(0x10000, 0x1000, 0x10000, MEM_IMAGE),
+        row(0x11000, 0x2000, 0x11000, MEM_IMAGE),
+        row(0x20000, 0x1000, 0x20000, MEM_IMAGE),
+        row(0x21000, 0x1000, 0x21000, 0x2_0000),
+        row(0x30000, 0x1000, 0x30000, MEM_IMAGE),
+        row(0x31000, 0x1000, 0x30000, MEM_IMAGE),
+    ];
+    let known = std::collections::HashMap::from([(0x30000u64, Some(0x2000u64))]);
+    let runs = image_runs(&rows, &known, |_| None, false);
+    let shape: Vec<(u64, u64, bool)> = runs.iter().map(|r| (r.base, r.extent, r.known)).collect();
+    assert_eq!(
+        shape,
+        vec![
+            (0x10000, 0x3000, false),
+            (0x20000, 0x1000, false),
+            (0x30000, 0x2000, true)
+        ]
+    );
+
+    // Split on an allocation change only when the dump records them.
+    let runs = image_runs(&rows, &known, |_| None, true);
+    assert_eq!(runs.len(), 4, "0x11000 names another allocation");
+
+    // A captured PE header starts its own image. Rows past its SizeOfImage that
+    // do not begin on a 64 KiB boundary are still its allocation's — no other
+    // allocation can begin there — and a row on the next boundary is a run of
+    // its own.
+    let rows = vec![
+        row(0x40000, 0x1000, 0x40000, MEM_IMAGE),
+        row(0x41000, 0x1000, 0x41000, MEM_IMAGE),
+        row(0x42000, 0x1000, 0x42000, MEM_IMAGE),
+        row(0x43000, 0xd000, 0x43000, MEM_IMAGE),
+        row(0x50000, 0x1000, 0x50000, MEM_IMAGE),
+    ];
+    let runs = image_runs(
+        &rows,
+        &std::collections::HashMap::new(),
+        |base| (base == 0x40000).then_some(0x2000),
+        false,
+    );
+    let shape: Vec<(u64, u64, Option<u64>)> =
+        runs.iter().map(|r| (r.base, r.extent, r.header)).collect();
+    assert_eq!(
+        shape,
+        vec![(0x40000, 0x10000, Some(0x2000)), (0x50000, 0x1000, None)]
+    );
+
+    // Owned rows ending a whole granule short of the claim contradict it.
+    let short = ModuleExtent {
+        claimed: 0x30000,
+        header: Some(0x30000),
+        allocation: None,
+        typed: Some(TypedRun {
+            reach: 0x10000,
+            foreign: None,
+        }),
     };
-    // Inside the big range, at a page that is not a claimed base.
-    assert_eq!(claiming_base(0x5000), Some(0x1000));
-    // A claimed base inside the big range: covered by the big one, and it is not
-    // the big one itself.
-    assert_eq!(claiming_base(0x2000), Some(0x1000));
-    // The big range's own base is not inside its own range.
-    assert_eq!(claiming_base(0x1000), None);
-    // Clear of everything.
-    assert_eq!(claiming_base(0x18000), None);
-    assert_eq!(claiming_base(0x20000), None);
-    assert_eq!(claiming_base(0), None);
+    assert!(!short.is_proven() && short.is_contradicted());
+    assert!(
+        short
+            .why_unproven()
+            .unwrap()
+            .contains("types from this base")
+    );
+    // Something foreign inside the claim contradicts it, whatever the reach.
+    let foreign = ModuleExtent {
+        claimed: 0x30000,
+        header: Some(0x30000),
+        allocation: None,
+        typed: Some(TypedRun {
+            reach: 0x30000,
+            foreign: Some(0x1_0000),
+        }),
+    };
+    assert!(!foreign.is_proven() && foreign.is_contradicted());
+    assert!(
+        foreign
+            .why_unproven()
+            .unwrap()
+            .contains("is not this image")
+    );
+    // A claim that is not page-aligned is held to its page-rounded end.
+    let unaligned = ModuleExtent {
+        claimed: 0x2800,
+        header: Some(0x2800),
+        allocation: None,
+        typed: Some(TypedRun {
+            reach: 0x3000,
+            foreign: None,
+        }),
+    };
+    assert!(unaligned.is_proven());
+    // 64 KiB section alignment: the last section ends inside the last granule.
+    let kernel32 = ModuleExtent {
+        claimed: 0xf0000,
+        header: Some(0xf0000),
+        allocation: None,
+        typed: Some(TypedRun {
+            reach: 0xe5000,
+            foreign: None,
+        }),
+    };
+    assert!(kernel32.is_proven());
+}
+
+/// The owner's dump's 32-bit `kernel32.dll`: 64 KiB section alignment, so its
+/// sections are rows with unlisted space between them, and two of them listed
+/// twice. With its header it is **one** image, typed and proven; without the
+/// gap rule it was seven.
+#[test]
+fn an_image_with_64k_section_alignment_owns_its_sections_across_gaps() {
+    let base = 0x7617_0000u64;
+    let at = |offset: u64, size: u64| row(base + offset, size, base + offset, MEM_IMAGE);
+    let rows = vec![
+        at(0, 0x1000),
+        at(0x10000, 0x6c000),
+        at(0x80000, 0x2e000),
+        at(0xb0000, 0x2000),
+        at(0xb0000, 0x2000),
+        at(0xc0000, 0x1000),
+        at(0xc0000, 0x1000),
+        at(0xd0000, 0x1000),
+        at(0xe0000, 0x5000),
+    ];
+    let known = std::collections::HashMap::from([(base, Some(0xf0000u64))]);
+    let runs = image_runs(&rows, &known, |_| None, false);
+    assert_eq!(runs.len(), 1, "one image, not one per section: {runs:x?}");
+    assert_eq!(runs[0].extent, 0xe5000);
+    assert_eq!(runs[0].foreign, None);
+    let extent = ModuleExtent {
+        claimed: 0xf0000,
+        header: Some(0xf0000),
+        allocation: None,
+        typed: Some(runs[0].typed()),
+    };
+    assert!(extent.is_proven());
+
+    // A committed private row inside its range ends the ownership and is named:
+    // the rows after it are a run of their own, and the claim is contradicted.
+    let mut tampered = rows.clone();
+    tampered.push(row(base + 0x70000, 0x1000, base + 0x70000, 0x2_0000));
+    let runs = image_runs(&tampered, &known, |_| None, false);
+    assert_eq!(runs[0].foreign, Some(base + 0x70000));
+    assert!(
+        runs.len() > 1,
+        "the rows past the foreign one are not hidden in it"
+    );
+
+    // Another image starting inside its range (a captured PE header at a 64 KiB
+    // boundary) is its own image, and foreign to the first.
+    let runs = image_runs(
+        &rows,
+        &known,
+        |b| (b == base + 0x80000).then_some(0x40000),
+        false,
+    );
+    assert_eq!(runs[0].foreign, Some(base + 0x80000));
+    assert!(
+        runs.iter()
+            .any(|run| run.base == base + 0x80000 && !run.known)
+    );
+}
+
+/// Windows 11 maps a committed page past `SizeOfImage` in the image's own
+/// allocation (every module of the corpus's `cdb /ma` dumps: header `0x3b000`,
+/// allocation `0x3c000`). It is the image's, recorded allocation or not — no
+/// other allocation can begin off a 64 KiB boundary — and the typed witness
+/// still confirms the claim. A row past the end **at** a 64 KiB boundary, with no
+/// recorded allocation, may be another allocation and is not taken.
+#[test]
+fn the_page_past_size_of_image_is_the_images_own() {
+    let base = 0x7ffe_30d3_0000u64;
+    let rows = vec![
+        row(base, 0x1000, base, MEM_IMAGE),
+        row(base + 0x1000, 0x3a000, base, MEM_IMAGE),
+        row(base + 0x3b000, 0x1000, base, MEM_IMAGE),
+    ];
+    let known = std::collections::HashMap::from([(base, Some(0x3b000u64))]);
+    for split in [true, false] {
+        let runs = image_runs(&rows, &known, |_| None, split);
+        assert_eq!(runs.len(), 1, "split {split}: {runs:x?}");
+        assert_eq!(runs[0].extent, 0x3c000);
+        let extent = ModuleExtent {
+            claimed: 0x3b000,
+            header: Some(0x3b000),
+            allocation: None,
+            typed: Some(runs[0].typed()),
+        };
+        assert!(extent.is_proven(), "split {split}");
+    }
+
+    // An image of exactly 64 KiB, and a headerless MEM_IMAGE row right after it on
+    // the next 64 KiB boundary: with no recorded allocation it is not the first
+    // image's — it is a run of its own.
+    let rows = vec![
+        row(0x50000, 0x10000, 0x50000, MEM_IMAGE),
+        row(0x60000, 0x1000, 0x60000, MEM_IMAGE),
+    ];
+    let known = std::collections::HashMap::from([(0x50000u64, Some(0x10000u64))]);
+    let runs = image_runs(&rows, &known, |_| None, false);
+    let shape: Vec<(u64, u64, bool)> = runs.iter().map(|r| (r.base, r.extent, r.known)).collect();
+    assert_eq!(
+        shape,
+        vec![(0x50000, 0x10000, true), (0x60000, 0x1000, false)]
+    );
 }

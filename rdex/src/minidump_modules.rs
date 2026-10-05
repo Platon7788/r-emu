@@ -2314,7 +2314,7 @@ fn header_sweep(
 mod module_set;
 pub use module_set::{
     HeaderLayout, ModuleBytes, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
-    ModuleSet, SetModule,
+    ModuleSet, SetModule, TypedRun,
 };
 
 #[cfg(test)]

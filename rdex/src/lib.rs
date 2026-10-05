@@ -287,6 +287,7 @@ pub use minidump_modules::{
     CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
     HeaderLayout, HiddenEvidence, HiddenModule, IdentityCheck, ModuleBytes, ModuleExtent,
     ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet, RecordedPathShape, SetModule,
+    TypedRun,
 };
 pub use minidump_streams::{
     MiscInfo, parse_comment_stream_a, parse_comment_stream_w, parse_misc_info,

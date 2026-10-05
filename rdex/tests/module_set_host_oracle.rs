@@ -156,6 +156,9 @@ mod oracle {
         /// The no-memory-info dump with both the entry's and the mapped header's
         /// `SizeOfImage` raised — one source agreeing with itself.
         no_info_over_claimed: PathBuf,
+        /// The full dump with every `MINIDUMP_MEMORY_INFO.AllocationBase` set to
+        /// its own `BaseAddress` — the shape the owner's L2Reborn writer records.
+        per_region_allocation: PathBuf,
     }
 
     /// `size` bytes of committed memory at `protection`, fresh and never freed.
@@ -227,6 +230,8 @@ mod oracle {
             over_claiming_size,
         );
         raise_mapped_size_of_image(&no_info_over_claimed, own_base, over_claiming_size);
+        let per_region_allocation = directory.join("per-region-allocation.dmp");
+        allocation_base_per_region(&full, &per_region_allocation);
 
         Fixture {
             full,
@@ -243,7 +248,48 @@ mod oracle {
             over_claiming_base: own_base,
             swallowed_base,
             no_info_over_claimed,
+            per_region_allocation,
         }
+    }
+
+    /// Copy the dump at `from` to `to` with every `MINIDUMP_MEMORY_INFO`'s
+    /// `AllocationBase` set to its own `BaseAddress` — what the owner's L2Reborn
+    /// writer (neither dbghelp nor cdb) records, measured with cdb's `!address`
+    /// on that dump. `MemoryInfoListStream` (16) is a header of `SizeOfHeader`,
+    /// `SizeOfEntry` and a `u64` count, then the entries, each with
+    /// `BaseAddress` at `+0` and `AllocationBase` at `+8`. Answers how many rows
+    /// it rewrote.
+    fn allocation_base_per_region(from: &std::path::Path, to: &std::path::Path) -> usize {
+        const MEMORY_INFO_LIST_STREAM: u32 = 16;
+        let mut bytes = std::fs::read(from).expect("the dump to edit");
+        let word = |bytes: &[u8], at: usize| -> u32 {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+        };
+        let streams = word(&bytes, 8) as usize;
+        let directory = word(&bytes, 12) as usize;
+        let list = (0..streams)
+            .map(|index| directory + index * 12)
+            .find(|&at| word(&bytes, at) == MEMORY_INFO_LIST_STREAM)
+            .map(|at| word(&bytes, at + 8) as usize)
+            .expect("the full dump has a MemoryInfoListStream");
+        let header = word(&bytes, list) as usize;
+        let entry = word(&bytes, list + 4) as usize;
+        let count = u64::from_le_bytes(bytes[list + 8..list + 16].try_into().expect("eight bytes"));
+        let mut changed = 0;
+        for index in 0..count as usize {
+            let at = list + header + index * entry;
+            let base: [u8; 8] = bytes[at..at + 8].try_into().expect("eight bytes");
+            if bytes[at + 8..at + 16] != base {
+                changed += 1;
+            }
+            bytes[at + 8..at + 16].copy_from_slice(&base);
+        }
+        std::fs::write(to, &bytes).expect("the edited dump");
+        assert!(
+            changed > 0,
+            "a real dump has rows whose allocation is not their own base"
+        );
+        changed
     }
 
     /// Raise the `SizeOfImage` of the **mapped header** at `base`, in place, in the
@@ -987,6 +1033,127 @@ mod oracle {
                 .all(|entry| entry.subject != format!("{:#x}", fixture.swallowed_base)),
             "a decided candidate is not reported as undecidable"
         );
+    }
+
+    // =======================================================================
+    // Fix round 3: a writer that does not record allocation bases
+    // =======================================================================
+
+    /// `per-region-allocation.dmp`: the full dump with every `AllocationBase`
+    /// rewritten to its row's own `BaseAddress`, as the owner's L2Reborn writer
+    /// records them. Grouping by `AllocationBase` made every section of every
+    /// module an unnamed image overlapping its module (919 images out of 166 on
+    /// the owner's dump); grouping by headers and region types makes none, says
+    /// so once with `PE0231`, and keeps every module named.
+    #[test]
+    fn a_writer_that_records_each_regions_own_base_fabricates_no_image() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let honest = set_of(&fixture.full);
+        let set = set_of(&fixture.per_region_allocation);
+
+        assert_eq!(
+            set.diagnostics.by_code("PE0231").len(),
+            1,
+            "the unrecorded allocation bases are named once per dump"
+        );
+        assert!(
+            honest.diagnostics.by_code("PE0231").is_empty(),
+            "the honest dump records them, and says nothing"
+        );
+        assert!(set.unconsulted_sources().contains(&"PE0231"));
+
+        let regions = |set: &ModuleSet| {
+            set.modules
+                .iter()
+                .filter(|module| {
+                    matches!(
+                        module.provenance,
+                        ModuleProvenance::MappedImageRegion { .. }
+                    )
+                })
+                .count()
+        };
+        // Zero, not merely equal: this process maps no image outside its loader's
+        // lists, so any `MappedImageRegion` here would be a module's section — or
+        // the committed page Windows 11 maps past `SizeOfImage` — made into an
+        // image of its own.
+        assert_eq!(
+            regions(&set),
+            0,
+            "no image is made out of a module's sections"
+        );
+        assert_eq!(regions(&honest), 0, "nor out of a page past SizeOfImage");
+        assert!(
+            set.diagnostics.by_code("PE0228").len() <= honest.diagnostics.by_code("PE0228").len(),
+            "no section overlaps its own module"
+        );
+        assert_eq!(
+            set.diagnostics.by_code("PE0220").len(),
+            honest.diagnostics.by_code("PE0220").len(),
+            "no unnamed image appears"
+        );
+        for module in set
+            .modules
+            .iter()
+            .filter(|module| module.provenance == ModuleProvenance::Listed)
+        {
+            assert_eq!(
+                module.name.as_ref().map(|name| name.source),
+                Some(ModuleNameSource::ModuleList),
+                "the listed module at {:#x} keeps its name",
+                module.base
+            );
+            assert_eq!(
+                module.extent.allocation, None,
+                "an AllocationBase this dump does not record is no witness"
+            );
+        }
+        // The typed run is the second witness instead, and it proves the listed
+        // modules whose headers the dump holds.
+        let proven = set
+            .modules
+            .iter()
+            .filter(|module| {
+                module.provenance == ModuleProvenance::Listed && module.extent.is_proven()
+            })
+            .count();
+        let honest_proven = honest
+            .modules
+            .iter()
+            .filter(|module| {
+                module.provenance == ModuleProvenance::Listed && module.extent.is_proven()
+            })
+            .count();
+        assert_eq!(
+            proven, honest_proven,
+            "the typed witness proves what the allocation did"
+        );
+
+        // Set size: the honest dump's set, plus the one swept header the
+        // allocation rule refused and nothing else decides here. Without a
+        // trustworthy allocation a swept header falls to the layout test, and the
+        // copied x64 `version.dll` is linked FileAlignment == SectionAlignment, so
+        // its file bytes in read-write memory are `Undecided`: a member with a
+        // `PE0226`, as on the dump with no memory-info list — named, not dropped.
+        // No module's section is among them.
+        let bases = |set: &ModuleSet| -> std::collections::BTreeSet<u64> {
+            set.modules.iter().map(|module| module.base).collect()
+        };
+        let mut expected = bases(&honest);
+        expected.insert(fixture.file_in_data_base);
+        assert_eq!(bases(&set), expected);
+        for base in [fixture.file_in_data_base, fixture.file_in_code_base] {
+            assert!(
+                set.diagnostics
+                    .by_code("PE0226")
+                    .iter()
+                    .any(|entry| entry.subject == format!("{base:#x}")),
+                "the undecided header at {base:#x} is named"
+            );
+        }
     }
 
     // =======================================================================

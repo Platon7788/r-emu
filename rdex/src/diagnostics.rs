@@ -178,6 +178,7 @@
 //! | `PE0228` | `module-set-images-overlap` | Degraded | two images of the set claim overlapping ranges, both reported with both extents and whether each is proven — the shape an over-claiming or tampered module entry has (task MODSRC fix round 1) |
 //! | `PE0229` | `module-set-ceiling` | Refused | the set reached `MAX_HIDDEN_MODULES` images and stopped before adding one, naming its base: a dump built to exhaust the reader (task MODSRC fix round 1) |
 //! | `PE0230` | `module-set-inside-a-claimed-range` | Degraded | a page-aligned `MZ`/`PE` header inside another image's **claimed** range on a dump whose memory-info list cannot say whether an image is mapped there: a module of the process and PE-like data inside that image are not told apart from these bytes, so it is a member of the set ([`ModuleProvenance::InsideClaimedRange`](crate::minidump_modules::ModuleProvenance)) and reported as undecided rather than treated as known (task MODSRC fix round 2) |
+//! | `PE0231` | `module-set-allocation-bases-unrecorded` | Degraded | the memory-info list's `AllocationBase` is not what the memory manager said — rows inside an image whose header the dump holds name another base (one writer records each region's own `BaseAddress`), or nothing could check it — so it is read as evidence nowhere in the dump: images are grouped by headers and contiguous `MEM_IMAGE` rows, and an extent's second witness is its typed run; named once per dump (task MODSRC fix round 3) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -888,6 +889,8 @@ pub const MODULE_SET_CEILING: &str = "PE0229";
 /// `PE0230`. A header inside another image's claimed range that this dump cannot
 /// decide: in the set, and named as undecided.
 pub const MODULE_SET_INSIDE_CLAIMED_RANGE: &str = "PE0230";
+/// `PE0231`. The dump's `AllocationBase` is not evidence: named once per dump.
+pub const MODULE_SET_ALLOCATION_BASES_UNRECORDED: &str = "PE0231";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1610,6 +1613,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "module-set-inside-a-claimed-range",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+        name: "module-set-allocation-bases-unrecorded",
+        severities: &[Severity::Degraded],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1707,11 +1715,11 @@ mod tests {
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
         );
         assert_eq!(known_code("PE0220"), Some("PE0220"));
-        assert_eq!(known_code("PE0230"), Some("PE0230"));
+        assert_eq!(known_code("PE0231"), Some("PE0231"));
         assert_eq!(
-            known_code("PE0231"),
+            known_code("PE0232"),
             None,
-            "MODSRC issued PE0220..PE0230 (PE0227..PE0229 in its fix round 1, PE0230 in round 2), nothing past it"
+            "MODSRC issued PE0220..PE0231 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3), nothing past it"
         );
         assert_eq!(
             known_code("PE0219"),
