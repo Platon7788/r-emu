@@ -1014,18 +1014,11 @@ pub(crate) fn census_under(
         .flat_map(|d| std::iter::once(d.start).chain(d.vptr_at.iter().copied()))
         .collect();
     let (global_set, globals_short) = pointers_in(&mem, &data_spans, &starts);
-    if globals_short.total {
+    if globals_short {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,
             "global words",
-            format!("the reach test read {MAX_GLOBAL_WORDS} words of the modules' data: an object a global past them points to is not said to be reached from one"),
-        ));
-    }
-    if globals_short.per_range {
-        refusals.push(refused(
-            CENSUS_ANALYSIS_CAPPED,
-            "global words of one section",
-            format!("the reach test read {MAX_STACK_WORDS} positions of one writable section and stopped there: an object a global past them points to is not said to be reached from one"),
+            format!("the reach test read {MAX_GLOBAL_WORDS} words of the modules' data, over every writable section together: an object a global past them points to is not said to be reached from one"),
         ));
     }
     let stack_set: BTreeSet<u64> = stacks
@@ -2755,54 +2748,56 @@ fn tail_nonzero(mem: &Mem<'_>, start: u64, width: u8) -> Option<bool> {
 }
 
 /// The values in `starts` that a word of `ranges` holds, read at every
-/// fourth byte as a 64-bit and a 32-bit word, up to [`MAX_STACK_WORDS`]
-/// positions a range, over the captured bytes only; and which ceiling
-/// stopped the reading short, each of which the caller says by name
-/// ([`PointersShort`]).
+/// fourth byte as a 64-bit and a 32-bit word, over the captured bytes only;
+/// and whether [`MAX_GLOBAL_WORDS`] stopped the reading short, which the
+/// caller says by name.
+///
+/// **One budget, over every section, and no per-section share.** There was a
+/// share of [`MAX_STACK_WORDS`] positions a section, and it was the review's
+/// A4 finding (it truncated a section in silence — only the census-wide
+/// ceiling spoke) and A5's cap defeat in this file (it reset once per section,
+/// and the sections come from the modules' own section headers, so
+/// `sections × 2^18` iterations were reachable). Saying it instead turned out
+/// worse than removing it: a real `.data` longer than 1 MiB reached it on
+/// **every** corpus cell, and the `PE0194` that said so would have stood in
+/// the comparator as "the census refused its analysis" — disabling two of its
+/// violation checks on every dump, which is the shape of defect this project
+/// keeps finding in its own instruments. The total is the bound; a section
+/// that eats it is said, and nothing is cut without a word.
 fn pointers_in(
     mem: &Mem<'_>,
     ranges: &[(u64, u64)],
     starts: &HashSet<u64>,
-) -> (HashSet<u64>, PointersShort) {
-    pointers_in_under(mem, ranges, starts, MAX_GLOBAL_WORDS, MAX_STACK_WORDS)
+) -> (HashSet<u64>, bool) {
+    pointers_in_under(mem, ranges, starts, MAX_GLOBAL_WORDS)
 }
 
-/// [`pointers_in`] with its two ceilings given, so a test can reach them.
+/// [`pointers_in`] with its ceiling given, so a test can reach it.
 fn pointers_in_under(
     mem: &Mem<'_>,
     ranges: &[(u64, u64)],
     starts: &HashSet<u64>,
     budget: u64,
-    per_range: u64,
-) -> (HashSet<u64>, PointersShort) {
+) -> (HashSet<u64>, bool) {
     let mut out = HashSet::new();
-    let mut short = PointersShort::default();
     let mut left = budget;
     for &(start, end) in ranges {
         let mut at = start;
-        let mut positions = per_range;
         while at.checked_add(8).is_some_and(|next| next <= end) {
-            if positions == 0 {
-                short.per_range = true;
-                break;
-            }
             let Some((held, _)) = mem.range_from(at) else {
                 break;
             };
             if held > at {
                 // Past what the dump does not hold, on the stride. The words
                 // that are not there cost nothing, but **the hop costs one**
-                // of the census-wide budget: the per-section cap below is a
-                // share, not a ceiling, and the sections come from the
-                // modules' own section headers, so `sections × hops` was
-                // free work a dump could ask for without limit (the security
-                // review's cap-defeat class, A5).
+                // of the budget: a hop clears a whole gap, and charging it is
+                // what keeps `sections × captured ranges` hops from being free
+                // work a dump can ask for without limit (the security review's
+                // cap-defeat class, A5).
                 if left == 0 {
-                    short.total = true;
-                    return (out, short);
+                    return (out, true);
                 }
                 left -= 1;
-                positions -= 1;
                 let skip = (held - at).div_ceil(4);
                 let Some(next) = skip.checked_mul(4).and_then(|n| at.checked_add(n)) else {
                     break;
@@ -2811,8 +2806,7 @@ fn pointers_in_under(
                 continue;
             }
             if left == 0 {
-                short.total = true;
-                return (out, short);
+                return (out, true);
             }
             left -= 1;
             for width in [8, 4] {
@@ -2823,23 +2817,9 @@ fn pointers_in_under(
                 }
             }
             at += 4;
-            positions -= 1;
         }
     }
-    (out, short)
-}
-
-/// Which ceiling stopped [`pointers_in`]: the census's whole budget for the
-/// modules' data ([`MAX_GLOBAL_WORDS`], a total), or one section's share of
-/// it ([`MAX_STACK_WORDS`] positions). Each is said by its own refusal;
-/// before task K2 stage GREEN part 2 the per-section one was silent, and
-/// before A5 of the same round it was the only bound on a section whose
-/// words the dump does not hold — a ceiling that reset once per section,
-/// with the sections coming from the modules' own section headers.
-#[derive(Default)]
-struct PointersShort {
-    total: bool,
-    per_range: bool,
+    (out, false)
 }
 
 /// The word at the start of `bytes`, 8 bytes wide for width 8 and 4 for

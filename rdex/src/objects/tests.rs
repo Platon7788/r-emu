@@ -1943,13 +1943,10 @@ fn a_gap_hop_spends_the_budget_in_the_reach_test_and_on_the_stacks() {
     let mem = Mem { regions: &regions };
     let starts = HashSet::new();
 
-    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 5, u64::MAX);
-    assert!(
-        short.total,
-        "three reads and two hops spend a budget of five"
-    );
-    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 64, u64::MAX);
-    assert!(!short.total && !short.per_range, "a budget that covers it");
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 5);
+    assert!(short, "three reads and two hops spend a budget of five");
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 64);
+    assert!(!short, "a budget that covers it");
 
     // The same on a stack: a hop costs one word of the stack budget, so a
     // sparse stack is still read and `threads × captured ranges` hops are not
@@ -1963,28 +1960,28 @@ fn a_gap_hop_spends_the_budget_in_the_reach_test_and_on_the_stacks() {
     assert_eq!(stacks[0].words.len(), 4);
 }
 
-/// The reach test's per-section ceiling is said by name, and only when it
-/// truncated a section (before task K2 stage GREEN part 2 it truncated every
-/// section in silence; only the census-wide ceiling spoke).
+/// The reach test has one ceiling over every section, and it is said. The
+/// per-section share it had instead (the review's A4 finding and A5's cap
+/// defeat here) is gone: it was reached by a real `.data` on every corpus
+/// cell, so saying it would have put a `PE0194` on every dump and stood in
+/// the comparator as "the census refused its analysis".
 #[test]
-fn the_reach_tests_per_section_ceiling_is_named() {
+fn the_reach_tests_one_ceiling_is_said_and_there_is_no_per_section_share() {
     let base = 0x5000_0000u64;
-    let whole = (MAX_STACK_WORDS * 4) as usize;
-    let bytes = vec![0u8; whole + 0x40];
+    let bytes = vec![0u8; 0x1000];
     let regions = [(base, bytes.as_slice())];
     let mem = Mem { regions: &regions };
     let starts = HashSet::from([base]);
-    let say = |end: u64| pointers_in(&mem, &[(base, end)], &starts).1;
-    let short = say(base + bytes.len() as u64);
-    assert!(short.per_range, "a section longer than the ceiling");
-    assert!(!short.total);
-    let short = say(base + whole as u64);
-    assert!(
-        !short.per_range && !short.total,
-        "a section the ceiling reaches exactly is not truncated"
-    );
-    let short = say(base + 0x40);
-    assert!(!short.per_range && !short.total);
+    // A section longer than the old per-section share, with the whole budget:
+    // read, and nothing said.
+    let long = (MAX_STACK_WORDS * 4) + 0x40;
+    let (_, short) = pointers_in(&mem, &[(base, base + long)], &starts);
+    assert!(!short, "one section does not reach a ceiling of its own");
+    // The one ceiling, reached: said.
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x1000)], &starts, 4);
+    assert!(short, "the census-wide budget, spent");
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x1000)], &starts, 1 << 20);
+    assert!(!short);
 }
 
 /// The pool test reads only the words the dump holds between a block's
