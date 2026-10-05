@@ -1911,6 +1911,10 @@ pub fn recover_types_from_memory_with(
             let recovered = scan::recover(&module, symbols, options, Some(memory), &checkpoint);
             if checkpoint.was_cancelled() {
                 module.bury(&checkpoint);
+            } else {
+                // The copies this read made are freed on the reaper, not
+                // between two asks of the probe (task K2 stage GREEN part 2).
+                module.release(&checkpoint);
             }
             recovered
         });

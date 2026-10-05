@@ -973,6 +973,7 @@ pub(crate) fn census_under(
             drafts.push(draft);
         }
     }
+    checkpoint.check()?;
     let mut strong_tail: HashMap<(u8, u64), bool> = HashMap::new();
     for d in &drafts {
         if d.head_vas.len() >= 2 || d.place == Place::Stack || d.place == Place::Global {
@@ -983,13 +984,15 @@ pub(crate) fn census_under(
             *e = *e || nonzero;
         }
     }
-    if tag_containers(&mut drafts, &mem) {
+    checkpoint.check()?;
+    if tag_containers(&mut drafts, &mem, checkpoint)? {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,
             "pool headers",
             format!("the pool test read {MAX_HEADER_WORDS} header words: the objects in the blocks past it are not reported"),
         ));
     }
+    checkpoint.check()?;
     let stack_starts: Vec<u64> = {
         let mut v: Vec<u64> = drafts
             .iter()
@@ -1013,7 +1016,8 @@ pub(crate) fn census_under(
         .iter()
         .flat_map(|d| std::iter::once(d.start).chain(d.vptr_at.iter().copied()))
         .collect();
-    let (global_set, globals_short) = pointers_in(&mem, &data_spans, &starts);
+    checkpoint.check()?;
+    let (global_set, globals_short) = pointers_in(&mem, &data_spans, &starts, checkpoint)?;
     if globals_short {
         refusals.push(refused(
             CENSUS_ANALYSIS_CAPPED,
@@ -1021,6 +1025,7 @@ pub(crate) fn census_under(
             format!("the reach test read {MAX_GLOBAL_WORDS} words of the modules' data, over every writable section together: an object a global past them points to is not said to be reached from one"),
         ));
     }
+    checkpoint.check()?;
     let stack_set: BTreeSet<u64> = stacks
         .iter()
         .filter(|s| s.bounded)
@@ -1038,6 +1043,7 @@ pub(crate) fn census_under(
         .iter()
         .flat_map(|d| d.head_vas.iter().copied())
         .collect();
+    checkpoint.check()?;
     let life = Lifecycle::new(
         prepared,
         &stacks,
@@ -2379,7 +2385,11 @@ fn locate(
 ///   byte buffer): every object in it is `embedded` and held to the
 ///   candidate tier. A copied image is byte for byte a legal member, and
 ///   nothing in memory tells them apart.
-fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
+fn tag_containers(
+    drafts: &mut [Draft],
+    mem: &Mem<'_>,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+) -> Result<bool, crate::cancel::Cancelled> {
     let mut header_words = MAX_HEADER_WORDS;
     let mut capped = false;
     let mut by_user: BTreeMap<(u8, u64), Vec<usize>> = BTreeMap::new();
@@ -2396,7 +2406,11 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
         d.legal = false;
         d.proofs.push(ObjectProof::Embedded);
     };
+    let mut stride = checkpoint.stride(256);
     for (&(width, user), indexes) in &by_user {
+        if stride.tick() {
+            return Err(crate::cancel::Cancelled);
+        }
         let size = drafts[indexes[0]].user_size;
         if indexes.iter().any(|&i| drafts[i].start == user) {
             for &i in indexes {
@@ -2471,7 +2485,7 @@ fn tag_containers(drafts: &mut [Draft], mem: &Mem<'_>) -> bool {
             drafts[i].capped = true;
         }
     }
-    capped
+    Ok(capped)
 }
 
 /// The element size of the `new[]` array whose count cookie is the word at
@@ -2768,8 +2782,9 @@ fn pointers_in(
     mem: &Mem<'_>,
     ranges: &[(u64, u64)],
     starts: &HashSet<u64>,
-) -> (HashSet<u64>, bool) {
-    pointers_in_under(mem, ranges, starts, MAX_GLOBAL_WORDS)
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+) -> Result<(HashSet<u64>, bool), crate::cancel::Cancelled> {
+    pointers_in_under(mem, ranges, starts, MAX_GLOBAL_WORDS, checkpoint)
 }
 
 /// [`pointers_in`] with its ceiling given, so a test can reach it.
@@ -2778,12 +2793,20 @@ fn pointers_in_under(
     ranges: &[(u64, u64)],
     starts: &HashSet<u64>,
     budget: u64,
-) -> (HashSet<u64>, bool) {
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+) -> Result<(HashSet<u64>, bool), crate::cancel::Cancelled> {
     let mut out = HashSet::new();
     let mut left = budget;
+    // The modules' data is tens of megabytes on a real process, and this read
+    // never asked the probe: 85 ms of one stretch on the latency fixture (task
+    // K2 stage GREEN part 2).
+    let mut stride = checkpoint.stride(4096);
     for &(start, end) in ranges {
         let mut at = start;
         while at.checked_add(8).is_some_and(|next| next <= end) {
+            if stride.tick() {
+                return Err(crate::cancel::Cancelled);
+            }
             let Some((held, _)) = mem.range_from(at) else {
                 break;
             };
@@ -2795,7 +2818,7 @@ fn pointers_in_under(
                 // work a dump can ask for without limit (the security review's
                 // cap-defeat class, A5).
                 if left == 0 {
-                    return (out, true);
+                    return Ok((out, true));
                 }
                 left -= 1;
                 let skip = (held - at).div_ceil(4);
@@ -2806,7 +2829,7 @@ fn pointers_in_under(
                 continue;
             }
             if left == 0 {
-                return (out, true);
+                return Ok((out, true));
             }
             left -= 1;
             for width in [8, 4] {
@@ -2819,7 +2842,7 @@ fn pointers_in_under(
             at += 4;
         }
     }
-    (out, false)
+    Ok((out, false))
 }
 
 /// The word at the start of `bytes`, 8 bytes wide for width 8 and 4 for

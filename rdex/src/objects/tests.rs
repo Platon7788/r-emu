@@ -7,6 +7,11 @@ use crate::dump_heap::{
     LayoutFamily,
 };
 
+/// A checkpoint with no probe, for the helpers that take one.
+fn never() -> crate::cancel::Checkpoint<'static> {
+    crate::cancel::Checkpoint::never()
+}
+
 fn head(va: u64, class_key: u64, offset: i64, tables: u16) -> VftableHead {
     VftableHead {
         head: va,
@@ -1943,9 +1948,10 @@ fn a_gap_hop_spends_the_budget_in_the_reach_test_and_on_the_stacks() {
     let mem = Mem { regions: &regions };
     let starts = HashSet::new();
 
-    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 5);
+    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 5, &never()).unwrap();
     assert!(short, "three reads and two hops spend a budget of five");
-    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 64);
+    let (_, short) =
+        pointers_in_under(&mem, &[(base, base + 0x80)], &starts, 64, &never()).unwrap();
     assert!(!short, "a budget that covers it");
 
     // The same on a stack: a hop costs one word of the stack budget, so a
@@ -1975,12 +1981,14 @@ fn the_reach_tests_one_ceiling_is_said_and_there_is_no_per_section_share() {
     // A section longer than the old per-section share, with the whole budget:
     // read, and nothing said.
     let long = (MAX_STACK_WORDS * 4) + 0x40;
-    let (_, short) = pointers_in(&mem, &[(base, base + long)], &starts);
+    let (_, short) = pointers_in(&mem, &[(base, base + long)], &starts, &never()).unwrap();
     assert!(!short, "one section does not reach a ceiling of its own");
     // The one ceiling, reached: said.
-    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x1000)], &starts, 4);
+    let (_, short) =
+        pointers_in_under(&mem, &[(base, base + 0x1000)], &starts, 4, &never()).unwrap();
     assert!(short, "the census-wide budget, spent");
-    let (_, short) = pointers_in_under(&mem, &[(base, base + 0x1000)], &starts, 1 << 20);
+    let (_, short) =
+        pointers_in_under(&mem, &[(base, base + 0x1000)], &starts, 1 << 20, &never()).unwrap();
     assert!(!short);
 }
 
