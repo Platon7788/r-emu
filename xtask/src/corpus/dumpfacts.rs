@@ -96,7 +96,7 @@ pub(crate) struct CensusFacts {
     /// input ("a vptr at a busy block's start" alone).
     pub words: Vec<(u8, u64, u64)>,
     /// `(code, subject)` of every part of the dump the census refused
-    /// (`PE0190`..`PE0194`): what it could not look at, by name.
+    /// (`PE0190`..`PE0196`): what it could not look at, by name.
     pub refusals: Vec<(String, String)>,
 }
 

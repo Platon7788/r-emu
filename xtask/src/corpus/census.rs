@@ -308,7 +308,7 @@ impl CensusReport {
     ///   no stack, no analysis and no module's code (`PE0191`, `PE0194`,
     ///   `PE0195`);
     /// - none of the compared truth objects found, unless a census refusal
-    ///   (`PE0190`..`PE0194`) says why;
+    ///   (`PE0190`..`PE0194`; `PE0195` and `PE0196` do not) says why;
     /// - in a full-memory dump (`full_memory`), a `PE0190` naming the
     ///   witness's own executable.
     ///

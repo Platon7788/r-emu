@@ -10,11 +10,26 @@
 //!   or a writable section the dump lacks holds no object here.
 //! - **Threads**: each world of each thread, its stack from its proven TEB
 //!   ([`crate::teb_worlds`]), its stack pointer and registers from
-//!   [`MinidumpLoader::thread_context_of_width`]: the dump's own record for
-//!   the presented world, the WOW64 CPU area (or a compatibility-mode
-//!   frame) for the 32-bit world of a 64-bit writer's WOW64 thread. When
-//!   that refuses, the world is unbounded and its refusal's sentence, led by
-//!   its code, is the census's `PE0191` message.
+//!   [`MinidumpLoader::thread_context_of_width`] — every thread's context at
+//!   one width asked for in one pass
+//!   ([`MinidumpLoader::contexts_of_width`](crate::MinidumpLoader)), so the
+//!   dump's thread list is parsed once and not once per thread: the dump's own
+//!   record for the presented world, the WOW64 CPU area (or a
+//!   compatibility-mode frame) for the 32-bit world of a 64-bit writer's WOW64
+//!   thread. When that refuses, the world is unbounded and its refusal's
+//!   sentence, led by its code, is the census's `PE0191` message. A world the
+//!   dump holds no vftable of is passed over whole; any other world that is
+//!   dropped is a `PE0191` saying why ([`thread_roots`], [`world_stack`]).
+//! - **How much**: the modules are ranked by the evidence the dump itself
+//!   holds that types are there and analysed in that order, up to
+//!   [`MAX_CENSUS_MODULES`](crate::limits::MAX_CENSUS_MODULES) modules and
+//!   [`MAX_CENSUS_IMAGE_BYTES`](crate::limits::MAX_CENSUS_IMAGE_BYTES) bytes
+//!   of mapped image ([`analysis_order`]). The per-module work is bounded per
+//!   module, so without a ceiling across modules the total was
+//!   `records × per-module ceiling` with the record count taken from the dump.
+//!   A module the ceiling cuts is named (`PE0194`) and its address range joins
+//!   [`Prepared::unread_code`](super::Prepared::unread_code), so a frame in
+//!   its code decides nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 

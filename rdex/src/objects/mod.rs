@@ -106,11 +106,11 @@
 //!
 //! An executable section the dump and the module files do not supply whole is
 //! read up to the page that is missing and named (`PE0195`,
-//! [`Prepared::unread_code`]). The stores past that page are not known, so a
-//! thread frame whose return address lies in that section decides nothing and
-//! every object it would have judged is `object.lifecycle.unknown`: a
-//! constructor on an uncaptured page no longer reads as "this frame stores
-//! nothing".
+//! [`Prepared::unread_code`]); so is a module the preparation ceiling cut
+//! (`PE0194`, [`census_of_dump`]). The stores in those ranges are not known, so
+//! a thread frame whose return address lies in one decides nothing and every
+//! object it would have judged is `object.lifecycle.unknown`: a constructor on
+//! an uncaptured page no longer reads as "this frame stores nothing".
 //!
 //! Two rules cannot tell a copy of a vptr from an instance, and each withholds
 //! the object rather than guessing: a captured, all-zero tail where a real
@@ -329,12 +329,14 @@ pub struct Prepared {
     /// The vftables' first slots (past `jmp` thunks) proven to have the
     /// deleting destructor's shape, ascending: the walk's only seeds.
     pub deleting: Vec<u64>,
-    /// The executable sections whose bytes neither the dump nor the
-    /// module's file supplies whole, `(first, one past the last)`, ascending:
-    /// each a `PE0195` in [`refusals`](Self::refusals). The stores in them
-    /// are not known, so a thread frame whose return address lies in one
-    /// decides nothing and every object it would have judged is
-    /// `object.lifecycle.unknown` (task K2 stage GREEN part 2).
+    /// Code the census never read, `(first, one past the last)`, ascending:
+    /// an executable section whose bytes neither the dump nor the module's
+    /// file supplies whole (each a `PE0195` in [`refusals`](Self::refusals)),
+    /// and — from [`census_of_dump`] — the whole address range of a module
+    /// the census's preparation ceiling cut (a `PE0194` naming it). The
+    /// stores in these ranges are not known, so a thread frame whose return
+    /// address lies in one decides nothing and every object it would have
+    /// judged is `object.lifecycle.unknown` (task K2 stage GREEN part 2).
     pub unread_code: Vec<(u64, u64)>,
     /// What preparation could not finish: each a `PE0194` naming the
     /// ceiling it reached. While one is here the stores or the destructors
