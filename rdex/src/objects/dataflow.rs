@@ -11,17 +11,39 @@
 //! A value is tracked in a register (by its full register) or in a stack
 //! slot (by its offset from the stack pointer at the entry, through `rsp`
 //! or a frame pointer set by `mov rbp, rsp`). The values are the incoming
-//! `this` (x64 `rcx`, x86 `ecx`) plus a constant, the flags argument (x64
-//! `rdx`, x86 the first stack argument `[esp+4]`), its low bit (`and r, 1`)
-//! and a vftable head (x64 `lea r, [rip+head]`, x86 `mov r, head`). A plain
-//! copy (`mov`, `push`/`pop`, a spill and its reload) carries a value; any
-//! other write to a location forgets it; a call forgets the registers the
-//! callee may change (and, on x86, the stack pointer, which a callee that
-//! pops its arguments moves).
+//! `this` (x64 `rcx`, x86 `ecx`) plus a constant `k`, the flags argument
+//! (x64 `rdx`, x86 the first stack argument `[esp+4]`), its low bit
+//! (`and r, 1`) and a vftable head (x64 `lea r, [rip+head]`, x86
+//! `mov r, head`). A plain copy (`mov`, `push`/`pop`, a spill and its reload)
+//! carries a value; any other write to a location forgets it; a call forgets
+//! the registers the callee may change (and, on x86, the stack pointer, which
+//! a callee that pops its arguments moves).
+//!
+//! **A store of a head counts as a store of that object's vptr only at the
+//! head's own offset** (task K2 fix round G3, the re-review's C1 amplifier):
+//! `mov [this+k+disp], head` writes the vptr of the object `this` points at
+//! only when `k + disp` is the head's `COL.offset`; a store at another offset
+//! (an inlined member's or an inlined base's constructor) or through `this`
+//! plus an index is a store **through** `this` that may be the vptr — kept in
+//! the may-set, never in the must-set.
+//!
+//! **The stack slots are forgotten where they may be aliased** (fix round
+//! G3, M2): a write overlapping a slot forgets it, whatever its width; once a
+//! stack address is taken (`lea r, [rsp+…]`, `mov r, rsp`), a call or a
+//! write through a pointer the flow cannot place forgets every slot; a call
+//! forgets the x64 outgoing home area (the callee may write it); a write
+//! relative to a stack pointer the flow lost forgets every slot; and an x86
+//! callee that moves the stack pointer other than by its `ret` (`__chkstk`'s
+//! `xchg esp, eax`) leaves it unknown.
 //!
 //! The instructions are visited in address order. A branch carries its
 //! state to its target, and where paths meet only what they agree on is
-//! kept; code reached only by a backward branch starts knowing nothing.
+//! kept (the must-set), or what either holds (the may-set); code reached only
+//! by a backward branch starts knowing nothing and is **marked so** (fix
+//! round G3, C2): a call reached that way is not "stores nothing before", it
+//! is "not known". So is a call the flow never reaches (a `switch` case
+//! behind `jmp [table]`), and every call of a flow cut short or leaving
+//! through an indirect jump that is not a tail call ([`FnFacts::open`]).
 //! What this cannot follow it does not claim: an unproven store is no
 //! store through `this`, and an unproven test is no deleting destructor.
 //!
@@ -33,12 +55,18 @@
 //!   `mov [rsp+10h], edx` reloaded after `sub rsp, 28h` as `[rsp+38h]`, then
 //!   `and eax, 1; test eax, eax`; x86 `/O1` `/O2` `test byte ptr [esp+4], 1`
 //!   or `mov edi, [ebp+8]; and edi, 1` … `test edi, edi`; x86 `/Od`
-//!   `mov eax, [ebp+8]; and eax, 1; je`.
+//!   `mov eax, [ebp+8]; and eax, 1; je`. A high byte register (`test dh, 1`)
+//!   is bit 8, never the flag (fix round G3, M3), and the test and its guard
+//!   belong to the path they are on, not to whatever is visited next.
 //! - Stores through `this`: x64 `lea rax, [head]; mov [rcx], rax` (or
 //!   through `rbx` after `mov rbx, rcx`); x64 `/Od` the spill
 //!   `mov [rsp+8], rcx` reloaded as `[rsp+30h]`; x86 `mov dword ptr
 //!   [esi], head` after `mov esi, ecx`, and `/Od` `mov [ebp-4], ecx`
 //!   reloaded.
+//! - A switch (fix round G3, the witness's `Switch10`): x64 `/O2` and `/Od`
+//!   `jmp rcx` / `jmp rax` after a table load, x86 every level
+//!   `jmp dword ptr [eax*4+table]`; x64 `/O1` makes a tree of compares even
+//!   at twenty-four dense cases, so there the call is in the flow.
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
@@ -55,19 +83,62 @@ use crate::limits::MAX_TRACKED_SLOTS;
 /// argument's load, the pointer's, and the call to `operator delete`.
 const GUARD_WINDOW: usize = 12;
 
+/// The x64 outgoing home area: the four register slots a callee may write
+/// just above its return address.
+const HOME_AREA: i64 = 32;
+
+/// What one call instruction of a function sees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CallFacts {
+    /// The call instruction.
+    pub(crate) at: u64,
+    /// The state at the call comes from the entry along decoded paths only:
+    /// `false` for a call reached only by a backward branch or after an
+    /// undecodable byte, where nothing below is known.
+    pub(crate) known: bool,
+    /// The heads stored through `this`, at their own offset, on every path
+    /// to the call, ascending: an object a frame parked at that call works
+    /// on already holds one of them (a constructor parked in its base's
+    /// constructor has not yet stored its own head).
+    pub(crate) must: Vec<u64>,
+    /// The heads stored on some path to the call, ascending: through `this`
+    /// at any offset, or through any other pointer that is not the stack (an
+    /// inlined `new` stores through the pointer `operator new` returned). A
+    /// head not here was stored by no recognised store of this function
+    /// before the call.
+    pub(crate) may: Vec<u64>,
+    /// The callee-saved registers (by their index in the context's
+    /// general-register order: `rax rcx rdx rbx rsp rbp rsi rdi r8..r15`)
+    /// that hold `this + k` at the call, with `k`.
+    pub(crate) this_regs: Vec<(u8, i64)>,
+}
+
 /// What [`facts_of`] reads from one function.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FnFacts {
-    /// The heads it stores through its incoming `this`, ascending.
+    /// The heads it stores through its incoming `this` at their own offset,
+    /// ascending.
     pub(crate) this_heads: Vec<u64>,
-    /// Each call instruction the flow reaches, ascending, with the heads
-    /// stored through `this` on every path to it: an object a frame parked
-    /// at that call works on already holds one of them (a constructor
-    /// parked in its base's constructor has not yet stored its own head).
-    pub(crate) before_call: Vec<(u64, Vec<u64>)>,
+    /// Each call instruction the flow reaches, ascending.
+    pub(crate) calls: Vec<CallFacts>,
     /// It tests its flags argument's low bit, and a call follows the
     /// branch on it: the deleting destructor's shape.
     pub(crate) deleting: bool,
+    /// The flow was cut short ([`Flow::truncated`](super::prepare::Flow)) or
+    /// leaves through an indirect jump that is not a tail call (a register,
+    /// or a table indexed by one): code the flow does not see may join any
+    /// path, so no call's sets are a proof.
+    pub(crate) open: bool,
+}
+
+impl FnFacts {
+    /// What the call at `at` sees, when the flow reaches it.
+    pub(crate) fn call(&self, at: u64) -> Option<&CallFacts> {
+        self.calls
+            .binary_search_by_key(&at, |c| c.at)
+            .ok()
+            .map(|i| &self.calls[i])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,20 +162,34 @@ struct State {
     /// The frame pointer's (`rbp`/`ebp`), when it was set from the stack
     /// pointer.
     bp: Option<i64>,
-    /// The heads stored through `this` on every path here, ascending.
+    /// The heads stored through `this` at their own offset on every path
+    /// here, ascending.
     stored: Vec<u64>,
+    /// The heads stored through any pointer but the stack on some path
+    /// here, ascending.
+    may: Vec<u64>,
+    /// Every path here was followed from the entry.
+    known: bool,
+    /// The last instruction that set the flags on this path tested the
+    /// flags argument's low bit.
+    tested: bool,
+    /// The flow index of the conditional branch on that test, on this path.
+    guard: Option<usize>,
+    /// A stack address was taken on some path here: a callee or a store
+    /// through an unplaced pointer may write any slot.
+    escaped: bool,
 }
 
 impl State {
     fn entry(width: u8) -> Self {
         let mut s = Self::unknown();
+        s.known = true;
         s.sp = Some(0);
+        // `full_register` names the 64-bit register in 32-bit code too.
+        s.regs.push((Register::RCX, Val::This(0)));
         if width == 8 {
-            s.regs.push((Register::RCX, Val::This(0)));
             s.regs.push((Register::RDX, Val::Flags));
         } else {
-            // `full_register` names the 64-bit register in 32-bit code too.
-            s.regs.push((Register::RCX, Val::This(0)));
             s.slots.push((4, Val::Flags));
         }
         s
@@ -117,6 +202,11 @@ impl State {
             sp: None,
             bp: None,
             stored: Vec::new(),
+            may: Vec::new(),
+            known: false,
+            tested: false,
+            guard: None,
+            escaped: false,
         }
     }
 
@@ -140,8 +230,13 @@ impl State {
         self.slots.iter().find(|(k, _)| *k == at).map(|&(_, v)| v)
     }
 
-    fn set_slot(&mut self, at: i64, v: Option<Val>) {
-        self.slots.retain(|(k, _)| *k != at);
+    /// `size` bytes written at `at`: every slot the write overlaps is
+    /// forgotten (a slot is taken as a pointer wide, `width`), then `v`
+    /// is kept at `at`.
+    fn set_slot(&mut self, at: i64, size: i64, width: i64, v: Option<Val>) {
+        let size = size.max(1);
+        self.slots
+            .retain(|&(k, _)| !(k < at.wrapping_add(size) && at < k.wrapping_add(width)));
         if let Some(v) = v {
             if self.slots.len() >= MAX_TRACKED_SLOTS {
                 self.slots.remove(0);
@@ -150,8 +245,12 @@ impl State {
         }
     }
 
-    /// What both paths agree on.
+    /// What both paths agree on (the must-set), and what either may hold
+    /// (the may-set).
     fn meet(&self, other: &Self) -> Self {
+        let mut may: Vec<u64> = self.may.iter().chain(&other.may).copied().collect();
+        may.sort_unstable();
+        may.dedup();
         Self {
             regs: self
                 .regs
@@ -173,6 +272,15 @@ impl State {
                 .filter(|h| other.stored.contains(h))
                 .copied()
                 .collect(),
+            may,
+            known: self.known && other.known,
+            tested: self.tested && other.tested,
+            guard: if self.guard == other.guard {
+                self.guard
+            } else {
+                None
+            },
+            escaped: self.escaped || other.escaped,
         }
     }
 }
@@ -183,6 +291,12 @@ fn is_sp(r: Register) -> bool {
 
 fn is_bp(r: Register) -> bool {
     r != Register::None && r.full_register() == Register::RBP
+}
+
+/// `ah`, `ch`, `dh`, `bh`: bits 8 to 15 of their register, never its low
+/// bit (fix round G3, M3: `test dh, 1` used to count as the flag's test).
+fn is_high_byte(r: Register) -> bool {
+    matches!(r, Register::AH | Register::CH | Register::DH | Register::BH)
 }
 
 fn is_immediate(kind: OpKind) -> bool {
@@ -197,6 +311,48 @@ fn is_immediate(kind: OpKind) -> bool {
             | OpKind::Immediate8to64
             | OpKind::Immediate32to64
     )
+}
+
+/// The register's index in a thread context's general registers
+/// ([`crate::ThreadContext::gprs`]: `rax rcx rdx rbx rsp rbp rsi rdi r8..r15`).
+pub(crate) fn gpr_index(r: Register) -> Option<u8> {
+    const ORDER: [Register; 16] = [
+        Register::RAX,
+        Register::RCX,
+        Register::RDX,
+        Register::RBX,
+        Register::RSP,
+        Register::RBP,
+        Register::RSI,
+        Register::RDI,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R11,
+        Register::R12,
+        Register::R13,
+        Register::R14,
+        Register::R15,
+    ];
+    if r == Register::None {
+        return None;
+    }
+    let r = r.full_register();
+    ORDER
+        .iter()
+        .position(|&k| k == r)
+        .and_then(|i| u8::try_from(i).ok())
+}
+
+/// The registers a call keeps: the non-volatile ones of the calling
+/// convention (x64: `rbx rbp rsi rdi r12-r15`; x86: `ebx ebp esi edi`).
+fn callee_saved(width: u8, r: Register) -> bool {
+    let r = r.full_register();
+    match r {
+        Register::RBX | Register::RBP | Register::RSI | Register::RDI => true,
+        Register::R12 | Register::R13 | Register::R14 | Register::R15 => width == 8,
+        _ => false,
+    }
 }
 
 /// The registers a call may change: the volatile ones of the calling
@@ -217,6 +373,18 @@ fn volatile(width: u8) -> &'static [Register] {
     }
 }
 
+/// An indirect jump the flow cannot follow and that is not a tail call:
+/// through a register, or through a memory operand indexed by one (a jump
+/// table). `jmp [rip+x]`, `jmp [import]` and `jmp [reg+disp]` (a call
+/// through a vftable) leave the function.
+fn opens_the_flow(insn: &Instruction) -> bool {
+    match insn.op0_kind() {
+        OpKind::Register => true,
+        OpKind::Memory => insn.memory_index() != Register::None,
+        _ => false,
+    }
+}
+
 /// The function at `entry`'s facts, within `budget`: `None` when it ran out.
 pub(crate) fn facts_of(
     entry: u64,
@@ -228,20 +396,22 @@ pub(crate) fn facts_of(
     let flow = flow_from(entry, width, code, prepared, budget)?;
     let bytes = read_up_to(code, entry, FLOW_WINDOW as usize);
     let bitness = if width == 8 { 64 } else { 32 };
-    let is_head = |v: u64| {
+    let head_offset = |v: u64| -> Option<i64> {
         prepared
             .heads
             .binary_search_by_key(&(v, width), |h| (h.head, h.width))
-            .is_ok()
+            .ok()
+            .map(|i| prepared.heads[i].offset)
     };
     let mut walk = Walk {
         width,
         state: Some(State::entry(width)),
         pending: std::collections::BTreeMap::new(),
         expect: Some(entry),
-        tested: false,
-        guard: None,
-        out: FnFacts::default(),
+        out: FnFacts {
+            open: flow.truncated(),
+            ..FnFacts::default()
+        },
         info: InstructionInfoFactory::new(),
         call_pops: None,
     };
@@ -284,7 +454,7 @@ pub(crate) fn facts_of(
                 }
             };
         }
-        walk.step(k, at, &insn, &is_head);
+        walk.step(k, at, &insn, &head_offset);
     }
     let mut out = walk.out;
     out.this_heads.sort_unstable();
@@ -333,7 +503,11 @@ const RET_SCAN: usize = 512;
 /// The bytes the 32-bit function at `target` (past `jmp` thunks) pops on
 /// return: its first `ret`'s immediate, read straight on from its entry.
 /// `Some(None)` when no `ret` is reached before an `int3`, an undecodable
-/// byte or [`RET_SCAN`] instructions; `None` when `budget` ran out.
+/// byte or [`RET_SCAN`] instructions, and when the code before it moves the
+/// stack pointer other than by a `push` or a `pop` (`__chkstk`'s
+/// `xchg esp, eax`, `mov esp, …`: the caller's stack pointer after the call
+/// is then not its own minus the pops; fix round G3, M2); `None` when
+/// `budget` ran out.
 fn ret_pops(target: u64, code: &dyn MemoryTrait, budget: &mut Budget) -> Option<Option<u64>> {
     let entry = behind_import_thunks(target, code);
     let bytes = read_up_to(code, entry, RET_SCAN * 4);
@@ -348,6 +522,29 @@ fn ret_pops(target: u64, code: &dyn MemoryTrait, budget: &mut Budget) -> Option<
         let insn = decoder.decode();
         if insn.is_invalid() {
             break;
+        }
+        // The ways a callee leaves the stack pointer other than where its
+        // `ret` puts it: an exchange with it (`__chkstk`'s `xchg esp, eax`),
+        // a move into it from a register that is not the frame pointer, or a
+        // register added to or subtracted from it. An epilogue's
+        // `mov esp, ebp`, `leave` or `lea esp, [ebp-n]` restores the frame,
+        // and is not one (a test of this round found `mov esp, ebp` in
+        // `~Phase` and lost the deleting destructor's flag after the call).
+        let sp_at = |k: u32| -> bool {
+            insn.op_count() > k && insn.op_kind(k) == OpKind::Register && is_sp(insn.op_register(k))
+        };
+        let reg_at = |k: u32| -> Option<Register> {
+            (insn.op_count() > k && insn.op_kind(k) == OpKind::Register)
+                .then(|| insn.op_register(k))
+        };
+        let writes_sp = match insn.mnemonic() {
+            Mnemonic::Xchg => sp_at(0) || sp_at(1),
+            Mnemonic::Mov => sp_at(0) && reg_at(1).is_some_and(|r| !is_bp(r)),
+            Mnemonic::Add | Mnemonic::Sub => sp_at(0) && reg_at(1).is_some(),
+            _ => false,
+        };
+        if writes_sp {
+            return Some(None);
         }
         match insn.flow_control() {
             FlowControl::Return => {
@@ -375,16 +572,21 @@ struct Walk {
     pending: std::collections::BTreeMap<u64, State>,
     /// Where the last instruction falls through to.
     expect: Option<u64>,
-    /// The last instruction that set the flags tested the flags argument's
-    /// low bit.
-    tested: bool,
-    /// The index of the conditional branch on that test.
-    guard: Option<usize>,
     out: FnFacts,
     info: InstructionInfoFactory,
     /// For the x86 call being visited: the bytes its callee's `ret`
     /// pops, when the call is direct and the callee's return was read.
     call_pops: Option<u64>,
+}
+
+/// Where a memory operand points, relative to `this`.
+enum ThisStore {
+    /// Not through `this`.
+    No,
+    /// At `this + offset`.
+    At(i64),
+    /// Through `this`, at an offset the flow cannot say (an index).
+    Somewhere,
 }
 
 impl Walk {
@@ -412,10 +614,21 @@ impl Walk {
         }
     }
 
-    /// The value a memory operand's address is based on `this`.
-    fn through_this(st: &State, insn: &Instruction) -> bool {
-        matches!(st.reg(insn.memory_base()), Some(Val::This(_)))
-            || matches!(st.reg(insn.memory_index()), Some(Val::This(_)))
+    /// Where a memory operand's address lies relative to `this`.
+    fn through_this(&self, st: &State, insn: &Instruction) -> ThisStore {
+        if insn.is_ip_rel_memory_operand() {
+            return ThisStore::No;
+        }
+        let base = st.reg(insn.memory_base());
+        let index = st.reg(insn.memory_index());
+        match (base, insn.memory_index()) {
+            (Some(Val::This(k)), Register::None) => {
+                ThisStore::At(k.wrapping_add(self.displacement(insn)))
+            }
+            (Some(Val::This(_)), _) => ThisStore::Somewhere,
+            _ if matches!(index, Some(Val::This(_))) => ThisStore::Somewhere,
+            _ => ThisStore::No,
+        }
     }
 
     /// `v` as a register of `size` bytes holds it: `this` and a head only
@@ -428,7 +641,13 @@ impl Walk {
         }
     }
 
-    fn step(&mut self, k: usize, at: u64, insn: &Instruction, is_head: &dyn Fn(u64) -> bool) {
+    fn step(
+        &mut self,
+        k: usize,
+        at: u64,
+        insn: &Instruction,
+        head_offset: &dyn Fn(u64) -> Option<i64>,
+    ) {
         if self.expect != Some(at) {
             self.state = None;
         }
@@ -449,7 +668,7 @@ impl Walk {
 
         // The flags argument's low bit, tested.
         let read0 = match op0 {
-            OpKind::Register => st.reg(insn.op0_register()),
+            OpKind::Register if !is_high_byte(insn.op0_register()) => st.reg(insn.op0_register()),
             OpKind::Memory => self.slot_of(&st, insn).and_then(|s| st.slot(s)),
             _ => None,
         };
@@ -471,23 +690,48 @@ impl Walk {
         };
         let flow = insn.flow_control();
         if flow == FlowControl::ConditionalBranch {
-            if self.tested {
-                self.guard = Some(k);
+            if st.tested {
+                st.guard = Some(k);
             }
         } else if bit_test {
-            self.tested = true;
+            st.tested = true;
         } else if insn.rflags_modified() != 0 {
-            self.tested = false;
+            st.tested = false;
+        }
+        if flow == FlowControl::IndirectBranch && opens_the_flow(insn) {
+            self.out.open = true;
         }
         if matches!(flow, FlowControl::Call | FlowControl::IndirectCall) {
-            if self.guard.is_some_and(|g| k - g <= GUARD_WINDOW) {
+            if st.guard.is_some_and(|g| k - g <= GUARD_WINDOW) {
                 self.out.deleting = true;
             }
-            self.out.before_call.push((at, st.stored.clone()));
+            let mut this_regs: Vec<(u8, i64)> = st
+                .regs
+                .iter()
+                .filter(|(r, _)| callee_saved(self.width, *r))
+                .filter_map(|&(r, v)| match v {
+                    Val::This(k) => gpr_index(r).map(|i| (i, k)),
+                    _ => None,
+                })
+                .collect();
+            this_regs.sort_unstable();
+            self.out.calls.push(CallFacts {
+                at,
+                known: st.known,
+                must: st.stored.clone(),
+                may: st.may.clone(),
+                this_regs,
+            });
         }
 
-        // A head stored through `this`.
-        if m == Mnemonic::Mov && op0 == OpKind::Memory && Self::through_this(&st, insn) {
+        // A head stored through `this`, or through another pointer that is
+        // not the stack (a spill of a loaded head is not a store of it).
+        if m == Mnemonic::Mov
+            && op0 == OpKind::Memory
+            && !is_sp(insn.memory_base())
+            && !(is_bp(insn.memory_base()) && st.bp.is_some())
+        {
+            let place = self.through_this(&st, insn);
             let stored = match op1 {
                 OpKind::Register => match st.reg(insn.op1_register()) {
                     Some(Val::Head(h)) if insn.op1_register().size() == usize::from(self.width) => {
@@ -497,19 +741,26 @@ impl Walk {
                 },
                 kind if is_immediate(kind) && self.width == 4 => {
                     let v = insn.immediate(1) & 0xffff_ffff;
-                    is_head(v).then_some(v)
+                    head_offset(v).is_some().then_some(v)
                 }
                 _ => None,
             };
             if let Some(h) = stored {
-                self.out.this_heads.push(h);
-                if let Err(i) = st.stored.binary_search(&h) {
-                    st.stored.insert(i, h);
+                if let Err(i) = st.may.binary_search(&h) {
+                    st.may.insert(i, h);
+                }
+                if let ThisStore::At(offset) = place
+                    && head_offset(h) == Some(offset)
+                {
+                    self.out.this_heads.push(h);
+                    if let Err(i) = st.stored.binary_search(&h) {
+                        st.stored.insert(i, h);
+                    }
                 }
             }
         }
 
-        self.update(&mut st, insn, m, op0, op1, is_head);
+        self.update(&mut st, insn, m, op0, op1, head_offset);
 
         let next = insn.next_ip();
         match flow {
@@ -547,6 +798,30 @@ impl Walk {
         self.pending.insert(target, merged);
     }
 
+    /// A memory write the flow cannot place among the stack slots: through
+    /// a stack pointer it lost, every slot may be overwritten; through a
+    /// pointer it cannot place at all, every slot may be once a stack
+    /// address has been taken. A write through `this` is to the object, not
+    /// to this frame's slots.
+    fn unplaced_write(&self, st: &mut State, insn: &Instruction) {
+        let explicit = insn.op0_kind() == OpKind::Memory;
+        let base = if explicit {
+            insn.memory_base()
+        } else {
+            Register::None
+        };
+        if explicit && (is_sp(base) || is_bp(base)) {
+            st.slots.clear();
+            return;
+        }
+        if explicit && matches!(st.reg(base), Some(Val::This(_))) {
+            return;
+        }
+        if st.escaped {
+            st.slots.clear();
+        }
+    }
+
     fn update(
         &mut self,
         st: &mut State,
@@ -554,9 +829,10 @@ impl Walk {
         m: Mnemonic,
         op0: OpKind,
         op1: OpKind,
-        is_head: &dyn Fn(u64) -> bool,
+        head_offset: &dyn Fn(u64) -> Option<i64>,
     ) {
         let w = i64::from(self.width);
+        let is_head = |v: u64| head_offset(v).is_some();
         match (m, op0, op1) {
             (Mnemonic::Mov, OpKind::Register, OpKind::Register) => {
                 let (dst, src) = (insn.op0_register(), insn.op1_register());
@@ -566,6 +842,11 @@ impl Walk {
                     st.bp = st.sp;
                     st.set_reg(dst, None);
                 } else {
+                    // A copy of the stack pointer, or of a frame pointer set
+                    // from it, is a stack address taken.
+                    if is_sp(src) || (is_bp(src) && st.bp.is_some()) {
+                        st.escaped = true;
+                    }
                     let v = self.fits(st.reg(src), dst.size());
                     if is_sp(dst) {
                         st.sp = None;
@@ -604,18 +885,22 @@ impl Walk {
                         }
                         _ => None,
                     };
-                    st.set_slot(slot, v);
+                    let size = insn.memory_size().size() as i64;
+                    st.set_slot(slot, if size == 0 { w } else { size }, w, v);
+                } else {
+                    self.unplaced_write(st, insn);
                 }
                 return;
             }
             (Mnemonic::Lea, OpKind::Register, OpKind::Memory) => {
                 let dst = insn.op0_register();
                 let disp = self.displacement(insn);
+                let base = insn.memory_base();
                 let v = if insn.is_ip_rel_memory_operand() {
                     let target = insn.ip_rel_memory_address();
                     is_head(target).then_some(Val::Head(target))
                 } else if insn.memory_index() == Register::None {
-                    match st.reg(insn.memory_base()) {
+                    match st.reg(base) {
                         Some(Val::This(k)) => Some(Val::This(k.wrapping_add(disp))),
                         _ => None,
                     }
@@ -623,14 +908,19 @@ impl Walk {
                     None
                 };
                 if is_sp(dst) {
-                    st.sp = if is_bp(insn.memory_base()) && insn.memory_index() == Register::None {
+                    st.sp = if is_bp(base) && insn.memory_index() == Register::None {
                         st.bp.map(|bp| bp.wrapping_add(disp))
-                    } else if is_sp(insn.memory_base()) && insn.memory_index() == Register::None {
+                    } else if is_sp(base) && insn.memory_index() == Register::None {
                         st.sp.map(|sp| sp.wrapping_add(disp))
                     } else {
                         None
                     };
                     return;
+                }
+                if is_sp(base) || (is_bp(base) && st.bp.is_some()) {
+                    // A stack address taken: a callee or a store through it
+                    // may now write any slot.
+                    st.escaped = true;
                 }
                 self.kill_frame_register(st, dst);
                 st.set_reg(dst, self.fits(v, dst.size()));
@@ -667,14 +957,19 @@ impl Walk {
                 let v = match op0 {
                     OpKind::Register => {
                         let src = insn.op0_register();
+                        if is_sp(src) {
+                            st.escaped = true;
+                        }
                         self.fits(st.reg(src), src.size())
                     }
                     OpKind::Memory => self.slot_of(st, insn).and_then(|s| st.slot(s)),
                     _ => None,
                 };
                 st.sp = st.sp.map(|sp| sp - w);
+                // A push through a stack pointer the flow lost writes below
+                // the stack pointer, under every live slot: nothing to forget.
                 if let Some(sp) = st.sp {
-                    st.set_slot(sp, v);
+                    st.set_slot(sp, w, w, v);
                 }
                 return;
             }
@@ -701,6 +996,17 @@ impl Walk {
         ) {
             for &r in volatile(self.width) {
                 st.set_reg(r, None);
+            }
+            if st.escaped {
+                // The callee may write through the stack address it was
+                // handed, anywhere in this frame.
+                st.slots.clear();
+            } else if self.width == 8
+                && let Some(sp) = st.sp
+            {
+                // The callee's home area, just above its return address.
+                st.slots
+                    .retain(|&(k, _)| !(sp <= k && k < sp.wrapping_add(HOME_AREA)));
             }
             if self.width == 4 {
                 // A callee that pops its arguments moves the stack pointer
@@ -743,11 +1049,19 @@ impl Walk {
             }
             st.set_reg(r, None);
         }
-        if memory_written
-            && op0 == OpKind::Memory
-            && let Some(slot) = self.slot_of(st, insn)
-        {
-            st.set_slot(slot, None);
+        if memory_written {
+            match (op0 == OpKind::Memory)
+                .then(|| self.slot_of(st, insn))
+                .flatten()
+            {
+                Some(slot) => {
+                    let size = insn.memory_size().size() as i64;
+                    st.set_slot(slot, if size == 0 { w } else { size }, w, None);
+                }
+                // A string instruction's `[rdi]`, or a write the flow
+                // cannot place.
+                None => self.unplaced_write(st, insn),
+            }
         }
     }
 
@@ -902,5 +1216,188 @@ mod tests {
         let f = facts(&b, 4, &[H32]);
         assert!(f.deleting);
         assert_eq!(f.this_heads, vec![H32]);
+    }
+
+    /// `facts` with each head at its own offset.
+    fn facts_at(bytes: &[u8], width: u8, heads: &[(u64, i64)]) -> FnFacts {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
+        memory.write(TEXT, bytes).unwrap();
+        let mut heads: Vec<VftableHead> = heads
+            .iter()
+            .map(|&(h, offset)| {
+                let mut v = VftableHead::primary(h, width);
+                v.offset = offset;
+                v
+            })
+            .collect();
+        heads.sort_by_key(|h| (h.head, h.width));
+        let prepared = Prepared::from_heads(heads);
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        facts_of(TEXT, width, &memory, &prepared, &mut budget).unwrap()
+    }
+
+    /// Fix round G3, C1's amplifier: a head stored at `this + 16` is the
+    /// vptr of the object `this` points at only when 16 is the head's own
+    /// offset; otherwise it is a store through `this` that may be the
+    /// vptr (the may-set), never one that is (the must-set).
+    #[test]
+    fn a_store_through_this_counts_only_at_the_heads_offset() {
+        let mut b = lea_rip(0, TEXT, HEAD);
+        b.extend([0x48, 0x89, 0x41, 0x10]); // mov [rcx+10h], rax
+        b.extend([0xe8, 0, 0, 0, 0, 0xc3]); // call; ret
+        let call = TEXT + 11;
+        let f = facts_at(&b, 8, &[(HEAD, 0)]);
+        assert!(f.this_heads.is_empty());
+        let c = f.call(call).unwrap();
+        assert!(c.must.is_empty());
+        assert_eq!(c.may, vec![HEAD]);
+        let f = facts_at(&b, 8, &[(HEAD, 0x10)]);
+        assert_eq!(f.this_heads, vec![HEAD]);
+        assert_eq!(f.call(call).unwrap().must, vec![HEAD]);
+    }
+
+    /// Fix round G3, C1: a callee-saved register that holds `this` at a call
+    /// is listed with its context index; a volatile one is not.
+    #[test]
+    fn the_callee_saved_registers_holding_this_are_listed_at_each_call() {
+        // mov rbx, rcx; mov rdx, rcx; call; ret
+        let b = [0x48, 0x89, 0xcb, 0x48, 0x89, 0xca, 0xe8, 0, 0, 0, 0, 0xc3];
+        let f = facts(&b, 8, &[]);
+        let c = f.call(TEXT + 6).unwrap();
+        assert_eq!(c.this_regs, vec![(3, 0)]);
+        assert!(c.known);
+    }
+
+    /// Fix round G3, C2: a call reached only by a backward branch has no
+    /// known state; an indirect jump through a register opens the flow; a
+    /// call through a vftable at the end (`jmp [rdx+8]`) does not.
+    #[test]
+    fn a_back_edge_call_is_unknown_and_a_table_jump_opens_the_flow() {
+        // jmp +5 -> 7; call (2); ret (7)?: 0: jmp +6 -> 8; 2: call; 7: ret;
+        // 8: jmp -> 2
+        let b = [0xeb, 0x06, 0xe8, 0, 0, 0, 0, 0xc3, 0xeb, 0xf8];
+        let f = facts(&b, 8, &[]);
+        assert!(!f.call(TEXT + 2).unwrap().known);
+        assert!(!f.open);
+        // lea rax, [rip+0]; jmp rax
+        let b = [0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xff, 0xe0];
+        assert!(facts(&b, 8, &[]).open);
+        // jmp qword ptr [rdx+8]: a tail call through a vftable.
+        let b = [0xff, 0x62, 0x08];
+        assert!(!facts(&b, 8, &[]).open);
+        // x86: jmp dword ptr [eax*4+table]
+        let b = [0xff, 0x24, 0x85, 0, 0x10, 0x40, 0];
+        assert!(facts(&b, 4, &[]).open);
+    }
+
+    /// Fix round G3, M3: `test dh, 1` tests bit 8 of the flags argument, not
+    /// its low bit; and a test on one path does not guard a call on
+    /// another that the walk visits next in address order.
+    #[test]
+    fn the_flag_test_is_the_low_bit_and_belongs_to_its_path() {
+        // test dh, 1; je +5; call; ret
+        let b = [0xf6, 0xc6, 0x01, 0x74, 0x05, 0xe8, 0, 0, 0, 0, 0xc3];
+        assert!(!facts(&b, 8, &[]).deleting);
+        // 0: cmp ecx, 0; 3: je +4 -> 9; 5: test dl, 1; 8: ret;
+        // 9: je +5; 11: call; 16: ret
+        let b = [
+            0x83, 0xf9, 0x00, 0x74, 0x04, 0xf6, 0xc2, 0x01, 0xc3, 0x74, 0x05, 0xe8, 0, 0, 0, 0,
+            0xc3,
+        ];
+        assert!(!facts(&b, 8, &[]).deleting);
+    }
+
+    /// Fix round G3, M2: a slot is forgotten by a write that overlaps it, by
+    /// a call once a stack address has been taken, and when it lies in the
+    /// callee's home area; a spill above the home area survives a call.
+    #[test]
+    fn a_slot_is_forgotten_where_it_may_be_written() {
+        // mov [rsp+8], rcx; sub rsp, 28h; <mid>; mov rax, [rsp+30h];
+        // lea rcx, [head]; mov [rax], rcx; add rsp, 28h; ret
+        let with = |mid: &[u8]| -> FnFacts {
+            let mut b = vec![0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x83, 0xec, 0x28];
+            b.extend_from_slice(mid);
+            b.extend([0x48, 0x8b, 0x44, 0x24, 0x30]);
+            let at = TEXT + b.len() as u64;
+            b.extend(lea_rip(1, at, HEAD));
+            b.extend([0x48, 0x89, 0x08, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            facts(&b, 8, &[HEAD])
+        };
+        let call = [0xe8, 0, 0, 0, 0];
+        assert_eq!(with(&call).this_heads, vec![HEAD], "above the home area");
+        // lea rdx, [rsp+20h]: a stack address taken, then a call.
+        let mut escaped = vec![0x48, 0x8d, 0x54, 0x24, 0x20];
+        escaped.extend(call);
+        assert!(with(&escaped).this_heads.is_empty(), "escaped");
+        // mov byte ptr [rsp+34h], 0: inside the spilled `this`.
+        assert!(
+            with(&[0xc6, 0x44, 0x24, 0x34, 0x00]).this_heads.is_empty(),
+            "overlapped"
+        );
+        // The spill in the callee's home area: mov [rsp+10h], rcx after the
+        // frame is made, a call, then a reload.
+        let mut b = vec![0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0x4c, 0x24, 0x10];
+        b.extend(call);
+        b.extend([0x48, 0x8b, 0x44, 0x24, 0x10]);
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(1, at, HEAD));
+        b.extend([0x48, 0x89, 0x08, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+        assert!(facts(&b, 8, &[HEAD]).this_heads.is_empty(), "home area");
+    }
+
+    /// Fix round G3, M2: an x86 callee that moves the stack pointer by
+    /// other than its `ret` (`__chkstk`'s `xchg esp, eax`) leaves the
+    /// caller's stack pointer unknown; one that only pops leaves it known.
+    #[test]
+    fn a_callee_that_moves_the_stack_pointer_is_not_believed() {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
+        // xchg esp, eax; ret
+        memory.write(TEXT, &[0x94, 0xc3]).unwrap();
+        // push ecx; pop ecx; ret 8
+        memory
+            .write(TEXT + 0x10, &[0x51, 0x59, 0xc2, 0x08, 0x00])
+            .unwrap();
+        // push ebp; mov ebp, esp; push esi; pop esi; mov esp, ebp; pop ebp;
+        // ret: an epilogue restores the frame, the pops are known.
+        memory
+            .write(
+                TEXT + 0x20,
+                &[0x55, 0x8b, 0xec, 0x56, 0x5e, 0x8b, 0xe5, 0x5d, 0xc3],
+            )
+            .unwrap();
+        // sub esp, eax; ret
+        memory.write(TEXT + 0x30, &[0x2b, 0xe0, 0xc3]).unwrap();
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        assert_eq!(ret_pops(TEXT, &memory, &mut budget), Some(None));
+        assert_eq!(ret_pops(TEXT + 0x10, &memory, &mut budget), Some(Some(8)));
+        assert_eq!(ret_pops(TEXT + 0x20, &memory, &mut budget), Some(Some(0)));
+        assert_eq!(ret_pops(TEXT + 0x30, &memory, &mut budget), Some(None));
+    }
+
+    /// Fix round G3: the x86 `/O1` scalar deleting destructor of the
+    /// witness's `Phase` — `push esi; mov esi, ecx; call ~Phase;
+    /// test byte ptr [esp+8], 1; je; …` — whose `~Phase` ends in the
+    /// epilogue `mov esp, ebp; pop ebp; ret`: still the deleting shape (the
+    /// first draft of the `__chkstk` rule read that epilogue as a moved
+    /// stack pointer and lost the flag).
+    #[test]
+    fn the_x86_deleting_destructor_after_a_framed_destructor() {
+        let mut b = vec![0x56, 0x8b, 0xf1, 0xe8];
+        // call rel32 to TEXT+0x40
+        b.extend(((0x40i32) - 8).to_le_bytes());
+        b.extend([
+            0xf6, 0x44, 0x24, 0x08, 0x01, 0x74, 0x0a, 0x6a, 0x08, 0x56, 0xe8,
+        ]);
+        b.extend(((0x50i32) - 0x17).to_le_bytes());
+        b.extend([0x59, 0x59, 0x8b, 0xc6, 0x5e, 0xc2, 0x04, 0x00]);
+        b.resize(0x40, 0xcc);
+        // ~Phase: push ebp; mov ebp, esp; mov esp, ebp; pop ebp; ret
+        b.extend([0x55, 0x8b, 0xec, 0x8b, 0xe5, 0x5d, 0xc3]);
+        b.resize(0x50, 0xcc);
+        // operator delete: ret
+        b.push(0xc3);
+        assert!(facts(&b, 4, &[]).deleting);
     }
 }

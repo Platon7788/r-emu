@@ -366,9 +366,18 @@ const CODE_BASE: u64 = HEAP_REGION_BASE + 0x1000_0000;
 /// address inside one, holding a pointer to a candidate.
 ///
 /// Before task K2 stage GREEN part 2 this built a `Prepared` with no spans,
-/// no stores and no functions, so the flow (`prepare::flow_from`), the data
-/// flow (`objects::dataflow`) and the destructor walk were never fuzzed: the
-/// census had nothing to analyse and every lifecycle was `None`.
+/// no stores and no functions, so the flow (`prepare::flow_from`) and the data
+/// flow (`objects::dataflow`) were never fuzzed: the census had nothing to
+/// analyse and every lifecycle was `None`.
+///
+/// **What this does not reach** (task K2 fix round G3, M7 — this comment said
+/// the destructor walk was fuzzed, and it is not): the `Prepared` is built
+/// here, so `objects::prepare`'s own passes — the section reader, the store
+/// scan, the deleting-destructor test over every vftable slot and the
+/// destructor walk — never see hostile input from this oracle; a deleting
+/// destructor's data flow is reached only as any function's is, through the
+/// census's frames. Reaching them needs a `TypeInfo`, which only RTTI recovery
+/// from a mapped image builds.
 ///
 /// At most four heads, eight stores, four functions and sixteen stack words,
 /// so the work added is a constant number of passes over the code half of the
@@ -461,9 +470,15 @@ fn census_region(input: &[u8], heaps: &rdex::dump_heap::DumpHeaps) {
     prepared.spans = spans;
     prepared.functions = functions;
     prepared.destructors = destructors;
+    // Every class covered by a destructor walk, so the frames decide (a
+    // class no walk covers is unknown, task K2 fix round G3, C3).
+    let mut seeded: Vec<u64> = destructor_classes.values().flatten().copied().collect();
+    seeded.sort_unstable();
+    seeded.dedup();
     prepared.destructor_classes = destructor_classes;
     prepared.chain_heads = chain_heads;
     prepared.deleting = deleting;
+    prepared.seeded_classes = seeded;
     // The region is also one thread's stack, its pointer named by the first
     // byte, so the stack paths read hostile words too; a second thread's
     // stack is the synthetic one above, which names the code.

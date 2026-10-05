@@ -124,6 +124,20 @@ fn run(
         .extend_from_slice(&analysed.not_analysed);
     prepared.unread_code.sort_unstable();
     prepared.unread_code.dedup();
+    // Every other analysed module's executable sections are frame
+    // boundaries: a return address into a module with no vftable is still
+    // the end of the frame below it (task K2 fix round G3, I4 — before it an
+    // outer frame in such a module read as part of the inner one, and the
+    // inner function counted the outer frame's pointers as its own). Their
+    // functions store no head the census knows, so they decide nothing.
+    checkpoint.check()?;
+    prepared
+        .spans
+        .extend(super::prepare::boundary_spans(&analysed.boundaries, &code));
+    prepared
+        .spans
+        .sort_by_key(|s| (s.start, s.end, s.executable, s.writable));
+    prepared.spans.dedup();
     let prepared = prepared;
     checkpoint.check()?;
     // A world the dump holds no vftable of has nothing to find: its threads
@@ -158,6 +172,12 @@ struct Analysed {
     /// `[base, base + SizeOfImage)` of every module the ceilings cut, so the
     /// census treats their code as never read.
     not_analysed: Vec<(u64, u64)>,
+    /// `(base, SizeOfImage)` of every module analysed and found to hold no
+    /// vftable (or whose types were refused): their executable sections are
+    /// frame boundaries only ([`super::prepare::boundary_spans`]). A later
+    /// module list (`MinidumpLoader::module_set`, task MODSRC) can supply
+    /// these the same way.
+    boundaries: Vec<(u64, u64)>,
 }
 
 /// What the **dump itself** says about a module record, before any file is
@@ -354,6 +374,7 @@ fn module_types(
         ));
     }
     let mut out = Vec::new();
+    let mut boundaries = Vec::new();
     for i in order {
         let Record {
             path, base, size, ..
@@ -369,6 +390,7 @@ fn module_types(
                     path,
                     format!("its types were not recovered, so no object of its classes is reported: {error}"),
                 ));
+                boundaries.push((base, size));
                 continue;
             }
         };
@@ -409,6 +431,7 @@ fn module_types(
                     ),
                 ));
             }
+            boundaries.push((base, size));
             continue;
         }
         let functions = match FunctionMap::of_mapped_memory_with(code, base, Some(&types), &maps) {
@@ -445,6 +468,7 @@ fn module_types(
     Ok(Analysed {
         modules: out,
         not_analysed,
+        boundaries,
     })
 }
 
@@ -485,7 +509,23 @@ fn thread_roots(
     };
     let memory = loader.memory_view();
     let words = MemoryWords(&memory);
-    let listed = loader.listed_tebs();
+    let mut listed = loader.listed_tebs();
+    // A thread ID listed twice cannot be paired with its context: the
+    // contexts are found by ID, so both listings would read one thread's
+    // registers, and finding them asked the loader once per duplicate, each
+    // a parse of the thread list (the re-review's I5). Each such ID is
+    // refused by name, once, and none of its listings is read.
+    let twice = listed_twice(&listed);
+    if !twice.is_empty() && !widths.is_empty() {
+        for &thread_id in &twice {
+            refusals.push(refused(
+                CENSUS_STACK_UNBOUNDED,
+                format!("thread {thread_id} stacks"),
+                "the dump's thread list names this thread ID more than once, so which TEB and which context belong together cannot be said: no world of it is read, an object on its stacks is reported nowhere, and nothing it is constructing or destroying is judged from it".to_string(),
+            ));
+        }
+        listed.retain(|(thread_id, _)| !twice.contains(thread_id));
+    }
     let mut out = Vec::new();
     for width in [presented, presented.other()] {
         let bytes = match width {
@@ -529,6 +569,19 @@ fn thread_roots(
         }
     }
     out
+}
+
+/// The thread IDs `listed` (the dump's thread list, `(id, TEB)`) names more
+/// than once.
+pub(super) fn listed_twice(listed: &[(u32, u64)]) -> BTreeSet<u32> {
+    let mut seen: BTreeMap<u32, usize> = BTreeMap::new();
+    for &(thread_id, _) in listed {
+        *seen.entry(thread_id).or_default() += 1;
+    }
+    seen.into_iter()
+        .filter(|&(_, n)| n > 1)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// What one world of one thread gives the census: `[StackLimit, StackBase)`

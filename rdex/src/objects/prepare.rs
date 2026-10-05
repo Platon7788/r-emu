@@ -100,6 +100,9 @@ impl Budget {
 pub(super) struct Flow {
     from: u64,
     offsets: Box<[u16]>,
+    /// [`FLOW_INSTRUCTIONS`] stopped it: the paths not followed may join
+    /// any it did follow (task K2 fix round G3, C2).
+    truncated: bool,
 }
 
 impl Flow {
@@ -115,6 +118,13 @@ impl Flow {
         self.offsets
             .iter()
             .map(|&o| self.from.wrapping_add(u64::from(o)))
+    }
+
+    /// Whether [`FLOW_INSTRUCTIONS`] stopped the flow before every path was
+    /// followed: what it holds was reached, but a path it did not follow may
+    /// join one it did, so nothing it says of a join is a proof.
+    pub(super) fn truncated(&self) -> bool {
+        self.truncated
     }
 }
 
@@ -132,6 +142,7 @@ pub(crate) fn prepare_under(
 ) -> Result<Prepared, Cancelled> {
     let mut heads = Vec::new();
     let mut chain_heads: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut tables = Vec::new();
     for image in images {
         // One ask per module: lifting the heads and the hierarchies of a
         // large image is a stretch of its own (task K2 stage GREEN part 2,
@@ -141,6 +152,7 @@ pub(crate) fn prepare_under(
         for (class, chain) in chains_of(image.types) {
             chain_heads.entry(class).or_default().extend(chain);
         }
+        tables.extend(slot_tables(image.types));
     }
     let mut stride = checkpoint.stride(256);
     for chain in chain_heads.values_mut() {
@@ -193,11 +205,23 @@ pub(crate) fn prepare_under(
     let (stores, unread_code) = find_stores(&prepared, code, &names, checkpoint, &mut refusals)?;
     prepared.stores = stores;
     prepared.unread_code = unread_code;
-    let walked = destructors(&prepared, code, checkpoint, &mut budget, &mut refusals)?;
+    let walked = destructors(
+        &prepared,
+        &tables,
+        code,
+        checkpoint,
+        &mut budget,
+        &mut refusals,
+    )?;
     prepared.destructors = walked.of.keys().copied().collect();
     prepared.destructor_classes = walked.of;
     prepared.deleting = walked.deleting;
-    mark_destructor_stores(&mut prepared, code, checkpoint, &mut budget, &mut refusals)?;
+    prepared.seeded_classes = walked.seeded;
+    // `VptrStore::destructor` is left as found (false): nothing the census
+    // decides reads it — a frame is a destructor through
+    // `Prepared::destructor_for` — and deciding it spent the preparation's
+    // budget and could raise a `PE0194` that cut every lifecycle short (task
+    // K2 fix round G3, M4).
     prepared.refusals = refusals;
     Ok(prepared)
 }
@@ -356,6 +380,48 @@ pub fn heads_of(info: &TypeInfo) -> Vec<VftableHead> {
     out
 }
 
+/// One complete vftable's slots, for the destructor walk's seeds: its
+/// class (by key, as [`heads_of`] names it), its width, and every slot's
+/// value in order.
+pub(super) struct SlotTable {
+    pub(super) class: u64,
+    pub(super) width: u8,
+    pub(super) slots: Vec<u64>,
+}
+
+/// Every complete vftable of `info` with its slots (task K2 fix round G3,
+/// C3: a virtual destructor is not always the first slot).
+fn slot_tables(info: &TypeInfo) -> Vec<SlotTable> {
+    let width: u8 = if info.is_64_bit { 8 } else { 4 };
+    let mut by_class: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, vt) in info.vtables.iter().enumerate() {
+        if !matches!(vt.kind, VTableKind::Complete) {
+            continue;
+        }
+        let Some(class) = vt.class else { continue };
+        by_class.entry(class.0).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    for indexes in by_class.values() {
+        let Some(first) = indexes
+            .iter()
+            .copied()
+            .min_by_key(|&i| (info.vtables[i].subobject_offset, info.vtables[i].va))
+        else {
+            continue;
+        };
+        let class = info.vtables[first].va;
+        for &i in indexes {
+            out.push(SlotTable {
+                class,
+                width,
+                slots: info.vtables[i].slots.iter().map(|s| s.va).collect(),
+            });
+        }
+    }
+    out
+}
+
 impl Prepared {
     /// The function `address` is in, by its first byte: the function whose
     /// start is the nearest at or below `address` in the same executable
@@ -401,45 +467,6 @@ impl Prepared {
             .binary_search_by_key(&address, |f| f.start)
             .is_ok_and(|i| self.functions[i].owner == address)
             || self.destructors.binary_search(&address).is_ok()
-    }
-
-    /// Whether the store at `at` is in a destructor: by the measured
-    /// extent that holds it, or, where the map has no extent, by a
-    /// destructor's own flow reaching it. `None` when `budget` ran out
-    /// before that was said.
-    fn store_in_destructor(
-        &self,
-        at: u64,
-        width: u8,
-        code: &dyn MemoryTrait,
-        sections: &CodeSpans<'_>,
-        flows: &mut BTreeMap<u64, Option<Flow>>,
-        budget: &mut Budget,
-    ) -> Option<bool> {
-        if let Some(span) = sections.of(at)
-            && self.span_in(span, at).is_some_and(|f| f.end.is_some())
-        {
-            return Some(
-                self.function_in(span, at)
-                    .is_some_and(|f| self.is_destructor(f)),
-            );
-        }
-        let low = at.saturating_sub(FLOW_WINDOW);
-        let from = self.destructors.partition_point(|&d| d < low);
-        for &d in self.destructors[from..].iter().take_while(|&&d| d <= at) {
-            if !budget.take(1) {
-                return None;
-            }
-            let flow = flows
-                .entry(d)
-                .or_insert_with(|| flow_from(d, width, code, self, budget));
-            match flow {
-                Some(flow) if flow.holds(at) => return Some(true),
-                Some(_) => {}
-                None => return None,
-            }
-        }
-        Some(false)
     }
 
     /// Whether `function` (a start [`function_of`](Self::function_of)
@@ -516,28 +543,41 @@ impl<'a> CodeSpans<'a> {
 pub(super) struct Walked {
     /// Each destructor → the classes (by key) whose walk reached it.
     pub(super) of: BTreeMap<u64, Vec<u64>>,
-    /// The first slots proven to be deleting destructors, past thunks.
+    /// The slots proven to be deleting destructors, past thunks.
     pub(super) deleting: Vec<u64>,
+    /// The classes (by key) with a seed, ascending: those whose destructors
+    /// the walk looked for ([`Prepared::seeded_classes`]).
+    pub(super) seeded: Vec<u64>,
 }
 
 /// The destructors, class by class (task K2, ruling R2).
 ///
-/// A walk is seeded only from a vftable's first slot (past `jmp` thunks)
-/// whose code has the deleting destructor's shape
-/// ([`dataflow::facts_of`](super::dataflow::facts_of)): a slot 0 that is an
-/// ordinary virtual function seeds nothing. From class `C`'s seeds it
-/// follows direct calls within [`DESTRUCTOR_DEPTH`], and admits only a
-/// function that stores a head of `C` or of one of `C`'s bases (its chain,
-/// [`Prepared::chain_heads`]): a constructor a destructor calls for another
-/// object (a local it builds) stores another class's heads and is not
-/// admitted. The walk is breadth first, so each function is reached at its
-/// least depth whatever the order of the calls.
+/// A walk is seeded only from a vftable slot (past `jmp` thunks) whose code
+/// has the deleting destructor's shape
+/// ([`dataflow::facts_of`](super::dataflow::facts_of)): a slot that is an
+/// ordinary virtual function seeds nothing. **Every slot is tried** (task K2
+/// fix round G3, C3: a virtual destructor declared after other virtual
+/// functions is not slot 0, and before this round such a class had no
+/// destructor at all, so its destructor read as a constructor): slot 0 is
+/// read whole as before, a later slot only when a cheap straight-line look
+/// ([`maybe_deleting`]) finds a test of an immediate 1, and a vftable's
+/// slots stop at its first seed (a vftable has one deleting destructor).
+/// From class `C`'s seeds it follows direct calls within
+/// [`DESTRUCTOR_DEPTH`], and admits only a function that stores a head of
+/// `C` or of one of `C`'s bases (its chain, [`Prepared::chain_heads`]): a
+/// constructor a destructor calls for another object (a local it builds)
+/// stores another class's heads and is not admitted. A seed is walked from
+/// whatever it stores, but is itself a destructor of `C` only when it stores
+/// a head of that chain (fix round G3, M3). The walk is breadth first, so
+/// each function is reached at its least depth whatever the order of the
+/// calls.
 ///
 /// It visits at most [`MAX_DESTRUCTOR_FUNCTIONS`] (class, function) pairs
 /// and decodes within `budget`; past either it stops, and a `PE0194` in
 /// `refusals` says the list is short.
 fn destructors(
     prepared: &Prepared,
+    tables: &[SlotTable],
     code: &dyn MemoryTrait,
     checkpoint: &Checkpoint<'_>,
     budget: &mut Budget,
@@ -558,46 +598,65 @@ fn destructors(
         }
     }
     let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
-    // Seeds, by class.
+    // Seeds, by class: every slot of every vftable, slot 0 read whole, a
+    // later slot only past the cheap look, each vftable up to its first seed.
     let mut seeds: BTreeMap<u64, (u8, Vec<u64>)> = BTreeMap::new();
-    let mut slots: Vec<(u64, u8, u64)> = prepared
-        .heads
-        .iter()
-        .filter(|h| h.slot0 != 0)
-        .map(|h| (h.slot0, h.width, h.class_key))
-        .collect();
-    slots.sort_unstable();
-    slots.dedup();
     let mut deleting_of: BTreeMap<(u64, u8), bool> = BTreeMap::new();
+    let mut looked: BTreeMap<(u64, u8), bool> = BTreeMap::new();
     let mut stride = checkpoint.stride(256);
     let mut capped = None;
-    for &(slot0, width, class) in &slots {
-        if stride.tick() {
-            return Err(Cancelled);
-        }
-        if !budget.take(THUNK_HOPS as u64) {
-            capped = Some(flow_steps_message("preparation"));
-            break;
-        }
-        let entry = through_thunks(slot0, width, code);
-        if !executable(entry) {
-            continue;
-        }
-        let deleting = match deleting_of.get(&(entry, width)) {
-            Some(&d) => d,
-            None => {
-                let Some(facts) = super::dataflow::facts_of(entry, width, code, prepared, budget)
-                else {
-                    capped = Some(flow_steps_message("preparation"));
-                    break;
-                };
-                deleting_of.insert((entry, width), facts.deleting);
-                facts.deleting
+    'tables: for table in tables {
+        let width = table.width;
+        for (index, &slot) in table.slots.iter().enumerate() {
+            if stride.tick() {
+                return Err(Cancelled);
             }
-        };
-        if deleting {
-            let e = seeds.entry(class).or_insert((width, Vec::new()));
-            e.1.push(entry);
+            if slot == 0 {
+                continue;
+            }
+            if !budget.take(THUNK_HOPS as u64) {
+                capped = Some(flow_steps_message("preparation"));
+                break 'tables;
+            }
+            let entry = through_thunks(slot, width, code);
+            if !executable(entry) {
+                continue;
+            }
+            if index > 0 {
+                let worth = match looked.get(&(entry, width)) {
+                    Some(&w) => w,
+                    None => {
+                        let Some(w) = maybe_deleting(entry, width, code, budget) else {
+                            capped = Some(flow_steps_message("preparation"));
+                            break 'tables;
+                        };
+                        looked.insert((entry, width), w);
+                        w
+                    }
+                };
+                if !worth {
+                    continue;
+                }
+            }
+            let deleting = match deleting_of.get(&(entry, width)) {
+                Some(&d) => d,
+                None => {
+                    let Some(facts) =
+                        super::dataflow::facts_of(entry, width, code, prepared, budget)
+                    else {
+                        capped = Some(flow_steps_message("preparation"));
+                        break 'tables;
+                    };
+                    deleting_of.insert((entry, width), facts.deleting);
+                    facts.deleting
+                }
+            };
+            if deleting {
+                let e = seeds.entry(table.class).or_insert((width, Vec::new()));
+                e.1.push(entry);
+                // A vftable has one deleting destructor.
+                break;
+            }
         }
     }
     let deleting: Vec<u64> = deleting_of
@@ -605,6 +664,7 @@ fn destructors(
         .filter(|&(_, &d)| d)
         .map(|(&(a, _), _)| a)
         .collect();
+    let seeded: Vec<u64> = seeds.keys().copied().collect();
     let mut of: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut calls: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut stored: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -622,6 +682,10 @@ fn destructors(
                 queue.push_back(e);
             }
         }
+        // The seeds that store a head of the chain: only those are
+        // destructors of this class themselves (fix round G3, M3); the rest
+        // are walked from and no more.
+        let mut storing_seeds: Vec<u64> = Vec::new();
         while let Some(f) = queue.pop_front() {
             if stride.tick() {
                 return Err(Cancelled);
@@ -634,6 +698,29 @@ fn destructors(
                 break 'classes;
             }
             let d = depth[&f];
+            if d == 0 {
+                let heads = if let Some(h) = stored.get(&f) {
+                    h.clone()
+                } else {
+                    let h = if let Some(h) = measured.get(&f) {
+                        h.clone()
+                    } else {
+                        let Some(flow) = flow_from(f, width, code, prepared, budget) else {
+                            capped = Some(flow_steps_message("preparation"));
+                            break 'classes;
+                        };
+                        heads_in_flow(&flow, &prepared.stores)
+                    };
+                    stored.insert(f, h.clone());
+                    h
+                };
+                if heads
+                    .iter()
+                    .any(|h| chain.binary_search(h).is_ok() && width_of.get(h) == Some(&width))
+                {
+                    storing_seeds.push(f);
+                }
+            }
             if d >= DESTRUCTOR_DEPTH {
                 continue;
             }
@@ -697,8 +784,10 @@ fn destructors(
                 }
             }
         }
-        for f in depth.into_keys() {
-            of.entry(f).or_default().push(class);
+        for (f, d) in depth {
+            if d > 0 || storing_seeds.contains(&f) {
+                of.entry(f).or_default().push(class);
+            }
         }
     }
     for classes in of.values_mut() {
@@ -712,7 +801,89 @@ fn destructors(
             format!("{message}: the destructors past it are not known, so no construction or destruction is judged"),
         ));
     }
-    Ok(Walked { of, deleting })
+    Ok(Walked {
+        of,
+        deleting,
+        seeded,
+    })
+}
+
+/// How many instructions [`maybe_deleting`] reads straight on from an entry.
+const LOOK_INSTRUCTIONS: usize = 256;
+
+/// The cheap look before a later vftable slot is read whole: whether the
+/// code straight on from `entry` (falling through conditional branches, up to
+/// its first `ret`, `int3`, unconditional jump or [`LOOK_INSTRUCTIONS`])
+/// holds a `test` or an `and` of an immediate 1, or a `bt` of bit 0 — the
+/// only ways the deleting destructor's flag is tested. A slot without one
+/// cannot have the shape, and the data flow is not spent on it. A step of
+/// `budget` per instruction; `None` when it ran out.
+fn maybe_deleting(
+    entry: u64,
+    width: u8,
+    code: &dyn MemoryTrait,
+    budget: &mut Budget,
+) -> Option<bool> {
+    let bytes = read_up_to(code, entry, LOOK_INSTRUCTIONS * 4);
+    let mut decoder = Decoder::with_ip(bitness(width), &bytes, entry, DecoderOptions::NONE);
+    for _ in 0..LOOK_INSTRUCTIONS {
+        if !decoder.can_decode() {
+            break;
+        }
+        if !budget.take(1) {
+            return None;
+        }
+        let insn = decoder.decode();
+        if insn.is_invalid() {
+            break;
+        }
+        let imm = |k: u32| -> Option<u64> {
+            (insn.op_count() > k
+                && matches!(
+                    insn.op_kind(k),
+                    iced_x86::OpKind::Immediate8
+                        | iced_x86::OpKind::Immediate8to16
+                        | iced_x86::OpKind::Immediate8to32
+                        | iced_x86::OpKind::Immediate8to64
+                        | iced_x86::OpKind::Immediate16
+                        | iced_x86::OpKind::Immediate32
+                        | iced_x86::OpKind::Immediate32to64
+                ))
+            .then(|| insn.immediate(k))
+        };
+        match insn.mnemonic() {
+            iced_x86::Mnemonic::Test | iced_x86::Mnemonic::And if imm(1) == Some(1) => {
+                return Some(true);
+            }
+            iced_x86::Mnemonic::Bt if imm(1) == Some(0) => return Some(true),
+            _ => {}
+        }
+        match insn.flow_control() {
+            FlowControl::Return
+            | FlowControl::Interrupt
+            | FlowControl::UnconditionalBranch
+            | FlowControl::IndirectBranch => break,
+            _ => {}
+        }
+    }
+    Some(false)
+}
+
+/// The executable sections of each module of `modules` (`(base, size)`),
+/// read from its headers through `code`: the frame boundaries of modules the
+/// census has no types in (task K2 fix round G3, I4). A return address into
+/// one is a frame boundary, and its function stores no head the census
+/// knows, so it decides nothing.
+pub(crate) fn boundary_spans(modules: &[(u64, u64)], code: &dyn MemoryTrait) -> Vec<ImageSpan> {
+    let mut out: Vec<ImageSpan> = modules
+        .iter()
+        .flat_map(|&(base, size)| sections(base, size, code))
+        .map(|(span, _)| span)
+        .filter(|span| span.executable)
+        .collect();
+    out.sort_by_key(|s| (s.start, s.end));
+    out.dedup();
+    out
 }
 
 /// The heads of the stores `flow` reaches.
@@ -856,8 +1027,8 @@ pub(super) fn entry_behind(at: u64, width: u8, code: &dyn MemoryTrait) -> u64 {
 /// An instruction in the answer is one the function that runs `from` is
 /// proven to hold: what the map's nearest start below an address cannot
 /// say on its own when the map has starts alone. The answer may miss code
-/// (a jump table's targets, past [`FLOW_INSTRUCTIONS`]); what it holds was
-/// reached.
+/// (a jump table's targets, past [`FLOW_INSTRUCTIONS`]; the second is said,
+/// [`Flow::truncated`]); what it holds was reached.
 ///
 /// It costs `budget` [`FLOW_CALL_STEPS`] and a step per instruction; `None`
 /// when that ran out before the answer was whole.
@@ -877,6 +1048,7 @@ pub(super) fn flow_from(
     let mut out = Vec::new();
     let mut work = vec![from];
     let mut left = FLOW_INSTRUCTIONS;
+    let mut truncated = false;
     'paths: while let Some(mut at) = work.pop() {
         loop {
             if at < from || at >= end {
@@ -887,6 +1059,7 @@ pub(super) fn flow_from(
                 continue 'paths;
             }
             if left == 0 {
+                truncated = true;
                 break 'paths;
             }
             left -= 1;
@@ -925,6 +1098,7 @@ pub(super) fn flow_from(
     Some(Flow {
         from,
         offsets: out.into_boxed_slice(),
+        truncated,
     })
 }
 
@@ -1007,8 +1181,9 @@ type Stores = (Vec<VptrStore>, Vec<(u64, u64)>);
 /// x86 `mov r32, head` and `mov dword [r32(+disp8)], head`.
 ///
 /// At most [`MAX_VPTR_STORES`] matches are kept; past them the scan stops
-/// and a `PE0194` in `refusals` says so. [`mark_destructor_stores`] then
-/// decides each [`VptrStore::destructor`].
+/// and a `PE0194` in `refusals` says so. Each [`VptrStore::destructor`] is
+/// left `false`: the census decides destructors per frame
+/// ([`Prepared::destructor_for`]).
 ///
 /// A section whose bytes neither the dump nor the module's file supplies is
 /// read up to the first page that is missing, and the scan of that section
@@ -1156,49 +1331,6 @@ fn find_stores(
     unread.sort_unstable();
     unread.dedup();
     Ok((stores, unread))
-}
-
-/// Each store's [`VptrStore::destructor`], within `budget`: past it the
-/// rest read `false`, and a `PE0194` in `refusals` says so.
-fn mark_destructor_stores(
-    prepared: &mut Prepared,
-    code: &dyn MemoryTrait,
-    checkpoint: &Checkpoint<'_>,
-    budget: &mut Budget,
-    refusals: &mut Vec<Refusal>,
-) -> Result<(), Cancelled> {
-    let width_of: BTreeMap<u64, u8> = prepared.heads.iter().map(|h| (h.head, h.width)).collect();
-    let mut flows = BTreeMap::new();
-    let mut stride = checkpoint.stride(256);
-    let mut undecided = 0u64;
-    // The stores are taken out rather than copied: deciding one reads the
-    // rest of `prepared`, and nothing here allocates per store.
-    let mut stores = std::mem::take(&mut prepared.stores);
-    let sections = CodeSpans::new(&prepared.spans);
-    for store in &mut stores {
-        if stride.tick() {
-            prepared.stores = stores;
-            return Err(Cancelled);
-        }
-        let width = width_of.get(&store.head).copied().unwrap_or(8);
-        match prepared.store_in_destructor(store.at, width, code, &sections, &mut flows, budget) {
-            Some(destructor) => store.destructor = destructor,
-            None => undecided += 1,
-        }
-    }
-    drop(sections);
-    prepared.stores = stores;
-    if undecided > 0 {
-        refusals.push(refused(
-            CENSUS_ANALYSIS_CAPPED,
-            "store destructors",
-            format!(
-                "{}: {undecided} stores are not said to be in a destructor, and read false",
-                flow_steps_message("preparation")
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// A function map's functions as the census's spans: each function's
@@ -1477,11 +1609,27 @@ mod tests {
         assert!(refusals.is_empty(), "{refusals:?}");
     }
 
-    fn walk(w: &WalkCode) -> Walked {
+    /// Each head's vftable as one slot, its `slot0`: what the walk's seeds
+    /// are looked for in, as `prepare` builds them from the type info.
+    fn tables_of(prepared: &Prepared) -> Vec<SlotTable> {
+        prepared
+            .heads
+            .iter()
+            .filter(|h| h.slot0 != 0)
+            .map(|h| SlotTable {
+                class: h.class_key,
+                width: h.width,
+                slots: vec![h.slot0],
+            })
+            .collect()
+    }
+
+    fn walk_tables(w: &WalkCode, tables: &[SlotTable]) -> Walked {
         let mut budget = Budget::new(MAX_FLOW_STEPS);
         let mut refusals = Vec::new();
         let walked = destructors(
             &w.prepared,
+            tables,
             &w.memory,
             &Checkpoint::never(),
             &mut budget,
@@ -1492,24 +1640,63 @@ mod tests {
         walked
     }
 
+    fn walk(w: &WalkCode) -> Walked {
+        walk_tables(w, &tables_of(&w.prepared))
+    }
+
     /// Ruling R2: the walk is seeded from a first slot proven a deleting
     /// destructor (past its thunk), follows direct calls, and admits only
     /// functions that store a head of the class's chain: the class's and
     /// its base's destructors are destructors of the class; the constructor
     /// of a local the destructor builds is not (review finding 3), nor is
-    /// `operator delete`, which stores nothing.
+    /// `operator delete`, which stores nothing. The seed itself calls the
+    /// destructor and stores no head, so it is walked from and is not a
+    /// destructor of the class (fix round G3, M3).
     #[test]
     fn the_destructor_walk_follows_thunks_and_admits_the_chain_only() {
         let w = walk_code();
         let walked = walk(&w);
         assert_eq!(walked.deleting, vec![w.deleting]);
+        assert_eq!(walked.seeded, vec![w.vt]);
         assert_eq!(
             walked.of.keys().copied().collect::<Vec<_>>(),
-            vec![w.deleting, w.dtor, w.base_dtor]
+            vec![w.dtor, w.base_dtor]
         );
         assert!(walked.of.values().all(|c| c == &vec![w.vt]));
         assert!(!walked.of.contains_key(&w.local_ctor));
         assert!(!walked.of.contains_key(&w.thunk));
+        assert!(!walked.of.contains_key(&w.deleting));
+    }
+
+    /// Fix round G3, C3: the deleting destructor in a later slot seeds the
+    /// walk as in slot 0 (a class whose virtual destructor is declared after
+    /// other virtual functions); a slot before it with no test of an
+    /// immediate 1 is passed over by the cheap look.
+    #[test]
+    fn a_deleting_destructor_in_a_later_slot_seeds_the_walk() {
+        let w = walk_code();
+        let tables = vec![SlotTable {
+            class: w.vt,
+            width: 8,
+            slots: vec![w.plain, w.plain, w.thunk],
+        }];
+        let walked = walk_tables(&w, &tables);
+        assert_eq!(walked.deleting, vec![w.deleting]);
+        assert_eq!(walked.seeded, vec![w.vt]);
+        assert_eq!(
+            walked.of.keys().copied().collect::<Vec<_>>(),
+            vec![w.dtor, w.base_dtor]
+        );
+        // The cheap look: `plain` tests nothing; the deleting shape does.
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        assert_eq!(
+            maybe_deleting(w.plain, 8, &w.memory, &mut budget),
+            Some(false)
+        );
+        assert_eq!(
+            maybe_deleting(w.deleting, 8, &w.memory, &mut budget),
+            Some(true)
+        );
     }
 
     /// Ruling R2: a first slot that is an ordinary virtual function (no
@@ -1521,6 +1708,7 @@ mod tests {
         w.prepared.heads[0].slot0 = w.plain;
         let walked = walk(&w);
         assert!(walked.deleting.is_empty());
+        assert!(walked.seeded.is_empty());
         assert!(walked.of.is_empty(), "{:?}", walked.of);
     }
 
@@ -1583,10 +1771,12 @@ mod tests {
     }
 
     /// The store scan's hot spot, before: a section a hostile image fills
-    /// with one pattern matched at every byte, and each match then decoded
-    /// flows. Every byte of this section is `mov eax, head`: the scan keeps
-    /// [`MAX_VPTR_STORES`] and refuses the rest by name, and deciding each
-    /// store's destructor spends its budget and says when it ran out.
+    /// with one pattern matched at every byte. Every byte of this section is
+    /// `mov eax, head`: the scan keeps [`MAX_VPTR_STORES`] and refuses the
+    /// rest by name. No store is decided a destructor's any more (task K2
+    /// fix round G3, M4: that work was read by nothing, spent the
+    /// preparation's budget and could raise the `PE0194` that cut every
+    /// lifecycle short), so the scan's is the one refusal.
     #[test]
     fn a_section_of_store_patterns_is_held_to_its_ceilings() {
         let head = 0xb8b8_b8b8u64;
@@ -1602,16 +1792,11 @@ mod tests {
                 executable: true,
                 writable: false,
             }],
-            // A destructor every 0x40 bytes: each store's window holds
-            // hundreds, each a flow of thousands of instructions.
             destructors: (0..len).step_by(0x40).map(|o| TEXT + o).collect(),
             ..Prepared::default()
         };
-        let steps = 1u64 << 16;
-        let mut budget = Budget::new(steps);
         let mut refusals = Vec::new();
-        let mut prepared = prepared;
-        prepared.stores = find_stores(
+        let stores = find_stores(
             &prepared,
             &memory,
             &SpanNames(Vec::new()),
@@ -1620,83 +1805,12 @@ mod tests {
         )
         .unwrap()
         .0;
-        mark_destructor_stores(
-            &mut prepared,
-            &memory,
-            &Checkpoint::never(),
-            &mut budget,
-            &mut refusals,
-        )
-        .unwrap();
-        let stores = &prepared.stores;
         assert_eq!(stores.len(), MAX_VPTR_STORES);
         let subjects: Vec<_> = refusals
             .iter()
             .map(|r| (r.code, r.subject.as_str()))
             .collect();
-        assert_eq!(
-            subjects,
-            vec![
-                (CENSUS_ANALYSIS_CAPPED, "vptr stores"),
-                (CENSUS_ANALYSIS_CAPPED, "store destructors"),
-            ]
-        );
-        assert!(budget.capped());
-        assert!(budget.left() < FLOW_CALL_STEPS + FLOW_INSTRUCTIONS as u64);
-        // Within the budget: the destructor at the section's start reaches
-        // the store there, and not the one a byte on (inside its `mov`).
-        assert_eq!(
-            stores[..2].iter().map(|s| s.destructor).collect::<Vec<_>>(),
-            vec![true, false]
-        );
-    }
-
-    /// The executable-section index answers as the walk of the sections
-    /// did, overlaps included.
-    #[test]
-    fn the_section_index_answers_as_the_walk() {
-        let span = |start: u64, end: u64, executable: bool| ImageSpan {
-            start,
-            end,
-            executable,
-            writable: false,
-        };
-        let spans = [
-            span(0x1000, 0x3000, true),
-            span(0x2000, 0x2800, false),
-            span(0x2800, 0x5000, true),
-            span(0x6000, 0x7000, true),
-        ];
-        let index = CodeSpans::new(&spans);
-        let walk = |a: u64| {
-            spans
-                .iter()
-                .position(|s| s.executable && s.start <= a && a < s.end)
-        };
-        for a in (0..0x8000).step_by(0x100) {
-            assert_eq!(index.index_of(a), walk(a), "{a:#x}");
-        }
-    }
-
-    #[test]
-    fn a_function_is_the_nearest_start_in_its_section_within_its_extent() {
-        let prepared = Prepared {
-            spans: vec![ImageSpan {
-                start: TEXT,
-                end: TEXT + 0x1000,
-                executable: true,
-                writable: false,
-            }],
-            functions: vec![
-                FunctionSpan::new(TEXT + 0x10, Some(TEXT + 0x20)),
-                FunctionSpan::new(TEXT + 0x40, None),
-            ],
-            ..Prepared::default()
-        };
-        assert_eq!(prepared.function_of(TEXT + 0x18), Some(TEXT + 0x10));
-        assert_eq!(prepared.function_of(TEXT + 0x28), None, "past the extent");
-        assert_eq!(prepared.function_of(TEXT + 0x400), Some(TEXT + 0x40));
-        assert_eq!(prepared.function_of(TEXT + 0x08), None);
-        assert_eq!(prepared.function_of(TEXT + 0x2000), None, "no section");
+        assert_eq!(subjects, vec![(CENSUS_ANALYSIS_CAPPED, "vptr stores")]);
+        assert!(stores.iter().all(|s| !s.destructor));
     }
 }

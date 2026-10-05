@@ -1,7 +1,9 @@
 use remu64::memory::{MemoryTrait, OwnedMemory, Permission};
 
 use super::*;
-use crate::diagnostics::{CENSUS_ANALYSIS_CAPPED, CENSUS_STACK_UNBOUNDED};
+use crate::diagnostics::{
+    CENSUS_ANALYSIS_CAPPED, CENSUS_LIFECYCLE_UNDECIDED, CENSUS_STACK_UNBOUNDED,
+};
 use crate::dump_heap::{
     BlockOrigin, BlockProof, BlockState, Discovery, FrontEnd, Heap, HeapBlock, HeapKind, HeapWidth,
     LayoutFamily,
@@ -291,11 +293,13 @@ fn lifecycle() -> Lifecycle {
     let ctor = text;
     let dtor = text + 0x100;
     // ctor: lea rax,[rip+vt]; mov [rcx],rax (the store through `this`);
-    // call rel32 at +0x10; nop..; dtor alike.
+    // mov rbx,rcx (`this` kept in a callee-saved register); call rel32 at
+    // +0x10; nop..; dtor alike.
     let mut bytes = vec![0x90u8; 0x200];
     for f in [0usize, 0x100] {
         bytes[f..f + 7].copy_from_slice(&lea_rax(text + f as u64, vt));
         bytes[f + 7..f + 10].copy_from_slice(&[0x48, 0x89, 0x01]);
+        bytes[f + 10..f + 13].copy_from_slice(&[0x48, 0x89, 0xcb]);
         bytes[f + 0x10] = 0xe8;
         bytes[f + 0x11..f + 0x15].copy_from_slice(&0u32.to_le_bytes());
     }
@@ -327,6 +331,7 @@ fn lifecycle() -> Lifecycle {
         destructors: vec![dtor],
         destructor_classes: BTreeMap::from([(dtor, vec![vt])]),
         chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        seeded_classes: vec![vt],
         ..Prepared::default()
     };
     Lifecycle {
@@ -455,9 +460,13 @@ fn a_stack_with_no_stack_pointer_judges_nothing_and_says_so() {
         !o.proofs.iter().any(|p| p.name() == "object.reach.stack"),
         "{o:?}"
     );
-    assert_eq!(census.refusals.len(), 1);
+    // The stack's `PE0191`, then the `PE0197` naming the thread whose
+    // object it left unknown (task K2 fix round G3).
+    assert_eq!(census.refusals.len(), 2, "{:?}", census.refusals);
     assert_eq!(census.refusals[0].code, CENSUS_STACK_UNBOUNDED);
     assert!(census.refusals[0].subject.contains("thread 7"));
+    assert_eq!(census.refusals[1].code, CENSUS_LIFECYCLE_UNDECIDED);
+    assert_eq!(census.refusals[1].subject, "thread 7 64-bit lifecycle");
 }
 
 /// A world whose context the reader refused says why in its `PE0191`
@@ -508,7 +517,8 @@ fn an_unbounded_stack_says_why_it_has_no_stack_pointer() {
                 .any(|p| p.name() == "object.lifecycle.unknown"),
             "{o:?}"
         );
-        assert_eq!(census.refusals.len(), 1, "{:?}", census.refusals);
+        assert_eq!(census.refusals.len(), 2, "{:?}", census.refusals);
+        assert_eq!(census.refusals[1].subject, "thread 7 64-bit lifecycle");
         let r = &census.refusals[0];
         assert_eq!(r.code, CENSUS_STACK_UNBOUNDED);
         assert_eq!(r.subject, "thread 7 64-bit stack");
@@ -565,9 +575,61 @@ fn threads_that_disagree_leave_the_object_unknown() {
             .any(|p| p.name() == "object.lifecycle.unknown"),
         "{o:?}"
     );
+    // Each thread that held it is named: its verdict was not the census's.
+    let named: Vec<&str> = census
+        .refusals
+        .iter()
+        .filter(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
+        .map(|r| r.subject.as_str())
+        .collect();
+    assert_eq!(
+        named,
+        vec!["thread 1 64-bit lifecycle", "thread 2 64-bit lifecycle"]
+    );
 }
 
-/// A register holds the object as well as a stack word does.
+/// Fix round G3: a thread whose frame decides is named in a `PE0197` when
+/// another thread's frame cannot decide and so overrules it.
+#[test]
+fn a_thread_overruled_by_an_undecided_one_is_named() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let (sa, sb) = (0x30_0000u64, 0x31_0000u64);
+    let stack_a = stack(&[l.dtor_ret, a]);
+    let regions = [
+        (a, oa.as_slice()),
+        (sa, stack_a.as_slice()),
+        (sb, stack_a.as_slice()),
+    ];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let mut regs = vec![0u64; 16];
+    regs[6] = a;
+    let threads = [
+        ThreadRoots::new(1, 8, (sa, sa + 0x10)).with_context(sa, vec![]),
+        // Thread 2 holds it in rsi only, which no flow proves is `this`.
+        ThreadRoots::new(2, 8, (sb, sb + 0x10)).with_context(sb, regs),
+    ];
+    let stack_b = stack(&[l.dtor_ret, 0]);
+    let regions = [regions[0], regions[1], (sb, stack_b.as_slice())];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    let named: Vec<&str> = census
+        .refusals
+        .iter()
+        .filter(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
+        .map(|r| r.subject.as_str())
+        .collect();
+    assert!(named.contains(&"thread 1 64-bit lifecycle"), "{named:?}");
+}
+
+/// A callee-saved register holds the object for a frame whose flow proves
+/// that register holds its `this` at the call (`mov rbx, rcx`), as a stack
+/// word does (task K2 fix round G3, C1). A volatile register is the running
+/// function's, not the frame's: it holds nothing for it. A callee-saved
+/// register the frame's flow does not prove is its `this` leaves the
+/// object unknown, named in a `PE0197` for the thread.
 #[test]
 fn a_register_holds_the_object_for_its_thread() {
     let l = lifecycle();
@@ -577,13 +639,42 @@ fn a_register_holds_the_object_for_its_thread() {
     let bytes = stack(&[l.dtor_ret, 0]);
     let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
     let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
-    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![0, a])];
+    let in_register = |index: usize| -> Vec<u64> {
+        let mut r = vec![0u64; 16];
+        r[index] = a;
+        r
+    };
+    // rbx (index 3): proven by `mov rbx, rcx` before the call.
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, in_register(3))];
     let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
     let o = census.objects.iter().find(|o| o.start == a).unwrap();
     assert_eq!(o.state.name(), "in_destruction");
+    assert_eq!(o.tier, ObjectTier::Candidate, "ruling L1");
     assert!(
         o.proofs.iter().any(|p| p.name() == "object.reach.register"),
         "{o:?}"
+    );
+    // rcx (index 1): volatile, the running function's: no verdict.
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, in_register(1))];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("live"));
+    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+    // rsi (index 6): callee-saved, and nothing proves it holds `this`.
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, in_register(6))];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state.name(), "live");
+    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    let r = census
+        .refusals
+        .iter()
+        .find(|r| r.code == crate::diagnostics::CENSUS_LIFECYCLE_UNDECIDED)
+        .unwrap();
+    assert_eq!(r.subject, "thread 1 64-bit lifecycle");
+    assert!(
+        r.message.contains("does not prove that register"),
+        "{}",
+        r.message
     );
 }
 
@@ -805,6 +896,7 @@ fn missed_start() -> MissedStart {
         destructors: vec![dtor],
         destructor_classes: BTreeMap::from([(dtor, vec![vt])]),
         chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        seeded_classes: vec![vt],
         ..Prepared::default()
     };
     MissedStart {
@@ -1422,12 +1514,15 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
     let len = (MAX_CODE_ADDRESSES as u64 + 0x1000).next_multiple_of(0x1000);
     // One measured function that stores the vftable through its incoming
     // `this` (`lea rax, [rip+vt]; mov [rcx], rax`, ruling R1 (b)), then
-    // nops, with one call at +0x10.
+    // nops, with one call at +0x10 and a `ret` after it: a flow the decoder
+    // cuts short proves nothing (task K2 fix round G3, C2), so the function
+    // ends where its flow does.
     let mut b = vec![0x90u8; len as usize];
     b[0..7].copy_from_slice(&lea_rax(text, vt));
     b[7..10].copy_from_slice(&[0x48, 0x89, 0x01]);
     b[0x10] = 0xe8;
     b[0x11..0x15].copy_from_slice(&0u32.to_le_bytes());
+    b[0x15] = 0xc3;
     let code = code_at(text, &b);
     let prepared = Prepared {
         heads: vec![head(vt, vt, 0, 1)],
@@ -1444,6 +1539,9 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
         }],
         functions: vec![FunctionSpan::new(text, Some(text + len))],
         chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        // A destructor walk covers the class: a store through `this` is then
+        // a constructor's (task K2 fix round G3, C3).
+        seeded_classes: vec![vt],
         ..Prepared::default()
     };
     let a = 0x4000_0000u64;
@@ -1479,7 +1577,13 @@ fn past_the_code_address_ceiling_a_held_object_is_unknown() {
         .iter()
         .map(|r| (r.code, r.subject.as_str()))
         .collect();
-    assert_eq!(capped, vec![(CENSUS_ANALYSIS_CAPPED, "return addresses")]);
+    assert_eq!(
+        capped,
+        vec![
+            (CENSUS_ANALYSIS_CAPPED, "return addresses"),
+            (CENSUS_LIFECYCLE_UNDECIDED, "thread 2 64-bit lifecycle"),
+        ]
+    );
     // Below the ceiling the same thread decides.
     let threads = [ThreadRoots::new(2, 8, (s2, s2 + b2.len() as u64)).with_context(s2, vec![])];
     let census = run(&regions, &walked, &prepared, &threads, &code);
@@ -1513,8 +1617,16 @@ fn a_preparation_cut_short_judges_nothing_and_says_so() {
             .any(|p| p.name() == "object.lifecycle.unknown"),
         "{o:?}"
     );
-    assert_eq!(census.refusals.len(), 1);
+    assert_eq!(census.refusals.len(), 2, "{:?}", census.refusals);
     assert_eq!(census.refusals[0].subject, "vptr stores");
+    assert_eq!(census.refusals[1].subject, "thread 1 64-bit lifecycle");
+    assert!(
+        census.refusals[1]
+            .message
+            .contains("the preparation stopped short"),
+        "{}",
+        census.refusals[1].message
+    );
 }
 
 /// The stack index answers as a walk of the threads in order did: the
@@ -1569,6 +1681,7 @@ fn an_isolated_unbounded_stack_object_is_found_by_its_neighbours() {
         class_key: 0,
         seen_head: 0,
         head_vas: Vec::new(),
+        heads: Vec::new(),
         vptr_at: Vec::new(),
         exactness: ClassExactness::Exact,
         state: ObjectState::Live,
@@ -2019,4 +2132,452 @@ fn a_pool_header_is_read_over_the_captured_ranges_only() {
     );
     let mut left = 3;
     assert!(header_slots(&mem, user, first, 8, &mut left).is_none());
+}
+
+// ---- Task K2 fix round G3: the re-review's findings, one test each ------
+
+/// One measured function at `text` storing `vt` (offset 0) per `bytes`, with
+/// `vt`'s class seeded, and an object at `a` held by one thread whose stack
+/// is `words`.
+fn one_function_census(bytes: &[u8], words: &[u64], seeded: bool) -> (Census, u64) {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    let code = code_at(text, bytes);
+    let prepared = Prepared {
+        heads: vec![head(vt, vt, 0, 1)],
+        stores: vec![VptrStore::new(text, vt, false)],
+        spans: vec![ImageSpan::new(text, text + 0x1000, true, false)],
+        functions: vec![FunctionSpan::new(text, Some(text + 0x1000))],
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        seeded_classes: if seeded { vec![vt] } else { Vec::new() },
+        ..Prepared::default()
+    };
+    let a = 0x40_0000u64;
+    let oa = object(vt);
+    let s = 0x30_0000u64;
+    let words: Vec<u64> = words
+        .iter()
+        .map(|&w| if w == u64::MAX { a } else { w })
+        .collect();
+    let b = stack(&words);
+    let regions = [(a, oa.as_slice()), (s, b.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(3, 8, (s, s + b.len() as u64)).with_context(s, vec![])];
+    (run(&regions, &walked, &prepared, &threads, &code), a)
+}
+
+/// The object is `object.lifecycle.unknown`, and the `PE0197` naming its
+/// thread gives `why`.
+fn assert_undecided(census: &Census, a: u64, why: &str) {
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state.name(), "live", "{o:?}");
+    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    let r = census
+        .refusals
+        .iter()
+        .find(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
+        .unwrap_or_else(|| panic!("{:?}", census.refusals));
+    assert_eq!(r.subject, "thread 3 64-bit lifecycle");
+    assert!(r.message.contains(why), "{}", r.message);
+    assert!(r.message.contains(&format!("{a:#x}")), "{}", r.message);
+}
+
+/// `lea rax, [rip+vt]; mov [rcx], rax` at `text`.
+fn store_vt() -> Vec<u8> {
+    let mut b = lea_rax(0x20_0000, 0x10_0000).to_vec();
+    b.extend([0x48, 0x89, 0x01]);
+    b
+}
+
+/// Fix round G3, C2: a constructor that stores its vptr and parks in a
+/// case its flow does not reach (behind an indirect jump through a
+/// register, a jump table's shape) is not "stores nothing before the call":
+/// it is unknown, and said. So is a call its flow never reaches at all.
+#[test]
+fn a_call_the_flow_does_not_reach_is_unknown_not_passed() {
+    // store; lea rdx,[rip+0x20-0x11]; jmp rdx; ...; 0x20: call; ret
+    let mut b = store_vt();
+    let d = (0x20u32).wrapping_sub(0x11).to_le_bytes();
+    b.extend([0x48, 0x8d, 0x15, d[0], d[1], d[2], d[3]]);
+    b.extend([0xff, 0xe2]);
+    b.resize(0x20, 0x90);
+    b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
+    let (census, a) = one_function_census(&b, &[0x20_0025, u64::MAX], true);
+    assert_undecided(&census, a, "indirect jump");
+    // store; ret; ...; 0x20: call; ret — the call is in no path from the
+    // entry.
+    let mut b = store_vt();
+    b.push(0xc3);
+    b.resize(0x20, 0xcc);
+    b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
+    let (census, a) = one_function_census(&b, &[0x20_0025, u64::MAX], true);
+    assert_undecided(&census, a, "not in the deciding function's decoded flow");
+    // The same call on the straight path decides.
+    let mut b = store_vt();
+    b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
+    let (census, a) = one_function_census(&b, &[0x20_000f, u64::MAX], true);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+}
+
+/// Fix round G3, C2: a call reached only by a backward branch is reached
+/// with a state the flow did not follow from the entry: unknown.
+#[test]
+fn a_call_reached_only_by_a_back_edge_is_unknown() {
+    // 0: store (10); 10: jmp +7 -> 19; 12: call (ret 17); 17: ret;
+    // 18: nop; 19: jmp -> 12
+    let mut b = store_vt();
+    b.extend([0xeb, 0x07, 0xe8, 0, 0, 0, 0, 0xc3, 0x90, 0xeb, 0xf7]);
+    let (census, a) = one_function_census(&b, &[0x20_0011, u64::MAX], true);
+    assert_undecided(&census, a, "did not follow from the entry");
+}
+
+/// Fix round G3, C3: a function that stores the vptr through `this` before
+/// the call is a constructor only when some destructor walk covers the
+/// class; with no deleting destructor found in any slot it is unknown.
+#[test]
+fn a_class_no_destructor_walk_covers_is_unknown() {
+    let mut b = store_vt();
+    b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
+    let (census, a) = one_function_census(&b, &[0x20_000f, u64::MAX], false);
+    assert_undecided(&census, a, "no destructor walk covers");
+}
+
+/// Ruling L1: an object the lifecycle analysis says is under construction
+/// is a candidate, whatever else proves it; its proofs stay listed.
+#[test]
+fn a_lifecycle_state_is_a_candidate() {
+    let mut b = store_vt();
+    b.extend([0xe8, 0, 0, 0, 0, 0xc3]);
+    let (census, a) = one_function_census(&b, &[0x20_000f, u64::MAX], true);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state, ObjectState::InConstruction);
+    assert_eq!(o.tier, ObjectTier::Candidate);
+    assert!(o.proofs.contains(&ObjectProof::LifecycleCtor), "{o:?}");
+    assert!(o.proofs.contains(&ObjectProof::Heap), "{o:?}");
+}
+
+/// Fix round G3, I4: a return address into a module the census has no
+/// types in is still a frame boundary. Without it the outer frame's
+/// pointer to a finished object read as the inner constructor's own.
+#[test]
+fn a_return_address_into_a_module_without_types_ends_the_frame() {
+    let l = lifecycle();
+    let mut code = l.code;
+    let other = 0x60_0000u64;
+    code.map(other, 0x1000, Permission::ALL).unwrap();
+    code.write(other, &[0xe8, 0, 0, 0, 0, 0xc3]).unwrap();
+    let done = 0x40_0000u64;
+    let od = object(l.vt);
+    let s = 0x30_0000u64;
+    // [s] the constructor's return; [s+8] a return into the other module;
+    // then, past the constructor's home space, the outer frame's pointer.
+    let words = [l.ctor_ret, other + 5, 0, 0, 0, 0, 0, done];
+    let bytes = stack(&words);
+    let regions = [(done, od.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(done, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &code);
+    assert_eq!(
+        state_at(&census, done),
+        Some("in_construction"),
+        "no boundary: the constructor's frame reaches the pointer"
+    );
+    let mut prepared = l.prepared.clone();
+    prepared
+        .spans
+        .push(ImageSpan::new(other, other + 0x1000, true, false));
+    let census = run(&regions, &walked, &prepared, &threads, &code);
+    assert_eq!(state_at(&census, done), Some("live"));
+    assert!(census.refusals.is_empty(), "{:?}", census.refusals);
+}
+
+/// Fix round G3, M5: a word in code the census did not read caps the frames
+/// it may hide, not the whole stack: an object whose deciding frame lies
+/// below it is still decided; one it may be the frame of is unknown.
+#[test]
+fn unread_code_leaves_unknown_only_what_it_may_hide() {
+    let mut l = lifecycle();
+    let unread = 0x70_0000u64;
+    l.prepared.unread_code = vec![(unread, unread + 0x1000)];
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    // The unread word outside the constructor's frame and its holder.
+    let outer = stack(&[l.ctor_ret, a, 0, 0, 0, 0, 0, unread + 5]);
+    let regions = [(a, oa.as_slice()), (s, outer.as_slice())];
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x40)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+    // The unread word inside: it may be the frame working on the object.
+    let inner = stack(&[unread + 5, l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, inner.as_slice())];
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x18)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    let r = census
+        .refusals
+        .iter()
+        .find(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
+        .unwrap();
+    assert!(r.message.contains("did not read"), "{}", r.message);
+}
+
+/// Fix round G3, I3: the deciding frame is found by a binary search over
+/// each head's frames, so a stack of thousands of frames storing the head
+/// decides the one object it holds by the right frame, the outermost.
+#[test]
+fn a_deep_stack_of_frames_storing_the_head_decides_by_the_holders_frame() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let mut words = Vec::new();
+    for _ in 0..4096 {
+        words.extend([l.ctor_ret, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    words.extend([l.dtor_ret, 0, 0, 0, 0, 0, a]);
+    let bytes = stack(&words);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + bytes.len() as u64)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_destruction"));
+}
+
+/// Fix round G3, I1: a `size_t` of 1 then a polymorphic member is a
+/// structure, not an array of one: the member is embedded, a candidate.
+#[test]
+fn a_count_of_one_is_not_an_array_cookie() {
+    let vt = 0x10_0000u64;
+    let block_at = 0x30_0000u64;
+    let mut bytes = vec![0u8; 0x18];
+    bytes[0..8].copy_from_slice(&1u64.to_le_bytes());
+    bytes[8..16].copy_from_slice(&vt.to_le_bytes());
+    bytes[16] = 7;
+    let regions = [(block_at, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let walked = heaps(vec![block(block_at, 0x18, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let o = census
+        .objects
+        .iter()
+        .find(|o| o.start == block_at + 8)
+        .unwrap();
+    assert_eq!(o.state, ObjectState::Embedded, "{o:?}");
+    assert_eq!(o.tier, ObjectTier::Candidate, "{o:?}");
+}
+
+/// Fix round G3, I1: objects at one stride past a header, with no free list
+/// walked from it, are pool slots held to the candidate tier.
+#[test]
+fn a_pool_without_a_free_list_is_held_to_the_candidate_tier() {
+    let vt = 0x10_0000u64;
+    let pool = 0x30_0000u64;
+    let mut bytes = vec![0u8; 0x80];
+    for slot in [0x20usize, 0x40] {
+        bytes[slot..slot + 8].copy_from_slice(&vt.to_le_bytes());
+        bytes[slot + 8] = 1;
+    }
+    let regions = [(pool, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(vt, vt, 0, 1)]);
+    let walked = heaps(vec![block(pool, 0x80, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    for slot in [0x20u64, 0x40] {
+        let o = census
+            .objects
+            .iter()
+            .find(|o| o.start == pool + slot)
+            .unwrap();
+        assert_eq!(o.location, ObjectLocation::Pool, "{o:?}");
+        assert_eq!(o.tier, ObjectTier::Candidate, "{o:?}");
+    }
+}
+
+/// Fix round G3, I2: `object.heap` is the user start's: a member of a
+/// polymorphic owner gets no proof from the owner's block, and a copied
+/// vptr word in the owner's byte buffer is an embedded candidate, never
+/// observed on the owner's evidence.
+#[test]
+fn a_member_gets_no_heap_proof_from_its_owner() {
+    let (owner, member) = (0x10_0000u64, 0x10_0100u64);
+    let block_at = 0x30_0000u64;
+    let mut bytes = vec![0u8; 0x40];
+    bytes[0..8].copy_from_slice(&owner.to_le_bytes());
+    bytes[8] = 1;
+    bytes[0x20..0x28].copy_from_slice(&member.to_le_bytes());
+    let regions = [(block_at, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![head(owner, owner, 0, 1), head(member, member, 0, 1)]);
+    let walked = heaps(vec![block(block_at, 0x40, BlockState::Busy)]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let o = census
+        .objects
+        .iter()
+        .find(|o| o.start == block_at + 0x20)
+        .unwrap();
+    assert_eq!(o.state, ObjectState::Embedded);
+    assert_eq!(o.proofs, vec![ObjectProof::Embedded], "{o:?}");
+    assert_eq!(o.tier, ObjectTier::Candidate);
+    let at_start = census.objects.iter().find(|o| o.start == block_at).unwrap();
+    assert!(at_start.proofs.contains(&ObjectProof::Heap));
+}
+
+/// Fix round G3, M1: one head seen twice at one start (a `cdOffset`
+/// displacement the dump itself supplies makes two words of one head name
+/// one start) is one head: not the class's two tables, not MI.
+#[test]
+fn one_head_seen_twice_is_one_head() {
+    let vt = 0x10_0000u64;
+    let block_at = 0x30_0000u64;
+    let mut h = head(vt, vt, 0, 2);
+    h.cd_offset = 4;
+    let mut bytes = vec![0u8; 0x40];
+    // A word at +0x8 (the displacement before it 0) and at +0x18 (the
+    // displacement before it 0x10): both name the start +0x8.
+    bytes[0x8..0x10].copy_from_slice(&vt.to_le_bytes());
+    bytes[0x14..0x18].copy_from_slice(&0x10i32.to_le_bytes());
+    bytes[0x18..0x20].copy_from_slice(&vt.to_le_bytes());
+    bytes[0x20] = 1;
+    let regions = [(block_at, bytes.as_slice())];
+    let prepared = Prepared::from_heads(vec![h]);
+    let mut b = block(block_at, 0x40, BlockState::Busy);
+    b.user_address = Some(block_at + 8);
+    let walked = heaps(vec![b]);
+    let census = run(&regions, &walked, &prepared, &[], &OwnedMemory::new());
+    let o = census
+        .objects
+        .iter()
+        .find(|o| o.start == block_at + 8)
+        .unwrap();
+    assert!(!o.proofs.contains(&ObjectProof::Mi), "{o:?}");
+    assert_eq!(o.exactness, ClassExactness::AtLeast, "{o:?}");
+    assert_ne!(o.tier, ObjectTier::Proven, "{o:?}");
+}
+
+/// Fix round G3, M6: lists handed in out of order are sorted in a copy, not
+/// searched wrong: the census of unsorted heads and stores is the census of
+/// sorted ones.
+#[test]
+fn a_prepared_out_of_order_is_sorted_not_searched_wrong() {
+    let l = lifecycle();
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+    let mut shuffled = l.prepared.clone();
+    shuffled.heads.insert(0, head(0x7f_0000, 0x7f_0000, 0, 1));
+    shuffled.stores.reverse();
+    shuffled.functions.reverse();
+    assert!(!in_order(&shuffled));
+    let sorted = in_order_copy(&shuffled);
+    assert!(in_order(&sorted));
+    let census = run(&regions, &walked, &shuffled, &threads, &l.code);
+    assert_eq!(state_at(&census, a), Some("in_construction"));
+    assert_eq!(
+        census,
+        run(&regions, &walked, &sorted, &threads, &l.code),
+        "the same census"
+    );
+}
+
+/// Fix round G3, I5: a thread ID the thread list names twice is found, so
+/// the census refuses it by name instead of pairing a context with the
+/// wrong listing (and asking the loader once per duplicate).
+#[test]
+fn a_thread_listed_twice_is_found() {
+    let listed = [
+        (4, 0x1000),
+        (9, 0x2000),
+        (4, 0x3000),
+        (7, 0x4000),
+        (9, 0x5000),
+    ];
+    assert_eq!(
+        super::dump::listed_twice(&listed),
+        BTreeSet::from([4u32, 9])
+    );
+    assert!(super::dump::listed_twice(&[(1, 0), (2, 0)]).is_empty());
+}
+
+/// Fix round G3, I4: the executable sections of a module the census has no
+/// types in are read from its headers as frame boundaries; its data
+/// sections are not taken.
+#[test]
+fn a_module_without_types_gives_its_executable_sections_as_boundaries() {
+    let base = 0x50_0000u64;
+    let mut image = vec![0u8; 0x400];
+    image[0] = b'M';
+    image[1] = b'Z';
+    image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    image[0x80..0x84].copy_from_slice(b"PE\0\0");
+    image[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+    image[0x94..0x96].copy_from_slice(&0xf0u16.to_le_bytes());
+    let table = 0x80 + 0x18 + 0xf0;
+    let row = |name: &[u8], rva: u32, size: u32, chars: u32| -> [u8; 40] {
+        let mut r = [0u8; 40];
+        r[..name.len()].copy_from_slice(name);
+        r[8..12].copy_from_slice(&size.to_le_bytes());
+        r[12..16].copy_from_slice(&rva.to_le_bytes());
+        r[36..40].copy_from_slice(&chars.to_le_bytes());
+        r
+    };
+    image[table..table + 40].copy_from_slice(&row(b".text", 0x1000, 0x800, 0x6000_0020));
+    image[table + 40..table + 80].copy_from_slice(&row(b".data", 0x2000, 0x100, 0xc000_0040));
+    let memory = code_at(base, &image);
+    let spans = prepare::boundary_spans(&[(base, 0x3000)], &memory);
+    assert_eq!(
+        spans,
+        vec![ImageSpan::new(base + 0x1000, base + 0x1800, true, false)]
+    );
+}
+
+/// Fix round G3, C2 on x86: a constructor that stores its vptr and parks in
+/// a case behind a jump table, on a map of starts alone: no entry's flow and
+/// no store's flow reaches the call, so the function cannot be named. It
+/// used to pass, and the object read live (proven, with two vfptrs, on the
+/// witness's x86 legs); it is an uncertain frame, and the object unknown.
+#[test]
+fn an_x86_frame_no_flow_reaches_is_uncertain_not_passed() {
+    let vt = 0x10_0000u64;
+    let text = 0x20_0000u64;
+    let mut b = vec![0xccu8; 0x40];
+    // 0: mov dword [ecx], vt; 6: jmp dword [eax*4+0x200030]; ...;
+    // 0x20: call +0; 0x25: ret
+    b[0..2].copy_from_slice(&[0xc7, 0x01]);
+    b[2..6].copy_from_slice(&(vt as u32).to_le_bytes());
+    b[6..9].copy_from_slice(&[0xff, 0x24, 0x85]);
+    b[9..13].copy_from_slice(&((text + 0x30) as u32).to_le_bytes());
+    b[0x20..0x25].copy_from_slice(&[0xe8, 0, 0, 0, 0]);
+    b[0x25] = 0xc3;
+    let code = code_at(text, &b);
+    let prepared = Prepared {
+        heads: vec![VftableHead::primary(vt, 4)],
+        stores: vec![VptrStore::new(text, vt, false)],
+        spans: vec![ImageSpan::new(text, text + 0x40, true, false)],
+        functions: vec![FunctionSpan::new(text, None)],
+        chain_heads: BTreeMap::from([(vt, vec![vt])]),
+        seeded_classes: vec![vt],
+        ..Prepared::default()
+    };
+    let a = 0x40_0000u64;
+    let oa = object(vt);
+    let s = 0x30_0000u64;
+    let bytes = stack32(&[text + 0x25, a]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let threads = [ThreadRoots::new(5, 4, (s, s + 8)).with_context(s, vec![])];
+    let census = run(&regions, &walked, &prepared, &threads, &code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert_eq!(o.state.name(), "live", "{o:?}");
+    assert!(o.proofs.contains(&ObjectProof::LifecycleUnknown), "{o:?}");
+    let r = census
+        .refusals
+        .iter()
+        .find(|r| r.code == CENSUS_LIFECYCLE_UNDECIDED)
+        .unwrap();
+    assert_eq!(r.subject, "thread 5 32-bit lifecycle");
 }

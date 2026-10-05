@@ -174,6 +174,7 @@
 //! | `PE0194` | `census-analysis-capped` | Refused | the object census reached one of its ceilings — [`MAX_CENSUS_MODULES`](crate::limits::MAX_CENSUS_MODULES) modules or [`MAX_CENSUS_IMAGE_BYTES`](crate::limits::MAX_CENSUS_IMAGE_BYTES) bytes of mapped image analysed (the records it holds the least evidence of types for are the ones cut, and their code counts as never read), a vftable head of a width that is neither 4 nor 8, a thread world of such a width, [`MAX_VPTR_STORES`](crate::objects::MAX_VPTR_STORES) store matches, [`MAX_FLOW_STEPS`](crate::objects::MAX_FLOW_STEPS) flow steps (in preparation or in the census), [`MAX_CODE_ADDRESSES`](crate::objects::MAX_CODE_ADDRESSES) return-address candidates, or the destructor walk's bound — named in the subject; the work past it is not done, and every object whose construction or destruction would rest on it is `object.lifecycle.unknown` (task K2) |
 //! | `PE0195` | `census-code-not-captured` | Refused | an executable section of a module the object census could not read whole — neither the dump nor the module's file supplies some of its bytes: the vptr stores in the unread bytes are not known, so a thread frame whose return address lies in that section decides nothing and every object it would have judged is `object.lifecycle.unknown` (task K2 stage GREEN part 2) |
 //! | `PE0196` | `census-object-suppressed` | Refused | vptr words the object census found and did not report as objects, by the two rules that cannot tell a copy from an instance: a zero tail where a real instance of the class has a non-zero one (a decoy), and a lone object on a stack whose pointer the dump does not hold. Counted and listed by address, so a reader of the facts sees what was withheld (task K2 stage GREEN part 2) |
+//! | `PE0197` | `census-lifecycle-undecided` | Refused | objects a thread holds whose construction or destruction the object census could not decide, each `object.lifecycle.unknown`: one per thread world (subject `thread <id> <N>-bit lifecycle`, or `every thread lifecycle` for a ceiling that is no thread's), naming why — a frame in code the census did not read, a call its flow does not reach or reaches with an unknown state, a store not on every path, a register it cannot prove is `this`, a class no destructor walk covers, a ceiling — and listing the objects by start. It excuses no empty census (task K2 fix round G3) |
 //! | `PE0200` | `context-recorded-unreadable` | Refused | [`Wow64ContextRefusal::RecordedUnreadable`](crate::wow64_context::Wow64ContextRefusal) — the dump's own record of a thread's context at the presented width could not be read (task WOW64-CTX) |
 //! | `PE0201` | `context-no-such-thread` | Refused | [`Wow64ContextRefusal::NoSuchThread`](crate::wow64_context::Wow64ContextRefusal) — the thread list has no thread of that id (task WOW64-CTX) |
 //! | `PE0202` | `context-unsupported-architecture` | Refused | [`Wow64ContextRefusal::UnsupportedArchitecture`](crate::wow64_context::Wow64ContextRefusal) — an ARM64 dump has no x86 register file (task WOW64-CTX) |
@@ -878,6 +879,8 @@ pub const CENSUS_ANALYSIS_CAPPED: &str = "PE0194";
 pub const CENSUS_CODE_NOT_CAPTURED: &str = "PE0195";
 /// `PE0196`.
 pub const CENSUS_OBJECT_SUPPRESSED: &str = "PE0196";
+/// `PE0197` (task K2 fix round G3).
+pub const CENSUS_LIFECYCLE_UNDECIDED: &str = "PE0197";
 
 // Task WOW64-CTX: the refusals of a thread's context of a width, one code
 // per `wow64_context::Wow64ContextRefusal` variant, in the block from PE0200.
@@ -1610,6 +1613,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Refused],
     },
     CodeEntry {
+        code: CENSUS_LIFECYCLE_UNDECIDED,
+        name: "census-lifecycle-undecided",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
         code: CONTEXT_RECORDED_UNREADABLE,
         name: "context-recorded-unreadable",
         severities: &[Severity::Refused],
@@ -1775,10 +1783,11 @@ mod tests {
         assert_eq!(known_code("PE0194"), Some("PE0194"));
         assert_eq!(known_code("PE0195"), Some("PE0195"));
         assert_eq!(known_code("PE0196"), Some("PE0196"));
+        assert_eq!(known_code("PE0197"), Some("PE0197"));
         assert_eq!(
-            known_code("PE0197"),
+            known_code("PE0198"),
             None,
-            "K2 issued PE0190..PE0196 (PE0194 in its resource-bound round, PE0195 and PE0196 in stage GREEN part 2), nothing past it"
+            "K2 issued PE0190..PE0197 (PE0194 in its resource-bound round, PE0195 and PE0196 in stage GREEN part 2, PE0197 in fix round G3), nothing past it"
         );
         assert_eq!(known_code("PE0200"), Some("PE0200"));
         assert_eq!(known_code("PE0212"), Some("PE0212"));

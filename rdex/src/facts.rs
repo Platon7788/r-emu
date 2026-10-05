@@ -202,7 +202,7 @@
 //!   [`census_of_dump`] is the door: a [`crate::MinidumpLoader`] and its
 //!   heap walk in, under [`CensusOptions`] (a cancel probe), a [`Census`]
 //!   out — [`ReportedObject`]s with state, tier, location and proofs, and
-//!   the refusals `PE0190`..`PE0196`. [`census`] is the same rule over
+//!   the refusals `PE0190`..`PE0197`. [`census`] is the same rule over
 //!   inputs a caller gathered ([`CensusInput`]: captured ranges, the heap
 //!   walk, the [`Prepared`] catalog, each thread's [`ThreadRoots`] per
 //!   world, and the memory code is read from). [`prepare`] builds the
