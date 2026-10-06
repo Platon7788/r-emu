@@ -378,8 +378,12 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
             "rdex/src/pe_exports.rs",
             "rdex/src/minidump_modules/module_set.rs",
             "rdex/src/minidump_modules.rs",
+            "rdex/src/objects/mod.rs",
+            "rdex/src/objects/prepare.rs",
+            "rdex/src/objects/dataflow.rs",
+            "rdex/src/wow64_context.rs",
         ],
-        "the record covers the two loader-parity parsers and task MODSRC's module set and hidden-module door, in this order"
+        "the record covers the two loader-parity parsers, task MODSRC's module set and hidden-module door, then the object census and the WOW64 context (task K2 mutation sweep), in this order"
     );
     for file in &files {
         assert!(file.measured, "{}: no measured: line", file.path);
