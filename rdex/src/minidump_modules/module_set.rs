@@ -2373,8 +2373,9 @@ fn disagreeing_names(
 /// One memory-info row per base, sorted by base, no row overlapping the next —
 /// the same rows for both doors (fix round M-FINAL, I-3; M-FINAL2, I-B). A
 /// writer is free to list one base twice; where the rows at a base disagree,
-/// the safe reading wins — `MEM_IMAGE` if either is, the committed state if
-/// either is, an executable protection if either has one, the larger size.
+/// the safe reading wins — `MEM_IMAGE` if either is, not `MEM_MAPPED` if either
+/// is not, the committed state if either is, an executable `Protect` or
+/// `AllocationProtect` if either has one, the larger size.
 /// Then a row whose end passes the next row's base is the same contradiction —
 /// one enlarged `RegionSize` would carry its type over the neighbour's memory —
 /// and it is clipped to that base. Both are named once per dump (`PE0234`,
@@ -2404,14 +2405,23 @@ pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>
         if disagreeing.len() < INCONSISTENT_IMAGES_LISTED && !disagreeing.contains(&row.base) {
             disagreeing.push(row.base);
         }
-        if row.kind == MEM_IMAGE {
+        if row.kind == MEM_IMAGE || kept.kind == MEM_IMAGE {
             kept.kind = MEM_IMAGE;
+        } else if row.kind != MEM_MAPPED {
+            // Not a data-file view if either row says otherwise. A mapped
+            // reading of a private or image row would make the header data.
+            kept.kind = row.kind;
         }
         if row.state == MEM_COMMIT {
             kept.state = MEM_COMMIT;
         }
         if kept.protection & PAGE_EXECUTE_ANY == 0 && row.protection & PAGE_EXECUTE_ANY != 0 {
             kept.protection = row.protection;
+        }
+        if kept.allocation_protection & PAGE_EXECUTE_ANY == 0
+            && row.allocation_protection & PAGE_EXECUTE_ANY != 0
+        {
+            kept.allocation_protection = row.allocation_protection;
         }
         kept.size = kept.size.max(row.size);
     }
@@ -2436,7 +2446,7 @@ pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>
     let mut said = Vec::new();
     if count > 0 {
         said.push(format!(
-            "{count} more row(s) at a base it already listed, disagreeing with the first about the region (at {}): the rows are read as one, MEM_IMAGE, committed and executable where either says so, and the larger size",
+            "{count} more row(s) at a base it already listed, disagreeing with the first about the region (at {}): the rows are read as one, MEM_IMAGE if either is and never MEM_MAPPED unless both are, committed, and executable in Protect or AllocationProtect where either says so, and the larger size",
             disagreeing
                 .iter()
                 .map(|base| format!("{base:#x}"))

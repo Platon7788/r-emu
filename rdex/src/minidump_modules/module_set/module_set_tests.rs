@@ -2171,6 +2171,61 @@ fn only_a_header_on_a_granule_begins_a_mapping() {
     assert!(!run(0x1_1000, Some(0x1000)).begins_a_mapping());
 }
 
+/// S2: two rows at one base that disagree on type never merge to `MEM_MAPPED`,
+/// and an execute bit in either `AllocationProtect` is kept. A mapped header
+/// row beside a private one is therefore not a data-file view.
+#[test]
+fn rows_that_disagree_on_type_do_not_merge_to_a_mapped_view() {
+    let mapped = InfoRow {
+        kind: MEM_MAPPED,
+        protection: 0x02,
+        allocation_protection: 0x02,
+        ..row(0x10_0000, 0x1000, 0x10_0000, MEM_MAPPED)
+    };
+    let private = InfoRow {
+        kind: MEM_PRIVATE,
+        protection: 0x04,
+        allocation_protection: 0x20,
+        ..row(0x10_0000, 0x1000, 0x10_0000, MEM_PRIVATE)
+    };
+    for pair in [vec![mapped, private], vec![private, mapped]] {
+        let (rows, entry) = resolve_rows(pair);
+        assert_eq!(rows.len(), 1);
+        assert_ne!(
+            rows[0].kind, MEM_MAPPED,
+            "never MEM_MAPPED if either is not"
+        );
+        assert_ne!(
+            rows[0].allocation_protection & 0xF0,
+            0,
+            "execute if either AllocationProtect has it"
+        );
+        assert!(entry.is_some());
+        let data_view = rows[0].kind == MEM_MAPPED
+            && (rows[0].protection | rows[0].allocation_protection) & 0xF0 == 0;
+        let verdict = judge_header(
+            HeaderWitness {
+                own: Some(false),
+                allocation: Some(false),
+                data_view,
+                kind: Some(rows[0].kind),
+            },
+            || HeaderLayout::FileLayout,
+        );
+        assert_ne!(verdict, SweptHeader::DataMemory);
+    }
+    // Both mapped, one allocated executable: the execute bit survives, so the
+    // merged row is still not a data view.
+    let quiet = mapped;
+    let allocated = InfoRow {
+        allocation_protection: 0x20,
+        ..mapped
+    };
+    let (rows, _) = resolve_rows(vec![quiet, allocated]);
+    assert_eq!(rows[0].kind, MEM_MAPPED);
+    assert_eq!(rows[0].allocation_protection, 0x20);
+}
+
 /// Fix round M-FINAL, I-3: one row per base for both doors, in list order. An
 /// identical repeat is folded without a word; a disagreeing one is read the
 /// safe way — `MEM_IMAGE`, committed, executable where either says so, the
