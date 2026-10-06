@@ -1916,7 +1916,7 @@ impl MinidumpLoader<'_> {
                 name: None,
                 other_names: Vec::new(),
                 extent: seconds.extent(base, size, known.get(&base).copied().flatten()),
-                bytes: module_set::ModuleBytes {
+                bytes: module_set::ModuleCapture {
                     captured: 0,
                     header: false,
                 },
@@ -2609,7 +2609,7 @@ fn header_sweep_every(
 
 mod module_set;
 pub use module_set::{
-    HeaderLayout, ModuleBytes, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
+    HeaderLayout, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
     ModuleSet, SetModule, TypedRun,
 };
 
@@ -2823,7 +2823,7 @@ mod tests {
                     allocation: proven.then_some(size),
                     typed: None,
                 },
-                bytes: module_set::ModuleBytes {
+                bytes: module_set::ModuleCapture {
                     captured: 0,
                     header: false,
                 },

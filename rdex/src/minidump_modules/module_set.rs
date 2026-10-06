@@ -433,10 +433,15 @@ fn page_up(value: u64) -> u64 {
 /// How much of a module the dump holds. A module with `captured == 0` is an
 /// entry nothing can be read out of — the shape a consumer renders as a bare
 /// address — and the set reports the count of them as `PE0223`.
+///
+/// Named `ModuleCapture` rather than `ModuleBytes` (its name on the MODSRC
+/// branch) when it entered the facts with version 19: the facade already holds
+/// [`byte_source::ModuleBytes`](crate::byte_source::ModuleBytes), the reader of
+/// a mapped module's bytes, and one name cannot be two items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
-pub struct ModuleBytes {
+pub struct ModuleCapture {
     /// Bytes of `[base, base + size)` the dump captured.
     pub captured: u64,
     /// The page at `base` is captured and begins an `MZ`/`PE` header, so a
@@ -444,7 +449,7 @@ pub struct ModuleBytes {
     pub header: bool,
 }
 
-impl ModuleBytes {
+impl ModuleCapture {
     /// Nothing of this module is in the dump.
     pub fn is_empty(&self) -> bool {
         self.captured == 0
@@ -477,7 +482,7 @@ pub struct SetModule {
     /// source agrees.
     pub other_names: Vec<ModuleName>,
     /// How much of it the dump holds.
-    pub bytes: ModuleBytes,
+    pub bytes: ModuleCapture,
 }
 
 impl SetModule {
@@ -675,7 +680,7 @@ impl MinidumpLoader<'_> {
                         allocation: None,
                         typed: None,
                     },
-                    bytes: ModuleBytes {
+                    bytes: ModuleCapture {
                         captured: 0,
                         header: false,
                     },
@@ -739,7 +744,7 @@ impl MinidumpLoader<'_> {
                                         allocation: None,
                                         typed: None,
                                     },
-                                    bytes: ModuleBytes {
+                                    bytes: ModuleCapture {
                                         captured: 0,
                                         header: false,
                                     },
@@ -913,7 +918,7 @@ impl MinidumpLoader<'_> {
                         allocation: seconds.allocation(run.base),
                         typed: (!seconds.trusts(run.base)).then_some(run.typed()),
                     },
-                    bytes: ModuleBytes {
+                    bytes: ModuleCapture {
                         captured: 0,
                         header: false,
                     },
@@ -999,7 +1004,7 @@ impl MinidumpLoader<'_> {
                             allocation: seconds.allocation(base),
                             typed: None,
                         },
-                        bytes: ModuleBytes {
+                        bytes: ModuleCapture {
                             captured: 0,
                             header: true,
                         },
@@ -2313,9 +2318,14 @@ impl Captured {
 
 /// How much of `[base, base + size)` the dump holds, and whether a PE header
 /// begins it ([`header_at`]).
-fn bytes_of(captured: &Captured, memory: &MinidumpMemory<'_>, base: u64, size: u64) -> ModuleBytes {
+fn bytes_of(
+    captured: &Captured,
+    memory: &MinidumpMemory<'_>,
+    base: u64,
+    size: u64,
+) -> ModuleCapture {
     step();
-    ModuleBytes {
+    ModuleCapture {
         captured: captured.held(base, u128::from(base) + u128::from(size)),
         header: header_at(memory, base).is_some(),
     }

@@ -3456,7 +3456,7 @@ mod mutants;
 #[test]
 fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
     use crate::minidump_modules::{
-        ModuleBytes, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet,
+        ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet,
         SetModule,
     };
     let member =
@@ -3475,7 +3475,7 @@ fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
                 allocation: None,
                 typed: None,
             },
-            bytes: ModuleBytes {
+            bytes: ModuleCapture {
                 captured: 0,
                 header: false,
             },

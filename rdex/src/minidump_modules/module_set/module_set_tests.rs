@@ -59,7 +59,7 @@ fn module(base: u64, claimed: u64, header: Option<u64>, allocation: Option<u64>)
             allocation,
             typed: None,
         },
-        bytes: ModuleBytes {
+        bytes: ModuleCapture {
             captured: 0,
             header: false,
         },
@@ -179,7 +179,7 @@ fn a_module_with_no_name_is_labelled_by_its_address_and_says_so() {
             allocation: None,
             typed: None,
         },
-        bytes: ModuleBytes {
+        bytes: ModuleCapture {
             captured: 0x1000,
             header: true,
         },
@@ -205,7 +205,7 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
             allocation: None,
             typed: None,
         },
-        bytes: ModuleBytes {
+        bytes: ModuleCapture {
             captured: 0,
             header: false,
         },
@@ -821,7 +821,7 @@ fn a_header_inside_a_claimed_range_is_a_member_with_its_own_provenance() {
             allocation: None,
             typed: None,
         },
-        bytes: ModuleBytes {
+        bytes: ModuleCapture {
             captured: 0x2000,
             header: true,
         },

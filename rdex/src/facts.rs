@@ -234,6 +234,23 @@
 //!   it for each world's stack pointer, and a world it refuses carries the
 //!   refusal itself as [`ThreadRoots`]`::no_context`, whose sentence leads the
 //!   `PE0191` message.
+//!   Also in version 19 (task MODSRC, folded in before it is published): the
+//!   authoritative module set of a dump, what
+//!   [`MinidumpLoader::module_set`](crate::MinidumpLoader::module_set) and
+//!   `module_set_with` answer — a [`ModuleSet`] of [`SetModule`]s, each with
+//!   its [`ModuleProvenance`] (the module list, `PEB.Ldr`, a `MEM_IMAGE`
+//!   allocation, the header sweep, or a header inside another image's claim,
+//!   with its [`HeaderLayout`]), its [`ModuleExtent`] (and [`TypedRun`]), its
+//!   [`ModuleName`] and where it came from ([`ModuleNameSource`]), and how
+//!   much of it the dump holds ([`ModuleCapture`]), plus the set's diagnostics
+//!   `PE0220`..`PE0235`; the two limits on the names it reads,
+//!   [`MAX_MODULE_SET_NAME`] and [`MAX_MODULE_SET_NAMES_PER_BASE`]. Every
+//!   struct and enum is `#[non_exhaustive]`. `hidden_modules` and its two
+//!   lenient doors keep their signatures and share the set's judgement of a
+//!   header: the strict door now also refuses on `PE0226`, `PE0230`, `PE0231`
+//!   and `PE0234`, and the lenient doors return `PE0225`, `PE0226`, `PE0230`,
+//!   `PE0232` and `PE0234` among their diagnostics. [`census_of_dump`] takes
+//!   its modules from the set, with the set's diagnostics among its refusals.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -459,3 +476,10 @@ pub use crate::objects::{
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};
+
+// ── The authoritative module set of a dump, each image with its evidence (MODSRC) ─
+pub use crate::limits::{MAX_MODULE_SET_NAME, MAX_MODULE_SET_NAMES_PER_BASE};
+pub use crate::minidump_modules::{
+    HeaderLayout, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
+    ModuleSet, SetModule, TypedRun,
+};
