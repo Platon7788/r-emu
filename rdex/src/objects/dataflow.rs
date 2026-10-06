@@ -595,16 +595,6 @@ struct Walk {
     vector_test: bool,
 }
 
-/// Where a memory operand points, relative to `this`.
-enum ThisStore {
-    /// Not through `this`.
-    No,
-    /// At `this + offset`.
-    At(i64),
-    /// Through `this`, at an offset the flow cannot say (an index).
-    Somewhere,
-}
-
 impl Walk {
     fn displacement(&self, insn: &Instruction) -> i64 {
         if self.width == 8 {
@@ -630,20 +620,18 @@ impl Walk {
         }
     }
 
-    /// Where a memory operand's address lies relative to `this`.
-    fn through_this(&self, st: &State, insn: &Instruction) -> ThisStore {
-        if insn.is_ip_rel_memory_operand() {
-            return ThisStore::No;
+    /// The offset from `this` a memory operand's address lies at, when it
+    /// is `this + displacement`. An operand through `this` with an index, or
+    /// indexed by `this`, is at an offset the flow cannot say: no offset,
+    /// which is all the caller asks (K2 mutation sweep: a third answer for
+    /// that case was kept apart from "not through `this`" and read nowhere).
+    fn this_offset(&self, st: &State, insn: &Instruction) -> Option<i64> {
+        if insn.is_ip_rel_memory_operand() || insn.memory_index() != Register::None {
+            return None;
         }
-        let base = st.reg(insn.memory_base());
-        let index = st.reg(insn.memory_index());
-        match (base, insn.memory_index()) {
-            (Some(Val::This(k)), Register::None) => {
-                ThisStore::At(k.wrapping_add(self.displacement(insn)))
-            }
-            (Some(Val::This(_)), _) => ThisStore::Somewhere,
-            _ if matches!(index, Some(Val::This(_))) => ThisStore::Somewhere,
-            _ => ThisStore::No,
+        match st.reg(insn.memory_base()) {
+            Some(Val::This(k)) => Some(k.wrapping_add(self.displacement(insn))),
+            _ => None,
         }
     }
 
@@ -765,7 +753,7 @@ impl Walk {
             && !is_sp(insn.memory_base())
             && !(is_bp(insn.memory_base()) && st.bp.is_some())
         {
-            let place = self.through_this(&st, insn);
+            let place = self.this_offset(&st, insn);
             let stored = match op1 {
                 OpKind::Register => match st.reg(insn.op1_register()) {
                     Some(Val::Head(h)) if insn.op1_register().size() == usize::from(self.width) => {
@@ -783,7 +771,7 @@ impl Walk {
                 if let Err(i) = st.may.binary_search(&h) {
                     st.may.insert(i, h);
                 }
-                if let ThisStore::At(offset) = place
+                if let Some(offset) = place
                     && head_offset(h) == Some(offset)
                 {
                     self.out.this_heads.push(h);
@@ -1543,5 +1531,495 @@ mod tests {
         // 0: call; 5: jrcxz -> 0 (E3 F9); 7: ret
         let b = [0xe8, 0, 0, 0, 0, 0xe3, 0xf9, 0xc3];
         assert!(!facts(&b, 8, &[]).call(TEXT).unwrap().known);
+    }
+
+    /// An x86 scalar deleting destructor whose first call goes through
+    /// `call_bytes` (6 bytes: `call [IAT]` or `call [eax+IAT]`) to a callee
+    /// that pops the argument it was pushed (`ret 4`); `layout` writes the
+    /// IAT, thunks and callee into the code after the function. Whether the
+    /// census reads it as the deleting shape: only when the callee's pops
+    /// are known can `[esp+8]` after the call be the flags.
+    fn deleting_through(call_bytes: [u8; 6], layout: &dyn Fn(&mut Vec<u8>)) -> bool {
+        // 0: push esi; 1: mov esi, ecx; 3: push 0; 5: call ...;
+        // b: test byte ptr [esp+8], 1; 10: je +0a; 12: push 8; 14: push esi;
+        // 15: call delete (0x50); 1a: pop ecx; pop ecx; 1c: mov eax, esi;
+        // 1e: pop esi; 1f: ret 4
+        let mut b = vec![0x56, 0x8b, 0xf1, 0x6a, 0x00];
+        b.extend(call_bytes);
+        b.extend([
+            0xf6, 0x44, 0x24, 0x08, 0x01, 0x74, 0x0a, 0x6a, 0x08, 0x56, 0xe8,
+        ]);
+        b.extend((0x50i32 - 0x1a).to_le_bytes());
+        b.extend([0x59, 0x59, 0x8b, 0xc6, 0x5e, 0xc2, 0x04, 0x00]);
+        b.resize(0x40, 0xcc);
+        b.extend([0xc2, 0x04, 0x00]); // 0x40: the callee, ret 4
+        b.resize(0x50, 0xcc);
+        b.push(0xc3); // 0x50: operator delete
+        b.resize(0x80, 0xcc);
+        layout(&mut b);
+        facts(&b, 4, &[]).deleting
+    }
+
+    fn put32(b: &mut Vec<u8>, at: usize, v: u64) {
+        if b.len() < at + 4 {
+            b.resize(at + 4, 0xcc);
+        }
+        b[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+
+    /// K2 mutation sweep: an x86 call through the import address table
+    /// (`call [IAT]`) is a call whose callee's `ret imm16` is read — past a
+    /// `jmp` thunk or a `jmp [IAT]` thunk, and up to the scan's length — so
+    /// the stack pointer after it is known. A call through a register-based
+    /// operand, or a thunk that jumps through one, is not followed.
+    #[test]
+    fn a_call_through_the_import_table_is_followed_to_its_callee() {
+        let iat = TEXT + 0x80;
+        let direct = |at: u64| {
+            let mut c = [0xff, 0x15, 0, 0, 0, 0];
+            c[2..].copy_from_slice(&(at as u32).to_le_bytes());
+            c
+        };
+        let based = {
+            let mut c = [0xff, 0x90, 0, 0, 0, 0];
+            c[2..].copy_from_slice(&(iat as u32).to_le_bytes());
+            c
+        };
+        // The IAT names the callee.
+        assert!(deleting_through(direct(iat), &|b| put32(
+            b,
+            0x80,
+            TEXT + 0x40
+        )));
+        // The IAT names a `jmp [IAT2]` thunk at 0x90; IAT2 (0x88) the callee.
+        assert!(deleting_through(direct(iat), &|b| {
+            put32(b, 0x80, TEXT + 0x90);
+            put32(b, 0x88, TEXT + 0x40);
+            b.resize(0x96, 0xcc);
+            b[0x90..0x92].copy_from_slice(&[0xff, 0x25]);
+            put32(b, 0x92, TEXT + 0x88);
+        }));
+        // The IAT names a `jmp rel8` thunk at 0xa0 to the callee.
+        assert!(deleting_through(direct(iat), &|b| {
+            put32(b, 0x80, TEXT + 0xa0);
+            b.resize(0xa2, 0xcc);
+            b[0xa0..0xa2].copy_from_slice(&[0xeb, (0x40i32 - 0xa2) as u8]);
+        }));
+        // The callee's `ret 4` 600 bytes in (200 three-byte nops).
+        assert!(deleting_through(direct(iat), &|b| {
+            put32(b, 0x80, TEXT + 0x100);
+            b.resize(0x100, 0xcc);
+            for _ in 0..200 {
+                b.extend([0x0f, 0x1f, 0x00]);
+            }
+            b.extend([0xc2, 0x04, 0x00]);
+        }));
+        // `call [eax+IAT]`: not an import, not followed.
+        assert!(!deleting_through(based, &|b| put32(b, 0x80, TEXT + 0x40)));
+        // A thunk `jmp [eax+IAT2]`: not followed.
+        assert!(!deleting_through(direct(iat), &|b| {
+            put32(b, 0x80, TEXT + 0x90);
+            put32(b, 0x88, TEXT + 0x40);
+            b.resize(0x96, 0xcc);
+            b[0x90..0x92].copy_from_slice(&[0xff, 0xa0]);
+            put32(b, 0x92, TEXT + 0x88);
+        }));
+    }
+
+    /// K2 mutation sweep: `test dh, 1` reads bits 8 to 15 of the flags
+    /// register, never the low bit: with the size handed to the guarded
+    /// call it is still not the deleting shape (the low-bit test is).
+    #[test]
+    fn a_high_byte_test_is_not_the_flag_test() {
+        // test dh, 1; je +10; mov edx, 18h; call; ret
+        let b = [
+            0xf6, 0xc6, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(!facts(&b, 8, &[]).deleting);
+        let mut low = b;
+        low[1] = 0xc2; // test dl, 1
+        assert!(facts(&low, 8, &[]).deleting);
+    }
+
+    /// K2 mutation sweep: a slot is forgotten only by a write that
+    /// overlaps it: a byte written just past the spilled `this` keeps it;
+    /// and a join of two paths that agree on the stack pointer keeps the
+    /// frame's slots readable.
+    #[test]
+    fn a_write_just_past_a_slot_and_an_agreeing_join_keep_it() {
+        let with = |mid: &[u8]| -> FnFacts {
+            let mut b = vec![0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x83, 0xec, 0x28];
+            b.extend_from_slice(mid);
+            b.extend([0x48, 0x8b, 0x44, 0x24, 0x30]);
+            let at = TEXT + b.len() as u64;
+            b.extend(lea_rip(1, at, HEAD));
+            b.extend([0x48, 0x89, 0x08, 0x48, 0x83, 0xc4, 0x28, 0xc3]);
+            facts(&b, 8, &[HEAD])
+        };
+        // mov byte ptr [rsp+38h], 0: the byte after the spill at 30h.
+        assert_eq!(with(&[0xc6, 0x44, 0x24, 0x38, 0x00]).this_heads, vec![HEAD]);
+        // test edx, edx; je +0: two paths, one stack pointer.
+        assert_eq!(with(&[0x85, 0xd2, 0x74, 0x00]).this_heads, vec![HEAD]);
+    }
+
+    /// K2 mutation sweep: a join of a path the walk followed from the entry
+    /// and one from a loop head (not known) is not known.
+    #[test]
+    fn a_join_with_an_unknown_path_is_unknown() {
+        // 0: cmp ecx, 0; 3: je -> a; 5: nop (the loop head); 6: dec ecx;
+        // 8: jne -> 5; a: call; f: ret
+        let b = [
+            0x83, 0xf9, 0x00, 0x74, 0x05, 0x90, 0xff, 0xc9, 0x75, 0xfb, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(!facts(&b, 8, &[]).call(TEXT + 0xa).unwrap().known);
+    }
+
+    /// K2 mutation sweep: on x64 a call may change `r8`..`r11`: `this`
+    /// copied into `r8` before a call is not `this` after it.
+    #[test]
+    fn r8_is_volatile_across_an_x64_call() {
+        // mov r8, rcx; call; lea rax, [head]; mov [r8], rax; ret
+        let mut b = vec![0x4c, 0x8b, 0xc1, 0xe8, 0, 0, 0, 0];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(0, at, HEAD));
+        b.extend([0x49, 0x89, 0x00, 0xc3]);
+        assert!(facts(&b, 8, &[HEAD]).this_heads.is_empty());
+        // Without the call, r8 still holds `this`.
+        let mut b = vec![0x4c, 0x8b, 0xc1];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(0, at, HEAD));
+        b.extend([0x49, 0x89, 0x00, 0xc3]);
+        assert_eq!(facts(&b, 8, &[HEAD]).this_heads, vec![HEAD]);
+    }
+
+    /// K2 mutation sweep (fix round G5's charge): the window `facts_of`
+    /// reads is charged a step per 64 bytes — a 4 KiB window, 64 steps, on
+    /// top of the flow's own read of it, whatever the function's few
+    /// instructions cost.
+    #[test]
+    fn the_window_read_is_charged_a_step_per_64_bytes() {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
+        memory.write(TEXT, &[0xc3]).unwrap();
+        let prepared = Prepared::from_heads(Vec::new());
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        facts_of(TEXT, 8, &memory, &prepared, &mut budget, &[]).unwrap();
+        let spent = MAX_FLOW_STEPS - budget.left();
+        // The flow's own read of the window (64) and this one's (64), and
+        // the one instruction.
+        assert!((128..128 + 8).contains(&spent), "{spent}");
+    }
+
+    /// K2 mutation sweep: only a backward branch makes a loop head — a
+    /// forward `je` to a call, or a `call` back to the function's entry
+    /// (recursion, not a branch), leaves the call known.
+    #[test]
+    fn only_a_backward_branch_makes_a_loop_head() {
+        // 0: test edx, edx; 2: je -> 9; 4: nop x5; 9: call; e: ret
+        let b = [
+            0x85, 0xd2, 0x74, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(facts(&b, 8, &[]).call(TEXT + 9).unwrap().known);
+        // 0: nop; 1: call 0; 6: ret
+        let mut b = vec![0x90, 0xe8];
+        b.extend((-6i32).to_le_bytes());
+        b.push(0xc3);
+        assert!(facts(&b, 8, &[]).call(TEXT + 1).unwrap().known);
+    }
+
+    /// K2 mutation sweep: what a callee does to the stack pointer before its
+    /// `ret imm16`. Only a write *to* `esp` is believed to move it — an
+    /// exchange or an add of other registers is not one; `mov esp, eax` is;
+    /// an `int3` or a jump through a register ends the scan with nothing
+    /// known, whatever follows.
+    #[test]
+    fn only_a_write_to_the_stack_pointer_unsettles_a_callee() {
+        let pops = |code: &[u8]| {
+            let mut memory = OwnedMemory::new();
+            memory.map(TEXT, 0x1000, Permission::ALL).unwrap();
+            memory.write(TEXT, code).unwrap();
+            let mut budget = Budget::new(MAX_FLOW_STEPS);
+            ret_pops(TEXT, &memory, &mut budget).unwrap()
+        };
+        // xchg ebx, eax; ret 4
+        assert_eq!(pops(&[0x93, 0xc2, 0x04, 0x00]), Some(4));
+        // add eax, ebx; ret 4
+        assert_eq!(pops(&[0x01, 0xd8, 0xc2, 0x04, 0x00]), Some(4));
+        // mov esp, eax; ret
+        assert_eq!(pops(&[0x8b, 0xe0, 0xc3]), None);
+        // int3; ret 4
+        assert_eq!(pops(&[0xcc, 0xc2, 0x04, 0x00]), None);
+        // jmp eax; ret 4
+        assert_eq!(pops(&[0xff, 0xe0, 0xc2, 0x04, 0x00]), None);
+    }
+
+    /// K2 mutation sweep: an x86 frame slot written through `ebp` at a
+    /// negative displacement is the slot read through `esp` at the same
+    /// address: `push ebp; mov ebp, esp; push ecx; mov [ebp-4], ecx;
+    /// mov eax, [esp]; lea edx, head; mov [eax], edx`.
+    #[test]
+    fn a_negative_displacement_names_the_same_slot_through_either_base() {
+        let head = HEAD;
+        let mut b = vec![0x55, 0x8b, 0xec, 0x51, 0x89, 0x4d, 0xfc, 0x8b, 0x04, 0x24];
+        // mov edx, head (imm32); mov [eax], edx
+        b.push(0xba);
+        b.extend((head as u32).to_le_bytes());
+        b.extend([0x89, 0x10, 0x59, 0x5d, 0xc3]);
+        assert_eq!(facts(&b, 4, &[head]).this_heads, vec![head]);
+    }
+
+    /// K2 mutation sweep: a memory operand with an index register is no
+    /// stack slot — `mov rax, [rsp+rbx+8]` does not read the spilled `this`
+    /// at `[rsp+8]`.
+    #[test]
+    fn an_indexed_operand_is_no_stack_slot() {
+        // mov [rsp+8], rcx; mov rax, [rsp+rbx+8]; lea rcx, [head]; mov [rax], rcx; ret
+        let mut b = vec![0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8b, 0x44, 0x1c, 0x08];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(1, at, HEAD));
+        b.extend([0x48, 0x89, 0x08, 0xc3]);
+        assert!(facts(&b, 8, &[HEAD]).this_heads.is_empty());
+        // Without the index it is the slot.
+        let mut b = vec![0x48, 0x89, 0x4c, 0x24, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x08];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(1, at, HEAD));
+        b.extend([0x48, 0x89, 0x08, 0xc3]);
+        assert_eq!(facts(&b, 8, &[HEAD]).this_heads, vec![HEAD]);
+    }
+
+    /// K2 mutation sweep: `this` is a pointer, followed only in a register
+    /// of the pointer's width (`mov eax, ecx` on x64 truncates it); the
+    /// flags are followed in 32 or 64 bits, not in a byte register.
+    #[test]
+    fn a_value_is_followed_only_in_a_register_it_fits() {
+        // mov eax, ecx; lea rdx, [head]; mov [rax], rdx; ret
+        let mut b = vec![0x89, 0xc8];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(2, at, HEAD));
+        b.extend([0x48, 0x89, 0x10, 0xc3]);
+        assert!(facts(&b, 8, &[HEAD]).this_heads.is_empty());
+        // mov al, dl; test al, 1; je +10; mov edx, 18h; call; ret
+        let b = [
+            0x88, 0xd0, 0xa8, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(!facts(&b, 8, &[]).deleting);
+        // mov eax, edx; test al, 1 reads the low byte of a 32-bit copy.
+        let b = [
+            0x89, 0xd0, 0xa8, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(facts(&b, 8, &[]).deleting);
+    }
+
+    /// K2 mutation sweep: the deleting shape's flag tests — `bt edx, 0`
+    /// counts; a low bit (`and eax, 1`) is tested by `test eax, eax`, not by
+    /// `test eax, ebx`.
+    #[test]
+    fn the_flag_test_shapes_bt_and_a_tested_low_bit() {
+        // bt edx, 0; jae +10; mov edx, 18h; call; ret
+        let b = [
+            0x0f, 0xba, 0xe2, 0x00, 0x73, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(facts(&b, 8, &[]).deleting);
+        // mov eax, edx; and eax, 1; test eax, <r>; je +10; mov edx, 18h; call; ret
+        let low = |test: [u8; 2]| {
+            let mut b = vec![0x89, 0xd0, 0x83, 0xe0, 0x01];
+            b.extend(test);
+            b.extend([0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3]);
+            facts(&b, 8, &[]).deleting
+        };
+        assert!(low([0x85, 0xc0]), "test eax, eax");
+        assert!(!low([0x85, 0xd8]), "test eax, ebx");
+    }
+
+    /// K2 mutation sweep: the guarded call must come within twelve
+    /// instructions of the branch that guards it, wherever in the function
+    /// that branch is.
+    #[test]
+    fn the_guarded_call_lies_within_the_guard_window() {
+        // nop x20; test dl, 1; je; nop x<n>; mov edx, 18h; call; ret
+        let shape = |n: usize| {
+            let mut b = vec![0x90; 20];
+            b.extend([0xf6, 0xc2, 0x01, 0x74, (n + 5 + 5) as u8]);
+            b.extend(std::iter::repeat_n(0x90, n));
+            b.extend([0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3]);
+            facts(&b, 8, &[]).deleting
+        };
+        assert!(shape(9), "the call 11 instructions after the branch");
+        assert!(!shape(13), "the call 15 instructions after the branch");
+    }
+
+    /// x64: `mov [rsp+8], rcx` (the spill), `mid`, then a reload of the
+    /// spill and a store of the head through it — `reload` names the reload
+    /// (`mov rax, [rsp+8]` unless the frame moved), `lea rcx, [head];
+    /// mov [rax], rcx; ret`. The heads stored through `this`: whether the
+    /// spilled `this` survived `mid`.
+    fn spill_survives(mid: &[u8], reload: &[u8]) -> bool {
+        let mut b = vec![0x48, 0x89, 0x4c, 0x24, 0x08];
+        b.extend_from_slice(mid);
+        b.extend_from_slice(reload);
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(1, at, HEAD));
+        b.extend([0x48, 0x89, 0x08, 0xc3]);
+        facts(&b, 8, &[HEAD]).this_heads == vec![HEAD]
+    }
+
+    const RELOAD_RSP8: [u8; 5] = [0x48, 0x8b, 0x44, 0x24, 0x08]; // mov rax, [rsp+8]
+    const RELOAD_RBP16: [u8; 4] = [0x48, 0x8b, 0x45, 0x10]; // mov rax, [rbp+16]
+
+    /// K2 mutation sweep: how the frame's registers move the stack pointer
+    /// the spill is read back through.
+    #[test]
+    fn the_stack_pointer_follows_the_frame() {
+        // Nothing: read back.
+        assert!(spill_survives(&[], &RELOAD_RSP8));
+        // push rbx; pop rbx: the pop restores the stack pointer.
+        assert!(spill_survives(&[0x53, 0x5b], &RELOAD_RSP8));
+        // add rax, 8: not the stack pointer.
+        assert!(spill_survives(&[0x48, 0x83, 0xc0, 0x08], &RELOAD_RSP8));
+        // lea rsp, [rsp-10h]: the stack pointer moved by -16.
+        assert!(spill_survives(
+            &[0x48, 0x8d, 0x64, 0x24, 0xf0],
+            &[0x48, 0x8b, 0x44, 0x24, 0x18]
+        ));
+        // lea rsp, [rax]: lost.
+        assert!(!spill_survives(&[0x48, 0x8d, 0x20], &RELOAD_RSP8));
+        // push rbp; mov rbp, rsp; sub rsp, 20h; leave: back where it was.
+        assert!(spill_survives(
+            &[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20, 0xc9],
+            &RELOAD_RSP8
+        ));
+        // push rbp; mov rbp, rsp; sub rsp, 20h; mov rax, rbp: a copy of the
+        // frame pointer moves no stack pointer.
+        assert!(spill_survives(
+            &[
+                0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xe8
+            ],
+            &[0x48, 0x8b, 0x44, 0x24, 0x30]
+        ));
+        // push rbp; mov rbp, rsp; lea rsp, [rbp+rax]: lost (an index).
+        assert!(!spill_survives(
+            &[0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x64, 0x05, 0x00],
+            &[0x48, 0x8b, 0x44, 0x24, 0x10]
+        ));
+    }
+
+    /// K2 mutation sweep: what forgets the spill — a write through a lost
+    /// stack or frame pointer, a write through an unknown pointer once a
+    /// stack address escaped, a call once one escaped (a copy of `rsp` or
+    /// of a frame pointer set from it, or a `lea` of a frame address) — and
+    /// what does not (a copy of another register, a byte written below it).
+    #[test]
+    fn what_may_overwrite_a_spill() {
+        // push rbp; mov rbp, rsp; and rsp, -16; mov [rsp], rdx: the stack
+        // pointer lost, the write may land anywhere in the frame.
+        assert!(!spill_survives(
+            &[
+                0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xe4, 0xf0, 0x48, 0x89, 0x14, 0x24
+            ],
+            &RELOAD_RBP16
+        ));
+        // mov rbp, rax; mov [rbp], rdx: through a frame pointer not known.
+        assert!(!spill_survives(
+            &[0x48, 0x89, 0xc5, 0x48, 0x89, 0x55, 0x00],
+            &RELOAD_RSP8
+        ));
+        // lea rdx, [rsp+8]; mov [rax], rdx: escaped, then a write through
+        // an unknown pointer.
+        assert!(!spill_survives(
+            &[0x48, 0x8d, 0x54, 0x24, 0x08, 0x48, 0x89, 0x10],
+            &RELOAD_RSP8
+        ));
+        // A frame: push rbp; mov rbp, rsp; sub rsp, 20h; <copy>; call.
+        let framed = |copy: &[u8]| {
+            let mut mid = vec![0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20];
+            mid.extend_from_slice(copy);
+            mid.extend([0xe8, 0, 0, 0, 0]);
+            spill_survives(&mid, &RELOAD_RBP16)
+        };
+        assert!(framed(&[]), "nothing escaped");
+        assert!(!framed(&[0x48, 0x89, 0xe3]), "mov rbx, rsp");
+        assert!(!framed(&[0x48, 0x89, 0xeb]), "mov rbx, rbp");
+        assert!(framed(&[0x48, 0x89, 0xc3]), "mov rbx, rax");
+        assert!(framed(&[0x48, 0x8d, 0x50, 0x08]), "lea rdx, [rax+8]");
+        // sub rsp, 28h; mov byte ptr [rsp+2fh], 0: the byte below the
+        // spill (now at [rsp+30h]).
+        assert!(spill_survives(
+            &[0x48, 0x83, 0xec, 0x28, 0xc6, 0x44, 0x24, 0x2f, 0x00],
+            &[0x48, 0x8b, 0x44, 0x24, 0x30]
+        ));
+    }
+
+    /// K2 mutation sweep: which writes of a head are the vptr's store — the
+    /// pointer-wide register or immediate (x86), through `this` or a `lea`
+    /// copy of it — and which are not: a 32-bit half on x64, an x64
+    /// immediate, a pointer-wide register loaded with a head only through
+    /// its 32-bit half.
+    #[test]
+    fn which_writes_of_a_head_are_its_store() {
+        let heads = |b: &[u8], width: u8| facts(b, width, &[HEAD]).this_heads;
+        // x64: lea rax, [head]; mov [rcx], eax
+        let mut b = lea_rip(0, TEXT, HEAD);
+        b.extend([0x89, 0x01, 0xc3]);
+        assert!(heads(&b, 8).is_empty(), "a 32-bit half");
+        // x64: mov qword ptr [rcx], imm32 (the head's value)
+        let mut b = vec![0x48, 0xc7, 0x01];
+        b.extend((HEAD as u32).to_le_bytes());
+        b.push(0xc3);
+        assert!(heads(&b, 8).is_empty(), "an x64 immediate");
+        // x64: mov eax, head; mov [rcx], rax
+        let mut b = vec![0xb8];
+        b.extend((HEAD as u32).to_le_bytes());
+        b.extend([0x48, 0x89, 0x01, 0xc3]);
+        assert!(heads(&b, 8).is_empty(), "loaded through its 32-bit half");
+        // x64: mov rax, head (sign-extended imm32); mov [rcx], rax
+        let mut b = vec![0x48, 0xc7, 0xc0];
+        b.extend((HEAD as u32).to_le_bytes());
+        b.extend([0x48, 0x89, 0x01, 0xc3]);
+        assert_eq!(heads(&b, 8), vec![HEAD], "a pointer-wide load");
+        // x64: lea rdx, [rcx]; lea rax, [head]; mov [rdx], rax
+        let mut b = vec![0x48, 0x8d, 0x11];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(0, at, HEAD));
+        b.extend([0x48, 0x89, 0x02, 0xc3]);
+        assert_eq!(heads(&b, 8), vec![HEAD], "through a lea of this");
+        // x86: mov eax, head; mov [ecx], eax
+        let mut b = vec![0xb8];
+        b.extend((HEAD as u32).to_le_bytes());
+        b.extend([0x89, 0x01, 0xc3]);
+        assert_eq!(heads(&b, 4), vec![HEAD], "x86 register");
+    }
+
+    /// K2 mutation sweep: the walk carries a state along every edge — a
+    /// conditional branch's to its target, an unconditional jump's to its
+    /// target — and a `ret` ends its path (its state does not fall into the
+    /// next instruction).
+    #[test]
+    fn a_state_follows_the_edges_of_the_flow() {
+        // test edx, edx; je L; ret; L: call; ret — the call on the branch's
+        // path only, from the entry: known.
+        let b = [0x85, 0xd2, 0x74, 0x01, 0xc3, 0xe8, 0, 0, 0, 0, 0xc3];
+        assert!(facts(&b, 8, &[]).call(TEXT + 5).unwrap().known);
+        // jmp L; ret; L: call; ret
+        let b = [0xeb, 0x01, 0xc3, 0xe8, 0, 0, 0, 0, 0xc3];
+        assert!(facts(&b, 8, &[]).call(TEXT + 3).unwrap().known);
+        // test edx, edx; je L; xor ecx, ecx; ret; L: lea rax, [head];
+        // mov [rcx], rax; ret — `this` on the branch's path is kept: the
+        // other path's cleared rcx ended at its ret.
+        let mut b = vec![0x85, 0xd2, 0x74, 0x03, 0x31, 0xc9, 0xc3];
+        let at = TEXT + b.len() as u64;
+        b.extend(lea_rip(0, at, HEAD));
+        b.extend([0x48, 0x89, 0x01, 0xc3]);
+        assert_eq!(facts(&b, 8, &[HEAD]).this_heads, vec![HEAD]);
+    }
+
+    /// K2 mutation sweep: a low bit is followed in a 32- or 64-bit register
+    /// only: `and dl, 1; test dl, dl` is not read as the flags' test.
+    #[test]
+    fn a_low_bit_in_a_byte_register_is_not_followed() {
+        // and dl, 1; test dl, dl; je +10; mov edx, 18h; call; ret
+        let b = [
+            0x80, 0xe2, 0x01, 0x84, 0xd2, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3,
+        ];
+        assert!(!facts(&b, 8, &[]).deleting);
     }
 }

@@ -589,6 +589,27 @@ fn destructors(
     budget: &mut Budget,
     refusals: &mut Vec<Refusal>,
 ) -> Result<Walked, Cancelled> {
+    destructors_under(
+        prepared,
+        tables,
+        code,
+        checkpoint,
+        budget,
+        refusals,
+        MAX_DESTRUCTOR_FUNCTIONS,
+    )
+}
+
+/// [`destructors`] with its pair ceiling given, so a test can reach it.
+fn destructors_under(
+    prepared: &Prepared,
+    tables: &[SlotTable],
+    code: &dyn MemoryTrait,
+    checkpoint: &Checkpoint<'_>,
+    budget: &mut Budget,
+    refusals: &mut Vec<Refusal>,
+    max_pairs: usize,
+) -> Result<Walked, Cancelled> {
     let sections = CodeSpans::new(&prepared.spans);
     let executable = |a: u64| sections.index_of(a).is_some();
     // Heads stored by each measured function, by its owner.
@@ -725,9 +746,9 @@ fn destructors(
                 return Err(Cancelled);
             }
             pairs += 1;
-            if pairs > MAX_DESTRUCTOR_FUNCTIONS {
+            if pairs > max_pairs {
                 capped = Some(format!(
-                    "the destructor walk stopped at {MAX_DESTRUCTOR_FUNCTIONS} (class, function) pairs"
+                    "the destructor walk stopped at {max_pairs} (class, function) pairs"
                 ));
                 break 'classes;
             }
@@ -1429,7 +1450,11 @@ fn find_stores(
                             (0, 1) if rm != 4 => 3,
                             _ => 0,
                         };
-                        if imm_at != 0 && i + imm_at + 4 <= bytes.len() {
+                        // The immediate's last byte, `i + imm_at + 3`, is at
+                        // most `i + 6`, inside the bytes the loop's own bound
+                        // (`i + 7 < bytes.len()`) holds (K2 mutation sweep: a
+                        // second bound here could not fail).
+                        if imm_at != 0 {
                             let imm = u64::from(u32::from_le_bytes([
                                 bytes[i + imm_at],
                                 bytes[i + imm_at + 1],
@@ -1449,7 +1474,10 @@ fn find_stores(
             }
             base += SCAN_CHUNK;
         }
-        if let Some(at) = unread_from.filter(|&at| at < end) {
+        // A short read stops before `base + want`, which is at most `end`:
+        // `unread_from` is always inside the section (K2 mutation sweep: a
+        // filter of that here could not fail).
+        if let Some(at) = unread_from {
             unread.push((span.start, span.end));
             refusals.push(refused(
                 CENSUS_CODE_NOT_CAPTURED,
@@ -1997,5 +2025,668 @@ mod tests {
             .map(|r| (r.code, r.subject.as_str()))
             .collect();
         assert_eq!(subjects, vec![(CENSUS_ANALYSIS_CAPPED, "vptr stores")]);
+    }
+
+    /// K2 mutation sweep: a budget spends exactly what it holds — the last
+    /// step fits, one more does not, and once refused it refuses everything.
+    #[test]
+    fn a_budget_spends_exactly_what_it_holds() {
+        let mut b = Budget::new(5);
+        assert!(b.take(5));
+        assert_eq!(b.left(), 0);
+        assert!(!b.take(1));
+        assert!(b.capped());
+        assert!(!b.take(0), "refused once, refused from then on");
+        let mut b = Budget::new(5);
+        assert!(!b.take(6));
+        assert!(b.capped());
+        let mut b = Budget::new(5);
+        assert!(b.take(3) && b.take(2));
+    }
+
+    /// K2 mutation sweep: the chunked merge sort sorts lists longer than one
+    /// chunk (three chunks and a tail here), stably.
+    #[test]
+    fn the_chunked_sort_sorts_past_a_chunk_stably() {
+        let n = 3 * SORT_CHUNK + 17;
+        let items: Vec<(u32, u32)> = (0..n as u32).map(|i| ((i * 7919) % 1000, i)).collect();
+        let sorted = sorted_under(items.clone(), |&(k, _)| k, &Checkpoint::never()).unwrap();
+        let mut expected = items;
+        expected.sort_by_key(|&(k, _)| k);
+        assert_eq!(sorted, expected);
+    }
+
+    /// K2 mutation sweep: a flow the instruction ceiling stops says so; one
+    /// that ends by itself does not.
+    #[test]
+    fn a_flow_cut_by_the_instruction_ceiling_says_so() {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x4000, Permission::ALL).unwrap();
+        let mut long = vec![0x90u8; FLOW_INSTRUCTIONS + 16];
+        long.push(0xc3);
+        memory.write(TEXT, &long).unwrap();
+        memory.write(TEXT + 0x3000, &[0x90, 0x90, 0xc3]).unwrap();
+        let prepared = Prepared::default();
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        let cut = flow_from(TEXT, 8, &memory, &prepared, &mut budget).unwrap();
+        assert!(cut.truncated());
+        let short = flow_from(TEXT + 0x3000, 8, &memory, &prepared, &mut budget).unwrap();
+        assert!(!short.truncated());
+    }
+
+    /// `lea rax, [head]; mov [rcx], rax` at `at`.
+    fn lea_store_at(at: u64, head: u64) -> Vec<u8> {
+        let mut v = vec![0x48, 0x8d, 0x05];
+        v.extend(rel32(at + 7, head));
+        v.extend([0x48, 0x89, 0x01]);
+        v
+    }
+
+    /// The deleting shape's tail at `at`: `test dl, 1; je +10;
+    /// mov edx, 18h; call delete; ret`.
+    fn flag_tail(at: u64, delete: u64) -> Vec<u8> {
+        let mut v = vec![0xf6, 0xc2, 0x01, 0x74, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8];
+        v.extend(rel32(at + 15, delete));
+        v.push(0xc3);
+        v
+    }
+
+    /// A walk over `tables` in a fresh text of `pieces`, with every
+    /// executable byte one section, `stores` and `functions` given.
+    fn walk_over(
+        pieces: &[(u64, Vec<u8>)],
+        stores: &[(u64, u64)],
+        functions: &[FunctionSpan],
+        chains: &[(u64, Vec<u64>)],
+        tables: &[SlotTable],
+        max_pairs: usize,
+    ) -> (Walked, Vec<Refusal>) {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x2000, Permission::ALL).unwrap();
+        memory.write(TEXT, &vec![0xcc; 0x2000]).unwrap();
+        for (at, bytes) in pieces {
+            memory.write(*at, bytes).unwrap();
+        }
+        let mut heads: Vec<VftableHead> = chains
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|&h| VftableHead::primary(h, 8)))
+            .collect();
+        heads.sort_by_key(|h| (h.head, h.width));
+        heads.dedup_by_key(|h| (h.head, h.width));
+        let mut stores: Vec<VptrStore> = stores
+            .iter()
+            .map(|&(at, h)| VptrStore::new(at, h))
+            .collect();
+        stores.sort_by_key(|st| (st.at, st.head));
+        let mut functions = functions.to_vec();
+        functions.sort_by_key(|f| f.start);
+        let prepared = Prepared {
+            heads,
+            stores,
+            spans: vec![ImageSpan::new(TEXT, TEXT + 0x2000, true, false)],
+            functions,
+            chain_heads: chains.iter().cloned().collect(),
+            ..Prepared::default()
+        };
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        let mut refusals = Vec::new();
+        let walked = destructors_under(
+            &prepared,
+            tables,
+            &memory,
+            &Checkpoint::never(),
+            &mut budget,
+            &mut refusals,
+            max_pairs,
+        )
+        .unwrap();
+        (walked, refusals)
+    }
+
+    /// K2 mutation sweep: slot 0 is read whole; a later slot only past the
+    /// cheap look, which reads straight on (stopping at an unconditional
+    /// jump; a `nop` first, so the entry is no thunk) for a `test`/`and` of an immediate 1 or a `bt` of bit 0, over
+    /// up to 256 instructions in 1 KiB. So the deleting shape behind a
+    /// `jmp` seeds from slot 0 and not from a later slot (`bt edx, eax` and
+    /// `test eax, eax` before the jump do not count), and the shape 300
+    /// bytes into a later slot does.
+    #[test]
+    fn the_cheap_look_gates_only_the_later_slots() {
+        let delete = TEXT + 0x1f00;
+        let behind_jmp = |at: u64, prefix: &[u8]| {
+            let mut v = prefix.to_vec();
+            v.extend([0xeb, 0x00]); // jmp +0
+            let tail_at = at + v.len() as u64;
+            v.extend(flag_tail(tail_at, delete));
+            v
+        };
+        let (jmp_shape, bt_rr, test_rr, far, plain) =
+            (TEXT, TEXT + 0x100, TEXT + 0x200, TEXT + 0x300, TEXT + 0x800);
+        let mut far_bytes: Vec<u8> = std::iter::repeat_n([0x0f, 0x1f, 0x00], 100)
+            .flatten()
+            .collect();
+        far_bytes.extend(flag_tail(far + 300, delete));
+        let pieces = vec![
+            (jmp_shape, behind_jmp(jmp_shape, &[0x90])),
+            (bt_rr, behind_jmp(bt_rr, &[0x0f, 0xa3, 0xc2])),
+            (test_rr, behind_jmp(test_rr, &[0x85, 0xc0])),
+            (far, far_bytes),
+            (plain, vec![0xc3]),
+            (delete, vec![0xc3]),
+        ];
+        let class = |k: u64| 0x9000_0000 + k;
+        let tables = vec![
+            SlotTable {
+                class: class(1),
+                width: 8,
+                slots: vec![plain, jmp_shape],
+            },
+            SlotTable {
+                class: class(2),
+                width: 8,
+                slots: vec![jmp_shape],
+            },
+            SlotTable {
+                class: class(3),
+                width: 8,
+                slots: vec![plain, bt_rr],
+            },
+            SlotTable {
+                class: class(4),
+                width: 8,
+                slots: vec![plain, test_rr],
+            },
+            SlotTable {
+                class: class(5),
+                width: 8,
+                slots: vec![plain, far],
+            },
+        ];
+        let (walked, _) = walk_over(&pieces, &[], &[], &[], &tables, MAX_DESTRUCTOR_FUNCTIONS);
+        assert_eq!(walked.seeded, vec![class(2), class(5)]);
+    }
+
+    /// K2 mutation sweep: a seed is a destructor of its class only when it
+    /// stores a head of the class's chain; a deleting-shaped seed that
+    /// stores another class's head is walked from and nothing more.
+    #[test]
+    fn a_seed_storing_a_head_outside_the_chain_is_no_destructor_of_it() {
+        let (vt, other_vt) = (TEXT + 0x1800, TEXT + 0x1900);
+        let delete = TEXT + 0x1f00;
+        let seed = TEXT;
+        let mut b = lea_store_at(seed, other_vt);
+        b.extend(flag_tail(seed + 10, delete));
+        let pieces = vec![(seed, b), (delete, vec![0xc3])];
+        let tables = vec![SlotTable {
+            class: vt,
+            width: 8,
+            slots: vec![seed],
+        }];
+        let chains = vec![(vt, vec![vt]), (other_vt, vec![other_vt])];
+        let (walked, _) = walk_over(
+            &pieces,
+            &[(seed, other_vt)],
+            &[],
+            &chains,
+            &tables,
+            MAX_DESTRUCTOR_FUNCTIONS,
+        );
+        assert_eq!(walked.seeded, vec![vt]);
+        assert!(walked.of.is_empty(), "{:?}", walked.of);
+    }
+
+    /// The code, the stores, the functions after the seed, and the head.
+    type CallChain = (Vec<(u64, Vec<u8>)>, Vec<(u64, u64)>, Vec<u64>, u64);
+
+    /// The walk from a seed `seed` that calls `f1`, which calls `f2`, ...:
+    /// each `f` stores the class's head and calls the next.
+    fn call_chain(n: usize) -> CallChain {
+        let vt = TEXT + 0x1800;
+        let delete = TEXT + 0x1f00;
+        let seed = TEXT;
+        let fs: Vec<u64> = (1..=n as u64).map(|k| TEXT + 0x100 * k).collect();
+        // seed: mov rbx, rcx; mov edi, edx; call f1; test dil, 1; je +8;
+        // mov rcx, rbx; call delete; ret
+        let mut b = vec![0x48, 0x89, 0xcb, 0x89, 0xd7, 0xe8];
+        b.extend(rel32(seed + 10, fs[0]));
+        b.extend([0x40, 0xf6, 0xc7, 0x01, 0x74, 0x08, 0x48, 0x8b, 0xcb, 0xe8]);
+        b.extend(rel32(seed + 24, delete));
+        b.push(0xc3);
+        let mut pieces = vec![(seed, b), (delete, vec![0xc3])];
+        let mut stores = Vec::new();
+        for (i, &f) in fs.iter().enumerate() {
+            let mut v = lea_store_at(f, vt);
+            stores.push((f, vt));
+            if let Some(&next) = fs.get(i + 1) {
+                v.push(0xe8);
+                v.extend(rel32(f + 15, next));
+            }
+            v.push(0xc3);
+            pieces.push((f, v));
+        }
+        (pieces, stores, fs, vt)
+    }
+
+    /// K2 mutation sweep: the walk goes three calls deep from a seed and no
+    /// further (`DESTRUCTOR_DEPTH`).
+    #[test]
+    fn the_destructor_walk_stops_three_calls_deep() {
+        let (pieces, stores, fs, vt) = call_chain(4);
+        let tables = vec![SlotTable {
+            class: vt,
+            width: 8,
+            slots: vec![TEXT],
+        }];
+        let (walked, _) = walk_over(
+            &pieces,
+            &stores,
+            &[],
+            &[(vt, vec![vt])],
+            &tables,
+            MAX_DESTRUCTOR_FUNCTIONS,
+        );
+        assert_eq!(
+            walked.of.keys().copied().collect::<Vec<_>>(),
+            fs[..3].to_vec()
+        );
+    }
+
+    /// K2 mutation sweep: the walk's pair ceiling counts every (class,
+    /// function) it takes from the queue — a seed and three callees are
+    /// four — and stops past it, saying so.
+    #[test]
+    fn the_destructor_walk_stops_past_its_pair_ceiling() {
+        let (pieces, stores, fs, vt) = call_chain(3);
+        let tables = vec![SlotTable {
+            class: vt,
+            width: 8,
+            slots: vec![TEXT],
+        }];
+        let chains = [(vt, vec![vt])];
+        let (walked, refusals) = walk_over(&pieces, &stores, &[], &chains, &tables, 4);
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(walked.of.keys().copied().collect::<Vec<_>>(), fs);
+        let (_, refusals) = walk_over(&pieces, &stores, &[], &chains, &tables, 3);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].message.contains("stopped at 3"),
+            "{}",
+            refusals[0].message
+        );
+    }
+
+    /// K2 mutation sweep: a callee whose start is a measured function's
+    /// that stores nothing is not walked into, though its code falls into
+    /// a function that does; a callee in the middle of a measured function
+    /// is read by its own flow.
+    #[test]
+    fn a_measured_callee_is_judged_by_its_own_stores() {
+        let vt = TEXT + 0x1800;
+        let delete = TEXT + 0x1f00;
+        let seed = TEXT;
+        let (f, g, m) = (TEXT + 0x100, TEXT + 0x102, TEXT + 0x200);
+        let build = |callee: u64| {
+            let mut b = vec![0x48, 0x89, 0xcb, 0x89, 0xd7, 0xe8];
+            b.extend(rel32(seed + 10, callee));
+            b.extend([0x40, 0xf6, 0xc7, 0x01, 0x74, 0x08, 0x48, 0x8b, 0xcb, 0xe8]);
+            b.extend(rel32(seed + 24, delete));
+            b.push(0xc3);
+            let mut gb = lea_store_at(g, vt);
+            gb.push(0xc3);
+            let mut mb = vec![0x90, 0x90, 0x90];
+            mb.extend(lea_store_at(m + 3, vt));
+            mb.push(0xc3);
+            vec![
+                (seed, b),
+                (delete, vec![0xc3]),
+                (f, vec![0x90, 0x90]),
+                (g, gb),
+                (m, mb),
+            ]
+        };
+        let functions = [
+            FunctionSpan::new(f, Some(f + 2)),
+            FunctionSpan::new(g, Some(g + 0x20)),
+            FunctionSpan::new(m, Some(m + 0x20)),
+        ];
+        let stores = [(g, vt), (m + 3, vt)];
+        let tables = vec![SlotTable {
+            class: vt,
+            width: 8,
+            slots: vec![seed],
+        }];
+        let chains = [(vt, vec![vt])];
+        let (walked, _) = walk_over(
+            &build(f),
+            &stores,
+            &functions,
+            &chains,
+            &tables,
+            MAX_DESTRUCTOR_FUNCTIONS,
+        );
+        assert!(!walked.of.contains_key(&f), "{:?}", walked.of);
+        let (walked, _) = walk_over(
+            &build(m + 3),
+            &stores,
+            &functions,
+            &chains,
+            &tables,
+            MAX_DESTRUCTOR_FUNCTIONS,
+        );
+        assert!(walked.of.contains_key(&(m + 3)), "{:?}", walked.of);
+    }
+
+    /// K2 mutation sweep: an address between two executable sections is in
+    /// neither.
+    #[test]
+    fn an_address_between_sections_is_in_none() {
+        let spans = [
+            ImageSpan::new(0x1000, 0x2000, true, false),
+            ImageSpan::new(0x3000, 0x4000, true, false),
+        ];
+        let sections = CodeSpans::new(&spans);
+        assert_eq!(sections.index_of(0x1fff), Some(0));
+        assert_eq!(sections.index_of(0x2800), None);
+        assert_eq!(sections.index_of(0x3000), Some(1));
+        assert_eq!(sections.index_of(0x4000), None);
+    }
+
+    /// K2 mutation sweep: a later slot whose flag test is `bt edx, 0`
+    /// passes the cheap look and seeds.
+    #[test]
+    fn a_bt_of_bit_zero_passes_the_cheap_look() {
+        let delete = TEXT + 0x1f00;
+        let (plain, bt) = (TEXT + 0x800, TEXT);
+        // bt edx, 0; jae +10; mov edx, 18h; call delete; ret
+        let mut b = vec![
+            0x0f, 0xba, 0xe2, 0x00, 0x73, 0x0a, 0xba, 0x18, 0, 0, 0, 0xe8,
+        ];
+        b.extend(rel32(bt + 16, delete));
+        b.push(0xc3);
+        let pieces = vec![(bt, b), (plain, vec![0xc3]), (delete, vec![0xc3])];
+        let class = 0x9000_0001u64;
+        let tables = vec![SlotTable {
+            class,
+            width: 8,
+            slots: vec![plain, bt],
+        }];
+        let (walked, _) = walk_over(&pieces, &[], &[], &[], &tables, MAX_DESTRUCTOR_FUNCTIONS);
+        assert_eq!(walked.seeded, vec![class]);
+    }
+
+    /// Headers at `base` with `rows` (name, RVA, size, characteristics),
+    /// `nsections`/`opt` as given (the table read at `0x58 + opt`).
+    fn headers(rows: &[(&[u8], u32, u32, u32)], nsections: u16, opt: u16) -> Vec<u8> {
+        let mut h = vec![0u8; 0x1000];
+        h[0] = b'M';
+        h[1] = b'Z';
+        h[0x3c] = 0x40;
+        h[0x40..0x44].copy_from_slice(b"PE\0\0");
+        h[0x46..0x48].copy_from_slice(&nsections.to_le_bytes());
+        h[0x54..0x56].copy_from_slice(&opt.to_le_bytes());
+        let table = 0x58 + usize::from(opt);
+        for (i, (name, rva, size, chars)) in rows.iter().enumerate() {
+            let row = table + i * 40;
+            if row + 40 > h.len() {
+                break;
+            }
+            h[row..row + name.len()].copy_from_slice(name);
+            h[row + 8..row + 12].copy_from_slice(&size.to_le_bytes());
+            h[row + 12..row + 16].copy_from_slice(&rva.to_le_bytes());
+            h[row + 36..row + 40].copy_from_slice(&chars.to_le_bytes());
+        }
+        h
+    }
+
+    fn sections_of(h: &[u8], size: u64) -> Vec<(u64, u64, bool, bool, String)> {
+        let base = 0x50_0000u64;
+        let mut memory = OwnedMemory::new();
+        memory.map(base, 0x1000, Permission::ALL).unwrap();
+        memory.write(base, h).unwrap();
+        sections(base, size, &memory)
+            .into_iter()
+            .map(|(s, n)| (s.start - base, s.end - base, s.executable, s.writable, n))
+            .collect()
+    }
+
+    /// K2 mutation sweep: what `sections` reads from a module's headers,
+    /// and what it refuses — no `MZ`, no `PE` signature, more than 96
+    /// sections, an optional header past 0x1000 — and a section that lies
+    /// at or past `SizeOfImage` is none.
+    #[test]
+    fn sections_read_the_table_and_refuse_bad_headers() {
+        let rows: [(&[u8], u32, u32, u32); 3] = [
+            (b".text", 0x1000, 0x1000, 0x6000_0020),
+            (b".data", 0x2000, 0, 0xc000_0040),
+            (b".late", 0x4000, 0x100, 0x4000_0040),
+        ];
+        let h = headers(&rows, 3, 0xe0);
+        assert_eq!(
+            sections_of(&h, 0x4000),
+            vec![
+                (0x1000, 0x2000, true, false, ".text".to_string()),
+                (0x2000, 0x2001, false, true, ".data".to_string()),
+            ],
+            "a zero-size section is one byte; one at SizeOfImage is none"
+        );
+        let mut bad = h.clone();
+        bad[1] = b'Y';
+        assert!(sections_of(&bad, 0x4000).is_empty(), "no MZ");
+        let mut bad = h.clone();
+        bad[0x41] = b'Q';
+        assert!(sections_of(&bad, 0x4000).is_empty(), "no PE signature");
+        assert!(
+            sections_of(&headers(&rows, 97, 0xe0), 0x4000).is_empty(),
+            "97 sections"
+        );
+        // 96 rows asked: the 93 the captured page holds are read (the 90
+        // empty ones past the three are a byte each; one is at SizeOfImage).
+        assert_eq!(
+            sections_of(&headers(&rows, 96, 0xe0), 0x4000).len(),
+            2 + 91,
+            "96 sections"
+        );
+        assert!(
+            sections_of(&headers(&rows, 3, 0x1001), 0x4000).is_empty(),
+            "opt 0x1001"
+        );
+        assert!(
+            sections_of(&headers(&[], 3, 0x1000), 0x4000).is_empty(),
+            "opt 0x1000 reads"
+        );
+    }
+
+    /// K2 mutation sweep: `direct_calls` decodes straight on: a backward
+    /// or forward `jmp` inside its window is followed past (not a tail
+    /// call), a `jmp` out of it is the last target, and a far `jmp` is
+    /// passed over.
+    #[test]
+    fn direct_calls_take_only_a_jump_out_of_the_window_as_a_tail_call() {
+        let (a, b) = (TEXT + 0x800, TEXT + 0x900);
+        let call = |at: u64, to: u64| {
+            let mut v = vec![0xe8];
+            v.extend(rel32(at + 5, to));
+            v
+        };
+        // call a; jmp entry; call b; ret
+        let mut code = call(TEXT, a);
+        code.extend([0xeb, (-7i8) as u8]);
+        code.extend(call(TEXT + 7, b));
+        code.push(0xc3);
+        let memory = text(&code);
+        let mut budget = Budget::new(MAX_FLOW_STEPS);
+        assert_eq!(
+            direct_calls(TEXT, 8, &memory, &mut budget),
+            Some(vec![a, b])
+        );
+        // jmp +2; nop; nop; call b; ret
+        let mut code = vec![0xeb, 0x02, 0x90, 0x90];
+        code.extend(call(TEXT + 4, b));
+        code.push(0xc3);
+        let memory = text(&code);
+        assert_eq!(direct_calls(TEXT, 8, &memory, &mut budget), Some(vec![b]));
+        // jmp far away (a tail call); call b
+        let far = TEXT + 0x10_0000;
+        let mut code = vec![0xe9];
+        code.extend(rel32(TEXT + 5, far));
+        code.extend(call(TEXT + 5, b));
+        let memory = text(&code);
+        assert_eq!(direct_calls(TEXT, 8, &memory, &mut budget), Some(vec![far]));
+        // 32-bit: jmp far ptr 0008:00000000; call b; ret
+        let mut code = vec![0xea, 0, 0, 0, 0, 0x08, 0x00];
+        code.extend(call(TEXT + 7, b));
+        code.push(0xc3);
+        let memory = text(&code);
+        assert_eq!(direct_calls(TEXT, 4, &memory, &mut budget), Some(vec![b]));
+        // A far jmp is no thunk.
+        assert_eq!(through_thunks(TEXT, 4, &memory), TEXT);
+    }
+
+    /// K2 mutation sweep: an analysed section wins over a boundary span it
+    /// overlaps — an analysed section inside another counts, an empty one
+    /// does not, and one that starts where the boundary ends does not
+    /// overlap it.
+    #[test]
+    fn drop_overlapping_drops_only_what_an_analysed_section_overlaps() {
+        let span = |a: u64, b: u64| ImageSpan::new(a, b, true, false);
+        let kept = |boundary: ImageSpan, analysed: &[ImageSpan]| {
+            !drop_overlapping(vec![boundary], analysed).is_empty()
+        };
+        let nested = [span(0, 0x100), span(0x10, 0x20), span(0x200, 0x300)];
+        assert!(!kept(span(0x80, 0x90), &nested), "inside the outer section");
+        assert!(kept(
+            span(0x110, 0x120),
+            &[span(0, 0x10), span(0x200, 0x300)]
+        ));
+        assert!(
+            kept(span(0x20, 0x30), &[span(0, 0x10), span(0x50, 0x60)]),
+            "between"
+        );
+        assert!(
+            kept(span(0x1000, 0x2000), &[span(0x1500, 0x1500)]),
+            "an empty section"
+        );
+        assert!(
+            kept(span(0x1000, 0x2000), &[span(0x2000, 0x3000)]),
+            "starts at its end"
+        );
+    }
+
+    /// K2 mutation sweep: a refusal for spent steps names the phase and
+    /// the ceiling.
+    #[test]
+    fn a_spent_steps_message_names_the_phase_and_the_ceiling() {
+        assert_eq!(
+            flow_steps_message("preparation"),
+            format!("the preparation spent its {MAX_FLOW_STEPS} code-analysis steps")
+        );
+    }
+
+    /// K2 mutation sweep: only `lea r64, [rip+head]` loads a head in x64
+    /// code: `mov rax, [rip+head]` (a load from the vftable) and
+    /// `lea rax, [rbx+disp32]` whose displacement would land on the head
+    /// as if rip-relative are not stores.
+    #[test]
+    fn only_a_rip_relative_lea_of_a_head_is_a_store() {
+        let head = TEXT + 0x800;
+        let with = |op: [u8; 3]| {
+            let mut code = op.to_vec();
+            code.extend(rel32(TEXT + 7, head));
+            code.extend([0x48, 0x89, 0x01, 0xc3]);
+            let memory = text(&code);
+            let prepared = Prepared {
+                heads: vec![VftableHead::primary(head, 8)],
+                spans: vec![ImageSpan::new(TEXT, TEXT + 0x1000, true, false)],
+                ..Prepared::default()
+            };
+            let mut refusals = Vec::new();
+            find_stores(
+                &prepared,
+                &memory,
+                &SpanNames(Vec::new()),
+                &Checkpoint::never(),
+                &mut refusals,
+            )
+            .unwrap()
+        };
+        assert_eq!(with([0x48, 0x8d, 0x05]).0.len(), 1, "lea rax, [rip+head]");
+        assert!(with([0x48, 0x8b, 0x05]).0.is_empty(), "mov rax, [rip+head]");
+        assert!(
+            with([0x48, 0x8d, 0x83]).0.is_empty(),
+            "lea rax, [rbx+disp32]"
+        );
+        // A section read whole leaves nothing unread.
+        assert!(with([0x48, 0x8d, 0x05]).1.is_empty());
+    }
+
+    /// K2 mutation sweep: the x86 forms of a vptr load or store the scan
+    /// takes — `mov r32, head`, `mov dword [r32], head`, `mov dword
+    /// [r32+disp8], head` — and the ones it leaves (through a SIB byte, an
+    /// absolute address, a 32-bit displacement), each at its own address.
+    #[test]
+    fn the_x86_store_forms_are_found_where_they_are() {
+        let head = 0x0040_1000u32;
+        let imm = head.to_le_bytes();
+        let mut code = Vec::new();
+        let mut expect = Vec::new();
+        let mut put = |bytes: &[u8], found: bool| {
+            if found {
+                expect.push(TEXT + code.len() as u64);
+            }
+            code.extend_from_slice(bytes);
+        };
+        put(&[0xb8, imm[0], imm[1], imm[2], imm[3]], true); // mov eax, head
+        put(&[0xc7, 0x01, imm[0], imm[1], imm[2], imm[3]], true); // [ecx]
+        put(&[0xc7, 0x41, 0x04, imm[0], imm[1], imm[2], imm[3]], true); // [ecx+4]
+        put(&[0xc7, 0x04, 0x24, imm[0], imm[1], imm[2], imm[3]], false); // [esp]
+        put(
+            &[0xc7, 0x05, 0, 0x10, 0, 0, imm[0], imm[1], imm[2], imm[3]],
+            false,
+        ); // [abs]
+        put(
+            &[0xc7, 0x81, 4, 0, 0, 0, imm[0], imm[1], imm[2], imm[3]],
+            false,
+        ); // [ecx+disp32]
+        put(&[0xc3], false);
+        code.resize(0x40, 0xcc);
+        let memory = text(&code);
+        let prepared = Prepared {
+            heads: vec![VftableHead::primary(u64::from(head), 4)],
+            spans: vec![ImageSpan::new(TEXT, TEXT + 0x1000, true, false)],
+            ..Prepared::default()
+        };
+        let mut refusals = Vec::new();
+        let (stores, _) = find_stores(
+            &prepared,
+            &memory,
+            &SpanNames(Vec::new()),
+            &Checkpoint::never(),
+            &mut refusals,
+        )
+        .unwrap();
+        let at: Vec<u64> = stores.iter().map(|s| s.at).collect();
+        assert_eq!(at, expect);
+    }
+
+    /// K2 mutation sweep: a read that starts past the middle of a page goes
+    /// to that page's end and on: every byte, in order.
+    #[test]
+    fn a_read_from_inside_a_page_is_every_byte_in_order() {
+        let mut memory = OwnedMemory::new();
+        memory.map(TEXT, 0x2000, Permission::ALL).unwrap();
+        let bytes: Vec<u8> = (0..0x2000u32).map(|i| (i % 251) as u8).collect();
+        memory.write(TEXT, &bytes).unwrap();
+        assert_eq!(
+            read_up_to(&memory, TEXT + 0x900, 0x900),
+            bytes[0x900..0x1200].to_vec()
+        );
+        assert_eq!(
+            read_up_to(&memory, TEXT + 0x10, 0x20),
+            bytes[0x10..0x30].to_vec()
+        );
+        assert_eq!(
+            read_up_to(&memory, TEXT + 0x1ff0, 0x20),
+            bytes[0x1ff0..].to_vec()
+        );
     }
 }

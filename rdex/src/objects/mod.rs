@@ -2280,6 +2280,8 @@ enum Entry {
 /// [`MAX_CODE_ADDRESSES`].
 struct Analysis<'a> {
     prepared: &'a Prepared,
+    /// [`MAX_CODE_ADDRESSES`] and [`MAX_FRAME_ENTRIES`], or a test's lower ones.
+    ceilings: Ceilings,
     code: &'a dyn MemoryTrait,
     sections: &'a prepare::CodeSpans<'a>,
     /// The code the census never read ([`Prepared::unread_code`]): an
@@ -2367,7 +2369,7 @@ impl Analysis<'_> {
         if let Some(found) = self.sites.get(&(v, width)) {
             return Some(Rc::clone(found));
         }
-        if self.sites.len() >= MAX_CODE_ADDRESSES {
+        if self.sites.len() >= self.ceilings.code_addresses {
             self.addresses_capped = true;
             return None;
         }
@@ -2817,7 +2819,8 @@ impl Analysis<'_> {
                     // Fix round G4, M-7b: the entries this phase keeps are
                     // `Σ return-address words × heads each stores`, so they
                     // are held to [`MAX_FRAME_ENTRIES`] over the census.
-                    if self.entries.saturating_add(heads.len() as u64) > MAX_FRAME_ENTRIES {
+                    if self.entries.saturating_add(heads.len() as u64) > self.ceilings.frame_entries
+                    {
                         self.entries_capped = true;
                         out.capped_from = Some(slot);
                         break;
@@ -2885,6 +2888,24 @@ fn callee_saved_index(width: u8, index: usize) -> bool {
     matches!(index, 3 | 5 | 6 | 7) || (width == 8 && (12..=15).contains(&index))
 }
 
+/// The frame analysis's ceilings: [`MAX_CODE_ADDRESSES`] and
+/// [`MAX_FRAME_ENTRIES`] in the census, lower in a test that must reach
+/// them (as [`read_stacks_under`] takes the stack ceilings).
+#[derive(Debug, Clone, Copy)]
+struct Ceilings {
+    code_addresses: usize,
+    frame_entries: u64,
+}
+
+impl Default for Ceilings {
+    fn default() -> Self {
+        Self {
+            code_addresses: MAX_CODE_ADDRESSES,
+            frame_entries: MAX_FRAME_ENTRIES,
+        }
+    }
+}
+
 impl LifeAnalysis {
     fn new(
         prepared: &Prepared,
@@ -2893,6 +2914,27 @@ impl LifeAnalysis {
         code: &dyn MemoryTrait,
         held: &HashSet<u64>,
         checkpoint: &crate::cancel::Checkpoint<'_>,
+    ) -> Result<Self, crate::cancel::Cancelled> {
+        Self::new_under(
+            prepared,
+            stacks,
+            stacks_short,
+            code,
+            held,
+            checkpoint,
+            Ceilings::default(),
+        )
+    }
+
+    /// [`LifeAnalysis::new`] with its ceilings given.
+    fn new_under(
+        prepared: &Prepared,
+        stacks: &[StackWords],
+        stacks_short: bool,
+        code: &dyn MemoryTrait,
+        held: &HashSet<u64>,
+        checkpoint: &crate::cancel::Checkpoint<'_>,
+        ceilings: Ceilings,
     ) -> Result<Self, crate::cancel::Cancelled> {
         // The deleting-destructor search's own ceiling leaves the classes it
         // did not reach without a seed, and each of their objects unknown
@@ -2983,6 +3025,7 @@ impl LifeAnalysis {
                 })
                 .collect(),
             budget: prepare::Budget::new(MAX_FLOW_STEPS),
+            ceilings,
             sites: HashMap::new(),
             addresses_capped: false,
             flows: HashMap::new(),
@@ -3851,7 +3894,11 @@ fn tag_containers(
                 if in_free {
                     d.state = ObjectState::Stale;
                     d.exactness = ClassExactness::AtLeast;
-                    d.proofs.retain(|p| *p != ObjectProof::Heap);
+                    // No pool slot carries `object.heap`: that proof is a
+                    // block's user start's, and a block with an object at
+                    // its user start never reaches the pool test (K2
+                    // mutation sweep: the `retain` that removed it here was
+                    // a no-op, its mutant observable only as a lost proof).
                     d.proofs.push(ObjectProof::HeapFree);
                 }
             }
@@ -4021,11 +4068,12 @@ fn isolated_unbounded_stack(d: &Draft, stack_starts: &[u64]) -> bool {
 }
 
 fn suppress_decoy(d: &Draft, strong_tail: &HashMap<(u8, u64), bool>, mem: &Mem<'_>) -> bool {
-    if d.place != Place::Busy
-        || d.head_vas.len() != 1
-        || d.location != ObjectLocation::Heap
-        || d.state != ObjectState::Live
-    {
+    // A live heap object is in a busy block: `draft_of` gives `Heap` and
+    // `Live` together to a busy block's object only (a free block's is
+    // stale, a stack's or a global's has its own location), and the
+    // containers only take them away. So no separate test of the place
+    // (K2 mutation sweep: the one that was here could not change the answer).
+    if d.head_vas.len() != 1 || d.location != ObjectLocation::Heap || d.state != ObjectState::Live {
         return false;
     }
     if !strong_tail

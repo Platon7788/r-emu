@@ -3360,3 +3360,89 @@ fn a_lowered_stack_base_cannot_hide_a_constructor_frame() {
         reasons_at(&census, a)
     );
 }
+
+/// K2 mutation sweep: `in_order` is the fast path's gate — a list it calls
+/// sorted is searched as is. Each list out of order, or (where `prepare`
+/// drops duplicates) holding one twice, must fail it on its own, with every
+/// other list in order; a sorted, duplicate-free `Prepared` passes.
+#[test]
+fn in_order_refuses_each_list_out_of_order_or_twice() {
+    let base = Prepared {
+        heads: vec![head(0x10, 0x10, 0, 1), head(0x20, 0x20, 0, 1)],
+        stores: vec![VptrStore::new(0x100, 0x10), VptrStore::new(0x200, 0x20)],
+        spans: vec![
+            ImageSpan::new(0x100, 0x200, true, false),
+            ImageSpan::new(0x300, 0x400, true, false),
+        ],
+        functions: vec![
+            FunctionSpan::new(0x100, Some(0x180)),
+            FunctionSpan::new(0x300, Some(0x380)),
+        ],
+        destructors: vec![0x100, 0x300],
+        deleting: vec![0x100, 0x300],
+        seeded_classes: vec![0x10, 0x20],
+        vector_deleting_classes: vec![0x10, 0x20],
+        unread_code: vec![(0x500, 0x600), (0x700, 0x800)],
+        chain_heads: BTreeMap::from([(0x10, vec![0x10, 0x20])]),
+        destructor_classes: BTreeMap::from([(0x100, vec![0x10, 0x20])]),
+        ..Prepared::default()
+    };
+    assert!(in_order(&base));
+    type Spoil = Box<dyn Fn(&mut Prepared)>;
+    let cases: Vec<(&str, Spoil)> = vec![
+        ("heads reversed", Box::new(|p| p.heads.reverse())),
+        (
+            "a head twice",
+            Box::new(|p| p.heads[1] = p.heads[0].clone()),
+        ),
+        ("stores reversed", Box::new(|p| p.stores.reverse())),
+        ("a store twice", Box::new(|p| p.stores[1] = p.stores[0])),
+        ("spans reversed", Box::new(|p| p.spans.reverse())),
+        ("functions reversed", Box::new(|p| p.functions.reverse())),
+        (
+            "a function twice",
+            Box::new(|p| p.functions[1] = p.functions[0]),
+        ),
+        (
+            "destructors reversed",
+            Box::new(|p| p.destructors.reverse()),
+        ),
+        (
+            "a destructor twice",
+            Box::new(|p| p.destructors[1] = p.destructors[0]),
+        ),
+        ("deleting reversed", Box::new(|p| p.deleting.reverse())),
+        ("seeded reversed", Box::new(|p| p.seeded_classes.reverse())),
+        (
+            "vector deleting reversed",
+            Box::new(|p| p.vector_deleting_classes.reverse()),
+        ),
+        (
+            "unread code reversed",
+            Box::new(|p| p.unread_code.reverse()),
+        ),
+        (
+            "a chain reversed",
+            Box::new(|p| p.chain_heads.get_mut(&0x10).unwrap().reverse()),
+        ),
+        (
+            "a destructor's classes reversed",
+            Box::new(|p| p.destructor_classes.get_mut(&0x100).unwrap().reverse()),
+        ),
+    ];
+    for (what, spoil) in cases {
+        let mut p = base.clone();
+        spoil(&mut p);
+        assert!(!in_order(&p), "{what}: called in order");
+        assert!(
+            in_order(&in_order_copy(&p)),
+            "{what}: the copy is not in order"
+        );
+    }
+}
+
+// The closing tests of the K2 mutation sweep. `#[cfg(test)]` here is
+// redundant (this module is a test module) but names the file test-only
+// for the xtask reservation guard, which reads the declaration.
+#[cfg(test)]
+mod mutants;
