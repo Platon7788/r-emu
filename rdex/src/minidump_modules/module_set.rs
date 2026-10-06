@@ -649,7 +649,7 @@ impl MinidumpLoader<'_> {
     }
 
     /// The body of both doors.
-    fn module_set_under(&self, checkpoint: &Checkpoint<'_>) -> Result<ModuleSet> {
+    pub(crate) fn module_set_under(&self, checkpoint: &Checkpoint<'_>) -> Result<ModuleSet> {
         let mut diagnostics = Diagnostics::new();
         let memory = MinidumpMemory::new(self.get_dump());
         let mut set = Building::new();

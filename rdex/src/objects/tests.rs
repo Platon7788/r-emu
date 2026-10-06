@@ -3446,3 +3446,76 @@ fn in_order_refuses_each_list_out_of_order_or_twice() {
 // for the xtask reservation guard, which reads the declaration.
 #[cfg(test)]
 mod mutants;
+
+/// The census's records over a module set (the integration of task MODSRC):
+/// the stream's modules first, in the stream's order and with the stream's
+/// paths — so a dump whose stream holds every image is ranked exactly as
+/// before — then every other member by base, labelled by its name or, when no
+/// source names it, its base. One record per member: a stream entry the set
+/// does not hold as `Listed` at that extent adds nothing.
+#[test]
+fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
+    use crate::minidump_modules::{
+        ModuleBytes, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet,
+        SetModule,
+    };
+    let member =
+        |base: u64, size: u64, provenance: ModuleProvenance, name: Option<&str>| SetModule {
+            base,
+            size,
+            provenance,
+            name: name.map(|text| ModuleName {
+                text: text.to_string(),
+                source: ModuleNameSource::ModuleList,
+            }),
+            other_names: Vec::new(),
+            extent: ModuleExtent {
+                claimed: size,
+                header: None,
+                allocation: None,
+                typed: None,
+            },
+            bytes: ModuleBytes {
+                captured: 0,
+                header: false,
+            },
+        };
+    let set = ModuleSet {
+        modules: vec![
+            member(
+                0x1000_0000,
+                0x1000,
+                ModuleProvenance::HeaderSweep {
+                    section_count: 1,
+                    layout: crate::minidump_modules::HeaderLayout::Mapped,
+                },
+                None,
+            ),
+            member(0x2000_0000, 0x2000, ModuleProvenance::Listed, Some("b.dll")),
+            member(
+                0x3000_0000,
+                0x3000,
+                ModuleProvenance::LoaderList {
+                    which: crate::LdrList::InLoadOrder,
+                },
+                Some("c.dll"),
+            ),
+            member(0x4000_0000, 0x4000, ModuleProvenance::Listed, Some("a.dll")),
+        ],
+        ..ModuleSet::default()
+    };
+    let listed = vec![
+        (r"C:\w\a.dll".to_string(), 0x4000_0000, 0x4000),
+        (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000),
+        (r"C:\w\gone.dll".to_string(), 0x5000_0000, 0x1000),
+    ];
+    assert_eq!(
+        super::dump::set_records(&listed, &set),
+        [
+            (r"C:\w\a.dll".to_string(), 0x4000_0000, 0x4000),
+            (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000),
+            ("0x10000000".to_string(), 0x1000_0000, 0x1000),
+            ("c.dll".to_string(), 0x3000_0000, 0x3000),
+        ]
+    );
+}

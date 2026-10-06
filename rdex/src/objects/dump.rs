@@ -20,6 +20,11 @@
 //!   sentence, led by its code, is the census's `PE0191` message. A world the
 //!   dump holds no vftable of is passed over whole; any other world that is
 //!   dropped is a `PE0191` saying why ([`thread_roots`], [`world_stack`]).
+//! - **Which modules**: the dump's authoritative module set
+//!   ([`MinidumpLoader::module_set`], task MODSRC), not its
+//!   `ModuleListStream` alone, with the set's diagnostics among the census's
+//!   refusals; the stream alone only when the set is refused, and then a
+//!   `PE0194` says so ([`census_modules`]).
 //! - **How much**: the modules are ranked by the evidence the dump itself
 //!   holds that types are there and analysed in that order, up to
 //!   [`MAX_CENSUS_MODULES`](crate::limits::MAX_CENSUS_MODULES) modules and
@@ -251,9 +256,10 @@ struct Analysed {
     not_analysed: Vec<(u64, u64)>,
     /// `(base, SizeOfImage)` of every module analysed and found to hold no
     /// vftable (or whose types were refused): their executable sections are
-    /// frame boundaries only ([`super::prepare::boundary_spans`]). A later
-    /// module list (`MinidumpLoader::module_set`, task MODSRC) can supply
-    /// these the same way.
+    /// frame boundaries only ([`super::prepare::boundary_spans`]). The
+    /// modules are the dump's module set ([`census_modules`]), so an image
+    /// only `PEB.Ldr`, a `MEM_IMAGE` allocation or the header sweep shows is
+    /// a boundary too (task MODSRC's integration, L4).
     boundaries: Vec<(u64, u64)>,
 }
 
@@ -379,6 +385,97 @@ pub(super) fn evidence_of(dump: &dyn MemoryTrait, base: u64) -> ModuleEvidence {
     }
 }
 
+/// The modules the census ranks, as `(name, base, size)`: the dump's
+/// authoritative module set ([`MinidumpLoader::module_set`], task MODSRC),
+/// not its `ModuleListStream` alone.
+///
+/// Before the integration of MODSRC the census iterated
+/// [`MinidumpLoader::list_modules`], so an image only `PEB.Ldr`, a
+/// `MEM_IMAGE` allocation or the header sweep shows (a manual map, a module
+/// a writer left out of the stream) was never analysed and was no frame
+/// boundary — and no refusal said so. Every member of the set is now a
+/// record, ranked by [`analysis_order`] under the same two ceilings.
+///
+/// - **Order.** The set is sorted by base; the records keep the stream's
+///   order for the modules the stream lists (the tie order
+///   [`analysis_order`] falls back on), then the rest by base. A dump whose
+///   stream holds every image is analysed exactly as before.
+/// - **Names.** A listed module keeps the stream's path, so a refusal's
+///   subject is what it was; any other is [`SetModule::label`] — its name,
+///   or its base in hexadecimal when no source names it.
+/// - **What the set could not decide** is in the census's refusals by the
+///   set's own codes, every diagnostic folded in verbatim: an unnamed image
+///   (`PE0220`), an extent resting on its claim (`PE0227`), an undecided
+///   header (`PE0226`, `PE0230`), a source not consulted (`PE0221`,
+///   `PE0222`), and the rest — never silent.
+/// - **No set.** The set is refused only by a dump built to exhaust the
+///   reader (a ceiling, `Err` with no code). The census then reads the
+///   stream alone and says so: a `PE0194` with subject `module set` naming
+///   the error, and [`TypesReason::ModulesCut`], because the images only the
+///   other sources show are not analysed.
+///
+/// [`SetModule::label`]: crate::minidump_modules::SetModule::label
+fn census_modules(
+    loader: &MinidumpLoader<'_>,
+    checkpoint: &Checkpoint<'_>,
+    refusals: &mut Vec<Refusal>,
+    types_open: &mut Vec<TypesReason>,
+) -> Result<Vec<(String, u64, u64)>, Cancelled> {
+    let listed = loader.list_modules();
+    let set = match loader.module_set_under(checkpoint) {
+        Ok(set) => set,
+        Err(error) if checkpoint.was_cancelled() || crate::cancel::is_cancelled(&error) => {
+            return Err(Cancelled);
+        }
+        Err(error) => {
+            types_open.push(TypesReason::ModulesCut);
+            refusals.push(refused(
+                CENSUS_ANALYSIS_CAPPED,
+                "module set",
+                format!(
+                    "the dump's module set was not built ({error:#}), so the census reads the dump's module list alone: an image only the loader's lists, the memory-info list or the header sweep show is not analysed, no object of its classes is reported and its code is no frame boundary"
+                ),
+            ));
+            return Ok(listed);
+        }
+    };
+    checkpoint.check()?;
+    refusals.extend(set.diagnostics.entries.iter().cloned());
+    Ok(set_records(&listed, &set))
+}
+
+/// [`census_modules`]' order over a built set: the stream's modules in the
+/// stream's order (with the stream's paths), then every other member by base.
+/// One record per `(base, size)` the set holds; [`analysis_order`] folds a
+/// repeated base.
+pub(super) fn set_records(
+    listed: &[(String, u64, u64)],
+    set: &crate::minidump_modules::ModuleSet,
+) -> Vec<(String, u64, u64)> {
+    use crate::minidump_modules::ModuleProvenance;
+    let mut taken = vec![false; set.modules.len()];
+    let mut records = Vec::with_capacity(set.modules.len());
+    for (path, base, size) in listed {
+        let at = set.modules.partition_point(|m| m.base < *base);
+        let found = set.modules[at..]
+            .iter()
+            .take_while(|m| m.base == *base)
+            .position(|m| m.provenance == ModuleProvenance::Listed && m.size == *size);
+        if let Some(offset) = found
+            && !taken[at + offset]
+        {
+            taken[at + offset] = true;
+            records.push((path.clone(), *base, *size));
+        }
+    }
+    for (module, taken) in set.modules.iter().zip(&taken) {
+        if !taken {
+            records.push((module.label(), module.base, module.size));
+        }
+    }
+    records
+}
+
 /// Each analysed module's types, and its functions when it has any class
 /// with a vftable.
 ///
@@ -405,9 +502,11 @@ fn module_types(
     // no file searched, so it is linear in the module list and cannot set a
     // file search going for a base nothing is at.
     let dump = loader.memory_view();
+    let mut types_open = Vec::new();
+    let modules = census_modules(loader, checkpoint, refusals, &mut types_open)?;
     let mut records: Vec<Record> = Vec::new();
     let mut stride = checkpoint.stride(256);
-    for (path, base, size) in loader.list_modules() {
+    for (path, base, size) in modules {
         if stride.tick() {
             return Err(Cancelled);
         }
@@ -421,7 +520,6 @@ fn module_types(
     }
     let (order, cut) = analysis_order(&records);
     let mut not_analysed = Vec::new();
-    let mut types_open = Vec::new();
     if !cut.is_empty() {
         types_open.push(TypesReason::ModulesCut);
         let named: Vec<&str> = cut

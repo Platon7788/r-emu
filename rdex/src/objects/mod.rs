@@ -996,7 +996,9 @@ pub struct Census {
     /// `(width, address, value)` of every candidate word.
     pub words: Vec<(u8, u64, u64)>,
     /// What the census could not judge, each by its code: `PE0190` to
-    /// `PE0197`.
+    /// `PE0197`, then the module set's own diagnostics (`PE0220` to `PE0235`
+    /// and the memory-info codes it raises, at their own severities) — what
+    /// the set the census analysed could not name, prove or consult.
     pub refusals: Vec<Refusal>,
     /// Every object whose lifecycle was left `object.lifecycle.unknown`, by
     /// the thread world that left it so (`None`: every thread at once, a
