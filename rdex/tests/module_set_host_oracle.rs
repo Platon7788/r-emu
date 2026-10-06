@@ -101,6 +101,7 @@ mod oracle {
         }
         unsafe extern "system" {
             pub fn VirtualAlloc(a: *mut c_void, s: usize, k: u32, p: u32) -> *mut c_void;
+            pub fn VirtualProtect(a: *mut c_void, s: usize, p: u32, old: *mut u32) -> i32;
             pub fn GetModuleHandleW(name: *const u16) -> super::Handle;
             pub fn K32EnumProcessModules(
                 process: super::Handle,
@@ -118,6 +119,8 @@ mod oracle {
         pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
         pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
         pub const PAGE_READWRITE: u32 = 0x04;
+        pub const PAGE_READONLY: u32 = 0x02;
+        pub const PAGE_EXECUTE_READ: u32 = 0x20;
     }
 
     /// Copied, never loaded. A DLL this test process does not hold, so a base in
@@ -182,6 +185,14 @@ mod oracle {
         /// as it was): the image the forged row makes untrusted now reaches over
         /// the manual map's rows.
         forged_header_span: PathBuf,
+        /// A manual map with a read-only header page and an execute-read rest.
+        read_only_header_base: u64,
+        /// `full.dmp` with that header row's `AllocationBase` set to `0x10000`.
+        forged_header_allocation: PathBuf,
+        /// The 32-bit build mapped into read-write memory after the other dumps,
+        /// and the full dump that holds it.
+        sleep_masked_base: u64,
+        sleep_masked: PathBuf,
     }
 
     /// `size` bytes of committed memory at `protection`, fresh and never freed.
@@ -219,13 +230,25 @@ mod oracle {
         let mapped = image.image().to_flat();
 
         let manual_base = copy_into_fresh_memory(&mapped, host::PAGE_EXECUTE_READWRITE);
-        let file_in_data_base = copy_into_fresh_memory(&file, host::PAGE_READWRITE);
         let file_in_code_base = copy_into_fresh_memory(&file, host::PAGE_EXECUTE_READWRITE);
 
         let file32 = std::fs::read(COPIED_DLL_32).expect("the 32-bit DLL to copy");
         let image32 = PeImage::load(&file32).expect("a PE32 this loader maps");
-        let manual32_base =
-            copy_into_fresh_memory(&image32.image().to_flat(), host::PAGE_EXECUTE_READWRITE);
+        let mapped32 = image32.image().to_flat();
+        let manual32_base = copy_into_fresh_memory(&mapped32, host::PAGE_EXECUTE_READWRITE);
+        // The PE *file* in data memory is the 32-bit build's: its bytes lie in
+        // file layout, which is the positive evidence "data" needs (fix round
+        // M-FINAL, C1) — the x64 build's file and mapped layouts coincide.
+        let file_in_data_base = copy_into_fresh_memory(&file32, host::PAGE_READWRITE);
+        // A manual map whose header page is read-only and the rest
+        // execute-read, in private memory (fix round M-FINAL, C1, fixture 1).
+        let read_only_header_base = copy_into_fresh_memory(&mapped, host::PAGE_READWRITE);
+        protect(read_only_header_base, 0x1000, host::PAGE_READONLY);
+        protect(
+            read_only_header_base + 0x1000,
+            mapped.len() - 0x1000,
+            host::PAGE_EXECUTE_READ,
+        );
 
         // A manual map at a chosen address: 1 GiB above the test binary's own
         // base, so one `u32` `SizeOfImage` can be made to claim right over it.
@@ -242,6 +265,22 @@ mod oracle {
         write_dump(&no_memory_info, MINIDUMP_WITH_FULL_MEMORY, Vec::new());
         let normal = directory.join("normal.dmp");
         write_dump(&normal, MINIDUMP_NORMAL, Vec::new());
+        // Fixture 2 of fix round M-FINAL, C1, in a dump of its own written after
+        // the others: a sleep-masked image — the 32-bit build mapped (a mapped
+        // layout the test decides) in read-write memory, nothing executable.
+        let sleep_masked_base = copy_into_fresh_memory(&mapped32, host::PAGE_READWRITE);
+        let sleep_masked = directory.join("sleep-masked.dmp");
+        write_dump(&sleep_masked, DUMP_TYPE, Vec::new());
+        // Fixture 1's evasion: the header row's AllocationBase edited to name an
+        // allocation nothing executable names (the first 64 KiB is never
+        // allocated).
+        let forged_header_allocation = directory.join("forged-header-allocation.dmp");
+        forge_row_allocation(
+            &full,
+            &forged_header_allocation,
+            read_only_header_base,
+            0x1_0000,
+        );
 
         let over_claimed = directory.join("over-claimed.dmp");
         raise_size_of_image(&full, &over_claimed, own_base, over_claiming_size);
@@ -302,7 +341,43 @@ mod oracle {
             adjacent_base,
             forged_hidden_row,
             forged_header_span,
+            read_only_header_base,
+            forged_header_allocation,
+            sleep_masked_base,
+            sleep_masked,
         }
+    }
+
+    /// `VirtualProtect` `[address, address + size)` to `protection`.
+    fn protect(address: u64, size: usize, protection: u32) {
+        let mut old = 0u32;
+        // SAFETY: the range lies in an allocation this process made and never
+        // frees; only its protection changes.
+        let done =
+            unsafe { host::VirtualProtect(address as *mut c_void, size, protection, &mut old) };
+        assert_ne!(
+            done, 0,
+            "VirtualProtect({address:#x}, {size:#x}, {protection:#x})"
+        );
+    }
+
+    /// Copy the dump at `from` to `to` with the `AllocationBase` of the one
+    /// committed row whose `BaseAddress` is `base` set to `to_allocation`.
+    fn forge_row_allocation(
+        from: &std::path::Path,
+        to: &std::path::Path,
+        base: u64,
+        to_allocation: u64,
+    ) {
+        let mut forged = 0;
+        edit_memory_info(from, to, |row| {
+            if field64(row, ROW_BASE) == base && field32(row, ROW_STATE) == MEM_COMMIT {
+                row[ROW_ALLOCATION..ROW_ALLOCATION + 8]
+                    .copy_from_slice(&to_allocation.to_le_bytes());
+                forged += 1;
+            }
+        });
+        assert_eq!(forged, 1, "one row at {base:#x}");
     }
 
     /// Copy the dump at `from` to `to` with every committed row of the
@@ -765,6 +840,39 @@ mod oracle {
             assert!(!label.is_empty(), "no module may be labelled with nothing");
             let module = at_base(&set, *base).expect("the row names a module of the set");
             assert_eq!(*size, module.size);
+        }
+        // Fix round M-FINAL, I-2: a `PE0233` is said exactly for the images whose
+        // sources disagree about the name, and each such image keeps the names
+        // it was not given.
+        let disagreeing: Vec<String> = set
+            .modules
+            .iter()
+            .filter(|module| !module.other_names.is_empty())
+            .map(|module| format!("{:#x}", module.base))
+            .collect();
+        let said: Vec<String> = set
+            .diagnostics
+            .by_code("PE0233")
+            .iter()
+            .map(|entry| entry.subject.clone())
+            .collect();
+        let sorted = |mut list: Vec<String>| {
+            list.sort();
+            list
+        };
+        assert_eq!(sorted(said), sorted(disagreeing));
+        for module in set
+            .modules
+            .iter()
+            .filter(|module| !module.other_names.is_empty())
+        {
+            let chosen = module
+                .name
+                .as_ref()
+                .expect("a disagreement is about a name");
+            for other in &module.other_names {
+                assert_ne!(other.text.to_lowercase(), chosen.text.to_lowercase());
+            }
         }
     }
 
@@ -1348,33 +1456,29 @@ mod oracle {
             "the typed witness proves what the allocation did"
         );
 
-        // Set size: the honest dump's set, plus the one swept header the
-        // allocation rule refused and nothing else decides here. Without a
-        // trustworthy allocation a swept header is judged by its own region's
-        // protection, then by the layout test: the copies in executable memory
-        // are modules by their regions, and the copied x64 `version.dll` is
-        // linked FileAlignment == SectionAlignment, so its file bytes in
-        // read-write memory are `Undecided`: a member with a `PE0226`, as on the
-        // dump with no memory-info list — named, not dropped. No module's
-        // section is among them.
+        // Set: the honest dump's, no more and no less. Without a trustworthy
+        // allocation a swept header is judged by its own region's protection,
+        // by whether an executable row names its address, then by its layout:
+        // the copies in executable memory are modules by their regions, the
+        // 32-bit file bytes in read-write memory are data by their file layout
+        // (a `PE0225`), and the read-only-header map — whose code row no longer
+        // names its header once every row names itself — is undecided by its
+        // layout (x64, FileAlignment == SectionAlignment): a member with a
+        // `PE0226`, named, not dropped. No module's section is among them.
         let bases = |set: &ModuleSet| -> std::collections::BTreeSet<u64> {
             set.modules.iter().map(|module| module.base).collect()
         };
-        let mut expected = bases(&honest);
-        expected.insert(fixture.file_in_data_base);
-        assert_eq!(bases(&set), expected);
-        let undecided = |base: u64| {
+        assert_eq!(bases(&set), bases(&honest));
+        let said = |code: &str, base: u64| {
             set.diagnostics
-                .by_code("PE0226")
+                .by_code(code)
                 .iter()
                 .any(|entry| entry.subject == format!("{base:#x}"))
         };
+        assert!(said("PE0225", fixture.file_in_data_base));
+        assert!(said("PE0226", fixture.read_only_header_base));
         assert!(
-            undecided(fixture.file_in_data_base),
-            "the undecided header in read-write memory is named"
-        );
-        assert!(
-            !undecided(fixture.file_in_code_base),
+            !said("PE0226", fixture.file_in_code_base),
             "the one in executable memory is decided by its own region"
         );
     }
@@ -1414,18 +1518,12 @@ mod oracle {
         );
         // The security review of 94a83ba4: allocation bases this dump does not
         // record make no image *disappear* either. The header sweep runs, and a
-        // swept header is judged by its own region's protection and its layout:
-        // every manual map of the honest dump is found, and the one header
-        // neither decides — the x64 file bytes in read-write memory, `Undecided`
-        // by construction — is reported with a `PE0226`, as the module set
-        // reports it.
-        let others: Vec<&HiddenModule> = found
-            .iter()
-            .filter(|module| module.base != fixture.file_in_data_base)
-            .collect();
+        // swept header is judged by its own region's protection, the executable
+        // rows that name it, and its layout: every finding of the honest dump is
+        // found, the read-only-header map now as undecided (`PE0226`), as the
+        // module set reports it.
         assert_eq!(
-            others,
-            honest.iter().collect::<Vec<_>>(),
+            found, honest,
             "the honest dump's findings, the sweep's among them"
         );
         assert!(
@@ -1435,21 +1533,18 @@ mod oracle {
             "the honest dump's sweep finds the manual map"
         );
         assert!(
-            found
-                .iter()
-                .any(|module| module.base == fixture.file_in_data_base
-                    && matches!(
-                        module.evidence,
-                        HiddenEvidence::PeHeaderInRegionNotInList { .. }
-                    )),
-            "the undecided header is reported, not dropped"
-        );
-        assert!(
             diagnostics
                 .by_code("PE0226")
                 .iter()
+                .any(|entry| entry.subject == format!("{:#x}", fixture.read_only_header_base)),
+            "the undecided header is reported and named undecided: {diagnostics}"
+        );
+        assert!(
+            diagnostics
+                .by_code("PE0225")
+                .iter()
                 .any(|entry| entry.subject == format!("{:#x}", fixture.file_in_data_base)),
-            "and named undecided"
+            "the file bytes are named not a module"
         );
         let error = MinidumpLoader::load(&fixture.per_region_allocation)
             .expect("the dump loads")
@@ -1613,6 +1708,147 @@ mod oracle {
             found.len(),
             honest.len(),
             "the raised claim adds nothing and hides nothing"
+        );
+    }
+
+    /// Fix round M-FINAL, C1, fixture 1: a manual map whose header page is
+    /// read-only and whose code is execute-read, in private memory, with the
+    /// header row's `AllocationBase` edited to name an allocation nothing
+    /// executable names. One forged field made it "data memory" — a `PE0225`
+    /// note in the module set and nothing at all in `hidden_modules`. The code
+    /// row still names the header's own address as its allocation, and both
+    /// doors report it.
+    #[test]
+    fn a_forged_allocation_base_on_a_read_only_header_hides_no_manual_map() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let base = fixture.read_only_header_base;
+        let is_it = |module: &HiddenModule| {
+            module.base == base
+                && matches!(
+                    module.evidence,
+                    HiddenEvidence::PeHeaderInRegionNotInList { .. }
+                )
+        };
+        for path in [&fixture.full, &fixture.forged_header_allocation] {
+            let (found, diagnostics) = hidden_of(path);
+            assert!(
+                found.iter().any(is_it),
+                "{}: hidden_modules must report the map at {base:#x}: {found:x?}\n{diagnostics}",
+                path.display()
+            );
+            let set = set_of(path);
+            assert!(
+                matches!(
+                    at_base(&set, base).map(|module| &module.provenance),
+                    Some(ModuleProvenance::HeaderSweep { .. })
+                ),
+                "{}: module_set must hold the map at {base:#x}",
+                path.display()
+            );
+            assert!(
+                set.diagnostics
+                    .by_code("PE0225")
+                    .iter()
+                    .all(|entry| entry.subject != format!("{base:#x}")),
+                "{}: and not call it data",
+                path.display()
+            );
+        }
+        let strict = MinidumpLoader::load(&fixture.forged_header_allocation)
+            .expect("the dump loads")
+            .hidden_modules()
+            .expect("the strict door answers");
+        assert!(strict.iter().any(is_it), "{strict:x?}");
+    }
+
+    /// Fix round M-FINAL, C1, fixture 2: a sleep-masked image — mapped layout,
+    /// every page read-write, nothing executable. It was "data memory" and
+    /// dropped; nothing proves it is data, so it is undecided: reported by the
+    /// lenient door with a `PE0226`, refused by the strict door by that
+    /// message, and a member of the set.
+    #[test]
+    fn a_sleep_masked_image_is_undecided_and_the_strict_door_refuses() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let base = fixture.sleep_masked_base;
+        let subject = format!("{base:#x}");
+        let (found, diagnostics) = hidden_of(&fixture.sleep_masked);
+        assert!(
+            found.iter().any(|module| module.base == base),
+            "the lenient door reports it: {found:x?}"
+        );
+        let undecided: Vec<_> = diagnostics
+            .by_code("PE0226")
+            .into_iter()
+            .filter(|entry| entry.subject == subject)
+            .collect();
+        assert_eq!(undecided.len(), 1, "{diagnostics}");
+        let refused = MinidumpLoader::load(&fixture.sleep_masked)
+            .expect("the dump loads")
+            .hidden_modules()
+            .expect_err("the strict door refuses an undecided image");
+        assert!(
+            refused
+                .to_string()
+                .contains("is reported and whether a loader mapped it is not decided"),
+            "{refused:#}"
+        );
+        let set = set_of(&fixture.sleep_masked);
+        match at_base(&set, base).map(|module| &module.provenance) {
+            Some(ModuleProvenance::HeaderSweep { layout, .. }) => {
+                assert_eq!(*layout, HeaderLayout::Mapped)
+            }
+            other => panic!("the set holds it by the sweep: {other:?}"),
+        }
+        assert!(
+            set.diagnostics
+                .by_code("PE0226")
+                .iter()
+                .any(|entry| entry.subject == subject)
+        );
+    }
+
+    /// Fix round M-FINAL, C1, fixture 3 — the positive case still works: the
+    /// 32-bit DLL's raw file bytes in a read-write buffer lie in file layout and
+    /// nothing executable names them, so they are data, and **both** doors say
+    /// so by a `PE0225` note (the hidden-module door dropped it in silence).
+    #[test]
+    fn a_pe_file_in_a_heap_buffer_is_named_not_a_module_by_both_doors() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let fixture = fixture();
+        let subject = format!("{:#x}", fixture.file_in_data_base);
+        let (found, diagnostics) = hidden_of(&fixture.full);
+        assert!(
+            found
+                .iter()
+                .all(|module| module.base != fixture.file_in_data_base),
+            "{found:x?}"
+        );
+        assert_eq!(
+            diagnostics
+                .by_code("PE0225")
+                .into_iter()
+                .filter(|entry| entry.subject == subject)
+                .count(),
+            1,
+            "hidden_modules names it: {diagnostics}"
+        );
+        let set = set_of(&fixture.full);
+        assert!(at_base(&set, fixture.file_in_data_base).is_none());
+        assert_eq!(
+            set.diagnostics
+                .by_code("PE0225")
+                .into_iter()
+                .filter(|entry| entry.subject == subject)
+                .count(),
+            1
         );
     }
 

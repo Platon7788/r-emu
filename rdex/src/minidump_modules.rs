@@ -1730,13 +1730,15 @@ impl MinidumpLoader<'_> {
     /// (`PE0075`, the header sweep and the `MEM_IMAGE` evidence not run) or
     /// one longer than [`MAX_MEMORY_INFO_ROWS`] (`PE0080`, the same two not
     /// run), naming each inconsistent memory-info row it left out (`PE0076`),
-    /// and past allocation bases it cannot read (`PE0231`, with a `PE0232` when
-    /// most images record them and some do not): where the writer does not
-    /// record them the header sweep is not run — its rule reads the header's own
-    /// allocation — and the `MEM_IMAGE` evidence groups rows by headers and
-    /// region types (the module set's `image_runs`) instead of by
-    /// `AllocationBase`; where it does, the rows of an image that does not are
-    /// left out of both. A `PE0073` note per module found. `Err` only for a sweep past
+    /// rows at one base that disagree (`PE0234`), and allocation bases it cannot
+    /// read (`PE0231`, with a `PE0232` when most images record them and some do
+    /// not). The header sweep always runs when there is a memory-info list: an
+    /// allocation base that is not read only stops being a witness, and the
+    /// `MEM_IMAGE` evidence groups rows by headers and region types (the module
+    /// set's `image_runs`), splitting by `AllocationBase` only where both rows'
+    /// are read. Every swept header it does not report is named — `PE0225` (data,
+    /// from a file layout), `PE0226` (undecided), `PE0230` (inside a claim) —
+    /// never dropped. A `PE0073` note per module found. `Err` only for a sweep past
     /// [`MAX_HIDDEN_MODULE_CANDIDATES`] or a result past
     /// [`MAX_HIDDEN_MODULES`].
     pub fn hidden_modules_with_diagnostics(&self) -> Result<(Vec<HiddenModule>, Diagnostics)> {
@@ -1814,17 +1816,25 @@ impl MinidumpLoader<'_> {
                     ));
                     return Ok(finish(found, diagnostics));
                 }
-                infos
-                    .iter()
-                    .map(|info| InfoRow {
-                        base: info.raw.base_address,
-                        allocation_base: info.raw.allocation_base,
-                        size: info.raw.region_size,
-                        state: info.raw.state,
-                        protection: info.raw.protection,
-                        kind: info.raw._type,
-                    })
-                    .collect()
+                // One row per base, the same resolution the module set makes
+                // (`resolve_rows`, fix round M-FINAL I-3).
+                let (rows, entry) = module_set::resolve_rows(
+                    infos
+                        .iter()
+                        .map(|info| InfoRow {
+                            base: info.raw.base_address,
+                            allocation_base: info.raw.allocation_base,
+                            size: info.raw.region_size,
+                            state: info.raw.state,
+                            protection: info.raw.protection,
+                            kind: info.raw._type,
+                        })
+                        .collect(),
+                );
+                if let Some(entry) = entry {
+                    diagnostics.push(entry);
+                }
+                rows
             }
             Err(error) => {
                 // Full result or named refusal: without the memory-info list
@@ -1899,6 +1909,7 @@ impl MinidumpLoader<'_> {
                 size,
                 provenance: module_set::ModuleProvenance::Listed,
                 name: None,
+                other_names: Vec::new(),
                 extent: seconds.extent(base, size, known.get(&base).copied().flatten()),
                 bytes: module_set::ModuleBytes {
                     captured: 0,
@@ -1933,6 +1944,39 @@ impl MinidumpLoader<'_> {
         Ok(finish(found, diagnostics))
     }
 
+    /// The other world's three `Ldr` lists (fix round M-FINAL): `None` where
+    /// the process has no other world — the dump proves there is none, or the
+    /// architecture has no x86 worlds — and the reason where the dump does not
+    /// prove its PEB.
+    fn other_world_ldr_lists(
+        &self,
+        memory: &MinidumpMemory<'_>,
+    ) -> Option<(crate::teb_worlds::TebWidth, Result<[Vec<LdrEntry>; 3]>)> {
+        use crate::teb_worlds::{TebRefusal, TebWidth};
+        let other = TebWidth::of(self.architecture())?.other();
+        let architecture = match other {
+            TebWidth::Bits32 => crate::ProcessArchitecture::X86,
+            TebWidth::Bits64 => crate::ProcessArchitecture::X64,
+        };
+        let peb = match self.process_environment_blocks().of_width(other) {
+            Ok(peb) => peb.address,
+            Err(TebRefusal::NoSuchWorld { .. } | TebRefusal::UnsupportedArchitecture) => {
+                return None;
+            }
+            Err(refusal) => return Some((other, Err(anyhow::Error::new(*refusal)))),
+        };
+        let lists = (|| {
+            let ldr = ldr_pointer(memory, peb, architecture)?;
+            let [a, b, c] = LdrList::ALL;
+            Ok([
+                walk_ldr_list(memory, ldr, architecture, a)?,
+                walk_ldr_list(memory, ldr, architecture, b)?,
+                walk_ldr_list(memory, ldr, architecture, c)?,
+            ])
+        })();
+        Some((other, lists))
+    }
+
     /// The three `Ldr` lists, in [`LdrList::ALL`]'s order, and
     /// `PEB.ImageBaseAddress`.
     fn ldr_lists(&self, memory: &MinidumpMemory<'_>) -> Result<([Vec<LdrEntry>; 3], u64)> {
@@ -1960,7 +2004,8 @@ impl MinidumpLoader<'_> {
 /// read for some image, or the header sweep not run for want of them, task
 /// MODSRC), `PE0226` (a swept header neither the memory manager nor its
 /// layout decides) and `PE0230` (a header or `MEM_IMAGE` region inside a
-/// listed module's claim that nothing proves).
+/// listed module's claim that nothing proves) and `PE0234` (memory-info rows
+/// at one base that disagree, fix round M-FINAL I-3).
 ///
 /// The last two are the coordinator's ruling on `7881c5a7`. The strict
 /// door's contract is **every evidence checked in full**, and an undecided
@@ -1976,6 +2021,7 @@ fn strict(found: Vec<HiddenModule>, diagnostics: &Diagnostics) -> Result<Vec<Hid
         crate::diagnostics::MODULE_SET_ALLOCATION_BASES_UNRECORDED,
         crate::diagnostics::MODULE_SET_LAYOUT_UNDECIDED,
         crate::diagnostics::MODULE_SET_INSIDE_CLAIMED_RANGE,
+        crate::diagnostics::MEMORY_INFO_ROWS_DISAGREE,
     ] {
         if let Some(unchecked) = diagnostics.by_code(code).first() {
             bail!("{}", unchecked.message);
@@ -2238,13 +2284,12 @@ fn memory_info_evidence(
             continue;
         }
         let call = module_set::call_header(base, own, allocation, layout_at(base), claims);
-        if !call.admit {
-            continue;
-        }
+        // Every verdict is said, a refusal included (fix round M-FINAL, C1):
+        // a header this door does not report is never dropped in silence.
         if let Some(entry) = call.entry {
             diagnostics.push(entry);
         }
-        if call.inside.is_some() {
+        if !call.admit || call.inside.is_some() {
             continue;
         }
         found.push(HiddenModule {
@@ -2343,27 +2388,60 @@ fn is_executable(row: &InfoRow) -> bool {
 
 /// For each address of `addresses` (ascending), what the memory-info list says
 /// about a header there, for [`module_set::judge_header`]: whether the region
-/// holding it is executable, and whether its allocation is — the latter only
-/// where `trusts_row` reads that row's `AllocationBase`. Both `None` where no
-/// row holds it.
+/// holding it is executable, and whether an executable row names as its
+/// allocation either the header's own address or the holding row's
+/// `AllocationBase` — the latter only where `trusts_row` reads it **and** it is
+/// consistent ([`consistent_allocation_bases`]). Both `None` where no row holds
+/// it. Either answer can only admit a header: a forged `AllocationBase` reads
+/// as no allocation, never as a data one (fix round M-FINAL, C1).
 fn header_witnesses(
     rows: &[InfoRow],
     addresses: &[u64],
     trusts_row: impl Fn(&InfoRow) -> bool,
 ) -> Vec<(Option<bool>, Option<bool>)> {
     let executable = executable_allocation_bases(rows);
+    let consistent = consistent_allocation_bases(rows);
     holding_rows(rows, addresses)
         .into_iter()
-        .map(|row| {
-            let Some(row) = row.map(|index| &rows[index]) else {
+        .zip(addresses)
+        .map(|(row, &address)| {
+            let Some(index) = row else {
                 return (None, None);
             };
+            let row = &rows[index];
+            let by_allocation =
+                trusts_row(row) && consistent[index] && executable.contains(&row.allocation_base);
             (
                 Some(is_executable(row)),
-                trusts_row(row).then(|| executable.contains(&row.allocation_base)),
+                Some(by_allocation || executable.contains(&address)),
             )
         })
         .collect()
+}
+
+/// For each row, whether its `AllocationBase` is internally consistent: at or
+/// below the row, and the start of a contiguous chain of rows that all name it
+/// — the row at the allocation base itself, then each row beginning where the
+/// one before ended. An `AllocationBase` above its row, or one no chain of rows
+/// reaches, is not read (fix round M-FINAL, C1). `O(rows log rows)`.
+fn consistent_allocation_bases(rows: &[InfoRow]) -> Vec<bool> {
+    let mut by_base: Vec<usize> = (0..rows.len()).collect();
+    by_base.sort_by_key(|&index| rows[index].base);
+    let mut consistent: Vec<bool> = rows.iter().map(|_| false).collect();
+    let mut previous: Option<usize> = None;
+    for index in by_base {
+        tick();
+        let row = &rows[index];
+        consistent[index] = row.allocation_base == row.base
+            || previous.is_some_and(|before| {
+                let before_row = &rows[before];
+                consistent[before]
+                    && before_row.allocation_base == row.allocation_base
+                    && before_row.end() == Some(row.base)
+            });
+        previous = Some(index);
+    }
+    consistent
 }
 
 /// For each address of `addresses` (ascending), the index of the **first row in
@@ -2713,6 +2791,7 @@ mod tests {
                 size,
                 provenance: module_set::ModuleProvenance::Listed,
                 name: None,
+                other_names: Vec::new(),
                 extent: module_set::ModuleExtent {
                     claimed: size,
                     header: proven.then_some(size),
@@ -2800,14 +2879,24 @@ mod tests {
                 .find(|row| row.base <= base && row.end().is_some_and(|end| base < end));
             let own = holding
                 .map(|row| row.state == MEM_COMMIT && row.protection & PAGE_EXECUTE_ANY != 0);
-            // The holding row's allocation, linear: any committed executable row
-            // naming it.
-            let allocation = holding.map(|holding| {
+            // The holding row's allocation where it is consistent, or the
+            // header's own address, linear: any committed executable row naming
+            // either. (Consistency itself is `consistent_allocation_bases`'s,
+            // tested on its own.)
+            let consistent = consistent_allocation_bases(rows);
+            let names = |allocation: u64| {
                 rows.iter().any(|row| {
-                    row.allocation_base == holding.allocation_base
+                    row.allocation_base == allocation
                         && row.state == MEM_COMMIT
                         && row.protection & PAGE_EXECUTE_ANY != 0
                 })
+            };
+            let allocation = holding.map(|holding| {
+                let index = rows
+                    .iter()
+                    .position(|row| std::ptr::eq(row, holding))
+                    .expect("a row of rows");
+                (consistent[index] && names(holding.allocation_base)) || names(base)
             });
             let verdict = module_set::judge_header(own, allocation, || HeaderLayout::Undecided);
             if matches!(
@@ -3268,13 +3357,76 @@ mod tests {
         assert_eq!(
             header_witnesses(&rows, &addresses, |row| row.base != 0x10_0000),
             [
-                (Some(false), None),
+                (Some(false), Some(true)),
                 (Some(true), Some(true)),
                 (Some(false), Some(false)),
                 (Some(false), Some(false)),
                 (None, None),
             ],
-            "an allocation base not read says nothing about the allocation"
+            "an allocation base not read: the header's own address is still an executable allocation"
+        );
+
+        // Fix round M-FINAL, C1: the header row's AllocationBase edited to name
+        // an allocation nothing executable names — read as no allocation, and
+        // the header's own address still names the executable one.
+        let mut forged = rows;
+        forged[0].allocation_base = 0x1_0000;
+        assert_eq!(
+            header_witnesses(&forged, &[0x10_0000], |_| true),
+            [(Some(false), Some(true))]
+        );
+        // And a header whose own address no executable row names, in a row
+        // whose AllocationBase names an executable allocation it has no chain to:
+        // inconsistent, not read.
+        let rows = [
+            row(0x60_0000, 0x60_0000, 0x20),
+            row(0x70_0000, 0x60_0000, 0x04),
+        ];
+        assert_eq!(
+            header_witnesses(&rows, &[0x70_0000], |_| true),
+            [(Some(false), Some(false))]
+        );
+        // With the chain in place it is read.
+        let rows = [
+            row(0x60_0000, 0x60_0000, 0x20),
+            InfoRow {
+                size: 0x10_0000 - 0x1000,
+                ..row(0x60_1000, 0x60_0000, 0x04)
+            },
+            row(0x70_0000, 0x60_0000, 0x04),
+        ];
+        assert_eq!(
+            header_witnesses(&rows, &[0x70_0000], |_| true),
+            [(Some(false), Some(true))]
+        );
+    }
+
+    /// An `AllocationBase` is read only when it is at or below its row and a
+    /// contiguous chain of rows naming it starts there.
+    #[test]
+    fn an_allocation_base_is_consistent_only_through_a_contiguous_chain() {
+        let row = |base: u64, size: u64, allocation_base: u64| InfoRow {
+            base,
+            allocation_base,
+            size,
+            state: MEM_COMMIT,
+            protection: 0x04,
+            kind: 0x2_0000,
+        };
+        let rows = [
+            row(0x3000, 0x1000, 0x1000),
+            row(0x1000, 0x1000, 0x1000),
+            row(0x2000, 0x1000, 0x1000),
+            // A gap before it: no chain.
+            row(0x5000, 0x1000, 0x1000),
+            // Above itself.
+            row(0x6000, 0x1000, 0x7000),
+            // The chain names another allocation before it.
+            row(0x7000, 0x1000, 0x6000),
+        ];
+        assert_eq!(
+            consistent_allocation_bases(&rows),
+            [true, true, true, false, false, false]
         );
     }
 

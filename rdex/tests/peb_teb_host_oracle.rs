@@ -959,3 +959,97 @@ mod host_free {
         assert_eq!(loader.wow64_view(), rdex::Wow64View::Native);
     }
 }
+
+/// Task MODSRC fix round M-FINAL: the module set reads **both** worlds' `Ldr`
+/// where the dump proves the other world's PEB. Where that world's loader data
+/// is captured, every image its lists name is in the set and no `PE0235` is
+/// said; where it is not (a 32-bit writer does not capture the 64-bit
+/// `ntdll`'s data), a `PE0235` note names the world that was not read.
+#[test]
+fn the_module_set_reads_the_other_worlds_loader_lists_or_says_why_not() {
+    use rdex::teb_worlds::TebWidth;
+    use rdex::{LdrList, ProcessArchitecture, ldr_pointer, walk_ldr_list};
+    let Some(legs) = legs() else { return };
+    let cases: [(&(Truth, PathBuf), &str, bool, TebWidth); 3] = [
+        (
+            &legs.wow64_writer64,
+            "wow64-writer64",
+            true,
+            TebWidth::Bits32,
+        ),
+        (
+            &legs.wow64_writer32,
+            "wow64-writer32",
+            false,
+            TebWidth::Bits64,
+        ),
+        (
+            &legs.wow64_x86_sysinfo,
+            "wow64-x86-sysinfo",
+            false,
+            TebWidth::Bits64,
+        ),
+    ];
+    let mut read_somewhere = false;
+    for ((_, dump), label, native_view, other) in cases {
+        let loader = if native_view {
+            MinidumpLoader::load_native_view_of_wow64(dump)
+        } else {
+            MinidumpLoader::load(dump)
+        }
+        .unwrap_or_else(|e| panic!("{label}: loading: {e:#}"));
+        let set = loader
+            .module_set()
+            .unwrap_or_else(|e| panic!("{label}: module_set: {e:#}"));
+        let unread = set.diagnostics.by_code("PE0235");
+        let peb = loader
+            .process_environment_blocks()
+            .of_width(other)
+            .as_ref()
+            .map(|peb| peb.address)
+            .unwrap_or_else(|refusal| {
+                panic!("{label}: the other world's PEB is proven: {refusal}")
+            });
+        let architecture = match other {
+            TebWidth::Bits32 => ProcessArchitecture::X86,
+            TebWidth::Bits64 => ProcessArchitecture::X64,
+        };
+        let memory = rdex::minidump_memory::MinidumpMemory::new(loader.get_dump());
+        let entries = ldr_pointer(&memory, peb, architecture)
+            .and_then(|ldr| walk_ldr_list(&memory, ldr, architecture, LdrList::InLoadOrder));
+        match entries {
+            Ok(entries) => {
+                read_somewhere = true;
+                assert!(unread.is_empty(), "{label}: {unread:?}");
+                assert!(!entries.is_empty(), "{label}");
+                for entry in &entries {
+                    assert!(
+                        set.by_base(entry.base).is_some(),
+                        "{label}: the {}-bit Ldr's {} at {:#x} is in the set",
+                        other.bits(),
+                        entry.name,
+                        entry.base
+                    );
+                }
+                eprintln!(
+                    "{label}: the {}-bit world's Ldr names {} images, all in the set of {}",
+                    other.bits(),
+                    entries.len(),
+                    set.modules.len()
+                );
+            }
+            Err(error) => {
+                assert_eq!(unread.len(), 1, "{label}: {error:#} must be named");
+                assert!(
+                    unread[0].message.contains(&format!(
+                        "the {}-bit world's loader lists were not read",
+                        other.bits()
+                    )),
+                    "{}",
+                    unread[0].message
+                );
+            }
+        }
+    }
+    assert!(read_somewhere, "some leg reads the other world");
+}

@@ -52,6 +52,7 @@ fn module(base: u64, claimed: u64, header: Option<u64>, allocation: Option<u64>)
         size: claimed,
         provenance: ModuleProvenance::Listed,
         name: None,
+        other_names: Vec::new(),
         extent: ModuleExtent {
             claimed,
             header,
@@ -171,6 +172,7 @@ fn a_module_with_no_name_is_labelled_by_its_address_and_says_so() {
             layout: HeaderLayout::Mapped,
         },
         name: None,
+        other_names: Vec::new(),
         extent: ModuleExtent {
             claimed: 0x1000,
             header: Some(0x1000),
@@ -196,6 +198,7 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
         size: 0x1000,
         provenance: ModuleProvenance::Listed,
         name: None,
+        other_names: Vec::new(),
         extent: ModuleExtent {
             claimed: 0x1000,
             header: None,
@@ -213,8 +216,15 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
 
 #[test]
 fn the_captured_byte_count_sums_the_ranges_that_overlap_the_module() {
-    // Disjoint, sorted ranges: the module spans the gap between two of them.
-    let captured = [(0x1000u64, 0x2000u64), (0x3000, 0x3800), (0x9000, 0xa000)];
+    // The module spans the gap between two of them. Given unsorted, with one
+    // range repeated inside another and one touching its neighbour: merged.
+    let captured = Captured::new(vec![
+        (0x9000u64, 0xa000u64),
+        (0x1000, 0x2000),
+        (0x3000, 0x3800),
+        (0x1400, 0x1800),
+        (0x3800, 0x3800),
+    ]);
     let header = tiny_header(0x1000);
     let memory = MinidumpMemory::from_sorted_regions(vec![remu64::memory::MemoryRegionRef {
         address: 0x9000,
@@ -222,6 +232,37 @@ fn the_captured_byte_count_sums_the_ranges_that_overlap_the_module() {
         permissions: remu64::memory::Permission::READ,
     }]);
     let held = |base: u64, size: u64| bytes_of(&captured, &memory, base, size);
+    assert_eq!(
+        held(0x1000, 0x800).captured,
+        0x800,
+        "a module ending inside a range: the range's tail is clipped off"
+    );
+    assert_eq!(
+        held(0x1400, 0x800).captured,
+        0x800,
+        "and inside it at both ends"
+    );
+    assert_eq!(
+        held(0x1000, 0x1000).captured,
+        0x1000,
+        "the repeat is counted once"
+    );
+    assert_eq!(
+        held(0x1fff, 0x2).captured,
+        1,
+        "one byte of each side of a range end"
+    );
+    assert_eq!(held(0x2000, 0x1000).captured, 0, "the gap alone");
+    assert_eq!(
+        held(0x9800, 0x10_0000).captured,
+        0x800,
+        "a claim far past the last range"
+    );
+    assert_eq!(
+        held(0, u64::MAX).captured,
+        0x2800,
+        "a claim over everything"
+    );
     assert_eq!(
         held(0x1000, 0x3000).captured,
         0x1000 + 0x800,
@@ -306,6 +347,24 @@ fn an_empty_set_consulted_everything_and_a_degraded_one_names_what_it_missed() {
     ));
     assert!(!set.is_complete());
     assert_eq!(set.unconsulted_sources(), vec![MODULE_SET_NO_MEMORY_INFO]);
+
+    // Rows that disagree leave the memory manager's answer unknown; notes do
+    // not make a set incomplete.
+    let mut set = ModuleSet::default();
+    set.diagnostics
+        .push(Refusal::note("0x1000", "names", MODULE_SET_NAMES_DISAGREE));
+    set.diagnostics.push(Refusal::note(
+        "64-bit PEB.Ldr",
+        "unread",
+        MODULE_SET_LOADER_WORLD_UNREAD,
+    ));
+    assert!(set.is_complete());
+    set.diagnostics.push(Refusal::degraded(
+        "MemoryInfoListStream",
+        "rows",
+        MEMORY_INFO_ROWS_DISAGREE,
+    ));
+    assert_eq!(set.unconsulted_sources(), vec![MEMORY_INFO_ROWS_DISAGREE]);
 }
 
 #[test]
@@ -612,6 +671,30 @@ fn the_sets_passes_stay_linear_on_a_hostile_shape() {
         "the overlap scan over {N} images cost {scan} steps, which is not linear"
     );
 
+    // `bytes_of` (fix round M-FINAL, I-1): N images each claiming 4 GiB over N
+    // one-page ranges was N * N; with the running totals it is two binary
+    // searches per image.
+    let ranges: Vec<(u64, u64)> = (0..N)
+        .map(|index| (index * 0x2000, index * 0x2000 + 0x1000))
+        .collect();
+    let empty = MinidumpMemory::from_sorted_regions(Vec::new());
+    let (held, bytes) = counting(|| {
+        let captured = Captured::new(ranges.clone());
+        (0..N)
+            .map(|index| bytes_of(&captured, &empty, index * 0x2000, 0xFFFF_FFFF).captured)
+            .max()
+    });
+    assert_eq!(
+        held,
+        Some(0x1000 * N),
+        "the first image's claim holds every range"
+    );
+    assert!(
+        bytes <= 48 * N,
+        "the captured bytes of {N} images over {N} ranges cost {bytes} steps, which is not N log N"
+    );
+    assert!(bytes >= 2 * N, "{bytes} steps: the counter is not counting");
+
     // The other hostile shape: **every** image at one base, each with a claim of
     // its own. A dedup that scans the claims already held at a base is quadratic
     // here, and nothing about distinct bases would have shown it.
@@ -731,6 +814,7 @@ fn a_header_inside_a_claimed_range_is_a_member_with_its_own_provenance() {
         size: 0x2000,
         provenance,
         name: None,
+        other_names: Vec::new(),
         extent: ModuleExtent {
             claimed: 0x2000,
             header: Some(0x2000),
@@ -1587,7 +1671,7 @@ fn every_header_reader_sees_the_bytes_the_sweep_sees() {
 #[test]
 fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
     let never =
-        || -> HeaderLayout { panic!("the layout is not asked when the memory manager decides") };
+        || -> HeaderLayout { panic!("the layout is not asked when something executable decides") };
     assert_eq!(judge_header(Some(true), None, never), SweptHeader::Module);
     assert_eq!(
         judge_header(Some(true), Some(false), never),
@@ -1598,24 +1682,38 @@ fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
         SweptHeader::Module
     );
     assert_eq!(judge_header(None, Some(true), never), SweptHeader::Module);
-    assert_eq!(
-        judge_header(Some(false), Some(false), never),
-        SweptHeader::DataMemory
-    );
-    for own in [None, Some(false)] {
+    // Fix round M-FINAL, C1: nothing executable is not "data" by itself. Held
+    // by a row, only a file layout is data; a mapped or undecided one is
+    // undecided — the sleep-masked image, or a header whose AllocationBase was
+    // edited away from its code.
+    for allocation in [None, Some(false)] {
+        let held = Some(false);
         assert_eq!(
-            judge_header(own, None, || HeaderLayout::Mapped),
-            SweptHeader::Mapped
+            judge_header(held, allocation, || HeaderLayout::FileLayout),
+            SweptHeader::DataMemory
         );
         assert_eq!(
-            judge_header(own, None, || HeaderLayout::FileLayout),
-            SweptHeader::FileLayout
+            judge_header(held, allocation, || HeaderLayout::Mapped),
+            SweptHeader::Undecided
         );
         assert_eq!(
-            judge_header(own, None, || HeaderLayout::Undecided),
+            judge_header(held, allocation, || HeaderLayout::Undecided),
             SweptHeader::Undecided
         );
     }
+    // No row holds it: the layout alone, as with no memory-info list.
+    assert_eq!(
+        judge_header(None, None, || HeaderLayout::Mapped),
+        SweptHeader::Mapped
+    );
+    assert_eq!(
+        judge_header(None, None, || HeaderLayout::FileLayout),
+        SweptHeader::FileLayout
+    );
+    assert_eq!(
+        judge_header(None, None, || HeaderLayout::Undecided),
+        SweptHeader::Undecided
+    );
     let entry = undecided_header(0x1234_0000, HeaderLayout::Undecided);
     assert_eq!(entry.code, "PE0226");
     assert_eq!(entry.subject, "0x12340000");
@@ -1897,7 +1995,7 @@ fn a_header_call_defers_to_the_memory_manager_and_names_a_claim_undecided() {
         inside,
         Some(false),
         Some(false),
-        HeaderLayout::Mapped,
+        HeaderLayout::FileLayout,
         &claims,
     );
     assert_eq!((call.admit, call.inside), (false, None));
@@ -2009,4 +2107,154 @@ fn only_a_header_on_a_granule_begins_a_mapping() {
     assert!(run(0x1_0000, Some(0x1000)).begins_a_mapping());
     assert!(!run(0x1_0000, None).begins_a_mapping());
     assert!(!run(0x1_1000, Some(0x1000)).begins_a_mapping());
+}
+
+/// Fix round M-FINAL, I-3: one row per base for both doors, in list order. An
+/// identical repeat is folded without a word; a disagreeing one is read the
+/// safe way — `MEM_IMAGE`, committed, executable where either says so, the
+/// larger size, the first row's allocation base — and named once (`PE0234`).
+#[test]
+fn rows_at_one_base_are_one_row_read_the_safe_way_and_named_when_they_disagree() {
+    let first = InfoRow {
+        protection: 0x04,
+        ..row(0x20000, 0x1000, 0x20000, 0x2_0000)
+    };
+    let (rows, entry) = resolve_rows(vec![
+        row(0x10000, 0x1000, 0x10000, MEM_IMAGE),
+        first,
+        row(0x10000, 0x1000, 0x10000, MEM_IMAGE),
+    ]);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].base, 0x10000, "list order");
+    assert!(entry.is_none(), "an identical repeat is folded silently");
+
+    let disagreeing = InfoRow {
+        state: 0x2000,
+        protection: 0x20,
+        ..row(0x20000, 0x3000, 0x99000, MEM_IMAGE)
+    };
+    let (rows, entry) = resolve_rows(vec![first, disagreeing, first]);
+    assert_eq!(rows.len(), 1);
+    let kept = rows[0];
+    assert_eq!(kept.kind, MEM_IMAGE, "MEM_IMAGE if either");
+    assert_eq!(kept.state, MEM_COMMIT, "committed if either");
+    assert_eq!(kept.protection, 0x20, "executable if either");
+    assert_eq!(kept.size, 0x3000, "the larger size");
+    assert_eq!(kept.allocation_base, 0x20000, "the first row's allocation");
+    let entry = entry.expect("named");
+    assert_eq!(entry.code, "PE0234");
+    assert!(
+        entry.message.contains("gives 1 more row(s)"),
+        "{}",
+        entry.message
+    );
+    assert!(entry.message.contains("(at 0x20000)"), "{}", entry.message);
+
+    // An executable first row keeps its own protection.
+    let executable = InfoRow {
+        protection: 0x40,
+        ..first
+    };
+    let (rows, _) = resolve_rows(vec![
+        executable,
+        InfoRow {
+            protection: 0x20,
+            ..first
+        },
+    ]);
+    assert_eq!(rows[0].protection, 0x40);
+    // A non-executable later row does not replace a non-executable first one.
+    let (rows, entry) = resolve_rows(vec![
+        first,
+        InfoRow {
+            protection: 0x02,
+            ..first
+        },
+    ]);
+    assert_eq!(rows[0].protection, 0x04);
+    assert!(entry.is_some(), "they still disagree");
+    // A reserved image row and a committed private one: committed MEM_IMAGE.
+    let reserved = InfoRow {
+        state: 0x2000,
+        ..row(0x30000, 0x1000, 0x30000, MEM_IMAGE)
+    };
+    let (rows, entry) = resolve_rows(vec![reserved, row(0x30000, 0x1000, 0x30000, 0x2_0000)]);
+    assert_eq!((rows[0].kind, rows[0].state), (MEM_IMAGE, MEM_COMMIT));
+    assert!(entry.is_some());
+
+    // Many disagreeing bases: counted all, listed up to the cap.
+    let many: Vec<InfoRow> = (0..(INCONSISTENT_IMAGES_LISTED as u64 + 2))
+        .flat_map(|index| {
+            let base = 0x100_0000 + index * 0x10000;
+            [
+                row(base, 0x1000, base, 0x2_0000),
+                row(base, 0x2000, base, 0x2_0000),
+            ]
+        })
+        .collect();
+    let (_, entry) = resolve_rows(many);
+    let message = entry.expect("named").message;
+    assert!(
+        message.contains(&format!("gives {} more", INCONSISTENT_IMAGES_LISTED + 2)),
+        "{message}"
+    );
+    assert_eq!(message.matches("0x").count(), INCONSISTENT_IMAGES_LISTED);
+}
+
+/// Fix round M-FINAL, I-2: names are compared by file part — a path and a bare
+/// name, in any case, agree — and each disagreeing file part is kept once.
+#[test]
+fn names_disagree_by_file_part_and_each_disagreement_is_kept_once() {
+    let name = |text: &str, source| ModuleName {
+        text: text.to_string(),
+        source,
+    };
+    let chosen = name(
+        "C:\\Windows\\System32\\VERSION.dll",
+        ModuleNameSource::ModuleList,
+    );
+    assert_eq!(file_part(&chosen.text), "version.dll");
+    assert_eq!(file_part("dir/sub/Name.DLL "), "name.dll");
+    assert_eq!(file_part("bare.dll"), "bare.dll");
+    let others = disagreeing_names(
+        &chosen,
+        [
+            name("version.dll", ModuleNameSource::LdrBaseDllName),
+            name("C:\\x\\other.dll", ModuleNameSource::LdrFullDllName),
+            name("OTHER.dll", ModuleNameSource::ExportDirectory),
+            name("third.dll", ModuleNameSource::ExportDirectory),
+        ],
+    );
+    assert_eq!(
+        others
+            .iter()
+            .map(|name| (name.source, name.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (ModuleNameSource::LdrFullDllName, "C:\\x\\other.dll"),
+            (ModuleNameSource::ExportDirectory, "third.dll"),
+        ]
+    );
+    assert!(disagreeing_names(&chosen, []).is_empty());
+}
+
+/// The `Ldr` names kept per base: each once, and no more than the cap.
+#[test]
+fn ldr_names_are_kept_once_each_up_to_the_cap() {
+    let name = |index: usize| ModuleName {
+        text: format!("n{index}.dll"),
+        source: ModuleNameSource::LdrBaseDllName,
+    };
+    let mut held = Vec::new();
+    keep_names(&mut held, &[name(0), name(0), name(1)]);
+    assert_eq!(held, [name(0), name(1)], "a repeat is kept once");
+    keep_names(&mut held, &[name(1)]);
+    assert_eq!(held.len(), 2);
+    let many: Vec<ModuleName> = (0..MAX_MODULE_SET_NAMES_PER_BASE + 3).map(name).collect();
+    keep_names(&mut held, &many);
+    assert_eq!(held.len(), MAX_MODULE_SET_NAMES_PER_BASE);
+    assert_eq!(
+        held[MAX_MODULE_SET_NAMES_PER_BASE - 1],
+        name(MAX_MODULE_SET_NAMES_PER_BASE - 1)
+    );
 }

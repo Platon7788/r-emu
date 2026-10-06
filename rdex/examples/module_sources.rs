@@ -434,6 +434,22 @@ fn measure(leg: &str, path: &Path, rtti: bool) -> anyhow::Result<Row> {
     });
 
     let set = loader.module_set()?;
+    // `MODULE_SOURCES_SHOW=PE0233,PE0226` prints those entries of both doors to
+    // stderr, one per line, for a reader who wants the why behind a count.
+    if let Ok(show) = std::env::var("MODULE_SOURCES_SHOW") {
+        let codes: Vec<&str> = show.split(',').collect();
+        for (door, entries) in [("set", &set.diagnostics), ("hidden", &diagnostics)] {
+            for entry in entries.iter().filter(|entry| codes.contains(&entry.code)) {
+                eprintln!(
+                    "{leg}\t{}\t{door}\t{}\t{}\t{}",
+                    path.display(),
+                    entry.code,
+                    entry.subject,
+                    entry.message
+                );
+            }
+        }
+    }
     let mut set_provenance: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut set_name_sources: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut set_unnamed = 0usize;

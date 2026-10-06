@@ -1491,6 +1491,16 @@ pub const MAX_HEAP_IMAGE_SECTIONS: u64 = 96;
 /// Enforced by `minidump_modules/module_set.rs`.
 pub const MAX_MODULE_SET_NAME: usize = 256;
 
+/// The most `Ldr` names the module set keeps for one base when it compares the
+/// sources' names (`PE0233`, task MODSRC fix round M-FINAL): an entry is in
+/// three lists and two worlds, with a full and a base name each — twelve
+/// spellings, of which a real process has two distinct ones — and a hostile
+/// list is free to repeat one base a million times. Names past the cap are not
+/// compared; the ones kept still are.
+///
+/// Enforced by `minidump_modules/module_set.rs`.
+pub const MAX_MODULE_SET_NAMES_PER_BASE: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1711,6 +1721,7 @@ mod tests {
             "MAX_ECHO",
             // Task MODSRC (the authoritative module set).
             "MAX_MODULE_SET_NAME",
+            "MAX_MODULE_SET_NAMES_PER_BASE",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

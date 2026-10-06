@@ -76,13 +76,14 @@
 use super::*;
 
 use crate::diagnostics::{
-    MODULE_SET_ALLOCATION_BASES_INCONSISTENT, MODULE_SET_ALLOCATION_BASES_UNRECORDED,
-    MODULE_SET_CEILING, MODULE_SET_DUPLICATE_BASE, MODULE_SET_EXTENT_NOT_PROVEN,
-    MODULE_SET_IMAGES_OVERLAP, MODULE_SET_INSIDE_CLAIMED_RANGE, MODULE_SET_LAYOUT_UNDECIDED,
-    MODULE_SET_LOADER_LISTS_UNREADABLE, MODULE_SET_NO_MEMORY_INFO, MODULE_SET_NOT_A_MAPPED_IMAGE,
-    MODULE_SET_UNNAMED, MODULE_SET_WITHOUT_BYTES,
+    MEMORY_INFO_ROWS_DISAGREE, MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
+    MODULE_SET_ALLOCATION_BASES_UNRECORDED, MODULE_SET_CEILING, MODULE_SET_DUPLICATE_BASE,
+    MODULE_SET_EXTENT_NOT_PROVEN, MODULE_SET_IMAGES_OVERLAP, MODULE_SET_INSIDE_CLAIMED_RANGE,
+    MODULE_SET_LAYOUT_UNDECIDED, MODULE_SET_LOADER_LISTS_UNREADABLE,
+    MODULE_SET_LOADER_WORLD_UNREAD, MODULE_SET_NAMES_DISAGREE, MODULE_SET_NO_MEMORY_INFO,
+    MODULE_SET_NOT_A_MAPPED_IMAGE, MODULE_SET_UNNAMED, MODULE_SET_WITHOUT_BYTES,
 };
-use crate::limits::MAX_MODULE_SET_NAME;
+use crate::limits::{MAX_MODULE_SET_NAME, MAX_MODULE_SET_NAMES_PER_BASE};
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
 use crate::pe_image::mapped_data_directory;
 
@@ -467,6 +468,12 @@ pub struct SetModule {
     /// Its name and where the name came from, or `None` — and then a `PE0220`
     /// in the set's diagnostics names the base and the sources that were asked.
     pub name: Option<ModuleName>,
+    /// Names other sources give the same image whose file part disagrees with
+    /// [`name`](Self::name)'s — the module list, a `Ldr` entry (either world's),
+    /// the export directory — each with its source, so a disagreement is kept
+    /// rather than resolved in silence; a `PE0233` names it. Empty when every
+    /// source agrees.
+    pub other_names: Vec<ModuleName>,
     /// How much of it the dump holds.
     pub bytes: ModuleBytes,
 }
@@ -501,7 +508,7 @@ pub struct ModuleSet {
     /// read through
     /// [`load_native_view_of_wow64`](crate::MinidumpLoader::load_native_view_of_wow64)
     /// lists the process image twice, and that is the dump's own shape rather
-    /// than something to silently fold (`PE0225`).
+    /// than something to silently fold (`PE0224`).
     pub modules: Vec<SetModule>,
     /// What was degraded, noted or not consulted — never silent.
     pub diagnostics: Diagnostics,
@@ -571,6 +578,7 @@ impl ModuleSet {
             MODULE_SET_INSIDE_CLAIMED_RANGE,
             MODULE_SET_ALLOCATION_BASES_UNRECORDED,
             MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
+            MEMORY_INFO_ROWS_DISAGREE,
         ] {
             if !self.diagnostics.by_code(code).is_empty() {
                 codes.push(code);
@@ -658,6 +666,7 @@ impl MinidumpLoader<'_> {
                     size: claimed,
                     provenance: ModuleProvenance::Listed,
                     name: named(&module.code_file(), ModuleNameSource::ModuleList),
+                    other_names: Vec::new(),
                     extent: ModuleExtent {
                         claimed,
                         header: size_of_image_at(&memory, base),
@@ -674,52 +683,88 @@ impl MinidumpLoader<'_> {
         }
         checkpoint.check()?;
 
-        // --- the loader's lists ---
-        match self.ldr_lists(&memory) {
-            Ok((lists, _image_base)) => {
-                for (which, entries) in LdrList::ALL.iter().zip(&lists) {
-                    for entry in entries {
-                        // Dedup on an equal base with a consistent extent, and on
-                        // nothing else. An entry inside another source's *claimed*
-                        // range is a separate image until something proves
-                        // otherwise: the unlink an anti-dump routine performs and
-                        // an over-claiming module list are the same shape to a
-                        // reader that drops what another range covers.
-                        if set.already_holds(entry.base, entry.size) {
-                            continue;
+        // --- the loader's lists, the presented world's and the other's ---
+        //
+        // The other world (a WOW64 process's 32-bit world in a native view, or
+        // its 64-bit one in a 32-bit view) is read when the dump proves its PEB:
+        // its `Ldr` names images the presented one does not, and the 32-bit
+        // names are the ones a WOW64 target is analysed by. Every entry's names
+        // are kept by base for the name comparison below, held or not.
+        let mut ldr_names: std::collections::HashMap<u64, Vec<ModuleName>> =
+            std::collections::HashMap::new();
+        let presented = self.ldr_lists(&memory).map(|(lists, _)| lists);
+        let presented_read = presented.is_ok();
+        let (other_unread, other_lists) = match self.other_world_ldr_lists(&memory) {
+            Some((_, Ok(lists))) => (None, Some(lists)),
+            Some((width, Err(error))) => (Some((width, error)), None),
+            None => (None, None),
+        };
+        let mut worlds = vec![presented];
+        worlds.extend(other_lists.map(Ok));
+        for world in worlds {
+            match world {
+                Ok(lists) => {
+                    for (which, entries) in LdrList::ALL.iter().zip(&lists) {
+                        for entry in entries {
+                            let names: Vec<ModuleName> = [
+                                named(&entry.full_name, ModuleNameSource::LdrFullDllName),
+                                named(&entry.name, ModuleNameSource::LdrBaseDllName),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                            keep_names(ldr_names.entry(entry.base).or_default(), &names);
+                            // Dedup on an equal base with a consistent extent, and
+                            // on nothing else. An entry inside another source's
+                            // *claimed* range is a separate image until something
+                            // proves otherwise: the unlink an anti-dump routine
+                            // performs and an over-claiming module list are the
+                            // same shape to a reader that drops what another range
+                            // covers.
+                            if set.already_holds(entry.base, entry.size) {
+                                continue;
+                            }
+                            set.push(
+                                SetModule {
+                                    base: entry.base,
+                                    size: entry.size,
+                                    provenance: ModuleProvenance::LoaderList { which: *which },
+                                    name: names.first().cloned(),
+                                    other_names: Vec::new(),
+                                    extent: ModuleExtent {
+                                        claimed: entry.size,
+                                        header: size_of_image_at(&memory, entry.base),
+                                        allocation: None,
+                                        typed: None,
+                                    },
+                                    bytes: ModuleBytes {
+                                        captured: 0,
+                                        header: false,
+                                    },
+                                },
+                                &mut diagnostics,
+                            )?;
                         }
-                        set.push(
-                            SetModule {
-                                base: entry.base,
-                                size: entry.size,
-                                provenance: ModuleProvenance::LoaderList { which: *which },
-                                name: named(&entry.full_name, ModuleNameSource::LdrFullDllName)
-                                    .or_else(|| {
-                                        named(&entry.name, ModuleNameSource::LdrBaseDllName)
-                                    }),
-                                extent: ModuleExtent {
-                                    claimed: entry.size,
-                                    header: size_of_image_at(&memory, entry.base),
-                                    allocation: None,
-                                    typed: None,
-                                },
-                                bytes: ModuleBytes {
-                                    captured: 0,
-                                    header: false,
-                                },
-                            },
-                            &mut diagnostics,
-                        )?;
                     }
                 }
+                Err(error) => diagnostics.push(Refusal::degraded(
+                    "PEB.Ldr",
+                    format!(
+                        "the loader's module lists could not be read out of this dump, so no image is in this set by its Ldr entry and no name in it comes from FullDllName or BaseDllName: {error:#}"
+                    ),
+                    MODULE_SET_LOADER_LISTS_UNREADABLE,
+                )),
             }
-            Err(error) => diagnostics.push(Refusal::degraded(
-                "PEB.Ldr",
+        }
+        if presented_read && let Some((width, error)) = &other_unread {
+            diagnostics.push(Refusal::note(
+                format!("{}-bit PEB.Ldr", width.bits()),
                 format!(
-                    "the loader's module lists could not be read out of this dump, so no image is in this set by its Ldr entry and no name in it comes from FullDllName or BaseDllName: {error:#}"
+                    "the {}-bit world's loader lists were not read: {error:#}. The images only that world's Ldr names are in this set by another source or not at all, and its names are not compared",
+                    width.bits()
                 ),
-                MODULE_SET_LOADER_LISTS_UNREADABLE,
-            )),
+                MODULE_SET_LOADER_WORLD_UNREAD,
+            ));
         }
         checkpoint.check()?;
 
@@ -739,7 +784,7 @@ impl MinidumpLoader<'_> {
                         MODULE_SET_NO_MEMORY_INFO,
                     ));
                 } else {
-                    memory_info = Some(
+                    let (rows, entry) = resolve_rows(
                         infos
                             .iter()
                             .map(|info| InfoRow {
@@ -752,6 +797,10 @@ impl MinidumpLoader<'_> {
                             })
                             .collect(),
                     );
+                    if let Some(entry) = entry {
+                        diagnostics.push(entry);
+                    }
+                    memory_info = Some(rows);
                 }
             }
             Err(error) => diagnostics.push(Refusal::degraded(
@@ -854,6 +903,7 @@ impl MinidumpLoader<'_> {
                         region: (run.base, run.extent),
                     },
                     name: None,
+                    other_names: Vec::new(),
                     extent: ModuleExtent {
                         claimed: size,
                         header: run.header,
@@ -941,6 +991,7 @@ impl MinidumpLoader<'_> {
                         size: u64::from(size_of_image),
                         provenance,
                         name: None,
+                        other_names: Vec::new(),
                         extent: ModuleExtent {
                             claimed: u64::from(size_of_image),
                             header: Some(u64::from(size_of_image)),
@@ -963,23 +1014,29 @@ impl MinidumpLoader<'_> {
 
         let mut modules = set.modules;
 
-        // --- names the sources above did not give, out of the image's own bytes ---
+        // --- names: the sources above, the image's own bytes, and whether they agree ---
+        //
+        // A name the sources disagree about is not resolved in silence (fix round
+        // M-FINAL, I-2): the first by authority is `name`, every other whose file
+        // part differs is kept in `other_names`, and a `PE0233` says so.
+        let mut stride = checkpoint.stride(cancel::PER_READ);
         for module in &mut modules {
-            if module.name.is_some() {
-                continue;
+            if stride.tick() {
+                checkpoint.check()?;
             }
-            module.name = export_directory_name(&memory, module.base)
-                .map(|text| ModuleName {
-                    text,
-                    source: ModuleNameSource::ExportDirectory,
-                })
-                .or_else(|| {
+            let export = export_directory_name(&memory, module.base).map(|text| ModuleName {
+                text,
+                source: ModuleNameSource::ExportDirectory,
+            });
+            if module.name.is_none() {
+                module.name = export.clone().or_else(|| {
                     pdb_path(&memory, module.base).map(|text| ModuleName {
                         text,
                         source: ModuleNameSource::DebugDirectoryPdbPath,
                     })
                 });
-            if module.name.is_none() {
+            }
+            let Some(chosen) = module.name.clone() else {
                 diagnostics.push(Refusal::degraded(
                     format!("{:#x}", module.base),
                     format!(
@@ -990,21 +1047,53 @@ impl MinidumpLoader<'_> {
                     ),
                     MODULE_SET_UNNAMED,
                 ));
+                continue;
+            };
+            let candidates = ldr_names
+                .get(&module.base)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .chain(export);
+            module.other_names = disagreeing_names(&chosen, candidates);
+            if !module.other_names.is_empty() {
+                diagnostics.push(Refusal::note(
+                    format!("{:#x}", module.base),
+                    format!(
+                        "the sources disagree about the name of the image at {:#x}: {} says {:?}, and {}. The first is reported as its name and the others are kept beside it; none is chosen in silence",
+                        module.base,
+                        chosen.source.label(),
+                        chosen.text,
+                        module
+                            .other_names
+                            .iter()
+                            .map(|name| format!("{} says {:?}", name.source.label(), name.text))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    MODULE_SET_NAMES_DISAGREE,
+                ));
             }
         }
 
         // --- what the dump holds of each ---
-        let mut captured: Vec<(u64, u64)> = self
-            .get_memory_regions()
-            .values()
-            // A captured range whose end does not fit in a `u64` is left out, so
-            // a module overlapping it is reported with *fewer* captured bytes
-            // than the dump holds — and `PE0223` over-reports rather than
-            // under-reports what nothing can be read out of.
-            .filter_map(|&(base, size)| Some((base, base.checked_add(u64::try_from(size).ok()?)?)))
-            .collect();
-        captured.sort_unstable();
+        let captured = Captured::new(
+            self.get_memory_regions()
+                .values()
+                // A captured range whose end does not fit in a `u64` is left out,
+                // so a module overlapping it is reported with *fewer* captured
+                // bytes than the dump holds — and `PE0223` over-reports rather
+                // than under-reports what nothing can be read out of.
+                .filter_map(|&(base, size)| {
+                    Some((base, base.checked_add(u64::try_from(size).ok()?)?))
+                })
+                .collect(),
+        );
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for module in &mut modules {
+            if stride.tick() {
+                checkpoint.check()?;
+            }
             module.bytes = bytes_of(&captured, &memory, module.base, module.size);
         }
         modules.sort_by(|a, b| a.base.cmp(&b.base).then_with(|| a.size.cmp(&b.size)));
@@ -1220,11 +1309,13 @@ pub(super) enum SweptHeader {
     /// A module of the process by its bytes alone: they lie the way a loader
     /// maps an image ([`HeaderLayout::Mapped`]).
     Mapped,
-    /// Not decided by the memory-info list nor by its bytes: reported, with a
+    /// Not decided by the memory-info list nor by its bytes — including a
+    /// mapped layout in memory nothing executable names: reported, with a
     /// `PE0226`.
     Undecided,
-    /// PE bytes in data memory: its allocation is read and has no committed
-    /// executable region, and neither has its own region.
+    /// PE bytes in data memory, from **positive** evidence only: its bytes lie
+    /// in file layout, a memory-info row holds it, and no executable row names
+    /// its allocation or its own address as an allocation.
     DataMemory,
     /// A PE file's bytes read into memory, by the layout test, where the
     /// memory-info list does not decide it.
@@ -1234,13 +1325,19 @@ pub(super) enum SweptHeader {
 /// Whether a page-aligned PE header outside every `MEM_IMAGE` image is a module
 /// of the process — **one** function for both doors (the security review of
 /// `94a83ba4`). `own_region_executable` is the protection of the first
-/// memory-info row holding it; `allocation_executable` is whether its own
-/// allocation has a committed executable region, `None` where that allocation's
-/// base is not read ([`AllocationWitness`]) or no row holds it. Either one
-/// executable admits it — an `AllocationBase` edited to name a data allocation
-/// cannot hide a header whose own region is executable — and only a read
-/// allocation can say it is data. Where neither decides, `layout` does, and it
-/// is asked only then.
+/// memory-info row holding it, `None` where no row holds it;
+/// `allocation_executable` is whether an executable row names its allocation
+/// (where that allocation base is read and consistent) or its own address as an
+/// allocation ([`header_witnesses`](super::header_witnesses)).
+///
+/// **The safe direction is to report** (fix round M-FINAL, C1). Anything
+/// executable admits it. Without that, the layout is always asked, and only a
+/// positive [`HeaderLayout::FileLayout`] makes it data: a mapped layout in
+/// memory nothing executable names — a sleep-masked implant, or a header whose
+/// `AllocationBase` was edited away from its code — is [`SweptHeader::Undecided`]
+/// (`PE0226`, which the strict hidden-module door refuses), never data. With no
+/// row holding it the layout alone decides, as on a dump with no memory-info
+/// list.
 pub(super) fn judge_header(
     own_region_executable: Option<bool>,
     allocation_executable: Option<bool>,
@@ -1249,12 +1346,12 @@ pub(super) fn judge_header(
     if own_region_executable == Some(true) || allocation_executable == Some(true) {
         return SweptHeader::Module;
     }
-    if allocation_executable == Some(false) {
-        return SweptHeader::DataMemory;
-    }
+    let held = own_region_executable.is_some();
     match layout() {
-        HeaderLayout::Mapped => SweptHeader::Mapped,
+        HeaderLayout::FileLayout if held => SweptHeader::DataMemory,
         HeaderLayout::FileLayout => SweptHeader::FileLayout,
+        HeaderLayout::Mapped if held => SweptHeader::Undecided,
+        HeaderLayout::Mapped => SweptHeader::Mapped,
         HeaderLayout::Undecided => SweptHeader::Undecided,
     }
 }
@@ -1283,7 +1380,7 @@ pub(super) fn undecided_header(base: u64, layout: HeaderLayout) -> Refusal {
     Refusal::degraded(
         format!("{base:#x}"),
         format!(
-            "the image at {base:#x} is reported by its bytes alone and whether a loader mapped them is not decided: {}, and the memory-info list does not decide it (this dump carries none, no row of it holds the header, or that row's allocation base is not read and its own region is not executable). It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
+            "the image at {base:#x} is reported and whether a loader mapped it is not decided: {}, and the memory-info list does not decide it (this dump carries none, no row of it holds the header, or no executable row names its allocation or its address, which a sleep-masked image or an edited AllocationBase also shows). It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
             layout.why()
         ),
         MODULE_SET_LAYOUT_UNDECIDED,
@@ -2100,41 +2197,172 @@ fn pdb_path(memory: &MinidumpMemory<'_>, base: u64) -> Option<String> {
     None
 }
 
-/// How much of `[base, base + size)` the dump holds, and whether the page at
-/// `base` begins a PE header. `captured` is the sum of the intersections with
-/// the dump's captured ranges, which `captured` is sorted by start for.
-fn bytes_of(
-    captured: &[(u64, u64)],
-    memory: &MinidumpMemory<'_>,
-    base: u64,
-    size: u64,
-) -> ModuleBytes {
-    let end = u128::from(base) + u128::from(size);
-    // The dump's captured ranges are disjoint and sorted by start, so the last
-    // range that begins at or below `base` is the first that can overlap.
-    let begin = captured
-        .partition_point(|&(start, _)| start <= base)
-        .saturating_sub(1);
-    let mut held = 0u64;
-    for &(start, stop) in &captured[begin.min(captured.len())..] {
-        if u128::from(start) >= end {
-            break;
+/// The dump's captured ranges `[start, end)`, merged where they overlap or
+/// touch, sorted, with the running total of their lengths — so the bytes a
+/// module's range holds are two binary searches and a subtraction, not a walk
+/// (fix round M-FINAL, I-1: 65,536 entries each claiming 4 GiB over a million
+/// one-page ranges was a walk of 6.5e10).
+pub(super) struct Captured {
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+    /// `before[i]`: the bytes of ranges `0..i`.
+    before: Vec<u128>,
+}
+
+impl Captured {
+    pub(super) fn new(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in ranges {
+            step();
+            match merged.last_mut() {
+                Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+                _ => merged.push((start, end)),
+            }
         }
-        if u128::from(stop) <= u128::from(base) {
+        let mut before = Vec::new();
+        let mut total = 0u128;
+        before.push(0);
+        for &(start, end) in &merged {
+            total += u128::from(end - start);
+            before.push(total);
+        }
+        Captured {
+            starts: merged.iter().map(|&(start, _)| start).collect(),
+            ends: merged.iter().map(|&(_, end)| end).collect(),
+            before,
+        }
+    }
+
+    /// Bytes of `[base, end)` the ranges hold.
+    pub(super) fn held(&self, base: u64, end: u128) -> u64 {
+        // The first range that ends after `base`, and the first that begins at
+        // or past `end`: the ranges between them are the ones that overlap.
+        let first = self.ends.partition_point(|&stop| {
+            step();
+            stop <= base
+        });
+        let last = self.starts.partition_point(|&start| {
+            step();
+            u128::from(start) < end
+        });
+        if first >= last {
+            return 0;
+        }
+        let mut held = self.before[last] - self.before[first];
+        held -= u128::from(base.saturating_sub(self.starts[first]));
+        held -= u128::from(self.ends[last - 1]).saturating_sub(end);
+        // At most `end - base`, which a `u64` size bounds.
+        u64::try_from(held).unwrap_or(u64::MAX)
+    }
+}
+
+/// How much of `[base, base + size)` the dump holds, and whether a PE header
+/// begins it ([`header_at`]).
+fn bytes_of(captured: &Captured, memory: &MinidumpMemory<'_>, base: u64, size: u64) -> ModuleBytes {
+    step();
+    ModuleBytes {
+        captured: captured.held(base, u128::from(base) + u128::from(size)),
+        header: header_at(memory, base).is_some(),
+    }
+}
+
+/// Add each of `names` to `held` that it does not hold yet, while it holds fewer
+/// than [`MAX_MODULE_SET_NAMES_PER_BASE`].
+fn keep_names(held: &mut Vec<ModuleName>, names: &[ModuleName]) {
+    for name in names {
+        if held.len() < MAX_MODULE_SET_NAMES_PER_BASE && !held.contains(name) {
+            held.push(name.clone());
+        }
+    }
+}
+
+/// The file part of a name — what follows the last `/` or `\`, in ASCII
+/// lower case — the part two sources must agree on (one gives a path, another
+/// a bare file name, an export directory its own spelling).
+fn file_part(text: &str) -> String {
+    text.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(text)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// The names of `candidates` whose file part is not `chosen`'s, each file part
+/// once, in the order given.
+fn disagreeing_names(
+    chosen: &ModuleName,
+    candidates: impl IntoIterator<Item = ModuleName>,
+) -> Vec<ModuleName> {
+    let mut seen = vec![file_part(&chosen.text)];
+    let mut out = Vec::new();
+    for name in candidates {
+        let part = file_part(&name.text);
+        if !seen.contains(&part) {
+            seen.push(part);
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// One memory-info row per base, in list order, the same for both doors (fix
+/// round M-FINAL, I-3). A writer is free to list one base twice; where the rows
+/// at a base disagree, the safe reading wins — `MEM_IMAGE` if either is, the
+/// committed state if either is, an executable protection if either has one,
+/// the larger size — and the contradiction is named once per dump (`PE0234`,
+/// which the strict hidden-module door refuses). Identical repeats are folded
+/// without a word.
+pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>) {
+    let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut out: Vec<InfoRow> = Vec::new();
+    // The first row at each base as the list gave it: a later row is held to
+    // that, not to what earlier merges made of it.
+    let mut listed: Vec<InfoRow> = Vec::new();
+    let mut disagreeing: Vec<u64> = Vec::new();
+    let mut count = 0usize;
+    for row in rows {
+        step();
+        let Some(&index) = at.get(&row.base) else {
+            at.insert(row.base, out.len());
+            out.push(row);
+            listed.push(row);
+            continue;
+        };
+        if listed[index] == row {
             continue;
         }
-        let overlap = u128::from(stop).min(end) - u128::from(start).max(u128::from(base));
-        // `overlap` is a difference of two `u128`s each built from a `u64`, so
-        // it always fits; the fallback is for the compiler, and it saturates
-        // upward only in a case the arithmetic cannot reach.
-        held = held.saturating_add(u64::try_from(overlap).unwrap_or(u64::MAX));
+        let kept = &mut out[index];
+        count += 1;
+        if disagreeing.len() < INCONSISTENT_IMAGES_LISTED && !disagreeing.contains(&row.base) {
+            disagreeing.push(row.base);
+        }
+        if row.kind == MEM_IMAGE {
+            kept.kind = MEM_IMAGE;
+        }
+        if row.state == MEM_COMMIT {
+            kept.state = MEM_COMMIT;
+        }
+        if kept.protection & PAGE_EXECUTE_ANY == 0 && row.protection & PAGE_EXECUTE_ANY != 0 {
+            kept.protection = row.protection;
+        }
+        kept.size = kept.size.max(row.size);
     }
-    // The one header reader both doors use (`header_at`).
-    let header = header_at(memory, base).is_some();
-    ModuleBytes {
-        captured: held,
-        header,
-    }
+    let entry = (count > 0).then(|| {
+        Refusal::degraded(
+            "MemoryInfoListStream",
+            format!(
+                "the memory-info list gives {count} more row(s) at a base it already listed, disagreeing with the first about the region (at {}): the rows are read as one, MEM_IMAGE, committed and executable where either says so, and the larger size, so neither reading hides an image — but which the memory manager said is not known",
+                disagreeing
+                    .iter()
+                    .map(|base| format!("{base:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            MEMORY_INFO_ROWS_DISAGREE,
+        )
+    });
+    (out, entry)
 }
 
 #[cfg(test)]

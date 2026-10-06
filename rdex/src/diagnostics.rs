@@ -180,6 +180,9 @@
 //! | `PE0230` | `module-set-inside-a-claimed-range` | Degraded | a page-aligned `MZ`/`PE` header inside another image's **claimed** range on a dump whose memory-info list cannot say whether an image is mapped there: a module of the process and PE-like data inside that image are not told apart from these bytes, so it is a member of the set ([`ModuleProvenance::InsideClaimedRange`](crate::minidump_modules::ModuleProvenance)) and reported as undecided rather than treated as known (task MODSRC fix round 2); `hidden_modules` names the same fact, for a header or a `MEM_IMAGE` region inside a listed module's unproven claim, and reports neither as hidden nor as covered |
 //! | `PE0231` | `module-set-allocation-bases-unrecorded` | Degraded | the memory-info list's `AllocationBase` is not what the memory manager said for some image — rows inside an image whose header the dump holds name another base (one writer records each region's own `BaseAddress`) — or nothing could check it: for those images it is not read as evidence (nowhere, when most images do not record it), images are grouped by headers and contiguous `MEM_IMAGE` rows, and an extent's second witness is its typed run; judged per image, named once per dump (task MODSRC fix round 3; per image since its security review). `hidden_modules` refuses on it, because its header sweep reads `AllocationBase` |
 //! | `PE0232` | `module-set-allocation-bases-inconsistent` | Degraded | the memory-info list records allocation bases for most images whose headers the dump holds and not for some, listing them: a writer either records the field or does not, so this is a sign of edited rows rather than a writer's habit; those images are judged without it (task MODSRC, security review of `81442119`) |
+//! | `PE0233` | `module-set-names-disagree` | Note | the sources that name an image of the set — the module list, either world's `Ldr` entries, the export directory — disagree about its file name: the first by authority is its name, the others are kept in `SetModule::other_names` (task MODSRC fix round M-FINAL) |
+//! | `PE0234` | `memory-info-rows-disagree` | Degraded | the memory-info list gives more than one row at a base and they disagree about the region: both doors read them as one — `MEM_IMAGE`, committed and executable where either says so, the larger size — and name it once per dump; `hidden_modules` refuses on it (task MODSRC fix round M-FINAL) |
+//! | `PE0235` | `module-set-loader-world-unread` | Note | the other world's `PEB.Ldr` (a WOW64 process's other width) was not read because the dump does not prove its PEB: the images only that world's loader names are not in the set by it (task MODSRC fix round M-FINAL) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -895,6 +898,12 @@ pub const MODULE_SET_ALLOCATION_BASES_UNRECORDED: &str = "PE0231";
 /// `PE0232`. Most images record `AllocationBase` and some do not: the dump is
 /// inconsistent with itself, named once with the images listed.
 pub const MODULE_SET_ALLOCATION_BASES_INCONSISTENT: &str = "PE0232";
+/// `PE0233`. A note: the sources disagree about an image's name.
+pub const MODULE_SET_NAMES_DISAGREE: &str = "PE0233";
+/// `PE0234`. Memory-info rows at one base disagree about the region.
+pub const MEMORY_INFO_ROWS_DISAGREE: &str = "PE0234";
+/// `PE0235`. A note: the other world's loader lists were not read.
+pub const MODULE_SET_LOADER_WORLD_UNREAD: &str = "PE0235";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1627,6 +1636,21 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "module-set-allocation-bases-inconsistent",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: MODULE_SET_NAMES_DISAGREE,
+        name: "module-set-names-disagree",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MEMORY_INFO_ROWS_DISAGREE,
+        name: "memory-info-rows-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_LOADER_WORLD_UNREAD,
+        name: "module-set-loader-world-unread",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1724,11 +1748,11 @@ mod tests {
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
         );
         assert_eq!(known_code("PE0220"), Some("PE0220"));
-        assert_eq!(known_code("PE0232"), Some("PE0232"));
+        assert_eq!(known_code("PE0235"), Some("PE0235"));
         assert_eq!(
-            known_code("PE0233"),
+            known_code("PE0236"),
             None,
-            "MODSRC issued PE0220..PE0232 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review), nothing past it"
+            "MODSRC issued PE0220..PE0235 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review, PE0233..PE0235 in round M-FINAL), nothing past it"
         );
         assert_eq!(
             known_code("PE0219"),

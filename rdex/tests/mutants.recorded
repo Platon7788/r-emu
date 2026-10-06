@@ -242,9 +242,29 @@ reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check
 # `minidump_modules.rs` (5 caught, 3 unviable). The mutants of the lines
 # that change moved (the allocation-extent closure, the candidate match) keep
 # their verdicts in the earlier counts, where they were measured.
+#
+# FIX ROUND M-FINAL (the coordinator's final review of cc16051b): C1 (a
+# negative verdict needs positive evidence), I-1 (`Captured`), I-2 (names
+# compared), I-3 (`resolve_rows`), the other world's `Ldr`. The same scoped
+# command over `git diff cc16051b`, with `-C --test=peb_teb_host_oracle`
+# added (the WOW64 legs hold the other-world read). The first run, 97
+# mutants, on a host whose disk filled mid-run for another reason: caught 63,
+# missed 13, unviable 17 of which 4 VOID (LNK1104). Its survivors: six on the
+# `Ldr` name cap (closed by extracting `keep_names` with
+# `ldr_names_are_kept_once_each_up_to_the_cap`), `delete !` on the `PE0233`
+# push (closed by `the_set_is_sorted_and_every_module_carries_a_label`'s
+# parity check), five in `resolve_rows`' protection rule (closed by a first
+# row that is not executable, and a later one that is not either), and two in
+# `Captured::held` (one closed by a module ending inside a range; the other
+# below). Three targeted re-runs by name took every mutant of `held`,
+# `resolve_rows`, `judge_header`, `keep_names` and the changed lines of
+# `module_set_under`, and every void, serially where a void recurred. Merged
+# over the final code by occurrence: 65 mutants of `module_set.rs` (56 caught,
+# 8 rustc rejections, 1 survivor below) and 33 of `minidump_modules.rs` (28
+# caught, 5 rustc rejections). Added to the blocks below.
 file: rdex/src/minidump_modules/module_set.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs
-counts: generated=357 caught=288 missed=39 unviable=29 timeout=1 unmeasured=0
+measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs
+counts: generated=422 caught=344 missed=40 unviable=37 timeout=1 unmeasured=0
 note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
 survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
 reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
@@ -325,6 +345,8 @@ reason: CLOSED 2026-10-05 BY DELETION. `bytes_of` read the header with its own w
 survivor: rdex/src/minidump_modules/module_set.rs:1431:47: replace && with || in image_runs
 reason: CLOSED 2026-10-05 (found by the second run, its line number). Only committed rows take part in an image; with `||` a reserved `MEM_IMAGE` row started a run. `a_reserved_image_row_is_part_of_no_image`; caught in the third run.
 
+survivor: rdex/src/minidump_modules/module_set.rs:2247:31: replace < with <= in Captured::held
+reason: NOT A GAP, the mutation is equivalent. `last` counts the merged ranges that begin before the module's end; with `<=` it also counts a range that begins exactly at the end. That range then adds its whole length to the running-total difference, and the end clip (`ends[last - 1] - end`, the part of the last range past the module) subtracts exactly that whole length again: the answer is the same for every input, the early `first >= last` return included (it then reaches the same zero by arithmetic). A range beginning at the end shares no byte with the module, so no input can tell the two apart; the observable edges of the same expression — a module ending inside a range, one ending exactly at a range's end, one past the last range — are in `the_captured_byte_count_sums_the_ranges_that_overlap_the_module`.
 # `minidump_modules.rs`, the regions MODSRC changed. An earlier in-place
 # attempt on the pre-fix code found `run.known || covered.contains(..)` in
 # `hidden_under` surviving as `&&`; that code was replaced by the shared
@@ -340,5 +362,5 @@ reason: CLOSED 2026-10-05 (found by the second run, its line number). Only commi
 # `the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings`
 # went red both times; the file was restored byte for byte and touched.
 file: rdex/src/minidump_modules.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7
-counts: generated=61 caught=54 missed=0 unviable=7 timeout=0 unmeasured=0
+measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b
+counts: generated=94 caught=82 missed=0 unviable=12 timeout=0 unmeasured=0
