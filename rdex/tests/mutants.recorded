@@ -262,9 +262,24 @@ reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check
 # over the final code by occurrence: 65 mutants of `module_set.rs` (56 caught,
 # 8 rustc rejections, 1 survivor below) and 33 of `minidump_modules.rs` (28
 # caught, 5 rustc rejections). Added to the blocks below.
+#
+# FIX ROUND M-FINAL2 (the coordinator's re-review of 92a68228): I-A (the
+# bytes never make a header data), I-C (a MEM_MAPPED data view across the
+# allocation does), I-B (rows clipped at the next base, spans held to the
+# header's SizeOfImage), M-2 (Unicode case folding). The same scoped command
+# over `git diff 92a68228`, `-j 2`: 63 mutants, caught 52, unviable 11 of
+# which 2 VOID (LNK1104, both in `header_witnesses`). The two were re-run
+# serially: `replace &= with |= in header_witnesses` caught, and `replace |
+# with ^ in header_witnesses` SURVIVED — an execute bit present in both
+# `Protect` and `AllocationProtect` cancels under XOR, and no test had one.
+# Closed by `a_data_view_is_every_row_of_the_allocation_mapped_and_not_executable`'s
+# both-fields case (PAGE_EXECUTE_READ in both, the common shape of an
+# executable view) and re-run: caught. Final: 44 mutants of `module_set.rs`
+# (37 caught, 7 rustc rejections) and 19 of `minidump_modules.rs` (17 caught
+# — the 2 re-measured voids among them — and 2 rustc rejections). Added below.
 file: rdex/src/minidump_modules/module_set.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs
-counts: generated=422 caught=344 missed=40 unviable=37 timeout=1 unmeasured=0
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs; plus 44 in fix round M-FINAL2 over 92a68228
+counts: generated=466 caught=381 missed=40 unviable=44 timeout=1 unmeasured=0
 note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
 survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
 reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
@@ -362,5 +377,5 @@ reason: NOT A GAP, the mutation is equivalent. `last` counts the merged ranges t
 # `the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings`
 # went red both times; the file was restored byte for byte and touched.
 file: rdex/src/minidump_modules.rs
-measured: 2026-10-05, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b
-counts: generated=94 caught=82 missed=0 unviable=12 timeout=0 unmeasured=0
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b; plus 19 in fix round M-FINAL2 over 92a68228, three runs
+counts: generated=113 caught=99 missed=0 unviable=14 timeout=0 unmeasured=0

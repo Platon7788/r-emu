@@ -922,6 +922,7 @@ fn row(base: u64, size: u64, allocation_base: u64, kind: u32) -> InfoRow {
         state: MEM_COMMIT,
         protection: 0x20,
         kind,
+        allocation_protection: 0,
     }
 }
 
@@ -1665,59 +1666,92 @@ fn every_header_reader_sees_the_bytes_the_sweep_sees() {
     assert_eq!(header_at(&memory, 0x3_0000), None, "nothing captured there");
 }
 
-/// One judgement for a swept header, in both doors: an executable own region or
-/// allocation admits it, only a read allocation calls it data, and the layout
-/// decides — and is asked — only where neither does.
+/// A [`HeaderWitness`] as the tests build one.
+fn witness(own: Option<bool>, allocation: Option<bool>, data_view: bool) -> HeaderWitness {
+    HeaderWitness {
+        own,
+        allocation,
+        data_view,
+        kind: own.map(|_| MEM_PRIVATE),
+    }
+}
+
+/// One judgement for a swept header, in both doors (fix round M-FINAL2): an
+/// executable own region or allocation admits it; held by a row, only a
+/// `MEM_MAPPED` data view of its whole allocation makes it data — the bytes
+/// never do, the process writes them — and everything else is undecided; with
+/// no row holding it the layout decides, and is asked only then.
 #[test]
 fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
-    let never =
-        || -> HeaderLayout { panic!("the layout is not asked when something executable decides") };
-    assert_eq!(judge_header(Some(true), None, never), SweptHeader::Module);
-    assert_eq!(
-        judge_header(Some(true), Some(false), never),
-        SweptHeader::Module
-    );
-    assert_eq!(
-        judge_header(Some(false), Some(true), never),
-        SweptHeader::Module
-    );
-    assert_eq!(judge_header(None, Some(true), never), SweptHeader::Module);
-    // Fix round M-FINAL, C1: nothing executable is not "data" by itself. Held
-    // by a row, only a file layout is data; a mapped or undecided one is
-    // undecided — the sleep-masked image, or a header whose AllocationBase was
-    // edited away from its code.
+    let never = || -> HeaderLayout { panic!("the layout is not asked where a row decides") };
+    for data_view in [false, true] {
+        assert_eq!(
+            judge_header(witness(Some(true), None, data_view), never),
+            SweptHeader::Module
+        );
+        assert_eq!(
+            judge_header(witness(Some(true), Some(false), data_view), never),
+            SweptHeader::Module
+        );
+        assert_eq!(
+            judge_header(witness(Some(false), Some(true), data_view), never),
+            SweptHeader::Module
+        );
+        assert_eq!(
+            judge_header(witness(None, Some(true), data_view), never),
+            SweptHeader::Module
+        );
+    }
     for allocation in [None, Some(false)] {
-        let held = Some(false);
         assert_eq!(
-            judge_header(held, allocation, || HeaderLayout::FileLayout),
-            SweptHeader::DataMemory
+            judge_header(witness(Some(false), allocation, true), never),
+            SweptHeader::DataMemory,
+            "a MEM_MAPPED data view across the allocation"
         );
         assert_eq!(
-            judge_header(held, allocation, || HeaderLayout::Mapped),
-            SweptHeader::Undecided
-        );
-        assert_eq!(
-            judge_header(held, allocation, || HeaderLayout::Undecided),
-            SweptHeader::Undecided
+            judge_header(witness(Some(false), allocation, false), never),
+            SweptHeader::Undecided,
+            "anything else a row holds, whatever its bytes say"
         );
     }
     // No row holds it: the layout alone, as with no memory-info list.
+    let none = witness(None, None, false);
     assert_eq!(
-        judge_header(None, None, || HeaderLayout::Mapped),
+        judge_header(none, || HeaderLayout::Mapped),
         SweptHeader::Mapped
     );
     assert_eq!(
-        judge_header(None, None, || HeaderLayout::FileLayout),
+        judge_header(none, || HeaderLayout::FileLayout),
         SweptHeader::FileLayout
     );
     assert_eq!(
-        judge_header(None, None, || HeaderLayout::Undecided),
+        judge_header(none, || HeaderLayout::Undecided),
         SweptHeader::Undecided
     );
-    let entry = undecided_header(0x1234_0000, HeaderLayout::Undecided);
+    // The undecided entry carries the layout as a hint and the region type.
+    let entry = undecided_header(0x1234_0000, HeaderLayout::Undecided, None);
     assert_eq!(entry.code, "PE0226");
     assert_eq!(entry.subject, "0x12340000");
     assert!(entry.message.contains(HeaderLayout::Undecided.why()));
+    assert!(entry.message.contains("(no memory-info row)"));
+    let file = undecided_header(0x1234_0000, HeaderLayout::FileLayout, Some(MEM_PRIVATE));
+    assert!(file.message.contains("(MEM_PRIVATE)"), "{}", file.message);
+    assert!(
+        file.message
+            .contains("file layout: likely a PE file read into a buffer")
+    );
+    let mapped = undecided_header(0x1234_0000, HeaderLayout::Mapped, Some(MEM_MAPPED));
+    assert!(mapped.message.contains("(MEM_MAPPED)"));
+    assert!(mapped.message.contains("mapped layout"));
+    for (kind, name) in [
+        (Some(MEM_IMAGE), "MEM_IMAGE"),
+        (Some(MEM_MAPPED), "MEM_MAPPED"),
+        (Some(MEM_PRIVATE), "MEM_PRIVATE"),
+        (Some(0x1234), "an unknown region type"),
+        (None, "no memory-info row"),
+    ] {
+        assert_eq!(region_type(kind), name);
+    }
 }
 
 /// An image run's size is its header's `SizeOfImage` where one is captured,
@@ -1989,23 +2023,36 @@ fn a_reserved_image_row_is_part_of_no_image() {
 fn a_header_call_defers_to_the_memory_manager_and_names_a_claim_undecided() {
     let claims = ClaimIndex::new(&[module(0x10_0000, 0x10_0000, None, None)]);
     let inside = 0x10_8000u64;
-    let call = call_header(inside, Some(true), None, HeaderLayout::Undecided, &claims);
+    let call = call_header(
+        inside,
+        witness(Some(true), None, false),
+        HeaderLayout::Undecided,
+        &claims,
+    );
     assert_eq!((call.admit, call.inside, call.entry), (true, None, None));
     let call = call_header(
         inside,
-        Some(false),
-        Some(false),
-        HeaderLayout::FileLayout,
+        witness(Some(false), Some(false), true),
+        HeaderLayout::Mapped,
         &claims,
     );
     assert_eq!((call.admit, call.inside), (false, None));
     assert_eq!(call.entry.map(|entry| entry.code), Some("PE0225"));
+    // Held, no data view: undecided, and inside an unproven claim that is PE0230.
+    let call = call_header(
+        inside,
+        witness(Some(false), Some(false), false),
+        HeaderLayout::FileLayout,
+        &claims,
+    );
+    assert_eq!((call.admit, call.inside), (true, Some(0x10_0000)));
+    assert_eq!(call.entry.map(|entry| entry.code), Some("PE0230"));
     for layout in [
         HeaderLayout::Mapped,
         HeaderLayout::FileLayout,
         HeaderLayout::Undecided,
     ] {
-        let call = call_header(inside, None, None, layout, &claims);
+        let call = call_header(inside, witness(None, None, false), layout, &claims);
         assert_eq!(
             (call.admit, call.inside),
             (true, Some(0x10_0000)),
@@ -2017,14 +2064,29 @@ fn a_header_call_defers_to_the_memory_manager_and_names_a_claim_undecided() {
         assert!(entry.message.contains("the image at 0x100000"));
     }
     let outside = 0x30_0000u64;
-    let call = call_header(outside, None, None, HeaderLayout::Mapped, &claims);
+    let call = call_header(
+        outside,
+        witness(None, None, false),
+        HeaderLayout::Mapped,
+        &claims,
+    );
     assert_eq!((call.admit, call.inside, call.entry), (true, None, None));
-    let call = call_header(outside, None, None, HeaderLayout::FileLayout, &claims);
+    let call = call_header(
+        outside,
+        witness(None, None, false),
+        HeaderLayout::FileLayout,
+        &claims,
+    );
     assert_eq!(
         (call.admit, call.entry.map(|entry| entry.code)),
         (false, Some("PE0225"))
     );
-    let call = call_header(outside, None, None, HeaderLayout::Undecided, &claims);
+    let call = call_header(
+        outside,
+        witness(None, None, false),
+        HeaderLayout::Undecided,
+        &claims,
+    );
     assert_eq!(
         (call.admit, call.entry.map(|entry| entry.code)),
         (true, Some("PE0226"))
@@ -2144,7 +2206,7 @@ fn rows_at_one_base_are_one_row_read_the_safe_way_and_named_when_they_disagree()
     let entry = entry.expect("named");
     assert_eq!(entry.code, "PE0234");
     assert!(
-        entry.message.contains("gives 1 more row(s)"),
+        entry.message.contains("contradicts itself: 1 more row(s)"),
         "{}",
         entry.message
     );
@@ -2195,7 +2257,7 @@ fn rows_at_one_base_are_one_row_read_the_safe_way_and_named_when_they_disagree()
     let (_, entry) = resolve_rows(many);
     let message = entry.expect("named").message;
     assert!(
-        message.contains(&format!("gives {} more", INCONSISTENT_IMAGES_LISTED + 2)),
+        message.contains(&format!("itself: {} more", INCONSISTENT_IMAGES_LISTED + 2)),
         "{message}"
     );
     assert_eq!(message.matches("0x").count(), INCONSISTENT_IMAGES_LISTED);
@@ -2257,4 +2319,101 @@ fn ldr_names_are_kept_once_each_up_to_the_cap() {
         held[MAX_MODULE_SET_NAMES_PER_BASE - 1],
         name(MAX_MODULE_SET_NAMES_PER_BASE - 1)
     );
+}
+
+/// Fix round M-FINAL2, I-B: rows come back sorted by base, and a row whose
+/// `RegionSize` runs past the next row's base is clipped there and named
+/// (`PE0234`, with the clipped span) — one enlarged field must not carry a
+/// `MEM_IMAGE` type over a neighbour's memory. A row ending exactly at the next
+/// one is not a contradiction.
+#[test]
+fn a_row_running_past_the_next_is_clipped_and_named() {
+    let (rows, entry) = resolve_rows(vec![
+        row(0x30000, 0x1000, 0x30000, 0x2_0000),
+        row(0x10000, 0x1000, 0x10000, MEM_IMAGE),
+        row(0x11000, 0x1000, 0x10000, MEM_IMAGE),
+    ]);
+    assert_eq!(
+        rows.iter().map(|row| row.base).collect::<Vec<_>>(),
+        [0x10000, 0x11000, 0x30000],
+        "sorted by base"
+    );
+    assert!(entry.is_none(), "touching rows do not contradict");
+
+    let enlarged = row(0x10000, 0x30000, 0x10000, MEM_IMAGE);
+    let (rows, entry) = resolve_rows(vec![
+        enlarged,
+        row(0x20000, 0x1000, 0x20000, 0x2_0000),
+        row(0x21000, 0x1000, 0x21000, 0x2_0000),
+    ]);
+    assert_eq!(rows[0].size, 0x10000, "clipped to the next base");
+    assert_eq!(rows[1].size, 0x1000);
+    assert_eq!(rows[2].size, 0x1000, "the last row keeps its size");
+    let message = entry.expect("named").message;
+    assert!(
+        message.contains("1 row(s) whose RegionSize runs past"),
+        "{message}"
+    );
+    assert!(message.contains("0x20000..0x40000"), "{message}");
+    assert!(!message.contains("more row(s) at a base"), "{message}");
+
+    // A row whose end does not fit is clipped too.
+    let (rows, entry) = resolve_rows(vec![
+        row(0x10000, u64::MAX, 0x10000, MEM_IMAGE),
+        row(0x20000, 0x1000, 0x20000, 0x2_0000),
+    ]);
+    assert_eq!(rows[0].size, 0x10000);
+    assert!(entry.is_some());
+
+    // Many clipped rows: counted all, listed up to the cap.
+    let many: Vec<InfoRow> = (0..(INCONSISTENT_IMAGES_LISTED as u64 + 2))
+        .map(|index| row(0x100_0000 + index * 0x1000, 0x2000, 0x100_0000, 0x2_0000))
+        .collect();
+    let message = resolve_rows(many).1.expect("named").message;
+    assert!(
+        message.contains(&format!("{} row(s) whose", INCONSISTENT_IMAGES_LISTED + 1)),
+        "{message}"
+    );
+    assert_eq!(message.matches("..").count(), INCONSISTENT_IMAGES_LISTED);
+}
+
+/// Fix round M-FINAL2, I-B: an image's span stops at its header's `SizeOfImage`
+/// when its rows reach past what that allows; a confirmed run spans its rows.
+#[test]
+fn a_run_spans_no_further_than_its_header_when_its_rows_contradict_it() {
+    let run = |extent, header, foreign| ImageRun {
+        base: 0x10000,
+        extent,
+        header,
+        known: true,
+        foreign,
+    };
+    assert_eq!(
+        run(0x30000, Some(0x2f000), None).span(),
+        0x30000,
+        "confirmed"
+    );
+    assert_eq!(
+        run(0x80000, Some(0x2800), None).span(),
+        0x3000,
+        "too far: the header's"
+    );
+    assert_eq!(
+        run(0x1000, Some(0x30000), None).span(),
+        0x1000,
+        "short: its rows"
+    );
+    assert_eq!(
+        run(0x30000, Some(0x30000), Some(0x18000)).span(),
+        0x30000,
+        "a foreign row inside: its own rows, no further"
+    );
+    assert_eq!(
+        run(0x80000, None, None).span(),
+        0x80000,
+        "no header: its rows"
+    );
+    let spans = run_spans(&[run(0x80000, Some(0x2800), None)]);
+    assert!(spans.contains(0x12fff));
+    assert!(!spans.contains(0x13000));
 }

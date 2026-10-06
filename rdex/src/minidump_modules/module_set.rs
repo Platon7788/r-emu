@@ -57,10 +57,12 @@
 //! [`ModuleProvenance::HeaderSweep`]'s `layout`, or on
 //! [`ModuleSet::is_complete`].
 //!
-//! Where the memory manager *can* be asked, the layout never decides: the
-//! hidden-module door's rule does (a `MEM_IMAGE` allocation, or a header whose own
-//! allocation has a committed executable region), and the layout is recorded
-//! beside it.
+//! Where the memory manager *can* be asked, the layout never decides
+//! ([`judge_header`], one rule for both doors): an executable region or
+//! allocation makes a header a module, a `MEM_MAPPED` data view across its whole
+//! allocation makes it data, and anything else is undecided (`PE0226`) with the
+//! layout recorded beside it as a hint — the header's bytes are the process's to
+//! write, the memory manager's fields are not (fix round M-FINAL2).
 //!
 //! **Missing evidence is never agreement.** Every `?`, `.ok()`, `unwrap_or` and
 //! `is_none_or` in this module is on the conservative side of its question: a read
@@ -120,9 +122,9 @@ pub enum ModuleProvenance {
     /// A page-aligned `MZ`/`PE` header no other source covers — the manual-map
     /// shape: `VirtualAlloc` and a copy, no `LoadLibrary`.
     ///
-    /// On a dump **with** a memory-info list, admitted on the hidden-module
-    /// door's rule: the header's own allocation has a committed executable
-    /// region. On a dump **without** one, admitted when `layout` is
+    /// On a dump **with** a memory-info list, admitted when its own region or
+    /// allocation is executable, or — with a `PE0226` — when nothing the memory
+    /// manager says decides it (`judge_header`). On a dump **without** one, admitted when `layout` is
     /// [`HeaderLayout::Mapped`] or [`HeaderLayout::Undecided`] — the undecided
     /// one with a `PE0226` saying so — and refused by a `PE0225` note when it is
     /// [`HeaderLayout::FileLayout`].
@@ -794,6 +796,7 @@ impl MinidumpLoader<'_> {
                                 state: info.raw.state,
                                 protection: info.raw.protection,
                                 kind: info.raw._type,
+                                allocation_protection: info.raw.allocation_protection,
                             })
                             .collect(),
                     );
@@ -957,9 +960,7 @@ impl MinidumpLoader<'_> {
             &addresses,
             |row| trusts_row(row),
         );
-        for (&(base, section_count, size_of_image), &(own, allocation)) in
-            candidates.iter().zip(&witnesses)
-        {
+        for (&(base, section_count, size_of_image), &witness) in candidates.iter().zip(&witnesses) {
             if in_an_image.contains(base) {
                 // Inside a `MEM_IMAGE` image the region types show — every header
                 // on a 64 KiB boundary there begins an image of its own
@@ -972,7 +973,7 @@ impl MinidumpLoader<'_> {
                 admit,
                 inside,
                 entry,
-            } = call_header(base, own, allocation, layout, &claims);
+            } = call_header(base, witness, layout, &claims);
             if admit {
                 let provenance = match inside {
                     Some(inside) => ModuleProvenance::InsideClaimedRange {
@@ -1313,46 +1314,78 @@ pub(super) enum SweptHeader {
     /// mapped layout in memory nothing executable names: reported, with a
     /// `PE0226`.
     Undecided,
-    /// PE bytes in data memory, from **positive** evidence only: its bytes lie
-    /// in file layout, a memory-info row holds it, and no executable row names
-    /// its allocation or its own address as an allocation.
+    /// PE bytes in data memory, from the **memory manager's** evidence only
+    /// (fix round M-FINAL2, I-C): every row of the header's allocation is a
+    /// `MEM_MAPPED` view and none has an execute bit in `Protect` or
+    /// `AllocationProtect` — a data-file view, which cannot run. The bytes are
+    /// never this evidence: the process writes them.
     DataMemory,
-    /// A PE file's bytes read into memory, by the layout test, where the
-    /// memory-info list does not decide it.
+    /// A PE file's bytes read into memory, by the layout test, on a dump with no
+    /// memory-info row holding it — the only evidence such a dump has.
     FileLayout,
+}
+
+/// What the memory-info list says about a swept header, for [`judge_header`]
+/// ([`header_witnesses`](super::header_witnesses)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct HeaderWitness {
+    /// The first row holding it is committed and executable; `None` where no
+    /// row holds it.
+    pub(super) own: Option<bool>,
+    /// An executable row names its allocation (where that allocation base is
+    /// read and consistent) or its own address as an allocation.
+    pub(super) allocation: Option<bool>,
+    /// Every row of its allocation is a `MEM_MAPPED` view with no execute bit in
+    /// `Protect` or `AllocationProtect` (fix round M-FINAL2, I-C).
+    pub(super) data_view: bool,
+    /// The holding row's `Type`, for what a diagnostic says.
+    pub(super) kind: Option<u32>,
 }
 
 /// Whether a page-aligned PE header outside every `MEM_IMAGE` image is a module
 /// of the process — **one** function for both doors (the security review of
-/// `94a83ba4`). `own_region_executable` is the protection of the first
-/// memory-info row holding it, `None` where no row holds it;
-/// `allocation_executable` is whether an executable row names its allocation
-/// (where that allocation base is read and consistent) or its own address as an
-/// allocation ([`header_witnesses`](super::header_witnesses)).
+/// `94a83ba4`).
 ///
-/// **The safe direction is to report** (fix round M-FINAL, C1). Anything
-/// executable admits it. Without that, the layout is always asked, and only a
-/// positive [`HeaderLayout::FileLayout`] makes it data: a mapped layout in
-/// memory nothing executable names — a sleep-masked implant, or a header whose
-/// `AllocationBase` was edited away from its code — is [`SweptHeader::Undecided`]
-/// (`PE0226`, which the strict hidden-module door refuses), never data. With no
-/// row holding it the layout alone decides, as on a dump with no memory-info
-/// list.
+/// **Two adversaries** (fix round M-FINAL2). The process writes its own memory,
+/// so every byte of the header — the layout, `SizeOfHeaders`, any field — is
+/// evidence the target controls, and is never what makes a header "data". The
+/// memory manager's fields are beyond the target; only a dump editor changes
+/// them, and against it no single field may flip the answer. So: anything
+/// executable makes it a module; a `MEM_MAPPED` data view across its whole
+/// allocation ([`HeaderWitness::data_view`]) makes it data; every other header
+/// a row holds is [`SweptHeader::Undecided`] (`PE0226`, which the strict
+/// hidden-module door refuses) whatever its layout says — a file layout is a
+/// hint carried in the diagnostic. With no row holding it the layout alone
+/// decides, as on a dump with no memory-info list.
 pub(super) fn judge_header(
-    own_region_executable: Option<bool>,
-    allocation_executable: Option<bool>,
+    witness: HeaderWitness,
     layout: impl FnOnce() -> HeaderLayout,
 ) -> SweptHeader {
-    if own_region_executable == Some(true) || allocation_executable == Some(true) {
+    if witness.own == Some(true) || witness.allocation == Some(true) {
         return SweptHeader::Module;
     }
-    let held = own_region_executable.is_some();
+    if witness.own.is_some() {
+        return if witness.data_view {
+            SweptHeader::DataMemory
+        } else {
+            SweptHeader::Undecided
+        };
+    }
     match layout() {
-        HeaderLayout::FileLayout if held => SweptHeader::DataMemory,
         HeaderLayout::FileLayout => SweptHeader::FileLayout,
-        HeaderLayout::Mapped if held => SweptHeader::Undecided,
         HeaderLayout::Mapped => SweptHeader::Mapped,
         HeaderLayout::Undecided => SweptHeader::Undecided,
+    }
+}
+
+/// A memory-info `Type` by name, for a message.
+pub(super) fn region_type(kind: Option<u32>) -> &'static str {
+    match kind {
+        Some(MEM_IMAGE) => "MEM_IMAGE",
+        Some(MEM_MAPPED) => "MEM_MAPPED",
+        Some(MEM_PRIVATE) => "MEM_PRIVATE",
+        Some(_) => "an unknown region type",
+        None => "no memory-info row",
     }
 }
 
@@ -1366,21 +1399,34 @@ impl SweptHeader {
 }
 
 /// The spans of the images the region types show, `[base, base + extent)` —
-/// what both doors hold a swept header against.
+/// what both doors hold a swept header against. A run whose rows reach past
+/// what its own header's `SizeOfImage` allows ([`TypedRun::confirms`] says no)
+/// spans no further than that `SizeOfImage` (fix round M-FINAL2, I-B): one
+/// enlarged `RegionSize` must not carry an image over its neighbour's headers.
 pub(super) fn run_spans(runs: &[ImageRun]) -> Spans {
     Spans::new(
         runs.iter()
-            .map(|run| (run.base, u128::from(run.base) + u128::from(run.extent)))
+            .map(|run| (run.base, u128::from(run.base) + u128::from(run.span())))
             .collect(),
     )
 }
 
 /// The `PE0226` both doors say for a [`SweptHeader::Undecided`] header.
-pub(super) fn undecided_header(base: u64, layout: HeaderLayout) -> Refusal {
+pub(super) fn undecided_header(base: u64, layout: HeaderLayout, kind: Option<u32>) -> Refusal {
+    let hint = match layout {
+        HeaderLayout::FileLayout => {
+            "file layout: likely a PE file read into a buffer — a hint from bytes the process writes, not a verdict"
+        }
+        HeaderLayout::Mapped => {
+            "mapped layout: likely an image a loader or a manual mapper laid out"
+        }
+        HeaderLayout::Undecided => "layout undecided",
+    };
     Refusal::degraded(
         format!("{base:#x}"),
         format!(
-            "the image at {base:#x} is reported and whether a loader mapped it is not decided: {}, and the memory-info list does not decide it (this dump carries none, no row of it holds the header, or no executable row names its allocation or its address, which a sleep-masked image or an edited AllocationBase also shows). It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
+            "the image at {base:#x} ({}) is reported and whether a loader mapped it is not decided ({hint}; {}): no executable row names its allocation or its address, and its allocation is not a MEM_MAPPED data view — the shape of a heap buffer holding a PE file, of a sleep-masked image, and of an edited AllocationBase alike. It is reported as a module, because an image dropped in silence is the defect this door exists to close; a consumer that must not read a PE file lying in memory filters on the layout",
+            region_type(kind),
             layout.why()
         ),
         MODULE_SET_LAYOUT_UNDECIDED,
@@ -1412,12 +1458,11 @@ pub(super) struct HeaderCall {
 /// b6b12774). A claimed range never suppresses it.
 pub(super) fn call_header(
     base: u64,
-    own: Option<bool>,
-    allocation: Option<bool>,
+    witness: HeaderWitness,
     layout: HeaderLayout,
     claims: &ClaimIndex,
 ) -> HeaderCall {
-    let verdict = judge_header(own, allocation, || layout);
+    let verdict = judge_header(witness, || layout);
     let inside = if verdict.by_the_memory_manager() {
         None
     } else {
@@ -1441,7 +1486,7 @@ pub(super) fn call_header(
             Some(Refusal::note(
                 format!("{base:#x}"),
                 format!(
-                    "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE image covers, and neither its own region nor its own allocation has a committed executable region: these are PE bytes in data memory and not a module of this process ({})",
+                    "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE image covers, in an allocation every row of which is a MEM_MAPPED view with no execute bit in Protect or AllocationProtect: a data-file view, which cannot run, so these are PE bytes in data memory and not a module of this process (the bytes say: {})",
                     layout.why()
                 ),
                 MODULE_SET_NOT_A_MAPPED_IMAGE,
@@ -1458,7 +1503,9 @@ pub(super) fn call_header(
                 MODULE_SET_NOT_A_MAPPED_IMAGE,
             )),
         ),
-        (None, SweptHeader::Undecided) => (true, Some(undecided_header(base, layout))),
+        (None, SweptHeader::Undecided) => {
+            (true, Some(undecided_header(base, layout, witness.kind)))
+        }
     };
     HeaderCall {
         admit,
@@ -1559,6 +1606,13 @@ impl ImageRun {
 
     /// A captured PE header begins it on a 64 KiB boundary — where a mapping of
     /// its own can begin — so no range, claimed or proven, absorbs it.
+    pub(super) fn span(&self) -> u64 {
+        match self.header {
+            Some(header) if !self.typed().confirms(header) => self.extent.min(page_up(header)),
+            _ => self.extent,
+        }
+    }
+
     pub(super) fn begins_a_mapping(&self) -> bool {
         self.header.is_some() && self.base.is_multiple_of(GRANULE)
     }
@@ -2277,7 +2331,7 @@ fn keep_names(held: &mut Vec<ModuleName>, names: &[ModuleName]) {
     }
 }
 
-/// The file part of a name — what follows the last `/` or `\`, in ASCII
+/// The file part of a name — what follows the last `/` or `\`, in Unicode
 /// lower case — the part two sources must agree on (one gives a path, another
 /// a bare file name, an export directory its own spelling).
 fn file_part(text: &str) -> String {
@@ -2285,7 +2339,7 @@ fn file_part(text: &str) -> String {
         .next()
         .unwrap_or(text)
         .trim()
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 /// The names of `candidates` whose file part is not `chosen`'s, each file part
@@ -2306,13 +2360,16 @@ fn disagreeing_names(
     out
 }
 
-/// One memory-info row per base, in list order, the same for both doors (fix
-/// round M-FINAL, I-3). A writer is free to list one base twice; where the rows
-/// at a base disagree, the safe reading wins — `MEM_IMAGE` if either is, the
-/// committed state if either is, an executable protection if either has one,
-/// the larger size — and the contradiction is named once per dump (`PE0234`,
-/// which the strict hidden-module door refuses). Identical repeats are folded
-/// without a word.
+/// One memory-info row per base, sorted by base, no row overlapping the next —
+/// the same rows for both doors (fix round M-FINAL, I-3; M-FINAL2, I-B). A
+/// writer is free to list one base twice; where the rows at a base disagree,
+/// the safe reading wins — `MEM_IMAGE` if either is, the committed state if
+/// either is, an executable protection if either has one, the larger size.
+/// Then a row whose end passes the next row's base is the same contradiction —
+/// one enlarged `RegionSize` would carry its type over the neighbour's memory —
+/// and it is clipped to that base. Both are named once per dump (`PE0234`,
+/// which the strict hidden-module door refuses), the clipped spans by address.
+/// Identical repeats are folded without a word.
 pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>) {
     let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut out: Vec<InfoRow> = Vec::new();
@@ -2348,16 +2405,51 @@ pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>
         }
         kept.size = kept.size.max(row.size);
     }
-    let entry = (count > 0).then(|| {
+    // Sorted by base (stable: list order among equals is gone with the
+    // duplicates), and no row past the next one's base.
+    out.sort_by_key(|row| row.base);
+    let mut clipped: Vec<(u64, u64)> = Vec::new();
+    let mut overlaps = 0usize;
+    for index in 1..out.len() {
+        step();
+        let next = out[index].base;
+        let row = &mut out[index - 1];
+        if row.end().is_none_or(|end| end > next) {
+            let old_end = u128::from(row.base) + u128::from(row.size);
+            row.size = next - row.base;
+            overlaps += 1;
+            if clipped.len() < INCONSISTENT_IMAGES_LISTED {
+                clipped.push((next, u64::try_from(old_end).unwrap_or(u64::MAX)));
+            }
+        }
+    }
+    let mut said = Vec::new();
+    if count > 0 {
+        said.push(format!(
+            "{count} more row(s) at a base it already listed, disagreeing with the first about the region (at {}): the rows are read as one, MEM_IMAGE, committed and executable where either says so, and the larger size",
+            disagreeing
+                .iter()
+                .map(|base| format!("{base:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if overlaps > 0 {
+        said.push(format!(
+            "{overlaps} row(s) whose RegionSize runs past the next row's base: each is clipped there, so its type, state and protection cover nothing of its neighbour's (the clipped spans: {})",
+            clipped
+                .iter()
+                .map(|(from, to)| format!("{from:#x}..{to:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let entry = (!said.is_empty()).then(|| {
         Refusal::degraded(
             "MemoryInfoListStream",
             format!(
-                "the memory-info list gives {count} more row(s) at a base it already listed, disagreeing with the first about the region (at {}): the rows are read as one, MEM_IMAGE, committed and executable where either says so, and the larger size, so neither reading hides an image — but which the memory manager said is not known",
-                disagreeing
-                    .iter()
-                    .map(|base| format!("{base:#x}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "the memory-info list contradicts itself: {}. Neither reading hides an image, and every header in the clipped spans is judged by the rows that are its own — but which the memory manager said is not known",
+                said.join("; ")
             ),
             MEMORY_INFO_ROWS_DISAGREE,
         )

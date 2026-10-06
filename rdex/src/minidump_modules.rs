@@ -1623,6 +1623,10 @@ pub enum HiddenEvidence {
 
 /// `MEM_IMAGE`.
 const MEM_IMAGE: u32 = 0x0100_0000;
+/// `MEM_MAPPED`: a view of a section that is not an image.
+const MEM_MAPPED: u32 = 0x0004_0000;
+/// `MEM_PRIVATE`: memory the process allocated for itself.
+const MEM_PRIVATE: u32 = 0x0002_0000;
 /// `MEM_COMMIT`.
 const MEM_COMMIT: u32 = 0x1000;
 /// `PAGE_EXECUTE` | `_READ` | `_READWRITE` | `_WRITECOPY`.
@@ -1828,6 +1832,7 @@ impl MinidumpLoader<'_> {
                             state: info.raw.state,
                             protection: info.raw.protection,
                             kind: info.raw._type,
+                            allocation_protection: info.raw.allocation_protection,
                         })
                         .collect(),
                 );
@@ -2141,6 +2146,8 @@ struct InfoRow {
     state: u32,
     protection: u32,
     kind: u32,
+    /// `AllocationProtect`: the protection the allocation was made with.
+    allocation_protection: u32,
 }
 
 impl InfoRow {
@@ -2277,13 +2284,12 @@ fn memory_info_evidence(
     let in_an_image = module_set::run_spans(runs);
     let addresses: Vec<u64> = candidates.iter().map(|&(base, _, _)| base).collect();
     let witnesses = header_witnesses(rows, &addresses, trusts_row);
-    for (&(base, sections, size_of_image), &(own, allocation)) in candidates.iter().zip(&witnesses)
-    {
+    for (&(base, sections, size_of_image), &witness) in candidates.iter().zip(&witnesses) {
         tick();
         if skip.skips(base) || in_an_image.contains(base) {
             continue;
         }
-        let call = module_set::call_header(base, own, allocation, layout_at(base), claims);
+        let call = module_set::call_header(base, witness, layout_at(base), claims);
         // Every verdict is said, a refusal included (fix round M-FINAL, C1):
         // a header this door does not report is never dropped in silence.
         if let Some(entry) = call.entry {
@@ -2387,34 +2393,51 @@ fn is_executable(row: &InfoRow) -> bool {
 }
 
 /// For each address of `addresses` (ascending), what the memory-info list says
-/// about a header there, for [`module_set::judge_header`]: whether the region
-/// holding it is executable, and whether an executable row names as its
-/// allocation either the header's own address or the holding row's
-/// `AllocationBase` — the latter only where `trusts_row` reads it **and** it is
-/// consistent ([`consistent_allocation_bases`]). Both `None` where no row holds
-/// it. Either answer can only admit a header: a forged `AllocationBase` reads
-/// as no allocation, never as a data one (fix round M-FINAL, C1).
+/// about a header there, for [`module_set::judge_header`]
+/// ([`module_set::HeaderWitness`]): whether the region holding it is
+/// executable; whether an executable row names as its allocation either the
+/// header's own address or the holding row's `AllocationBase` — the latter only
+/// where `trusts_row` reads it **and** it is consistent
+/// ([`consistent_allocation_bases`]); and whether its allocation is a data-file
+/// view — every consistent row naming that allocation `MEM_MAPPED`, none with
+/// an execute bit in `Protect` or `AllocationProtect` (fix round M-FINAL2,
+/// I-C), so a dump editor must change every row of it to make a header data.
+/// All empty where no row holds it.
 fn header_witnesses(
     rows: &[InfoRow],
     addresses: &[u64],
     trusts_row: impl Fn(&InfoRow) -> bool,
-) -> Vec<(Option<bool>, Option<bool>)> {
+) -> Vec<module_set::HeaderWitness> {
     let executable = executable_allocation_bases(rows);
     let consistent = consistent_allocation_bases(rows);
+    // Per allocation base: every consistent row naming it is a data-file view.
+    let mut views: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
+    for (row, &consistent) in rows.iter().zip(&consistent) {
+        tick();
+        if !consistent {
+            continue;
+        }
+        let view = row.kind == MEM_MAPPED
+            && (row.protection | row.allocation_protection) & PAGE_EXECUTE_ANY == 0;
+        *views.entry(row.allocation_base).or_insert(true) &= view;
+    }
     holding_rows(rows, addresses)
         .into_iter()
         .zip(addresses)
         .map(|(row, &address)| {
             let Some(index) = row else {
-                return (None, None);
+                return module_set::HeaderWitness::default();
             };
             let row = &rows[index];
             let by_allocation =
                 trusts_row(row) && consistent[index] && executable.contains(&row.allocation_base);
-            (
-                Some(is_executable(row)),
-                Some(by_allocation || executable.contains(&address)),
-            )
+            module_set::HeaderWitness {
+                own: Some(is_executable(row)),
+                allocation: Some(by_allocation || executable.contains(&address)),
+                data_view: consistent[index]
+                    && views.get(&row.allocation_base).copied().unwrap_or(false),
+                kind: Some(row.kind),
+            }
         })
         .collect()
 }
@@ -2617,6 +2640,7 @@ mod tests {
                 state: MEM_COMMIT,
                 protection: if index % 2 == 0 { 0x20 } else { 0x04 },
                 kind: if index % 3 == 0 { MEM_IMAGE } else { 0x2_0000 },
+                allocation_protection: 0,
             })
             .collect();
         let listed: Vec<(u64, u64, bool)> = (0..n / 2)
@@ -2680,6 +2704,7 @@ mod tests {
             state: MEM_COMMIT,
             protection,
             kind: MEM_IMAGE,
+            allocation_protection: 0,
         };
         let rows = [
             row(0x5000, 0x5000, 0x3000, 0x04),
@@ -2898,7 +2923,31 @@ mod tests {
                     .expect("a row of rows");
                 (consistent[index] && names(holding.allocation_base)) || names(base)
             });
-            let verdict = module_set::judge_header(own, allocation, || HeaderLayout::Undecided);
+            // The data view, linear: every consistent row naming the holding
+            // row's allocation is MEM_MAPPED with no execute bit in either field.
+            let data_view = holding.is_some_and(|holding| {
+                let index = rows
+                    .iter()
+                    .position(|row| std::ptr::eq(row, holding))
+                    .expect("a row of rows");
+                consistent[index]
+                    && rows.iter().zip(&consistent).all(|(row, &consistent)| {
+                        !consistent
+                            || row.allocation_base != holding.allocation_base
+                            || (row.kind == MEM_MAPPED
+                                && (row.protection | row.allocation_protection) & PAGE_EXECUTE_ANY
+                                    == 0)
+                    })
+            });
+            let verdict = module_set::judge_header(
+                module_set::HeaderWitness {
+                    own,
+                    allocation,
+                    data_view,
+                    kind: holding.map(|row| row.kind),
+                },
+                || HeaderLayout::Undecided,
+            );
             if matches!(
                 verdict,
                 module_set::SweptHeader::DataMemory | module_set::SweptHeader::FileLayout
@@ -2971,6 +3020,7 @@ mod tests {
                     state: state_word,
                     protection,
                     kind,
+                    allocation_protection: 0,
                 });
             }
             // A module list covering some allocations.
@@ -3250,6 +3300,7 @@ mod tests {
             state: MEM_COMMIT,
             protection,
             kind,
+            allocation_protection: 0,
         }
     }
 
@@ -3332,6 +3383,7 @@ mod tests {
             state: MEM_COMMIT,
             protection,
             kind: 0x2_0000,
+            allocation_protection: 0,
         };
         let rows = [
             row(0x10_0000, 0x10_0000, 0x04),
@@ -3345,7 +3397,7 @@ mod tests {
         ];
         let addresses = [0x10_0000, 0x20_0000, 0x30_0000, 0x40_0000, 0x50_0000];
         assert_eq!(
-            header_witnesses(&rows, &addresses, |_| true),
+            pair(&header_witnesses(&rows, &addresses, |_| true)),
             [
                 (Some(false), Some(true)),
                 (Some(true), Some(true)),
@@ -3355,7 +3407,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            header_witnesses(&rows, &addresses, |row| row.base != 0x10_0000),
+            pair(&header_witnesses(&rows, &addresses, |row| row.base != 0x10_0000)),
             [
                 (Some(false), Some(true)),
                 (Some(true), Some(true)),
@@ -3372,7 +3424,7 @@ mod tests {
         let mut forged = rows;
         forged[0].allocation_base = 0x1_0000;
         assert_eq!(
-            header_witnesses(&forged, &[0x10_0000], |_| true),
+            pair(&header_witnesses(&forged, &[0x10_0000], |_| true)),
             [(Some(false), Some(true))]
         );
         // And a header whose own address no executable row names, in a row
@@ -3383,7 +3435,7 @@ mod tests {
             row(0x70_0000, 0x60_0000, 0x04),
         ];
         assert_eq!(
-            header_witnesses(&rows, &[0x70_0000], |_| true),
+            pair(&header_witnesses(&rows, &[0x70_0000], |_| true)),
             [(Some(false), Some(false))]
         );
         // With the chain in place it is read.
@@ -3396,8 +3448,77 @@ mod tests {
             row(0x70_0000, 0x60_0000, 0x04),
         ];
         assert_eq!(
-            header_witnesses(&rows, &[0x70_0000], |_| true),
+            pair(&header_witnesses(&rows, &[0x70_0000], |_| true)),
             [(Some(false), Some(true))]
+        );
+    }
+
+    /// `(own, allocation)` of each witness.
+    fn pair(witnesses: &[module_set::HeaderWitness]) -> Vec<(Option<bool>, Option<bool>)> {
+        witnesses
+            .iter()
+            .map(|witness| (witness.own, witness.allocation))
+            .collect()
+    }
+
+    /// Fix round M-FINAL2, I-C: a header is in a data-file view only when every
+    /// consistent row of its allocation is `MEM_MAPPED` with no execute bit in
+    /// `Protect` or `AllocationProtect` — one row of another type, one execute
+    /// bit in either field, or a holding row whose allocation is not read
+    /// consistently, and it is not.
+    #[test]
+    fn a_data_view_is_every_row_of_the_allocation_mapped_and_not_executable() {
+        let row = |base: u64,
+                   allocation_base: u64,
+                   kind: u32,
+                   protection: u32,
+                   allocation_protection: u32| InfoRow {
+            base,
+            allocation_base,
+            size: 0x1000,
+            state: MEM_COMMIT,
+            protection,
+            kind,
+            allocation_protection,
+        };
+        let view = |rows: &[InfoRow]| -> (bool, Option<u32>) {
+            let witness = header_witnesses(rows, &[0x10_0000], |_| true)[0];
+            (witness.data_view, witness.kind)
+        };
+        let mapped = [
+            row(0x10_0000, 0x10_0000, MEM_MAPPED, 0x02, 0x02),
+            row(0x10_1000, 0x10_0000, MEM_MAPPED, 0x04, 0x02),
+        ];
+        assert_eq!(view(&mapped), (true, Some(MEM_MAPPED)));
+        let mut private = mapped;
+        private[1].kind = MEM_PRIVATE;
+        assert!(!view(&private).0, "every row, not the header's alone");
+        let mut executable = mapped;
+        executable[1].protection = 0x20;
+        assert!(!view(&executable).0, "no execute bit in Protect");
+        let mut allocated_executable = mapped;
+        allocated_executable[0].allocation_protection = 0x40;
+        assert!(!view(&allocated_executable).0, "nor in AllocationProtect");
+        // The same execute bit in both fields — the common case, a view mapped
+        // and allocated execute-read — is still an execute bit.
+        let mut both = mapped;
+        both[1].protection = 0x20;
+        both[1].allocation_protection = 0x20;
+        assert!(!view(&both).0, "an execute bit in both fields");
+        let mut forged = mapped;
+        forged[0].allocation_base = 0x1_0000;
+        assert!(
+            !view(&forged).0,
+            "an inconsistent allocation base is no view"
+        );
+        // A row of another allocation is not this one's.
+        let mut neighbour = mapped.to_vec();
+        neighbour.push(row(0x20_0000, 0x20_0000, MEM_PRIVATE, 0x40, 0x40));
+        assert!(view(&neighbour).0);
+        assert_eq!(
+            header_witnesses(&mapped, &[0x30_0000], |_| true)[0],
+            module_set::HeaderWitness::default(),
+            "no row holds it"
         );
     }
 
@@ -3412,6 +3533,7 @@ mod tests {
             state: MEM_COMMIT,
             protection: 0x04,
             kind: 0x2_0000,
+            allocation_protection: 0,
         };
         let rows = [
             row(0x3000, 0x1000, 0x1000),
@@ -3453,6 +3575,7 @@ mod tests {
             state: MEM_COMMIT,
             protection,
             kind: 0x2_0000,
+            allocation_protection: 0,
         };
         // Unproven: 0x100_0000 claims 16 MiB. Proven: 0x400_0000, 0x40_0000 bytes.
         let (skip, claims) = cover_of(&[
@@ -3530,6 +3653,7 @@ mod tests {
             state: MEM_COMMIT,
             protection,
             kind: 0x2_0000,
+            allocation_protection: 0,
         };
         let rows = [row(0x120_0000, 0x40), row(0x121_0000, 0x04)];
         let candidates = [(0x120_0000, 1, 0x1000), (0x121_0000, 1, 0x1000)];
