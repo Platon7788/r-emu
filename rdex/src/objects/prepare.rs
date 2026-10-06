@@ -1491,7 +1491,7 @@ pub(crate) fn function_spans_under(
     checkpoint: &crate::cancel::Checkpoint<'_>,
 ) -> Result<Vec<FunctionSpan>, crate::cancel::Cancelled> {
     let base = map.base();
-    let mut out = Vec::with_capacity(map.functions().len());
+    let mut out = Vec::new();
     // A function past the top of the address space (a base the dump
     // declares near it) is left out rather than wrapped.
     let at = |rva: u32| base.checked_add(u64::from(rva));

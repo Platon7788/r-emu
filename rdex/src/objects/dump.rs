@@ -517,7 +517,15 @@ fn module_types(
             boundaries.push((base, size));
             continue;
         }
-        let functions = match FunctionMap::of_mapped_memory_with(code, base, Some(&types), &maps) {
+        let mapped = FunctionMap::of_mapped_memory_with(code, base, Some(&types), &maps);
+        if checkpoint.was_cancelled() || mapped.as_ref().is_err_and(crate::cancel::is_cancelled) {
+            // A cancel frees this module's types on the reaper thread, not
+            // on the thread that returns (task K2 fix round G5b).
+            checkpoint.bury(types);
+            checkpoint.bury(mapped);
+            return Err(Cancelled);
+        }
+        let functions = match mapped {
             Ok(map) => {
                 // The map's own last ask is inside its fingerprint; taking the
                 // spans out of it is this loop's work, and **freeing it** was
@@ -525,10 +533,15 @@ fn module_types(
                 // small allocations, measured in task K2 stage GREEN part 2.
                 // `release` is what that is for: on a call with a probe the
                 // free happens on the reaper thread, not this one.
-                checkpoint.check()?;
                 let spans = super::prepare::function_spans_under(&map, checkpoint);
                 checkpoint.release(map);
-                spans?
+                match spans {
+                    Ok(spans) => spans,
+                    Err(cancelled) => {
+                        checkpoint.bury(types);
+                        return Err(cancelled);
+                    }
+                }
             }
             Err(error) if crate::cancel::is_cancelled(&error) => return Err(Cancelled),
             Err(error) => {

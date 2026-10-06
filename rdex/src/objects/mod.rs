@@ -57,12 +57,17 @@
 //!   (`duplicate_thread`), the world's TEB of each thread proven and its
 //!   bounds held (`world_not_read`);
 //! - each thread's context read at the world's width (`no_context`), its
-//!   stack bounds plausible — `StackLimit` below `StackBase`, both in one
-//!   reservation of the memory-info list or, with no such list, every byte
-//!   between them captured — and its stack pointer within them
-//!   (`stack_bounds`); every word from the stack pointer to `StackBase` read
-//!   (`stack_gap`); its instruction pointer in an executable section whose
-//!   code the census read (`ip_not_read`);
+//!   stack pointer within `[StackLimit, StackBase)` (`stack_bounds`); its
+//!   TEB `StackBase` equal to what a source independent of the TEB gives —
+//!   the end of the stack's reservation in the memory-info list, or the end
+//!   of the thread list's stack descriptor — and to every such source given
+//!   (`stack_base_unproven`, `stack_base_disagrees_reservation`,
+//!   `stack_base_disagrees_descriptor`; fix round G5b: a base lowered above
+//!   the stack pointer hides the frames above it). The stack is read to the
+//!   highest base any source gives: more words can only add frames. Every
+//!   word from the stack pointer to that base read (`stack_gap`); its
+//!   instruction pointer in an executable section whose code the census read
+//!   (`ip_not_read`);
 //! - and, per object, no uncertain boundary below a holder (the reasons the
 //!   frame analysis gives), no running function that stores one of the
 //!   class's heads (`running`: the innermost frame's `this` may be in a
@@ -72,9 +77,7 @@
 //! head the census knows (a `__declspec(dllimport)` class, its constructor
 //! inlined there) counts as unread code, as does one whose IAT cannot be
 //! read, so a frame in it is uncertain and an instruction pointer in it fails
-//! the certificate (`MAX_IMPORT_SLOTS` in `limits.rs`). **Not checked:** a
-//! forged `StackBase` raised into a captured neighbour of a full-memory dump
-//! with no memory-info list reads as plausible.
+//! the certificate (`MAX_IMPORT_SLOTS` in `limits.rs`).
 //!
 //! # Construction and destruction
 //!

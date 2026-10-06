@@ -361,14 +361,38 @@ struct Asks {
     /// loaded host cannot move.
     prev_stack: Option<Arc<std::backtrace::Backtrace>>,
     /// Resolved after the run (a symbol lookup inside it is itself a gap).
-    largest_where: Option<(
-        usize,
-        Option<Arc<std::backtrace::Backtrace>>,
-        Arc<std::backtrace::Backtrace>,
-    )>,
+    largest_where: Option<Located>,
+    /// Under `RDEX_LATENCY_WHERE_MIN=<ms>` as well: every gap at least that
+    /// long, with both ends (at most 32), so a stretch split by new asks can
+    /// be followed.
+    long_gaps: Vec<(Duration, Located)>,
 }
 
+/// A gap's ask number and the stacks at its two ends.
+type Located = (
+    usize,
+    Option<Arc<std::backtrace::Backtrace>>,
+    Arc<std::backtrace::Backtrace>,
+);
+
 impl Asks {
+    /// Every recorded long gap, resolved now that the run is over.
+    fn long_gaps(&self) -> Vec<String> {
+        self.long_gaps
+            .iter()
+            .map(|(gap, (count, began, ended))| {
+                let began = began
+                    .as_deref()
+                    .map_or_else(|| "(the call's start)".to_string(), rdex_frames);
+                format!(
+                    "{:.2} ms from ask {count} at [{began}] to [{}]",
+                    gap.as_secs_f64() * 1e3,
+                    rdex_frames(ended)
+                )
+            })
+            .collect()
+    }
+
     /// Where the largest gap ran, resolved now that the run is over.
     fn largest_where(&self) -> Option<String> {
         let (count, began, ended) = self.largest_where.as_ref()?;
@@ -488,7 +512,12 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         largest_cpu: None,
         prev_stack: None,
         largest_where: None,
+        long_gaps: Vec::new(),
     }));
+    let long_min = std::env::var("RDEX_LATENCY_WHERE_MIN")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis);
     let locate = std::env::var_os("RDEX_LATENCY_WHERE").is_some_and(|v| v == "1");
     // Calibrated before the run, so the calibration's wait is not inside it.
     let _ = cycle_rate();
@@ -503,6 +532,13 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         let now = asks.start.elapsed();
         let gap = now.saturating_sub(asks.last);
         let this = std::thread::current().id();
+        if let (Some(min), Some(end)) = (long_min, &stack)
+            && gap >= min
+            && asks.long_gaps.len() < 32
+        {
+            let entry = (gap, (asks.count, asks.prev_stack.clone(), end.clone()));
+            asks.long_gaps.push(entry);
+        }
         if gap > asks.largest {
             if let Some(end) = &stack {
                 asks.largest_where = Some((asks.count, asks.prev_stack.clone(), end.clone()));
@@ -693,6 +729,9 @@ fn stops_within_the_bound(door: &Door) {
             "LATENCY WHERE {name}: the largest gap ({:.2} ms) runs {at}",
             ms(asks.largest)
         );
+    }
+    for gap in asks.long_gaps() {
+        eprintln!("LATENCY GAP {name}: {gap}");
     }
     within(&asks, total, "warm");
     let mut latencies: Vec<(Duration, Option<Duration>)> = Vec::new();
