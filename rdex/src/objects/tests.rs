@@ -3303,6 +3303,121 @@ fn the_reservation_and_the_record_index_are_linear() {
     assert_eq!(reservations.steps(), 800);
 }
 
+/// S10: `unread_scanned` and `section_rows`. A two-page section whose bytes
+/// read but whose stretch says absent is named with `0x2000`. A held stretch
+/// is not absent. A header that is not a PE, and a PE shorter than its COFF
+/// header, name nothing.
+#[test]
+fn an_absent_stretch_is_named_and_a_held_one_is_not() {
+    use remu64::error::EmulatorError;
+    use remu64::memory::{MemoryRegionMut, MemoryRegionRef, Stretch};
+    const BASE: u64 = 0x10_0000;
+    fn headers() -> Vec<u8> {
+        let mut b = vec![0u8; 0x200];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        b[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        let sec = 0x188;
+        b[sec..sec + 5].copy_from_slice(b".text");
+        b[sec + 8..sec + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        b[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        b
+    }
+    struct Mem {
+        bytes: Vec<u8>,
+        absent: bool,
+    }
+    impl MemoryTrait for Mem {
+        fn find_region(&self, _: u64) -> Option<MemoryRegionRef<'_>> {
+            None
+        }
+        fn find_region_mut(&mut self, _: u64) -> Option<MemoryRegionMut<'_>> {
+            None
+        }
+        fn permissions(&self, addr: u64) -> remu64::error::Result<Permission> {
+            Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: remu64::AccessKind::Read,
+            })
+        }
+        fn map(&mut self, _: u64, _: usize, _: Permission) -> remu64::error::Result<()> {
+            Ok(())
+        }
+        fn unmap(&mut self, _: u64, _: usize) -> remu64::error::Result<()> {
+            Ok(())
+        }
+        fn protect(&mut self, _: u64, _: usize, _: Permission) -> remu64::error::Result<()> {
+            Ok(())
+        }
+        fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::error::Result<()> {
+            let start = addr.saturating_sub(BASE) as usize;
+            if start < self.bytes.len() {
+                let n = buf.len().min(self.bytes.len() - start);
+                buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+                if n == buf.len() {
+                    return Ok(());
+                }
+            }
+            if self.absent && (BASE + 0x1000..BASE + 0x3000).contains(&addr) {
+                buf.fill(0);
+                return Ok(());
+            }
+            Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: buf.len(),
+                kind: remu64::AccessKind::Read,
+            })
+        }
+        fn stretch_at(&self, addr: u64) -> Stretch {
+            if (BASE + 0x1000..BASE + 0x3000).contains(&addr) {
+                let end = (addr & !0xfff) + 0x1000;
+                return if self.absent {
+                    Stretch::Absent { end }
+                } else {
+                    Stretch::Held { end }
+                };
+            }
+            Stretch::Unknown
+        }
+    }
+    let absent = Mem {
+        bytes: headers(),
+        absent: true,
+    };
+    assert_eq!(
+        super::dump::unread_scanned(&absent, BASE, &[".text".into()]),
+        ["`.text` (0x2000 of 0x2000 bytes)".to_string()]
+    );
+    let held = Mem {
+        bytes: headers(),
+        absent: false,
+    };
+    assert!(
+        super::dump::unread_scanned(&held, BASE, &[".text".into()]).is_empty(),
+        "a held stretch is mapped"
+    );
+    let mut short = headers();
+    short.truncate(8);
+    short[0] = b'M';
+    short[1] = b'Z';
+    let short_pe = Mem {
+        bytes: short,
+        absent: true,
+    };
+    assert!(super::dump::unread_scanned(&short_pe, BASE, &[".text".into()]).is_empty());
+    let mut bad = headers();
+    bad[0x80] = b'X';
+    let bad_sig = Mem {
+        bytes: bad,
+        absent: true,
+    };
+    assert!(super::dump::unread_scanned(&bad_sig, BASE, &[".text".into()]).is_empty());
+}
+
 /// Fix round G5b: the TEB's StackBase is certified only when an independent
 /// source agrees, the scan bound is the highest any source gives, and each
 /// disagreement is its own reason.
