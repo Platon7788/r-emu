@@ -3297,20 +3297,32 @@ fn the_reservation_and_the_record_index_are_linear() {
 #[test]
 fn a_stack_base_is_certified_only_by_an_agreeing_independent_source() {
     use super::dump::stack_base_verdict;
-    let v = stack_base_verdict(0x9000, Some(0x9000), Some(0x9000));
+    let v = stack_base_verdict(0x9000, Some(0x9000), Some(0x9000), true);
     assert_eq!(
         (v.scan_to, v.how, v.reasons.len()),
         (0x9000, "reservation", 0)
     );
-    let v = stack_base_verdict(0x9000, None, Some(0x9000));
+    let v = stack_base_verdict(0x9000, None, Some(0x9000), true);
     assert_eq!((v.how, v.reasons.len()), ("descriptor", 0));
-    let v = stack_base_verdict(0x9000, None, None);
+    // S9, witness corpus 2026-10-06: descriptor equals TEB on 784/784 threads.
+    // With no memory-info list that is one source, and the certificate is
+    // incomplete. A list that simply has no row for this stack still has the
+    // descriptor as a second source.
+    let v = stack_base_verdict(0x9000, None, Some(0x9000), false);
+    assert_eq!(
+        (v.how, v.reasons),
+        (
+            "stack_base_single_source",
+            vec![LifecycleReason::StackBaseSingleSource]
+        )
+    );
+    let v = stack_base_verdict(0x9000, None, None, false);
     assert_eq!(
         (v.how, v.reasons),
         ("unproven", vec![LifecycleReason::StackBaseUnproven])
     );
     // Lowered: the scan goes to the higher base, nothing certified.
-    let v = stack_base_verdict(0x8000, Some(0x9000), Some(0x9000));
+    let v = stack_base_verdict(0x8000, Some(0x9000), Some(0x9000), true);
     assert_eq!(v.scan_to, 0x9000);
     assert_eq!(
         v.reasons,
@@ -3324,7 +3336,7 @@ fn a_stack_base_is_certified_only_by_an_agreeing_independent_source() {
         vec!["reservation_delta=+0x1000", "descriptor_delta=+0x1000"]
     );
     // Raised into a neighbour: the scan reads it (more words), nothing certified.
-    let v = stack_base_verdict(0xa000, None, Some(0x9000));
+    let v = stack_base_verdict(0xa000, None, Some(0x9000), false);
     assert_eq!((v.scan_to, v.how), (0xa000, "disagrees"));
     assert_eq!(v.deltas, vec!["descriptor_delta=-0x1000"]);
 }
@@ -3361,7 +3373,7 @@ fn a_lowered_stack_base_cannot_hide_a_constructor_frame() {
     assert_eq!(life_at(&g5, a), Some("live"));
     assert!(claims_live(&g5, a), "the hole: live on a complete basis");
     // G5b: the verdict's bound and reasons.
-    let v = super::dump::stack_base_verdict(teb, None, Some(descriptor));
+    let v = super::dump::stack_base_verdict(teb, None, Some(descriptor), true);
     let reasons: Vec<(Option<u8>, LifecycleReason)> =
         v.reasons.iter().map(|&r| (Some(8), r)).collect();
     let t = thread(v.scan_to);
@@ -3669,4 +3681,111 @@ fn an_undecided_member_is_unread_and_provenance_outranks_evidence() {
     let (take, cut) = rank_and_cut(&records, 1, u64::MAX);
     assert_eq!(take, [1]);
     assert_eq!(cut, [0]);
+}
+
+/// S9 measurement. Not part of the suite: the witness dumps are not in the
+/// repository. Run with `--ignored` and read the line it prints.
+#[test]
+#[ignore = "reads D:\\rdex-corpus\\witness"]
+fn the_witness_corpus_compares_the_stack_descriptor_with_the_teb() {
+    use super::dump::stack_source_rows;
+    let root = std::path::PathBuf::from(r"D:\rdex-corpus\witness");
+    let mut dumps = Vec::new();
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("corpus").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("dmp") {
+                dumps.push(path);
+            }
+        }
+    }
+    dumps.sort();
+    let mut threads = 0u64;
+    let mut both = 0u64;
+    let mut equal = 0u64;
+    let mut differ = 0u64;
+    let mut no_desc = 0u64;
+    let mut no_teb = 0u64;
+    let mut with_list = 0u64;
+    let mut no_list = 0u64;
+    let mut res_eq_teb = 0u64;
+    let mut res_eq_desc = 0u64;
+    let mut res_ne = 0u64;
+    let mut no_res = 0u64;
+    for path in &dumps {
+        let loader = match crate::MinidumpLoader::load(path) {
+            Ok(loader) => loader,
+            Err(_) => match crate::MinidumpLoader::load_native_view_of_wow64(path) {
+                Ok(loader) => loader,
+                Err(error) => {
+                    eprintln!("SKIP {} {error:#}", path.display());
+                    continue;
+                }
+            },
+        };
+        let rows = stack_source_rows(&loader);
+        let list = rows.first().is_some_and(|row| row.memory_info);
+        if list {
+            with_list += 1;
+        } else {
+            no_list += 1;
+        }
+        for row in rows {
+            threads += 1;
+            match (row.teb, row.descriptor) {
+                (Some(teb), Some(desc)) => {
+                    both += 1;
+                    if teb == desc {
+                        equal += 1;
+                    } else {
+                        differ += 1;
+                        eprintln!(
+                            "DIFF {} teb={teb:#x} desc={desc:#x} res={:?}",
+                            path.display(),
+                            row.reservation
+                        );
+                    }
+                }
+                (Some(_), None) => no_desc += 1,
+                (None, _) => no_teb += 1,
+            }
+            if list {
+                match (row.teb, row.descriptor, row.reservation) {
+                    (Some(teb), Some(desc), Some(res)) => {
+                        if res == teb {
+                            res_eq_teb += 1;
+                        }
+                        if res == desc {
+                            res_eq_desc += 1;
+                        }
+                        if res != teb || res != desc {
+                            res_ne += 1;
+                        }
+                    }
+                    (Some(_), _, None) => no_res += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    println!(
+        "dumps={} with_memory_info={} without={} threads={} teb_and_desc={} equal={} differ={} no_desc={} no_teb={} res_eq_teb={} res_eq_desc={} res_ne={} no_res_despite_list={}",
+        dumps.len(),
+        with_list,
+        no_list,
+        threads,
+        both,
+        equal,
+        differ,
+        no_desc,
+        no_teb,
+        res_eq_teb,
+        res_eq_desc,
+        res_ne,
+        no_res
+    );
+    assert!(!dumps.is_empty());
 }

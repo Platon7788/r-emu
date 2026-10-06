@@ -926,7 +926,7 @@ fn thread_roots(
             let descriptor = (width == presented)
                 .then(|| descriptors.get(&thread_id).copied())
                 .flatten();
-            let verdict = stack_base_verdict(high, reservation, descriptor);
+            let verdict = stack_base_verdict(high, reservation, descriptor, allocations.is_some());
             *stack_bases.entry(verdict.how.to_string()).or_default() += 1;
             for d in &verdict.deltas {
                 *stack_bases.entry(d.clone()).or_default() += 1;
@@ -975,6 +975,62 @@ struct ThreadWorlds {
     reasons: Vec<(Option<u8>, LifecycleReason)>,
     /// How each world's `StackBase` was established, counted.
     stack_bases: BTreeMap<String, u64>,
+}
+
+/// One presented-world thread: TEB `StackBase`, the thread-list stack
+/// descriptor's end, and the memory-info reservation's end when the row
+/// chain names one. The S9 corpus measurement is the only caller.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StackSourceRow {
+    pub teb: Option<u64>,
+    pub descriptor: Option<u64>,
+    pub reservation: Option<u64>,
+    pub memory_info: bool,
+}
+
+/// The presented world's stack sources for every listed thread. The
+/// descriptor is `MINIDUMP_THREAD.Stack` (`start + size`). The reservation
+/// is [`Reservations::end_at`] on [`stack_allocations`], which is
+/// `resolve_rows` output.
+#[cfg(test)]
+pub(super) fn stack_source_rows(loader: &MinidumpLoader<'_>) -> Vec<StackSourceRow> {
+    use crate::ProcessArchitecture;
+    use crate::teb_worlds::{MemoryWords, TebWidth};
+    let presented = match loader.architecture() {
+        ProcessArchitecture::X64 => TebWidth::Bits64,
+        ProcessArchitecture::X86 => TebWidth::Bits32,
+        _ => return Vec::new(),
+    };
+    let memory = loader.memory_view();
+    let words = MemoryWords(&memory);
+    let descriptors = stack_descriptors(loader);
+    let allocations = stack_allocations(loader);
+    let memory_info = allocations.is_some();
+    let reservations = allocations.as_deref().map(Reservations::of);
+    loader
+        .listed_tebs()
+        .into_iter()
+        .map(|(thread_id, teb)| {
+            let high = world_stack(&words, thread_id, teb, presented)
+                .ok()
+                .map(|(_low, high)| high);
+            let descriptor = descriptors.get(&thread_id).copied();
+            let reservation = high.and_then(|sp_stand_in| {
+                // The reservation is the chain holding the TEB StackBase,
+                // which is the high end and usually the first byte past the
+                // last committed page. Ask one byte below it, inside the stack.
+                let inside = sp_stand_in.saturating_sub(1);
+                reservations.as_ref().and_then(|rows| rows.end_at(inside))
+            });
+            StackSourceRow {
+                teb: high,
+                descriptor,
+                reservation,
+                memory_info,
+            }
+        })
+        .collect()
 }
 
 /// The end of every listed thread's stack descriptor in the thread list,
@@ -1092,7 +1148,9 @@ pub(super) struct StackBaseVerdict {
     /// The highest base any source gives: the scan reads up to it.
     pub scan_to: u64,
     /// `reservation` or `descriptor` (the source that agrees with the TEB,
-    /// the reservation first), `unproven` (no source), `disagrees`.
+    /// the reservation first), `stack_base_single_source` (the descriptor
+    /// repeats the TEB and the dump has no memory-info list), `unproven`
+    /// (no source), `disagrees`.
     pub how: &'static str,
     /// The certificate's reasons: empty when a source agrees and none
     /// disagrees.
@@ -1110,6 +1168,7 @@ pub(super) fn stack_base_verdict(
     teb: u64,
     reservation: Option<u64>,
     descriptor: Option<u64>,
+    memory_info: bool,
 ) -> StackBaseVerdict {
     let scan_to = [Some(teb), reservation, descriptor]
         .into_iter()
@@ -1138,6 +1197,9 @@ pub(super) fn stack_base_verdict(
         "disagrees"
     } else if reservation.is_some() {
         "reservation"
+    } else if descriptor.is_some() && !memory_info && descriptor == Some(teb) {
+        reasons.push(LifecycleReason::StackBaseSingleSource);
+        "stack_base_single_source"
     } else if descriptor.is_some() {
         "descriptor"
     } else {

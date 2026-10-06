@@ -1996,6 +1996,11 @@ pub enum LifecycleReason {
     /// dump has no memory-info list that names the stack's reservation, and
     /// no thread-list stack descriptor for the world (task K2 fix round G5b).
     StackBaseUnproven,
+    /// The thread-list stack descriptor equals the TEB `StackBase`, and the
+    /// dump has no memory-info list. On the witness corpus the descriptor
+    /// always equals the TEB (784 of 784 threads, 2026-10-06), so it is the
+    /// same source. The certificate stays incomplete.
+    StackBaseSingleSource,
     /// A thread's TEB `StackBase` is not the end of the stack's reservation
     /// in the memory-info list: tamper evidence, the values in a `PE0197`.
     StackBaseDisagreesReservation,
@@ -2071,6 +2076,7 @@ impl LifecycleReason {
             Self::StackBounds => "stack_bounds",
             Self::StackGap => "stack_gap",
             Self::StackBaseUnproven => "stack_base_unproven",
+            Self::StackBaseSingleSource => "stack_base_single_source",
             Self::StackBaseDisagreesReservation => "stack_base_disagrees_reservation",
             Self::StackBaseDisagreesDescriptor => "stack_base_disagrees_descriptor",
             Self::IpNotRead => "ip_not_read",
@@ -2109,6 +2115,9 @@ impl LifecycleReason {
             }
             Self::StackBaseUnproven => {
                 "no source independent of the TEB gives a thread's StackBase"
+            }
+            Self::StackBaseSingleSource => {
+                "the thread-list stack descriptor repeats the TEB StackBase and the dump has no memory-info list, so StackBase has one source"
             }
             Self::StackBaseDisagreesReservation => {
                 "a thread's TEB StackBase is not the end of its stack's reservation"
