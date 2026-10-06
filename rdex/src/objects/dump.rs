@@ -202,7 +202,7 @@ fn run(
         threads,
         reasons: mut world_reasons,
         stack_bases,
-    } = thread_roots(loader, &widths, &mut refusals);
+    } = thread_roots(loader, &widths, &mut refusals, checkpoint)?;
     let mut types_open = analysed.types_open.clone();
     if analysed.module_set_incomplete {
         world_reasons.push((None, super::LifecycleReason::ModuleSetIncomplete));
@@ -521,18 +521,30 @@ pub(super) fn set_records(
     // Sized by the set already built, not by a count the dump declares; grown
     // by iteration all the same, as the reservation guard asks of rdex/src.
     let mut taken: Vec<bool> = set.modules.iter().map(|_| false).collect();
+    let mut by_listed: std::collections::HashMap<(u64, u64), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, module) in set.modules.iter().enumerate() {
+        if module.provenance == ModuleProvenance::Listed {
+            by_listed
+                .entry((module.base, module.size))
+                .or_default()
+                .push(index);
+        }
+    }
+    for indexes in by_listed.values_mut() {
+        indexes.reverse();
+    }
     let mut records = Vec::new();
     let mut unread = Vec::new();
     for (path, base, size) in listed {
-        let at = set.modules.partition_point(|m| m.base < *base);
-        let found = set.modules[at..]
-            .iter()
-            .take_while(|m| m.base == *base)
-            .position(|m| m.provenance == ModuleProvenance::Listed && m.size == *size);
-        if let Some(offset) = found
-            && !taken[at + offset]
-        {
-            taken[at + offset] = true;
+        let Some(indexes) = by_listed.get_mut(&(*base, *size)) else {
+            continue;
+        };
+        let Some(index) = indexes.pop() else {
+            continue;
+        };
+        if !taken[index] {
+            taken[index] = true;
             records.push(Member {
                 path: path.clone(),
                 base: *base,
@@ -794,7 +806,8 @@ fn thread_roots(
     loader: &MinidumpLoader<'_>,
     widths: &BTreeSet<u8>,
     refusals: &mut Vec<Refusal>,
-) -> ThreadWorlds {
+    checkpoint: &Checkpoint<'_>,
+) -> Result<ThreadWorlds, Cancelled> {
     let presented = match loader.architecture() {
         ProcessArchitecture::X64 => TebWidth::Bits64,
         ProcessArchitecture::X86 => TebWidth::Bits32,
@@ -806,11 +819,11 @@ fn thread_roots(
                     format!("the dump is of a {other:?} process and the census reads the stacks of the x86 and x86-64 worlds only: no thread's stack is read, no object is reported on one, and no construction or destruction is judged"),
                 ));
             }
-            return ThreadWorlds {
+            return Ok(ThreadWorlds {
                 threads: Vec::new(),
                 reasons: vec![(None, LifecycleReason::WorldNotRead)],
                 stack_bases: BTreeMap::new(),
-            };
+            });
         }
     };
     let memory = loader.memory_view();
@@ -845,6 +858,7 @@ fn thread_roots(
     // stack descriptor (the presented world's). The scan reads up to the
     // highest base any source gives — more words can only add frames.
     let allocations = stack_allocations(loader);
+    let starts = allocations.as_deref().map(allocation_starts);
     let descriptors = stack_descriptors(loader);
     let mut stack_bases: BTreeMap<String, u64> = BTreeMap::new();
     if !twice.is_empty() {
@@ -879,7 +893,11 @@ fn thread_roots(
         // Every thread's context at this width in one pass: the thread list
         // and the system-info stream are parsed once, not once per thread.
         let mut contexts: BTreeMap<u32, _> = loader.contexts_of_width(width).into_iter().collect();
+        let mut stride = checkpoint.stride(64);
         for &(thread_id, teb) in &listed {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
             let (low, high) = match world_stack(&words, thread_id, teb, width) {
                 Ok(stack) => stack,
                 Err(why) => {
@@ -901,8 +919,8 @@ fn thread_roots(
                 Some(Ok(of_width)) => Some(of_width.context.rsp()),
                 _ => None,
             };
-            let reservation = match (allocations.as_deref(), sp) {
-                (Some(rows), Some(sp)) => reservation_end(rows, sp),
+            let reservation = match (allocations.as_deref(), starts.as_ref(), sp) {
+                (Some(rows), Some(starts), Some(sp)) => reservation_end(rows, starts, sp),
                 _ => None,
             };
             let descriptor = (width == presented)
@@ -943,11 +961,11 @@ fn thread_roots(
             });
         }
     }
-    ThreadWorlds {
+    Ok(ThreadWorlds {
         threads: out,
         reasons,
         stack_bases,
-    }
+    })
 }
 
 /// What [`thread_roots`] read of the threads.
@@ -992,13 +1010,18 @@ fn stack_descriptors(loader: &MinidumpLoader<'_>) -> BTreeMap<u32, u64> {
 /// that holds `sp` names itself as its allocation (some writers record
 /// `AllocationBase = BaseAddress`, task MODSRC), or no row starts at the
 /// allocation base it names.
-pub(super) fn reservation_end(rows: &[(u64, u64, u64)], sp: u64) -> Option<u64> {
+pub(super) fn allocation_starts(rows: &[(u64, u64, u64)]) -> std::collections::HashSet<u64> {
+    rows.iter().filter(|row| row.0 == row.2).map(|row| row.0).collect()
+}
+
+pub(super) fn reservation_end(
+    rows: &[(u64, u64, u64)],
+    starts: &std::collections::HashSet<u64>,
+    sp: u64,
+) -> Option<u64> {
     let k = rows.partition_point(|r| r.0 <= sp).checked_sub(1)?;
     let (base, end, allocation) = rows[k];
-    if sp >= end
-        || allocation >= base
-        || !rows.iter().any(|r| r.0 == allocation && r.2 == allocation)
-    {
+    if sp >= end || allocation >= base || !starts.contains(&allocation) {
         return None;
     }
     let mut top = end;

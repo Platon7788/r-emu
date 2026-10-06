@@ -1508,7 +1508,7 @@ impl<'a> MinidumpLoader<'a> {
             .iter()
             .find(|&&(id, _)| id == thread_id)
             .ok_or(Wow64ContextRefusal::NoSuchThread { thread_id })?;
-        self.context_of_width(thread_id, listed, width, presented, None)
+        self.context_of_width(thread_id, listed, width, presented, None, None)
     }
 
     /// Every listed thread's context at `width`, as
@@ -1535,6 +1535,7 @@ impl<'a> MinidumpLoader<'a> {
             (Ok(threads), Ok(system_info)) => Some((threads, system_info)),
             _ => None,
         };
+        let memory = self.memory_view();
         listed
             .iter()
             .map(|&(id, teb)| {
@@ -1546,6 +1547,7 @@ impl<'a> MinidumpLoader<'a> {
                         width,
                         presented,
                         streams.as_ref().map(|(t, s)| (t, s)),
+                        Some(&memory),
                     ),
                 )
             })
@@ -1562,6 +1564,7 @@ impl<'a> MinidumpLoader<'a> {
         width: TebWidth,
         presented: TebWidth,
         streams: Option<(&MinidumpThreadList<'_>, &MinidumpSystemInfo)>,
+        memory: Option<&MinidumpMemory<'_>>,
     ) -> std::result::Result<ContextOfWidth, Wow64ContextRefusal> {
         let unreadable = |error: anyhow::Error| Wow64ContextRefusal::RecordedUnreadable {
             thread_id,
@@ -1590,8 +1593,18 @@ impl<'a> MinidumpLoader<'a> {
             return Err(Wow64ContextRefusal::NotRecorded { thread_id, width });
         }
         // The 64-bit dump of a WOW64 thread, asked for its 32-bit state.
-        let memory = self.memory_view();
-        let words = MemoryWords(&memory);
+        // The census asks once per thread; the caller that already built the
+        // view (`contexts_of_width`) passes it, so this path does not build
+        // another per thread.
+        let built;
+        let memory = match memory {
+            Some(memory) => memory,
+            None => {
+                built = self.memory_view();
+                &built
+            }
+        };
+        let words = MemoryWords(memory);
         let teb64 = teb_worlds::teb_of_width(&words, thread_id, listed, TebWidth::Bits64)
             .map_err(|refusal| Wow64ContextRefusal::Teb64NotProven { thread_id, refusal })?;
         teb_worlds::teb_of_width(&words, thread_id, listed, TebWidth::Bits32)
