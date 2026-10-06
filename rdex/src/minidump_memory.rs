@@ -672,7 +672,7 @@ impl<'a> MinidumpMemory<'a> {
     /// A view over regions a test built by hand — ascending, non-overlapping,
     /// non-empty, the three things [`new`](Self::new) establishes from a dump.
     #[cfg(test)]
-    fn from_sorted_regions(regions: Vec<MemoryRegionRef<'a>>) -> Self {
+    pub(crate) fn from_sorted_regions(regions: Vec<MemoryRegionRef<'a>>) -> Self {
         assert!(
             regions
                 .windows(2)

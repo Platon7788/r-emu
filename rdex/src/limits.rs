@@ -1666,6 +1666,35 @@ pub(crate) const MAX_DESTRUCTOR_FUNCTIONS: usize = 1 << 16;
 /// Enforced by `objects/dump.rs` (`unread_scanned`).
 pub(crate) const MAX_PAGES_ASKED: u64 = 1 << 16;
 
+// ── The module set (task MODSRC) ────────────────────────────────────────
+
+/// The most bytes of an `IMAGE_EXPORT_DIRECTORY.Name` string the module set
+/// reads when it asks an unnamed image what it calls itself: 256.
+///
+/// A DLL name is a file name — `MAX_PATH` is 260 and the longest in `System32`
+/// on this host is under 50 — and the string is read out of guest memory, where
+/// an image built to exhaust the reader can declare a `Name` RVA pointing at a
+/// megabyte with no NUL. A string this reader does not finish inside the cap is
+/// no name, and the image is reported by address with a `PE0220` (task MODSRC).
+///
+/// **Not** [`MAX_EXPORT_NAME_LENGTH`] (4096), which is the cap on an exported
+/// *symbol's* name in `pe_exports.rs`: this one is the cap on the directory's
+/// single `Name` field, a file name rather than a C++ mangling, so it is far
+/// tighter.
+///
+/// Enforced by `minidump_modules/module_set.rs`.
+pub const MAX_MODULE_SET_NAME: usize = 256;
+
+/// The most `Ldr` names the module set keeps for one base when it compares the
+/// sources' names (`PE0233`, task MODSRC fix round M-FINAL): an entry is in
+/// three lists and two worlds, with a full and a base name each — twelve
+/// spellings, of which a real process has two distinct ones — and a hostile
+/// list is free to repeat one base a million times. Names past the cap are not
+/// compared; the ones kept still are.
+///
+/// Enforced by `minidump_modules/module_set.rs`.
+pub const MAX_MODULE_SET_NAMES_PER_BASE: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1884,6 +1913,9 @@ mod tests {
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",
             "MAX_ECHO",
+            // Task MODSRC (the authoritative module set).
+            "MAX_MODULE_SET_NAME",
+            "MAX_MODULE_SET_NAMES_PER_BASE",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

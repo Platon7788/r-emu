@@ -188,6 +188,22 @@
 //! | `PE0210` | `context-cpu-area-not-i386` | Refused | [`Wow64ContextRefusal::AreaNotI386`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's `Machine` is not `IMAGE_FILE_MACHINE_I386` (task WOW64-CTX) |
 //! | `PE0211` | `context-cpu-area-flags-unknown` | Refused | [`Wow64ContextRefusal::AreaFlagsUnknown`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's `Flags` carry a bit outside the measured `0x3` (task WOW64-CTX) |
 //! | `PE0212` | `context-cpu-area-context-incomplete` | Refused | [`Wow64ContextRefusal::AreaContextFlagsIncomplete`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's context lacks one of `CONTEXT_i386`, `CONTROL`, `INTEGER`, `EXTENDED_REGISTERS` (task WOW64-CTX) |
+//! | `PE0220` | `module-set-unnamed` | Degraded | an image of [`ModuleSet`](crate::minidump_modules::ModuleSet) that no source names — the module list does not hold it, no `Ldr` entry was read for it, its export directory names no DLL and its debug directory carries no PDB path; reported by address, never as named (task MODSRC) |
+//! | `PE0221` | `module-set-loader-lists-unreadable` | Degraded | `PEB.Ldr` could not be read, so no image is in the set by its loader entry and no name in it comes from `FullDllName` or `BaseDllName` (task MODSRC) |
+//! | `PE0222` | `module-set-no-memory-info` | Degraded | the dump carries no usable `MemoryInfoListStream`, so no image is in the set by its `MEM_IMAGE` region and a swept header's region type is not known (task MODSRC) |
+//! | `PE0223` | `module-set-without-bytes` | Degraded | images of the set the dump holds no byte of, counted in one entry: nothing is read out of them, so an analysis over them is empty rather than negative (task MODSRC) |
+//! | `PE0224` | `module-set-duplicate-base` | Note | two images of the set at one base — the shape a WoW64 dump read as the x86-64 process it describes has, where the process image is listed twice (task MODSRC) |
+//! | `PE0225` | `module-set-not-a-mapped-image` | Note | a page-aligned `MZ`/`PE` header no source covers that is **not** a module of the process: the memory manager maps no image there, or its bytes lie in file layout (task MODSRC) |
+//! | `PE0226` | `module-set-layout-undecided` | Degraded | a page-aligned `MZ`/`PE` header no source covers whose [`HeaderLayout`](crate::minidump_modules::HeaderLayout) is undecided on a dump with no memory-info list to ask — whether it is a module is not known (task MODSRC) |
+//! | `PE0227` | `module-set-extent-not-proven` | Degraded | an image whose extent rests on its claim alone — the header at its base does not declare it, or the `MEM_IMAGE` allocation does not reach that far ([`ModuleExtent`](crate::minidump_modules::ModuleExtent)); its claimed range suppresses no evidence of another image inside it (task MODSRC fix round 1) |
+//! | `PE0228` | `module-set-images-overlap` | Degraded | two images of the set claim overlapping ranges, both reported with both extents and whether each is proven — the shape an over-claiming or tampered module entry has (task MODSRC fix round 1) |
+//! | `PE0229` | `module-set-ceiling` | Refused | the set reached `MAX_HIDDEN_MODULES` images and stopped before adding one, naming its base: a dump built to exhaust the reader (task MODSRC fix round 1) |
+//! | `PE0230` | `module-set-inside-a-claimed-range` | Degraded | a page-aligned `MZ`/`PE` header inside another image's **claimed** range on a dump whose memory-info list cannot say whether an image is mapped there: a module of the process and PE-like data inside that image are not told apart from these bytes, so it is a member of the set ([`ModuleProvenance::InsideClaimedRange`](crate::minidump_modules::ModuleProvenance)) and reported as undecided rather than treated as known (task MODSRC fix round 2); `hidden_modules` names the same fact, for a header or a `MEM_IMAGE` region inside a listed module's unproven claim, and reports neither as hidden nor as covered |
+//! | `PE0231` | `module-set-allocation-bases-unrecorded` | Degraded | the memory-info list's `AllocationBase` is not what the memory manager said for some image — rows inside an image whose header the dump holds name another base (one writer records each region's own `BaseAddress`) — or nothing could check it: for those images it is not read as evidence (nowhere, when most images do not record it), images are grouped by headers and contiguous `MEM_IMAGE` rows, and an extent's second witness is its typed run; judged per image, named once per dump (task MODSRC fix round 3; per image since its security review). `hidden_modules` refuses on it, because its header sweep reads `AllocationBase` |
+//! | `PE0232` | `module-set-allocation-bases-inconsistent` | Degraded | the memory-info list records allocation bases for most images whose headers the dump holds and not for some, listing them: a writer either records the field or does not, so this is a sign of edited rows rather than a writer's habit; those images are judged without it (task MODSRC, security review of `81442119`) |
+//! | `PE0233` | `module-set-names-disagree` | Note | the sources that name an image of the set — the module list, either world's `Ldr` entries, the export directory — disagree about its file name: the first by authority is its name, the others are kept in `SetModule::other_names` (task MODSRC fix round M-FINAL) |
+//! | `PE0234` | `memory-info-rows-disagree` | Degraded | the memory-info list gives more than one row at a base and they disagree about the region: both doors read them as one — `MEM_IMAGE`, committed and executable where either says so, the larger size — and name it once per dump; `hidden_modules` refuses on it (task MODSRC fix round M-FINAL) |
+//! | `PE0235` | `module-set-loader-world-unread` | Note | the other world's `PEB.Ldr` (a WOW64 process's other width) was not read because the dump does not prove its PEB: the images only that world's loader names are not in the set by it (task MODSRC fix round M-FINAL) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -910,6 +926,50 @@ pub const CONTEXT_CPU_AREA_NOT_I386: &str = "PE0210";
 pub const CONTEXT_CPU_AREA_FLAGS_UNKNOWN: &str = "PE0211";
 /// `PE0212`.
 pub const CONTEXT_CPU_AREA_CONTEXT_INCOMPLETE: &str = "PE0212";
+
+// Task MODSRC's block, `PE0220`..`PE0226` — the authoritative module set
+// (`minidump_modules::module_set`). It starts at `PE0220` rather than at the
+// next free number because wave B's `PE0190`..`PE0194` and `PE0200`..`PE0212`
+// were issued in parallel on another branch: codes are never renumbered, so
+// each strand takes a block of its own.
+
+/// `PE0220`. An image of the set no source names.
+pub const MODULE_SET_UNNAMED: &str = "PE0220";
+/// `PE0221`. `PEB.Ldr` was not readable, so that source was not consulted.
+pub const MODULE_SET_LOADER_LISTS_UNREADABLE: &str = "PE0221";
+/// `PE0222`. No usable memory-info list, so the `MEM_IMAGE` source was not
+/// consulted and a swept header's region type is not known.
+pub const MODULE_SET_NO_MEMORY_INFO: &str = "PE0222";
+/// `PE0223`. Images of the set the dump holds no byte of, counted once.
+pub const MODULE_SET_WITHOUT_BYTES: &str = "PE0223";
+/// `PE0224`. A note: two images of the set at one base.
+pub const MODULE_SET_DUPLICATE_BASE: &str = "PE0224";
+/// `PE0225`. A note: a page-aligned PE header that is not a module.
+pub const MODULE_SET_NOT_A_MAPPED_IMAGE: &str = "PE0225";
+/// `PE0226`. A page-aligned PE header whose layout is undecided, on a dump with
+/// no memory-info list to ask.
+pub const MODULE_SET_LAYOUT_UNDECIDED: &str = "PE0226";
+/// `PE0227`. An image whose extent rests on its claim alone.
+pub const MODULE_SET_EXTENT_NOT_PROVEN: &str = "PE0227";
+/// `PE0228`. Two images of the set claim overlapping ranges.
+pub const MODULE_SET_IMAGES_OVERLAP: &str = "PE0228";
+/// `PE0229`. The set reached its ceiling and stopped, naming the base it did not
+/// add.
+pub const MODULE_SET_CEILING: &str = "PE0229";
+/// `PE0230`. A header inside another image's claimed range that this dump cannot
+/// decide: in the set, and named as undecided.
+pub const MODULE_SET_INSIDE_CLAIMED_RANGE: &str = "PE0230";
+/// `PE0231`. The dump's `AllocationBase` is not evidence: named once per dump.
+pub const MODULE_SET_ALLOCATION_BASES_UNRECORDED: &str = "PE0231";
+/// `PE0232`. Most images record `AllocationBase` and some do not: the dump is
+/// inconsistent with itself, named once with the images listed.
+pub const MODULE_SET_ALLOCATION_BASES_INCONSISTENT: &str = "PE0232";
+/// `PE0233`. A note: the sources disagree about an image's name.
+pub const MODULE_SET_NAMES_DISAGREE: &str = "PE0233";
+/// `PE0234`. Memory-info rows at one base disagree about the region.
+pub const MEMORY_INFO_ROWS_DISAGREE: &str = "PE0234";
+/// `PE0235`. A note: the other world's loader lists were not read.
+pub const MODULE_SET_LOADER_WORLD_UNREAD: &str = "PE0235";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1682,6 +1742,86 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "context-cpu-area-context-incomplete",
         severities: &[Severity::Refused],
     },
+    CodeEntry {
+        code: MODULE_SET_UNNAMED,
+        name: "module-set-unnamed",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_LOADER_LISTS_UNREADABLE,
+        name: "module-set-loader-lists-unreadable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_NO_MEMORY_INFO,
+        name: "module-set-no-memory-info",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_WITHOUT_BYTES,
+        name: "module-set-without-bytes",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_DUPLICATE_BASE,
+        name: "module-set-duplicate-base",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MODULE_SET_NOT_A_MAPPED_IMAGE,
+        name: "module-set-not-a-mapped-image",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MODULE_SET_LAYOUT_UNDECIDED,
+        name: "module-set-layout-undecided",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_EXTENT_NOT_PROVEN,
+        name: "module-set-extent-not-proven",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_IMAGES_OVERLAP,
+        name: "module-set-images-overlap",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_CEILING,
+        name: "module-set-ceiling",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MODULE_SET_INSIDE_CLAIMED_RANGE,
+        name: "module-set-inside-a-claimed-range",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+        name: "module-set-allocation-bases-unrecorded",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
+        name: "module-set-allocation-bases-inconsistent",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_NAMES_DISAGREE,
+        name: "module-set-names-disagree",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MEMORY_INFO_ROWS_DISAGREE,
+        name: "memory-info-rows-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_LOADER_WORLD_UNREAD,
+        name: "module-set-loader-world-unread",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1795,6 +1935,18 @@ mod tests {
             known_code("PE0213"),
             None,
             "WOW64-CTX issued PE0200..PE0212, nothing past it"
+        );
+        assert_eq!(known_code("PE0220"), Some("PE0220"));
+        assert_eq!(known_code("PE0235"), Some("PE0235"));
+        assert_eq!(
+            known_code("PE0236"),
+            None,
+            "MODSRC issued PE0220..PE0235 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review, PE0233..PE0235 in round M-FINAL), nothing past it"
+        );
+        assert_eq!(
+            known_code("PE0219"),
+            None,
+            "MODSRC's block starts at PE0220; PE0190..PE0197 (K2) and PE0200..PE0212 (WOW64-CTX) belong to other strands and PE0213..PE0219 are unissued"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

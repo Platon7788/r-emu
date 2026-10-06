@@ -1,5 +1,6 @@
-# rdex's mutation-testing record for the two loader-parity parsers
-# (hardening wave 5, task 8).
+# rdex's mutation-testing record: the two loader-parity parsers (hardening
+# wave 5, task 8) and the module set and hidden-module door (task MODSRC,
+# its block at the end).
 #
 # `remu64/tests/mutants.recorded` is the engine's record and `cargo xtask
 # mutants` its harness; that harness is scoped to `remu64/src` and its record
@@ -170,3 +171,211 @@ survivor: rdex/src/pe_exports.rs:450:25: replace match guard symbol.is_empty() w
 reason: CLOSED 2026-09-19. A REAL GAP: a forwarder `OTHER.dll.` names no symbol after its `.`, and with the guard gone it is read as a by-name forward to `""`. No fixture had one. `pe_exports_test::a_forwarder_naming_no_symbol_is_refused` builds it and asserts the refusal `which names no symbol after the` `.`; the second run caught this mutant with it.
 survivor: rdex/src/pe_exports.rs:490:32: replace < with <= in walk_exports
 reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check: `name < previous` notes PE1008 when a name sorts below the one before it; with `<=` two equal adjacent names — two slots exported under one name — are called unsorted too, and no fixture had a duplicate. `LdrpNameToOrdinal`'s binary search finds either of two equal names, so the table is sorted for the loader's purpose. `pe_exports_test::equal_adjacent_names_are_not_an_unsorted_table` builds `Alpha, Alpha, Beta` and asserts three exports and no note; re-injected by hand, red.
+
+# ===========================================================================
+# Task MODSRC — the authoritative module set and the hidden-module door
+# ===========================================================================
+#
+# WHAT WAS MEASURED, AND WITH WHAT (2026-10-05, worktree agent-a8720a06e311e2194
+# over 588f35a2, the security-review fix of 94a83ba4, plus the closing tests)
+#
+#   git diff fe749b3d -- rdex/src/minidump_modules/module_set.rs \
+#                        rdex/src/minidump_modules.rs > diff.patch
+#   cargo mutants -j 4 --timeout 180 --build-timeout 1200 -p rdex
+#                 --in-diff diff.patch
+#                 -C --lib -C --test=module_set_host_oracle
+#                 -C --test=hidden_modules_test --cargo-test-arg=--no-fail-fast
+#
+# cargo-mutants 27.1.0, every variable of xtask's `ORACLE_STRICT_ENV` set,
+# `CARGO_PROFILE_DEV_DEBUG=0`. The scope is what MODSRC wrote: `module_set.rs`
+# whole (the file is new) and the regions of `minidump_modules.rs` it changed
+# (`hidden_under`, `strict`, `memory_info_evidence`, the holding-row and
+# witness helpers, `header_sweep` / `header_sweep_every`, `header_slice`).
+#
+# THE `-C` IS NOT COSMETIC. Arguments after `--` reach only the test phase;
+# the build phase then compiles all 119 test and example targets of `rdex`
+# for every mutant (three to six minutes each under four jobs). `-C --lib -C
+# --test=...` limits both phases to the binaries the run scores.
+#
+# THE FIRST FULL RUN (2026-10-05 15:39 to 19:20, 389 mutants) reported caught
+# 289, missed 38, unviable 57, timeout 5. 22 of the 57 "unviable" never
+# compiled — 20 `LNK1104` (a test binary still locked when the next mutant's
+# build linked it) and 2 `LNK1180` — and are VOID, not verdicts; the other
+# 35 carry a rustc rejection (`HashSet` not in scope until it was imported,
+# `||` inside a let chain, `Default` not implemented). The 5 timeouts each
+# had the lib suite FAILED in their log and an integration binary over the
+# limit. The survivors were closed (below), the code they showed redundant
+# was deleted, and a second run took every mutant of every function the
+# closing work touched plus every survivor, void and timeout by name
+# (`-F`, with a regex escaped for the regex crate rather than by
+# `quotemeta`), adding `--test=hostile_input_test` and `--timeout 600`:
+# 117 mutants, caught 106, missed 1, unviable 9 (3 of them LNK1104 void),
+# timeout 1. A third run took those 15 by name (12 caught, 1 void, 1
+# timeout) and a fourth the last void (caught). Every mutant of the final
+# code has a verdict: the final `--list` and the merged verdicts agree
+# description for description, 387 of 387.
+#
+# The blocks below follow the loader-parity record's rule: the survivors are
+# the verdicts of the suite AS IT WAS BEFORE THE CLOSING TESTS, each CLOSED
+# with the test that kills it (the final runs' verdicts are the evidence),
+# and four by deletion — their code is gone, so `generated` counts them and
+# the final `--list` does not. Line numbers are the first run's.
+#
+# THE CLAIMED-RANGE RULING (the coordinator on 8a1ef053): the hidden-module
+# door no longer lets a listed module's claimed range cover anything; it uses
+# the module set's `SweepSkip`, `ClaimIndex` and a new shared `call_header`,
+# and both doors take an extent's second witnesses from a new shared
+# `ExtentWitnesses`. Measured by a run scoped to what that change touched:
+#
+#   git diff 8a1ef053 -- rdex/src/minidump_modules/module_set.rs \
+#                        rdex/src/minidump_modules.rs > diff-claims.patch
+#   cargo mutants -j 3 --timeout 600 --build-timeout 1200 -p rdex
+#                 --in-diff diff-claims.patch
+#                 -C --lib -C --test=module_set_host_oracle
+#                 -C --test=hidden_modules_test -C --test=hostile_input_test
+#                 --cargo-test-arg=--no-fail-fast
+#
+# 25 mutants: 17 caught, 8 unviable, of which 3 were VOID (LNK1104) and were
+# re-measured serially by name (3 caught); the other 5 are rustc rejections.
+# No survivor and no timeout. Its counts are added to the blocks below: 17
+# mutants of `module_set.rs` (15 caught, 2 unviable) and 8 of
+# `minidump_modules.rs` (5 caught, 3 unviable). The mutants of the lines
+# that change moved (the allocation-extent closure, the candidate match) keep
+# their verdicts in the earlier counts, where they were measured.
+#
+# FIX ROUND M-FINAL (the coordinator's final review of cc16051b): C1 (a
+# negative verdict needs positive evidence), I-1 (`Captured`), I-2 (names
+# compared), I-3 (`resolve_rows`), the other world's `Ldr`. The same scoped
+# command over `git diff cc16051b`, with `-C --test=peb_teb_host_oracle`
+# added (the WOW64 legs hold the other-world read). The first run, 97
+# mutants, on a host whose disk filled mid-run for another reason: caught 63,
+# missed 13, unviable 17 of which 4 VOID (LNK1104). Its survivors: six on the
+# `Ldr` name cap (closed by extracting `keep_names` with
+# `ldr_names_are_kept_once_each_up_to_the_cap`), `delete !` on the `PE0233`
+# push (closed by `the_set_is_sorted_and_every_module_carries_a_label`'s
+# parity check), five in `resolve_rows`' protection rule (closed by a first
+# row that is not executable, and a later one that is not either), and two in
+# `Captured::held` (one closed by a module ending inside a range; the other
+# below). Three targeted re-runs by name took every mutant of `held`,
+# `resolve_rows`, `judge_header`, `keep_names` and the changed lines of
+# `module_set_under`, and every void, serially where a void recurred. Merged
+# over the final code by occurrence: 65 mutants of `module_set.rs` (56 caught,
+# 8 rustc rejections, 1 survivor below) and 33 of `minidump_modules.rs` (28
+# caught, 5 rustc rejections). Added to the blocks below.
+#
+# FIX ROUND M-FINAL2 (the coordinator's re-review of 92a68228): I-A (the
+# bytes never make a header data), I-C (a MEM_MAPPED data view across the
+# allocation does), I-B (rows clipped at the next base, spans held to the
+# header's SizeOfImage), M-2 (Unicode case folding). The same scoped command
+# over `git diff 92a68228`, `-j 2`: 63 mutants, caught 52, unviable 11 of
+# which 2 VOID (LNK1104, both in `header_witnesses`). The two were re-run
+# serially: `replace &= with |= in header_witnesses` caught, and `replace |
+# with ^ in header_witnesses` SURVIVED — an execute bit present in both
+# `Protect` and `AllocationProtect` cancels under XOR, and no test had one.
+# Closed by `a_data_view_is_every_row_of_the_allocation_mapped_and_not_executable`'s
+# both-fields case (PAGE_EXECUTE_READ in both, the common shape of an
+# executable view) and re-run: caught. Final: 44 mutants of `module_set.rs`
+# (37 caught, 7 rustc rejections) and 19 of `minidump_modules.rs` (17 caught
+# — the 2 re-measured voids among them — and 2 rustc rejections). Added below.
+file: rdex/src/minidump_modules/module_set.rs
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs; plus 44 in fix round M-FINAL2 over 92a68228
+counts: generated=466 caught=381 missed=40 unviable=44 timeout=1 unmeasured=0
+note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
+survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
+reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:326:55: replace & with | in TypedRun::confirms
+reason: CLOSED 2026-10-05. A REAL GAP on the typed witness's upper bound: with the mask gone the ceiling is ~0 and a typed run reaching any distance past the claim confirms it. `a_typed_run_past_the_claims_last_granule_does_not_confirm_it` asserts 0x41000 does not confirm 0x3b000 and 0x31000 does not confirm 0x30000. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:326:55: replace & with ^ in TypedRun::confirms
+reason: CLOSED 2026-10-05, the same bound, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:326:50: replace - with + in TypedRun::confirms
+reason: CLOSED 2026-10-05. `!(GRANULE + 1)` leaves bit 0 and bit 16 masked, so for 0x3b000 the ceiling is 0x4affe instead of 0x40000; the same test's 0x41000 case tells them apart.
+survivor: rdex/src/minidump_modules/module_set.rs:326:50: replace - with / in TypedRun::confirms
+reason: CLOSED 2026-10-05. `!(GRANULE / 1)` masks bit 16 alone: ceiling 0x4afff for 0x3b000; the same 0x41000 case.
+survivor: rdex/src/minidump_modules/module_set.rs:329:27: replace > with >= in TypedRun::confirms
+reason: CLOSED 2026-10-05, the lower bound: rows ending a whole granule short of the claim (0x20000 against 0x30000) confirmed it with `>=`. The same test asserts that and that 0x21000 does confirm.
+survivor: rdex/src/minidump_modules/module_set.rs:368:38: replace match guard allocation < self.claimed with true in ModuleExtent::why_unproven
+reason: CLOSED 2026-10-05. A gap in the evidence text: with no header and an allocation that reaches the claim, the message blamed the allocation. `why_unproven_blames_the_allocation_only_when_it_falls_short` asserts "is not in the dump" for allocations 0x5000 and 0x6000 against a 0x5000 claim and the allocation message for 0x4fff.
+survivor: rdex/src/minidump_modules/module_set.rs:368:49: replace < with <= in ModuleExtent::why_unproven
+reason: CLOSED 2026-10-05, the same guard at the equal allocation; the same test's 0x5000 case.
+survivor: rdex/src/minidump_modules/module_set.rs:733:26: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. The module set's own `MAX_MEMORY_INFO_ROWS` refusal had no test (the hidden door's did). `hostile_input_test::the_module_set_walks_a_memory_info_list_up_to_the_ceiling_and_no_further` builds dumps of exactly the ceiling and one past it and asserts the `PE0222` naming the ceiling only for the second. Caught in the second run (which added that binary).
+survivor: rdex/src/minidump_modules/module_set.rs:853:38: replace && with || in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05 BY DELETION. `memory_info.is_some() && !trusts(base)`: without a memory-info list `trusts` is false and no run exists, so the typed witness was `None` either way — the left operand decided nothing. It is gone, with a comment saying why.
+survivor: rdex/src/minidump_modules/module_set.rs:878:33: delete ! in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. A REAL GAP: a `MappedImageRegion` run found where allocation bases are not read carries its typed run as its second witness, and no test looked at that image's extent. `a_typed_run_never_confirms_a_claim_across_another_images_header` now asserts the injected map's extent is typed and proven. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:919:60: replace + with - in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. The image spans the swept headers are held against: no test had a candidate inside an unproven image's run off a granule boundary. The construction is now `run_spans`, shared by both doors, and `the_memory_manager_decides_module_and_data_and_runs_span_their_extent` pins its edges; caught there in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:934:42: replace || with && in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05 BY DELETION. `set.bases.contains(&base) || in_an_image.contains(base)`: the sweep is run under `SweepSkip`, whose bases are the set's, so no candidate is ever a held base and the left operand was dead. Removed; the comment says the sweep never returns one.
+survivor: rdex/src/minidump_modules/module_set.rs:945:45: replace || with && in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05 BY DELETION. "Did the memory manager decide this header" was spelled at the call site; it is now `SweptHeader::by_the_memory_manager`, with the module-by-bytes verdict its own variant (`Mapped`), and unit-tested per variant.
+survivor: rdex/src/minidump_modules/module_set.rs:1083:26: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. The counted entries had no test that something is *not* said. They are now `counted_entries` over a sorted slice, and `counted_entries_count_what_there_is_and_say_nothing_otherwise` asserts no entry for a clean set and the exact entries and counts for a mixed one. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:1096:29: replace == with != in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, `PE0224` said for every distinct adjacent pair; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1124:29: replace += with *= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the unconfirmed count stuck at zero; the same test asserts "the extent of 3 of the 4 images".
+survivor: rdex/src/minidump_modules/module_set.rs:1141:24: replace > with == in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the summary said only when nothing is unconfirmed; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1141:24: replace > with < in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the summary never said; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1141:24: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the summary said with a count of zero; the same test's clean set.
+survivor: rdex/src/minidump_modules/module_set.rs:1715:16: replace > with >= in ClaimIndex::claimant_of
+reason: CLOSED 2026-10-05. The claim's end was never asked about: `the_claim_index_names_the_covering_image_and_not_the_image_itself` now asserts its last byte is inside (0x8fff) and its end is not (0x9000).
+survivor: rdex/src/minidump_modules/module_set.rs:1803:49: replace > with >= in overlapping_images
+reason: CLOSED 2026-10-05. Which image is the holder when two reach the same end: with `>=` the later one takes over and `PE0228` names a different pair. `overlapping_images_are_found_without_comparing_every_pair` adds the tie and asserts `(0, 1), (0, 2)`.
+survivor: rdex/src/minidump_modules/module_set.rs:1814:5: replace step with ()
+reason: CLOSED 2026-10-05. An instrument that cannot fail: the linear-work bounds hold for a counter that never moves. `the_sets_passes_stay_linear_on_a_hostile_shape` now also asserts the count is at least the work done (2N), and the counter enforces a per-test budget.
+survivor: rdex/src/minidump_modules/module_set.rs:1914:37: replace || with && in layout_of_header_page
+reason: CLOSED 2026-10-05. Headers ending exactly at the first section inside the page, and headers ending at the page's end with the section past it, read an empty gap as "zero" with `&&`. `a_gap_that_is_empty_or_outside_the_page_is_not_a_zero_gap` asserts both `Undecided`.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:17: replace || with && in export_directory_name
+reason: CLOSED 2026-10-05. The export-directory reader had no unit seam; `MinidumpMemory::from_sorted_regions` is now visible to the crate's tests, and `an_export_directory_names_the_image_only_when_every_part_of_it_holds` maps an image with a zero directory RVA whose DOS header holds a `Name` RVA, and asserts no name.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:36: replace < with == in export_directory_name
+reason: CLOSED 2026-10-05, a 15-byte slot (one short of `Name`); the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:36: replace < with <= in export_directory_name
+reason: CLOSED 2026-10-05, a 16-byte slot is enough; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:57: replace + with - in export_directory_name
+reason: CLOSED 2026-10-05, the 15-byte slot again (the bound would be 8); the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:57: replace + with * in export_directory_name
+reason: CLOSED 2026-10-05, the 16-byte slot again (the bound would be 48); the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1947:24: replace || with && in export_directory_name
+reason: CLOSED 2026-10-05, an empty name and a name with a space; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1959:22: replace < with <= in c_string
+reason: CLOSED 2026-10-05, the name cap: exactly `MAX_MODULE_SET_NAME` bytes does not end inside it, one fewer does; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1976:5: replace pdb_path -> Option<String> with None
+reason: CLOSED 2026-10-05. The PDB-path name source had no test. `a_codeview_record_names_the_pdb_and_a_blank_one_names_nothing` maps an image with an `RSDS` record and asserts its path, a blank path's `None`, and no debug directory's `None`.
+survivor: rdex/src/minidump_modules/module_set.rs:1976:5: replace pdb_path -> Option<String> with Some(String::new())
+reason: CLOSED 2026-10-05, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1976:5: replace pdb_path -> Option<String> with Some("xyzzy".into())
+reason: CLOSED 2026-10-05, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1979:16: delete ! in pdb_path
+reason: CLOSED 2026-10-05, the same test (the record's path, and the blank one).
+survivor: rdex/src/minidump_modules/module_set.rs:2010:49: replace - with + in bytes_of
+reason: CLOSED 2026-10-05. `the_captured_byte_count_sums_the_ranges_that_overlap_the_module` re-implemented the sum instead of calling `bytes_of` (which needed a dump); it now calls it over a hand-built memory.
+survivor: rdex/src/minidump_modules/module_set.rs:2010:49: replace - with / in bytes_of
+reason: CLOSED 2026-10-05, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:2017:55: replace && with || in bytes_of
+reason: CLOSED 2026-10-05 BY DELETION. `bytes_of` read the header with its own whole-page read; it now asks `header_at`, the one header reader both doors use (security review of 94a83ba4, finding 2), and the same test asserts the flag.
+survivor: rdex/src/minidump_modules/module_set.rs:1431:47: replace && with || in image_runs
+reason: CLOSED 2026-10-05 (found by the second run, its line number). Only committed rows take part in an image; with `||` a reserved `MEM_IMAGE` row started a run. `a_reserved_image_row_is_part_of_no_image`; caught in the third run.
+
+survivor: rdex/src/minidump_modules/module_set.rs:2247:31: replace < with <= in Captured::held
+reason: NOT A GAP, the mutation is equivalent. `last` counts the merged ranges that begin before the module's end; with `<=` it also counts a range that begins exactly at the end. That range then adds its whole length to the running-total difference, and the end clip (`ends[last - 1] - end`, the part of the last range past the module) subtracts exactly that whole length again: the answer is the same for every input, the early `first >= last` return included (it then reaches the same zero by arithmetic). A range beginning at the end shares no byte with the module, so no input can tell the two apart; the observable edges of the same expression — a module ending inside a range, one ending exactly at a range's end, one past the last range — are in `the_captured_byte_count_sums_the_ranges_that_overlap_the_module`.
+# `minidump_modules.rs`, the regions MODSRC changed. An earlier in-place
+# attempt on the pre-fix code found `run.known || covered.contains(..)` in
+# `hidden_under` surviving as `&&`; that code was replaced by the shared
+# `memory_info_evidence` (a run is reported when no listed module covers it,
+# known or not) before these runs, and is not in their scope.
+#
+# THE STRICT DOOR'S RULING (the coordinator on 7881c5a7): `strict` refuses on
+# `PE0226` and `PE0230` too. The same scoped command over `git diff 7881c5a7`
+# generates 2 mutants, both whole-function replacements of `strict`: 1
+# caught, 1 unviable (`Default` for `HiddenModule`, E0277). cargo-mutants has
+# no operator that deletes an element of the refused-codes array, so each of
+# the two added codes was removed by hand and
+# `the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings`
+# went red both times; the file was restored byte for byte and touched.
+file: rdex/src/minidump_modules.rs
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b; plus 19 in fix round M-FINAL2 over 92a68228, three runs
+counts: generated=113 caught=99 missed=0 unviable=14 timeout=0 unmeasured=0

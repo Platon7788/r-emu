@@ -1907,6 +1907,24 @@ fn hidden_modules() -> Vec<Door> {
     }]
 }
 
+/// Task MODSRC: the authoritative module set, whose expensive half is the same
+/// header sweep `hidden_modules` pays for.
+fn module_set() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let plain = dumped.clone();
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "MinidumpLoader::module_set_with",
+            "a full dump",
+            move || from_anyhow(plain.loader.module_set(), digest),
+            move |probe| from_anyhow(dumped.loader.module_set_with(&read_options(probe)), digest),
+        )
+    }]
+}
+
 /// Task K1: every heap of the dump, walked from its own metadata.
 fn dump_heaps() -> Vec<Door> {
     let Some(dumped) = dumped() else {
@@ -2106,6 +2124,11 @@ door_tests!(
     hidden_modules,
     hidden_modules_is_unchanged_and_never_partial,
     hidden_modules_stops_within_100_ms
+);
+door_tests!(
+    module_set,
+    module_set_is_unchanged_and_never_partial,
+    module_set_stops_within_100_ms
 );
 door_tests!(
     dump_heaps,
@@ -2497,6 +2520,7 @@ fn where_the_largest_gaps_are() {
         iat_candidates,
         hidden_modules,
         census_of_dump,
+        module_set,
     ];
     for door in families
         .into_iter()
@@ -2667,6 +2691,9 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/function_map/discovery.rs",
     "src/function_map/fingerprint.rs",
     "src/minidump_modules.rs",
+    // Task MODSRC: the module set's own checkpoints, in a submodule of
+    // `minidump_modules` rather than in it.
+    "src/minidump_modules/module_set.rs",
     "src/pe_anomalies.rs",
     "src/pe_identity.rs",
     "src/pe_image.rs",

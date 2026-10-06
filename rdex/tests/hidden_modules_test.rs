@@ -21,8 +21,11 @@
 //!    three lists with `LDR_FLAG_PROCESS_ATTACH_CALLED` clear — the host fact is pinned
 //!    on the dump's own lists — and the clean dump still reports nothing.
 //! 5. **Own allocation only** (fix round 1, I3). A data-only header in an RW
-//!    allocation whose `SizeOfImage` reaches into an RX neighbour is not a
-//!    manual map; the manual-map dump holds one and does not report it.
+//!    allocation whose `SizeOfImage` reaches into an RX neighbour is not made
+//!    a manual map by that neighbour. Since MODSRC fix round M-FINAL (C1) it
+//!    is reported as **undecided** (`PE0226`) rather than dropped: nothing
+//!    executable names it, and its bytes do not show the file layout that
+//!    alone would make it data; the strict door refuses on it.
 //!
 //! Plus the refusals: a `MiniDumpNormal` dump does not hold `PEB.Ldr`'s
 //! entries, and a full dump written without `MiniDumpWithFullMemoryInfo`
@@ -401,11 +404,36 @@ mod oracle {
         FIXTURE.get_or_init(build)
     }
 
+    /// The lenient door's findings on a full dump, less the data-only header
+    /// (`data_header_beside_code`). Every dump from part 2 on holds it, and
+    /// since fix round M-FINAL (C1) it is **undecided** — its bytes do not show
+    /// a file layout and nothing executable names it, and its `SizeOfImage`
+    /// reaching an RX neighbour still decides nothing (review I3) — so the door
+    /// reports it with a `PE0226`, which this asserts wherever it appears, and
+    /// the strict door refuses those dumps.
     fn hidden(path: &PathBuf) -> Vec<HiddenModule> {
-        MinidumpLoader::load(path)
+        let (found, diagnostics) = MinidumpLoader::load(path)
             .expect("the dump loads")
-            .hidden_modules()
-            .expect("a full dump holds PEB.Ldr")
+            .hidden_modules_with_diagnostics()
+            .expect("a full dump holds PEB.Ldr");
+        let data_header = fixture().data_header_base;
+        if found.iter().any(|module| module.base == data_header) {
+            assert!(
+                diagnostics
+                    .by_code("PE0226")
+                    .iter()
+                    .any(|entry| entry.subject == format!("{data_header:#x}")),
+                "the data-only header is reported as undecided, never as decided: {diagnostics}"
+            );
+        }
+        assert!(
+            diagnostics.iter().all(|entry| entry.code != "PE0074"),
+            "a full dump holds PEB.Ldr: {diagnostics}"
+        );
+        found
+            .into_iter()
+            .filter(|module| module.base != data_header)
+            .collect()
     }
 
     #[test]
@@ -519,9 +547,37 @@ mod oracle {
                     section_count: fixture.mapped_sections,
                 },
             }],
-            "neither the stray MZ at {:#x} nor the data-only header at {:#x} (whose SizeOfImage reaches into its RX neighbour) may be reported",
+            "the stray MZ at {:#x} is not reported, and the data-only header at {:#x} only as undecided",
             fixture.stray_base,
             fixture.data_header_base
+        );
+        // The data-only header (whose SizeOfImage reaches into its RX
+        // neighbour, review I3) is never decided a module by that neighbour: it
+        // is undecided, and the strict door refuses by that.
+        let (found, diagnostics) = MinidumpLoader::load(&fixture.manual)
+            .expect("the dump loads")
+            .hidden_modules_with_diagnostics()
+            .expect("the lenient door answers");
+        assert!(
+            found
+                .iter()
+                .any(|module| module.base == fixture.data_header_base)
+        );
+        assert!(
+            diagnostics
+                .by_code("PE0226")
+                .iter()
+                .any(|entry| entry.subject == format!("{:#x}", fixture.data_header_base))
+        );
+        let refused = MinidumpLoader::load(&fixture.manual)
+            .expect("the dump loads")
+            .hidden_modules()
+            .expect_err("the strict door refuses an undecided header");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("{:#x}", fixture.data_header_base)),
+            "{refused:#}"
         );
     }
 
