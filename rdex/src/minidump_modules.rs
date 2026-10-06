@@ -2399,10 +2399,12 @@ fn is_executable(row: &InfoRow) -> bool {
 /// header's own address or the holding row's `AllocationBase` — the latter only
 /// where `trusts_row` reads it **and** it is consistent
 /// ([`consistent_allocation_bases`]); and whether its allocation is a data-file
-/// view — every consistent row naming that allocation `MEM_MAPPED`, none with
-/// an execute bit in `Protect` or `AllocationProtect` (fix round M-FINAL2,
-/// I-C), so a dump editor must change every row of it to make a header data.
-/// All empty where no row holds it.
+/// view — every consistent row naming that allocation is one `trusts_row`
+/// reads, is `MEM_MAPPED`, and has no execute bit in `Protect` or
+/// `AllocationProtect` (fix round M-FINAL2, I-C). A row whose `AllocationBase`
+/// is not evidence is not a view: the header is undecided, not data. A dump
+/// editor must change every trusted row of the allocation to make a header
+/// data. All empty where no row holds it.
 fn header_witnesses(
     rows: &[InfoRow],
     addresses: &[u64],
@@ -2410,14 +2412,18 @@ fn header_witnesses(
 ) -> Vec<module_set::HeaderWitness> {
     let executable = executable_allocation_bases(rows);
     let consistent = consistent_allocation_bases(rows);
-    // Per allocation base: every consistent row naming it is a data-file view.
+    // Per allocation base: every consistent row naming it is trusted and a
+    // data-file view. One row `trusts_row` does not read poisons the
+    // allocation — its AllocationBase is not evidence, so the rows are not
+    // one view the memory manager attested.
     let mut views: std::collections::HashMap<u64, bool> = std::collections::HashMap::new();
     for (row, &consistent) in rows.iter().zip(&consistent) {
         tick();
         if !consistent {
             continue;
         }
-        let view = row.kind == MEM_MAPPED
+        let view = trusts_row(row)
+            && row.kind == MEM_MAPPED
             && (row.protection | row.allocation_protection) & PAGE_EXECUTE_ANY == 0;
         *views.entry(row.allocation_base).or_insert(true) &= view;
     }
@@ -2434,7 +2440,8 @@ fn header_witnesses(
             module_set::HeaderWitness {
                 own: Some(is_executable(row)),
                 allocation: Some(by_allocation || executable.contains(&address)),
-                data_view: consistent[index]
+                data_view: trusts_row(row)
+                    && consistent[index]
                     && views.get(&row.allocation_base).copied().unwrap_or(false),
                 kind: Some(row.kind),
             }
@@ -3519,6 +3526,60 @@ mod tests {
             header_witnesses(&mapped, &[0x30_0000], |_| true)[0],
             module_set::HeaderWitness::default(),
             "no row holds it"
+        );
+    }
+
+    /// S1: `data_view` counts only rows whose `AllocationBase` is read. A writer
+    /// that does not record the field leaves each row its own base, so a mapped
+    /// read-write header beside an executable row of the same mapping looks
+    /// like a one-row data view. It is undecided, not data memory. The same
+    /// rows with the field read and no execute bit stay a data view.
+    #[test]
+    fn an_untrusted_allocation_is_not_a_data_view() {
+        let row = |base: u64, allocation_base: u64, protection: u32| InfoRow {
+            base,
+            allocation_base,
+            size: 0x1000,
+            state: MEM_COMMIT,
+            protection,
+            kind: MEM_MAPPED,
+            allocation_protection: 0x02,
+        };
+        // The writer stores each row's own base in AllocationBase. The header
+        // is mapped and read-write; the next page of the mapping is executable.
+        let rows = [
+            row(0x10_0000, 0x10_0000, 0x02),
+            row(0x10_1000, 0x10_1000, 0x20),
+        ];
+        let untrusted = header_witnesses(&rows, &[0x10_0000], |_| false);
+        assert!(
+            !untrusted[0].data_view,
+            "an unread AllocationBase is not a data view"
+        );
+        assert_eq!(
+            module_set::judge_header(untrusted[0], || module_set::HeaderLayout::FileLayout),
+            module_set::SweptHeader::Undecided
+        );
+        // One shared base the writer did record, with an execute bit: not data.
+        let shared = [
+            row(0x10_0000, 0x10_0000, 0x02),
+            row(0x10_1000, 0x10_0000, 0x20),
+        ];
+        let mixed = header_witnesses(&shared, &[0x10_0000], |_| true);
+        assert!(!mixed[0].data_view);
+        assert_ne!(
+            module_set::judge_header(mixed[0], || module_set::HeaderLayout::Mapped),
+            module_set::SweptHeader::DataMemory
+        );
+        let quiet = [
+            row(0x10_0000, 0x10_0000, 0x02),
+            row(0x10_1000, 0x10_0000, 0x04),
+        ];
+        let trusted = header_witnesses(&quiet, &[0x10_0000], |_| true);
+        assert!(trusted[0].data_view);
+        assert_eq!(
+            module_set::judge_header(trusted[0], || module_set::HeaderLayout::FileLayout),
+            module_set::SweptHeader::DataMemory
         );
     }
 
