@@ -3362,10 +3362,18 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
                     return Ok(());
                 }
             }
-            // A successful read must not itself count as absent. Only
-            // `Stretch::Absent` does. The fallback arm counts a failed read.
-            buf.fill(0);
-            Ok(())
+            // Absent: the bytes read, so only `Stretch::Absent` can count
+            // them. Held: a read fails, so only the held arm keeps them out
+            // of the absent total. The fallback counts a failed read.
+            if self.absent {
+                buf.fill(0);
+                return Ok(());
+            }
+            Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: buf.len(),
+                kind: remu64::AccessKind::Read,
+            })
         }
         fn stretch_at(&self, addr: u64) -> Stretch {
             if (BASE + 0x1000..BASE + 0x3000).contains(&addr) {
