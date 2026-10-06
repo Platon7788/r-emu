@@ -425,6 +425,7 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + limits::MAX_MODULE_SET_NAME
 + limits::MAX_MODULE_SET_NAMES_PER_BASE
 + minidump_modules::HeaderLayout
++ minidump_modules::HeaderVerdict
 + minidump_modules::ModuleCapture
 + minidump_modules::ModuleExtent
 + minidump_modules::ModuleName

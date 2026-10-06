@@ -456,6 +456,42 @@ impl ModuleCapture {
     }
 }
 
+/// What decided a member's header: the memory manager, executable evidence, or
+/// neither. A list entry is [`MemoryManager`](Self::MemoryManager) only when
+/// its allocation bases are read; a swept header is
+/// [`Executable`](Self::Executable) only when an executable row names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum HeaderVerdict {
+    /// A `MEM_IMAGE` region, or a recorded allocation, decided it.
+    MemoryManager,
+    /// An executable row names the header's own region or its allocation.
+    Executable,
+    /// Nothing the memory manager or an executable row decided.
+    Undecided,
+}
+
+/// The verdict of `provenance` from the two flags the doors already have.
+/// `executable` is the swept header's own region or allocation. `by_manager`
+/// is a recorded allocation for a listed or loader entry. A mapped-image
+/// region is the memory manager's by provenance. A header inside a claim is
+/// undecided whatever the flags say.
+pub(super) fn header_verdict(
+    provenance: &ModuleProvenance,
+    executable: bool,
+    by_manager: bool,
+) -> HeaderVerdict {
+    match provenance {
+        ModuleProvenance::MappedImageRegion { .. } => HeaderVerdict::MemoryManager,
+        ModuleProvenance::HeaderSweep { .. } if executable => HeaderVerdict::Executable,
+        ModuleProvenance::Listed | ModuleProvenance::LoaderList { .. } if by_manager => {
+            HeaderVerdict::MemoryManager
+        }
+        _ => HeaderVerdict::Undecided,
+    }
+}
+
 /// One image of the set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -468,6 +504,8 @@ pub struct SetModule {
     pub size: u64,
     /// Which source showed it.
     pub provenance: ModuleProvenance,
+    /// What decided its header. See [`header_verdict`].
+    pub header_verdict: HeaderVerdict,
     /// `size` with what confirms it. An image whose extent is not proven is
     /// reported with a `PE0227`, and its claimed range suppresses no evidence of
     /// another image.
@@ -672,6 +710,7 @@ impl MinidumpLoader<'_> {
                     base,
                     size: claimed,
                     provenance: ModuleProvenance::Listed,
+                    header_verdict: HeaderVerdict::Undecided,
                     name: named(&module.code_file(), ModuleNameSource::ModuleList),
                     other_names: Vec::new(),
                     extent: ModuleExtent {
@@ -736,6 +775,7 @@ impl MinidumpLoader<'_> {
                                     base: entry.base,
                                     size: entry.size,
                                     provenance: ModuleProvenance::LoaderList { which: *which },
+                                    header_verdict: HeaderVerdict::Undecided,
                                     name: names.first().cloned(),
                                     other_names: Vec::new(),
                                     extent: ModuleExtent {
@@ -893,6 +933,8 @@ impl MinidumpLoader<'_> {
         for module in &mut set.modules {
             module.extent =
                 seconds.extent(module.base, module.extent.claimed, module.extent.header);
+            module.header_verdict =
+                header_verdict(&module.provenance, false, seconds.trusts(module.base));
         }
         for run in runs.iter().filter(|run| !run.known) {
             // The run's own extent when the header is not readable: a *claim*,
@@ -910,6 +952,7 @@ impl MinidumpLoader<'_> {
                     provenance: ModuleProvenance::MappedImageRegion {
                         region: (run.base, run.extent),
                     },
+                    header_verdict: HeaderVerdict::MemoryManager,
                     name: None,
                     other_names: Vec::new(),
                     extent: ModuleExtent {
@@ -1000,10 +1043,12 @@ impl MinidumpLoader<'_> {
                         layout,
                     },
                 };
+                let executable = witness.own == Some(true) || witness.allocation == Some(true);
                 set.push(
                     SetModule {
                         base,
                         size: u64::from(size_of_image),
+                        header_verdict: header_verdict(&provenance, executable, false),
                         provenance,
                         name: None,
                         other_names: Vec::new(),

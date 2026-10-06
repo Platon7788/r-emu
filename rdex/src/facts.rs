@@ -480,6 +480,6 @@ pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusa
 // ── The authoritative module set of a dump, each image with its evidence (MODSRC) ─
 pub use crate::limits::{MAX_MODULE_SET_NAME, MAX_MODULE_SET_NAMES_PER_BASE};
 pub use crate::minidump_modules::{
-    HeaderLayout, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
-    ModuleSet, SetModule, TypedRun,
+    HeaderLayout, HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource,
+    ModuleProvenance, ModuleSet, SetModule, TypedRun,
 };

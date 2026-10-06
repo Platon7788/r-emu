@@ -288,9 +288,9 @@ pub use call_stack::{
 };
 pub use minidump_modules::{
     CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
-    HeaderLayout, HiddenEvidence, HiddenModule, IdentityCheck, ModuleCapture, ModuleExtent,
-    ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet, RecordedPathShape, SetModule,
-    TypedRun,
+    HeaderLayout, HeaderVerdict, HiddenEvidence, HiddenModule, IdentityCheck, ModuleCapture,
+    ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet, RecordedPathShape,
+    SetModule, TypedRun,
 };
 pub use minidump_streams::{
     MiscInfo, parse_comment_stream_a, parse_comment_stream_w, parse_misc_info,

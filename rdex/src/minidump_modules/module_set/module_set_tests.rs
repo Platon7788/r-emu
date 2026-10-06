@@ -51,6 +51,7 @@ fn module(base: u64, claimed: u64, header: Option<u64>, allocation: Option<u64>)
         base,
         size: claimed,
         provenance: ModuleProvenance::Listed,
+        header_verdict: HeaderVerdict::Undecided,
         name: None,
         other_names: Vec::new(),
         extent: ModuleExtent {
@@ -171,6 +172,7 @@ fn a_module_with_no_name_is_labelled_by_its_address_and_says_so() {
             section_count: 4,
             layout: HeaderLayout::Mapped,
         },
+        header_verdict: HeaderVerdict::Executable,
         name: None,
         other_names: Vec::new(),
         extent: ModuleExtent {
@@ -197,6 +199,7 @@ fn a_module_at_the_top_of_the_address_space_does_not_wrap() {
         base: u64::MAX - 0xfff,
         size: 0x1000,
         provenance: ModuleProvenance::Listed,
+        header_verdict: HeaderVerdict::Undecided,
         name: None,
         other_names: Vec::new(),
         extent: ModuleExtent {
@@ -798,6 +801,60 @@ fn an_unproven_extent_and_an_overlap_make_the_set_incomplete() {
     }
 }
 
+/// S5: each provenance carries a header verdict. A mapped-image region is the
+/// memory manager's. A swept header is executable only when an executable row
+/// names it. A listed or loader entry is the memory manager's only when its
+/// allocation is read. A header inside a claim stays undecided.
+#[test]
+fn the_header_verdict_is_set_for_each_provenance() {
+    let listed = ModuleProvenance::Listed;
+    assert_eq!(
+        header_verdict(&listed, false, true),
+        HeaderVerdict::MemoryManager
+    );
+    assert_eq!(
+        header_verdict(&listed, true, false),
+        HeaderVerdict::Undecided
+    );
+    let loader = ModuleProvenance::LoaderList {
+        which: LdrList::InLoadOrder,
+    };
+    assert_eq!(
+        header_verdict(&loader, false, true),
+        HeaderVerdict::MemoryManager
+    );
+    assert_eq!(
+        header_verdict(&loader, false, false),
+        HeaderVerdict::Undecided
+    );
+    let image = ModuleProvenance::MappedImageRegion { region: (1, 2) };
+    assert_eq!(
+        header_verdict(&image, false, false),
+        HeaderVerdict::MemoryManager
+    );
+    let sweep = ModuleProvenance::HeaderSweep {
+        section_count: 1,
+        layout: HeaderLayout::Mapped,
+    };
+    assert_eq!(
+        header_verdict(&sweep, true, false),
+        HeaderVerdict::Executable
+    );
+    assert_eq!(
+        header_verdict(&sweep, false, true),
+        HeaderVerdict::Undecided
+    );
+    let inside = ModuleProvenance::InsideClaimedRange {
+        inside: 1,
+        section_count: 1,
+        layout: HeaderLayout::FileLayout,
+    };
+    assert_eq!(
+        header_verdict(&inside, true, true),
+        HeaderVerdict::Undecided
+    );
+}
+
 /// The undecidable candidate: a header inside another image's claimed range on a
 /// dump with no memory-info list is a member of the set with its own provenance
 /// and its own code, not a skipped address.
@@ -813,6 +870,7 @@ fn a_header_inside_a_claimed_range_is_a_member_with_its_own_provenance() {
         base: 0x1_0000_1000,
         size: 0x2000,
         provenance,
+        header_verdict: HeaderVerdict::Undecided,
         name: None,
         other_names: Vec::new(),
         extent: ModuleExtent {
@@ -2118,7 +2176,11 @@ fn a_header_call_defers_to_the_memory_manager_and_names_a_claim_undecided() {
     ] {
         let call = call_header(outside, witness(None, None, false), layout, &claims);
         assert_eq!(
-            (call.admit, call.inside, call.entry.as_ref().map(|entry| entry.code)),
+            (
+                call.admit,
+                call.inside,
+                call.entry.as_ref().map(|entry| entry.code)
+            ),
             (true, None, Some("PE0226")),
             "{layout:?}"
         );

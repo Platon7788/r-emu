@@ -1920,6 +1920,11 @@ impl MinidumpLoader<'_> {
                 base,
                 size,
                 provenance: module_set::ModuleProvenance::Listed,
+                header_verdict: module_set::header_verdict(
+                    &module_set::ModuleProvenance::Listed,
+                    false,
+                    seconds.trusts(base),
+                ),
                 name: None,
                 other_names: Vec::new(),
                 extent: seconds.extent(base, size, known.get(&base).copied().flatten()),
@@ -2637,8 +2642,8 @@ fn header_sweep_every(
 
 mod module_set;
 pub use module_set::{
-    HeaderLayout, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
-    ModuleSet, SetModule, TypedRun,
+    HeaderLayout, HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource,
+    ModuleProvenance, ModuleSet, SetModule, TypedRun,
 };
 
 #[cfg(test)]
@@ -2843,6 +2848,7 @@ mod tests {
                 base,
                 size,
                 provenance: module_set::ModuleProvenance::Listed,
+                header_verdict: module_set::HeaderVerdict::Undecided,
                 name: None,
                 other_names: Vec::new(),
                 extent: module_set::ModuleExtent {
@@ -2976,10 +2982,8 @@ mod tests {
                 },
                 || HeaderLayout::Undecided,
             );
-            if matches!(
-                verdict,
-                module_set::SweptHeader::DataMemory
-            ) || (!verdict.by_the_memory_manager() && claimed(base))
+            if matches!(verdict, module_set::SweptHeader::DataMemory)
+                || (!verdict.by_the_memory_manager() && claimed(base))
             {
                 continue;
             }

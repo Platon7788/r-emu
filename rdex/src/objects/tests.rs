@@ -1962,6 +1962,7 @@ fn the_modules_with_evidence_are_analysed_first_and_the_ceiling_cuts_the_tail() 
         base,
         size: 0x1000,
         evidence,
+        rank: 0,
     };
     // Six records the dump holds nothing at, then four that carry types.
     let mut records: Vec<Record> = (0..6)
@@ -3464,6 +3465,7 @@ fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
             base,
             size,
             provenance,
+            header_verdict: crate::minidump_modules::HeaderVerdict::Undecided,
             name: name.map(|text| ModuleName {
                 text: text.to_string(),
                 source: ModuleNameSource::ModuleList,
@@ -3509,13 +3511,93 @@ fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
         (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000),
         (r"C:\w\gone.dll".to_string(), 0x5000_0000, 0x1000),
     ];
+    let selected = super::dump::set_records(&listed, &set);
+    let got: Vec<(String, u64, u64, u8)> = selected
+        .records
+        .iter()
+        .map(|member| (member.path.clone(), member.base, member.size, member.rank))
+        .collect();
     assert_eq!(
-        super::dump::set_records(&listed, &set),
+        got,
         [
-            (r"C:\w\a.dll".to_string(), 0x4000_0000, 0x4000),
-            (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000),
-            ("0x10000000".to_string(), 0x1000_0000, 0x1000),
-            ("c.dll".to_string(), 0x3000_0000, 0x3000),
+            (r"C:\w\a.dll".to_string(), 0x4000_0000, 0x4000, 3),
+            (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000, 3),
+            ("c.dll".to_string(), 0x3000_0000, 0x3000, 2),
         ]
     );
+    assert_eq!(selected.unread, [(0x1000_0000, 0x1000_1000)]);
+}
+
+/// S6: an undecided header is not a class source, and provenance outranks
+/// evidence when the budget is short.
+#[test]
+fn an_undecided_member_is_unread_and_provenance_outranks_evidence() {
+    use super::dump::{ModuleEvidence, Record, rank_and_cut};
+    use crate::minidump_modules::{
+        HeaderVerdict, ModuleCapture, ModuleExtent, ModuleProvenance, ModuleSet, SetModule,
+    };
+    let member = |base, provenance, header_verdict| SetModule {
+        base,
+        size: 0x1000,
+        provenance,
+        header_verdict,
+        name: None,
+        other_names: Vec::new(),
+        extent: ModuleExtent {
+            claimed: 0x1000,
+            header: None,
+            allocation: None,
+            typed: None,
+        },
+        bytes: ModuleCapture {
+            captured: 0,
+            header: false,
+        },
+    };
+    let set = ModuleSet {
+        modules: vec![
+            member(
+                0x1000,
+                ModuleProvenance::HeaderSweep {
+                    section_count: 1,
+                    layout: crate::minidump_modules::HeaderLayout::Mapped,
+                },
+                HeaderVerdict::Undecided,
+            ),
+            member(
+                0x2000,
+                ModuleProvenance::HeaderSweep {
+                    section_count: 1,
+                    layout: crate::minidump_modules::HeaderLayout::Mapped,
+                },
+                HeaderVerdict::Executable,
+            ),
+        ],
+        ..ModuleSet::default()
+    };
+    let selected = super::dump::set_records(&[], &set);
+    assert!(selected.records.iter().all(|member| member.base != 0x1000));
+    assert_eq!(selected.unread, [(0x1000, 0x2000)]);
+    assert_eq!(selected.records[0].rank, 0);
+    // Same evidence. The listed module is analysed first even though it is
+    // later in the list and the budget holds one module.
+    let records = [
+        Record {
+            path: "sweep".into(),
+            base: 0x2000,
+            size: 0x1000,
+            evidence: ModuleEvidence::Directories,
+            rank: 0,
+        },
+        Record {
+            path: "listed".into(),
+            base: 0x3000,
+            size: 0x1000,
+            evidence: ModuleEvidence::Nothing,
+            rank: 3,
+        },
+    ];
+    let (take, cut) = rank_and_cut(&records, 1, u64::MAX);
+    assert_eq!(take, [1]);
+    assert_eq!(cut, [0]);
 }
