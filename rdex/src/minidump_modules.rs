@@ -1802,6 +1802,13 @@ impl MinidumpLoader<'_> {
                 LDR_LIST_UNREADABLE,
             )),
         }
+        // The other WOW64 world, the same lists `module_set` judges
+        // (`other_world_ldr_lists`). Its bases belong in `known` and in the
+        // allocation witness: leaving them out made the two doors trust
+        // different rows of one dump.
+        if let Some((_, Ok(lists))) = self.other_world_ldr_lists(&memory) {
+            ldr_bases.extend(lists.iter().flatten().map(|entry| entry.base));
+        }
 
         // --- the memory manager's view: MEM_IMAGE regions, and the
         // allocation each header candidate lives in ---

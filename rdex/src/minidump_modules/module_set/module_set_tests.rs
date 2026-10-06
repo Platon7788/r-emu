@@ -1087,6 +1087,45 @@ fn one_forged_row_downgrades_only_its_own_image_and_is_named_as_inconsistent() {
     }
 }
 
+/// S3: the allocation witness is built from both WOW64 worlds' headers. The
+/// presented world alone does not record `AllocationBase`; the other world
+/// does. A row no judged image holds is trusted only once the other world's
+/// headers are in the same set both doors pass.
+#[test]
+fn the_other_worlds_headers_are_in_the_witness_both_doors_build() {
+    let presented = 0x1000_0000u64;
+    let other = [0x2000_0000u64, 0x3000_0000];
+    // Each section of the presented image names its own base: the writer did
+    // not record AllocationBase there.
+    let mut rows = vec![
+        row(presented, 0x1000, presented, MEM_IMAGE),
+        row(presented + 0x1000, 0x1000, presented + 0x1000, MEM_IMAGE),
+    ];
+    for &base in &other {
+        rows.push(row(base, 0x1000, base, MEM_IMAGE));
+    }
+    // A row no image holds.
+    let outside = row(0x4000_0000, 0x1000, 0x4000_0000, MEM_PRIVATE);
+    rows.push(outside);
+    let presented_only = [(presented, 0x2000u64)];
+    let both = [
+        (presented, 0x2000u64),
+        (other[0], 0x1000),
+        (other[1], 0x1000),
+    ];
+    let without = AllocationWitness::of(&rows, &presented_only);
+    let with = AllocationWitness::of(&rows, &both);
+    assert!(
+        !without.trusts_row(&outside),
+        "the presented world alone does not record the field"
+    );
+    assert!(
+        with.trusts_row(&outside),
+        "both worlds: most judged images record it, so an outside row is trusted"
+    );
+    assert_eq!(with.trusts_row(&outside), with.dump_records());
+}
+
 /// A writer that is consistently wrong (the owner's) records the field for no
 /// image: `PE0231` once, **no** `PE0232`, and nothing unjudged is trusted. A tie
 /// is not "most".
