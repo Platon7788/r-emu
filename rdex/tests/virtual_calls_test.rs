@@ -599,7 +599,7 @@ fn the_class_key_holds_identity_and_nothing_else() {
 /// it joins the key. If it does, it is encoded and `CLASS_KEY_VERSION` goes
 /// up (with `GOLDEN_CLASS_KEYS`); if not, it is named under the key's "Left
 /// out" list; either way the new shape is pinned here.
-const CLASS_KEY_SHAPE: (u32, u64) = (1, 0xd086_dc85_c318_b0ff);
+const CLASS_KEY_SHAPE: (u32, u64) = (1, 0x8d82_b44d_13a1_cdac);
 
 fn shape_lines(source: &str, out: &mut Vec<String>) {
     let mut inside = false;

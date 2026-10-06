@@ -214,9 +214,11 @@ impl PersistableClassKey {
     /// # Left out
     ///
     /// The class keyword (`class`, `struct`, `union`: one class is declared
-    /// with either, and an exported member does not say which), and the
+    /// with either, and an exported member does not say which), the
     /// spelling of the mangling (back-references resolve to the same
-    /// structure).
+    /// structure), and `MsvcStructured::unconsumed`: input after the end of
+    /// the name is a diagnostic of the parse (task R28), not part of the
+    /// class's identity.
     ///
     /// # The encoding, byte for byte (version 1)
     ///
