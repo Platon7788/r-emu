@@ -297,6 +297,10 @@ pub(super) struct Record {
     pub base: u64,
     pub size: u64,
     pub evidence: ModuleEvidence,
+    /// Provenance strength, above [`evidence`](Self::evidence). A listed
+    /// module outranks a loader entry, which outranks a mapped image, which
+    /// outranks a header the memory manager or an executable row decided.
+    pub rank: u8,
 }
 
 /// Which records the census analyses, in which order, and which it cuts.
@@ -319,18 +323,18 @@ pub(super) fn rank_and_cut(
     most_bytes: u64,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut seen: BTreeSet<u64> = BTreeSet::new();
-    let mut ranked: Vec<(ModuleEvidence, usize)> = Vec::new();
+    let mut ranked: Vec<(u8, ModuleEvidence, usize)> = Vec::new();
     for (i, r) in records.iter().enumerate() {
         if seen.insert(r.base) {
-            ranked.push((r.evidence, i));
+            ranked.push((r.rank, r.evidence, i));
         }
     }
-    // Best evidence first; among equals, the order the dump lists them.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Provenance first, then evidence; among equals, the order the dump lists them.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
     let mut take = Vec::new();
     let mut cut = Vec::new();
     let mut bytes = 0u64;
-    for (_, i) in ranked {
+    for (_, _, i) in ranked {
         let size = records[i].size.min(crate::limits::MAX_IMAGE_SIZE);
         if take.len() >= most || bytes.saturating_add(size) > most_bytes {
             cut.push(i);
@@ -420,7 +424,7 @@ fn census_modules(
     checkpoint: &Checkpoint<'_>,
     refusals: &mut Vec<Refusal>,
     types_open: &mut Vec<TypesReason>,
-) -> Result<Vec<(String, u64, u64)>, Cancelled> {
+) -> Result<Selected, Cancelled> {
     let listed = loader.list_modules();
     let set = match loader.module_set_under(checkpoint) {
         Ok(set) => set,
@@ -436,12 +440,64 @@ fn census_modules(
                     "the dump's module set was not built ({error:#}), so the census reads the dump's module list alone: an image only the loader's lists, the memory-info list or the header sweep show is not analysed, no object of its classes is reported and its code is no frame boundary"
                 ),
             ));
-            return Ok(listed);
+            return Ok(Selected {
+                records: listed
+                    .into_iter()
+                    .map(|(path, base, size)| Member {
+                        path,
+                        base,
+                        size,
+                        rank: RANK_LISTED,
+                    })
+                    .collect(),
+                unread: Vec::new(),
+            });
         }
     };
     checkpoint.check()?;
     refusals.extend(set.diagnostics.entries.iter().cloned());
     Ok(set_records(&listed, &set))
+}
+
+/// A module the census may recover classes from, with its provenance rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Member {
+    pub path: String,
+    pub base: u64,
+    pub size: u64,
+    pub rank: u8,
+}
+
+/// What [`set_records`] keeps. `unread` is code the census does not recover
+/// classes from: a member whose provenance is not a list, a loader entry or a
+/// mapped image, and whose header verdict is undecided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Selected {
+    pub records: Vec<Member>,
+    pub unread: Vec<(u64, u64)>,
+}
+
+/// Listed, then a loader entry, then a mapped image, then a header an
+/// executable row or the memory manager decided. An undecided header is not
+/// a rank: it is unread code.
+const RANK_LISTED: u8 = 3;
+const RANK_LOADER: u8 = 2;
+const RANK_IMAGE: u8 = 1;
+const RANK_HEADER: u8 = 0;
+
+fn class_rank(module: &crate::minidump_modules::SetModule) -> Option<u8> {
+    use crate::minidump_modules::{HeaderVerdict, ModuleProvenance};
+    match &module.provenance {
+        ModuleProvenance::Listed => Some(RANK_LISTED),
+        ModuleProvenance::LoaderList { .. } => Some(RANK_LOADER),
+        ModuleProvenance::MappedImageRegion { .. } => Some(RANK_IMAGE),
+        ModuleProvenance::HeaderSweep { .. } | ModuleProvenance::InsideClaimedRange { .. } => {
+            match module.header_verdict {
+                HeaderVerdict::MemoryManager | HeaderVerdict::Executable => Some(RANK_HEADER),
+                HeaderVerdict::Undecided => None,
+            }
+        }
+    }
 }
 
 /// [`census_modules`]' order over a built set: the stream's modules in the
@@ -451,12 +507,13 @@ fn census_modules(
 pub(super) fn set_records(
     listed: &[(String, u64, u64)],
     set: &crate::minidump_modules::ModuleSet,
-) -> Vec<(String, u64, u64)> {
+) -> Selected {
     use crate::minidump_modules::ModuleProvenance;
     // Sized by the set already built, not by a count the dump declares; grown
     // by iteration all the same, as the reservation guard asks of rdex/src.
     let mut taken: Vec<bool> = set.modules.iter().map(|_| false).collect();
     let mut records = Vec::new();
+    let mut unread = Vec::new();
     for (path, base, size) in listed {
         let at = set.modules.partition_point(|m| m.base < *base);
         let found = set.modules[at..]
@@ -467,15 +524,29 @@ pub(super) fn set_records(
             && !taken[at + offset]
         {
             taken[at + offset] = true;
-            records.push((path.clone(), *base, *size));
+            records.push(Member {
+                path: path.clone(),
+                base: *base,
+                size: *size,
+                rank: RANK_LISTED,
+            });
         }
     }
     for (module, taken) in set.modules.iter().zip(&taken) {
-        if !taken {
-            records.push((module.label(), module.base, module.size));
+        if *taken {
+            continue;
+        }
+        match class_rank(module) {
+            Some(rank) => records.push(Member {
+                path: module.label(),
+                base: module.base,
+                size: module.size,
+                rank,
+            }),
+            None => unread.push((module.base, module.base.saturating_add(module.size.max(1)))),
         }
     }
-    records
+    Selected { records, unread }
 }
 
 /// Each analysed module's types, and its functions when it has any class
@@ -505,23 +576,28 @@ fn module_types(
     // file search going for a base nothing is at.
     let dump = loader.memory_view();
     let mut types_open = Vec::new();
-    let modules = census_modules(loader, checkpoint, refusals, &mut types_open)?;
+    let selected = census_modules(loader, checkpoint, refusals, &mut types_open)?;
+    let mut not_analysed = Vec::new();
+    if !selected.unread.is_empty() {
+        types_open.push(TypesReason::CodeUnread);
+        not_analysed.extend(selected.unread);
+    }
     let mut records: Vec<Record> = Vec::new();
     let mut stride = checkpoint.stride(256);
-    for (path, base, size) in modules {
+    for member in selected.records {
         if stride.tick() {
             return Err(Cancelled);
         }
-        let evidence = evidence_of(&dump, base);
+        let evidence = evidence_of(&dump, member.base);
         records.push(Record {
-            path,
-            base,
-            size,
+            path: member.path,
+            base: member.base,
+            size: member.size,
             evidence,
+            rank: member.rank,
         });
     }
     let (order, cut) = analysis_order(&records);
-    let mut not_analysed = Vec::new();
     if !cut.is_empty() {
         types_open.push(TypesReason::ModulesCut);
         let named: Vec<&str> = cut
