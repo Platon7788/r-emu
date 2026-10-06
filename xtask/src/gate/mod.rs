@@ -1,9 +1,11 @@
 //! `cargo xtask gate`: the run itself, the failure line and the pass line.
 //! What it runs is in [`steps`], what it refuses to run on is in
-//! [`preflight`], and which tree the result is about is in [`tree`].
+//! [`preflight`] (the room it demands on the build and temp drives is in
+//! [`room`]), and which tree the result is about is in [`tree`].
 
 mod metadata_store;
 pub(crate) mod preflight;
+pub(crate) mod room;
 pub(crate) mod sha256;
 pub(crate) mod steps;
 pub(crate) mod strict_env;
@@ -13,7 +15,9 @@ pub(crate) mod tree;
 
 use crate::facts::{FACTS_MARKER_REF, MarkerOutcome, advance_facts_marker, run_api_step};
 use crate::gate::metadata_store::metadata_store_pass_line;
-use crate::gate::preflight::{HostFacts, pefile_version, preflight, semver_checks_version};
+use crate::gate::preflight::{
+    HostFacts, pefile_version, preflight, room_pass_line, semver_checks_version,
+};
 use crate::gate::steps::{GATE, describe};
 use crate::gate::symbol_store::symbol_store_pass_line;
 use crate::gate::test_summary::parse_cargo_test_summary;
@@ -114,11 +118,13 @@ pub(crate) fn run_gate() -> ExitCode {
     let facts = HostFacts::detect();
     let store_line = symbol_store_pass_line(&facts);
     let metadata_line = metadata_store_pass_line(&facts);
+    let room_line = room_pass_line(&facts);
     if let Err(why) = preflight(facts) {
         return fail("preflight", &why, 1);
     }
     eprintln!("{store_line}");
     eprintln!("{metadata_line}");
+    eprintln!("{room_line}");
     eprintln!(
         "host: x86-64 Windows with AVX — the differential oracle will really run; {}; pefile {}",
         semver_checks_version().unwrap_or_else(|| "cargo-semver-checks (version unknown)".into()),
