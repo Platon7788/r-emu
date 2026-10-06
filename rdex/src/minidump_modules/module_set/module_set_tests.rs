@@ -1718,8 +1718,9 @@ fn witness(own: Option<bool>, allocation: Option<bool>, data_view: bool) -> Head
 /// One judgement for a swept header, in both doors (fix round M-FINAL2): an
 /// executable own region or allocation admits it; held by a row, only a
 /// `MEM_MAPPED` data view of its whole allocation makes it data — the bytes
-/// never do, the process writes them — and everything else is undecided; with
-/// no row holding it the layout decides, and is asked only then.
+/// never do, the process writes them — and everything else is undecided. A
+/// header no row holds is undecided too: the layout is asked and kept as a
+/// hint, and a file layout is not data memory.
 #[test]
 fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
     let never = || -> HeaderLayout { panic!("the layout is not asked where a row decides") };
@@ -1753,20 +1754,27 @@ fn a_swept_header_is_judged_by_its_region_then_its_allocation_then_its_bytes() {
             "anything else a row holds, whatever its bytes say"
         );
     }
-    // No row holds it: the layout alone, as with no memory-info list.
+    // No row holds it. Each layout is read, and none of them is data memory.
     let none = witness(None, None, false);
-    assert_eq!(
-        judge_header(none, || HeaderLayout::Mapped),
-        SweptHeader::Mapped
-    );
-    assert_eq!(
-        judge_header(none, || HeaderLayout::FileLayout),
-        SweptHeader::FileLayout
-    );
-    assert_eq!(
-        judge_header(none, || HeaderLayout::Undecided),
-        SweptHeader::Undecided
-    );
+    for layout in [
+        HeaderLayout::Mapped,
+        HeaderLayout::FileLayout,
+        HeaderLayout::Undecided,
+    ] {
+        let mut asked = false;
+        assert_eq!(
+            judge_header(none, || {
+                asked = true;
+                layout
+            }),
+            SweptHeader::Undecided
+        );
+        assert!(asked, "{layout:?}");
+        assert!(
+            call_header(0x10_0000, none, layout, &ClaimIndex::new(&[])).admit,
+            "{layout:?} with no row is reported, not dropped as data"
+        );
+    }
     // The undecided entry carries the layout as a hint and the region type.
     let entry = undecided_header(0x1234_0000, HeaderLayout::Undecided, None);
     assert_eq!(entry.code, "PE0226");
@@ -1815,8 +1823,6 @@ fn the_memory_manager_decides_module_and_data_and_runs_span_their_extent() {
     for (verdict, by_memory) in [
         (SweptHeader::Module, true),
         (SweptHeader::DataMemory, true),
-        (SweptHeader::Mapped, false),
-        (SweptHeader::FileLayout, false),
         (SweptHeader::Undecided, false),
     ] {
         assert_eq!(verdict.by_the_memory_manager(), by_memory, "{verdict:?}");
@@ -2102,34 +2108,25 @@ fn a_header_call_defers_to_the_memory_manager_and_names_a_claim_undecided() {
         assert_eq!(entry.subject, "0x108000");
         assert!(entry.message.contains("the image at 0x100000"));
     }
+    // No row holds it, outside every claim: undecided, layout as a hint.
+    // A file layout used to be dropped as data (`PE0225`).
     let outside = 0x30_0000u64;
-    let call = call_header(
-        outside,
-        witness(None, None, false),
+    for layout in [
         HeaderLayout::Mapped,
-        &claims,
-    );
-    assert_eq!((call.admit, call.inside, call.entry), (true, None, None));
-    let call = call_header(
-        outside,
-        witness(None, None, false),
         HeaderLayout::FileLayout,
-        &claims,
-    );
-    assert_eq!(
-        (call.admit, call.entry.map(|entry| entry.code)),
-        (false, Some("PE0225"))
-    );
-    let call = call_header(
-        outside,
-        witness(None, None, false),
         HeaderLayout::Undecided,
-        &claims,
-    );
-    assert_eq!(
-        (call.admit, call.entry.map(|entry| entry.code)),
-        (true, Some("PE0226"))
-    );
+    ] {
+        let call = call_header(outside, witness(None, None, false), layout, &claims);
+        assert_eq!(
+            (call.admit, call.inside, call.entry.as_ref().map(|entry| entry.code)),
+            (true, None, Some("PE0226")),
+            "{layout:?}"
+        );
+        assert!(
+            call.entry.unwrap().message.contains(layout.why()),
+            "{layout:?}"
+        );
+    }
 }
 
 /// The second witnesses of an extent: the allocation exactly at the base, only

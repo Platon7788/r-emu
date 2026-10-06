@@ -967,10 +967,19 @@ impl MinidumpLoader<'_> {
         );
         for (&(base, section_count, size_of_image), &witness) in candidates.iter().zip(&witnesses) {
             if in_an_image.contains(base) {
-                // Inside a `MEM_IMAGE` image the region types show — every header
-                // on a 64 KiB boundary there begins an image of its own
-                // (`image_runs`), so this one does not. A base the set holds is
-                // not swept at all (`SweepSkip`).
+                // Inside a `MEM_IMAGE` image the region types show. A header on a
+                // 64 KiB boundary begins an image of its own (`image_runs`). An
+                // off-granule header in a run whose extent is not proven is named
+                // (`PE0230`), not dropped. A proven extent already absorbed it
+                // (`SweepSkip`).
+                if !base.is_multiple_of(GRANULE)
+                    && let Some(run) = runs.iter().find(|run| {
+                        base > run.base
+                            && u128::from(base) < u128::from(run.base) + u128::from(run.span())
+                    })
+                {
+                    diagnostics.push(header_inside_unproven_run(base, run.base));
+                }
                 continue;
             }
             let layout = header_layout(&memory, base);
@@ -1312,9 +1321,6 @@ pub(super) enum SweptHeader {
     /// A module of the process by the memory manager: its own region, or its
     /// allocation where that is read, is executable.
     Module,
-    /// A module of the process by its bytes alone: they lie the way a loader
-    /// maps an image ([`HeaderLayout::Mapped`]).
-    Mapped,
     /// Not decided by the memory-info list nor by its bytes — including a
     /// mapped layout in memory nothing executable names: reported, with a
     /// `PE0226`.
@@ -1325,9 +1331,6 @@ pub(super) enum SweptHeader {
     /// `AllocationProtect` — a data-file view, which cannot run. The bytes are
     /// never this evidence: the process writes them.
     DataMemory,
-    /// A PE file's bytes read into memory, by the layout test, on a dump with no
-    /// memory-info row holding it — the only evidence such a dump has.
-    FileLayout,
 }
 
 /// What the memory-info list says about a swept header, for [`judge_header`]
@@ -1360,8 +1363,8 @@ pub(super) struct HeaderWitness {
 /// allocation ([`HeaderWitness::data_view`]) makes it data; every other header
 /// a row holds is [`SweptHeader::Undecided`] (`PE0226`, which the strict
 /// hidden-module door refuses) whatever its layout says — a file layout is a
-/// hint carried in the diagnostic. With no row holding it the layout alone
-/// decides, as on a dump with no memory-info list.
+/// hint carried in the diagnostic. A header no row holds is undecided the same
+/// way: the layout is the hint, not a verdict that the bytes are data.
 pub(super) fn judge_header(
     witness: HeaderWitness,
     layout: impl FnOnce() -> HeaderLayout,
@@ -1376,11 +1379,10 @@ pub(super) fn judge_header(
             SweptHeader::Undecided
         };
     }
-    match layout() {
-        HeaderLayout::FileLayout => SweptHeader::FileLayout,
-        HeaderLayout::Mapped => SweptHeader::Mapped,
-        HeaderLayout::Undecided => SweptHeader::Undecided,
-    }
+    // No row holds the header. The layout is read so the caller can carry it
+    // as a hint; it does not decide. A file layout used to be data memory.
+    let _hint = layout();
+    SweptHeader::Undecided
 }
 
 /// A memory-info `Type` by name, for a message.
@@ -1413,6 +1415,18 @@ pub(super) fn run_spans(runs: &[ImageRun]) -> Spans {
         runs.iter()
             .map(|run| (run.base, u128::from(run.base) + u128::from(run.span())))
             .collect(),
+    )
+}
+
+/// The `PE0230` for an off-granule header inside a `MEM_IMAGE` run whose extent
+/// is not proven. A proven extent absorbs the header and says nothing.
+pub(super) fn header_inside_unproven_run(base: u64, run_base: u64) -> Refusal {
+    Refusal::degraded(
+        format!("{base:#x}"),
+        format!(
+            "a page-aligned MZ/PE header at {base:#x} inside the MEM_IMAGE run at {run_base:#x}, whose extent is not proven: whether it is that image's own bytes or another image is not told apart by this dump, so it is reported as undecided rather than dropped"
+        ),
+        MODULE_SET_INSIDE_CLAIMED_RANGE,
     )
 }
 
@@ -1485,24 +1499,13 @@ pub(super) fn call_header(
                 MODULE_SET_INSIDE_CLAIMED_RANGE,
             )),
         ),
-        (None, SweptHeader::Module | SweptHeader::Mapped) => (true, None),
+        (None, SweptHeader::Module) => (true, None),
         (None, SweptHeader::DataMemory) => (
             false,
             Some(Refusal::note(
                 format!("{base:#x}"),
                 format!(
                     "a page-aligned MZ/PE header at {base:#x} that no module, no Ldr entry and no MEM_IMAGE image covers, in an allocation every row of which is a MEM_MAPPED view with no execute bit in Protect or AllocationProtect: a data-file view, which cannot run, so these are PE bytes in data memory and not a module of this process (the bytes say: {})",
-                    layout.why()
-                ),
-                MODULE_SET_NOT_A_MAPPED_IMAGE,
-            )),
-        ),
-        (None, SweptHeader::FileLayout) => (
-            false,
-            Some(Refusal::note(
-                format!("{base:#x}"),
-                format!(
-                    "a page-aligned MZ/PE header at {base:#x} that no other source covers, and it is not a module of this process: {}",
                     layout.why()
                 ),
                 MODULE_SET_NOT_A_MAPPED_IMAGE,

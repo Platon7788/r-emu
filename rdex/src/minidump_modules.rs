@@ -2293,7 +2293,21 @@ fn memory_info_evidence(
     let witnesses = header_witnesses(rows, &addresses, trusts_row);
     for (&(base, sections, size_of_image), &witness) in candidates.iter().zip(&witnesses) {
         tick();
-        if skip.skips(base) || in_an_image.contains(base) {
+        if skip.skips(base) {
+            continue;
+        }
+        if in_an_image.contains(base) {
+            // Off a 64 KiB boundary, inside a run the proven-extent rule did
+            // not absorb: a note, not silence. On the boundary the run split
+            // already gave the header its own image.
+            if !base.is_multiple_of(0x1_0000)
+                && let Some(run) = runs.iter().find(|run| {
+                    base > run.base
+                        && u128::from(base) < u128::from(run.base) + u128::from(run.span())
+                })
+            {
+                diagnostics.push(module_set::header_inside_unproven_run(base, run.base));
+            }
             continue;
         }
         let call = module_set::call_header(base, witness, layout_at(base), claims);
@@ -2964,7 +2978,7 @@ mod tests {
             );
             if matches!(
                 verdict,
-                module_set::SweptHeader::DataMemory | module_set::SweptHeader::FileLayout
+                module_set::SweptHeader::DataMemory
             ) || (!verdict.by_the_memory_manager() && claimed(base))
             {
                 continue;
@@ -3705,6 +3719,64 @@ mod tests {
             "{diagnostics}"
         );
         assert!(diagnostics.by_code("PE0226").is_empty(), "{diagnostics}");
+    }
+
+    /// S4: an off-granule header inside a `MEM_IMAGE` run whose extent is not
+    /// proven is named (`PE0230`) and not reported as its own module. The same
+    /// header inside a proven extent stays absorbed, with no note.
+    #[test]
+    fn an_off_granule_header_in_an_unproven_image_run_is_named() {
+        let run = module_set::ImageRun {
+            base: 0x500_0000,
+            extent: 0x3000,
+            header: Some(0x3000),
+            known: false,
+            foreign: None,
+        };
+        let candidate = [(0x500_1000u64, 1u16, 0x1000u32)];
+        let (skip, claims) = cover_of(&[]);
+        let mut diagnostics = Diagnostics::new();
+        let found = memory_info_evidence(
+            &[],
+            &[run],
+            &skip,
+            &claims,
+            &candidate,
+            |_| false,
+            |_| None,
+            |_| HeaderLayout::FileLayout,
+            &mut diagnostics,
+        );
+        assert!(
+            found.iter().all(|module| module.base != 0x500_1000),
+            "{found:?}"
+        );
+        let notes = diagnostics.by_code("PE0230");
+        assert_eq!(notes.len(), 1, "{diagnostics}");
+        assert!(
+            notes[0].message.contains("0x5000000"),
+            "{}",
+            notes[0].message
+        );
+
+        let (proven_skip, proven_claims) = cover_of(&[(0x500_0000, 0x3000, true)]);
+        let mut quiet = Diagnostics::new();
+        let absorbed = memory_info_evidence(
+            &[],
+            &[run],
+            &proven_skip,
+            &proven_claims,
+            &candidate,
+            |_| false,
+            |_| None,
+            |_| HeaderLayout::FileLayout,
+            &mut quiet,
+        );
+        assert!(
+            absorbed.iter().all(|module| module.base != 0x500_1000),
+            "{absorbed:?}"
+        );
+        assert!(quiet.by_code("PE0230").is_empty(), "{quiet}");
     }
 
     /// The coordinator's ruling on `7881c5a7`: the strict door refuses on an
