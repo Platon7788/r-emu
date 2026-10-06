@@ -299,6 +299,8 @@ impl<'alloc, 'string: 'alloc> Demangler<'alloc, 'string> {
                         root: ast,
                         meter: self.meter,
                         dropped: self.dropped,
+                        // rdex (task R28): what the parse left unread.
+                        unconsumed: self.mangled_name.as_str(),
                     };
                     Ok(then(result, &parse))
                 }

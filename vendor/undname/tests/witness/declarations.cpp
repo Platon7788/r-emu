@@ -50,3 +50,20 @@ struct C29 { virtual void h29(); };
 struct D29 : B29, C29 { void h29() override; };
 void D29::h29() {} // public: virtual void __cdecl D29::h29(void) // [thunk]:public: virtual void __cdecl D29::h29`adjustor{8}' (void)
 D29* make29() { return new D29; }
+// Task R28 (VectRE): a static data member's trailing cv is its pointee's
+// too, the pointer's own being its letter (P/Q/R/S). dbghelp prints
+// `* const` for m30 (VectRE's `?m_pLastAttrName@FL2XMLNode@@0PB_WB` is
+// its x86 twin), `* volatile` for v30 and `& const` for r30.
+class C30 {
+  static const wchar_t* m30;
+  static const wchar_t* const c30;
+  static volatile int* v30;
+  static const int& r30;
+  static const int C30::* const mp30;
+  int x30;
+};
+const wchar_t* C30::m30 = 0; // private: static wchar_t const * C30::m30
+const wchar_t* const C30::c30 = 0; // private: static wchar_t const * const C30::c30
+volatile int* C30::v30 = 0; // private: static int volatile * C30::v30
+const int& C30::r30 = p15; // private: static int const & C30::r30
+const int C30::* const C30::mp30 = 0; // private: static int const C30::* const C30::mp30

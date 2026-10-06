@@ -288,6 +288,15 @@ impl Capped {
 /// refused by the crate's writer before it is written
 /// ([`DemangleError::RenderingTooLong`]); any other bound is
 /// [`DemangleError::Rejected`] with the crate's reason, which names the bound.
+///
+/// **Input after the end of the name** (task R28): a mangled name can be
+/// complete before its input ends (`?f@@YAXXZ_SEH`, `…@Z_1`). The answer is
+/// the text of the name alone, as LLVM's demangler gives it, so `…@Z` and
+/// `…@Z_SEH` answer the same text here. dbghelp's `UnDecorateSymbolName`
+/// refuses such an input (it answers it unchanged; 10.0.28000 and
+/// 10.0.26100, measured 2026-10-03). [`msvc_structured`] says what was left
+/// over (`MsvcStructured::unconsumed`), so a caller can show it or fall back
+/// to the raw name.
 pub fn msvc(name: &str) -> Result<String, DemangleError> {
     on_own_stack(Flavor::Msvc, name, MAX_MSVC_MANGLED_LENGTH, msvc_here)
 }
@@ -336,7 +345,10 @@ const _: () = assert!(undname::Limits::DEFAULT.max_output == MAX_DEMANGLED_LEN);
 /// [`msvc_signature`] for the types.
 ///
 /// The text is byte for byte what [`msvc`] answers, and the errors are
-/// [`msvc`]'s. The structure comes from the same parse, under the same
+/// [`msvc`]'s. Input after the end of the mangled name, which the text does
+/// not show, is
+/// [`MsvcStructured::unconsumed`](msvc_signature::MsvcStructured::unconsumed)
+/// (empty when the name was read to its end; see [`msvc`]). The structure comes from the same parse, under the same
 /// bounds: every node of it is a step of the demangler's own work budget
 /// and output-stack limit. A name that demangles but whose structure the
 /// tree does not model answers its text with a
@@ -382,19 +394,22 @@ fn msvc_structured_here(name: &str) -> Result<msvc_signature::MsvcStructured, De
     use msvc_signature::{MsvcStructured, StructureRefusal, SymbolKind};
     if name.starts_with('.') {
         // A type descriptor names a type, not a symbol; its text is read
-        // with the descriptor flag, as `msvc` reads it.
+        // with the descriptor flag, as `msvc` reads it. Nothing is left
+        // over: the grammar refuses a descriptor with input after its type,
+        // as LLVM's does.
         return msvc_here(name).map(|text| MsvcStructured {
             name: text,
             structure: Err(StructureRefusal::NotAFunctionOrVariable {
                 kind: SymbolKind::TypeDescriptor,
             }),
+            unconsumed: String::new(),
         });
     }
     let (answer, _) =
         undname::demangle_with_ast(name, undname::Flags::empty(), &msvc_limits(), |_, parse| {
-            msvc_signature::build(parse)
+            (msvc_signature::build(parse), parse.unconsumed().to_string())
         });
-    let (text, structure) = answer.map_err(|error| msvc_refusal(name, error))?;
+    let (text, (structure, unconsumed)) = answer.map_err(|error| msvc_refusal(name, error))?;
     let structure = structure.and_then(|symbol| {
         if msvc_signature::renders_to(&symbol, &text) {
             Ok(symbol)
@@ -406,6 +421,7 @@ fn msvc_structured_here(name: &str) -> Result<msvc_signature::MsvcStructured, De
     Ok(MsvcStructured {
         name: text,
         structure,
+        unconsumed,
     })
 }
 

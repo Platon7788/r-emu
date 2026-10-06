@@ -173,7 +173,11 @@ differently, with its reason.
   anonymous namespace with its key, a local scope with its symbol, or the
   remembered rendering of a back-referenced template name with the name it
   was rendered from), and the parse says what it read and dropped
-  (`ast::Dropped`: an `auto` template argument's type). A walk over the view
+  (`ast::Dropped`: an `auto` template argument's type) and what it left
+  unread (`ast::Parse::unconsumed`, task R28: the input after the end of
+  the name, `_SEH` in `?f@@YAXXZ_SEH`, whose rendering is the name's, as
+  LLVM's `microsoftDemangle` renders it and reports `NMangled`; dbghelp
+  refuses such an input). A walk over the view
   is charged to the call's own work budget and output-stack limit
   (`ast::Parse::enter`). The kinds it shows are public: `CallingConv`,
   `PrimitiveKind`, `TagKind`, `IntrinsicFunctionKind`, `StorageClass`,
@@ -267,14 +271,16 @@ measured no slower, and the crate is `#![forbid(unsafe_code)]`.
   name checked against dbghelp.
 - `tests/mutation_survivors.rs`: a test for each mutant that survived on a
   path real names reach and is observable (`mutants.recorded`).
-- `tests/compiler_witness.rs`: 31 declarations compiled by cl.exe
+- `tests/compiler_witness.rs`: 36 declarations compiled by cl.exe
   (`tests/witness/declarations.cpp`, regenerated off-line by `cargo xtask
   demangle-witness` into `tests/witness/cl.tsv`); the crate must render each
-  as it was declared. Meaning is judged here, not against dbghelp. The last
-  ten (task DEMANGLE-SIG) are function signatures and an adjustor thunk,
-  whose structure rdex's `tests/demangle_structure.rs` also holds.
+  as it was declared. Meaning is judged here, not against dbghelp. Ten (task
+  DEMANGLE-SIG) are function signatures and an adjustor thunk, whose
+  structure rdex's `tests/demangle_structure.rs` also holds; the last five
+  (task R28) are static data members whose trailing cv is the pointee's.
 - `tests/ast_view.rs` (task DEMANGLE-SIG): the view of a parse, its name
-  origins, what it drops, and a walk held to the call's budget.
+  origins, what it drops, what it left unread (task R28), and a walk held
+  to the call's budget.
 - `tests/dbghelp_style.rs`: every rule of the default style, with dbghelp's
   text. `src/tests.rs`, `tests/llvm.rs`, `tests/llvm_flags.rs`,
   `tests/dbghelp_fixes.rs`, `tests/unreached_paths.rs`, `tests/budgets.rs`,
