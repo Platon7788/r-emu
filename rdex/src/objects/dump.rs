@@ -453,8 +453,10 @@ pub(super) fn set_records(
     set: &crate::minidump_modules::ModuleSet,
 ) -> Vec<(String, u64, u64)> {
     use crate::minidump_modules::ModuleProvenance;
-    let mut taken = vec![false; set.modules.len()];
-    let mut records = Vec::with_capacity(set.modules.len());
+    // Sized by the set already built, not by a count the dump declares; grown
+    // by iteration all the same, as the reservation guard asks of rdex/src.
+    let mut taken: Vec<bool> = set.modules.iter().map(|_| false).collect();
+    let mut records = Vec::new();
     for (path, base, size) in listed {
         let at = set.modules.partition_point(|m| m.base < *base);
         let found = set.modules[at..]
