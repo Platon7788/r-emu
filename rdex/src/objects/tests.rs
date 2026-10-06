@@ -3326,9 +3326,14 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
         b[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
         b
     }
+    enum StretchMode {
+        Absent,
+        Held,
+        Unknown,
+    }
     struct Mem {
         bytes: Vec<u8>,
-        absent: bool,
+        mode: StretchMode,
     }
     impl MemoryTrait for Mem {
         fn find_region(&self, _: u64) -> Option<MemoryRegionRef<'_>> {
@@ -3365,7 +3370,7 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
             // Absent: the bytes read, so only `Stretch::Absent` can count
             // them. Held: a read fails, so only the held arm keeps them out
             // of the absent total. The fallback counts a failed read.
-            if self.absent {
+            if matches!(self.mode, StretchMode::Absent) {
                 buf.fill(0);
                 return Ok(());
             }
@@ -3376,9 +3381,12 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
             })
         }
         fn stretch_at(&self, addr: u64) -> Stretch {
+            if matches!(self.mode, StretchMode::Unknown) {
+                return Stretch::Unknown;
+            }
             if (BASE + 0x1000..BASE + 0x3000).contains(&addr) {
                 let end = (addr & !0xfff) + 0x1000;
-                return if self.absent {
+                return if matches!(self.mode, StretchMode::Absent) {
                     Stretch::Absent { end }
                 } else {
                     Stretch::Held { end }
@@ -3389,7 +3397,7 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
     }
     let absent = Mem {
         bytes: headers(),
-        absent: true,
+        mode: StretchMode::Absent,
     };
     assert_eq!(
         super::dump::unread_scanned(&absent, BASE, &[".text".into()]),
@@ -3397,11 +3405,22 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
     );
     let held = Mem {
         bytes: headers(),
-        absent: false,
+        mode: StretchMode::Held,
     };
     assert!(
         super::dump::unread_scanned(&held, BASE, &[".text".into()]).is_empty(),
         "a held stretch is mapped"
+    );
+    // The fallback arm, `Stretch::Unknown`: a failed read of each page is
+    // `0x1000` bytes. The page arithmetic (`/`, `+`, `-`, `+=`) is what
+    // makes that total.
+    let unknown = Mem {
+        bytes: headers(),
+        mode: StretchMode::Unknown,
+    };
+    assert_eq!(
+        super::dump::unread_scanned(&unknown, BASE, &[".text".into()]),
+        ["`.text` (0x2000 of 0x2000 bytes)".to_string()]
     );
     let mut short = headers();
     short.truncate(8);
@@ -3409,14 +3428,14 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
     short[1] = b'Z';
     let short_pe = Mem {
         bytes: short,
-        absent: true,
+        mode: StretchMode::Absent,
     };
     assert!(super::dump::unread_scanned(&short_pe, BASE, &[".text".into()]).is_empty());
     let mut bad = headers();
     bad[0x80] = b'X';
     let bad_sig = Mem {
         bytes: bad,
-        absent: true,
+        mode: StretchMode::Absent,
     };
     assert!(super::dump::unread_scanned(&bad_sig, BASE, &[".text".into()]).is_empty());
 }
