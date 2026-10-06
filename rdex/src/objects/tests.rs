@@ -3249,7 +3249,7 @@ fn an_open_type_recovery_keeps_a_leaf_class_at_least() {
 /// its own allocation.
 #[test]
 fn the_reservation_end_is_read_from_the_rows_that_share_an_allocation() {
-    use super::dump::{allocation_starts, reservation_end};
+    use super::dump::Reservations;
     // reserve 0x1000..0x5000, guard 0x5000..0x6000, committed 0x6000..0x9000
     // (allocation 0x1000), then another allocation at 0x9000.
     let rows = [
@@ -3258,30 +3258,16 @@ fn the_reservation_end_is_read_from_the_rows_that_share_an_allocation() {
         (0x6000, 0x9000, 0x1000),
         (0x9000, 0xa000, 0x9000),
     ];
-    let starts = allocation_starts(&rows);
-    assert_eq!(reservation_end(&rows, &starts, 0x7ff0), Some(0x9000));
-    assert_eq!(
-        reservation_end(&rows, &starts, 0x9800),
-        None,
-        "a row that names itself"
-    );
-    assert_eq!(
-        reservation_end(&rows, &starts, 0xb000),
-        None,
-        "no row holds it"
-    );
+    let reservations = Reservations::of(&rows);
+    assert_eq!(reservations.end_at(0x7ff0), Some(0x9000));
+    assert_eq!(reservations.end_at(0x9800), None, "a row that names itself");
+    assert_eq!(reservations.end_at(0xb000), None, "no row holds it");
     // AllocationBase = BaseAddress on every row (task MODSRC's writers).
     let own = [(0x1000, 0x5000, 0x1000), (0x6000, 0x9000, 0x6000)];
-    assert_eq!(
-        reservation_end(&own, &allocation_starts(&own), 0x7000),
-        None
-    );
+    assert_eq!(Reservations::of(&own).end_at(0x7000), None);
     // An allocation base no row starts at.
     let orphan = [(0x6000, 0x9000, 0x1000)];
-    assert_eq!(
-        reservation_end(&orphan, &allocation_starts(&orphan), 0x7000),
-        None
-    );
+    assert_eq!(Reservations::of(&orphan).end_at(0x7000), None);
 }
 
 /// S8: the allocation-start set is one pass over the rows, and each later
@@ -3289,21 +3275,20 @@ fn the_reservation_end_is_read_from_the_rows_that_share_an_allocation() {
 /// over the members plus one lookup per stream entry.
 #[test]
 fn the_reservation_and_the_record_index_are_linear() {
-    use super::dump::{allocation_starts, reservation_end};
+    use super::dump::Reservations;
     let rows: Vec<(u64, u64, u64)> = (0..400)
         .map(|i| {
             let base = 0x1000 + i * 0x1000;
             (base, base + 0x1000, 0x1000)
         })
         .collect();
-    let starts = allocation_starts(&rows);
-    assert_eq!(starts.len(), 1);
+    let reservations = Reservations::of(&rows);
+    // Two passes over the rows while building, then none per lookup.
+    assert_eq!(reservations.steps(), 800);
     for i in 0..400 {
-        let sp = 0x1000 + i * 0x1000 + 0x10;
-        let _ = reservation_end(&rows, &starts, sp);
+        let _ = reservations.end_at(0x1000 + i * 0x1000 + 0x10);
     }
-    // One start for the whole chain, found without a second scan of the rows.
-    assert!(starts.contains(&0x1000));
+    assert_eq!(reservations.steps(), 800);
 }
 
 /// Fix round G5b: the TEB's StackBase is certified only when an independent

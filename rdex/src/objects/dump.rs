@@ -858,7 +858,7 @@ fn thread_roots(
     // stack descriptor (the presented world's). The scan reads up to the
     // highest base any source gives — more words can only add frames.
     let allocations = stack_allocations(loader);
-    let starts = allocations.as_deref().map(allocation_starts);
+    let reservations = allocations.as_deref().map(Reservations::of);
     let descriptors = stack_descriptors(loader);
     let mut stack_bases: BTreeMap<String, u64> = BTreeMap::new();
     if !twice.is_empty() {
@@ -919,8 +919,8 @@ fn thread_roots(
                 Some(Ok(of_width)) => Some(of_width.context.rsp()),
                 _ => None,
             };
-            let reservation = match (allocations.as_deref(), starts.as_ref(), sp) {
-                (Some(rows), Some(starts), Some(sp)) => reservation_end(rows, starts, sp),
+            let reservation = match (reservations.as_ref(), sp) {
+                (Some(reservations), Some(sp)) => reservations.end_at(sp),
                 _ => None,
             };
             let descriptor = (width == presented)
@@ -1004,34 +1004,85 @@ fn stack_descriptors(loader: &MinidumpLoader<'_>) -> BTreeMap<u32, u64> {
         .collect()
 }
 
-/// The end of the stack reservation holding `sp`: the top of the contiguous
-/// rows sharing the allocation base of the row that holds `sp`. `None` when
-/// no row holds it, or when the allocation witness is not trusted — the row
-/// that holds `sp` names itself as its allocation (some writers record
-/// `AllocationBase = BaseAddress`, task MODSRC), or no row starts at the
-/// allocation base it names.
-pub(super) fn allocation_starts(rows: &[(u64, u64, u64)]) -> std::collections::HashSet<u64> {
-    rows.iter().filter(|row| row.0 == row.2).map(|row| row.0).collect()
+/// One pass over resolved memory-info rows: which allocations have a row
+/// that starts at the allocation base, and how far each row's contiguous
+/// chain of that allocation reaches. A later lookup is a binary search.
+#[derive(Clone, Debug)]
+pub(super) struct Reservations {
+    rows: Vec<(u64, u64, u64)>,
+    /// Top of the contiguous chain that starts at this row, by row index.
+    chain_top: Vec<u64>,
+    /// Rows examined while this value was built. Lookups do not add to it.
+    #[cfg(test)]
+    steps: u64,
 }
 
-pub(super) fn reservation_end(
-    rows: &[(u64, u64, u64)],
-    starts: &std::collections::HashSet<u64>,
-    sp: u64,
-) -> Option<u64> {
-    let k = rows.partition_point(|r| r.0 <= sp).checked_sub(1)?;
-    let (base, end, allocation) = rows[k];
-    if sp >= end || allocation >= base || !starts.contains(&allocation) {
-        return None;
-    }
-    let mut top = end;
-    for r in &rows[k + 1..] {
-        if r.0 != top || r.2 != allocation {
-            break;
+impl Reservations {
+    pub(super) fn of(rows: &[(u64, u64, u64)]) -> Self {
+        #[cfg(test)]
+        let mut steps = 0u64;
+        let starts: std::collections::HashSet<u64> = rows
+            .iter()
+            .filter(|row| {
+                #[cfg(test)]
+                {
+                    steps += 1;
+                }
+                row.0 == row.2
+            })
+            .map(|row| row.0)
+            .collect();
+        let mut chain_top = vec![0u64; rows.len()];
+        for index in (0..rows.len()).rev() {
+            #[cfg(test)]
+            {
+                steps += 1;
+            }
+            let (_base, end, allocation) = rows[index];
+            let continued = rows.get(index + 1).is_some_and(|next| {
+                next.0 == end && next.2 == allocation && starts.contains(&allocation)
+            });
+            chain_top[index] = if continued { chain_top[index + 1] } else { end };
         }
-        top = r.1;
+        Self {
+            rows: rows.to_vec(),
+            chain_top,
+            #[cfg(test)]
+            steps,
+        }
     }
-    Some(top)
+
+    #[cfg(test)]
+    pub(super) fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// The end of the reservation holding `sp`. `None` when no row holds it,
+    /// the row names itself as its allocation, or no row starts at that
+    /// allocation.
+    pub(super) fn end_at(&self, sp: u64) -> Option<u64> {
+        let k = self
+            .rows
+            .partition_point(|row| row.0 <= sp)
+            .checked_sub(1)?;
+        let (base, end, allocation) = self.rows[k];
+        if sp >= end || allocation >= base || allocation == base {
+            return None;
+        }
+        // The chain top is only meaningful when some row starts at the
+        // allocation. A chain whose first row is this one and names another
+        // base was not trusted: `of` left its top at its own end, and the
+        // start check is the row at `allocation`.
+        let starts_at = self.rows.partition_point(|row| row.0 < allocation);
+        let trusted = self
+            .rows
+            .get(starts_at)
+            .is_some_and(|row| row.0 == allocation && row.2 == allocation);
+        if !trusted {
+            return None;
+        }
+        Some(self.chain_top[k])
+    }
 }
 
 /// What the sources say of one thread world's `StackBase` (task K2 fix
@@ -1114,20 +1165,20 @@ fn stack_allocations(loader: &MinidumpLoader<'_>) -> Option<Vec<(u64, u64, u64)>
     if infos.iter().take(max + 1).count() > max {
         return None;
     }
-    let mut rows: Vec<(u64, u64, u64)> = infos
+    let raw: Vec<crate::minidump_modules::InfoRowPass> = infos
         .iter()
         .filter(|info| info.raw.state != MEM_FREE)
-        .map(|info| {
-            let base = info.raw.base_address;
-            (
-                base,
-                base.saturating_add(info.raw.region_size),
-                info.raw.allocation_base,
-            )
+        .map(|info| crate::minidump_modules::InfoRowPass {
+            base: info.raw.base_address,
+            allocation_base: info.raw.allocation_base,
+            size: info.raw.region_size,
+            state: info.raw.state,
+            protection: info.raw.protection,
+            kind: info.raw._type,
+            allocation_protection: info.raw.allocation_protection,
         })
         .collect();
-    rows.sort_unstable();
-    Some(rows)
+    Some(crate::minidump_modules::resolved_row_spans(raw))
 }
 
 /// The thread IDs `listed` (the dump's thread list, `(id, TEB)`) names more

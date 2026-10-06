@@ -2645,6 +2645,7 @@ pub use module_set::{
     HeaderLayout, HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource,
     ModuleProvenance, ModuleSet, SetModule, TypedRun,
 };
+pub(crate) use module_set::{InfoRowPass, resolved_row_spans};
 
 #[cfg(test)]
 mod outcome_tests;

@@ -2429,6 +2429,39 @@ fn disagreeing_names(
 /// and it is clipped to that base. Both are named once per dump (`PE0234`,
 /// which the strict hidden-module door refuses), the clipped spans by address.
 /// Identical repeats are folded without a word.
+/// One memory-info row as `stack_allocations` reads it, before [`resolve_rows`].
+#[derive(Clone, Copy)]
+pub(crate) struct InfoRowPass {
+    pub base: u64,
+    pub allocation_base: u64,
+    pub size: u64,
+    pub state: u32,
+    pub protection: u32,
+    pub kind: u32,
+    pub allocation_protection: u32,
+}
+
+/// `(base, end, allocation)` after [`resolve_rows`]. A row whose end overflows
+/// is left out. The refusal for disagreeing rows stays with the module set.
+pub(crate) fn resolved_row_spans(raw: Vec<InfoRowPass>) -> Vec<(u64, u64, u64)> {
+    let rows = raw
+        .into_iter()
+        .map(|row| InfoRow {
+            base: row.base,
+            allocation_base: row.allocation_base,
+            size: row.size,
+            state: row.state,
+            protection: row.protection,
+            kind: row.kind,
+            allocation_protection: row.allocation_protection,
+        })
+        .collect();
+    let (rows, _) = resolve_rows(rows);
+    rows.into_iter()
+        .filter_map(|row| Some((row.base, row.end()?, row.allocation_base)))
+        .collect()
+}
+
 pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>) {
     let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut out: Vec<InfoRow> = Vec::new();
