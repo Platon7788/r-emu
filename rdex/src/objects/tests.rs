@@ -2721,6 +2721,7 @@ fn live_rests_on_a_complete_certificate() {
         LifecycleReason::WorldNotRead,
         LifecycleReason::ThreadMissing,
         LifecycleReason::DuplicateThread,
+        LifecycleReason::ModuleSetIncomplete,
     ] {
         let reasons = [(None, reason)];
         let input = CensusInput::new(&regions, &walked, &prepared, &t, &l.code)
@@ -3526,6 +3527,56 @@ fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
         ]
     );
     assert_eq!(selected.unread, [(0x1000_0000, 0x1000_1000)]);
+}
+
+/// S7: a module set with a source it did not consult is incomplete. The
+/// census then keeps types open and cannot say Live on a complete basis.
+#[test]
+fn an_unconsulted_module_source_opens_types_and_fails_the_certificate() {
+    use crate::diagnostics::{MODULE_SET_LOADER_LISTS_UNREADABLE, Refusal};
+    use crate::minidump_modules::ModuleSet;
+    let mut set = ModuleSet::default();
+    assert!(!super::dump::module_set_incomplete(&set));
+    set.diagnostics.push(Refusal::degraded(
+        "PEB.Ldr",
+        "not read",
+        MODULE_SET_LOADER_LISTS_UNREADABLE,
+    ));
+    assert!(super::dump::module_set_incomplete(&set));
+    let l = lifecycle();
+    let other_code = 0x50_0000u64;
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let bytes = stack(&[0x1234]);
+    let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+    let mut prepared = l.prepared.clone();
+    prepared
+        .spans
+        .push(ImageSpan::new(other_code, other_code + 0x1000, true, false));
+    let t = [ThreadRoots::new(4, 8, (s, s + 8))
+        .with_context(s, vec![0; 16])
+        .with_ip(other_code + 0x10)];
+    let open = [TypesReason::CodeUnread];
+    let reasons = [(None, LifecycleReason::ModuleSetIncomplete)];
+    let census = super::census(
+        &CensusInput::new(&regions, &walked, &prepared, &t, &l.code)
+            .with_types_open(&open)
+            .with_world_reasons(&reasons),
+    );
+    assert!(
+        !census.types_open.is_empty(),
+        "types stay open: {:?}",
+        census.types_open
+    );
+    assert!(census.objects.iter().all(|o| !matches!(
+        o.lifecycle,
+        Some(Lifecycle {
+            state: LifecycleState::Live,
+            basis: LifecycleBasis::Complete
+        })
+    )));
 }
 
 /// S6: an undecided header is not a class source, and provenance outranks

@@ -2049,6 +2049,10 @@ pub enum LifecycleReason {
     /// The thread is inside a function that stores one of the object's
     /// heads: it is not judged mid-function (fix round G4, I-2).
     Running,
+    /// The module set is not complete: a source was not consulted, a header
+    /// is undecided (`PE0226`, `PE0230`), or the census fell back to the
+    /// module list alone. Every world's certificate stays incomplete.
+    ModuleSetIncomplete,
 }
 
 /// The name the code below uses for the reasons a thread's frames give.
@@ -2085,6 +2089,7 @@ impl LifecycleReason {
             Self::NoSeed => "no_seed",
             Self::Disagree => "disagree",
             Self::Running => "running",
+            Self::ModuleSetIncomplete => "module_set_incomplete",
         }
     }
 
@@ -2142,6 +2147,9 @@ impl LifecycleReason {
             Self::Disagree => "frames or threads disagree",
             Self::Running => {
                 "the thread is inside a function that stores one of its vptrs, which is not judged mid-function"
+            }
+            Self::ModuleSetIncomplete => {
+                "the module set is not complete, so a class the census did not read may still be live"
             }
         }
     }

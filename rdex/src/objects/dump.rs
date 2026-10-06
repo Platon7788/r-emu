@@ -200,10 +200,14 @@ fn run(
         .collect();
     let ThreadWorlds {
         threads,
-        reasons: world_reasons,
+        reasons: mut world_reasons,
         stack_bases,
     } = thread_roots(loader, &widths, &mut refusals);
     let mut types_open = analysed.types_open.clone();
+    if analysed.module_set_incomplete {
+        world_reasons.push((None, super::LifecycleReason::ModuleSetIncomplete));
+        types_open.push(TypesReason::CodeUnread);
+    }
     if imports_head {
         types_open.push(TypesReason::ImportsHead);
     }
@@ -251,6 +255,8 @@ struct Analysed {
     modules: Vec<ModuleTypes>,
     /// Why the type recovery is not proven complete (fix round G5b).
     types_open: Vec<TypesReason>,
+    /// The module set was incomplete or the census fell back to the list.
+    module_set_incomplete: bool,
     /// `[base, base + SizeOfImage)` of every module the ceilings cut, so the
     /// census treats their code as never read.
     not_analysed: Vec<(u64, u64)>,
@@ -451,6 +457,7 @@ fn census_modules(
                     })
                     .collect(),
                 unread: Vec::new(),
+                incomplete: true,
             });
         }
     };
@@ -475,6 +482,8 @@ pub(super) struct Member {
 pub(super) struct Selected {
     pub records: Vec<Member>,
     pub unread: Vec<(u64, u64)>,
+    /// The set is not a complete account of the process's images.
+    pub incomplete: bool,
 }
 
 /// Listed, then a loader entry, then a mapped image, then a header an
@@ -546,7 +555,25 @@ pub(super) fn set_records(
             None => unread.push((module.base, module.base.saturating_add(module.size.max(1)))),
         }
     }
-    Selected { records, unread }
+    Selected {
+        records,
+        unread,
+        incomplete: module_set_incomplete(set),
+    }
+}
+
+/// Incomplete for the certificate: the set says so, a header is undecided
+/// (`PE0226` or `PE0230`), or the caller took the module-list fallback.
+pub(super) fn module_set_incomplete(set: &crate::minidump_modules::ModuleSet) -> bool {
+    !set.is_complete()
+        || !set
+            .diagnostics
+            .by_code(crate::diagnostics::MODULE_SET_LAYOUT_UNDECIDED)
+            .is_empty()
+        || !set
+            .diagnostics
+            .by_code(crate::diagnostics::MODULE_SET_INSIDE_CLAIMED_RANGE)
+            .is_empty()
 }
 
 /// Each analysed module's types, and its functions when it has any class
@@ -578,10 +605,11 @@ fn module_types(
     let mut types_open = Vec::new();
     let selected = census_modules(loader, checkpoint, refusals, &mut types_open)?;
     let mut not_analysed = Vec::new();
-    if !selected.unread.is_empty() {
+    if !selected.unread.is_empty() || selected.incomplete {
         types_open.push(TypesReason::CodeUnread);
         not_analysed.extend(selected.unread);
     }
+    let module_set_incomplete = selected.incomplete;
     let mut records: Vec<Record> = Vec::new();
     let mut stride = checkpoint.stride(256);
     for member in selected.records {
@@ -740,6 +768,7 @@ fn module_types(
     Ok(Analysed {
         modules: std::mem::take(&mut *out),
         types_open,
+        module_set_incomplete,
         not_analysed,
         boundaries,
     })
