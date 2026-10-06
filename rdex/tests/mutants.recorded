@@ -572,6 +572,88 @@ reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stoppe
 survivor: rdex/src/objects/dataflow.rs:629:44: replace || with && in Walk::this_offset
 reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in Walk::this_offset`.
 
+file: rdex/src/objects/dump.rs
+measured: 2026-10-06, worktree k2int, cargo-mutants 27 over commit bacc6f9 plus the closing tests through c2855b9; output D:/w8t/k2mut/dump-s10 (262), dump-s10b (Reservations), dump-s10f (unread_scanned and section_rows, each copy built its own target on D:), dump-s10g (the unknown-stretch page arithmetic)
+counts: generated=262 caught=209 missed=39 unviable=14 timeout=0 unmeasured=0
+survivor: rdex/src/objects/dump.rs:376:63: replace + with * in evidence_of
+reason: NOT A GAP. Both products ask read_up_to for more bytes than the parser uses (the COFF magic and the two directories sit inside the smaller sum). The read already stops at the captured end, so the evidence does not change.
+survivor: rdex/src/objects/dump.rs:376:56: replace + with * in evidence_of
+reason: NOT A GAP. Same ceiling as the other product in this length: a longer request returns the same prefix the evidence test reads.
+survivor: rdex/src/objects/dump.rs:437:23: replace match guard checkpoint.was_cancelled() || crate::cancel::is_cancelled(&error) with true in census_modules
+reason: A REAL GAP. The test that should exist: module_set_under returns an error that is not a cancellation, and the census still answers from the module list with PE0194 and ModulesCut. A guard of true turns that error into Cancelled.
+survivor: rdex/src/objects/dump.rs:437:23: replace match guard checkpoint.was_cancelled() || crate::cancel::is_cancelled(&error) with false in census_modules
+reason: A REAL GAP. The test that should exist: a probe that cancels inside module_set_under is Cancelled, not the module-list fallback. The existing probe test cancels on a later stride.
+survivor: rdex/src/objects/dump.rs:437:50: replace || with && in census_modules
+reason: A REAL GAP. The test that should exist: cancellation is recognised from either the checkpoint or the error alone. && drops the case where only one of them is set.
+survivor: rdex/src/objects/dump.rs:585:9: replace || with && in module_set_incomplete
+reason: NOT A GAP. is_complete is already false when PE0226 or PE0230 is present, so the later || are not reached. The predicate does not change.
+survivor: rdex/src/objects/dump.rs:620:36: replace || with && in module_types
+reason: A REAL GAP. The test that should exist: an incomplete set whose unread list is empty still pushes CodeUnread. Every current fixture that is incomplete also has an unread member, so && matches ||.
+survivor: rdex/src/objects/dump.rs:620:8: delete ! in module_types
+reason: A REAL GAP. The test that should exist: a complete set with one unread member opens types. Deleting ! pushes CodeUnread only when the unread list is empty.
+survivor: rdex/src/objects/dump.rs:737:39: replace || with && in module_types
+reason: A REAL GAP. The test that should exist names which of the two conditions at that || can be true alone. The suite only hits them together.
+survivor: rdex/src/objects/dump.rs:762:27: replace match guard crate::cancel::is_cancelled(&error) with true in module_types
+reason: A REAL GAP. The test that should exist: a non-cancel error from the type scan is reported, not turned into Cancelled.
+survivor: rdex/src/objects/dump.rs:762:27: replace match guard crate::cancel::is_cancelled(&error) with false in module_types
+reason: A REAL GAP. The test that should exist: a cancel error from the type scan returns Cancelled. The probe test does not reach this arm.
+survivor: rdex/src/objects/dump.rs:1087:23: replace == with != in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Re-run D:/w8t/k2mut/dump-s10b caught it: an SP in the middle row (0x5100) must still reach the chain top 0x9000.
+survivor: rdex/src/objects/dump.rs:1098:44: replace + with * in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Same re-run: index + 1 is the next row; the product points at the wrong row and the middle of the chain stops early.
+survivor: rdex/src/objects/dump.rs:1099:24: replace == with != in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Same re-run, the continuation predicate.
+survivor: rdex/src/objects/dump.rs:1101:63: replace + with * in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Same re-run, the other index + 1.
+survivor: rdex/src/objects/dump.rs:1125:44: replace || with && in Reservations::end_at
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Re-injected by hand: a row whose allocation base sits above the row returned Some(0x7000) instead of None.
+survivor: rdex/src/objects/dump.rs:1125:22: replace || with && in Reservations::end_at
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Re-injected by hand: the address one byte past a row returned Some(0x9000) instead of None.
+survivor: rdex/src/objects/dump.rs:1182:14: replace < with <= in stack_base_verdict
+reason: NOT A GAP. The delta closure runs only after a filter that the value differs from the TEB, so d is never zero. < and <= agree on every negative delta.
+survivor: rdex/src/objects/dump.rs:1315:33: replace < with <= in unread_scanned
+reason: NOT A GAP. asked stops at MAX_PAGES_ASKED (1 << 16). A two-page section asks twice, so < and <= never diverge. D:/w8t/k2mut/dump-s10f left this mutant missed.
+survivor: rdex/src/objects/dump.rs:1316:19: replace += with *= in unread_scanned
+reason: NOT A GAP. asked starts at 0, and 0 *= 1 stays 0, so the loop bound does not move. The same re-run caught += replaced with -=, which underflows.
+survivor: rdex/src/objects/dump.rs:1318:17: delete match arm Stretch::Absent{end:stop} in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. D:/w8t/k2mut/dump-s10f caught it: a readable section whose stretch is Absent must still report 0x2000 absent bytes.
+survivor: rdex/src/objects/dump.rs:1323:17: delete match arm Stretch::Held{end:stop} | Stretch::Zero{end:stop} in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run: a held stretch whose read fails must not be counted absent.
+survivor: rdex/src/objects/dump.rs:1319:46: replace + with - in unread_scanned
+reason: NOT A GAP. The stretch end is a whole page past at, so clamp's lower bound at+1 and at-1 do not move it. D:/w8t/k2mut/dump-s10f left it missed.
+survivor: rdex/src/objects/dump.rs:1319:46: replace + with * in unread_scanned
+reason: NOT A GAP. Same clamp: at*1 equals at, still below the stretch end, so the stop does not change.
+survivor: rdex/src/objects/dump.rs:1324:35: replace + with - in unread_scanned
+reason: NOT A GAP. The held arm uses the same clamp as the absent arm. The page-past-at end makes at+1 and at-1 agree.
+survivor: rdex/src/objects/dump.rs:1324:35: replace + with * in unread_scanned
+reason: NOT A GAP. Same held-arm clamp. at*1 does not change a stop that is already a page ahead.
+survivor: rdex/src/objects/dump.rs:1327:49: replace + with - in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. D:/w8t/k2mut/dump-s10g caught it: an unknown stretch over two failed pages must total 0x2000, and (at/PAGE)-1 does not.
+survivor: rdex/src/objects/dump.rs:1327:49: replace + with * in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. (at/PAGE)*1 is not the next page.
+survivor: rdex/src/objects/dump.rs:1327:41: replace / with % in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. A page-aligned address modulo the page size is 0, so the next boundary collapses.
+survivor: rdex/src/objects/dump.rs:1327:41: replace / with * in unread_scanned
+reason: NOT A GAP. For these two page-aligned addresses at/PAGE*1 then +1, times the page, still lands on the next page boundary the test accepts. D:/w8t/k2mut/dump-s10g left this one missed; the other seven page-arithmetic mutants were caught.
+survivor: rdex/src/objects/dump.rs:1329:32: replace += with -= in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. Subtracting the page from the absent total is not 0x2000.
+survivor: rdex/src/objects/dump.rs:1329:32: replace += with *= in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. The second page multiplies a non-zero total.
+survivor: rdex/src/objects/dump.rs:1329:44: replace - with + in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. page_end + at is not the page length.
+survivor: rdex/src/objects/dump.rs:1329:44: replace - with / in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. page_end / at is not 0x1000.
+survivor: rdex/src/objects/dump.rs:1351:43: replace || with && in section_rows
+reason: NOT A GAP. On a header of 0x200 bytes that starts with MZ, len < 0x40 is false and the Z check is false, so || and && both fall through. D:/w8t/k2mut/dump-s10f left it missed.
+survivor: rdex/src/objects/dump.rs:1351:25: replace || with && in section_rows
+reason: NOT A GAP. Same header. The length test is false, so the first || becoming && does not take the early return either.
+survivor: rdex/src/objects/dump.rs:1351:18: replace < with > in section_rows
+reason: NOT A GAP. The DOS prefix the tests build is longer than 0x40, so both < and > are false and the MZ check decides. A buffer whose length is strictly between 0 and 0x40 and that still holds a section table does not fit.
+survivor: rdex/src/objects/dump.rs:1358:24: replace || with && in section_rows
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. D:/w8t/k2mut/dump-s10f caught it: a full-length header whose signature is not PE must name no section.
+survivor: rdex/src/objects/dump.rs:1358:17: replace < with > in section_rows
+reason: NOT A GAP. read_up_to asks for exactly 0x18 bytes, so a present PE header has length 0x18. Both < and > are false. D:/w8t/k2mut/dump-s10f left it missed.
+
 file: rdex/src/wow64_context.rs
 measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 30 mutants: caught 22, missed 0, unviable 5, link-void 3, timeout 0
 counts: generated=30 caught=25 missed=0 unviable=5 timeout=0 unmeasured=0
