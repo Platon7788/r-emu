@@ -170,3 +170,200 @@ survivor: rdex/src/pe_exports.rs:450:25: replace match guard symbol.is_empty() w
 reason: CLOSED 2026-09-19. A REAL GAP: a forwarder `OTHER.dll.` names no symbol after its `.`, and with the guard gone it is read as a by-name forward to `""`. No fixture had one. `pe_exports_test::a_forwarder_naming_no_symbol_is_refused` builds it and asserts the refusal `which names no symbol after the` `.`; the second run caught this mutant with it.
 survivor: rdex/src/pe_exports.rs:490:32: replace < with <= in walk_exports
 reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check: `name < previous` notes PE1008 when a name sorts below the one before it; with `<=` two equal adjacent names — two slots exported under one name — are called unsorted too, and no fixture had a duplicate. `LdrpNameToOrdinal`'s binary search finds either of two equal names, so the table is sorted for the loader's purpose. `pe_exports_test::equal_adjacent_names_are_not_an_unsorted_table` builds `Alpha, Alpha, Beta` and asserts three exports and no note; re-injected by hand, red.
+
+# ---------------------------------------------------------------------------
+# Task K2 mutation sweep (2026-10-06/07, worktree wk2): the object census
+# (rdex/src/objects/{mod,prepare,dataflow}.rs) and rdex/src/wow64_context.rs.
+# objects/dump.rs is left for after task MODSRC's module_set() is wired in.
+#
+# WHAT WAS MEASURED, AND WITH WHAT
+#
+#   cargo mutants -p rdex --timeout 300 --build-timeout 1200
+#                 -f <file> ... --output D:/w8t/k2mut/run<X>
+#                 -C --lib [-C --test=wow64_host_oracle] --cargo-test-arg=--no-fail-fast
+#
+# cargo-mutants 27.1.0, every variable of xtask's ORACLE_STRICT_ENV set.
+#
+# - Run A (the four files' first, objects only, -j 3, 5 h) and run B
+#   (wow64_context.rs with wow64_host_oracle) measured the suite as it was
+#   (the "before" line of each block).
+# - Closing tests then went in (commit 5e18b1e3); a few lines of code that
+#   could not change an answer were deleted there (each is named in that
+#   commit's message).
+# - Runs C, D, E and F re-measured, over the new sources, every survivor,
+#   timeout and void (selected by description), and the mutants of code the
+#   sweep added or renamed.
+# - Link-failure voids (LNK1104: the previous mutant's test binary still
+#   locked) were still left after the serial runs. Those 70 were measured by
+#   hand: the mutation applied in the worktree, rdex's lib tests (and the
+#   WOW64 oracle) run, the file restored (D:/w8t/k2mut/handrun.py).
+#
+# The counts below are the FINAL verdicts over the sources as committed. Every
+# survivor still listed is OPEN: closing them was cut short in this round
+# when the work on their tests or on their analysis was stopped twice, and the
+# coordinator's ruling was to record them open, never as equivalent without
+# the argument. Each says which mutation survives; none is claimed harmless.
+
+file: rdex/src/objects/mod.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 651 mutants: caught 391, missed 127, unviable 83, link-void 43, timeout 7
+counts: generated=660 caught=542 missed=22 unviable=84 timeout=12 unmeasured=0
+survivor: rdex/src/objects/mod.rs:2946:55: replace && with || in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:2486:23: replace += with *= in Analysis<'_>::identify
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace += with *= in Analysis<'_>::identify`.
+survivor: rdex/src/objects/mod.rs:3972:35: replace - with + in free_slots
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace - with + in free_slots`.
+survivor: rdex/src/objects/mod.rs:3066:37: replace - with / in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace - with / in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:2784:76: replace < with <= in Analysis<'_>::stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Analysis<'_>::stack`.
+survivor: rdex/src/objects/mod.rs:2788:58: replace < with <= in Analysis<'_>::stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Analysis<'_>::stack`.
+survivor: rdex/src/objects/mod.rs:2444:55: replace < with <= in Analysis<'_>::unnamed_uncached
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Analysis<'_>::unnamed_uncached`.
+survivor: rdex/src/objects/mod.rs:3538:81: replace < with <= in SpanSet::of_ranges
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in SpanSet::of_ranges`.
+survivor: rdex/src/objects/mod.rs:3935:16: replace < with <= in array_element_size
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in array_element_size`.
+survivor: rdex/src/objects/mod.rs:3340:40: replace < with <= in judge_stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in judge_stack`.
+survivor: rdex/src/objects/mod.rs:3384:28: replace < with <= in judge_stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in judge_stack`.
+survivor: rdex/src/objects/mod.rs:3393:28: replace < with <= in judge_stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in judge_stack`.
+survivor: rdex/src/objects/mod.rs:2788:58: replace < with == in Analysis<'_>::stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with == in Analysis<'_>::stack`.
+survivor: rdex/src/objects/mod.rs:2444:55: replace < with == in Analysis<'_>::unnamed_uncached
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with == in Analysis<'_>::unnamed_uncached`.
+survivor: rdex/src/objects/mod.rs:3935:16: replace < with == in array_element_size
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with == in array_element_size`.
+survivor: rdex/src/objects/mod.rs:2493:52: replace <= with > in Analysis<'_>::identify
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace <= with > in Analysis<'_>::identify`.
+survivor: rdex/src/objects/mod.rs:2566:9: replace Analysis<'_>::running_heads -> Option<Rc<[u64]>> with None
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace Analysis<'_>::running_heads -> Option<Rc<[u64]>> with None`.
+survivor: rdex/src/objects/mod.rs:3551:9: replace SpanSet::is_empty -> bool with false
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace SpanSet::is_empty -> bool with false`.
+survivor: rdex/src/objects/mod.rs:2549:32: replace match guard heads.is_empty() with false in Analysis<'_>::frame
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard heads.is_empty() with false in Analysis<'_>::frame`.
+survivor: rdex/src/objects/mod.rs:3636:37: replace match guard w == width with true in StackPlaces::at
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard w == width with true in StackPlaces::at`.
+survivor: rdex/src/objects/mod.rs:3010:25: replace || with && in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:3010:41: replace || with && in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in LifeAnalysis::new_under`.
+
+file: rdex/src/objects/prepare.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 442 mutants: caught 253, missed 142, unviable 16, link-void 25, timeout 6
+counts: generated=434 caught=378 missed=33 unviable=17 timeout=6 unmeasured=0
+survivor: rdex/src/objects/prepare.rs:1447:84: replace & with ^ in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace & with ^ in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1447:84: replace & with | in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace & with | in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1406:33: replace && with || in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1449:47: replace && with || in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in find_stores`.
+survivor: rdex/src/objects/prepare.rs:274:15: replace *= with += in sorted_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace *= with += in sorted_under`.
+survivor: rdex/src/objects/prepare.rs:1392:52: replace + with * in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace + with * in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1472:65: replace + with - in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace + with - in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1399:21: replace += with *= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace += with *= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:530:40: replace < with <= in CodeSpans<'a>::index_of
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in CodeSpans<'a>::index_of`.
+survivor: rdex/src/objects/prepare.rs:1406:21: replace < with <= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1406:42: replace < with <= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:253:17: replace < with <= in sorted_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in sorted_under`.
+survivor: rdex/src/objects/prepare.rs:1153:28: replace < with > in call_sites
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in call_sites`.
+survivor: rdex/src/objects/prepare.rs:1472:37: replace < with > in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1009:29: replace < with > in imports_a_head
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in imports_a_head`.
+survivor: rdex/src/objects/prepare.rs:1289:18: replace < with > in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in sections`.
+survivor: rdex/src/objects/prepare.rs:1296:17: replace < with > in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in sections`.
+survivor: rdex/src/objects/prepare.rs:1393:45: replace > with == in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with == in find_stores`.
+survivor: rdex/src/objects/prepare.rs:999:39: replace > with == in imports_a_head
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with == in imports_a_head`.
+survivor: rdex/src/objects/prepare.rs:1301:30: replace > with == in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with == in sections`.
+survivor: rdex/src/objects/prepare.rs:1393:45: replace > with >= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:999:39: replace > with >= in imports_a_head
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in imports_a_head`.
+survivor: rdex/src/objects/prepare.rs:898:30: replace > with >= in maybe_deleting
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in maybe_deleting`.
+survivor: rdex/src/objects/prepare.rs:1301:30: replace > with >= in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in sections`.
+survivor: rdex/src/objects/prepare.rs:1447:67: replace >> with << in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace >> with << in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1179:5: replace entry_behind -> u64 with 0
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace entry_behind -> u64 with 0`.
+survivor: rdex/src/objects/prepare.rs:1179:5: replace entry_behind -> u64 with 1
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace entry_behind -> u64 with 1`.
+survivor: rdex/src/objects/prepare.rs:1120:34: replace match guard insn.is_call_near() with true in direct_calls
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard insn.is_call_near() with true in direct_calls`.
+survivor: rdex/src/objects/prepare.rs:1252:53: replace match guard insn.is_jmp_short_or_near() with true in flow_from
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard insn.is_jmp_short_or_near() with true in flow_from`.
+survivor: rdex/src/objects/prepare.rs:1449:39: replace match guard rm != 4 && rm != 5 with true in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard rm != 4 && rm != 5 with true in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1450:39: replace match guard rm != 4 with true in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard rm != 4 with true in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1289:25: replace || with && in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in sections`.
+survivor: rdex/src/objects/prepare.rs:1087:13: replace || with && in through_thunks
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in through_thunks`.
+
+file: rdex/src/objects/dataflow.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 272 mutants: caught 158, missed 88, unviable 9, link-void 17, timeout 0
+counts: generated=274 caught=247 missed=19 unviable=8 timeout=0 unmeasured=0
+survivor: rdex/src/objects/dataflow.rs:412:13: delete field open from struct FnFacts expression in facts_of
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `delete field open from struct FnFacts expression in facts_of`.
+survivor: rdex/src/objects/dataflow.rs:283:33: replace && with || in State::meet
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in State::meet`.
+survivor: rdex/src/objects/dataflow.rs:541:34: replace && with || in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:555:51: replace && with || in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:1038:54: replace < with <= in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:284:34: replace == with != in State::meet
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in State::meet`.
+survivor: rdex/src/objects/dataflow.rs:600:23: replace == with != in Walk::displacement
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in Walk::displacement`.
+survivor: rdex/src/objects/dataflow.rs:1082:24: replace == with != in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:1088:47: replace == with != in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:672:38: replace > with >= in Walk::step
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in Walk::step`.
+survivor: rdex/src/objects/dataflow.rs:684:37: replace > with >= in Walk::step
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in Walk::step`.
+survivor: rdex/src/objects/dataflow.rs:538:29: replace > with >= in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:541:30: replace > with >= in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:555:47: replace > with >= in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:1099:9: replace Walk::kill_frame_register with ()
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace Walk::kill_frame_register with ()`.
+survivor: rdex/src/objects/dataflow.rs:899:56: replace match guard is_immediate(kind) with true in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard is_immediate(kind) with true in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:958:56: replace match guard is_immediate(kind) with true in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard is_immediate(kind) with true in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:289:35: replace || with && in State::meet
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in State::meet`.
+survivor: rdex/src/objects/dataflow.rs:629:44: replace || with && in Walk::this_offset
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in Walk::this_offset`.
+
+file: rdex/src/wow64_context.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 30 mutants: caught 22, missed 0, unviable 5, link-void 3, timeout 0
+counts: generated=30 caught=25 missed=0 unviable=5 timeout=0 unmeasured=0

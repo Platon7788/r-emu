@@ -373,8 +373,16 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(
         paths,
-        ["rdex/src/pe_relocations.rs", "rdex/src/pe_exports.rs"],
-        "the record covers the two loader-parity parsers, in this order"
+        [
+            "rdex/src/pe_relocations.rs",
+            "rdex/src/pe_exports.rs",
+            "rdex/src/objects/mod.rs",
+            "rdex/src/objects/prepare.rs",
+            "rdex/src/objects/dataflow.rs",
+            "rdex/src/wow64_context.rs",
+        ],
+        "the record covers the two loader-parity parsers, then the object census \
+         and the WOW64 context (task K2 mutation sweep), in this order"
     );
     for file in &files {
         assert!(file.measured, "{}: no measured: line", file.path);
