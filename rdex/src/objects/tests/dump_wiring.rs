@@ -1,0 +1,1150 @@
+//! The census's dump-side wiring (`objects/dump.rs`) over minidumps laid by
+//! hand: the thread roots, the stack-base sources, the module records and the
+//! refusals each says. The dumps hold a committed class-witness image mapped
+//! at its base, so the census has vftable heads and reads the thread worlds
+//! (a dump with no head reads no thread). Each test names the behaviour it
+//! pins; `rdex/tests/mutants.recorded` names the mutants each one kills.
+
+use std::path::PathBuf;
+
+use super::super::dump::{CensusOptions, census_of_dump};
+use super::super::{Census, TypesReason};
+use crate::MinidumpLoader;
+use crate::dump_heap::DumpHeaps;
+use crate::pe_image::PeImage;
+use remu64::memory::{MemoryTrait, OwnedMemory};
+
+/// The x64 class witness, `/GR`, `/O2` (rdex/tests/class_witness).
+const WITNESS_X64: &[u8] =
+    include_bytes!("../../../tests/class_witness/bin/witness-x64-gr-o2.bin");
+/// The x86 class witness, `/GR`, `/O2`.
+const WITNESS_X86: &[u8] =
+    include_bytes!("../../../tests/class_witness/bin/witness-x86-gr-o2.bin");
+
+const ARCH_X86: u16 = 0;
+const ARCH_AMD64: u16 = 9;
+const ARCH_ARM64: u16 = 12;
+
+const THREAD_LIST_STREAM: u32 = 3;
+const MODULE_LIST_STREAM: u32 = 4;
+const MEMORY_LIST_STREAM: u32 = 5;
+const SYSTEM_INFO_STREAM: u32 = 7;
+const MEMORY_INFO_LIST_STREAM: u32 = 16;
+const THREAD_INFO_LIST_STREAM: u32 = 17;
+
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_FREE: u32 = 0x1_0000;
+
+/// An image mapped at its preferred base: `(base, the mapped bytes)`.
+fn mapped(file: &[u8]) -> (u64, Vec<u8>) {
+    let image = PeImage::load(file).expect("the witness loads");
+    let base = image.base();
+    let size = image.size_of_image();
+    let mut memory: OwnedMemory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("the witness maps");
+    let mut bytes = vec![0u8; usize::try_from(size).expect("a small image")];
+    for (page, chunk) in bytes.chunks_mut(0x1000).enumerate() {
+        let _ = memory.read(base + page as u64 * 0x1000, chunk);
+    }
+    (base, bytes)
+}
+
+/// One `MINIDUMP_THREAD`.
+#[derive(Clone)]
+struct Thread {
+    id: u32,
+    teb: u64,
+    /// The thread list's stack descriptor: start and its bytes.
+    stack: Option<(u64, Vec<u8>)>,
+    /// The `CONTEXT` blob, when the thread has one.
+    context: Option<Vec<u8>>,
+}
+
+/// One `MINIDUMP_MEMORY_INFO`: `(base, allocation base, size, state)`.
+type InfoRow = (u64, u64, u64, u32);
+
+/// What a fixture dump holds.
+#[derive(Clone, Default)]
+struct Spec {
+    arch: u16,
+    /// `(path, base, SizeOfImage)`.
+    modules: Vec<(String, u64, u32)>,
+    threads: Vec<Thread>,
+    ranges: Vec<(u64, Vec<u8>)>,
+    info: Option<Vec<InfoRow>>,
+    /// The thread-info list's thread IDs, when it has one.
+    thread_info: Option<Vec<u32>>,
+    /// The `TimeDateStamp` a module record carries, by base (zero when
+    /// absent).
+    stamps: std::collections::BTreeMap<u64, u32>,
+}
+
+/// A `CONTEXT_AMD64` with `rip` and `rsp`.
+fn context64(rip: u64, rsp: u64) -> Vec<u8> {
+    let mut ctx = vec![0u8; 1232];
+    ctx[48..52].copy_from_slice(&0x0010_001Fu32.to_le_bytes());
+    ctx[52..56].copy_from_slice(&0x1f80u32.to_le_bytes());
+    ctx[256 + 24..256 + 28].copy_from_slice(&0x1f80u32.to_le_bytes());
+    ctx[152..160].copy_from_slice(&rsp.to_le_bytes());
+    ctx[248..256].copy_from_slice(&rip.to_le_bytes());
+    ctx
+}
+
+/// A `CONTEXT_X86` with `eip` and `esp`.
+fn context32(eip: u32, esp: u32) -> Vec<u8> {
+    let mut ctx = vec![0u8; 716];
+    ctx[0..4].copy_from_slice(&0x0001_003Fu32.to_le_bytes());
+    ctx[184..188].copy_from_slice(&eip.to_le_bytes());
+    ctx[196..200].copy_from_slice(&esp.to_le_bytes());
+    ctx
+}
+
+/// A 64-bit TEB page at `teb`: `StackBase`, `StackLimit` and its self-pointer.
+fn teb64(teb: u64, stack_base: u64, stack_limit: u64) -> (u64, Vec<u8>) {
+    let mut page = vec![0u8; 0x1000];
+    page[0x08..0x10].copy_from_slice(&stack_base.to_le_bytes());
+    page[0x10..0x18].copy_from_slice(&stack_limit.to_le_bytes());
+    page[0x30..0x38].copy_from_slice(&teb.to_le_bytes());
+    (teb, page)
+}
+
+/// A 32-bit TEB page at `teb`.
+fn teb32(teb: u32, stack_base: u32, stack_limit: u32) -> (u64, Vec<u8>) {
+    let mut page = vec![0u8; 0x1000];
+    page[0x04..0x08].copy_from_slice(&stack_base.to_le_bytes());
+    page[0x08..0x0c].copy_from_slice(&stack_limit.to_le_bytes());
+    page[0x18..0x1c].copy_from_slice(&teb.to_le_bytes());
+    (u64::from(teb), page)
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) -> u32 {
+    let at = u32::try_from(out.len()).expect("a fixture under 4 GiB");
+    out.extend_from_slice(bytes);
+    at
+}
+
+fn le32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn le64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// The dump's bytes: the header, every referenced blob, the streams, then the
+/// directory.
+fn build(spec: &Spec) -> Vec<u8> {
+    let mut streams: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut out = vec![0u8; 32];
+
+    let mut system = Vec::new();
+    system.extend_from_slice(&spec.arch.to_le_bytes());
+    system.extend_from_slice(&6u16.to_le_bytes());
+    system.extend_from_slice(&0u16.to_le_bytes());
+    system.extend_from_slice(&[8, 1]);
+    le32(&mut system, 10);
+    le32(&mut system, 0);
+    le32(&mut system, 22631);
+    le32(&mut system, 2);
+    le32(&mut system, 0);
+    system.extend_from_slice(&[0u8; 4]);
+    system.extend_from_slice(&[0u8; 24]);
+    streams.push((SYSTEM_INFO_STREAM, system));
+
+    let mut modules = Vec::new();
+    le32(&mut modules, spec.modules.len() as u32);
+    for (path, base, size) in &spec.modules {
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        let mut name = Vec::new();
+        le32(&mut name, (wide.len() * 2) as u32);
+        for unit in wide {
+            name.extend_from_slice(&unit.to_le_bytes());
+        }
+        name.extend_from_slice(&[0, 0]);
+        let name_at = put(&mut out, &name);
+        le64(&mut modules, *base);
+        le32(&mut modules, *size);
+        le32(&mut modules, 0);
+        le32(&mut modules, spec.stamps.get(base).copied().unwrap_or(0));
+        le32(&mut modules, name_at);
+        modules.extend_from_slice(&[0u8; 52 + 8 + 8 + 16]);
+    }
+    streams.push((MODULE_LIST_STREAM, modules));
+
+    let mut threads = Vec::new();
+    le32(&mut threads, spec.threads.len() as u32);
+    for t in &spec.threads {
+        let (stack_start, stack_size, stack_at) = match &t.stack {
+            Some((start, bytes)) => (*start, bytes.len() as u32, put(&mut out, bytes)),
+            None => (0, 0, 0),
+        };
+        let (ctx_size, ctx_at) = match &t.context {
+            Some(ctx) => (ctx.len() as u32, put(&mut out, ctx)),
+            None => (0, 0),
+        };
+        le32(&mut threads, t.id);
+        threads.extend_from_slice(&[0u8; 12]);
+        le64(&mut threads, t.teb);
+        le64(&mut threads, stack_start);
+        le32(&mut threads, stack_size);
+        le32(&mut threads, stack_at);
+        le32(&mut threads, ctx_size);
+        le32(&mut threads, ctx_at);
+    }
+    streams.push((THREAD_LIST_STREAM, threads));
+
+    let mut memory = Vec::new();
+    le32(&mut memory, spec.ranges.len() as u32);
+    for (start, bytes) in &spec.ranges {
+        let at = put(&mut out, bytes);
+        le64(&mut memory, *start);
+        le32(&mut memory, bytes.len() as u32);
+        le32(&mut memory, at);
+    }
+    streams.push((MEMORY_LIST_STREAM, memory));
+
+    if let Some(rows) = &spec.info {
+        let mut info = Vec::new();
+        le32(&mut info, 16);
+        le32(&mut info, 48);
+        le64(&mut info, rows.len() as u64);
+        for &(base, allocation, size, state) in rows {
+            le64(&mut info, base);
+            le64(&mut info, allocation);
+            le32(&mut info, 0x04);
+            le32(&mut info, 0);
+            le64(&mut info, size);
+            le32(&mut info, state);
+            le32(&mut info, 0x04);
+            le32(&mut info, 0x2_0000);
+            le32(&mut info, 0);
+        }
+        streams.push((MEMORY_INFO_LIST_STREAM, info));
+    }
+
+    if let Some(ids) = &spec.thread_info {
+        let mut info = Vec::new();
+        le32(&mut info, 12);
+        le32(&mut info, 64);
+        le32(&mut info, ids.len() as u32);
+        for id in ids {
+            le32(&mut info, *id);
+            info.extend_from_slice(&[0u8; 60]);
+        }
+        streams.push((THREAD_INFO_LIST_STREAM, info));
+    }
+
+    let mut directory = Vec::new();
+    for (kind, blob) in &streams {
+        let at = put(&mut out, blob);
+        directory.push((*kind, blob.len() as u32, at));
+    }
+    let directory_at = u32::try_from(out.len()).expect("a fixture under 4 GiB");
+    for &(kind, size, at) in &directory {
+        le32(&mut out, kind);
+        le32(&mut out, size);
+        le32(&mut out, at);
+    }
+    out[0..4].copy_from_slice(&0x504d_444du32.to_le_bytes());
+    out[4..8].copy_from_slice(&42899u32.to_le_bytes());
+    out[8..12].copy_from_slice(&(directory.len() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&directory_at.to_le_bytes());
+    out
+}
+
+/// A fixture dump on disk, deleted when dropped.
+struct DumpFile(PathBuf);
+
+impl DumpFile {
+    fn write(tag: &str, spec: &Spec) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "rdex-census-dump-{tag}-{}-{}.dmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, build(spec)).expect("the fixture dump is written");
+        Self(path)
+    }
+
+    fn load(&self) -> MinidumpLoader<'static> {
+        MinidumpLoader::load(&self.0).expect("the fixture dump loads")
+    }
+}
+
+impl Drop for DumpFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The census of `spec`'s dump, with no heaps and no probe.
+fn census_of(tag: &str, spec: &Spec) -> Census {
+    let file = DumpFile::write(tag, spec);
+    let loader = file.load();
+    let heaps = DumpHeaps::from_parts(Vec::new(), Vec::new());
+    census_of_dump(&loader, &heaps, &CensusOptions::new()).expect("no probe, so no cancel")
+}
+
+/// The x64 witness, mapped and listed: `(base, SizeOfImage)`.
+fn with_witness(spec: &mut Spec) -> (u64, u64) {
+    let (base, bytes) = mapped(WITNESS_X64);
+    let size = bytes.len() as u64;
+    spec.modules.push((
+        r"C:\nowhere\witness-x64.exe".to_string(),
+        base,
+        size as u32,
+    ));
+    spec.ranges.push((base, bytes));
+    (base, size)
+}
+
+
+/// The x86 witness, mapped and listed: `(base, SizeOfImage)`.
+fn with_witness_x86(spec: &mut Spec) -> (u64, u64) {
+    let (base, bytes) = mapped(WITNESS_X86);
+    let size = bytes.len() as u64;
+    spec.modules.push((
+        r"C:\nowhere\witness-x86.exe".to_string(),
+        base,
+        size as u32,
+    ));
+    spec.ranges.push((base, bytes));
+    (base, size)
+}
+
+/// Thread 7's 64-bit world: its TEB, a stack `[STACK_LOW, STACK_HIGH)` whose
+/// top page is captured (in the memory list and as the thread list's stack
+/// descriptor), and a context whose stack pointer is on that page.
+const THREAD: u32 = 7;
+const TEB: u64 = 0x60_0000;
+const STACK_LOW: u64 = 0x50_0000;
+const STACK_HIGH: u64 = 0x51_0000;
+const SP: u64 = STACK_HIGH - 0x800;
+
+fn thread64(id: u32, teb: u64, rip: u64) -> Thread {
+    Thread {
+        id,
+        teb,
+        stack: Some((STACK_HIGH - 0x1000, vec![0u8; 0x1000])),
+        context: Some(context64(rip, SP)),
+    }
+}
+
+/// An x64 dump: the x64 witness, thread 7 with its TEB and its stack's top
+/// page.
+fn standard() -> (Spec, u64) {
+    let mut spec = Spec {
+        arch: ARCH_AMD64,
+        ..Spec::default()
+    };
+    let (base, _) = with_witness(&mut spec);
+    spec.ranges.push(teb64(TEB, STACK_HIGH, STACK_LOW));
+    spec.ranges.push((STACK_HIGH - 0x1000, vec![0u8; 0x1000]));
+    spec.threads.push(thread64(THREAD, TEB, base + 0x1000));
+    (spec, base)
+}
+
+/// The stack's reservation in the memory-info list, ending at `end`: a
+/// reserved row at the allocation base, then the committed rows up to `end`
+/// (the one holding the stack pointer among them), then a free row.
+fn reservation_rows(end: u64) -> Vec<InfoRow> {
+    vec![
+        (STACK_LOW, STACK_LOW, 0xe000, MEM_RESERVE),
+        (STACK_LOW + 0xe000, STACK_LOW, end - (STACK_LOW + 0xe000), MEM_COMMIT),
+        (end, 0, 0x1000, MEM_FREE),
+    ]
+}
+
+/// Every refusal as `code | subject | message`, for a failing assertion.
+fn said(census: &Census) -> String {
+    census
+        .refusals
+        .iter()
+        .map(|r| format!("{} | {} | {}", r.code, r.subject, r.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `PE0197` message of `width`'s world, or empty when it has none.
+fn certificate(census: &Census, bits: u32) -> String {
+    census
+        .refusals
+        .iter()
+        .filter(|r| r.code == "PE0197" && r.subject == format!("{bits}-bit lifecycle certificate"))
+        .map(|r| r.message.clone())
+        .collect()
+}
+
+fn subjects<'a>(census: &'a Census, code: &str) -> Vec<&'a str> {
+    census
+        .refusals
+        .iter()
+        .filter(|r| r.code == code)
+        .map(|r| r.subject.as_str())
+        .collect()
+}
+
+/// A dump whose one module holds classes and whose one thread is read: the
+/// thread's 64-bit world is read and its `StackBase` is confirmed by the
+/// thread list's stack descriptor (once), the module's types are closed (no
+/// reason they are not), and every type descriptor its complete object
+/// locators name is reported, inside the module.
+#[test]
+fn a_dump_with_classes_reads_its_thread_and_names_its_type_descriptors() {
+    let (spec, base) = standard();
+    let census = census_of("standard", &spec);
+    let all = said(&census);
+    assert_eq!(
+        census.stack_bases,
+        [("stack_base_single_source".to_string(), 1)]
+            .into_iter()
+            .collect(),
+        "{all}"
+    );
+    assert_eq!(census.types_open, [TypesReason::CodeUnread]);
+    assert!(!census.type_descriptors.is_empty());
+    for &(width, at) in &census.type_descriptors {
+        assert_eq!(width, 8);
+        assert!((base..base + 0x9000).contains(&at), "{at:#x}");
+    }
+    assert!(
+        census.type_descriptors.windows(2).all(|w| w[0] < w[1]),
+        "ascending, once each: {:?}",
+        census.type_descriptors
+    );
+    for code in ["PE0190", "PE0191", "PE0194"] {
+        assert!(subjects(&census, code).is_empty(), "{all}");
+    }
+    let cert = certificate(&census, 64);
+    for absent in [
+        "listed more than once",
+        "ThreadInfoList names a thread",
+        "world was not read",
+        "no source independent of the TEB",
+        "lists no thread",
+    ] {
+        assert!(!cert.contains(absent), "{cert}");
+    }
+}
+
+/// The stack's reservation in the memory-info list confirms the TEB's
+/// `StackBase` before the descriptor does: the reservation is read from the
+/// row that holds the thread's stack pointer, over the committed rows only.
+#[test]
+fn the_stack_reservation_confirms_the_stack_base_first() {
+    let (mut spec, _) = standard();
+    spec.info = Some(reservation_rows(STACK_HIGH));
+    let census = census_of("reservation", &spec);
+    assert_eq!(
+        census.stack_bases,
+        [("reservation".to_string(), 1)].into_iter().collect(),
+        "{}",
+        said(&census)
+    );
+}
+
+/// A reservation that ends past the TEB's `StackBase` disagrees: the count
+/// says so with its delta, the world's certificate names the reason, and a
+/// `PE0196` names the thread and both bases. A base that agrees says none of
+/// this.
+#[test]
+fn a_reservation_that_disagrees_with_the_teb_is_said_with_its_delta() {
+    let (mut spec, _) = standard();
+    spec.info = Some(reservation_rows(STACK_HIGH + 0x2000));
+    let census = census_of("disagrees", &spec);
+    assert_eq!(
+        census.stack_bases,
+        [
+            ("disagrees".to_string(), 1),
+            ("reservation_delta=+0x2000".to_string(), 1)
+        ]
+        .into_iter()
+        .collect(),
+        "{}",
+        said(&census)
+    );
+    let base = format!("thread {THREAD} 64-bit stack base");
+    let disagreement: Vec<_> = census
+        .refusals
+        .iter()
+        .filter(|r| r.subject == base)
+        .collect();
+    assert_eq!(disagreement.len(), 1, "{}", said(&census));
+    assert_eq!(
+        disagreement[0].code,
+        crate::diagnostics::CENSUS_LIFECYCLE_UNDECIDED
+    );
+    assert!(
+        disagreement[0].message.contains("the TEB says 0x510000")
+            && disagreement[0].message.contains("reservation ends at 0x512000")
+            && disagreement[0].message.contains("read up to 0x512000"),
+        "{}",
+        disagreement[0].message
+    );
+    assert!(
+        certificate(&census, 64).contains("is not the end of its stack's reservation"),
+        "{}",
+        said(&census)
+    );
+
+    // No source at all: unproven, said in the certificate, and no PE0196.
+    let (mut spec, base) = standard();
+    spec.threads = vec![Thread {
+        stack: None,
+        ..thread64(THREAD, TEB, base + 0x1000)
+    }];
+    let census = census_of("unproven", &spec);
+    assert_eq!(
+        census.stack_bases,
+        [("unproven".to_string(), 1)].into_iter().collect(),
+        "{}",
+        said(&census)
+    );
+    assert!(
+        !census.refusals.iter().any(|r| r.subject == base_subject()),
+        "{}",
+        said(&census)
+    );
+    assert!(
+        certificate(&census, 64).contains("no source independent of the TEB"),
+        "{}",
+        said(&census)
+    );
+}
+
+fn base_subject() -> String {
+    format!("thread {THREAD} 64-bit stack base")
+}
+
+/// A thread whose TEB the dump does not hold is a world the census drops,
+/// said by name and width (`PE0191`), and the certificate says a world was
+/// not read.
+#[test]
+fn a_world_whose_teb_is_not_held_is_dropped_by_name() {
+    let (mut spec, base) = standard();
+    spec.threads = vec![thread64(THREAD, TEB + 0x10_0000, base + 0x1000)];
+    let census = census_of("dropped", &spec);
+    let dropped: Vec<_> = census
+        .refusals
+        .iter()
+        .filter(|r| r.code == "PE0191")
+        .collect();
+    assert_eq!(dropped.len(), 1, "{}", said(&census));
+    assert_eq!(dropped[0].subject, format!("thread {THREAD} 64-bit stack"));
+    assert!(
+        dropped[0].message.contains("is not proven")
+            && dropped[0].message.contains("this world of the thread is not read"),
+        "{}",
+        dropped[0].message
+    );
+    assert!(census.stack_bases.is_empty(), "{:?}", census.stack_bases);
+    assert!(
+        certificate(&census, 64).contains("world was not read"),
+        "{}",
+        said(&census)
+    );
+}
+
+/// A thread ID the thread list names twice is said once (`PE0191`, subject
+/// `thread N stacks`) and fails the certificate; a dump with no class reads
+/// no thread and says nothing about its threads.
+#[test]
+fn a_thread_listed_twice_is_said_once_and_only_when_a_class_is_known() {
+    let (mut spec, base) = standard();
+    spec.threads.push(thread64(THREAD, TEB, base + 0x1000));
+    let census = census_of("twice", &spec);
+    assert_eq!(
+        census
+            .refusals
+            .iter()
+            .filter(|r| r.subject == format!("thread {THREAD} stacks"))
+            .map(|r| r.code)
+            .collect::<Vec<_>>(),
+        ["PE0191"],
+        "{}",
+        said(&census)
+    );
+    assert!(
+        certificate(&census, 64).contains("listed more than once"),
+        "{}",
+        said(&census)
+    );
+
+    // No module: no head, so no world is read and nothing is said of them.
+    let mut spec = Spec {
+        arch: ARCH_AMD64,
+        ..Spec::default()
+    };
+    spec.ranges.push(teb64(TEB, STACK_HIGH, STACK_LOW));
+    spec.threads.push(thread64(THREAD, TEB, 0x1000));
+    spec.threads.push(thread64(THREAD, TEB, 0x1000));
+    let census = census_of("twice-no-class", &spec);
+    assert!(
+        !census.refusals.iter().any(|r| r.code == "PE0191"),
+        "{}",
+        said(&census)
+    );
+    assert!(census.stack_bases.is_empty());
+}
+
+/// The thread-info list naming a thread the thread list lacks fails the
+/// certificate by that reason; one naming only listed threads does not.
+#[test]
+fn a_thread_only_the_thread_info_list_names_is_a_missing_thread() {
+    let (mut spec, _) = standard();
+    spec.thread_info = Some(vec![THREAD, THREAD + 2]);
+    let census = census_of("missing", &spec);
+    assert!(
+        certificate(&census, 64).contains("ThreadInfoList names a thread"),
+        "{}",
+        said(&census)
+    );
+
+    let (mut spec, _) = standard();
+    spec.thread_info = Some(vec![THREAD]);
+    let census = census_of("not-missing", &spec);
+    assert!(
+        !certificate(&census, 64).contains("ThreadInfoList names a thread"),
+        "{}",
+        said(&census)
+    );
+}
+
+/// An ARM64 dump with classes reads no stack and says so for every thread
+/// at once; one with no class says nothing.
+#[test]
+fn a_dump_of_another_architecture_reads_no_stack_and_says_so() {
+    let (mut spec, _) = standard();
+    spec.arch = ARCH_ARM64;
+    let census = census_of("arm64", &spec);
+    let every: Vec<_> = census
+        .refusals
+        .iter()
+        .filter(|r| r.subject == "every thread's stack")
+        .collect();
+    assert_eq!(every.len(), 1, "{}", said(&census));
+    assert_eq!(every[0].code, "PE0191");
+    assert!(every[0].message.contains("Arm64"), "{}", every[0].message);
+    assert!(census.stack_bases.is_empty());
+
+    let mut spec = Spec {
+        arch: ARCH_ARM64,
+        ..Spec::default()
+    };
+    spec.ranges.push(teb64(TEB, STACK_HIGH, STACK_LOW));
+    spec.threads.push(thread64(THREAD, TEB, 0x1000));
+    let census = census_of("arm64-no-class", &spec);
+    assert!(
+        !census
+            .refusals
+            .iter()
+            .any(|r| r.subject == "every thread's stack"),
+        "{}",
+        said(&census)
+    );
+}
+
+/// A 32-bit dump whose module holds classes reads its 32-bit world: the
+/// census keeps the heads of both pointer widths.
+#[test]
+fn a_32_bit_dump_with_classes_reads_its_32_bit_world() {
+    let mut spec = Spec {
+        arch: ARCH_X86,
+        ..Spec::default()
+    };
+    let (base, _) = with_witness_x86(&mut spec);
+    let teb = 0x7ffd_e000u32;
+    spec.ranges.push(teb32(teb, STACK_HIGH as u32, STACK_LOW as u32));
+    spec.ranges.push((STACK_HIGH - 0x1000, vec![0u8; 0x1000]));
+    spec.threads.push(Thread {
+        id: THREAD,
+        teb: u64::from(teb),
+        stack: Some((STACK_HIGH - 0x1000, vec![0u8; 0x1000])),
+        context: Some(context32((base + 0x1000) as u32, SP as u32)),
+    });
+    let census = census_of("x86", &spec);
+    assert!(
+        census.type_descriptors.iter().all(|&(w, _)| w == 4) && !census.type_descriptors.is_empty(),
+        "{:?}",
+        census.type_descriptors
+    );
+    assert_eq!(
+        census.stack_bases,
+        [("stack_base_single_source".to_string(), 1)]
+            .into_iter()
+            .collect(),
+        "{}",
+        said(&census)
+    );
+}
+
+/// A probe that answers `true` cancels the census of a dump.
+#[test]
+fn a_probe_that_answers_true_cancels_the_census_of_a_dump() {
+    let (spec, _) = standard();
+    let file = DumpFile::write("cancel", &spec);
+    let loader = file.load();
+    let heaps = DumpHeaps::from_parts(Vec::new(), Vec::new());
+    let probe: crate::cancel::CancelProbe = std::sync::Arc::new(|| true);
+    let options = CensusOptions::new().with_cancel(probe);
+    assert!(options.cancel().is_some());
+    assert!(census_of_dump(&loader, &heaps, &options).is_err());
+    assert!(CensusOptions::new().cancel().is_none());
+}
+
+/// A mapped x64 image with no class, no import and no export, its three
+/// pages captured whole: analysed, a frame boundary, and nothing open about
+/// it.
+fn plain_image(base: u64) -> Vec<u8> {
+    let mut image = vec![0u8; 0x3000];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe = 0x80;
+    image[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe + 4;
+    image[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    image[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+    image[coff + 16..coff + 18].copy_from_slice(&0xf0u16.to_le_bytes());
+    image[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes());
+    let opt = coff + 20;
+    image[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    image[opt + 24..opt + 32].copy_from_slice(&base.to_le_bytes());
+    image[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    image[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    image[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+    image[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+    image[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let sections = opt + 0xf0;
+    for (index, (name, va, characteristics)) in [
+        (b".text\0\0\0", 0x1000u32, 0x6000_0020u32),
+        (b".data\0\0\0", 0x2000, 0xc000_0040),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = sections + index * 40;
+        image[at..at + 8].copy_from_slice(name);
+        image[at + 8..at + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        image[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
+        image[at + 16..at + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        image[at + 20..at + 24].copy_from_slice(&(0x400 + index as u32 * 0x200).to_le_bytes());
+        image[at + 36..at + 40].copy_from_slice(&characteristics.to_le_bytes());
+    }
+    image
+}
+
+/// A module with no class and no import is a frame boundary whose imports
+/// are established: it opens nothing (`imports_head` is not said).
+#[test]
+fn a_module_with_no_class_and_no_import_opens_nothing() {
+    let (mut spec, _) = standard();
+    let plain = 0x7ff6_0000_0000u64;
+    spec.modules
+        .push((r"C:\nowhere\plain.dll".to_string(), plain, 0x3000));
+    spec.ranges.push((plain, plain_image(plain)));
+    let census = census_of("plain", &spec);
+    assert_eq!(census.types_open, [TypesReason::CodeUnread], "{}", said(&census));
+    let _ = TypesReason::ImportsHead;
+}
+
+/// More module records than the ceilings let the census analyse: the ones
+/// it cuts are named, at most sixteen, then `and N more`, with the count of
+/// records; the cut modules are why the types are open. Each record here
+/// declares a gibibyte (the per-image cap), so four fill the byte ceiling.
+#[test]
+fn the_modules_the_ceiling_cuts_are_named_and_counted() {
+    let gib = 0x4000_0000u32;
+    let records = |n: u64| -> Spec {
+        let mut spec = Spec {
+            arch: ARCH_AMD64,
+            ..Spec::default()
+        };
+        for i in 0..n {
+            spec.modules.push((
+                format!(r"C:\nowhere\m{i:02}.dll"),
+                0x100_0000_0000 + i * 0x1_0000_0000,
+                gib,
+            ));
+        }
+        spec
+    };
+    let cut = |census: &Census| -> String {
+        let said: Vec<_> = census
+            .refusals
+            .iter()
+            .filter(|r| r.subject == "modules analysed")
+            .collect();
+        assert_eq!(said.len(), 1, "{}", self::said(census));
+        assert_eq!(said[0].code, "PE0194");
+        said[0].message.clone()
+    };
+
+    // 22 records: four analysed, eighteen cut — sixteen named, two more.
+    let census = census_of("cut22", &records(22));
+    let message = cut(&census);
+    assert!(
+        message.contains("18 of the dump's 22 module records"),
+        "{message}"
+    );
+    assert!(message.ends_with(r"C:\nowhere\m19.dll and 2 more"), "{message}");
+    assert!(message.contains(r"not analysed: C:\nowhere\m04.dll, "), "{message}");
+    assert!(
+        census.types_open.contains(&TypesReason::ModulesCut),
+        "{:?}",
+        census.types_open
+    );
+
+    // 20 records: sixteen cut, every one named, no "more".
+    let census = census_of("cut20", &records(20));
+    let message = cut(&census);
+    assert!(
+        message.contains("16 of the dump's 20 module records"),
+        "{message}"
+    );
+    assert!(message.ends_with(r"C:\nowhere\m19.dll"), "{message}");
+
+    // 4 records: all analysed, nothing cut, nothing said.
+    let census = census_of("cut4", &records(4));
+    assert!(
+        !census.refusals.iter().any(|r| r.subject == "modules analysed"),
+        "{}",
+        said(&census)
+    );
+    assert!(
+        !census.types_open.contains(&TypesReason::ModulesCut),
+        "{:?}",
+        census.types_open
+    );
+}
+
+/// The stack reservation is read from a memory-info list of up to
+/// [`MAX_MEMORY_INFO_ROWS`](crate::limits::MAX_MEMORY_INFO_ROWS) rows, and
+/// not from a longer one: at the ceiling the reservation confirms the
+/// `StackBase`; one row past it the list is refused, so the descriptor
+/// that repeats the TEB is one source.
+#[test]
+fn the_stack_reservation_is_read_up_to_the_memory_info_ceiling_and_no_further() {
+    let max = crate::limits::MAX_MEMORY_INFO_ROWS;
+    let with_rows = |n: usize| -> Spec {
+        let (mut spec, _) = standard();
+        let mut rows = reservation_rows(STACK_HIGH);
+        let mut at = 0x10_0000_0000u64;
+        while rows.len() < n {
+            rows.push((at, 0, 0x1000, MEM_FREE));
+            at += 0x1000;
+        }
+        spec.info = Some(rows);
+        spec
+    };
+    let census = census_of("info-max", &with_rows(max));
+    assert_eq!(
+        census.stack_bases,
+        [("reservation".to_string(), 1)].into_iter().collect()
+    );
+    let census = census_of("info-past", &with_rows(max + 1));
+    assert_eq!(
+        census.stack_bases,
+        [("stack_base_single_source".to_string(), 1)]
+            .into_iter()
+            .collect()
+    );
+}
+
+/// What the dump holds at a record's base, case by case: a PE32 and a
+/// PE32+ header each with no directory, with the export directory and with
+/// the exception directory; an optional-header magic that is neither; a
+/// DOS header cut short by the end of what is captured, one that is not
+/// `MZ`, a PE signature cut short or wrong, and an `e_lfanew` past the end
+/// of the address space.
+#[test]
+fn a_records_evidence_reads_each_header_field_it_names() {
+    use super::super::dump::{ModuleEvidence, evidence_of};
+    use remu64::memory::Permission;
+    const BASE: u64 = 0x50_0000;
+    let at = |bytes: &[u8], base: u64| -> OwnedMemory {
+        let mut memory: OwnedMemory = OwnedMemory::new();
+        let page = base & !0xfff;
+        let end = (base + bytes.len() as u64).next_multiple_of(0x1000);
+        memory
+            .map(page, (end - page) as usize, Permission::ALL)
+            .unwrap();
+        memory.write(base, bytes).unwrap();
+        memory
+    };
+    let header = |magic: u16, directory: Option<usize>| -> Vec<u8> {
+        let mut b = vec![0u8; 0x1000];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3c] = 0x40;
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        b[0x58..0x5a].copy_from_slice(&magic.to_le_bytes());
+        if let Some(index) = directory {
+            let directories = if magic == 0x10b { 0x60 } else { 0x70 };
+            let size = 0x40 + 0x18 + directories + index * 8 + 4;
+            b[size..size + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        }
+        b
+    };
+    let of = |bytes: &[u8]| evidence_of(&at(bytes, BASE), BASE);
+    for magic in [0x10bu16, 0x20b] {
+        assert_eq!(of(&header(magic, None)), ModuleEvidence::Headers, "{magic:#x}");
+        assert_eq!(
+            of(&header(magic, Some(0))),
+            ModuleEvidence::Directories,
+            "{magic:#x}: exports"
+        );
+        assert_eq!(
+            of(&header(magic, Some(3))),
+            ModuleEvidence::Directories,
+            "{magic:#x}: exceptions"
+        );
+        for index in [1, 2, 4] {
+            assert_eq!(
+                of(&header(magic, Some(index))),
+                ModuleEvidence::Headers,
+                "{magic:#x}: directory {index} says nothing"
+            );
+        }
+    }
+    // A PE32 header's export directory read at the PE32+ offset (or the
+    // other way) is another field: each width reads its own.
+    let mut pe32_exports_at_pe64 = header(0x10b, None);
+    pe32_exports_at_pe64[0x40 + 0x18 + 0x70 + 4] = 1;
+    assert_eq!(of(&pe32_exports_at_pe64), ModuleEvidence::Headers);
+    let mut pe64_exports_at_pe32 = header(0x20b, None);
+    pe64_exports_at_pe32[0x40 + 0x18 + 0x60 + 4] = 1;
+    assert_eq!(of(&pe64_exports_at_pe32), ModuleEvidence::Headers);
+    // Neither magic: a PE, and nothing more is read.
+    assert_eq!(of(&header(0x107, Some(0))), ModuleEvidence::Headers);
+
+    // `MZ` with only 0x20 bytes captured before the end of what is held.
+    let mut short = vec![0u8; 0x20];
+    short[0] = b'M';
+    short[1] = b'Z';
+    let edge = BASE + 0x1000 - 0x20;
+    assert_eq!(evidence_of(&at(&short, edge), edge), ModuleEvidence::Mapped);
+    // A full DOS header whose magic is `MX`, or `XZ`, in front of a PE.
+    for (first, second) in [(b'M', b'X'), (b'X', b'Z')] {
+        let mut broken = header(0x20b, Some(3));
+        broken[0] = first;
+        broken[1] = second;
+        assert_eq!(of(&broken), ModuleEvidence::Mapped);
+    }
+    // A PE signature with too few bytes behind it, and a wrong one.
+    let mut cut = header(0x20b, Some(3));
+    cut[0x3c..0x40].copy_from_slice(&(0x1000u32 - 0x19).to_le_bytes());
+    cut[0x1000 - 0x19..0x1000 - 0x15].copy_from_slice(b"PE\0\0");
+    assert_eq!(of(&cut), ModuleEvidence::Mapped);
+    // Exactly the signature, the COFF header and the magic: a PE.
+    let mut just = header(0x20b, None);
+    just[0x3c..0x40].copy_from_slice(&(0x1000u32 - 0x1a).to_le_bytes());
+    just[0x1000 - 0x1a..0x1000 - 0x16].copy_from_slice(b"PE  ");
+    just[0x1000 - 2..].copy_from_slice(&0x20bu16.to_le_bytes());
+    assert_eq!(of(&just), ModuleEvidence::Headers);
+    let mut wrong = header(0x20b, Some(3));
+    wrong[0x42] = b'X';
+    assert_eq!(of(&wrong), ModuleEvidence::Mapped);
+    // `e_lfanew` that carries the address past the top of the space.
+    let top = u64::MAX - 0x1fff;
+    let mut over = header(0x20b, Some(3));
+    over[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut memory: OwnedMemory = OwnedMemory::new();
+    memory.map(top, 0x1000, Permission::ALL).unwrap();
+    memory.write(top, &over).unwrap();
+    assert_eq!(evidence_of(&memory, top), ModuleEvidence::Mapped);
+}
+
+/// The x64 witness with `[lo, hi)` of its image (RVAs) not captured.
+fn standard_without(lo: usize, hi: usize) -> (Spec, u64) {
+    let (mut spec, base) = standard();
+    let whole = std::mem::take(&mut spec.ranges[0].1);
+    spec.ranges[0].1 = whole[..lo].to_vec();
+    spec.ranges.push((base + hi as u64, whole[hi..].to_vec()));
+    (spec, base)
+}
+
+fn types_refusals(census: &Census) -> Vec<String> {
+    census
+        .refusals
+        .iter()
+        .filter(|r| r.code == "PE0190")
+        .map(|r| r.message.clone())
+        .collect()
+}
+
+/// A section the type scan reads that neither the dump nor a file supplies
+/// is named with how much of it is missing: with classes still found
+/// (`.pdata`), the types are "recovered in part only"; with none found
+/// (`.data`, where the type descriptors are), "not recovered". Either way
+/// the types are open, and the refusal says what the file search found.
+#[test]
+fn a_scanned_section_neither_the_dump_nor_a_file_holds_is_named() {
+    // .pdata [0x7000, 0x8000): classes found, recovered in part.
+    let (spec, _) = standard_without(0x7000, 0x8000);
+    let census = census_of("no-pdata", &spec);
+    let said = types_refusals(&census);
+    assert_eq!(said.len(), 1, "{}", self::said(&census));
+    assert!(
+        said[0].starts_with("its types are recovered in part only: the type scan read no bytes in `.pdata` (0x1000 of 0x1000 bytes)"),
+        "{}",
+        said[0]
+    );
+    assert!(said[0].contains("; no file matched it ("), "{}", said[0]);
+    assert!(!census.type_descriptors.is_empty());
+    assert_eq!(
+        census.types_open,
+        [TypesReason::TypesPartial, TypesReason::CodeUnread]
+    );
+
+    // Half of .rdata's last page range: [0x5000, 0x6000) of [0x3000, 0x6000).
+    let (spec, _) = standard_without(0x5000, 0x6000);
+    let census = census_of("no-rdata-tail", &spec);
+    let said = types_refusals(&census);
+    assert!(
+        said.iter()
+            .any(|m| m.contains("`.rdata` (0x1000 of 0x3000 bytes)")),
+        "{}",
+        self::said(&census)
+    );
+
+    // .data [0x6000, 0x7000): no class found, not recovered.
+    let (spec, _) = standard_without(0x6000, 0x7000);
+    let census = census_of("no-data", &spec);
+    let said = types_refusals(&census);
+    assert_eq!(said.len(), 1, "{}", self::said(&census));
+    assert!(
+        said[0].starts_with("its types were not recovered, so no object of its classes is reported: the type scan read no bytes in `.data` (0x1000 of 0x1000 bytes)"),
+        "{}",
+        said[0]
+    );
+    assert!(census.type_descriptors.is_empty());
+    assert_eq!(
+        census.types_open,
+        [TypesReason::TypesPartial, TypesReason::CodeUnread]
+    );
+}
+
+/// What the file search found is in the refusal's words: the module's file
+/// (identity checked) when one matches the record, the refusal when the
+/// file at the recorded path is not the module.
+#[test]
+fn the_refusal_says_what_the_file_search_found() {
+    let dir = std::env::temp_dir().join(format!(
+        "rdex-census-disk-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let stamp = PeImage::load(WITNESS_X64)
+        .expect("the witness loads")
+        .time_date_stamp();
+    let mut outcomes = Vec::new();
+    for (name, content) in [
+        ("good.exe", WITNESS_X64.to_vec()),
+        ("bad.exe", b"not an image".to_vec()),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, &content).expect("the file is written");
+        let (mut spec, base) = standard_without(0x6000, 0x7000);
+        spec.modules[0].0 = path.to_string_lossy().into_owned();
+        spec.stamps.insert(base, stamp);
+        let census = census_of(name, &spec);
+        let said = types_refusals(&census);
+        assert_eq!(said.len(), 1, "{}", self::said(&census));
+        outcomes.push((path, said[0].clone()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let (good, message) = &outcomes[0];
+    assert!(
+        message.ends_with(&format!(
+            "; its file {} (identity checked: {:?}) served the read-only sections",
+            good.display(),
+            crate::minidump_modules::IdentityCheck::NoRsdsInDump
+        )),
+        "{message}"
+    );
+    let (_, message) = &outcomes[1];
+    assert!(
+        message.contains("; its file was refused: ") && message.contains("not a PE image"),
+        "{message}"
+    );
+}
+
+/// The census's records pair a stream entry with the set's `Listed` member
+/// of the same base **and** size, wherever it stands among the members at
+/// that base, and once: a stream entry whose size the set does not hold as
+/// listed adds nothing, a second listing of one module adds nothing, and the
+/// members not paired keep their own labels.
+#[test]
+fn a_stream_entry_pairs_with_the_listed_member_of_its_base_and_size_once() {
+    use crate::minidump_modules::{
+        HeaderLayout, HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource,
+        ModuleProvenance, ModuleSet, SetModule,
+    };
+    let member =
+        |base: u64, size: u64, provenance: ModuleProvenance, name: Option<&str>| SetModule {
+            base,
+            size,
+            header_verdict: match &provenance {
+                ModuleProvenance::HeaderSweep { .. } => HeaderVerdict::Executable,
+                ModuleProvenance::MappedImageRegion { .. } => HeaderVerdict::MemoryManager,
+                _ => HeaderVerdict::Undecided,
+            },
+            provenance,
+            name: name.map(|text| ModuleName {
+                text: text.to_string(),
+                source: ModuleNameSource::ModuleList,
+            }),
+            other_names: Vec::new(),
+            extent: ModuleExtent {
+                claimed: size,
+                header: None,
+                allocation: None,
+                typed: None,
+            },
+            bytes: ModuleCapture {
+                captured: 0,
+                header: false,
+            },
+        };
+    let sweep = ModuleProvenance::HeaderSweep {
+        section_count: 1,
+        layout: HeaderLayout::Mapped,
+    };
+    let set = ModuleSet {
+        modules: vec![
+            member(0x1000_0000, 0x1000, ModuleProvenance::Listed, Some("first.dll")),
+            member(0x2000_0000, 0x1000, sweep.clone(), Some("swept.dll")),
+            member(0x2000_0000, 0x2000, ModuleProvenance::Listed, Some("b.dll")),
+            member(0x3000_0000, 0x3000, ModuleProvenance::Listed, Some("c.dll")),
+        ],
+        ..ModuleSet::default()
+    };
+    let listed = vec![
+        (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000),
+        (r"C:\w\b-again.dll".to_string(), 0x2000_0000, 0x2000),
+        (r"C:\w\c-other-size.dll".to_string(), 0x3000_0000, 0x4000),
+        (r"C:\w\swept-size.dll".to_string(), 0x2000_0000, 0x1000),
+    ];
+    let selected = super::super::dump::set_records(&listed, &set);
+    let got: Vec<(String, u64, u64)> = selected
+        .records
+        .iter()
+        .map(|member| (member.path.clone(), member.base, member.size))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000),
+            ("first.dll".to_string(), 0x1000_0000, 0x1000),
+            ("swept.dll".to_string(), 0x2000_0000, 0x1000),
+            ("c.dll".to_string(), 0x3000_0000, 0x3000),
+        ]
+    );
+    assert!(selected.unread.is_empty(), "{:?}", selected.unread);
+}

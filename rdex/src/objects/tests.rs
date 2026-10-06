@@ -3479,6 +3479,9 @@ fn in_order_refuses_each_list_out_of_order_or_twice() {
 #[cfg(test)]
 mod mutants;
 
+#[cfg(test)]
+mod dump_wiring;
+
 /// The census's records over a module set (the integration of task MODSRC):
 /// the stream's modules first, in the stream's order and with the stream's
 /// paths — so a dump whose stream holds every image is ranked exactly as
