@@ -3260,6 +3260,18 @@ fn the_reservation_end_is_read_from_the_rows_that_share_an_allocation() {
     ];
     let reservations = Reservations::of(&rows);
     assert_eq!(reservations.end_at(0x7ff0), Some(0x9000));
+    // The middle row's chain continues to the same top. A break in the
+    // continuation (`==` flipped, or `index + 1` turned into a product)
+    // stops that row at its own end.
+    assert_eq!(reservations.end_at(0x5100), Some(0x9000));
+    // One byte past a row is not inside it. `sp >= end || allocation >= base`
+    // turned into `&&` would keep that address and answer the chain top.
+    let gap = [(0x1000u64, 0x2000, 0x1000), (0x6000, 0x9000, 0x1000)];
+    assert_eq!(Reservations::of(&gap).end_at(0x9000), None);
+    // A row whose allocation base sits above the row is not a reservation.
+    // The second `||` turned into `&&` would accept it.
+    let above = [(0x6000u64, 0x7000, 0x8000), (0x8000, 0x9000, 0x8000)];
+    assert_eq!(Reservations::of(&above).end_at(0x6500), None);
     assert_eq!(reservations.end_at(0x9800), None, "a row that names itself");
     assert_eq!(reservations.end_at(0xb000), None, "no row holds it");
     // AllocationBase = BaseAddress on every row (task MODSRC's writers).
