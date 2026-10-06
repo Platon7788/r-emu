@@ -83,6 +83,70 @@ The strongest case for B: on ordinary NT-heap programs it is nearly as precise a
 ## Falsifier
 Run the measurement above. If B matches the classifier's precision and recall on every witness location, the classifier is over-built and B wins. If reachability adds no precision over heap context plus MI consistency, drop it.
 
+## Measured again (2026-10-06, fix round G5b)
+
+**1. `TypesClosed`.** The leaf-class rule rested on a closed world. A class derived from a leaf could live in a module the census did not read, and an object in the leaf's constructor (part of such a derived object) would read exact at proven. The rule now applies only when the type recovery is positively complete. Each of these opens it, with a reason:
+
+- a module cut by a ceiling (`modules_cut`);
+- a module refused (`types_refused`) or read in part (`types_partial`);
+- a boundary module whose IAT holds a known head, or whose IAT is not read (`imports_head`);
+- any unread code (`code_unread`).
+
+Otherwise every class whose lifecycle is open is `at_least`. The `ctypes` facts line says which. RED: the ceiling-cut fixture reads `exact` without the gate. GREEN: every full witness cell and every real `00` dump is `closed`, so the witness tiers are unchanged. The normal, privrw and filter writers are open (`types_partial+imports_head+code_unread`).
+
+**2. `StackBase` from independent sources.** The dangerous forge is downward: a TEB `StackBase` lowered (still above SP) truncated the scan and hid a parked constructor, giving `live:complete`. Now:
+
+- The TEB's base is certified only when an independent source agrees exactly:
+  - the end of the stack's reservation in the memory-info list (the contiguous rows sharing the allocation base of the row that holds SP; not trusted where a row names itself as its allocation);
+  - or the end of the thread list's stack descriptor (presented world only).
+- The scan reads to the highest base any source gives.
+- Each disagreement is its own reason (`stack_base_disagrees_reservation`, `stack_base_disagrees_descriptor`), with the values in a `PE0197`. No source at all is `stack_base_unproven`.
+- The G5 check ("limit..base in one reservation, or captured whole") is gone: it passed the downward forge.
+
+RED:
+
+- The unit fixture says `live:complete` with the TEB's base alone; read to the descriptor's end, the hidden frame decides `in_construction`.
+- The new `lower-stack-base` injection (TEB base of the thread parked constructing `Built` set to SP+0x10) with G5's extractor (`4c1f1171`): 7/7 legs NOT REPORTED, `Built` read `live:complete`.
+
+GREEN: 7/7 reported. The judged `live:complete` count goes to 0 with `stack_base_disagrees_descriptor`, and no refuted `live`.
+
+| Source over the corpus's thread worlds | witness | real |
+|---|---|---|
+| reservation (memory-info) | 145 | 117 |
+| descriptor (thread list) | 408 | 476 |
+| unproven | 86 | 0 |
+| disagrees | 0 | 0 |
+
+No writer was seen rounding: every agreeing source agreed exactly, so no page tolerance was added.
+
+The 86 unproven worlds are all the 32-bit world of a WOW64 dump written by a 64-bit writer without a memory-info list (`10-dbghelp64-full-mid`, `21-cdbx64-mf-mid` on the three x86 legs). There the descriptor is the 64-bit stack's, so nothing independent names the 32-bit `StackBase`. Those 6 cells now certify nothing, and the floor says so instead of failing. Their objects' lifecycles are `unknown`, so the x86 legs' proven counts fall to 120, 120 and 108 (base classes there are `at_least`).
+
+No real thread drops out.
+
+**3. Cancel latency, located.** `cancel_latency` under `RDEX_LATENCY_WHERE=1` names the rdex frames, with source lines, at both ends of the largest gap and at each cancel's first `true`. `RDEX_LATENCY_WHERE_MIN=<ms>` lists every gap of at least that length. Results:
+
+- **G4, G5 and the start of G5b:** the largest stretch ran from the function map fingerprint's last ask to `module_types`' next one, 33–41 ms, at the same ask number in all three.
+- **Splitting it** found the end of the function map build, where its index maps (`Heavy`) and evidence lists were freed on the building thread, about 23 ms.
+- **Fixes:**
+  - `Heavy` and the builder's evidence lists now go to the reaper on success too, as they already did on a cancel;
+  - `function_spans` asks every 1024 functions;
+  - a cancelled module's `TypeInfo` and the analysed modules' types are buried.
+- **Final run:** largest gap 26.17 ms (from `delay_load_stubs`); worst of 8 cancels 36.44 ms, all CPU, its first `true` in `rttiless::find`; the rest 0.1–12.6 ms.
+- **What remains:** the largest stretch left is the end of `rttiless::find` (`bind_by_writers` and its frees), 20–44 ms depending on load.
+
+**4. The dllimport witness** (`rdex/tests/heap_witness/imp16`, standalone, not in the matrix):
+
+- `imp16.dll` exports `Imp16` with a `__forceinline` constructor.
+- `parker.dll` has no vftable of its own. MSVC emits `mov r8,[__imp_??_7Imp16@@6B@]; mov [rax],r8`, then calls `imp16_park`, which parks the thread there.
+
+| Extractor | the parked `Imp16`, x64 and x86 `/O2` |
+|---|---|
+| G4 | `live` |
+| G5 | `unknown:incomplete=unread_frame`, class `exact` |
+| G5b | `unknown:incomplete=unread_frame`, class `at_least`, types `open imports_head+code_unread` |
+
+The hypothesis holds at the witness level: before G5 the parked frame passed as a boundary.
+
 ## Measured again (2026-10-05, fix round G5)
 
 Two rulings. **R1, a whitelist:** `Live` only from a completeness certificate per thread world whose every condition was positively established. These conditions are needed for a world:
