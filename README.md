@@ -4,7 +4,7 @@
 
 **A pure-Rust x86-64 CPU emulator with a Unicorn-Engine-like API.**
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange.svg)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.99-orange.svg)](https://www.rust-lang.org)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg)](https://doc.rust-lang.org/edition-guide/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#license)
 [![Arch](https://img.shields.io/badge/target-x86--64-lightgrey.svg)](#)
@@ -337,8 +337,8 @@ accident* is what it exists to prevent.
 
 - **Toolchain is `stable`** (`rust-toolchain.toml`, which records why the exact pin was
   abandoned and what `stable` moving costs); the workspace MSRV is a separate number,
-  `rust-version = "1.98"`, a floor on what this code needs rather than a claim about what is
-  installed. This line used to say the toolchain was pinned to 1.98.0, which the file it cites
+  `rust-version = "1.99"`, the minimum supported compiler. This line used to say the
+  toolchain was pinned to 1.98.0, which the file it cites
   had already stopped saying.
 - **Tests must run on an x86-64 host with AVX** — the differential oracle JITs the
   instruction under test and runs it on the *host* CPU. Non-AVX / cross-arch hosts skip those cases.

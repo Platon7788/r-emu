@@ -10,6 +10,7 @@
 name = "rdex-fuzz"
 version = "0.0.0"
 edition = "2024"
+rust-version = "1.99"
 publish = false
 
 [package.metadata]
@@ -17,7 +18,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-arbitrary = "1.4.2"
+arbitrary = "1.5.0"
 # The library's publishable shape: no PDB, no rayon — one thread, so the
 # counting allocator sees every byte the reader allocates.
 rdex = { path = "..", default-features = false }
@@ -33,7 +34,7 @@ object = { version = "0.40", default-features = false, features = [
 
 [build-dependencies]
 # `build.rs` compiles `sancov_sections.c` on Windows MSVC (see there).
-cc = "1.4.7"
+cc = "1.6.0"
 
 [workspace]
 members = ["."]

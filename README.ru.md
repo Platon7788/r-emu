@@ -4,7 +4,7 @@
 
 **Эмулятор процессора x86-64 на чистом Rust с API в стиле Unicorn Engine.**
 
-[![MSRV](https://img.shields.io/badge/MSRV-1.98-orange.svg)](https://www.rust-lang.org)
+[![MSRV](https://img.shields.io/badge/MSRV-1.99-orange.svg)](https://www.rust-lang.org)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg)](https://doc.rust-lang.org/edition-guide/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#лицензия)
 [![Arch](https://img.shields.io/badge/target-x86--64-lightgrey.svg)](#)
@@ -344,8 +344,8 @@ PDB-ветки трёх оракулов `rdex` (`function_map_host_oracle.rs`, 
 
 - **Тулчейн — `stable`** (`rust-toolchain.toml`, где записано, почему точный пин был отменён
   и чего стоит движение `stable`); MSRV воркспейса — это отдельное число,
-  `rust-version = "1.98"`: нижняя граница того, что нужно этому коду, а не утверждение о
-  том, что установлено. Эта строка раньше говорила, что тулчейн зафиксирован на 1.98.0, —
+  `rust-version = "1.99"`: минимальная поддерживаемая версия компилятора.
+  Эта строка раньше говорила, что тулчейн зафиксирован на 1.98.0, —
   файл, на который она ссылается, к тому моменту это уже не говорил.
 - **Тесты должны запускаться на хосте x86-64 с AVX** — дифференциальный оракул JIT-компилирует
   тестируемую инструкцию и исполняет её на CPU *хоста*. На хостах без AVX / другой архитектуры

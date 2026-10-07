@@ -150,7 +150,7 @@ debug-assertions = true
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.99"
 authors = ["trumank"]
 description = "Pure Rust AMD64 emulator with Unicorn Engine-like API"
 license = "MIT OR Apache-2.0"

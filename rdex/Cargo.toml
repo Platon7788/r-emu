@@ -141,14 +141,14 @@ proptest = { version = "1.11", default-features = false, features = ["std"] }
 # same decoding the fuzz target (`rdex/fuzz/`) uses. The latest stable on
 # crates.io the day it was added (`cargo search arbitrary`, 2026-09-27:
 # 1.4.2); no `derive`, the input's impl is written by hand.
-arbitrary = "1.4.2"
+arbitrary = "1.5.0"
 # Wave 6 (D2): `tests/cxx_fixture/` compiles checked-in C/C++ sources at test
 # time with the host's own `cl.exe` (x64 and x86) and clang, and `cc` is how a
 # Rust program finds an installed MSVC without anyone having run `vcvars` —
 # `cc::windows_registry::find_tool` reads the registry and the VS installer's
 # own records and hands back the compiler with `INCLUDE`/`LIB`/`PATH` set. Used
 # only for that discovery; the compile itself is our own `Command`.
-cc = "1.4.7"
+cc = "1.6.0"
 # Wave 6 (D4): `benches/readers.rs`. Same crate and the same feature choice as
 # `remu64`'s benches — `plotters` and criterion's own `rayon` dropped, because
 # both are build cost on every `cargo clippy --workspace --all-targets`.

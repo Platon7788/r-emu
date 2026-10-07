@@ -16,6 +16,9 @@
 # `rust-version` in the workspace Cargo.toml is the MSRV and stays a separate
 # number: it is a floor on what this code needs, not a statement about what is
 # installed here.
+#
+# The 2026-10-07 dependency refresh uses Rust 1.99.0 stable and raises the
+# workspace's minimum supported compiler to 1.99.
 channel = "stable"
 components = ["rustfmt", "clippy"]
 profile = "default"
