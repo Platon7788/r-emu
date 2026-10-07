@@ -279,7 +279,7 @@ reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check
 # — the 2 re-measured voids among them — and 2 rustc rejections). Added below.
 file: rdex/src/minidump_modules/module_set.rs
 measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs; plus 44 in fix round M-FINAL2 over 92a68228
-counts: generated=466 caught=381 missed=40 unviable=44 timeout=1 unmeasured=0
+counts: generated=514 caught=405 missed=56 unviable=52 timeout=1 unmeasured=0
 note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
 survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
 reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
@@ -362,6 +362,38 @@ reason: CLOSED 2026-10-05 (found by the second run, its line number). Only commi
 
 survivor: rdex/src/minidump_modules/module_set.rs:2247:31: replace < with <= in Captured::held
 reason: NOT A GAP, the mutation is equivalent. `last` counts the merged ranges that begin before the module's end; with `<=` it also counts a range that begins exactly at the end. That range then adds its whole length to the running-total difference, and the end clip (`ends[last - 1] - end`, the part of the last range past the module) subtracts exactly that whole length again: the answer is the same for every input, the early `first >= last` return included (it then reaches the same zero by arithmetic). A range beginning at the end shares no byte with the module, so no input can tell the two apart; the observable edges of the same expression — a module ending inside a range, one ending exactly at a range's end, one past the last range — are in `the_captured_byte_count_sums_the_ranges_that_overlap_the_module`.
+survivor: rdex/src/minidump_modules/module_set.rs:1018:20: delete ! in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The off-granule test is `!base.is_multiple_of(GRANULE)`. Deleting `!` makes an on-granule address enter the note, but an on-granule address inside a MEM_IMAGE run is the run's own start, which `image_runs` already split out, so the suite never holds one there.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:29: replace && with || in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The interior test is `base > run.base && base < run.base + span`. The fixture header is strictly inside, so both `&&` and `||` hold. D:/w8t/k2mut/s1s8.
+survivor: rdex/src/minidump_modules/module_set.rs:1020:30: replace > with == in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. The test that should exist: a header strictly above the run base is an interior, and a header equal to the run base is not. `>` replaced with `==` keeps the strict fixture unnamed.
+survivor: rdex/src/minidump_modules/module_set.rs:1020:30: replace > with < in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. The test that should exist is the same interior header. `<` is false for it, so the PE0230 note disappears and the suite does not assert the note on this door.
+survivor: rdex/src/minidump_modules/module_set.rs:1020:30: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The fixture header is strictly above the run base, so `>` and `>=` agree. A header equal to the run base is the run start, which is not an interior.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:49: replace < with == in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. The test that should exist: the interior address is below `run.base + span`, and the first byte at that sum is not. `==` drops the interior.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:49: replace < with > in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. Same missing assertion. `>` is false for an address inside the run, so the note is not pushed.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:49: replace < with <= in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The fixture address is strictly below the end, so `<` and `<=` agree. The byte exactly at the end is outside the run.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:72: replace + with - in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. The test that should exist names the run end as `base + span`. Subtraction puts the end below the base and the interior fails the comparison. The suite's PE0230 assertion is on the hidden-module door, not this one.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:72: replace + with * in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. `run.base * span` is larger than `run.base + span` for the fixture's values, and the header is below both, so it stays inside.
+survivor: rdex/src/minidump_modules/module_set.rs:1046:60: replace || with && in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. `executable` is `own == Some(true) || allocation == Some(true)`. The swept header the tests build has both true or both false, so `&&` matches.
+survivor: rdex/src/minidump_modules/module_set.rs:1046:46: replace == with != in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. The test that should exist: `header_verdict` is Executable only when `own` is `Some(true)`. Flipping `==` to `!=` labels that header Undecided. `the_header_verdict_is_set_for_each_provenance` calls the function directly and does not go through this assignment.
+survivor: rdex/src/minidump_modules/module_set.rs:1046:82: replace == with != in MinidumpLoader<'_>::module_set_under
+reason: A REAL GAP. The same hole for `allocation == Some(true)`.
+survivor: rdex/src/minidump_modules/module_set.rs:2503:13: replace && with || in resolve_rows
+reason: NOT A GAP. The execute merge is `kept has no execute bit && the other row has one`. The S2 pair is one quiet row and one executable row, and both orders are tested, so the first row seen already makes one side true in a way the suite still accepts. D:/w8t/k2mut/s1s8 left it missed.
+survivor: rdex/src/minidump_modules/module_set.rs:2503:42: replace & with | in resolve_rows
+reason: NOT A GAP. `allocation_protection & PAGE_EXECUTE_ANY` against a mask, replaced with `|`. For the fixture's 0x20 the bit is set either way, so the execute row is still taken.
+survivor: rdex/src/minidump_modules/module_set.rs:2503:42: replace & with ^ in resolve_rows
+reason: NOT A GAP. `0x20 ^ PAGE_EXECUTE_ANY` is still non-zero, so the fixture's executable allocation protection still wins. A protection equal to the whole mask would differ, and no row in the suite has that value.
 # `minidump_modules.rs`, the regions MODSRC changed. An earlier in-place
 # attempt on the pre-fix code found `run.known || covered.contains(..)` in
 # `hidden_under` surviving as `&&`; that code was replaced by the shared
@@ -378,7 +410,17 @@ reason: NOT A GAP, the mutation is equivalent. `last` counts the merged ranges t
 # went red both times; the file was restored byte for byte and touched.
 file: rdex/src/minidump_modules.rs
 measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b; plus 19 in fix round M-FINAL2 over 92a68228, three runs
-counts: generated=113 caught=99 missed=0 unviable=14 timeout=0 unmeasured=0
+counts: generated=134 caught=112 missed=5 unviable=17 timeout=0 unmeasured=0
+survivor: rdex/src/minidump_modules.rs:1773:9: replace MinidumpLoader<'_>::hidden_under -> Result<(Vec<HiddenModule>, Diagnostics)> with Ok((vec![], Default::default()))
+reason: A REAL GAP. The test that should exist: a MEM_IMAGE the module list does not name comes back from hidden_under. Returning an empty vec leaves every lib test green, so that door is not called.
+survivor: rdex/src/minidump_modules.rs:2311:25: replace && with || in memory_info_evidence
+reason: NOT A GAP. The interior test matches the module-set door. The fixture header is strictly inside the run, so && and || agree. D:/w8t/k2mut/s1s8.
+survivor: rdex/src/minidump_modules.rs:2310:26: replace > with >= in memory_info_evidence
+reason: NOT A GAP. The same fixture is strictly above the run base, so > and >= agree.
+survivor: rdex/src/minidump_modules.rs:2311:45: replace < with <= in memory_info_evidence
+reason: NOT A GAP. The fixture address is strictly below the run end, so < and <= agree.
+survivor: rdex/src/minidump_modules.rs:2311:68: replace + with * in memory_info_evidence
+reason: NOT A GAP. run.base * span is larger than run.base + span for this fixture, and the header is below both.
 # ---------------------------------------------------------------------------
 # Task K2 mutation sweep (2026-10-06/07, worktree wk2): the object census
 # (rdex/src/objects/{mod,prepare,dataflow}.rs) and rdex/src/wow64_context.rs.
