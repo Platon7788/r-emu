@@ -1296,3 +1296,40 @@ fn both_doors_judge_allocation_bases_with_the_other_worlds_ldr_images() {
         );
     }
 }
+
+/// S4, the module set's door: a page-aligned header 0x1000 into a `MEM_IMAGE`
+/// run that no header starts — an image region whose extent nothing proves —
+/// is not its own member and not dropped in silence: one `PE0230` names it
+/// and the run it sits in. The hidden-module door's twin is
+/// `an_off_granule_header_in_an_unproven_image_run_is_named`.
+#[test]
+fn the_module_set_names_an_off_granule_header_inside_an_unproven_image_run() {
+    const MEM_IMAGE: u32 = 0x100_0000;
+    let run = 0x2000_0000u64;
+    let header = run + 0x1000;
+    let (mut spec, _) = standard();
+    let (_, x86) = mapped(WITNESS_X86);
+    spec.ranges.push((header, x86[..0x1000].to_vec()));
+    spec.info = Some(vec![(run, run, 0x8000, MEM_COMMIT)]);
+    spec.kinds.insert(run, MEM_IMAGE);
+    let file = DumpFile::write("off-granule-in-run", &spec);
+    let set = file.load().module_set().expect("the module set answers");
+    assert!(
+        set.modules.iter().all(|module| module.base != header),
+        "the header is inside the run, not a member of its own"
+    );
+    let named: Vec<_> = set
+        .diagnostics
+        .by_code("PE0230")
+        .into_iter()
+        .filter(|entry| entry.subject == format!("{header:#x}"))
+        .collect();
+    assert_eq!(named.len(), 1, "{}", set.diagnostics);
+    assert!(
+        named[0].message.contains(&format!(
+            "inside the MEM_IMAGE run at {run:#x}, whose extent is not proven"
+        )),
+        "{}",
+        named[0].message
+    );
+}
