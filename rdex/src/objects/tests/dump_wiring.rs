@@ -76,6 +76,8 @@ struct Spec {
     /// The `TimeDateStamp` a module record carries, by base (zero when
     /// absent).
     stamps: std::collections::BTreeMap<u64, u32>,
+    /// A memory-info row's `Type`, by its base (`MEM_PRIVATE` when absent).
+    kinds: std::collections::BTreeMap<u64, u32>,
 }
 
 /// A `CONTEXT_AMD64` with `rip` and `rsp`.
@@ -215,7 +217,10 @@ fn build(spec: &Spec) -> Vec<u8> {
             le64(&mut info, size);
             le32(&mut info, state);
             le32(&mut info, 0x04);
-            le32(&mut info, 0x2_0000);
+            le32(
+                &mut info,
+                spec.kinds.get(&base).copied().unwrap_or(0x2_0000),
+            );
             le32(&mut info, 0);
         }
         streams.push((MEMORY_INFO_LIST_STREAM, info));
@@ -1171,4 +1176,123 @@ fn a_stream_entry_pairs_with_the_listed_member_of_its_base_and_size_once() {
         ]
     );
     assert!(selected.unread.is_empty(), "{:?}", selected.unread);
+}
+
+/// S3, through each door's real input: a WOW64 dump whose presented (64-bit)
+/// world lists one image whose `MEM_IMAGE` rows each name their own base — no
+/// `AllocationBase` recorded for it — and whose other (32-bit) world's `Ldr`
+/// lists two images whose rows record it. Judged on the presented world
+/// alone the writer records the field for no image (`PE0231`, no `PE0232`);
+/// judged on both worlds' headers it records it for two of three, so the one
+/// image is the inconsistency (`PE0232`). The hidden-module door must reach
+/// the 32-bit `Ldr` bases itself (`hidden_under`); the module set already
+/// did.
+#[test]
+fn both_doors_judge_allocation_bases_with_the_other_worlds_ldr_images() {
+    const MEM_IMAGE: u32 = 0x100_0000;
+    const PEB64: u64 = 0x71_0000;
+    const PEB32: u64 = 0x70_0000;
+    const LDR32: u64 = PEB32 + 0x100;
+    let others = [0x3000_0000u64, 0x3010_0000];
+    let entries = [PEB32 + 0x200, PEB32 + 0x300];
+
+    let (mut spec, _) = standard();
+    let (presented, presented_size) = (spec.modules[0].1, u64::from(spec.modules[0].2));
+    // The TEB64 names its PEB; the TEB32 sits 0x2000 above it and names
+    // itself and the PEB32.
+    let teb64_page = &mut spec
+        .ranges
+        .iter_mut()
+        .find(|(start, _)| *start == TEB)
+        .expect("standard() captures the TEB64")
+        .1;
+    teb64_page[0x60..0x68].copy_from_slice(&PEB64.to_le_bytes());
+    let (teb32_at, mut teb32_page) = teb32(
+        u32::try_from(TEB + 0x2000).expect("a low TEB"),
+        0x40_0000,
+        0x3f_0000,
+    );
+    teb32_page[0x30..0x34].copy_from_slice(&(PEB32 as u32).to_le_bytes());
+    spec.ranges.push((teb32_at, teb32_page));
+
+    // PEB32.Ldr, its three heads, and two entries on InLoadOrder; the other
+    // two lists empty (each head naming itself).
+    let mut peb = vec![0u8; 0x1000];
+    let at = |a: u64| usize::try_from(a - PEB32).expect("in the page");
+    let put32 = |page: &mut Vec<u8>, a: u64, v: u64| {
+        page[at(a)..at(a) + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    };
+    put32(&mut peb, PEB32 + 0x0c, LDR32);
+    let load_head = LDR32 + 0x0c;
+    put32(&mut peb, load_head, entries[0]);
+    put32(&mut peb, load_head + 4, entries[1]);
+    for head in [LDR32 + 0x14, LDR32 + 0x1c] {
+        put32(&mut peb, head, head);
+        put32(&mut peb, head + 4, head);
+    }
+    put32(&mut peb, entries[0], entries[1]);
+    put32(&mut peb, entries[0] + 4, load_head);
+    put32(&mut peb, entries[1], load_head);
+    put32(&mut peb, entries[1] + 4, entries[0]);
+    // The x86 witness's header page at each 32-bit base: SizeOfImage from it.
+    let (_, x86) = mapped(WITNESS_X86);
+    let x86_size = x86.len() as u64;
+    for (&entry, &base) in entries.iter().zip(&others) {
+        put32(&mut peb, entry + 0x18, base);
+        put32(&mut peb, entry + 0x20, x86_size);
+        spec.ranges.push((base, x86[..0x1000].to_vec()));
+    }
+    spec.ranges.push((PEB32, peb));
+
+    // The presented image's rows each name their own base; the 32-bit
+    // images' rows name theirs.
+    let mut rows = vec![
+        (presented, presented, 0x1000, MEM_COMMIT),
+        (
+            presented + 0x1000,
+            presented + 0x1000,
+            presented_size - 0x1000,
+            MEM_COMMIT,
+        ),
+    ];
+    for &base in &others {
+        rows.push((base, base, x86_size, MEM_COMMIT));
+    }
+    for row in &rows {
+        spec.kinds.insert(row.0, MEM_IMAGE);
+    }
+    rows.sort_unstable();
+    spec.info = Some(rows);
+
+    let file = DumpFile::write("wow64-witness", &spec);
+    // A 64-bit writer's dump of a WOW64 process: read as the x86-64 process
+    // it describes, the presented world 64-bit and the other one 32-bit.
+    let loader = MinidumpLoader::load_native_view_of_wow64(&file.0)
+        .expect("the fixture dump loads as its native view");
+    let (_, hidden) = loader
+        .hidden_modules_with_diagnostics()
+        .expect("the lenient door answers");
+    let set = loader.module_set().expect("the module set answers");
+    for (door, diagnostics) in [("hidden", &hidden), ("set", &set.diagnostics)] {
+        let unrecorded = diagnostics.by_code("PE0231");
+        assert_eq!(unrecorded.len(), 1, "{door}: {diagnostics}");
+        assert!(
+            unrecorded[0].message.contains("in 1 of the 3 images"),
+            "{door}: the 32-bit Ldr images are judged too: {}",
+            unrecorded[0].message
+        );
+        let inconsistent = diagnostics.by_code("PE0232");
+        assert_eq!(
+            inconsistent.len(),
+            1,
+            "{door}: two of three record the field, so the one is inconsistent: {diagnostics}"
+        );
+        assert!(
+            inconsistent[0]
+                .message
+                .contains(&format!("and not for 1 ({presented:#x}).")),
+            "{door}: {}",
+            inconsistent[0].message
+        );
+    }
 }
