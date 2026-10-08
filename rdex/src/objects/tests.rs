@@ -773,13 +773,13 @@ fn the_typed_words_project_into_the_corpus_format_unchanged() {
         type_descriptors: Vec::new(),
         seed_steps: 0,
         types_open: vec![TypesReason::ModulesCut, TypesReason::CodeUnread],
-        stack_bases: BTreeMap::from([("descriptor".to_string(), 3)]),
+        stack_bases: BTreeMap::from([("stack_base_single_source".to_string(), 3)]),
     };
     let mut out = String::new();
     write_facts(&mut out, &census);
     assert_eq!(
         out,
-        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tembedded\tobserved\tpool\tabc\tat_least\tobject.pool,object.reach.stack\tin_destruction:incomplete=ip_not_read+no_seed\nvword\t64\t20\t30\nctypes\topen\tmodules_cut+code_unread\ncstackbase\tdescriptor\t3\n"
+        "census\trefused:cap\t3\t1\ncobject\t32\t1234\tembedded\tobserved\tpool\tabc\tat_least\tobject.pool,object.reach.stack\tin_destruction:incomplete=ip_not_read+no_seed\nvword\t64\t20\t30\nctypes\topen\tmodules_cut+code_unread\ncstackbase\tstack_base_single_source\t3\n"
     );
     // Every word of every enum is the word the comparator parses.
     assert_eq!(
@@ -3457,32 +3457,33 @@ fn an_absent_stretch_is_named_and_a_held_one_is_not() {
 #[test]
 fn a_stack_base_is_certified_only_by_an_agreeing_independent_source() {
     use super::dump::stack_base_verdict;
-    let v = stack_base_verdict(0x9000, Some(0x9000), Some(0x9000), true);
+    let v = stack_base_verdict(0x9000, Some(0x9000), Some(0x9000));
     assert_eq!(
         (v.scan_to, v.how, v.reasons.len()),
         (0x9000, "reservation", 0)
     );
-    let v = stack_base_verdict(0x9000, None, Some(0x9000), true);
-    assert_eq!((v.how, v.reasons.len()), ("descriptor", 0));
-    // S9, witness corpus 2026-10-06: descriptor equals TEB on 784/784 threads.
-    // With no memory-info list that is one source, and the certificate is
-    // incomplete. A list that simply has no row for this stack still has the
-    // descriptor as a second source.
-    let v = stack_base_verdict(0x9000, None, Some(0x9000), false);
+    // S9, witness corpus 2026-10-06: the thread list's stack descriptor equals
+    // the TEB's StackBase on 784/784 threads, so a descriptor that repeats the
+    // TEB is no second witness. With no agreeing reservation that is one
+    // source and the certificate is incomplete, whether or not the dump has a
+    // memory-info list (one with no row for this stack is no witness either):
+    // the verdict no longer asks whether there is one.
+    let v = stack_base_verdict(0x9000, None, Some(0x9000));
     assert_eq!(
-        (v.how, v.reasons),
+        (v.scan_to, v.how, v.reasons),
         (
+            0x9000,
             "stack_base_single_source",
             vec![LifecycleReason::StackBaseSingleSource]
         )
     );
-    let v = stack_base_verdict(0x9000, None, None, false);
+    let v = stack_base_verdict(0x9000, None, None);
     assert_eq!(
         (v.how, v.reasons),
         ("unproven", vec![LifecycleReason::StackBaseUnproven])
     );
     // Lowered: the scan goes to the higher base, nothing certified.
-    let v = stack_base_verdict(0x8000, Some(0x9000), Some(0x9000), true);
+    let v = stack_base_verdict(0x8000, Some(0x9000), Some(0x9000));
     assert_eq!(v.scan_to, 0x9000);
     assert_eq!(
         v.reasons,
@@ -3496,7 +3497,7 @@ fn a_stack_base_is_certified_only_by_an_agreeing_independent_source() {
         vec!["reservation_delta=+0x1000", "descriptor_delta=+0x1000"]
     );
     // Raised into a neighbour: the scan reads it (more words), nothing certified.
-    let v = stack_base_verdict(0xa000, None, Some(0x9000), false);
+    let v = stack_base_verdict(0xa000, None, Some(0x9000));
     assert_eq!((v.scan_to, v.how), (0xa000, "disagrees"));
     assert_eq!(v.deltas, vec!["descriptor_delta=-0x1000"]);
 }
@@ -3533,7 +3534,7 @@ fn a_lowered_stack_base_cannot_hide_a_constructor_frame() {
     assert_eq!(life_at(&g5, a), Some("live"));
     assert!(claims_live(&g5, a), "the hole: live on a complete basis");
     // G5b: the verdict's bound and reasons.
-    let v = super::dump::stack_base_verdict(teb, None, Some(descriptor), true);
+    let v = super::dump::stack_base_verdict(teb, None, Some(descriptor));
     let reasons: Vec<(Option<u8>, LifecycleReason)> =
         v.reasons.iter().map(|&r| (Some(8), r)).collect();
     let t = thread(v.scan_to);
@@ -3957,5 +3958,115 @@ fn the_witness_corpus_compares_the_stack_descriptor_with_the_teb() {
         res_ne,
         no_res
     );
+    assert!(!dumps.is_empty());
+}
+
+/// S9 follow-up, a measurement (run with `--ignored`; the corpus is not in the
+/// repository): for every thread world of every witness dump, the TEB's
+/// `StackBase`, the end of the memory-info reservation holding the stack, and
+/// for the 64-bit world of a WOW64 thread the CPU area `TlsSlots[1]` names and
+/// whether `wow64_context` validates it. Prints one line per world and a
+/// summary of `(reservation - StackBase, slot - StackBase, reservation - slot,
+/// valid)` by leg.
+#[test]
+#[ignore = "reads D:\rdex-corpus"]
+fn the_witness_corpus_measures_the_wow64_stack_gap() {
+    use super::dump::{Reservations, stack_allocations, world_stack};
+    use crate::teb_worlds::{MemoryWords, TebWidth, TebWords, teb_of_width};
+    let root = std::path::PathBuf::from(r"D:\rdex-corpus\witness");
+    let mut dumps = Vec::new();
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("corpus").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("dmp") {
+                dumps.push(path);
+            }
+        }
+    }
+    dumps.sort();
+    let mut summary: BTreeMap<String, u64> = BTreeMap::new();
+    for path in &dumps {
+        let leg = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let loader = match crate::MinidumpLoader::load(path) {
+            Ok(loader) => loader,
+            Err(_) => match crate::MinidumpLoader::load_native_view_of_wow64(path) {
+                Ok(loader) => loader,
+                Err(_) => continue,
+            },
+        };
+        let memory = loader.memory_view();
+        let words = MemoryWords(&memory);
+        let reservations = stack_allocations(&loader).map(|rows| Reservations::of(&rows));
+        let presented = match loader.architecture() {
+            crate::ProcessArchitecture::X64 => 64,
+            _ => 32,
+        };
+        for (thread_id, listed) in loader.listed_tebs() {
+            for (width, bits) in [(TebWidth::Bits64, 64), (TebWidth::Bits32, 32)] {
+                let Ok((_low, high)) = world_stack(&words, thread_id, listed, width) else {
+                    continue;
+                };
+                let reservation = reservations
+                    .as_ref()
+                    .and_then(|r| r.end_at(high.saturating_sub(1)));
+                let wow64 = teb_of_width(&words, thread_id, listed, TebWidth::Bits32).is_ok()
+                    && teb_of_width(&words, thread_id, listed, TebWidth::Bits64).is_ok();
+                let (slot, valid) = if bits == 64 && wow64 {
+                    let teb64 = teb_of_width(&words, thread_id, listed, TebWidth::Bits64)
+                        .expect("proven above")
+                        .address;
+                    let slot = words.u64_at(teb64 + 0x1488);
+                    let native = crate::thread_context::ThreadContext::from_x86_registers(
+                        thread_id,
+                        0,
+                        0,
+                        [0; 8],
+                        0,
+                        &[0u8; 512],
+                    );
+                    let valid = crate::wow64_context::thirty_two_bit_context(
+                        &memory,
+                        &native,
+                        crate::wow64_context::CODE_SELECTOR_64,
+                        teb64,
+                    )
+                    .is_ok();
+                    (slot, Some(valid))
+                } else {
+                    (None, None)
+                };
+                let d = |a: Option<u64>, b: Option<u64>| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let v = i128::from(a) - i128::from(b);
+                        if v < 0 {
+                            format!("-{:#x}", -v)
+                        } else {
+                            format!("{v:#x}")
+                        }
+                    }
+                    _ => "-".to_string(),
+                };
+                let line = format!(
+                    "presented={presented} world={bits} wow64={wow64} res-base={} slot-base={} res-slot={} valid={valid:?}",
+                    d(reservation, Some(high)),
+                    d(slot, Some(high)),
+                    d(reservation, slot),
+                );
+                eprintln!("GAP {leg}/{name} thread {thread_id} {line}");
+                *summary.entry(format!("{leg} {line}")).or_default() += 1;
+            }
+        }
+    }
+    for (key, count) in &summary {
+        eprintln!("SUM {count:5} {key}");
+    }
     assert!(!dumps.is_empty());
 }

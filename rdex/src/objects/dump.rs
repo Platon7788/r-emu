@@ -926,7 +926,7 @@ pub(super) fn thread_roots(
             let descriptor = (width == presented)
                 .then(|| descriptors.get(&thread_id).copied())
                 .flatten();
-            let verdict = stack_base_verdict(high, reservation, descriptor, allocations.is_some());
+            let verdict = stack_base_verdict(high, reservation, descriptor);
             *stack_bases.entry(verdict.how.to_string()).or_default() += 1;
             for d in &verdict.deltas {
                 *stack_bases.entry(d.clone()).or_default() += 1;
@@ -1178,10 +1178,9 @@ impl Reservations {
 pub(super) struct StackBaseVerdict {
     /// The highest base any source gives: the scan reads up to it.
     pub scan_to: u64,
-    /// `reservation` or `descriptor` (the source that agrees with the TEB,
-    /// the reservation first), `stack_base_single_source` (the descriptor
-    /// repeats the TEB and the dump has no memory-info list), `unproven`
-    /// (no source), `disagrees`.
+    /// `reservation` (the reservation's end agrees with the TEB),
+    /// `stack_base_single_source` (no reservation, and the descriptor
+    /// repeats the TEB: one source), `unproven` (no source), `disagrees`.
     pub how: &'static str,
     /// The certificate's reasons: empty when a source agrees and none
     /// disagrees.
@@ -1191,15 +1190,22 @@ pub(super) struct StackBaseVerdict {
 }
 
 /// The TEB's `teb` base against the reservation's end and the descriptor's
-/// end, each when the dump gives one. Certified only when at least one is
-/// given and every one given equals the TEB's; the scan bound is the
-/// highest of the three whatever they say — never a disagreeing base made
-/// a certified one.
+/// end, each when the dump gives one. Certified only when the reservation
+/// is given and equals the TEB's, and every source given equals it; the
+/// scan bound is the highest of the three whatever they say — never a
+/// disagreeing base made a certified one.
+///
+/// The descriptor is no second witness when it agrees (S9): measured on the
+/// witness corpus (`the_witness_corpus_compares_the_stack_descriptor_with_the_teb`,
+/// 2026-10-06) it equals the TEB's `StackBase` on 784 of 784 threads, so
+/// the writer copies one from the other. It still counts against the TEB
+/// when it differs. With no reservation and a descriptor equal to the TEB
+/// the base has one source (`stack_base_single_source`, incomplete),
+/// whether or not the dump has a memory-info list.
 pub(super) fn stack_base_verdict(
     teb: u64,
     reservation: Option<u64>,
     descriptor: Option<u64>,
-    memory_info: bool,
 ) -> StackBaseVerdict {
     let scan_to = [Some(teb), reservation, descriptor]
         .into_iter()
@@ -1228,11 +1234,10 @@ pub(super) fn stack_base_verdict(
         "disagrees"
     } else if reservation.is_some() {
         "reservation"
-    } else if descriptor.is_some() && !memory_info && descriptor == Some(teb) {
+    } else if descriptor.is_some() {
+        // Equal to the TEB: the disagreement arm took every other value.
         reasons.push(LifecycleReason::StackBaseSingleSource);
         "stack_base_single_source"
-    } else if descriptor.is_some() {
-        "descriptor"
     } else {
         reasons.push(LifecycleReason::StackBaseUnproven);
         "unproven"
@@ -1248,7 +1253,7 @@ pub(super) fn stack_base_verdict(
 /// The memory-info list's rows as `(base, end, allocation base)`, sorted,
 /// the free ones left out; `None` when the dump has no such list or it has
 /// more than [`crate::limits::MAX_MEMORY_INFO_ROWS`] rows.
-fn stack_allocations(loader: &MinidumpLoader<'_>) -> Option<Vec<(u64, u64, u64)>> {
+pub(super) fn stack_allocations(loader: &MinidumpLoader<'_>) -> Option<Vec<(u64, u64, u64)>> {
     const MEM_FREE: u32 = 0x1_0000;
     let infos = loader
         .get_dump()
