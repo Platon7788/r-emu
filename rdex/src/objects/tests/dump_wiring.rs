@@ -15,11 +15,9 @@ use crate::pe_image::PeImage;
 use remu64::memory::{MemoryTrait, OwnedMemory};
 
 /// The x64 class witness, `/GR`, `/O2` (rdex/tests/class_witness).
-const WITNESS_X64: &[u8] =
-    include_bytes!("../../../tests/class_witness/bin/witness-x64-gr-o2.bin");
+const WITNESS_X64: &[u8] = include_bytes!("../../../tests/class_witness/bin/witness-x64-gr-o2.bin");
 /// The x86 class witness, `/GR`, `/O2`.
-const WITNESS_X86: &[u8] =
-    include_bytes!("../../../tests/class_witness/bin/witness-x86-gr-o2.bin");
+const WITNESS_X86: &[u8] = include_bytes!("../../../tests/class_witness/bin/witness-x86-gr-o2.bin");
 
 const ARCH_X86: u16 = 0;
 const ARCH_AMD64: u16 = 9;
@@ -292,25 +290,18 @@ fn census_of(tag: &str, spec: &Spec) -> Census {
 fn with_witness(spec: &mut Spec) -> (u64, u64) {
     let (base, bytes) = mapped(WITNESS_X64);
     let size = bytes.len() as u64;
-    spec.modules.push((
-        r"C:\nowhere\witness-x64.exe".to_string(),
-        base,
-        size as u32,
-    ));
+    spec.modules
+        .push((r"C:\nowhere\witness-x64.exe".to_string(), base, size as u32));
     spec.ranges.push((base, bytes));
     (base, size)
 }
-
 
 /// The x86 witness, mapped and listed: `(base, SizeOfImage)`.
 fn with_witness_x86(spec: &mut Spec) -> (u64, u64) {
     let (base, bytes) = mapped(WITNESS_X86);
     let size = bytes.len() as u64;
-    spec.modules.push((
-        r"C:\nowhere\witness-x86.exe".to_string(),
-        base,
-        size as u32,
-    ));
+    spec.modules
+        .push((r"C:\nowhere\witness-x86.exe".to_string(), base, size as u32));
     spec.ranges.push((base, bytes));
     (base, size)
 }
@@ -353,7 +344,12 @@ fn standard() -> (Spec, u64) {
 fn reservation_rows(end: u64) -> Vec<InfoRow> {
     vec![
         (STACK_LOW, STACK_LOW, 0xe000, MEM_RESERVE),
-        (STACK_LOW + 0xe000, STACK_LOW, end - (STACK_LOW + 0xe000), MEM_COMMIT),
+        (
+            STACK_LOW + 0xe000,
+            STACK_LOW,
+            end - (STACK_LOW + 0xe000),
+            MEM_COMMIT,
+        ),
         (end, 0, 0x1000, MEM_FREE),
     ]
 }
@@ -479,7 +475,9 @@ fn a_reservation_that_disagrees_with_the_teb_is_said_with_its_delta() {
     );
     assert!(
         disagreement[0].message.contains("the TEB says 0x510000")
-            && disagreement[0].message.contains("reservation ends at 0x512000")
+            && disagreement[0]
+                .message
+                .contains("reservation ends at 0x512000")
             && disagreement[0].message.contains("read up to 0x512000"),
         "{}",
         disagreement[0].message
@@ -536,7 +534,9 @@ fn a_world_whose_teb_is_not_held_is_dropped_by_name() {
     assert_eq!(dropped[0].subject, format!("thread {THREAD} 64-bit stack"));
     assert!(
         dropped[0].message.contains("is not proven")
-            && dropped[0].message.contains("this world of the thread is not read"),
+            && dropped[0]
+                .message
+                .contains("this world of the thread is not read"),
         "{}",
         dropped[0].message
     );
@@ -657,7 +657,8 @@ fn a_32_bit_dump_with_classes_reads_its_32_bit_world() {
     };
     let (base, _) = with_witness_x86(&mut spec);
     let teb = 0x7ffd_e000u32;
-    spec.ranges.push(teb32(teb, STACK_HIGH as u32, STACK_LOW as u32));
+    spec.ranges
+        .push(teb32(teb, STACK_HIGH as u32, STACK_LOW as u32));
     spec.ranges.push((STACK_HIGH - 0x1000, vec![0u8; 0x1000]));
     spec.threads.push(Thread {
         id: THREAD,
@@ -746,7 +747,12 @@ fn a_module_with_no_class_and_no_import_opens_nothing() {
         .push((r"C:\nowhere\plain.dll".to_string(), plain, 0x3000));
     spec.ranges.push((plain, plain_image(plain)));
     let census = census_of("plain", &spec);
-    assert_eq!(census.types_open, [TypesReason::CodeUnread], "{}", said(&census));
+    assert_eq!(
+        census.types_open,
+        [TypesReason::CodeUnread],
+        "{}",
+        said(&census)
+    );
     let _ = TypesReason::ImportsHead;
 }
 
@@ -789,8 +795,14 @@ fn the_modules_the_ceiling_cuts_are_named_and_counted() {
         message.contains("18 of the dump's 22 module records"),
         "{message}"
     );
-    assert!(message.ends_with(r"C:\nowhere\m19.dll and 2 more"), "{message}");
-    assert!(message.contains(r"not analysed: C:\nowhere\m04.dll, "), "{message}");
+    assert!(
+        message.ends_with(r"C:\nowhere\m19.dll and 2 more"),
+        "{message}"
+    );
+    assert!(
+        message.contains(r"not analysed: C:\nowhere\m04.dll, "),
+        "{message}"
+    );
     assert!(
         census.types_open.contains(&TypesReason::ModulesCut),
         "{:?}",
@@ -809,7 +821,10 @@ fn the_modules_the_ceiling_cuts_are_named_and_counted() {
     // 4 records: all analysed, nothing cut, nothing said.
     let census = census_of("cut4", &records(4));
     assert!(
-        !census.refusals.iter().any(|r| r.subject == "modules analysed"),
+        !census
+            .refusals
+            .iter()
+            .any(|r| r.subject == "modules analysed"),
         "{}",
         said(&census)
     );
@@ -890,7 +905,11 @@ fn a_records_evidence_reads_each_header_field_it_names() {
     };
     let of = |bytes: &[u8]| evidence_of(&at(bytes, BASE), BASE);
     for magic in [0x10bu16, 0x20b] {
-        assert_eq!(of(&header(magic, None)), ModuleEvidence::Headers, "{magic:#x}");
+        assert_eq!(
+            of(&header(magic, None)),
+            ModuleEvidence::Headers,
+            "{magic:#x}"
+        );
         assert_eq!(
             of(&header(magic, Some(0))),
             ModuleEvidence::Directories,
@@ -941,7 +960,7 @@ fn a_records_evidence_reads_each_header_field_it_names() {
     // Exactly the signature, the COFF header and the magic: a PE.
     let mut just = header(0x20b, None);
     just[0x3c..0x40].copy_from_slice(&(0x1000u32 - 0x1a).to_le_bytes());
-    just[0x1000 - 0x1a..0x1000 - 0x16].copy_from_slice(b"PE  ");
+    just[0x1000 - 0x1a..0x1000 - 0x16].copy_from_slice(b"PE\0\0");
     just[0x1000 - 2..].copy_from_slice(&0x20bu16.to_le_bytes());
     assert_eq!(of(&just), ModuleEvidence::Headers);
     let mut wrong = header(0x20b, Some(3));
@@ -1118,7 +1137,12 @@ fn a_stream_entry_pairs_with_the_listed_member_of_its_base_and_size_once() {
     };
     let set = ModuleSet {
         modules: vec![
-            member(0x1000_0000, 0x1000, ModuleProvenance::Listed, Some("first.dll")),
+            member(
+                0x1000_0000,
+                0x1000,
+                ModuleProvenance::Listed,
+                Some("first.dll"),
+            ),
             member(0x2000_0000, 0x1000, sweep.clone(), Some("swept.dll")),
             member(0x2000_0000, 0x2000, ModuleProvenance::Listed, Some("b.dll")),
             member(0x3000_0000, 0x3000, ModuleProvenance::Listed, Some("c.dll")),
