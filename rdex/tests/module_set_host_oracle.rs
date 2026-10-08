@@ -80,8 +80,8 @@ mod oracle {
 
     use rdex::minidump_loader::MinidumpLoader;
     use rdex::{
-        HeaderLayout, HiddenEvidence, HiddenModule, ModuleNameSource, ModuleProvenance, ModuleSet,
-        PeImage, SetModule,
+        HeaderLayout, HeaderVerdict, HiddenEvidence, HiddenModule, ModuleNameSource,
+        ModuleProvenance, ModuleSet, PeImage, SetModule,
     };
 
     use super::dump_fixture::{
@@ -1148,15 +1148,40 @@ mod oracle {
                 .unwrap_or_else(|| panic!("{}: its export directory names it", path.display()));
             assert_eq!(name.source, ModuleNameSource::ExportDirectory);
             assert!(name.text.to_ascii_lowercase().contains("version"));
-            // A Mapped layout is decided, so it raises no PE0226 of its own.
-            assert!(
-                set.diagnostics
-                    .by_code("PE0226")
-                    .iter()
-                    .all(|entry| entry.subject != format!("{:#x}", fixture.manual32_base)),
-                "{}: a decided layout is not reported as undecided",
-                path.display()
-            );
+            let undecided: Vec<_> = set
+                .diagnostics
+                .by_code("PE0226")
+                .into_iter()
+                .filter(|entry| entry.subject == format!("{:#x}", fixture.manual32_base))
+                .collect();
+            if path == &fixture.full {
+                // An executable row names it: decided, so no PE0226 of its own.
+                assert!(
+                    undecided.is_empty(),
+                    "{}: a decided header is not reported as undecided",
+                    path.display()
+                );
+                assert_eq!(module.header_verdict, HeaderVerdict::Executable);
+            } else {
+                // S4: with no memory-info row nothing the memory manager says
+                // decides it. The Mapped layout is the hint in one PE0226, not a
+                // verdict.
+                assert_eq!(
+                    undecided.len(),
+                    1,
+                    "{}: {}",
+                    path.display(),
+                    set.diagnostics
+                );
+                assert!(
+                    undecided[0].message.contains(
+                        "mapped layout: likely an image a loader or a manual mapper laid out"
+                    ),
+                    "{}",
+                    undecided[0].message
+                );
+                assert_eq!(module.header_verdict, HeaderVerdict::Undecided);
+            }
         }
     }
 
@@ -1564,10 +1589,53 @@ mod oracle {
             set.diagnostics.by_code("PE0228").len() <= honest.diagnostics.by_code("PE0228").len(),
             "no section overlaps its own module"
         );
+        // S1: the read-only file view is data on the honest dump, where its
+        // allocation's rows are read and none is executable. Here no row's
+        // AllocationBase is evidence, so nothing says it is a view: it is an
+        // undecided member, unnamed (a file layout reads no export directory),
+        // with a PE0226 naming its address. Every other count is the honest
+        // dump's.
+        let view = format!("{:#x}", fixture.data_view_base);
         assert_eq!(
-            set.diagnostics.by_code("PE0220").len(),
+            set.diagnostics
+                .by_code("PE0220")
+                .iter()
+                .filter(|entry| entry.subject != view)
+                .count(),
             honest.diagnostics.by_code("PE0220").len(),
-            "no unnamed image appears"
+            "no unnamed image appears but the undecided view"
+        );
+        assert!(
+            at_base(&honest, fixture.data_view_base).is_none(),
+            "the honest dump decides the view is data"
+        );
+        let undecided_view = at_base(&set, fixture.data_view_base)
+            .expect("with no AllocationBase read, the view is an undecided member");
+        assert_eq!(undecided_view.header_verdict, HeaderVerdict::Undecided);
+        assert!(
+            matches!(
+                undecided_view.provenance,
+                ModuleProvenance::HeaderSweep { .. }
+            ),
+            "{:?}",
+            undecided_view.provenance
+        );
+        assert_eq!(
+            set.diagnostics
+                .by_code("PE0226")
+                .iter()
+                .filter(|entry| entry.subject == view)
+                .count(),
+            1,
+            "the view's PE0226 names its address: {}",
+            set.diagnostics
+        );
+        assert!(
+            set.diagnostics
+                .by_code("PE0225")
+                .iter()
+                .all(|entry| entry.subject != view),
+            "it is not called data memory"
         );
         for module in set
             .modules
@@ -1618,7 +1686,13 @@ mod oracle {
         let bases = |set: &ModuleSet| -> std::collections::BTreeSet<u64> {
             set.modules.iter().map(|module| module.base).collect()
         };
-        assert_eq!(bases(&set), bases(&honest));
+        let mut expected = bases(&honest);
+        expected.insert(fixture.data_view_base);
+        assert_eq!(
+            bases(&set),
+            expected,
+            "the honest dump's members and the view"
+        );
         let said = |code: &str, base: u64| {
             set.diagnostics
                 .by_code(code)
@@ -1672,8 +1746,37 @@ mod oracle {
         // rows that name it, and its layout: every finding of the honest dump is
         // found, the read-only-header map now as undecided (`PE0226`), as the
         // module set reports it.
+        // S1: the read-only file view is data on the honest dump. Here its
+        // rows' AllocationBase is not evidence, so it is an undecided finding,
+        // found once by its header, with a PE0226 naming its address; every
+        // other finding is the honest dump's.
+        let view = fixture.data_view_base;
+        assert!(honest.iter().all(|module| module.base != view));
+        let found_view: Vec<_> = found.iter().filter(|module| module.base == view).collect();
+        assert_eq!(found_view.len(), 1, "{found:x?}");
+        assert!(
+            matches!(
+                found_view[0].evidence,
+                HiddenEvidence::PeHeaderInRegionNotInList { .. }
+            ),
+            "{found_view:x?}"
+        );
         assert_eq!(
-            found, honest,
+            diagnostics
+                .by_code("PE0226")
+                .iter()
+                .filter(|entry| entry.subject == format!("{view:#x}"))
+                .count(),
+            1,
+            "the view is named undecided: {diagnostics}"
+        );
+        let others: Vec<_> = found
+            .iter()
+            .filter(|module| module.base != view)
+            .cloned()
+            .collect();
+        assert_eq!(
+            others, honest,
             "the honest dump's findings, the sweep's among them"
         );
         assert!(
