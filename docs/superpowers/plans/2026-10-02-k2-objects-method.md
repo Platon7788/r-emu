@@ -123,6 +123,23 @@ The 86 unproven worlds are all the 32-bit world of a WOW64 dump written by a 64-
 
 No real thread drops out.
 
+**S9 (2026-10-08, `63ddd957`).** The descriptor equals the TEB's `StackBase` on 784 of 784 witness threads, so it is a copy, not a witness. A descriptor that repeats the TEB no longer certifies, with or without a memory-info list: with no agreeing reservation that world is `stack_base_single_source` (incomplete). A descriptor that differs still counts as `stack_base_disagrees_descriptor`.
+
+**The 64-bit world of a WOW64 thread disagrees with its reservation (res_ne=43; measured 2026-10-08 by `the_witness_corpus_measures_the_wow64_stack_gap`, ignored).** For every 64-bit world of a WOW64 thread in the witness corpus that has a reservation (43 threads, the same in presented-32 and presented-64 dumps):
+
+| reservation end − `StackBase` | `TlsSlots[1]` − `StackBase` | reservation end − `TlsSlots[1]` | CPU area valid (`wow64_context`) |
+|---|---|---|---|
+| `0xb40` | `0` | `0xb40` | yes, every thread |
+
+Every 32-bit world and every native thread reads `0` where it has a reservation. The `0xb40` above `StackBase` is the WOW64 CPU area, read from the dump bytes:
+
+- `+0x000`: 4-byte header (`Flags` 3, `Machine` 0x14c), then the 0x2cc-byte CONTEXT32. This is the 0x2d0 bytes rdex validates.
+- `+0x2d0`: a CONTEXT_EX (All: offset −0x2cc, length 0xafc), so the area ends at `+0xb00`.
+- `+0x300`: a 0x800-byte XSAVE area (compaction mask `0x80000000000000fc`).
+- `+0xb00..+0xb40`: 0x40 bytes not explained.
+
+No rule changes: these worlds stay `disagrees`, and they affect no certificate today because the census reads the 32-bit world of a WOW64 process. A precise rule needs CONTEXT_EX parsing and an explained 0x40; revisit when the 64-bit world of a WOW64 process becomes census input.
+
 **3. Cancel latency, located.** `cancel_latency` under `RDEX_LATENCY_WHERE=1` names the rdex frames, with source lines, at both ends of the largest gap and at each cancel's first `true`. `RDEX_LATENCY_WHERE_MIN=<ms>` lists every gap of at least that length. Results:
 
 - **G4, G5 and the start of G5b:** the largest stretch ran from the function map fingerprint's last ask to `module_types`' next one, 33–41 ms, at the same ask number in all three.
