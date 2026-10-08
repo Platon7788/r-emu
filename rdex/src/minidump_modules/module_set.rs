@@ -2418,17 +2418,6 @@ fn disagreeing_names(
     out
 }
 
-/// One memory-info row per base, sorted by base, no row overlapping the next —
-/// the same rows for both doors (fix round M-FINAL, I-3; M-FINAL2, I-B). A
-/// writer is free to list one base twice; where the rows at a base disagree,
-/// the safe reading wins — `MEM_IMAGE` if either is, not `MEM_MAPPED` if either
-/// is not, the committed state if either is, an executable `Protect` or
-/// `AllocationProtect` if either has one, the larger size.
-/// Then a row whose end passes the next row's base is the same contradiction —
-/// one enlarged `RegionSize` would carry its type over the neighbour's memory —
-/// and it is clipped to that base. Both are named once per dump (`PE0234`,
-/// which the strict hidden-module door refuses), the clipped spans by address.
-/// Identical repeats are folded without a word.
 /// One memory-info row as `stack_allocations` reads it, before [`resolve_rows`].
 #[derive(Clone, Copy)]
 pub(crate) struct InfoRowPass {
@@ -2462,6 +2451,17 @@ pub(crate) fn resolved_row_spans(raw: Vec<InfoRowPass>) -> Vec<(u64, u64, u64)> 
         .collect()
 }
 
+/// One memory-info row per base, sorted by base, no row overlapping the next —
+/// the same rows for both doors (fix round M-FINAL, I-3; M-FINAL2, I-B). A
+/// writer is free to list one base twice; where the rows at a base disagree,
+/// the safe reading wins — `MEM_IMAGE` if either is, not `MEM_MAPPED` if either
+/// is not, the committed state if either is, an executable `Protect` or
+/// `AllocationProtect` if either has one, the larger size.
+/// Then a row whose end passes the next row's base is the same contradiction —
+/// one enlarged `RegionSize` would carry its type over the neighbour's memory —
+/// and it is clipped to that base. Both are named once per dump (`PE0234`,
+/// which the strict hidden-module door refuses), the clipped spans by address.
+/// Identical repeats are folded without a word.
 pub(super) fn resolve_rows(rows: Vec<InfoRow>) -> (Vec<InfoRow>, Option<Refusal>) {
     let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut out: Vec<InfoRow> = Vec::new();

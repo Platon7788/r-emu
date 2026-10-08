@@ -34,6 +34,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use minidump::format::MINIDUMP_STREAM_TYPE;
 use minidump::*;
 use std::collections::HashMap;
+
+#[cfg(test)]
+thread_local! {
+    /// The memory views [`MinidumpLoader::memory_view`] built on this
+    /// thread: a test of a pass that must build one per call reads it.
+    pub(crate) static VIEWS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1026,6 +1033,8 @@ impl<'a> MinidumpLoader<'a> {
     /// `captured_ranges` empty is the reading that tells the zero-page filler
     /// nothing is protected. There is no such degradation to make.
     pub(crate) fn memory_view(&self) -> MinidumpMemory<'_> {
+        #[cfg(test)]
+        VIEWS_BUILT.with(|built| built.set(built.get() + 1));
         MinidumpMemory::new(self.dump.get())
     }
 

@@ -1390,3 +1390,51 @@ fn the_module_set_carries_each_members_header_verdict() {
     ));
     assert_eq!(member(quiet).header_verdict, HeaderVerdict::Undecided);
 }
+
+/// S8 (a): every thread's 32-bit context out of a 64-bit dump is read through
+/// one memory view per `contexts_of_width` call, not one per thread.
+#[test]
+fn the_contexts_of_a_width_build_one_memory_view_per_call() {
+    use crate::minidump_loader::VIEWS_BUILT;
+    use crate::teb_worlds::TebWidth;
+    let (mut spec, base) = standard();
+    for id in 8..12 {
+        spec.threads.push(thread64(id, TEB, base + 0x1000));
+    }
+    let file = DumpFile::write("one-view", &spec);
+    let loader = file.load();
+    let before = VIEWS_BUILT.with(std::cell::Cell::get);
+    let contexts = loader.contexts_of_width(TebWidth::Bits32);
+    let built = VIEWS_BUILT.with(std::cell::Cell::get) - before;
+    assert_eq!(contexts.len(), 5, "every listed thread is answered");
+    assert_eq!(built, 1, "one view for five threads");
+}
+
+/// S8 (b): `thread_roots` asks the cancel probe while it walks the threads,
+/// once every 64: a probe that answers `true` stops a dump of 64 threads
+/// there, before the census goes on.
+#[test]
+fn the_thread_walk_asks_the_cancel_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (mut spec, base) = standard();
+    for id in 8..(8 + 63) {
+        spec.threads.push(thread64(id, TEB, base + 0x1000));
+    }
+    let file = DumpFile::write("thread-stride", &spec);
+    let loader = file.load();
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = asked.clone();
+    let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    let checkpoint = crate::cancel::Checkpoint::new(Some(&probe));
+    let widths: std::collections::BTreeSet<u8> = [8].into_iter().collect();
+    let mut refusals = Vec::new();
+    let walked = super::super::dump::thread_roots(&loader, &widths, &mut refusals, &checkpoint);
+    assert!(
+        walked.is_err(),
+        "the 64th thread asks, and the answer is cancel"
+    );
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+}

@@ -802,7 +802,7 @@ fn module_types(
 /// each of those was a silent `continue`, and the objects on the dropped
 /// stack read as nowhere while the objects its thread was constructing read
 /// `live`.
-fn thread_roots(
+pub(super) fn thread_roots(
     loader: &MinidumpLoader<'_>,
     widths: &BTreeSet<u8>,
     refusals: &mut Vec<Refusal>,
@@ -969,7 +969,7 @@ fn thread_roots(
 }
 
 /// What [`thread_roots`] read of the threads.
-struct ThreadWorlds {
+pub(super) struct ThreadWorlds {
     threads: Vec<ThreadRoots>,
     /// What was not established about them, by world (`None`: every one).
     reasons: Vec<(Option<u8>, LifecycleReason)>,
@@ -1071,6 +1071,10 @@ pub(super) struct Reservations {
     /// Rows examined while this value was built. Lookups do not add to it.
     #[cfg(test)]
     steps: u64,
+    /// Rows examined by lookups ([`Reservations::end_at`]), every probe of
+    /// each binary search.
+    #[cfg(test)]
+    lookups: std::cell::Cell<u64>,
 }
 
 impl Reservations {
@@ -1113,6 +1117,8 @@ impl Reservations {
             chain_top,
             #[cfg(test)]
             steps,
+            #[cfg(test)]
+            lookups: std::cell::Cell::new(0),
         }
     }
 
@@ -1121,13 +1127,27 @@ impl Reservations {
         self.steps
     }
 
+    #[cfg(test)]
+    pub(super) fn lookups(&self) -> u64 {
+        self.lookups.get()
+    }
+
+    /// One row examined by a lookup.
+    fn probe(&self) {
+        #[cfg(test)]
+        self.lookups.set(self.lookups.get() + 1);
+    }
+
     /// The end of the reservation holding `sp`. `None` when no row holds it,
     /// the row names itself as its allocation, or no row starts at that
     /// allocation.
     pub(super) fn end_at(&self, sp: u64) -> Option<u64> {
         let k = self
             .rows
-            .partition_point(|row| row.0 <= sp)
+            .partition_point(|row| {
+                self.probe();
+                row.0 <= sp
+            })
             .checked_sub(1)?;
         let (base, end, allocation) = self.rows[k];
         if sp >= end || allocation >= base || allocation == base {
@@ -1137,7 +1157,10 @@ impl Reservations {
         // allocation. A chain whose first row is this one and names another
         // base was not trusted: `of` left its top at its own end, and the
         // start check is the row at `allocation`.
-        let starts_at = self.rows.partition_point(|row| row.0 < allocation);
+        let starts_at = self.rows.partition_point(|row| {
+            self.probe();
+            row.0 < allocation
+        });
         let trusted = self
             .rows
             .get(starts_at)

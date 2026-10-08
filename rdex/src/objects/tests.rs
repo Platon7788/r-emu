@@ -3283,8 +3283,10 @@ fn the_reservation_end_is_read_from_the_rows_that_share_an_allocation() {
 }
 
 /// S8: the allocation-start set is one pass over the rows, and each later
-/// reservation lookup does not scan them again. The record index is one pass
-/// over the members plus one lookup per stream entry.
+/// reservation lookup does not scan them again: every probe of its two binary
+/// searches is counted, at most `2 * (log2(rows) + 1)` per lookup, where a
+/// scan would be one per row. The record index is one pass over the members
+/// plus one lookup per stream entry.
 #[test]
 fn the_reservation_and_the_record_index_are_linear() {
     use super::dump::Reservations;
@@ -3297,10 +3299,19 @@ fn the_reservation_and_the_record_index_are_linear() {
     let reservations = Reservations::of(&rows);
     // Two passes over the rows while building, then none per lookup.
     assert_eq!(reservations.steps(), 800);
+    assert_eq!(reservations.lookups(), 0);
     for i in 0..400 {
         let _ = reservations.end_at(0x1000 + i * 0x1000 + 0x10);
     }
-    assert_eq!(reservations.steps(), 800);
+    assert_eq!(reservations.steps(), 800, "a lookup does not rebuild");
+    // floor(log2(400)) + 1 = 9 halvings and the last probe: at most 10 per
+    // search, two searches a lookup.
+    let ceiling = 400 * 2 * 10;
+    assert!(
+        (400..=ceiling).contains(&reservations.lookups()),
+        "{} probes for 400 lookups over 400 rows; a scan per lookup is 160000",
+        reservations.lookups()
+    );
 }
 
 /// S10: `unread_scanned` and `section_rows`. A two-page section whose bytes
