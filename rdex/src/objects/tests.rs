@@ -3636,19 +3636,25 @@ mod dump_wiring;
 /// paths — so a dump whose stream holds every image is ranked exactly as
 /// before — then every other member by base, labelled by its name or, when no
 /// source names it, its base. One record per member: a stream entry the set
-/// does not hold as `Listed` at that extent adds nothing.
+/// does not hold as `Listed` at that extent adds nothing. The swept header is
+/// decided (an executable row names it), so it is a record labelled by its
+/// base (`SetModule::label`); an undecided one is unread
+/// (`an_undecided_member_is_unread_and_provenance_outranks_evidence`).
 #[test]
 fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
     use crate::minidump_modules::{
-        ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet,
-        SetModule,
+        HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance,
+        ModuleSet, SetModule,
     };
     let member =
         |base: u64, size: u64, provenance: ModuleProvenance, name: Option<&str>| SetModule {
             base,
             size,
+            header_verdict: match &provenance {
+                ModuleProvenance::HeaderSweep { .. } => HeaderVerdict::Executable,
+                _ => HeaderVerdict::Undecided,
+            },
             provenance,
-            header_verdict: crate::minidump_modules::HeaderVerdict::Undecided,
             name: name.map(|text| ModuleName {
                 text: text.to_string(),
                 source: ModuleNameSource::ModuleList,
@@ -3705,10 +3711,11 @@ fn the_census_records_keep_the_streams_order_then_add_the_sets_other_images() {
         [
             (r"C:\w\a.dll".to_string(), 0x4000_0000, 0x4000, 3),
             (r"C:\w\b.dll".to_string(), 0x2000_0000, 0x2000, 3),
+            ("0x10000000".to_string(), 0x1000_0000, 0x1000, 0),
             ("c.dll".to_string(), 0x3000_0000, 0x3000, 2),
         ]
     );
-    assert_eq!(selected.unread, [(0x1000_0000, 0x1000_1000)]);
+    assert!(selected.unread.is_empty(), "{:?}", selected.unread);
 }
 
 /// S7: a module set with a source it did not consult is incomplete. The
