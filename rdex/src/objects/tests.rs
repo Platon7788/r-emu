@@ -4070,3 +4070,163 @@ fn the_witness_corpus_measures_the_wow64_stack_gap() {
     }
     assert!(!dumps.is_empty());
 }
+
+/// The S1-S8 review's open survivors in `unread_scanned` and `section_rows`,
+/// each pinned by a shape the earlier fixtures did not have: a DOS header
+/// with only one of its two magic bytes, a section half readable under
+/// `Stretch::Unknown`, a section longer than the page budget, and a
+/// `stretch_at` that answers an end at the address it was asked (the trait
+/// does not promise more; the clamp to `at + 1` is what keeps the walk
+/// moving).
+#[test]
+fn unread_scanned_walks_every_shape_a_stretch_can_answer() {
+    use remu64::error::EmulatorError;
+    use remu64::memory::{MemoryRegionMut, MemoryRegionRef, Stretch};
+    const BASE: u64 = 0x10_0000;
+    /// A PE header with `sections` as `(name, rva, virtual size)`.
+    fn headers(sections: &[(&str, u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x1000];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x80..0x84].copy_from_slice(b"PE\0\0");
+        b[0x86..0x88].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        b[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        for (i, &(name, rva, size)) in sections.iter().enumerate() {
+            let sec = 0x188 + i * 40;
+            b[sec..sec + name.len()].copy_from_slice(name.as_bytes());
+            b[sec + 8..sec + 12].copy_from_slice(&size.to_le_bytes());
+            b[sec + 12..sec + 16].copy_from_slice(&rva.to_le_bytes());
+        }
+        b
+    }
+    /// The header page, then zeros readable up to `readable_to`; every
+    /// other read fails. `stretch` answers `stretch_at`.
+    struct Mem {
+        bytes: Vec<u8>,
+        readable_to: u64,
+        stretch: fn(u64) -> Stretch,
+    }
+    impl MemoryTrait for Mem {
+        fn find_region(&self, _: u64) -> Option<MemoryRegionRef<'_>> {
+            None
+        }
+        fn find_region_mut(&mut self, _: u64) -> Option<MemoryRegionMut<'_>> {
+            None
+        }
+        fn permissions(&self, addr: u64) -> remu64::error::Result<Permission> {
+            Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: remu64::AccessKind::Read,
+            })
+        }
+        fn map(&mut self, _: u64, _: usize, _: Permission) -> remu64::error::Result<()> {
+            Ok(())
+        }
+        fn unmap(&mut self, _: u64, _: usize) -> remu64::error::Result<()> {
+            Ok(())
+        }
+        fn protect(&mut self, _: u64, _: usize, _: Permission) -> remu64::error::Result<()> {
+            Ok(())
+        }
+        fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::error::Result<()> {
+            let fail = Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: buf.len(),
+                kind: remu64::AccessKind::Read,
+            });
+            let Some(last) = addr.checked_add(buf.len() as u64) else {
+                return fail;
+            };
+            if addr < BASE || last > self.readable_to {
+                return fail;
+            }
+            buf.fill(0);
+            let start = (addr - BASE) as usize;
+            if start < self.bytes.len() {
+                let n = buf.len().min(self.bytes.len() - start);
+                buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+            }
+            Ok(())
+        }
+        fn stretch_at(&self, addr: u64) -> Stretch {
+            (self.stretch)(addr)
+        }
+    }
+    let unknown = |_: u64| Stretch::Unknown;
+    let text = [".text".to_string()];
+    let both = [".text".to_string(), ".data".to_string()];
+
+    // Only one of the two DOS magic bytes: not an image, nothing named.
+    // `||` turned `&&` between the length and either byte would read on.
+    for (at, byte) in [(0usize, b'X'), (1, b'X')] {
+        let mut bytes = headers(&[(".text", 0x1000, 0x2000)]);
+        bytes[at] = byte;
+        let mem = Mem {
+            bytes,
+            readable_to: BASE + 0x1000,
+            stretch: unknown,
+        };
+        assert!(
+            super::dump::unread_scanned(&mem, BASE, &text).is_empty(),
+            "a header whose byte {at} is not the DOS magic names no section"
+        );
+    }
+
+    // Unknown stretches, the first page of the section readable and the
+    // second not: one page absent. A walk that takes the whole section in
+    // one step (`at * PAGE` for `at / PAGE`) reads the first byte only.
+    let half = Mem {
+        bytes: headers(&[(".text", 0x1000, 0x2000)]),
+        readable_to: BASE + 0x2000,
+        stretch: unknown,
+    };
+    assert_eq!(
+        super::dump::unread_scanned(&half, BASE, &text),
+        ["`.text` (0x1000 of 0x2000 bytes)".to_string()]
+    );
+
+    // A section one page longer than the page budget: the walk stops at
+    // MAX_PAGES_ASKED pages and says how many bytes it found absent there.
+    let long = Mem {
+        bytes: headers(&[(".text", 0x1000, 0x1000_1000)]),
+        readable_to: BASE + 0x1000,
+        stretch: unknown,
+    };
+    assert_eq!(
+        super::dump::unread_scanned(&long, BASE, &text),
+        ["`.text` (0x10000000 of 0x10001000 bytes)".to_string()]
+    );
+
+    // An absent stretch whose end is the address asked: the clamp moves the
+    // walk one byte, so the whole section is still counted.
+    let stuck_absent = Mem {
+        bytes: headers(&[(".text", 0x1000, 0x2000)]),
+        readable_to: BASE + 0x3000,
+        stretch: |addr| Stretch::Absent { end: addr },
+    };
+    assert_eq!(
+        super::dump::unread_scanned(&stuck_absent, BASE, &text),
+        ["`.text` (0x2000 of 0x2000 bytes)".to_string()]
+    );
+
+    // A held stretch whose end is the address asked, before an absent
+    // section: the walk moves through the held one and has budget left for
+    // the next. A walk that stood still would spend every page asking.
+    let stuck_held = Mem {
+        bytes: headers(&[(".text", 0x1000, 0x2000), (".data", 0x3000, 0x1000)]),
+        readable_to: BASE + 0x4000,
+        stretch: |addr| {
+            if addr < BASE + 0x3000 {
+                Stretch::Held { end: addr }
+            } else {
+                Stretch::Absent { end: BASE + 0x4000 }
+            }
+        },
+    };
+    assert_eq!(
+        super::dump::unread_scanned(&stuck_held, BASE, &both),
+        ["`.data` (0x1000 of 0x1000 bytes)".to_string()]
+    );
+}

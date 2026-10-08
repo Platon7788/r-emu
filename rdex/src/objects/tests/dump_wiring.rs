@@ -1316,7 +1316,14 @@ fn the_module_set_names_an_off_granule_header_inside_an_unproven_image_run() {
     let (mut spec, _) = standard();
     let (_, x86) = mapped(WITNESS_X86);
     spec.ranges.push((header, x86[..0x1000].to_vec()));
-    spec.info = Some(vec![(run, run, 0x8000, MEM_COMMIT)]);
+    // A run below, of its own allocation and apart from this one: the note
+    // names the run the header is inside, not the first run below it.
+    let below = 0x1f00_0000u64;
+    spec.info = Some(vec![
+        (below, below, 0x2000, MEM_COMMIT),
+        (run, run, 0x8000, MEM_COMMIT),
+    ]);
+    spec.kinds.insert(below, MEM_IMAGE);
     spec.kinds.insert(run, MEM_IMAGE);
     let file = DumpFile::write("off-granule-in-run", &spec);
     let set = file.load().module_set().expect("the module set answers");
@@ -1352,18 +1359,25 @@ fn the_module_set_carries_each_members_header_verdict() {
     const PAGE_EXECUTE_READ: u32 = 0x20;
     let swept = 0x3000_0000u64;
     let quiet = 0x3010_0000u64;
+    // A read-write header page whose allocation has an executable row: the
+    // allocation alone decides it.
+    let split = 0x3020_0000u64;
     let (mut spec, base) = standard();
     let size = u64::from(spec.modules[0].2);
     let (_, x86) = mapped(WITNESS_X86);
     spec.ranges.push((swept, x86[..0x1000].to_vec()));
     spec.ranges.push((quiet, x86[..0x1000].to_vec()));
+    spec.ranges.push((split, x86[..0x1000].to_vec()));
     spec.info = Some(vec![
         (base, base, size, MEM_COMMIT),
         (swept, swept, 0x1000, MEM_COMMIT),
         (quiet, quiet, 0x1000, MEM_COMMIT),
+        (split, split, 0x1000, MEM_COMMIT),
+        (split + 0x1000, split, 0x1000, MEM_COMMIT),
     ]);
     spec.kinds.insert(base, MEM_IMAGE);
     spec.protections.insert(swept, PAGE_EXECUTE_READ);
+    spec.protections.insert(split + 0x1000, PAGE_EXECUTE_READ);
     let file = DumpFile::write("header-verdicts", &spec);
     let set = file.load().module_set().expect("the module set answers");
     let member = |at: u64| {
@@ -1389,6 +1403,15 @@ fn the_module_set_carries_each_members_header_verdict() {
         ModuleProvenance::HeaderSweep { .. }
     ));
     assert_eq!(member(quiet).header_verdict, HeaderVerdict::Undecided);
+    assert!(matches!(
+        member(split).provenance,
+        ModuleProvenance::HeaderSweep { .. }
+    ));
+    assert_eq!(
+        member(split).header_verdict,
+        HeaderVerdict::Executable,
+        "its own row is read-write; its allocation's next row is executable"
+    );
 }
 
 /// S8 (a): every thread's 32-bit context out of a 64-bit dump is read through

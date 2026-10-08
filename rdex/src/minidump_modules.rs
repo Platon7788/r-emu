@@ -3738,12 +3738,21 @@ mod tests {
             known: false,
             foreign: None,
         };
+        // A run below it: the note names the run the header is inside, not
+        // the first run below the header.
+        let below = module_set::ImageRun {
+            base: 0x400_0000,
+            extent: 0x2000,
+            header: None,
+            known: false,
+            foreign: None,
+        };
         let candidate = [(0x500_1000u64, 1u16, 0x1000u32)];
         let (skip, claims) = cover_of(&[]);
         let mut diagnostics = Diagnostics::new();
         let found = memory_info_evidence(
             &[],
-            &[run],
+            &[below, run],
             &skip,
             &claims,
             &candidate,
