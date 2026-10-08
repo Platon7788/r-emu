@@ -78,6 +78,9 @@ struct Spec {
     stamps: std::collections::BTreeMap<u64, u32>,
     /// A memory-info row's `Type`, by its base (`MEM_PRIVATE` when absent).
     kinds: std::collections::BTreeMap<u64, u32>,
+    /// A memory-info row's `Protect`, by its base (`PAGE_READWRITE` when
+    /// absent).
+    protections: std::collections::BTreeMap<u64, u32>,
 }
 
 /// A `CONTEXT_AMD64` with `rip` and `rsp`.
@@ -216,7 +219,10 @@ fn build(spec: &Spec) -> Vec<u8> {
             le32(&mut info, 0);
             le64(&mut info, size);
             le32(&mut info, state);
-            le32(&mut info, 0x04);
+            le32(
+                &mut info,
+                spec.protections.get(&base).copied().unwrap_or(0x04),
+            );
             le32(
                 &mut info,
                 spec.kinds.get(&base).copied().unwrap_or(0x2_0000),
@@ -1332,4 +1338,55 @@ fn the_module_set_names_an_off_granule_header_inside_an_unproven_image_run() {
         "{}",
         named[0].message
     );
+}
+
+/// S5, the module set's wiring of `HeaderVerdict` (`module_set()`, not
+/// `header_verdict` alone): a listed image whose one `MEM_IMAGE` row records
+/// its own allocation is the memory manager's; a swept header in private
+/// memory whose own row is executable is decided by that row; the same
+/// header in a read-write row is undecided.
+#[test]
+fn the_module_set_carries_each_members_header_verdict() {
+    use crate::minidump_modules::{HeaderVerdict, ModuleProvenance};
+    const MEM_IMAGE: u32 = 0x100_0000;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    let swept = 0x3000_0000u64;
+    let quiet = 0x3010_0000u64;
+    let (mut spec, base) = standard();
+    let size = u64::from(spec.modules[0].2);
+    let (_, x86) = mapped(WITNESS_X86);
+    spec.ranges.push((swept, x86[..0x1000].to_vec()));
+    spec.ranges.push((quiet, x86[..0x1000].to_vec()));
+    spec.info = Some(vec![
+        (base, base, size, MEM_COMMIT),
+        (swept, swept, 0x1000, MEM_COMMIT),
+        (quiet, quiet, 0x1000, MEM_COMMIT),
+    ]);
+    spec.kinds.insert(base, MEM_IMAGE);
+    spec.protections.insert(swept, PAGE_EXECUTE_READ);
+    let file = DumpFile::write("header-verdicts", &spec);
+    let set = file.load().module_set().expect("the module set answers");
+    let member = |at: u64| {
+        set.modules
+            .iter()
+            .find(|module| module.base == at)
+            .unwrap_or_else(|| panic!("{at:#x} is a member: {:#?}", set.modules))
+    };
+    assert_eq!(member(base).provenance, ModuleProvenance::Listed);
+    assert_eq!(
+        member(base).header_verdict,
+        HeaderVerdict::MemoryManager,
+        "{}",
+        set.diagnostics
+    );
+    assert!(matches!(
+        member(swept).provenance,
+        ModuleProvenance::HeaderSweep { .. }
+    ));
+    assert_eq!(member(swept).header_verdict, HeaderVerdict::Executable);
+    assert!(matches!(
+        member(quiet).provenance,
+        ModuleProvenance::HeaderSweep { .. }
+    ));
+    assert_eq!(member(quiet).header_verdict, HeaderVerdict::Undecided);
 }
