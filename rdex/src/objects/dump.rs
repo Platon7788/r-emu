@@ -1088,7 +1088,9 @@ impl Reservations {
             })
             .map(|row| row.0)
             .collect();
-        let mut chain_top = vec![0u64; rows.len()];
+        // Built from the last row back, one push per row, then turned
+        // around: entry `index` of the result is row `index`'s top.
+        let mut chain_top: Vec<u64> = Vec::new();
         for index in (0..rows.len()).rev() {
             #[cfg(test)]
             {
@@ -1098,8 +1100,14 @@ impl Reservations {
             let continued = rows.get(index + 1).is_some_and(|next| {
                 next.0 == end && next.2 == allocation && starts.contains(&allocation)
             });
-            chain_top[index] = if continued { chain_top[index + 1] } else { end };
+            // The top of row `index + 1` is the one pushed just before.
+            let top = match chain_top.last() {
+                Some(&above) if continued => above,
+                _ => end,
+            };
+            chain_top.push(top);
         }
+        chain_top.reverse();
         Self {
             rows: rows.to_vec(),
             chain_top,
