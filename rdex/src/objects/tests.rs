@@ -4230,3 +4230,149 @@ fn unread_scanned_walks_every_shape_a_stretch_can_answer() {
         ["`.data` (0x1000 of 0x1000 bytes)".to_string()]
     );
 }
+
+/// The S7 ruling narrowed (2026-10-09): a module-set condition fails every
+/// certificate only when it can leave code the census does not see — a
+/// source not consulted, an undecided header or region (`PE0226`,
+/// `PE0230`), the fallback. An unproven extent (`PE0227`) does not; the
+/// member's range past what is proven is an uncertain tail instead.
+#[test]
+fn an_unproven_extent_alone_leaves_the_module_set_complete_for_the_census() {
+    use crate::diagnostics::{
+        MODULE_SET_EXTENT_NOT_PROVEN, MODULE_SET_LAYOUT_UNDECIDED,
+        MODULE_SET_LOADER_LISTS_UNREADABLE, Refusal,
+    };
+    use crate::minidump_modules::{
+        HeaderVerdict, ModuleCapture, ModuleExtent, ModuleProvenance, ModuleSet, SetModule,
+    };
+    let member = |base: u64, claimed: u64, header, allocation| SetModule {
+        base,
+        size: claimed,
+        provenance: ModuleProvenance::Listed,
+        header_verdict: HeaderVerdict::Undecided,
+        name: None,
+        other_names: Vec::new(),
+        extent: ModuleExtent {
+            claimed,
+            header,
+            allocation,
+            typed: None,
+        },
+        bytes: ModuleCapture {
+            captured: 0,
+            header: false,
+        },
+    };
+    let mut set = ModuleSet {
+        modules: vec![
+            // The allocation ends 0x1000 short of the header's SizeOfImage.
+            member(0x1000_0000, 0x3000, Some(0x3000), Some(0x2000)),
+            // The header declares less than the claim.
+            member(0x2000_0000, 0x4000, Some(0x1000), Some(0x4000)),
+            // Proven.
+            member(0x3000_0000, 0x2000, Some(0x2000), Some(0x2000)),
+            // No header: nothing of it is proven.
+            member(0x4000_0000, 0x2000, None, Some(0x2000)),
+        ],
+        ..ModuleSet::default()
+    };
+    set.diagnostics.push(Refusal::degraded(
+        "0x10000000",
+        "contradicted",
+        MODULE_SET_EXTENT_NOT_PROVEN,
+    ));
+    assert!(!super::dump::module_set_incomplete(&set), "PE0227 alone");
+    let listed = vec![
+        ("a".to_string(), 0x1000_0000, 0x3000),
+        ("b".to_string(), 0x2000_0000, 0x4000),
+        ("c".to_string(), 0x3000_0000, 0x2000),
+        ("d".to_string(), 0x4000_0000, 0x2000),
+    ];
+    let selected = super::dump::set_records(&listed, &set);
+    assert!(!selected.incomplete);
+    assert_eq!(selected.records.len(), 4, "every member is still analysed");
+    assert_eq!(
+        selected.uncertain,
+        [
+            (0x1000_2000, 0x1000_3000),
+            (0x2000_1000, 0x2000_4000),
+            (0x4000_0000, 0x4000_2000),
+        ]
+    );
+    // What a source not consulted, or an undecided header, still does.
+    for code in [
+        MODULE_SET_LOADER_LISTS_UNREADABLE,
+        MODULE_SET_LAYOUT_UNDECIDED,
+    ] {
+        let mut more = set.clone();
+        more.diagnostics.push(Refusal::degraded("x", "y", code));
+        assert!(super::dump::module_set_incomplete(&more), "{code}");
+    }
+}
+
+/// The uncertain tail of a member is a frame boundary the census cannot see
+/// past, as unread code is — a return address in it leaves unknown what it
+/// may hide, an instruction pointer in it fails the certificate — and it
+/// does not open the types: the member's types were read. A stack that
+/// holds nothing in it is certified as before.
+#[test]
+fn an_uncertain_tail_is_an_unseen_frame_and_leaves_the_types_closed() {
+    let l = lifecycle();
+    let quiet = 0x7f00_0000u64;
+    // The tail lies inside the member's executable section: a header that
+    // declares more than its allocation holds (the kernel32 shape before
+    // 4da3ad38).
+    let tail = quiet + 0x1000;
+    let mut prepared = l.prepared.clone();
+    prepared
+        .spans
+        .push(ImageSpan::new(quiet, quiet + 0x2000, true, false));
+    prepared.uncertain_code = vec![(tail, tail + 0x1000)];
+    let a = 0x40_0000u64;
+    let oa = object(l.vt);
+    let s = 0x30_0000u64;
+    let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+
+    // Nothing on the stack in the tail: live on a complete basis, types closed.
+    let words = stack(&[quiet + 0x20]);
+    let regions = [(a, oa.as_slice()), (s, words.as_slice())];
+    let t = [ThreadRoots::new(4, 8, (s, s + 8))
+        .with_context(s, vec![0; 16])
+        .with_ip(quiet + 0x10)];
+    let census = run(&regions, &walked, &prepared, &t, &l.code);
+    assert!(claims_live(&census, a), "{:?}", reasons_at(&census, a));
+    assert!(census.types_open.is_empty(), "{:?}", census.types_open);
+
+    // A return address in the tail inside the frame that may work on it.
+    let inner = stack(&[tail + 5, l.ctor_ret, a]);
+    let regions = [(a, oa.as_slice()), (s, inner.as_slice())];
+    let t = [ThreadRoots::new(4, 8, (s, s + 0x18))
+        .with_context(s, vec![0; 16])
+        .with_ip(quiet + 0x10)];
+    let census = run(&regions, &walked, &prepared, &t, &l.code);
+    let o = census.objects.iter().find(|o| o.start == a).unwrap();
+    assert!(is_unknown(o), "{o:?}");
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::UnreadFrame),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+    assert!(
+        !census.types_open.contains(&TypesReason::CodeUnread),
+        "{:?}",
+        census.types_open
+    );
+
+    // The instruction pointer in the tail.
+    let regions = [(a, oa.as_slice()), (s, words.as_slice())];
+    let t = [ThreadRoots::new(4, 8, (s, s + 8))
+        .with_context(s, vec![0; 16])
+        .with_ip(tail + 0x10)];
+    let census = run(&regions, &walked, &prepared, &t, &l.code);
+    assert!(!claims_live(&census, a));
+    assert!(
+        reasons_at(&census, a).contains(&LifecycleReason::IpNotRead),
+        "{:?}",
+        reasons_at(&census, a)
+    );
+}

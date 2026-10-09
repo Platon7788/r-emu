@@ -483,6 +483,15 @@ pub struct Prepared {
     /// address lies in one decides nothing and every object it would have
     /// judged is `object.lifecycle.unknown` (task K2 stage GREEN part 2).
     pub unread_code: Vec<(u64, u64)>,
+    /// Code the census read the module of but cannot place: from
+    /// [`census_of_dump`], the part of an analysed module's claimed range
+    /// past what the module set proves of its extent (`PE0227`). A frame
+    /// whose return address lies in one, and an instruction pointer in one,
+    /// are treated as in [`unread_code`](Self::unread_code); unlike it, a
+    /// range here does not open the types ([`TypesReason::CodeUnread`]):
+    /// the module's own types were read (the S7 ruling, narrowed
+    /// 2026-10-09). Sorted.
+    pub uncertain_code: Vec<(u64, u64)>,
     /// What preparation could not finish: each a `PE0194` naming the
     /// ceiling it reached. While one is here the stores or the destructors
     /// are not all known, and an object a thread holds is
@@ -1120,8 +1129,23 @@ fn in_order(p: &Prepared) -> bool {
         && p.seeded_classes.is_sorted()
         && p.vector_deleting_classes.is_sorted()
         && p.unread_code.is_sorted()
+        && p.uncertain_code.is_sorted()
         && p.chain_heads.values().all(|c| c.is_sorted())
         && p.destructor_classes.values().all(|c| c.is_sorted())
+}
+
+/// The code a frame or an instruction pointer cannot be placed in:
+/// [`Prepared::unread_code`] and [`Prepared::uncertain_code`], sorted.
+fn unseen_code(p: &Prepared) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = p
+        .unread_code
+        .iter()
+        .chain(&p.uncertain_code)
+        .copied()
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// `p` with every list in the order [`Prepared`] documents, duplicates
@@ -1148,6 +1172,8 @@ fn in_order_copy(p: &Prepared) -> Prepared {
     }
     q.unread_code.sort_unstable();
     q.unread_code.dedup();
+    q.uncertain_code.sort_unstable();
+    q.uncertain_code.dedup();
     for c in q
         .chain_heads
         .values_mut()
@@ -1432,7 +1458,7 @@ pub(crate) fn census_under(
         stacks_short,
         input.world_reasons,
         &code_set,
-        &SpanSet::of_ranges(&prepared.unread_code),
+        &SpanSet::of_ranges(&unseen_code(prepared)),
     );
     // The heads some other class's chain holds: a base's vftable, which an
     // object of that other class holds while it is part-built or
@@ -2963,7 +2989,7 @@ impl LifeAnalysis {
             .refusals
             .iter()
             .any(|r| r.code == CENSUS_ANALYSIS_CAPPED && r.subject != prepare::SEED_SEARCH);
-        let unread = SpanSet::of_ranges(&prepared.unread_code);
+        let unread = SpanSet::of_ranges(&unseen_code(prepared));
         let code_unread = !unread.is_empty();
         let sections = prepare::CodeSpans::new(&prepared.spans);
         let mut span_heads: HashMap<usize, HashSet<u64>> = HashMap::new();

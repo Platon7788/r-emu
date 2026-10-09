@@ -138,6 +138,13 @@ fn run(
         .extend_from_slice(&analysed.not_analysed);
     prepared.unread_code.sort_unstable();
     prepared.unread_code.dedup();
+    // The part of a member's range past its proven extent: frames there are
+    // uncertain boundaries, but the member's types were read.
+    prepared
+        .uncertain_code
+        .extend_from_slice(&analysed.uncertain);
+    prepared.uncertain_code.sort_unstable();
+    prepared.uncertain_code.dedup();
     // Every other analysed module's executable sections are frame
     // boundaries: a return address into a module with no vftable is still
     // the end of the frame below it (task K2 fix round G3, I4 — before it an
@@ -257,6 +264,8 @@ struct Analysed {
     types_open: Vec<TypesReason>,
     /// The module set was incomplete or the census fell back to the list.
     module_set_incomplete: bool,
+    /// The uncertain tails of the members ([`Selected::uncertain`]).
+    uncertain: Vec<(u64, u64)>,
     /// `[base, base + SizeOfImage)` of every module the ceilings cut, so the
     /// census treats their code as never read.
     not_analysed: Vec<(u64, u64)>,
@@ -458,6 +467,7 @@ fn census_modules(
                     .collect(),
                 unread: Vec::new(),
                 incomplete: true,
+                uncertain: Vec::new(),
             });
         }
     };
@@ -484,6 +494,9 @@ pub(super) struct Selected {
     pub unread: Vec<(u64, u64)>,
     /// The set is not a complete account of the process's images.
     pub incomplete: bool,
+    /// Of each member kept, the part of its range past what the module set
+    /// proves of its extent ([`uncertain_tail`]), ascending by base.
+    pub uncertain: Vec<(u64, u64)>,
 }
 
 /// Listed, then a loader entry, then a mapped image, then a header an
@@ -536,6 +549,7 @@ pub(super) fn set_records(
     }
     let mut records = Vec::new();
     let mut unread = Vec::new();
+    let mut uncertain = Vec::new();
     for (path, base, size) in listed {
         let Some(indexes) = by_listed.get_mut(&(*base, *size)) else {
             continue;
@@ -545,6 +559,7 @@ pub(super) fn set_records(
         };
         if !taken[index] {
             taken[index] = true;
+            uncertain.extend(uncertain_tail(&set.modules[index]));
             records.push(Member {
                 path: path.clone(),
                 base: *base,
@@ -558,26 +573,81 @@ pub(super) fn set_records(
             continue;
         }
         match class_rank(module) {
-            Some(rank) => records.push(Member {
-                path: module.label(),
-                base: module.base,
-                size: module.size,
-                rank,
-            }),
+            Some(rank) => {
+                uncertain.extend(uncertain_tail(module));
+                records.push(Member {
+                    path: module.label(),
+                    base: module.base,
+                    size: module.size,
+                    rank,
+                });
+            }
             None => unread.push((module.base, module.base.saturating_add(module.size.max(1)))),
         }
     }
+    uncertain.sort_unstable();
+    uncertain.dedup();
     Selected {
         records,
         unread,
         incomplete: module_set_incomplete(set),
+        uncertain,
     }
 }
 
-/// Incomplete for the certificate: the set says so, a header is undecided
-/// (`PE0226` or `PE0230`), or the caller took the module-list fallback.
+/// How much of `extent`'s claim from the base the module set proves: the
+/// whole claim when [`is_proven`](crate::minidump_modules::ModuleExtent::is_proven);
+/// otherwise the header's `SizeOfImage`, cut to every second witness the
+/// set has (the `MEM_IMAGE` allocation, the typed run and the first address
+/// it says is not this image); nothing without a header.
+fn proven_reach(base: u64, extent: &crate::minidump_modules::ModuleExtent) -> u64 {
+    if extent.is_proven() {
+        return extent.claimed;
+    }
+    let Some(header) = extent.header else {
+        return 0;
+    };
+    let mut reach = header.min(extent.claimed);
+    if let Some(allocation) = extent.allocation {
+        reach = reach.min(allocation);
+    }
+    if let Some(typed) = extent.typed {
+        reach = reach.min(typed.reach);
+        if let Some(at) = typed.foreign {
+            reach = reach.min(at.saturating_sub(base));
+        }
+    }
+    reach
+}
+
+/// The part of `module`'s range past what the module set proves of its
+/// extent (`PE0227`), `[base + proven, base + size)`; `None` when it is all
+/// proven. The census reads the member's types and treats that part as
+/// code it cannot place: a frame there is an uncertain boundary
+/// ([`super::Prepared::uncertain_code`]). The S7 ruling, narrowed on
+/// 2026-10-09: an unproven extent no longer fails every certificate.
+pub(super) fn uncertain_tail(module: &crate::minidump_modules::SetModule) -> Option<(u64, u64)> {
+    let size = module.size.max(1);
+    let proven = proven_reach(module.base, &module.extent).min(size);
+    (proven < size).then(|| {
+        (
+            module.base.saturating_add(proven),
+            module.base.saturating_add(size),
+        )
+    })
+}
+
+/// Incomplete for the certificate: a source the set did not consult or a
+/// contradiction in the memory-info list ([`ModuleSet::unconsulted_sources`](crate::minidump_modules::ModuleSet::unconsulted_sources)),
+/// a header or region left undecided (`PE0226`, `PE0230`), or — set by the
+/// caller — the module-list fallback: each can leave executable code the
+/// census does not see. An unproven extent (`PE0227`) is not one: that
+/// member's unproven part is an uncertain tail ([`uncertain_tail`]) instead
+/// (the S7 ruling, narrowed 2026-10-09).
 pub(super) fn module_set_incomplete(set: &crate::minidump_modules::ModuleSet) -> bool {
-    !set.is_complete()
+    set.unconsulted_sources()
+        .iter()
+        .any(|&code| code != crate::diagnostics::MODULE_SET_EXTENT_NOT_PROVEN)
         || !set
             .diagnostics
             .by_code(crate::diagnostics::MODULE_SET_LAYOUT_UNDECIDED)
@@ -622,6 +692,7 @@ fn module_types(
         not_analysed.extend(selected.unread);
     }
     let module_set_incomplete = selected.incomplete;
+    let uncertain = selected.uncertain.clone();
     let mut records: Vec<Record> = Vec::new();
     let mut stride = checkpoint.stride(256);
     for member in selected.records {
@@ -781,6 +852,7 @@ fn module_types(
         modules: std::mem::take(&mut *out),
         types_open,
         module_set_incomplete,
+        uncertain,
         not_analysed,
         boundaries,
     })
