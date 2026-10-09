@@ -146,8 +146,18 @@ const OTHER_Z: u32 = 0x2150;
 fn static_image_calling(
     walker: &[u8],
     groups: Option<&[(u32, u32, &str)]>,
-    (first, last): (u32, u32),
+    bounds: (u32, u32),
 ) -> PeImage {
+    PeImage::load(&static_file(walker, groups, bounds)).expect("the test image loads")
+}
+
+/// [`static_image_calling`]'s file bytes, for a test that edits the
+/// headers first (`ImageBase` is at `OPTIONAL_HEADER + 24`).
+fn static_file(
+    walker: &[u8],
+    groups: Option<&[(u32, u32, &str)]>,
+    (first, last): (u32, u32),
+) -> Vec<u8> {
     let mut code = vec![0xC3u8; 0x200];
     let mut call = vec![0x48, 0x8D, 0x0D];
     call.extend_from_slice(&rel(first, CALLS + 7));
@@ -167,7 +177,7 @@ fn static_image_calling(
         directories.push(with_pogo(&mut rdata, groups));
     }
     rdata.resize(0x300, 0);
-    test_image::build(
+    test_image::build_file(
         true,
         &[
             (".text", 0x1000, CODE, code),
@@ -176,6 +186,57 @@ fn static_image_calling(
         &directories,
         CALLS,
     )
+}
+
+/// [`static_image`] loaded at `base`, its header saying so.
+fn static_image_based(base: u64) -> Option<PeImage> {
+    let mut file = static_file(INITTERM, Some(XC), (XC_A, XC_Z));
+    let at = test_image::OPTIONAL_HEADER + 24;
+    file[at..at + 8].copy_from_slice(&base.to_le_bytes());
+    // The table's slot names the initializer at the new base (`.rdata`,
+    // the second section, at its PointerToRawData).
+    let raw = test_image::SECTION_TABLE + 40 + 20;
+    let rdata = u32::from_le_bytes(file[raw..raw + 4].try_into().expect("4 bytes")) as usize;
+    let slot = rdata + 0x108;
+    file[slot..slot + 8].copy_from_slice(&base.wrapping_add(u64::from(ENTRY)).to_le_bytes());
+    PeImage::load(&file).ok()
+}
+
+// ===========================================================================
+// Hostile arithmetic: a panic is never an answer
+// ===========================================================================
+
+#[test]
+fn an_image_at_the_top_of_the_address_space_does_not_overflow_the_sandbox() {
+    // `base + SizeOfImage` fits (the loader holds it), but the sandbox's
+    // own pages cannot go above it.
+    let image = static_image_based(0xFFFF_FFFF_FFFF_0000).expect("loads");
+    let map = map_with(&image, true);
+    let xc = table(&map, CrtTableKind::CxxInit).expect("__xc from POGO");
+    let certified = rules(xc).contains(&"crt.emulation-certificate");
+    assert!(
+        certified || !uncertified(&map).is_empty(),
+        "either certified or refused with a code: {}",
+        map.diagnostics()
+    );
+}
+
+#[test]
+fn an_image_base_off_a_page_boundary_does_not_underflow_the_paging() {
+    // A memory door may hand any base in; the image's first page then
+    // starts below the base.
+    let Some(image) = static_image_based(0x1_4000_0800) else {
+        // A loader that refuses the base leaves nothing to page.
+        return;
+    };
+    let map = map_with(&image, true);
+    let xc = table(&map, CrtTableKind::CxxInit).expect("__xc from POGO");
+    let certified = rules(xc).contains(&"crt.emulation-certificate");
+    assert!(
+        certified || !uncertified(&map).is_empty(),
+        "either certified or refused with a code: {}",
+        map.diagnostics()
+    );
 }
 
 fn map_with(image: &PeImage, certificates: bool) -> DataMap {
