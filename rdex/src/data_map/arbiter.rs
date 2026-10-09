@@ -31,8 +31,8 @@ use std::collections::BTreeMap;
 use super::references::{AccessGroup, Offset};
 use super::sources::{Layout, display_name};
 use super::{
-    Ceilings, ContestedClaim, DataItem, HeaderStructure, ItemExtent, ItemKind, ItemName,
-    PartialReason, PointerTableShape, PointerTarget, ValueOrigin, Width,
+    Ceilings, ContestedClaim, DataItem, GlobalType, HeaderStructure, ItemExtent, ItemKind,
+    ItemName, PartialReason, PointerTableShape, PointerTarget, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::diagnostics::{DATA_CLAIMS_CONTESTED, DATA_MAP_CEILING, Diagnostics, Refusal};
@@ -136,7 +136,9 @@ fn contested_of(claim: Claim, code: Option<&'static str>) -> ContestedClaim {
 
 /// Whether an item of kind `parent` holds a claim of kind `child` as its
 /// child (design D1: "an IAT slot inside the import address table, a field
-/// inside a header structure").
+/// inside a header structure"; task K3e, the controller's nesting ruling: a
+/// relocated word or an accessed field inside a class global, a class
+/// array, a CRT table or a pointer table is that item's child).
 fn admits(parent: &ItemKind, child: &ItemKind) -> bool {
     matches!(
         (parent, child),
@@ -144,6 +146,20 @@ fn admits(parent: &ItemKind, child: &ItemKind) -> bool {
             ItemKind::Structure(HeaderStructure::ImportAddressTable),
             ItemKind::ImportSlot { .. }
         ) | (ItemKind::Structure(_), ItemKind::Structure(_))
+    ) || (holds_fields(parent)
+        && matches!(child, ItemKind::Pointer { .. } | ItemKind::Unknown { .. }))
+}
+
+/// Whether an item of kind `kind` holds the relocated words and the accessed
+/// fields inside it as children (task K3e): a class global, a class array,
+/// a CRT table, a pointer table.
+fn holds_fields(kind: &ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Global {
+            ty: GlobalType::Class { .. } | GlobalType::ClassArray { .. },
+        } | ItemKind::CrtTable(_)
+            | ItemKind::PointerTable { .. }
     )
 }
 
@@ -453,6 +469,42 @@ impl Arbiter {
         groups: &[AccessGroup],
         checkpoint: &Checkpoint<'_>,
     ) -> Result<(Vec<DataItem>, Arbitration), Cancelled> {
+        // An access group inside a class global, a class array, a CRT table
+        // or a pointer table is that item's child (task K3e).
+        for group in groups {
+            if self.ctx.exhausted {
+                break;
+            }
+            let keys = overlapping(&self.top, group.start, group.end, &mut self.ctx);
+            let [key] = keys[..] else { continue };
+            let Some(node) = self.top.get_mut(&key) else {
+                continue;
+            };
+            if !node.contains(group.start, group.end)
+                || !holds_fields(&node.item.kind)
+                || 1 >= self.ctx.ceilings.depth
+            {
+                continue;
+            }
+            let (width, proof) = accessed_width(&group.offsets);
+            let parent_end = node.item.end;
+            let below = place_in(
+                &mut node.kids,
+                Claim {
+                    start: group.start,
+                    end: group.end,
+                    extent: ItemExtent::AtLeast,
+                    kind: ItemKind::Unknown { width },
+                    name: None,
+                    tier: Tier::Proven,
+                    proofs: proof.into_iter().collect(),
+                },
+                parent_end,
+                1,
+                &mut self.ctx,
+            );
+            node.height = node.height.max(below + 1);
+        }
         let mut gaps = Vec::new();
         for &(start, file_end, end, executable) in &layout.sections {
             checkpoint.check()?;
@@ -1019,6 +1071,31 @@ fn absorb(level: &mut BTreeMap<u32, Node>, word: Word, bound: u32, depth: usize,
             {
                 let parent_end = node.item.end;
                 absorb(&mut node.kids, word, parent_end, depth + 1, ctx);
+                return;
+            }
+            // A class global, a class array, a CRT table or a pointer table
+            // holds the word as a child pointer (task K3e).
+            if holds_fields(&node.item.kind) && depth + 1 < ctx.ceilings.depth {
+                let parent_end = node.item.end;
+                let at = ctx.base + u64::from(word.start);
+                let below = place_in(
+                    &mut node.kids,
+                    Claim {
+                        start: word.start,
+                        end,
+                        extent: ItemExtent::Stated,
+                        kind: ItemKind::Pointer {
+                            target: word.target,
+                        },
+                        name: None,
+                        tier: Tier::Proven,
+                        proofs: vec![ProofStep::Relocation { at }],
+                    },
+                    parent_end,
+                    depth + 1,
+                    ctx,
+                );
+                node.height = node.height.max(below + 1);
                 return;
             }
             // The word is the item's own: a typed global exactly one pointer

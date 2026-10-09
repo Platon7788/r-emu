@@ -179,12 +179,16 @@ fn every_witness_md_crt_table_is_proven_by_three_sources() {
                 (table.start, &ItemKind::CrtTable(table.kind)),
                 "{path}"
             );
-            assert!(
-                item.children.is_empty(),
-                "{path}: {:?} holds {:?}",
-                table.kind,
-                item.children
-            );
+            // Task K3e: a table holds its relocated slots as child pointers,
+            // and nothing else.
+            for child in &item.children {
+                assert!(
+                    matches!(child.kind, ItemKind::Pointer { .. })
+                        && (child.start - table.start) % (child.end - child.start) == 0,
+                    "{path}: {:?} holds {child:?}",
+                    table.kind
+                );
+            }
         }
     }
 }
@@ -192,7 +196,9 @@ fn every_witness_md_crt_table_is_proven_by_three_sources() {
 /// Task K3d: on every pinned witness binary (all `/MD`), the emulation
 /// certificates run and fail nothing (no degraded `PE0250`, no partial
 /// map), and turning them off changes no CRT table the import calls found:
-/// what they add is the `__dyn_tls_init` and `atexit` wrappers alone.
+/// what they add is the `__dyn_tls_init`, `atexit` and vector constructor
+/// wrappers, and (task K3e) the registrations and class arrays the
+/// initializers make through them.
 #[test]
 fn every_witness_md_map_with_certificates_keeps_the_tables_it_has_without_them() {
     use rdex::data_map::{CrtTableKind, DataMapStatus};
@@ -221,12 +227,20 @@ fn every_witness_md_map_with_certificates_keeps_the_tables_it_has_without_them()
         assert_eq!(on.status(), &DataMapStatus::Complete, "{path}");
         assert!(off.crt_tables().wrappers.is_empty(), "{path}");
         let tables = |map: &rdex::data_map::DataMap| {
-            map.crt_tables()
+            let mut found: Vec<_> = map
+                .crt_tables()
                 .found
                 .iter()
                 .filter(|t| t.kind != CrtTableKind::TlsDynamicInit)
                 .cloned()
-                .collect::<Vec<_>>()
+                .collect();
+            for table in &mut found {
+                for entry in &mut table.entries {
+                    entry.registers.clear();
+                    entry.constructs.clear();
+                }
+            }
+            found
         };
         assert_eq!(tables(&on), tables(&off), "{path}");
     }
