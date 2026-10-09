@@ -1629,6 +1629,8 @@ const MEM_MAPPED: u32 = 0x0004_0000;
 const MEM_PRIVATE: u32 = 0x0002_0000;
 /// `MEM_COMMIT`.
 const MEM_COMMIT: u32 = 0x1000;
+/// `MEM_RESERVE`: an address range reserved and not committed.
+const MEM_RESERVE: u32 = 0x2000;
 /// `PAGE_EXECUTE` | `_READ` | `_READWRITE` | `_WRITECOPY`.
 const PAGE_EXECUTE_ANY: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 /// The page an image header begins on.
@@ -2337,7 +2339,12 @@ fn memory_info_evidence(
 
 /// The committed `MEM_IMAGE` allocations, as `(AllocationBase, extent)`,
 /// sorted by base — the extent reaching the end of the allocation's last
-/// row. Every sum and difference is checked: a row whose `BaseAddress +
+/// `MEM_IMAGE` row, committed or reserved. An allocation is one with at least
+/// one committed `MEM_IMAGE` row; its reserved rows are part of it: an image
+/// linked with 64 KiB section alignment leaves reserved space after its last
+/// committed section, inside its `SizeOfImage` (the 32-bit `kernel32.dll` of
+/// every x86 witness dump: committed rows end `0xe5000` in, reserved ones
+/// `0xf3000`, `SizeOfImage` `0xf0000`; measured 2026-10-09). Every sum and difference is checked: a row whose `BaseAddress +
 /// RegionSize` overflows, or which begins below its own `AllocationBase`,
 /// is left out and named (`PE0076`), never folded in by wrapping (review
 /// I4: a wrapped extent near 2^64 would have hidden every header above that
@@ -2348,10 +2355,11 @@ fn memory_info_evidence(
 /// kept, which is `O(n²)` in distinct bases (G8-2, measured by the outside
 /// review at 110 ms for 8,000 rows and 449 ms for 16,000).
 fn image_allocations(rows: &[InfoRow], diagnostics: &mut Diagnostics) -> Vec<(u64, u64)> {
-    let mut spans: Vec<(u64, u64)> = Vec::new();
+    // `(AllocationBase, extent, committed)` per row.
+    let mut spans: Vec<(u64, u64, bool)> = Vec::new();
     for row in rows {
         tick();
-        if row.kind != MEM_IMAGE || row.state != MEM_COMMIT {
+        if row.kind != MEM_IMAGE || (row.state != MEM_COMMIT && row.state != MEM_RESERVE) {
             continue;
         }
         let extent = row
@@ -2369,21 +2377,29 @@ fn image_allocations(rows: &[InfoRow], diagnostics: &mut Diagnostics) -> Vec<(u6
             ));
             continue;
         };
-        spans.push((row.allocation_base, extent));
+        spans.push((row.allocation_base, extent, row.state == MEM_COMMIT));
     }
     spans.sort_unstable_by(|a, b| {
         tick();
         a.0.cmp(&b.0)
     });
-    let mut allocations: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
-    for (base, extent) in spans {
+    // `(base, extent, has a committed row)`.
+    let mut allocations: Vec<(u64, u64, bool)> = Vec::with_capacity(spans.len());
+    for (base, extent, committed) in spans {
         tick();
         match allocations.last_mut() {
-            Some((known_base, known)) if *known_base == base => *known = (*known).max(extent),
-            _ => allocations.push((base, extent)),
+            Some((known_base, known, any)) if *known_base == base => {
+                *known = (*known).max(extent);
+                *any |= committed;
+            }
+            _ => allocations.push((base, extent, committed)),
         }
     }
     allocations
+        .into_iter()
+        .filter(|&(_, _, committed)| committed)
+        .map(|(base, extent, _)| (base, extent))
+        .collect()
 }
 
 /// For each address of `addresses` (ascending), whether the allocation it
@@ -3398,6 +3414,40 @@ mod tests {
         let allocations = image_allocations(&rows, &mut diagnostics);
         assert_eq!(allocations, [(0x10_0000, 0x4000)]);
         assert_eq!(diagnostics.by_code(MEMORY_INFO_ROW_INCONSISTENT).len(), 2);
+    }
+
+    /// An image's allocation is every row of it, the reserved ones too: a
+    /// 32-bit `kernel32.dll` linked with 64 KiB section alignment has reserved
+    /// space after its last committed section, inside its `SizeOfImage`
+    /// (witness corpus, 2026-10-09: committed rows end 0xe5000 in, the
+    /// reserved rows 0xf3000, `SizeOfImage` 0xf0000). An allocation with no
+    /// committed `MEM_IMAGE` row is still none, and a free row is no part of
+    /// one.
+    #[test]
+    fn an_image_allocation_reaches_its_reserved_rows() {
+        let reserved = |base: u64, allocation_base: u64, size: u64| InfoRow {
+            state: MEM_RESERVE,
+            ..row(base, allocation_base, size, 0, MEM_IMAGE)
+        };
+        let rows = [
+            row(0x10_0000, 0x10_0000, 0x1000, 0x02, MEM_IMAGE),
+            reserved(0x10_1000, 0x10_0000, 0xf000),
+            row(0x11_0000, 0x10_0000, 0x5000, 0x20, MEM_IMAGE),
+            reserved(0x11_5000, 0x10_0000, 0xe000),
+            // Reserved only: no committed row, no allocation.
+            reserved(0x20_0000, 0x20_0000, 0x4000),
+            // A free row naming the allocation is not part of it.
+            InfoRow {
+                state: 0x1_0000,
+                ..row(0x30_0000, 0x30_0000, 0x1000, 0x02, MEM_IMAGE)
+            },
+        ];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            image_allocations(&rows, &mut diagnostics),
+            [(0x10_0000, 0x2_3000)]
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics}");
     }
 
     /// I3: the allocation that counts is the candidate's own, by

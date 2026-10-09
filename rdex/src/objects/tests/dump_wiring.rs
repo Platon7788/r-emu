@@ -1461,3 +1461,38 @@ fn the_thread_walk_asks_the_cancel_probe() {
     );
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
+
+/// A listed image whose last section is followed by reserved space inside its
+/// `SizeOfImage` — the shape of the 32-bit `kernel32.dll` in every x86 witness
+/// dump — has its extent proven by its allocation, reserved rows included, and
+/// the module set says no `PE0227` for it.
+#[test]
+fn an_image_whose_tail_is_reserved_has_its_extent_proven() {
+    const MEM_IMAGE: u32 = 0x100_0000;
+    let (mut spec, base) = standard();
+    let size = u64::from(spec.modules[0].2);
+    assert!(size > 0x1000, "the fixture image has a tail to reserve");
+    let tail = size - 0x1000;
+    spec.info = Some(vec![
+        (base, base, tail, MEM_COMMIT),
+        (base + tail, base, 0x1000, MEM_RESERVE),
+    ]);
+    spec.kinds.insert(base, MEM_IMAGE);
+    spec.kinds.insert(base + tail, MEM_IMAGE);
+    let file = DumpFile::write("reserved-tail", &spec);
+    let set = file.load().module_set().expect("the module set answers");
+    let member = set
+        .modules
+        .iter()
+        .find(|module| module.base == base)
+        .expect("the listed image is a member");
+    assert_eq!(member.extent.allocation, Some(size), "{:?}", member.extent);
+    assert!(member.extent.is_proven(), "{:?}", member.extent);
+    let named: Vec<_> = set
+        .diagnostics
+        .by_code(crate::diagnostics::MODULE_SET_EXTENT_NOT_PROVEN)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(named.is_empty(), "{named:?}");
+}
