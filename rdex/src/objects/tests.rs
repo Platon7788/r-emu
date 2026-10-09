@@ -4390,7 +4390,9 @@ fn only_a_store_ceiling_cuts_every_lifecycle() {
         (CENSUS_ANALYSIS_CAPPED, super::prepare::SEED_SEARCH),
     ] {
         let mut l = lifecycle();
-        l.prepared.refusals.push(refused(code, subject, "a refusal"));
+        l.prepared
+            .refusals
+            .push(refused(code, subject, "a refusal"));
         let oa = object(l.vt);
         let bytes = stack(&[l.ctor_ret, a]);
         let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
