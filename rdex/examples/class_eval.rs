@@ -319,7 +319,10 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
     let start = Instant::now();
     let answers = answers(image);
     if std::env::var_os("CLASS_EVAL_DIFF").is_some() {
-        for line in eval::differences(truth, &answers, 12) {
+        for line in eval::differences(truth, &answers, 12)
+            .into_iter()
+            .chain(eval::data_differences(truth, &answers.data))
+        {
             eprintln!("{}: {line}", labels.label);
         }
     }
@@ -877,6 +880,46 @@ fn data_tables(rows: &[Row]) -> String {
             }
             let shown: Vec<String> = cells.into_iter().map(|c| cell(metric, c)).collect();
             let _ = writeln!(out, "| {name} | {} |", shown.join(" | "));
+        }
+    }
+    out.push_str(&reach_table(&with_data));
+    out
+}
+
+/// The claims outside the truth's reach (task K3c): per item kind and
+/// category, the claims per tier over every image, with the category's
+/// reason. They are neither right nor wrong and are not in any precision
+/// above.
+fn reach_table(rows: &[&Row]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n### outside the truth's reach (claims the PDB cannot judge, left out of precision)\n\n| kind | category | {} | reason |\n|---|---|{}---|",
+        eval::DATA_TIERS.join(" | "),
+        "---|".repeat(eval::DATA_TIERS.len())
+    );
+    for kind in eval::DATA_KINDS {
+        for reach in eval::Reach::ALL {
+            let metric = eval::reach_metric(kind, reach);
+            let cells: Vec<usize> = eval::DATA_TIERS
+                .iter()
+                .map(|tier| {
+                    rows.iter()
+                        .map(|r| count(&r.scores, &metric, tier).claims)
+                        .sum()
+                })
+                .collect();
+            if cells.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let shown: Vec<String> = cells.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                out,
+                "| {kind} | {} | {} | {} |",
+                reach.key(),
+                shown.join(" | "),
+                reach.reason()
+            );
         }
     }
     out

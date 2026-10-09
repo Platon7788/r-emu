@@ -868,6 +868,7 @@ pub fn data_answers(map: &DataMap) -> DataAnswers {
         if let Some(kind) = truth_kind(&item.kind) {
             out.items
                 .insert((item.tier.name().to_string(), kind.to_string(), item.start));
+            note_reach(&mut out, item, kind);
         }
     }
     for table in &map.crt_tables().found {
@@ -1177,6 +1178,261 @@ pub struct DataAnswers {
     pub crt: BTreeSet<(String, char, u32, u32)>,
     /// (tier, registered function rva) of each `atexit` entry.
     pub atexit: BTreeSet<(String, u32)>,
+    /// (tier, item kind, start rva) -> the positive rule the claim meets
+    /// that can put it outside the PDB truth's reach ([`Reach`]). Whether
+    /// it does is [`outside_the_truths_reach`]'s, against the truth.
+    pub reach: BTreeMap<(String, String, u32), Reach>,
+    /// (container's tier, start rva, child's item kind) for each child that
+    /// starts where its header-directory container does.
+    pub nested: BTreeSet<(String, u32, String)>,
+}
+
+// ---------------------------------------------------------------------------
+// Claims outside the truth's reach (task K3c, part 1)
+// ---------------------------------------------------------------------------
+
+/// A positive rule that can put a data-map claim outside what the PDB truth
+/// can judge, as `function_map_host_oracle.rs` keeps "a start in code whose
+/// PDB module carries no procedure record (the reference cannot judge it)"
+/// apart. A claim lands in the bucket only on one of these rules **and** the
+/// truth's own silence (or, for the cookie, the truth's own spelling) at its
+/// start, never because it went unmatched; it is then neither right nor
+/// wrong, counted by reason, and left out of precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    /// A `switch` jump table, proven by the dispatch that reads it.
+    JumpTable,
+    /// A structure a PE data directory states (or a debug entry's payload,
+    /// inside the range the debug directory states).
+    HeaderDirectory,
+    /// The load config's `SecurityCookie`, which the PDB types as an
+    /// unnamed aggregate rather than a scalar.
+    SecurityCookie,
+}
+
+impl Reach {
+    /// The bucket's short key, as the report and the scores spell it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Reach::JumpTable => "jump-table",
+            Reach::HeaderDirectory => "header-directory",
+            Reach::SecurityCookie => "security-cookie",
+        }
+    }
+
+    /// Why the truth cannot judge a claim of this category.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Reach::JumpTable => {
+                "a jump table decoded from its dispatch: the compiler emits a switch table with no PDB data symbol, so the reference cannot judge it"
+            }
+            Reach::HeaderDirectory => {
+                "a structure lying inside the range a PE data directory states (the import and debug directories, .pdata, the relocations, the IAT): the linker writes it with no PDB data symbol, so the reference cannot judge it"
+            }
+            Reach::SecurityCookie => {
+                "the load config's SecurityCookie where the PDB types `__security_cookie` as a 64-byte unnamed aggregate (`<unnamed-tag>`, measured on 7 of the 16 globals builds, x86 and x64; the others type it `unsigned int` or `unsigned __int64`): the reference spells no scalar there, so it cannot judge the kind"
+            }
+        }
+    }
+
+    /// Every category, in the report's order.
+    pub const ALL: [Reach; 3] = [
+        Reach::JumpTable,
+        Reach::HeaderDirectory,
+        Reach::SecurityCookie,
+    ];
+}
+
+/// The data directories whose stated ranges the PDB holds no symbol for
+/// (`IMAGE_DIRECTORY_ENTRY_*`): export, import, resource, exception,
+/// base relocations, debug, IAT, delay import, CLR header. The load config
+/// (10) and the TLS directory (9) are left out: the CRT defines them as
+/// `_load_config_used` and `_tls_used`, which the truth does judge.
+const UNSYMBOLED_DIRECTORIES: [u8; 9] = [0, 1, 2, 3, 5, 6, 12, 13, 14];
+
+/// The positive rule `item` meets, if any (from the map alone).
+fn reach_rule(item: &rdex::data_map::DataItem) -> Option<Reach> {
+    use rdex::data_map::{HeaderStructure, PointerTableShape};
+    use rdex::evidence::ProofStep;
+    match &item.kind {
+        ItemKind::PointerTable {
+            shape: PointerTableShape::JumpTable,
+            ..
+        } if item
+            .proofs
+            .iter()
+            .any(|p| matches!(p, ProofStep::JumpTableDispatch { .. })) =>
+        {
+            Some(Reach::JumpTable)
+        }
+        ItemKind::Structure(s)
+            if !matches!(
+                s,
+                HeaderStructure::LoadConfig | HeaderStructure::TlsDirectory
+            ) && item.proofs.iter().any(|p| {
+                matches!(p, ProofStep::HeaderStated { directory, .. }
+                    if UNSYMBOLED_DIRECTORIES.contains(directory))
+            }) =>
+        {
+            Some(Reach::HeaderDirectory)
+        }
+        ItemKind::Global {
+            ty: GlobalType::Header(HeaderGlobal::SecurityCookie),
+            ..
+        } if item.proofs.iter().any(
+            |p| matches!(p, ProofStep::HeaderStated { field, .. } if field == "SecurityCookie"),
+        ) =>
+        {
+            Some(Reach::SecurityCookie)
+        }
+        _ => None,
+    }
+}
+
+/// Record the reach rule `item` (scored as `kind`) meets, and the kinds of
+/// the descendants that start where it does.
+fn note_reach(out: &mut DataAnswers, item: &rdex::data_map::DataItem, kind: &str) {
+    let Some(rule) = reach_rule(item) else {
+        return;
+    };
+    let tier = item.tier.name().to_string();
+    out.reach
+        .insert((tier.clone(), kind.to_string(), item.start), rule);
+    let mut level = item.children.as_slice();
+    while let Some(child) = level.first().filter(|c| c.start == item.start) {
+        if let Some(k) = truth_kind(&child.kind) {
+            out.nested.insert((tier.clone(), item.start, k.to_string()));
+        }
+        level = child.children.as_slice();
+    }
+}
+
+/// Whether the claim of `kind` at `start` (at `tier`) is outside the
+/// truth's reach, and why. `truth_starts` holds every start the truth
+/// gives an item of any scored kind: a claim where the truth states an
+/// item is judged, so a genuine kind mismatch stays wrong.
+pub fn outside_the_truths_reach(
+    truth: &Truth,
+    truth_starts: &BTreeSet<u32>,
+    answers: &DataAnswers,
+    tier: &str,
+    kind: &str,
+    start: u32,
+) -> Option<Reach> {
+    let rule = *answers
+        .reach
+        .get(&(tier.to_string(), kind.to_string(), start))?;
+    match rule {
+        // The truth states no kind at the start: no item, or only the
+        // nameless, untyped, sizeless label the compiler gives a switch
+        // table (`gdata <rva> <no name> size=0 type=...`), which names bytes
+        // and no kind.
+        Reach::JumpTable => (!truth_starts.contains(&start)
+            || truth
+                .data
+                .gdata
+                .iter()
+                .filter(|d| d.rva == start)
+                .all(|d| d.name.is_empty() && d.size == 0)
+                && !truth.vtables.iter().any(|v| v.rva == start))
+        .then_some(rule),
+        // The truth states no kind at the start, or only kinds that a child
+        // of the directory claims at that same start (the first IAT slot at
+        // the import address table's start): the truth judges the child,
+        // and has nothing to say of its container.
+        Reach::HeaderDirectory => {
+            let held: BTreeSet<&str> = answers
+                .nested
+                .iter()
+                .filter(|(t, at, _)| t == tier && *at == start)
+                .map(|(_, _, k)| k.as_str())
+                .collect();
+            truth
+                .data
+                .items(&truth.vtables)
+                .iter()
+                .filter(|(_, starts)| starts.contains(&start))
+                .all(|(k, _)| held.contains(k))
+                .then_some(rule)
+        }
+        // The truth states an item here, with the PDB's own type: the
+        // bucket holds the claim only when that type is the unnamed
+        // aggregate under the cookie's own name.
+        Reach::SecurityCookie => truth
+            .data
+            .gdata
+            .iter()
+            .any(|d| {
+                d.rva == start
+                    && d.name.trim_start_matches('_') == "security_cookie"
+                    && d.class.as_deref() == Some("<unnamed-tag>@@")
+            })
+            .then_some(rule),
+    }
+}
+
+/// `claims` of `kind` at `tier` split into the judged and, by category,
+/// those outside the truth's reach.
+fn split_by_reach(
+    truth: &Truth,
+    truth_starts: &BTreeSet<u32>,
+    answers: &DataAnswers,
+    tier: &str,
+    kind: &str,
+    claims: BTreeSet<u32>,
+) -> (BTreeSet<u32>, BTreeMap<Reach, usize>) {
+    let mut judged = BTreeSet::new();
+    let mut unjudged: BTreeMap<Reach, usize> = BTreeMap::new();
+    for start in claims {
+        match outside_the_truths_reach(truth, truth_starts, answers, tier, kind, start) {
+            Some(reach) => *unjudged.entry(reach).or_default() += 1,
+            None => {
+                judged.insert(start);
+            }
+        }
+    }
+    (judged, unjudged)
+}
+
+/// Every judged data-map claim the truth does not hold, as `tier kind rva`
+/// with what the truth states at that start (task K3c), for reading a
+/// precision below 100% back to its cause.
+pub fn data_differences(truth: &Truth, answers: &DataAnswers) -> Vec<String> {
+    if !truth.data.present {
+        return Vec::new();
+    }
+    let items = truth.data.items(&truth.vtables);
+    let truth_starts: BTreeSet<u32> = items.values().flatten().copied().collect();
+    let mut out = Vec::new();
+    for (tier, kind, start) in &answers.items {
+        if items.get(kind.as_str()).is_some_and(|s| s.contains(start))
+            || outside_the_truths_reach(truth, &truth_starts, answers, tier, kind, *start).is_some()
+        {
+            continue;
+        }
+        let there: Vec<String> = items
+            .iter()
+            .filter(|(_, s)| s.contains(start))
+            .map(|(k, _)| (*k).to_string())
+            .chain(
+                truth
+                    .data
+                    .gdata
+                    .iter()
+                    .filter(|d| d.rva == *start)
+                    .map(|d| format!("{} ({})", d.name, d.kind)),
+            )
+            .collect();
+        out.push(format!(
+            "data: {tier} {kind} at {start:#x}: the truth states {there:?}"
+        ));
+    }
+    out
+}
+
+/// The metric name of a reach bucket's row: `reach <kind> <category>`.
+pub fn reach_metric(kind: &str, reach: Reach) -> String {
+    format!("reach {kind} {}", reach.key())
 }
 
 /// The data metric (task K3a; the "oracle and its floors" of the K3 design):
@@ -1194,6 +1450,7 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
             s.insert((metric.to_string(), tier.to_string()), count);
         }
     };
+    let truth_starts: BTreeSet<u32> = items.values().flatten().copied().collect();
     for tier in DATA_TIERS {
         for kind in DATA_KINDS {
             let claims: BTreeSet<u32> = answers
@@ -1202,6 +1459,21 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
                 .filter(|(t, k, _)| t == tier && k == kind)
                 .map(|(_, _, rva)| *rva)
                 .collect();
+            // Precision is over the judged claims only; the rest are
+            // counted per category, each a row of its own.
+            let (claims, unjudged) =
+                split_by_reach(truth, &truth_starts, answers, tier, kind, claims);
+            for (reach, n) in unjudged {
+                put(
+                    &reach_metric(kind, reach),
+                    tier,
+                    Count {
+                        truth: 0,
+                        claims: n,
+                        matched: 0,
+                    },
+                );
+            }
             let truth_set = items.get(kind).unwrap_or(&empty);
             put(&format!("data-{kind}"), tier, Count::of(truth_set, &claims));
         }
