@@ -208,8 +208,11 @@ pub fn data_map(
 ///   argument of its `_register_onexit_function` calls, is read and decoded
 ///   with the `__security_cookie` of the CRT DLL the import resolves into
 ///   (measured on 2026-10-09: see `data_map/dump.rs`); every decoded entry
-///   must be a function entry of the module, else `PE0254` and no entry is
-///   reported. An EXE's table lives in the CRT DLL: `PE0255`.
+///   must lie in an executable section of the module, else `PE0254` and no
+///   entry is reported; a registration is `Observed` only when its function
+///   is a start the function map gives or a static `atexit` registration
+///   names, and a `Candidate` with a `PE0249` otherwise (task K3h). An
+///   EXE's table lives in the CRT DLL: `PE0255`.
 ///
 /// `Err` only for a cancel.
 pub fn data_map_of_dump_module(

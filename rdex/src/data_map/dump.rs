@@ -71,13 +71,21 @@
 //! names the CRT module, whose load config names its cookie, read from the
 //! dump. The certificate is that `_first <= _last <= _end`, all pointer
 //! aligned, the array not overlapping the table, and **every** decoded
-//! entry a function entry of the module: a start the function map gives, a
-//! function a static `atexit` registration names (task K3e), or — the
-//! CRT's contract, it calls every entry, K3e's rule too — an address in an
-//! executable section of the module (measured: the witness DLL's x64
-//! `??__F` destructors are leaves with no `.pdata`, in no function map);
-//! anything else is a `PE0254` and no entry of that table is reported. The
-//! entries are charged to [`MAX_ONEXIT_ENTRIES`] before each is read. The
+//! entry at least an address in an executable section of the module (the
+//! CRT's contract: it calls every entry); anything else is a `PE0254` and
+//! no entry of that table is reported. The entries are charged to
+//! [`MAX_ONEXIT_ENTRIES`] before each is read.
+//!
+//! **An entry's tier** (task K3h). A decoded word that only lands in an
+//! executable section is weak evidence: a corrupted or foreign table decodes
+//! to such addresses as readily as a real one, so the section alone gives
+//! the registration [`Tier::Candidate`] and a `PE0249` naming it. A
+//! registration is [`Tier::Observed`] only when its function is a start the
+//! function map gives or a function a static `atexit` registration of the
+//! image names (task K3e; the witness DLL's x64 `??__F` destructors are
+//! leaves with no `.pdata`, in no function map, and are named that way). The
+//! table's own item is `Observed` only when every entry is; one weak entry
+//! makes it a `Candidate`. The
 //! registrations of the table the certified `atexit` wrapper registers in
 //! are [`AtexitSource::DumpTable`]; the at-quick-exit table is decoded and
 //! certified the same way, and its entries are not `atexit` registrations.
@@ -99,8 +107,9 @@ use super::{
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::diagnostics::{
-    DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, DATA_NOT_CAPTURED, Diagnostics,
-    INITIALIZER_CLASS_CONTESTED, ONEXIT_TABLE_FOREIGN, ONEXIT_TABLE_UNDECODABLE, Refusal,
+    CRT_ENTRY_NOT_FUNCTION, DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, DATA_NOT_CAPTURED,
+    Diagnostics, INITIALIZER_CLASS_CONTESTED, ONEXIT_TABLE_FOREIGN, ONEXIT_TABLE_UNDECODABLE,
+    Refusal,
 };
 use crate::evidence::{ObservedEvidence, ProofStep, Tier};
 use crate::limits::{
@@ -1135,9 +1144,10 @@ fn onexit(
             .or_insert((call.site, call.slot, *atexit));
         entry.2 |= *atexit;
     }
-    // A decoded entry is a function entry by the function map, by a static
-    // `atexit` registration of the image (task K3e), or by the CRT's
-    // contract — it calls every entry — an address in an executable section.
+    // A decoded entry is a function entry by the function map or by a static
+    // `atexit` registration of the image (task K3e); by the CRT's contract
+    // alone — it calls every entry — an address in an executable section is
+    // decodable but only a candidate (task K3h).
     let registered: BTreeSet<u32> = map
         .atexit
         .iter()
@@ -1151,7 +1161,10 @@ fn onexit(
     for (table, (site, slot, atexit)) in tables {
         run.tick()?;
         match decode_table(table, site, slot, &entries, run)? {
-            Ok(decoded) => record(map, table, site, atexit, decoded, run),
+            Ok(decoded) => {
+                weak_entries(table, &decoded, run);
+                record(map, table, site, atexit, decoded, run);
+            }
             Err(why) => run.diagnostics.push(Refusal::degraded(
                 "onexit table",
                 format!(
@@ -1173,18 +1186,75 @@ struct Entries<'a> {
     registered: &'a BTreeSet<u32>,
 }
 
+/// How strongly a decoded entry is a function entry of the module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// A start the function map gives, or a function a static `atexit`
+    /// registration names: the registration can be `Observed`.
+    Function,
+    /// Only an address in an executable section: decodable, a `Candidate`.
+    Executable,
+}
+
 impl Entries<'_> {
-    fn holds(&self, rva: u32, facts: &Facts) -> bool {
-        self.starts.binary_search(&rva).is_ok()
-            || self.registered.contains(&rva)
-            || facts.section_at(rva).is_some_and(|s| s.executable)
+    /// `None` for an address that is no function entry by any rule.
+    fn holds(&self, rva: u32, facts: &Facts) -> Option<Evidence> {
+        if self.starts.binary_search(&rva).is_ok() || self.registered.contains(&rva) {
+            Some(Evidence::Function)
+        } else if facts.section_at(rva).is_some_and(|s| s.executable) {
+            Some(Evidence::Executable)
+        } else {
+            None
+        }
     }
 }
 
-/// A table decoded: the key's module, and each entry's function RVA.
+/// A table decoded: the key's module, and each entry's function RVA with
+/// the evidence that it is a function entry.
 struct Decoded {
     key_module: u64,
-    functions: Vec<u32>,
+    functions: Vec<(u32, Evidence)>,
+}
+
+/// A `PE0249` for the entries of a decoded table that only an executable
+/// section vouches for: kept, at `Candidate`.
+fn weak_entries(table: u32, decoded: &Decoded, run: &mut Run<'_, '_, '_>) {
+    let weak: Vec<(usize, u32)> = decoded
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, evidence))| *evidence == Evidence::Executable)
+        .map(|(slot, (rva, _))| (slot, *rva))
+        .collect();
+    if weak.is_empty() {
+        return;
+    }
+    let listed: Vec<String> = weak
+        .iter()
+        .take(LISTED)
+        .map(|(slot, rva)| {
+            format!(
+                "slot {slot} at {:#x}",
+                run.base.saturating_add(u64::from(*rva))
+            )
+        })
+        .collect();
+    let more = weak.len().saturating_sub(LISTED);
+    let more = if more == 0 {
+        String::new()
+    } else {
+        format!(" and {more} more")
+    };
+    run.diagnostics.push(Refusal::degraded(
+        "onexit table",
+        format!(
+            "{} entr(ies) of the onexit table at {:#x} decode only to addresses in an executable section ({}{more}): no start the function map gives and no function a static `atexit` registration names, so each is kept as a candidate",
+            weak.len(),
+            run.base.saturating_add(u64::from(table)),
+            listed.join(", ")
+        ),
+        CRT_ENTRY_NOT_FUNCTION,
+    ));
 }
 
 /// One table read and decoded, or why not.
@@ -1288,12 +1358,12 @@ fn decode_table(
             return Ok(Err(format!("its entry {i}, at {va:#x}, is not captured")));
         };
         let function = decode(word, cookie, width);
-        let rva = function
+        let held = function
             .checked_sub(run.base)
             .and_then(|rva| u32::try_from(rva).ok())
-            .filter(|rva| entries.holds(*rva, run.facts));
-        match rva {
-            Some(rva) => functions.push(rva),
+            .and_then(|rva| Some((rva, entries.holds(rva, run.facts)?)));
+        match held {
+            Some(entry) => functions.push(entry),
             None => {
                 return Ok(Err(format!(
                     "its entry {i} decodes to {function:#x}, which is no function entry of the module: not a start the function map gives, no function a static `atexit` registration names, not in an executable section"
@@ -1331,13 +1401,16 @@ fn record(
             .filter(|r| matches!(r.source, AtexitSource::Static { .. }))
             .map(|r| (r.function, r.destroys))
             .collect();
-        for (slot, &function) in decoded.functions.iter().enumerate() {
+        for (slot, &(function, evidence)) in decoded.functions.iter().enumerate() {
             let slot = u32::try_from(slot).unwrap_or(u32::MAX);
             map.atexit.push(AtexitRegistration {
                 function,
                 source: AtexitSource::DumpTable { slot, table },
                 destroys: destroys.get(&function).copied().flatten(),
-                tier: run.observed(1),
+                tier: match evidence {
+                    Evidence::Function => run.observed(1),
+                    Evidence::Executable => Tier::Candidate,
+                },
                 proofs: vec![step(
                     Some(slot),
                     Some(run.base.saturating_add(u64::from(function))),
@@ -1350,7 +1423,15 @@ fn record(
     let Some(table_end) = w.checked_mul(3).and_then(|n| table.checked_add(n)) else {
         return;
     };
-    let tier = run.observed(decoded.functions.len() as u64);
+    let tier = if decoded
+        .functions
+        .iter()
+        .all(|(_, evidence)| *evidence == Evidence::Function)
+    {
+        run.observed(decoded.functions.len() as u64)
+    } else {
+        Tier::Candidate
+    };
     make_table_item(map, table, table_end, tier, step(None, None), run);
 }
 

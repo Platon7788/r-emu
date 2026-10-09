@@ -9,8 +9,8 @@ use super::*;
 use crate::data_map::crt::OnexitCall;
 use crate::data_map::dump::{DumpCeilings, DumpSource, Facts, Section, apply, decode};
 use crate::diagnostics::{
-    DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, DATA_NOT_CAPTURED, INITIALIZER_CLASS_CONTESTED,
-    ONEXIT_TABLE_FOREIGN, ONEXIT_TABLE_UNDECODABLE,
+    CRT_ENTRY_NOT_FUNCTION, DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, DATA_NOT_CAPTURED,
+    INITIALIZER_CLASS_CONTESTED, ONEXIT_TABLE_FOREIGN, ONEXIT_TABLE_UNDECODABLE,
 };
 use crate::objects::{
     Census, ClassExactness, ObjectExtent, ObjectLocation, ObjectProof, ObjectState, ObjectTier,
@@ -696,6 +696,90 @@ fn pe0254_refuses_a_table_whose_entry_is_no_function_and_reports_none_of_it() {
     assert_eq!(findings(&map), vec![ONEXIT_TABLE_UNDECODABLE]);
     assert!(map.atexit().is_empty(), "never a guessed entry");
     assert!(matches!(map.items()[0].kind, ItemKind::Unknown { .. }));
+}
+
+/// Task K3h: a corrupted table whose words decode, under the right key, to
+/// addresses inside `.text` that no function starts at. The CRT's contract
+/// (it calls every entry) makes them decodable, not functions: each is kept
+/// as a `Candidate` with a `PE0249`, never `Observed`, and the table's item
+/// is a `Candidate` too. An entry the function map starts, or a static
+/// `atexit` registration names, stays `Observed` beside them.
+#[test]
+fn hostile_a_corrupted_table_decoding_to_code_that_is_no_function_start_gives_candidates() {
+    let heap = 0x0000_01ee_0000_1000u64;
+    let text = |offset: u32| BASE + u64::from(TEXT + offset);
+    // 0x13 and 0x57 lie inside `.text`, between the starts 0x00, 0x40 and
+    // 0x80; 0x40 is a start; 0x63 is no start but a static registration
+    // names it.
+    let entries = [text(0x13), text(0x40), text(0x57), text(0x63)];
+    let fake = onexit_dump(heap, heap, heap + 32, heap + 32, &entries);
+    let mut map = map_of(BASE, vec![unknown(DATA + 0x100, DATA + 0x118)]);
+    map.atexit.push(AtexitRegistration {
+        function: TEXT + 0x63,
+        source: AtexitSource::Static {
+            initializer: TEXT + 0x80,
+        },
+        destroys: None,
+        tier: Tier::Inferred,
+        proofs: Vec::new(),
+    });
+    run(
+        &mut map,
+        &onexit_hints(true),
+        &facts(true),
+        &fake,
+        None,
+        &DumpCeilings::default(),
+    );
+    assert_eq!(
+        findings(&map),
+        vec![CRT_ENTRY_NOT_FUNCTION],
+        "{}",
+        map.diagnostics()
+    );
+    let message = &map.diagnostics().by_code(CRT_ENTRY_NOT_FUNCTION)[0].message;
+    assert!(message.starts_with("2 entr(ies)"), "{message}");
+    let decoded: Vec<(u32, &'static str)> = map
+        .atexit()
+        .iter()
+        .filter(|r| matches!(r.source, AtexitSource::DumpTable { .. }))
+        .map(|r| (r.function, r.tier.name()))
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![
+            (TEXT + 0x13, "candidate"),
+            (TEXT + 0x40, "observed"),
+            (TEXT + 0x57, "candidate"),
+            (TEXT + 0x63, "observed"),
+        ],
+        "an executable-section address alone is never Inferred or better"
+    );
+    let table = &map.items()[0];
+    assert_eq!(
+        table.kind,
+        ItemKind::Global {
+            ty: GlobalType::OnexitTable
+        }
+    );
+    assert_eq!(
+        table.tier,
+        Tier::Candidate,
+        "one weak entry weakens the table"
+    );
+    // Every entry a function start: the table is Observed, and no PE0249.
+    let fake = onexit_dump(heap, heap, heap + 16, heap + 16, &[text(0x40), text(0x80)]);
+    let mut map = map_of(BASE, vec![unknown(DATA + 0x100, DATA + 0x118)]);
+    run(
+        &mut map,
+        &onexit_hints(true),
+        &facts(true),
+        &fake,
+        None,
+        &DumpCeilings::default(),
+    );
+    assert!(findings(&map).is_empty(), "{}", map.diagnostics());
+    assert_eq!(map.items()[0].tier.name(), "observed");
 }
 
 #[test]
