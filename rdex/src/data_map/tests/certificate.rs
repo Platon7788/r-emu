@@ -482,19 +482,20 @@ fn pe0259_the_table_shape_check_stops_at_its_word_budget_and_the_map_is_partial(
     const SITE: u32 = 19;
     const WALKER_AT: u32 = 0x1800;
     const A: u32 = 0x2000;
-    let z = A + MAX_CRT_TABLE_SLOTS * 8;
+    const Z: u32 = A + MAX_CRT_TABLE_SLOTS * 8;
+    const RDATA_LEN: usize = (Z - A) as usize + 8;
     let mut code = vec![0xC3u8; 0x900];
     for i in 0..CALLS {
         let at = 0x1000 + i * SITE;
         let mut call = vec![0x48, 0x8D, 0x0D];
         call.extend_from_slice(&rel(A, at + 7));
         call.extend_from_slice(&[0x48, 0x8D, 0x15]);
-        call.extend_from_slice(&rel(z, at + 14));
+        call.extend_from_slice(&rel(Z, at + 14));
         call.push(0xE8);
         call.extend_from_slice(&rel(WALKER_AT, at + 19));
         put(&mut code, (at - 0x1000) as usize, &call);
     }
-    let rdata = vec![0u8; (z - A) as usize + 8];
+    let rdata = vec![0u8; RDATA_LEN];
     let file = test_image::build_file(
         true,
         &[(".text", 0x1000, CODE, code), (".rdata", A, RDATA, rdata)],
