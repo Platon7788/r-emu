@@ -1,4 +1,5 @@
 # The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.
+# Task K3h: a binary with a data truth (the pinned globals build) has its data metrics held by floors, one `<label>\tfloor\t<metric>\t<tier>` line per row a floor binds: `precision=100` (no wrong claim: every item kind at both levels on the proven and inferred tiers, whatever was measured), `precision>=m/c` and `recall>=f/t` (at least the measured value), `claims<=n` (an unjudged or out-of-reach row at most its measured claims; such a row with no line is held to 0). Every other line is held exactly.
 witness-x64-gr-od	binding	any	truth=27	claims=27	matched=27
 witness-x64-gr-od	binding	export	truth=27	claims=0	matched=0
 witness-x64-gr-od	binding	rtti	truth=27	claims=27	matched=27
@@ -314,118 +315,21 @@ exports-x86-nogr-o2	vtables	com	truth=19	claims=0	matched=0
 exports-x86-nogr-o2	vtables	export	truth=19	claims=14	matched=14
 exports-x86-nogr-o2	vtables	rtti	truth=19	claims=4	matched=4
 exports-x86-nogr-o2	vtables	rttiless	truth=19	claims=15	matched=15
-globals-x86-nogr-o2-md	atexit-entries	candidate	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	atexit-entries	inferred	truth=8	claims=8	matched=8
-globals-x86-nogr-o2-md	atexit-entries	proven	truth=8	claims=0	matched=0
 globals-x86-nogr-o2-md	binding	any	truth=9	claims=0	matched=0
 globals-x86-nogr-o2-md	binding	export	truth=9	claims=0	matched=0
 globals-x86-nogr-o2-md	binding	rtti	truth=9	claims=0	matched=0
 globals-x86-nogr-o2-md	binding	rttiless	truth=9	claims=0	matched=0
 globals-x86-nogr-o2-md	classes	export	truth=8	claims=0	matched=0
 globals-x86-nogr-o2-md	classes	rtti	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	crt-bounds	candidate	truth=5	claims=0	matched=0
-globals-x86-nogr-o2-md	crt-bounds	inferred	truth=5	claims=2	matched=2
-globals-x86-nogr-o2-md	crt-bounds	proven	truth=5	claims=3	matched=3
-globals-x86-nogr-o2-md	data-class-atleast	candidate	truth=11	claims=0	matched=0
-globals-x86-nogr-o2-md	data-class-atleast	inferred	truth=11	claims=0	matched=0
-globals-x86-nogr-o2-md	data-class-atleast	proven	truth=11	claims=0	matched=0
-globals-x86-nogr-o2-md	data-class-exact	candidate	truth=11	claims=0	matched=0
-globals-x86-nogr-o2-md	data-class-exact	inferred	truth=11	claims=0	matched=0
-globals-x86-nogr-o2-md	data-class-exact	proven	truth=11	claims=0	matched=0
-globals-x86-nogr-o2-md	data-crt-table	candidate	truth=5	claims=0	matched=0
-globals-x86-nogr-o2-md	data-crt-table	inferred	truth=5	claims=2	matched=2
-globals-x86-nogr-o2-md	data-crt-table	proven	truth=5	claims=3	matched=3
-globals-x86-nogr-o2-md	data-crt-table-recall	candidate	truth=5	claims=0	matched=0
-globals-x86-nogr-o2-md	data-crt-table-recall	inferred	truth=5	claims=0	matched=2
-globals-x86-nogr-o2-md	data-crt-table-recall	proven	truth=5	claims=0	matched=3
-globals-x86-nogr-o2-md	data-global	candidate	truth=30	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global	inferred	truth=30	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global	proven	truth=30	claims=3	matched=3
-globals-x86-nogr-o2-md	data-global-class	candidate	truth=10	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class	inferred	truth=10	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class	proven	truth=10	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-array	candidate	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-array	inferred	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-array	proven	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-array-recall	candidate	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-array-recall	inferred	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-array-recall	proven	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-recall	candidate	truth=10	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-recall	inferred	truth=10	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-class-recall	proven	truth=10	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-recall	candidate	truth=30	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-recall	inferred	truth=30	claims=0	matched=0
-globals-x86-nogr-o2-md	data-global-recall	proven	truth=30	claims=0	matched=3
-globals-x86-nogr-o2-md	data-import-slot	candidate	truth=38	claims=0	matched=0
-globals-x86-nogr-o2-md	data-import-slot	inferred	truth=38	claims=0	matched=0
-globals-x86-nogr-o2-md	data-import-slot	proven	truth=38	claims=0	matched=0
-globals-x86-nogr-o2-md	data-import-slot-child	proven	truth=0	claims=38	matched=38
-globals-x86-nogr-o2-md	data-import-slot-recall	candidate	truth=38	claims=0	matched=0
-globals-x86-nogr-o2-md	data-import-slot-recall	inferred	truth=38	claims=0	matched=0
-globals-x86-nogr-o2-md	data-import-slot-recall	proven	truth=38	claims=0	matched=38
-globals-x86-nogr-o2-md	data-pointer	candidate	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	data-pointer	inferred	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	data-pointer	proven	truth=8	claims=12	matched=12
-globals-x86-nogr-o2-md	data-pointer-child	proven	truth=0	claims=21	matched=21
-globals-x86-nogr-o2-md	data-pointer-recall	candidate	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	data-pointer-recall	inferred	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	data-pointer-recall	proven	truth=8	claims=0	matched=3
-globals-x86-nogr-o2-md	data-pointer-table	candidate	truth=8	claims=3	matched=2
-globals-x86-nogr-o2-md	data-pointer-table	inferred	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	data-pointer-table	proven	truth=8	claims=1	matched=1
-globals-x86-nogr-o2-md	data-pointer-table-recall	candidate	truth=8	claims=0	matched=2
-globals-x86-nogr-o2-md	data-pointer-table-recall	inferred	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	data-pointer-table-recall	proven	truth=8	claims=0	matched=1
-globals-x86-nogr-o2-md	data-s1-class	candidate	truth=5	claims=0	matched=0
-globals-x86-nogr-o2-md	data-s1-class	inferred	truth=5	claims=0	matched=0
-globals-x86-nogr-o2-md	data-s1-class	proven	truth=5	claims=0	matched=0
-globals-x86-nogr-o2-md	data-string	candidate	truth=3	claims=0	matched=0
-globals-x86-nogr-o2-md	data-string	inferred	truth=3	claims=4	matched=4
-globals-x86-nogr-o2-md	data-string	proven	truth=3	claims=0	matched=0
-globals-x86-nogr-o2-md	data-string-recall	candidate	truth=3	claims=0	matched=0
-globals-x86-nogr-o2-md	data-string-recall	inferred	truth=3	claims=0	matched=3
-globals-x86-nogr-o2-md	data-string-recall	proven	truth=3	claims=0	matched=0
-globals-x86-nogr-o2-md	data-structure	candidate	truth=2	claims=0	matched=0
-globals-x86-nogr-o2-md	data-structure	inferred	truth=2	claims=0	matched=0
-globals-x86-nogr-o2-md	data-structure	proven	truth=2	claims=3	matched=3
-globals-x86-nogr-o2-md	data-structure-recall	candidate	truth=2	claims=0	matched=0
-globals-x86-nogr-o2-md	data-structure-recall	inferred	truth=2	claims=0	matched=0
-globals-x86-nogr-o2-md	data-structure-recall	proven	truth=2	claims=0	matched=2
-globals-x86-nogr-o2-md	data-tls-callbacks	candidate	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-tls-callbacks	inferred	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-tls-callbacks	proven	truth=1	claims=1	matched=1
-globals-x86-nogr-o2-md	data-tls-callbacks-recall	candidate	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-tls-callbacks-recall	inferred	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	data-tls-callbacks-recall	proven	truth=1	claims=0	matched=1
-globals-x86-nogr-o2-md	data-vtable	candidate	truth=7	claims=0	matched=0
-globals-x86-nogr-o2-md	data-vtable	inferred	truth=7	claims=4	matched=4
-globals-x86-nogr-o2-md	data-vtable	proven	truth=7	claims=0	matched=0
-globals-x86-nogr-o2-md	data-vtable-recall	candidate	truth=7	claims=0	matched=0
-globals-x86-nogr-o2-md	data-vtable-recall	inferred	truth=7	claims=0	matched=4
-globals-x86-nogr-o2-md	data-vtable-recall	proven	truth=7	claims=0	matched=0
-globals-x86-nogr-o2-md	data-width	candidate	truth=21	claims=0	matched=0
-globals-x86-nogr-o2-md	data-width	inferred	truth=21	claims=0	matched=0
-globals-x86-nogr-o2-md	data-width	proven	truth=21	claims=27	matched=24
 globals-x86-nogr-o2-md	edge-offsets	rtti	truth=3	claims=0	matched=0
 globals-x86-nogr-o2-md	edges	export	truth=4	claims=0	matched=0
 globals-x86-nogr-o2-md	edges	rtti	truth=4	claims=0	matched=0
 globals-x86-nogr-o2-md	fields	none	truth=8	claims=0	matched=0
-globals-x86-nogr-o2-md	reach global security-cookie	proven	truth=0	claims=1	matched=0
-globals-x86-nogr-o2-md	reach structure header-directory	proven	truth=0	claims=1	matched=0
 globals-x86-nogr-o2-md	slot-protos	none	truth=19	claims=0	matched=0
 globals-x86-nogr-o2-md	slots	any	truth=13	claims=8	matched=8
 globals-x86-nogr-o2-md	slots	rtti	truth=13	claims=0	matched=0
 globals-x86-nogr-o2-md	slots	rttiless	truth=13	claims=8	matched=8
 globals-x86-nogr-o2-md	subobject-offsets	rttiless	truth=5	claims=4	matched=3
-globals-x86-nogr-o2-md	tls-bounds	candidate	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	tls-bounds	inferred	truth=1	claims=0	matched=0
-globals-x86-nogr-o2-md	tls-bounds	proven	truth=1	claims=1	matched=1
-globals-x86-nogr-o2-md	unjudged pointer	proven	truth=0	claims=4	matched=0
-globals-x86-nogr-o2-md	unjudged pointer layout-unknown	proven	truth=0	claims=1	matched=0
-globals-x86-nogr-o2-md	unjudged pointer-child	proven	truth=0	claims=6	matched=0
-globals-x86-nogr-o2-md	unjudged pointer-table	candidate	truth=0	claims=3	matched=0
-globals-x86-nogr-o2-md	unjudged structure	proven	truth=0	claims=7	matched=0
-globals-x86-nogr-o2-md	unjudged width layout-unknown	proven	truth=0	claims=9	matched=0
 globals-x86-nogr-o2-md	vbase-pmd	rtti	truth=1	claims=0	matched=0
 globals-x86-nogr-o2-md	vcall-closed	resolve+truth-type	truth=0	claims=0	matched=0
 globals-x86-nogr-o2-md	vcall-closed-wrong	resolve+truth-type	truth=0	claims=0	matched=0
@@ -446,3 +350,87 @@ globals-x86-nogr-o2-md	vtables	com	truth=7	claims=0	matched=0
 globals-x86-nogr-o2-md	vtables	export	truth=7	claims=0	matched=0
 globals-x86-nogr-o2-md	vtables	rtti	truth=7	claims=0	matched=0
 globals-x86-nogr-o2-md	vtables	rttiless	truth=7	claims=4	matched=4
+globals-x86-nogr-o2-md	floor	data-vtable	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-vtable	inferred	precision=100	recall>=4/7
+globals-x86-nogr-o2-md	floor	data-vtable-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-vtable-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-vtable-recall	inferred	recall>=4/7
+globals-x86-nogr-o2-md	floor	data-rtti	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-rtti	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-rtti-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-rtti-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-string	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-string	inferred	precision=100	recall>=3/3
+globals-x86-nogr-o2-md	floor	data-string-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-string-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-string-recall	inferred	recall>=3/3
+globals-x86-nogr-o2-md	floor	data-import-slot	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-import-slot	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-import-slot-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-import-slot-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-import-slot-recall	proven	recall>=38/38
+globals-x86-nogr-o2-md	floor	data-crt-table	proven	precision=100	recall>=3/5
+globals-x86-nogr-o2-md	floor	data-crt-table	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md	floor	data-crt-table-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-crt-table-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-crt-table-recall	proven	recall>=3/5
+globals-x86-nogr-o2-md	floor	data-crt-table-recall	inferred	recall>=2/5
+globals-x86-nogr-o2-md	floor	data-tls-callbacks	proven	precision=100	recall>=1/1
+globals-x86-nogr-o2-md	floor	data-tls-callbacks	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-tls-callbacks-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-tls-callbacks-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-tls-callbacks-recall	proven	recall>=1/1
+globals-x86-nogr-o2-md	floor	data-pointer-table	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md	floor	data-pointer-table	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-pointer-table	candidate	precision>=2/3	recall>=2/8
+globals-x86-nogr-o2-md	floor	data-pointer-table-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-pointer-table-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-pointer-table-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md	floor	data-pointer-table-recall	candidate	recall>=2/8
+globals-x86-nogr-o2-md	floor	data-pointer	proven	precision=100	recall>=3/8
+globals-x86-nogr-o2-md	floor	data-pointer	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-pointer-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-pointer-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-pointer-recall	proven	recall>=3/8
+globals-x86-nogr-o2-md	floor	data-global	proven	precision=100	recall>=3/30
+globals-x86-nogr-o2-md	floor	data-global	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-global-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-global-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-global-recall	proven	recall>=3/30
+globals-x86-nogr-o2-md	floor	data-global-class	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class-array	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class-array	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class-array-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-global-class-array-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-structure	proven	precision=100	recall>=2/2
+globals-x86-nogr-o2-md	floor	data-structure	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-structure-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-structure-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-structure-recall	proven	recall>=2/2
+globals-x86-nogr-o2-md	floor	data-class-exact	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-class-exact	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-class-atleast	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-class-atleast	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-s1-class	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-s1-class	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-width	proven	precision>=24/27	recall>=17/21
+globals-x86-nogr-o2-md	floor	data-width	inferred	precision=100
+globals-x86-nogr-o2-md	floor	data-width-child	proven	precision=100
+globals-x86-nogr-o2-md	floor	data-width-child	inferred	precision=100
+globals-x86-nogr-o2-md	floor	crt-bounds	proven	precision=100	recall>=3/5
+globals-x86-nogr-o2-md	floor	crt-bounds	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md	floor	tls-bounds	proven	precision=100	recall>=1/1
+globals-x86-nogr-o2-md	floor	tls-bounds	inferred	precision=100
+globals-x86-nogr-o2-md	floor	atexit-entries	proven	precision=100
+globals-x86-nogr-o2-md	floor	atexit-entries	inferred	precision=100	recall>=8/8
+globals-x86-nogr-o2-md	floor	unjudged pointer-table	candidate	claims<=3
+globals-x86-nogr-o2-md	floor	unjudged pointer	proven	claims<=4
+globals-x86-nogr-o2-md	floor	unjudged pointer layout-unknown	proven	claims<=1
+globals-x86-nogr-o2-md	floor	unjudged pointer-child	proven	claims<=6
+globals-x86-nogr-o2-md	floor	unjudged structure	proven	claims<=7
+globals-x86-nogr-o2-md	floor	unjudged width layout-unknown	proven	claims<=9
+globals-x86-nogr-o2-md	floor	reach global security-cookie	proven	claims<=1
+globals-x86-nogr-o2-md	floor	reach structure header-directory	proven	claims<=1

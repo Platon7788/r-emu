@@ -172,7 +172,7 @@ fn main() -> ExitCode {
         }
         if let Some(path) = &replay {
             let mut text = String::from(
-                "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n",
+                "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n# Task K3h: a binary with a data truth (the pinned globals build) has its data metrics held by floors, one `<label>\\tfloor\\t<metric>\\t<tier>` line per row a floor binds: `precision=100` (no wrong claim: every item kind at both levels on the proven and inferred tiers, whatever was measured), `precision>=m/c` and `recall>=f/t` (at least the measured value), `claims<=n` (an unjudged or out-of-reach row at most its measured claims; such a row with no line is held to 0). Every other line is held exactly.\n",
             );
             for row in rows.iter().filter(|r| r.corpus == "witness" && r.pinned) {
                 // The replay pins the query in its upper-bound mode only (task
@@ -185,7 +185,13 @@ fn main() -> ExitCode {
                     })
                     .map(|(k, v)| (k.clone(), *v))
                     .collect();
-                text.push_str(&eval::render(&row.label, &pinned));
+                if row.has_data {
+                    // Task K3h: a data truth's metrics are held by floors.
+                    text.push_str(&eval::render(&row.label, &eval::exact_scores(&pinned)));
+                    text.push_str(&eval::floor_lines(&row.label, &pinned));
+                } else {
+                    text.push_str(&eval::render(&row.label, &pinned));
+                }
             }
             if let Err(e) = std::fs::write(path, text) {
                 eprintln!("{}: {e}", path.display());

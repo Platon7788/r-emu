@@ -2874,6 +2874,276 @@ pub fn render(label: &str, scores: &Scores) -> String {
     out
 }
 
+// ── Task K3h: the data metric's floors ─────────────────────────────────────
+
+/// Whether a metric of an image with a data truth is held in the replay by
+/// floors rather than by its exact figures (task K3h): every data metric
+/// that judges the map (the item kinds at each level, the figures, the
+/// unjudged and the out-of-reach rows). The literals outside the string
+/// scope are a count of the truth, held exactly.
+pub fn is_floored(metric: &str) -> bool {
+    metric != STRING_OUTSIDE_SCOPE
+        && (metric.starts_with("data-")
+            || DATA_FIGURES.contains(&metric)
+            || metric.starts_with("unjudged ")
+            || metric.starts_with("reach "))
+}
+
+/// One floor on a data metric's row (task K3h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Floor {
+    /// `precision=100`: no claim is wrong.
+    PrecisionAll,
+    /// `precision>=m/c`: right claims over judged claims at least `m/c`
+    /// (no claim at all meets it).
+    PrecisionAtLeast(usize, usize),
+    /// `recall>=f/t`: the truth's items found over the truth's items at
+    /// least `f/t`.
+    RecallAtLeast(usize, usize),
+    /// `claims<=n`: at most `n` claims (an unjudged or out-of-reach row).
+    ClaimsAtMost(usize),
+}
+
+impl Floor {
+    fn text(self) -> String {
+        match self {
+            Floor::PrecisionAll => "precision=100".to_string(),
+            Floor::PrecisionAtLeast(m, c) => format!("precision>={m}/{c}"),
+            Floor::RecallAtLeast(f, t) => format!("recall>={f}/{t}"),
+            Floor::ClaimsAtMost(n) => format!("claims<={n}"),
+        }
+    }
+
+    fn parse(text: &str) -> Result<Floor, String> {
+        let ratio = |r: &str| -> Result<(usize, usize), String> {
+            let (a, b) = r
+                .split_once('/')
+                .ok_or_else(|| format!("not a ratio: {r}"))?;
+            Ok((
+                a.parse().map_err(|_| format!("not a count: {a}"))?,
+                b.parse().map_err(|_| format!("not a count: {b}"))?,
+            ))
+        };
+        if text == "precision=100" {
+            Ok(Floor::PrecisionAll)
+        } else if let Some(r) = text.strip_prefix("precision>=") {
+            ratio(r).map(|(m, c)| Floor::PrecisionAtLeast(m, c))
+        } else if let Some(r) = text.strip_prefix("recall>=") {
+            ratio(r).map(|(f, t)| Floor::RecallAtLeast(f, t))
+        } else if let Some(n) = text.strip_prefix("claims<=") {
+            n.parse()
+                .map(Floor::ClaimsAtMost)
+                .map_err(|_| format!("not a count: {n}"))
+        } else {
+            Err(format!("not a floor: {text}"))
+        }
+    }
+
+    /// Whether `c` meets the floor.
+    fn holds(self, c: &Count) -> bool {
+        let at_least = |a: usize, b: usize, x: usize, y: usize| {
+            (a as u128) * (y as u128) >= (x as u128) * (b as u128)
+        };
+        match self {
+            Floor::PrecisionAll => c.matched == c.claims,
+            // matched / claims >= m / n
+            Floor::PrecisionAtLeast(m, n) => c.claims == 0 || at_least(c.matched, c.claims, m, n),
+            Floor::RecallAtLeast(f, t) => at_least(c.found(), c.truth, f, t),
+            Floor::ClaimsAtMost(n) => c.claims <= n,
+        }
+    }
+}
+
+/// What a floored row holds: its precision (strictly, at 100% on the
+/// proven and inferred tiers, for an item kind), its recall, both, or its
+/// claim count (a ceiling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Precision { strict: bool },
+    Recall,
+    Both { strict: bool },
+    Ceiling,
+}
+
+/// Every floored row of the data metric, by metric (the tiers are
+/// [`DATA_TIERS`]): each item kind at the top level (precision and
+/// recall), below it (precision) and at any level (recall); each figure
+/// (precision and recall, at the measured value); each unjudged reason
+/// and out-of-reach category (a ceiling).
+fn floor_grid() -> Vec<(String, Held)> {
+    let mut out = Vec::new();
+    for kind in DATA_KINDS {
+        out.push((format!("data-{kind}"), Held::Both { strict: true }));
+        out.push((
+            format!("data-{kind}-child"),
+            Held::Precision { strict: true },
+        ));
+        out.push((format!("data-{kind}-recall"), Held::Recall));
+    }
+    for figure in DATA_FIGURES {
+        out.push(((*figure).to_string(), Held::Both { strict: false }));
+    }
+    for level in unjudged_rows() {
+        for why in Unjudged::ALL {
+            out.push((unjudged_metric(&level, why), Held::Ceiling));
+        }
+    }
+    for kind in DATA_KINDS {
+        for reach in Reach::ALL {
+            out.push((reach_metric(kind, reach), Held::Ceiling));
+        }
+    }
+    out
+}
+
+/// The floors measured `scores` set (task K3h, the K3 design's "oracle and
+/// its floors"), per (metric, tier), only where one binds:
+///
+/// * precision: 100% on the proven and inferred tiers of every item kind
+///   at both levels, whatever was measured (a wrong claim there fails the
+///   replay, and re-recording cannot lower it); at least the measured
+///   value on the candidate tier and for the figures (100% where that is
+///   what was measured), none where nothing was claimed;
+/// * recall: at least the measured value, where something was found;
+/// * the unjudged and out-of-reach rows: at most the measured claims, and
+///   a row with none is held to 0 without a line.
+pub fn floors(scores: &Scores) -> Vec<(String, String, Vec<Floor>)> {
+    let mut out = Vec::new();
+    for (metric, held) in floor_grid() {
+        for tier in DATA_TIERS {
+            let c = scores
+                .get(&(metric.clone(), (*tier).to_string()))
+                .copied()
+                .unwrap_or_default();
+            let mut held_here = Vec::new();
+            if let Held::Precision { strict } | Held::Both { strict } = held {
+                let kept = *tier != "candidate" && (strict || c.matched == c.claims);
+                if kept {
+                    held_here.push(Floor::PrecisionAll);
+                } else if c.claims > 0 {
+                    held_here.push(Floor::PrecisionAtLeast(c.matched, c.claims));
+                }
+            }
+            if matches!(held, Held::Recall | Held::Both { .. }) && c.truth > 0 && c.found() > 0 {
+                held_here.push(Floor::RecallAtLeast(c.found(), c.truth));
+            }
+            if held == Held::Ceiling && c.claims > 0 {
+                held_here.push(Floor::ClaimsAtMost(c.claims));
+            }
+            if !held_here.is_empty() {
+                out.push((metric.clone(), (*tier).to_string(), held_here));
+            }
+        }
+    }
+    out
+}
+
+/// The floor lines of one image: `<label>\tfloor\t<metric>\t<tier>\t<floor>…`.
+pub fn floor_lines(label: &str, scores: &Scores) -> String {
+    let mut out = String::new();
+    for (metric, tier, held) in floors(scores) {
+        let held: Vec<String> = held.into_iter().map(Floor::text).collect();
+        let _ = writeln!(out, "{label}\tfloor\t{metric}\t{tier}\t{}", held.join("\t"));
+    }
+    out
+}
+
+/// The floors of `label` among `lines` (a replay file's lines), by
+/// (metric, tier).
+pub fn parse_floors(
+    label: &str,
+    lines: &[&str],
+) -> Result<BTreeMap<(String, String), Vec<Floor>>, String> {
+    let mut out = BTreeMap::new();
+    let prefix = format!("{label}\tfloor\t");
+    for line in lines {
+        let Some(rest) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split('\t').collect();
+        let [metric, tier, held @ ..] = fields.as_slice() else {
+            return Err(format!("a floor line without a metric and a tier: {line}"));
+        };
+        let held = held
+            .iter()
+            .map(|f| Floor::parse(f))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{e}: {line}"))?;
+        if out
+            .insert((metric.to_string(), tier.to_string()), held)
+            .is_some()
+        {
+            return Err(format!("a row floored twice: {line}"));
+        }
+    }
+    Ok(out)
+}
+
+/// Every way `scores` falls below `held` (task K3h): a floor not met, an
+/// unjudged or out-of-reach row with claims and no ceiling (held to 0), a
+/// floored metric no row of the grid names, a floor naming no row of it.
+pub fn check_floors(
+    label: &str,
+    scores: &Scores,
+    held: &BTreeMap<(String, String), Vec<Floor>>,
+) -> Vec<String> {
+    let mut red = Vec::new();
+    let grid = floor_grid();
+    for (metric, kind) in &grid {
+        for tier in DATA_TIERS {
+            let key = (metric.clone(), (*tier).to_string());
+            let c = scores.get(&key).copied().unwrap_or_default();
+            let measured = format!(
+                "truth={} claims={} matched={} found={}",
+                c.truth,
+                c.claims,
+                c.matched,
+                c.found()
+            );
+            match held.get(&key) {
+                Some(floors) => {
+                    for floor in floors {
+                        if !floor.holds(&c) {
+                            red.push(format!(
+                                "{label} {metric} {tier}: {measured}, below its floor {}",
+                                floor.text()
+                            ));
+                        }
+                    }
+                }
+                None if *kind == Held::Ceiling && c.claims > 0 => red.push(format!(
+                    "{label} {metric} {tier}: {measured}, above its ceiling of 0 (no floor line)"
+                )),
+                None => {}
+            }
+        }
+    }
+    for (metric, tier) in scores.keys() {
+        if is_floored(metric) && !grid.iter().any(|(m, _)| m == metric) {
+            red.push(format!(
+                "{label} {metric} {tier}: a data metric no floor holds"
+            ));
+        }
+    }
+    for (metric, tier) in held.keys() {
+        if !grid.iter().any(|(m, _)| m == metric) || !DATA_TIERS.contains(&tier.as_str()) {
+            red.push(format!(
+                "{label} {metric} {tier}: a floor on no data metric row"
+            ));
+        }
+    }
+    red
+}
+
+/// `scores` without the floored metrics: what the replay holds exactly.
+pub fn exact_scores(scores: &Scores) -> Scores {
+    scores
+        .iter()
+        .filter(|((metric, _), _)| !is_floored(metric))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect()
+}
+
 /// (vtable rva, subobject offset) for each `??_7` vftable of the truth whose
 /// offset the truth states: `??_7X@@6B@` is X's primary table, at 0;
 /// `??_7X@@6B<base>@` serves X's direct non-virtual base `<base>`, at the
