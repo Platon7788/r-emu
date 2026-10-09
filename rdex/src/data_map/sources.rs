@@ -389,6 +389,7 @@ pub(super) fn gather(
             tables,
             width,
             relocated: &highlow_sites,
+            certificates: options.runs_emulation_certificates(),
         },
         checkpoint,
     )?;

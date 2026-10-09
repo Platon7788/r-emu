@@ -913,6 +913,13 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "flow_from's visited flags: one per byte read_up_to already returned, at most FLOW_WINDOW",
     ),
+    // --- data_map/ (task K3d): the emulation sandbox ---
+    (
+        "data_map/certificate.rs",
+        "total as usize",
+        1,
+        "the TLS template's size, held under the sandbox's TLS block (IMPORTS_AT - TLS_BLOCK_AT, 896 KiB, a constant) on the line before",
+    ),
 ];
 
 /// **No reader in `rdex/src/` reserves memory from a count the file

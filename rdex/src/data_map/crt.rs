@@ -62,17 +62,22 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use object::pe;
 
 use super::arbiter::Claim;
+use super::certificate::{self, Role, Sandbox, Verdict};
 use super::{
-    CrtEntry, CrtSearch, CrtTable, CrtTableKind, CrtTables, ItemExtent, ItemKind, PartialReason,
+    CrtEntry, CrtSearch, CrtTable, CrtTableKind, CrtTables, CrtWrapper, CrtWrapperRole, ItemExtent,
+    ItemKind, PartialReason,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_DECODED_KIB, PER_ITEM};
 use crate::diagnostics::{
-    CRT_ENTRY_NOT_FUNCTION, CRT_TABLE_BOUNDS_DISAGREE, CRT_TABLE_NOT_FOUND, DATA_MAP_CEILING,
-    Refusal, TLS_CALLBACKS_DISAGREE,
+    CRT_ENTRY_NOT_FUNCTION, CRT_TABLE_BOUNDS_DISAGREE, CRT_TABLE_NOT_FOUND,
+    CRT_WRAPPER_UNCERTIFIED, DATA_MAP_CEILING, Refusal, TLS_CALLBACKS_DISAGREE,
 };
 use crate::evidence::{ProofStep, Tier};
 use crate::function_map::FunctionMap;
-use crate::limits::{MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CRT_CONSUMER_CALLS, MAX_CRT_TABLE_SLOTS};
+use crate::limits::{
+    MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CRT_CERTIFICATES, MAX_CRT_CONSUMER_CALLS,
+    MAX_CRT_TABLE_SLOTS,
+};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
 use crate::pointer_tables::{PtrTable, TableShape};
@@ -104,15 +109,69 @@ pub(super) struct Inputs<'a> {
     /// The relocation table's `HIGHLOW` sites, sorted, for an x86 image
     /// (empty otherwise): read once by `sources::relocation_sites`.
     pub(super) relocated: &'a [u32],
+    /// Whether emulation certificates may run (task K3d).
+    pub(super) certificates: bool,
 }
 
 /// One consumer call with constant arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Call {
+    /// The import's name, or (for a certified local function) the role it
+    /// was certified as.
     pub(super) import: &'static str,
     pub(super) site: u64,
     pub(super) first: u32,
     pub(super) last: u32,
+    /// The certified local function the call reaches, with the
+    /// instructions its certificate took; `None` for an import call.
+    pub(super) certified: Option<(u64, u64)>,
+}
+
+impl Call {
+    /// The proof the call gives a table: the import it reaches, or the
+    /// certificate of the local function it reaches.
+    fn proof(&self) -> ProofStep {
+        match self.certified {
+            None => ProofStep::CrtConsumer {
+                import: self.import.to_string(),
+                site: self.site,
+                first: self.first,
+                last: self.last,
+            },
+            Some((function, steps)) => ProofStep::CrtEmulationCertificate {
+                function,
+                role: self.import.to_string(),
+                site: Some(self.site),
+                table: Some((self.first, self.last)),
+                steps,
+            },
+        }
+    }
+
+    /// The call in a sentence.
+    fn describe(&self) -> String {
+        match self.certified {
+            None => format!(
+                "`{}` at {:#x} with {:#x}..{:#x}",
+                self.import, self.site, self.first, self.last
+            ),
+            Some((function, _)) => format!(
+                "the function at {function:#x}, certified as `{}`, at {:#x} with {:#x}..{:#x}",
+                self.import, self.site, self.first, self.last
+            ),
+        }
+    }
+}
+
+/// A direct call of a local function with two constant arguments that
+/// frame a null-bracketed run of code pointers: a candidate for the
+/// `_initterm` certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LocalCall {
+    target: u64,
+    site: u64,
+    first: u32,
+    last: u32,
 }
 
 /// The table kinds `_initterm` and `_initterm_e` walk, with their letters.
@@ -133,7 +192,7 @@ fn rva_in(image: &PeImage, va: u64) -> Option<u32> {
 }
 
 /// Whether `library` is a CRT DLL whose `_initterm` T1 trusts.
-fn is_crt_library(library: &str) -> bool {
+pub(super) fn is_crt_library(library: &str) -> bool {
     let lower = library.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
     stem.starts_with("msvcr") || stem == "ucrtbase" || stem == "api-ms-win-crt-runtime-l1-1-0"
@@ -142,7 +201,21 @@ fn is_crt_library(library: &str) -> bool {
 /// Every source's tables for the image.
 pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<Found, Cancelled> {
     let mut found = Found::default();
-    let (calls, consumer_note) = consumer_calls(inputs, &mut found, checkpoint)?;
+    let (mut calls, mut consumer_note, local) = consumer_calls(inputs, &mut found, checkpoint)?;
+    let mut certifier = Certifier::new(inputs);
+    if inputs.certificates {
+        // Task K3d: a local function the calls pass a table to, certified
+        // as `_initterm` or `_initterm_e`, makes them consumer calls.
+        let certified = certifier.local_consumers(&mut found, &local, checkpoint)?;
+        if !local.is_empty() {
+            consumer_note.push_str(&format!(
+                "; {} call(s) of a local function with a table's constant bounds, {} of them to a function certified by emulation",
+                local.len(),
+                certified.len()
+            ));
+        }
+        calls.extend(certified);
+    }
     let evidence = FunctionEvidence::of(inputs);
     let width = inputs.width;
 
@@ -201,15 +274,7 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
             if named.is_empty() {
                 format!("no consumer call names the table ({consumer_note})")
             } else {
-                let listed: Vec<String> = consumers
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "`{}` at {:#x} with {:#x}..{:#x}",
-                            c.import, c.site, c.first, c.last
-                        )
-                    })
-                    .collect();
+                let listed: Vec<String> = consumers.iter().map(|c| c.describe()).collect();
                 format!("the consumer calls {}", listed.join(" and "))
             }
         };
@@ -259,15 +324,21 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
                 CRT_TABLE_BOUNDS_DISAGREE,
             ));
         }
-        let agreeing = stated + usize::from(bracket.is_ok());
-        let mut tier = if agreeing == 3 {
+        let mut agreeing = stated + usize::from(bracket.is_ok());
+        // `__xd`'s consumer is a TLS callback that takes no table argument:
+        // only an emulation certificate (task K3d) can vouch for it, by
+        // running the callbacks with the table's slots holding sentinels.
+        let mut xd_certificate = None;
+        if kind == CrtTableKind::TlsDynamicInit && inputs.certificates && bracket.is_ok() {
+            xd_certificate = certifier.dyn_tls_init(&mut found, (a, z), checkpoint)?;
+            agreeing += usize::from(xd_certificate.is_some());
+        }
+        let mut tier = if agreeing >= 3 {
             Tier::Proven
         } else {
             Tier::Inferred
         };
-        if kind == CrtTableKind::TlsDynamicInit {
-            // Its consumer is a TLS callback: only an emulation certificate
-            // (task K3d) can vouch for it.
+        if kind == CrtTableKind::TlsDynamicInit && xd_certificate.is_none() {
             tier = Tier::Candidate;
         }
         let mut proofs = Vec::new();
@@ -283,15 +354,19 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
             }
         }
         for call in &consumers {
-            proofs.push(ProofStep::CrtConsumer {
-                import: call.import.to_string(),
-                site: call.site,
-                first: call.first,
-                last: call.last,
-            });
+            proofs.push(call.proof());
         }
         if bracket.is_ok() {
             proofs.push(ProofStep::CrtBracket { start: a, end: z });
+        }
+        if let Some((function, steps)) = xd_certificate {
+            proofs.push(ProofStep::CrtEmulationCertificate {
+                function,
+                role: Role::DynTlsInit.name().to_string(),
+                site: None,
+                table: Some((a, z)),
+                steps,
+            });
         }
         table(
             &mut found,
@@ -317,12 +392,7 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
             {
                 continue;
             }
-            let proofs = vec![ProofStep::CrtConsumer {
-                import: call.import.to_string(),
-                site: call.site,
-                first: a,
-                last: z,
-            }];
+            let proofs = vec![call.proof()];
             match bracket(inputs.image, a, z, width) {
                 Ok(()) => {
                     let mut proofs = proofs;
@@ -342,16 +412,27 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
                     &mut found,
                     kind.0,
                     vec![
-                        format!(
-                            "the consumer call `{}` at {:#x} states {a:#x}..{z:#x}",
-                            call.import, call.site
-                        ),
+                        match call.certified {
+                            None => format!(
+                                "the consumer call `{}` at {:#x} states {a:#x}..{z:#x}",
+                                call.import, call.site
+                            ),
+                            Some(_) => format!(
+                                "the consumer call {} states {a:#x}..{z:#x}",
+                                call.describe()
+                            ),
+                        },
                         format!("the bracket bytes: {why}"),
                     ],
                 ),
             }
         }
     }
+
+    if inputs.certificates {
+        certifier.atexit(&mut found, checkpoint)?;
+    }
+    certifier.finish(&mut found);
 
     bracket_shapes(&mut found, inputs, checkpoint)?;
     tls(&mut found, inputs);
@@ -536,9 +617,12 @@ fn table(
         proofs
             .iter()
             .any(|p| matches!(p, ProofStep::PogoGroup { .. })),
-        proofs
-            .iter()
-            .any(|p| matches!(p, ProofStep::CrtConsumer { .. })),
+        proofs.iter().any(|p| {
+            matches!(
+                p,
+                ProofStep::CrtConsumer { .. } | ProofStep::CrtEmulationCertificate { .. }
+            )
+        }),
         proofs
             .iter()
             .any(|p| matches!(p, ProofStep::CrtBracket { .. })),
@@ -876,16 +960,21 @@ fn fixed_address(instruction: &Instruction) -> Option<u64> {
         .then(|| instruction.memory_displacement64())
 }
 
-/// Every call that reaches a consumer import with constant arguments, and a
-/// sentence on what was searched.
+/// Every call that reaches a consumer import with constant arguments, a
+/// sentence on what was searched, and (when certificates may run) every
+/// direct call of a local function whose two constant arguments frame a
+/// null-bracketed run of code pointers.
 fn consumer_calls(
     inputs: &Inputs<'_>,
     found: &mut Found,
     checkpoint: &Checkpoint<'_>,
-) -> Result<(Vec<Call>, String), Cancelled> {
+) -> Result<(Vec<Call>, String, Vec<LocalCall>), Cancelled> {
     let image = inputs.image;
-    let Some(imports) = inputs.imports else {
-        return Ok((Vec::new(), "the import directory was refused".to_string()));
+    let refused = "the import directory was refused";
+    let imports = match inputs.imports {
+        Some(imports) => imports,
+        None if inputs.certificates => &[],
+        None => return Ok((Vec::new(), refused.to_string(), Vec::new())),
     };
     // The consumer imports' slots, as VAs.
     let mut slots: HashMap<u64, &'static str> = HashMap::new();
@@ -902,11 +991,13 @@ fn consumer_calls(
             slots.insert(image.base() + u64::from(import.iat_rva), which);
         }
     }
-    if slots.is_empty() {
-        return Ok((
-            Vec::new(),
-            "the image imports neither `_initterm` nor `_initterm_e` from a CRT library (msvcr*, ucrtbase, api-ms-win-crt-runtime-l1-1-0)".to_string(),
-        ));
+    let no_import = if inputs.imports.is_none() {
+        refused.to_string()
+    } else {
+        "the image imports neither `_initterm` nor `_initterm_e` from a CRT library (msvcr*, ucrtbase, api-ms-win-crt-runtime-l1-1-0)".to_string()
+    };
+    if slots.is_empty() && !inputs.certificates {
+        return Ok((Vec::new(), no_import, Vec::new()));
     }
     let is_64 = image.is_64_bit();
     let bitness = if is_64 { 64 } else { 32 };
@@ -944,6 +1035,8 @@ fn consumer_calls(
     starts.sort_unstable();
     starts.dedup();
     let mut calls = Vec::new();
+    let mut local = Vec::new();
+    let mut seen_local = 0usize;
     let mut seen_calls = 0usize;
     let mut unreadable = 0usize;
     let mut decoded: u64 = 0;
@@ -1000,29 +1093,48 @@ fn consumer_calls(
                         }
                         _ => None,
                     };
+                    let (first, last) = if is_64 {
+                        (args.regs[RCX], args.regs[RDX])
+                    } else {
+                        let mut top = args.pushed.iter().rev();
+                        (top.next().copied().flatten(), top.next().copied().flatten())
+                    };
+                    let bounds = (
+                        first.and_then(|v| rva_in(image, v)),
+                        last.and_then(|v| rva_in(image, v)),
+                    );
                     if let Some(import) = consumer {
                         seen_calls += 1;
                         if calls.len() >= MAX_CRT_CONSUMER_CALLS {
                             args.reset();
                             continue;
                         }
-                        let (first, last) = if is_64 {
-                            (args.regs[RCX], args.regs[RDX])
-                        } else {
-                            let mut top = args.pushed.iter().rev();
-                            (top.next().copied().flatten(), top.next().copied().flatten())
-                        };
-                        match (
-                            first.and_then(|v| rva_in(image, v)),
-                            last.and_then(|v| rva_in(image, v)),
-                        ) {
+                        match bounds {
                             (Some(first), Some(last)) => calls.push(Call {
                                 import,
                                 site: instruction.ip(),
                                 first,
                                 last,
+                                certified: None,
                             }),
                             _ => unreadable += 1,
+                        }
+                    } else if inputs.certificates
+                        && matches!(
+                            instruction.op0_kind(),
+                            OpKind::NearBranch64 | OpKind::NearBranch32
+                        )
+                        && let (Some(first), Some(last)) = bounds
+                        && table_shaped(image, first, last, inputs.width)
+                    {
+                        seen_local += 1;
+                        if local.len() < MAX_CRT_CONSUMER_CALLS {
+                            local.push(LocalCall {
+                                target: instruction.near_branch_target(),
+                                site: instruction.ip(),
+                                first,
+                                last,
+                            });
                         }
                     }
                     args.reset();
@@ -1072,11 +1184,480 @@ fn consumer_calls(
             reached: decoded,
         });
     }
-    let note = format!(
-        "{seen_calls} call(s) reach `_initterm` or `_initterm_e`, {} with constant arguments in the image, {unreadable} without",
-        calls.len()
+    if seen_local > MAX_CRT_CONSUMER_CALLS {
+        found.diagnostics.push(Refusal::degraded(
+            "data map ceiling",
+            format!(
+                "the data map reads at most {MAX_CRT_CONSUMER_CALLS} calls of a local function with a table's constant bounds (MAX_CRT_CONSUMER_CALLS) and met {seen_local}: the ones past it are not certified"
+            ),
+            DATA_MAP_CEILING,
+        ));
+        found.partial.push(PartialReason::Ceiling {
+            limit: "MAX_CRT_CONSUMER_CALLS",
+            cap: MAX_CRT_CONSUMER_CALLS as u64,
+            reached: seen_local as u64,
+        });
+    }
+    let note = if slots.is_empty() {
+        no_import
+    } else {
+        format!(
+            "{seen_calls} call(s) reach `_initterm` or `_initterm_e`, {} with constant arguments in the image, {unreadable} without",
+            calls.len()
+        )
+    };
+    Ok((calls, note, local))
+}
+
+/// Whether `[first, last]` could be a table a CRT walk is handed: null
+/// brackets in one non-executable section (see [`bracket`]), and every
+/// word between them null or an address in an executable section.
+fn table_shaped(image: &PeImage, first: u32, last: u32, width: u32) -> bool {
+    if first >= last || bracket(image, first, last, width).is_err() {
+        return false;
+    }
+    if (last - first) / width > MAX_CRT_TABLE_SLOTS {
+        return false;
+    }
+    let mut slot = first + width;
+    while slot < last {
+        match word(image, slot, width) {
+            Some(0) => {}
+            Some(value) => {
+                if !rva_in(image, value).is_some_and(|rva| image.is_code_rva(rva)) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        slot += width;
+    }
+    true
+}
+
+// ===========================================================================
+// T2: the emulation certificates (task K3d)
+// ===========================================================================
+
+/// What a certificate is asked to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Want {
+    /// `_initterm` or `_initterm_e`.
+    Initterm,
+    /// `__dyn_tls_init` on the `__xd` table at these VAs.
+    DynTlsInit(u64, u64),
+    /// The `atexit` wrapper.
+    Atexit,
+}
+
+impl Want {
+    fn what(self) -> &'static str {
+        match self {
+            Want::Initterm => "`_initterm` or `_initterm_e`",
+            Want::DynTlsInit(..) => "`__dyn_tls_init`",
+            Want::Atexit => "the `atexit` wrapper",
+        }
+    }
+}
+
+/// The certificates of one image: the sandbox (built on the first
+/// candidate), the verdicts so far, and the budget of functions run.
+struct Certifier<'i, 'a> {
+    inputs: &'i Inputs<'a>,
+    sandbox: Option<Result<Sandbox<'a>, String>>,
+    verdicts: HashMap<(u64, Want), Verdict>,
+    /// Distinct candidates run, and those the ceiling left unrun.
+    run: usize,
+    skipped: usize,
+}
+
+impl<'i, 'a> Certifier<'i, 'a> {
+    fn new(inputs: &'i Inputs<'a>) -> Self {
+        Certifier {
+            inputs,
+            sandbox: None,
+            verdicts: HashMap::new(),
+            run: 0,
+            skipped: 0,
+        }
+    }
+
+    /// The function a direct branch at `target` lands in: through one
+    /// `jmp rel` thunk, if `target` is one.
+    fn through_thunk(&self, target: u64) -> u64 {
+        let image = self.inputs.image;
+        let bitness = if image.is_64_bit() { 64 } else { 32 };
+        let Some(rva) = rva_in(image, target) else {
+            return target;
+        };
+        let Some(bytes) = image
+            .image()
+            .get(rva as usize..(rva as usize).saturating_add(16))
+        else {
+            return target;
+        };
+        let mut decoder = Decoder::with_ip(bitness, &bytes, target, DecoderOptions::NONE);
+        let jump = decoder.decode();
+        if jump.mnemonic() == Mnemonic::Jmp
+            && matches!(jump.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
+        {
+            jump.near_branch_target()
+        } else {
+            target
+        }
+    }
+
+    /// The verdict on `entry` for `want`, run once; `None` when the ceiling
+    /// of functions run left it unrun.
+    fn certify(
+        &mut self,
+        want: Want,
+        entry: u64,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Option<Verdict>, Cancelled> {
+        if let Some(verdict) = self.verdicts.get(&(entry, want)) {
+            return Ok(Some(verdict.clone()));
+        }
+        checkpoint.check()?;
+        if self.run >= MAX_CRT_CERTIFICATES {
+            self.skipped += 1;
+            return Ok(None);
+        }
+        self.run += 1;
+        let sandbox = self
+            .sandbox
+            .get_or_insert_with(|| Sandbox::new(self.inputs.image, self.inputs.imports));
+        let verdict = match sandbox {
+            Err(why) => Verdict::Refused(why.clone()),
+            Ok(sandbox) => match want {
+                Want::Initterm => certificate::certify_initterm(sandbox, entry, checkpoint)?,
+                Want::DynTlsInit(a, z) => {
+                    certificate::certify_dyn_tls_init(sandbox, entry, (a, z), checkpoint)?
+                }
+                Want::Atexit => certificate::certify_atexit(sandbox, entry, checkpoint)?,
+            },
+        };
+        self.verdicts.insert((entry, want), verdict.clone());
+        Ok(Some(verdict))
+    }
+
+    /// A `PE0250` for `entry`, not certified as `want`; a budget reached
+    /// also makes the map partial.
+    fn report(found: &mut Found, want: Want, entry: u64, context: &str, verdict: &Verdict) {
+        // A function an initializer merely hands a function to is a guess
+        // at an `atexit` wrapper: one that is not is a note, not a gap in
+        // the map. A budget reached is always a gap.
+        let mut note = want == Want::Atexit;
+        let why = match verdict {
+            Verdict::Certified { .. } => return,
+            Verdict::Refused(why) => why.clone(),
+            Verdict::Budget {
+                limit,
+                cap,
+                reached,
+            } => {
+                note = false;
+                found.partial.push(PartialReason::Ceiling {
+                    limit,
+                    cap: *cap,
+                    reached: *reached,
+                });
+                format!("its run reached the budget {limit} ({cap}) at {reached}")
+            }
+        };
+        let subject = format!("CRT function at {entry:#x}");
+        let message = format!(
+            "the function at {entry:#x}, a candidate for {} ({context}), is not certified by emulation: {why}",
+            want.what()
+        );
+        found.diagnostics.push(if note {
+            Refusal::note(subject, message, CRT_WRAPPER_UNCERTIFIED)
+        } else {
+            Refusal::degraded(subject, message, CRT_WRAPPER_UNCERTIFIED)
+        });
+    }
+
+    /// Record a certified function, once per role.
+    fn record(&self, found: &mut Found, entry: u64, role: Role, steps: u64) {
+        let Some(function) = rva_in(self.inputs.image, entry) else {
+            return;
+        };
+        let role_out = match role {
+            Role::Initterm => CrtWrapperRole::Initterm,
+            Role::InittermE => CrtWrapperRole::InittermE,
+            Role::DynTlsInit => CrtWrapperRole::DynTlsInit,
+            Role::Atexit => CrtWrapperRole::Atexit,
+        };
+        if found
+            .tables
+            .wrappers
+            .iter()
+            .any(|w| w.function == function && w.role == role_out)
+        {
+            return;
+        }
+        found.tables.wrappers.push(CrtWrapper {
+            function,
+            role: role_out,
+            tier: Tier::Inferred,
+            proofs: vec![ProofStep::CrtEmulationCertificate {
+                function: entry,
+                role: role.name().to_string(),
+                site: None,
+                table: None,
+                steps,
+            }],
+        });
+    }
+
+    /// Certify every local function the calls in `local` reach, and the
+    /// calls to the certified ones as consumer calls.
+    fn local_consumers(
+        &mut self,
+        found: &mut Found,
+        local: &[LocalCall],
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Vec<Call>, Cancelled> {
+        let mut targets: Vec<u64> = Vec::new();
+        for call in local {
+            let target = self.through_thunk(call.target);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        let mut calls = Vec::new();
+        for target in targets {
+            let Some(verdict) = self.certify(Want::Initterm, target, checkpoint)? else {
+                continue;
+            };
+            let sites: Vec<&LocalCall> = local
+                .iter()
+                .filter(|c| self.through_thunk(c.target) == target)
+                .collect();
+            match verdict {
+                Verdict::Certified { role, steps } => {
+                    self.record(found, target, role, steps);
+                    for call in sites {
+                        calls.push(Call {
+                            import: role.name(),
+                            site: call.site,
+                            first: call.first,
+                            last: call.last,
+                            certified: Some((target, steps)),
+                        });
+                    }
+                }
+                verdict => {
+                    let context = format!(
+                        "called at {:#x} with the table bounds {:#x}..{:#x}{}",
+                        sites[0].site,
+                        sites[0].first,
+                        sites[0].last,
+                        if sites.len() > 1 {
+                            format!(" and {} more call(s)", sites.len() - 1)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    Self::report(found, Want::Initterm, target, &context, &verdict);
+                }
+            }
+        }
+        Ok(calls)
+    }
+
+    /// The TLS callback certified as `__dyn_tls_init` on the `__xd` table at
+    /// the RVAs `[a, z]`, with its certificate's instructions; `None` (and a
+    /// `PE0250` per callback) when no callback is.
+    fn dyn_tls_init(
+        &mut self,
+        found: &mut Found,
+        (a, z): (u32, u32),
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Option<(u64, u64)>, Cancelled> {
+        let image = self.inputs.image;
+        let callbacks = match image.tls_directory() {
+            Ok(Some(tls)) => tls.callbacks,
+            _ => Vec::new(),
+        };
+        let base = image.base();
+        let want = Want::DynTlsInit(base + u64::from(a), base + u64::from(z));
+        let mut failed = Vec::new();
+        for callback in callbacks {
+            let Some(verdict) = self.certify(want, callback, checkpoint)? else {
+                continue;
+            };
+            match verdict {
+                Verdict::Certified { role, steps } => {
+                    self.record(found, callback, role, steps);
+                    return Ok(Some((callback, steps)));
+                }
+                verdict => failed.push((callback, verdict)),
+            }
+        }
+        let context = format!("a TLS callback, run with the `__xd` table {a:#x}..{z:#x}");
+        for (callback, verdict) in failed {
+            Self::report(found, want, callback, &context, &verdict);
+        }
+        Ok(None)
+    }
+
+    /// Certify the functions the initializers of the found `__xc` and
+    /// `__xi` tables hand a function to, as `atexit` wrappers. Nothing runs
+    /// when the image imports no CRT `atexit`-family function.
+    fn atexit(&mut self, found: &mut Found, checkpoint: &Checkpoint<'_>) -> Result<(), Cancelled> {
+        let atexit_import = match &self.sandbox {
+            Some(Ok(sandbox)) => certificate::imports_atexit(sandbox),
+            Some(Err(_)) => false,
+            None => match Sandbox::new(self.inputs.image, self.inputs.imports) {
+                Ok(sandbox) => {
+                    let has = certificate::imports_atexit(&sandbox);
+                    self.sandbox = Some(Ok(sandbox));
+                    has
+                }
+                Err(why) => {
+                    self.sandbox = Some(Err(why));
+                    false
+                }
+            },
+        };
+        if !atexit_import {
+            return Ok(());
+        }
+        let initializers: Vec<u64> = found
+            .tables
+            .found
+            .iter()
+            .filter(|t| matches!(t.kind, CrtTableKind::CxxInit | CrtTableKind::CInit))
+            .filter(|t| matches!(t.tier, Tier::Proven | Tier::Inferred))
+            .flat_map(|t| t.entries.iter().filter_map(|e| e.target))
+            .map(|rva| self.inputs.image.base() + u64::from(rva))
+            .collect();
+        let mut candidates: Vec<(u64, u64)> = Vec::new();
+        for initializer in initializers {
+            checkpoint.check()?;
+            for (target, site) in handed_a_function(self.inputs, initializer) {
+                let target = self.through_thunk(target);
+                if !candidates.iter().any(|(t, _)| *t == target) {
+                    candidates.push((target, site));
+                }
+            }
+        }
+        for (target, site) in candidates {
+            let Some(verdict) = self.certify(Want::Atexit, target, checkpoint)? else {
+                continue;
+            };
+            match verdict {
+                Verdict::Certified { role, steps } => self.record(found, target, role, steps),
+                verdict => Self::report(
+                    found,
+                    Want::Atexit,
+                    target,
+                    &format!("an initializer hands it a function at {site:#x}"),
+                    &verdict,
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// A `PE0259` when the ceiling of functions run left candidates unrun.
+    fn finish(&self, found: &mut Found) {
+        if self.skipped == 0 {
+            return;
+        }
+        let met = self.run + self.skipped;
+        found.diagnostics.push(Refusal::degraded(
+            "data map ceiling",
+            format!(
+                "the data map certifies at most {MAX_CRT_CERTIFICATES} functions by emulation (MAX_CRT_CERTIFICATES) and met {met} candidates: the ones past it are not run"
+            ),
+            DATA_MAP_CEILING,
+        ));
+        found.partial.push(PartialReason::Ceiling {
+            limit: "MAX_CRT_CERTIFICATES",
+            cap: MAX_CRT_CERTIFICATES as u64,
+            reached: met as u64,
+        });
+    }
+}
+
+/// The bytes of an initializer [`handed_a_function`] decodes at most.
+const INITIALIZER_BYTES: u32 = 4096;
+
+/// Each direct call or jump in the function at `entry` whose first
+/// argument is a constant address in the image's code: `(target, site)`.
+/// The decode runs from `entry` to the next function the map starts, at
+/// most [`INITIALIZER_BYTES`], and stops at a return.
+fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
+    let image = inputs.image;
+    let is_64 = image.is_64_bit();
+    let Some(start) = rva_in(image, entry) else {
+        return Vec::new();
+    };
+    let functions = inputs.functions.functions();
+    let after = functions.partition_point(|f| f.start <= start);
+    let end = functions
+        .get(after)
+        .map_or(start + INITIALIZER_BYTES, |f| f.start)
+        .min(start.saturating_add(INITIALIZER_BYTES));
+    let Some(bytes) = image.image().get(start as usize..end as usize) else {
+        return Vec::new();
+    };
+    let needs_relocation = image.is_relocatable() && !is_64;
+    let mut decoder = Decoder::with_ip(
+        if is_64 { 64 } else { 32 },
+        &bytes,
+        entry,
+        DecoderOptions::NONE,
     );
-    Ok((calls, note))
+    let mut args = Args::default();
+    let mut instruction = Instruction::default();
+    let mut out = Vec::new();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instruction);
+        if instruction.is_invalid() {
+            break;
+        }
+        let flow = instruction.flow_control();
+        match flow {
+            FlowControl::Call | FlowControl::UnconditionalBranch => {
+                if matches!(
+                    instruction.op0_kind(),
+                    OpKind::NearBranch64 | OpKind::NearBranch32
+                ) {
+                    let first = if is_64 {
+                        args.regs[RCX]
+                    } else {
+                        args.pushed.last().copied().flatten()
+                    };
+                    let target = instruction.near_branch_target();
+                    let code =
+                        |va: u64| rva_in(image, va).is_some_and(|rva| image.is_code_rva(rva));
+                    if first.is_some_and(code) && code(target) {
+                        out.push((target, instruction.ip()));
+                    }
+                }
+                if flow == FlowControl::UnconditionalBranch {
+                    break;
+                }
+                args.reset();
+            }
+            FlowControl::Return | FlowControl::IndirectBranch => break,
+            FlowControl::IndirectCall | FlowControl::Interrupt | FlowControl::Exception => {
+                args.reset()
+            }
+            _ => step(
+                &instruction,
+                &mut args,
+                needs_relocation,
+                inputs.relocated,
+                &decoder,
+                image,
+            ),
+        }
+    }
+    out
 }
 
 /// One instruction's effect on the arguments.

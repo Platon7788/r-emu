@@ -1783,6 +1783,38 @@ pub const MAX_CRT_CONSUMER_CALLS: usize = 64;
 /// Enforced by `data_map/crt.rs`.
 pub const MAX_CRT_TABLE_SLOTS: u32 = 1 << 16;
 
+/// The most functions the data map certifies by emulation in one image
+/// (task K3d, design D2's T2, the K3 design's figure): 16. A static CRT has
+/// one `_initterm`, one `_initterm_e`, one `__dyn_tls_init` (each TLS
+/// callback is a candidate for it) and one `atexit` wrapper; the rest of
+/// the budget is for images that link a CRT twice. The candidates are tried
+/// in that order, and those past the ceiling are not run: a `PE0259` names
+/// the count met, and the map is partial.
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_CERTIFICATES: usize = 16;
+
+/// The most instructions one certificate run executes (task K3d, the K3
+/// design's figure): 4096. On the K3d globals witness (x86 and x64, `/MD`
+/// and `/MT`, 2026-10-09) the static CRT's `_initterm` and `_initterm_e`
+/// take 97 to 108 over their two runs, `__dyn_tls_init` 30 to 45, and the
+/// `atexit` wrapper 9 or 10 before it reaches its import: the budget is
+/// forty times the largest run. A run that reaches the budget is no certificate:
+/// a `PE0250` names the instructions executed, and the map is partial.
+///
+/// Enforced by `data_map/certificate.rs`.
+pub const MAX_CERTIFICATE_STEPS: u64 = 4096;
+
+/// The most 4 KiB pages one certificate run maps (task K3d): 512, 2 MiB —
+/// the sandbox's own 20 (sentinels, table, thread block, TLS array, a
+/// 64 KiB stack), the copy of the image's TLS template, and the image's
+/// pages, paged in on first touch (a witness run touches under ten). A run
+/// that reaches it is no certificate: a `PE0250` names the pages mapped,
+/// and the map is partial.
+///
+/// Enforced by `data_map/certificate.rs`.
+pub const MAX_CERTIFICATE_PAGES: usize = 512;
+
 /// The most distinct data addresses the data map keeps from the code (task
 /// K3f): 1 Mi. Each is an address an instruction names through a fixed
 /// operand, with its access widths, about 64 bytes held. A real image names
