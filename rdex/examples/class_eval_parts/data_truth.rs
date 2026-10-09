@@ -328,15 +328,48 @@ fn read_pdb_data(
         }
     }
     contributions.sort_unstable();
-    // One record per (address, name): a symbol in the globals stream and in
-    // its module's stream is one symbol.
-    let mut seen = BTreeSet::new();
-    symbols.retain(|s| seen.insert((s.rva, s.name.clone())));
+    // Several records per (address, name) are kept here: which one the
+    // truth states is `one_record_per_symbol`'s, with the types.
     Ok(PdbData {
         symbols,
         contributions,
         own_modules,
     })
+}
+
+/// One record per (address, name), chosen by the record's type rather than
+/// by where it lies in the PDB, and in (address, name) order.
+///
+/// A symbol in the globals stream and in its module's stream is one
+/// symbol. The globals stream can also hold several `S_GDATA32` records for
+/// one global with different types: one per declaration the linker saw
+/// (measured 2026-10-09 on the sixteen globals witness builds:
+/// `extern T __xc_a[]` beside the CRT's `T __xc_a[] = {..}`, the
+/// `<unnamed-tag>` and the `uintptr_t` of `__security_cookie`, `int` and
+/// `const int` of `__scrt_ucrt_dll_is_in_use`), and their order in the
+/// stream differs from one link of the same objects to the next while the
+/// image stays byte-identical. Taking the first made the truth flip between
+/// rebuilds. The rule: the record whose type is **largest** wins (the
+/// storage at the address holds the largest type any record states, and an
+/// incomplete `[]` declaration states 0 bytes; `__security_cookie`'s 64-byte
+/// `<unnamed-tag>` is borne out by `__security_cookie_complement` starting
+/// 64 bytes after it on every build); among types of equal size,
+/// the one whose type text sorts first (an arbitrary but fixed choice: `const
+/// int` over `int`); then the global scope over the local one.
+fn one_record_per_symbol(symbols: &mut Vec<DataSymbol>, types: &Types<'_>) {
+    let key = |s: &DataSymbol| {
+        (
+            s.rva,
+            s.name.clone(),
+            std::cmp::Reverse(types.size(s.type_index, 0)),
+            types.name(s.type_index, 0),
+            s.scope,
+        )
+    };
+    let mut keyed: Vec<_> = symbols.drain(..).map(|s| (key(&s), s)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.dedup_by(|later, first| (later.0.0, &later.0.1) == (first.0.0, &first.0.1));
+    symbols.extend(keyed.into_iter().map(|(_, s)| s));
 }
 
 /// The data truth records of one image, and notes on what was measured on
@@ -350,7 +383,8 @@ pub(crate) fn data_lines(
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let ptr: u32 = if image.is_64_bit() { 8 } else { 4 };
     let own_stem = source.map(|(stem, _)| stem);
-    let data = read_pdb_data(pdb, image, own_stem)?;
+    let mut data = read_pdb_data(pdb, image, own_stem)?;
+    one_record_per_symbol(&mut data.symbols, types);
     let own = |rva: u32| -> &'static str {
         if own_stem.is_none() {
             return "-";

@@ -1247,7 +1247,7 @@ impl Reach {
                 "a structure lying inside the range a PE data directory states (the import and debug directories, .pdata, the relocations, the IAT): the linker writes it with no PDB data symbol, so the reference cannot judge it"
             }
             Reach::SecurityCookie => {
-                "the load config's SecurityCookie where the PDB types `__security_cookie` as a 64-byte unnamed aggregate (`<unnamed-tag>`, measured on 7 of the 16 globals builds, x86 and x64; the others type it `unsigned int` or `unsigned __int64`): the reference spells no scalar there, so it cannot judge the kind"
+                "the load config's SecurityCookie where the PDB types `__security_cookie` as a 64-byte unnamed aggregate (`<unnamed-tag>`, on all 16 globals builds, x86 and x64, since the truth takes the largest of a global's records: the PDB also holds an `unsigned int` or `unsigned __int64` record for it, and `__security_cookie_complement` starts 64 bytes after it): the reference spells no scalar there, so it cannot judge the kind"
             }
         }
     }

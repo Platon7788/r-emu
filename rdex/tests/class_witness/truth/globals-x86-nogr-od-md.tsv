@@ -50,7 +50,7 @@ field	VDerived@gw@@	vd	offset=4	width=4	type=int
 gdata	000040cc	__guard_check_icall_fptr	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void*
 gdata	000040d0	__guard_xfg_check_icall_fptr	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void*
 gdata	000040d4	__castguard_check_failure_os_handled_fptr	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void (void*)*
-gdata	000040d8	__xc_a	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=4	own=0	type=void ()*[0]
+gdata	000040d8	__xc_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
 gdata	000040dc	pre_cpp_initializer	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=void ()*
 gdata	000040e0	gw::g_inline$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
 gdata	000040e4	gw::g_out_of_line$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
@@ -59,15 +59,15 @@ gdata	000040ec	gw::g_vderived$initializer$	scope=local	section=.rdata	size=4	kin
 gdata	000040f0	gw::g_base_array$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
 gdata	000040f4	gw::g_plain$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
 gdata	000040f8	gw::g_registered$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
-gdata	000040fc	__xc_z	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=4	own=0	type=void ()*[0]
+gdata	000040fc	__xc_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
 gdata	00004100	__xd_a	scope=local	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void ()*
 gdata	00004104	gw::t_dynamic$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
 gdata	00004108	__xd_z	scope=local	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void ()*
-gdata	0000410c	__xi_a	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=4	own=0	type=int ()*[0]
+gdata	0000410c	__xi_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=int ()*[1]
 gdata	00004110	pre_c_initializer	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=int ()*
 gdata	00004114	post_pgo_initializer	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=int ()*
 gdata	00004118	gw_xiu_entry	scope=global	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=int ()* const
-gdata	0000411c	__xi_z	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=4	own=0	type=int ()*[0]
+gdata	0000411c	__xi_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=int ()*[1]
 gdata	00004120	__xl_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)*
 gdata	00004124	gw_tls_entry	scope=global	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void (void*,unsigned long,void*)* const
 gdata	00004128	__xl_c	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)*

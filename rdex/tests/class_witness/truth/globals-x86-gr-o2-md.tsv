@@ -117,11 +117,11 @@ gdata	0000503c	gw::g_inline	scope=global	section=.data	size=8	kind=global-class	
 gdata	00005044	gw::g_multi	scope=global	section=.data	size=20	kind=global-class	class=Multi@gw@@	count=-	width=-	own=1	type=gw::Multi
 gdata	00005058	gw::g_vderived	scope=global	section=.data	size=20	kind=global-class	class=VDerived@gw@@	count=-	width=-	own=1	type=gw::VDerived
 gdata	0000506c	__scrt_native_dllmain_reason	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
-gdata	00005080	__security_cookie	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00005080	__security_cookie	scope=global	section=.data	size=64	kind=global-class	class=<unnamed-tag>@@	count=-	width=-	own=0	type=<unnamed-tag>
 gdata	000050c0	__security_cookie_complement	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
 gdata	000050c8	__isa_enabled	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
 gdata	000050d0	__isa_inverted	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	000050d8	__scrt_default_matherr	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000050d8	__scrt_default_matherr	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=const int
 gdata	000050dc	__scrt_ucrt_dll_is_in_use	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=const int
 gdata	000051c8	gw::g_bss_block	scope=global	section=.data	size=256	kind=global	class=-	count=64	width=4	own=1	type=int[64]
 gdata	000052c8	gw::g_registered	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
