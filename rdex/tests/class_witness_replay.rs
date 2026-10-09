@@ -7,8 +7,9 @@
 //! The witness (`class_witness/src/*.cpp`) is compiled by `cargo xtask
 //! class-witness` with cl.exe in sixteen configurations; the truth of each is
 //! read from its PDB and committed as text. The gate has no compiler and no
-//! PDB, so the pinned binaries themselves are committed (under 200 KiB in
-//! all, the brief's budget; held below) and replayed: every reader the
+//! PDB, so the pinned binaries themselves are committed (204.5 KiB in all at
+//! most since task K3h pinned one `globals` build; held below) and
+//! replayed: every reader the
 //! metrics use — `recover_types`, the function map's exported names, the
 //! pointer tables' COM runs, the export table through `msvc_structured` —
 //! runs on real compiler output in every gate run, and a change in what it
@@ -32,8 +33,14 @@ use rdex::pe_image::PeImage;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-/// The brief's budget for committed witness binaries.
-const PINNED_BYTES_MAX: usize = 200 * 1024;
+/// The budget for committed witness binaries: the brief's 200 KiB (204,800
+/// bytes) until 2026-10-09, when the nine class-witness binaries held
+/// 196,608 of it. Raised that day (task K3h) by the smallest amount that
+/// pins one `globals` build, so the gate replays the data map's metric and
+/// holds its floors: the smallest of the sixteen, `globals-x86-nogr-o2-md`
+/// at 12,800 bytes, making 209,408 (204.5 KiB). Any further binary needs a
+/// new reason here.
+const PINNED_BYTES_MAX: usize = 209_408;
 
 fn witness_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -124,6 +131,12 @@ fn the_pinned_witness_is_within_its_budget_and_holds_every_x86_nogr_build() {
             );
         }
     }
+    // Task K3h: one `globals` build, so the gate replays the data map's
+    // metric and holds its floors.
+    assert!(
+        pinned.iter().any(|(c, _)| c.starts_with("globals-")),
+        "no globals build is pinned: the data map's floors are not replayed"
+    );
 }
 
 #[test]

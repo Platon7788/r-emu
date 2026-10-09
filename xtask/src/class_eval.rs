@@ -50,7 +50,9 @@ const CLASS_EVAL: &[&str] = &[
 /// Unreal Engine 2 x86 modules built with /GR-), then the x86 /GR /O2 build
 /// of each program, and the executable's x64 /GR /Od, /GR /O2 and /GR- /O2
 /// builds, so the replay holds both RTTI settings, both widths and both
-/// opt levels at each width. 200 KiB in all at most
+/// opt levels at each width. Task K3h adds the smallest `globals` build
+/// (x86 /GR- /O2 /MD, 12,800 bytes), so the gate replays the data map's
+/// metric and holds its floors. 209,408 bytes in all at most
 /// (`tests/class_witness_replay.rs` holds the sum); the rest are rebuilt
 /// by this command, and their truth is committed all the same.
 pub(crate) const PINNED: &[&str] = &[
@@ -63,6 +65,7 @@ pub(crate) const PINNED: &[&str] = &[
     "witness-x64-gr-od",
     "witness-x64-gr-o2",
     "witness-x64-nogr-o2",
+    "globals-x86-nogr-o2-md",
 ];
 
 /// One of the witness programs.

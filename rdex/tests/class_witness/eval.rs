@@ -1798,8 +1798,9 @@ pub fn unjudged_rows() -> Vec<String> {
 /// a row not listed has cap 0. An unjudged claim is left out of precision,
 /// so a map that grows claims in the PDB's blind spots would otherwise look
 /// no worse; growth past a cap turns `cargo xtask class-eval --witness` red
-/// (the gate's replay pins no `globals` build, so the command holds it,
-/// and `class_witness_replay.rs` holds the rule).
+/// (the command holds the sum over all sixteen builds; since task K3h the
+/// gate's replay pins one, `globals-x86-nogr-o2-md`, whose own unjudged
+/// rows `replay.expected` holds; `class_witness_replay.rs` holds the rule).
 ///
 /// measured: 2026-10-09 by `cargo xtask class-eval --witness rdex/tests/class_witness`
 pub const UNJUDGED_CAPS: &[(&str, &str, Unjudged, usize)] = &[
