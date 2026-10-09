@@ -901,12 +901,24 @@ fn reread_injection(
             .injections
             .push((process.to_string(), C_CENSUS, what.name(), outcome));
     };
-    let Some(base) = dumps.iter().find(|d| d.row.moment == "t0") else {
-        record(
-            out,
-            InjectOutcome::Skipped("no t0 dump".into()),
-            String::new(),
-        );
+    let certifies: Vec<(&str, usize)> = dumps
+        .iter()
+        .map(|d| {
+            (
+                d.row.moment.as_str(),
+                super::census::census(&d.facts, t)
+                    .lifecycle
+                    .live_complete_any,
+            )
+        })
+        .collect();
+    let Some(base) = reread_base(&certifies, what).map(|i| &dumps[i]) else {
+        let why = if what == Injection::ZeroThreadContext {
+            "no dump of this process certifies a lifecycle (live on a complete basis), so a lost thread context has nothing to lower"
+        } else {
+            "no t0 dump"
+        };
+        record(out, InjectOutcome::Skipped(why.into()), String::new());
         return;
     };
     let injected = (|| -> Result<(String, Facts), String> {
@@ -1002,6 +1014,22 @@ fn reread_injection(
         InjectOutcome::NotReported
     };
     record(out, outcome, detail);
+}
+
+/// Which dump a re-read injection is made in, by `(moment, objects live on a
+/// complete basis)` per dump, in manifest order. The `t0` dump, except for
+/// `zero-thread-context`: a lost context can only be seen where a
+/// certificate holds, so it goes into the `t0` dump when that certifies a
+/// lifecycle and otherwise into the first dump that does (since the census
+/// keeps a dump without a memory-info list incomplete, the `t0` dumps of
+/// the witness legs certify none; the cdb full-memory cells do).
+fn reread_base(certifies: &[(&str, usize)], what: Injection) -> Option<usize> {
+    let t0 = certifies.iter().position(|&(moment, _)| moment == "t0");
+    if what != Injection::ZeroThreadContext {
+        return t0;
+    }
+    t0.filter(|&i| certifies[i].1 > 0)
+        .or_else(|| certifies.iter().position(|&(_, live)| live > 0))
 }
 
 /// One injection against the live facts of one process, every comparator
@@ -1492,6 +1520,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.tsv"), manifest).unwrap();
         dir
+    }
+
+    /// A lost thread context is injected where a certificate holds; the
+    /// other re-read injections stay in the `t0` dump.
+    #[test]
+    fn a_lost_thread_context_is_injected_where_a_certificate_holds() {
+        use super::reread_base;
+        let cells = [("t0", 0), ("t1", 0), ("mid", 0), ("mid", 49), ("mid", 49)];
+        assert_eq!(reread_base(&cells, Injection::ZeroThreadContext), Some(3));
+        assert_eq!(reread_base(&cells, Injection::StripThreadList), Some(0));
+        assert_eq!(reread_base(&cells, Injection::LowerStackBase), Some(0));
+        let t0_certifies = [("mid", 5), ("t0", 7)];
+        assert_eq!(
+            reread_base(&t0_certifies, Injection::ZeroThreadContext),
+            Some(1)
+        );
+        let none = [("t0", 0), ("mid", 0)];
+        assert_eq!(reread_base(&none, Injection::ZeroThreadContext), None);
+        assert_eq!(reread_base(&[("mid", 3)], Injection::StripThreadList), None);
     }
 
     /// An empty manifest compares nothing: the run fails, with or without

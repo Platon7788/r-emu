@@ -1169,6 +1169,8 @@ pub(crate) fn inject_where(
 
 /// The minidump stream type of the thread list.
 const THREAD_LIST_STREAM: u32 = 3;
+/// `ExceptionStream`.
+const EXCEPTION_STREAM: u32 = 6;
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
@@ -1302,18 +1304,29 @@ pub(crate) fn lower_stack_base(dump: &mut [u8], thread: u32, width: u8) -> Optio
 }
 
 /// Fix round G5, the `zero-thread-context` injection: every byte of the
-/// first listed thread's context zeroed. `None` when the bytes are no
-/// minidump, hold no thread, or the context lies outside them.
+/// context of the first listed thread the exception stream does not name
+/// zeroed. rdex reads the named thread's registers from the exception
+/// stream's own copy, so zeroing its thread-list copy would change nothing
+/// it reads (every cdb full-memory witness cell names its first listed
+/// thread there). `None` when the bytes are no minidump, hold no such
+/// thread, or the context lies outside them.
 pub(crate) fn zero_first_thread_context(dump: &mut [u8]) -> Option<String> {
-    let (_, _, size, rva) = stream_directory(dump)?
+    let directory = stream_directory(dump)?;
+    let named = directory
+        .iter()
+        .find(|&&(_, t, _, _)| t == EXCEPTION_STREAM)
+        .and_then(|&(_, _, _, rva)| u32_at(dump, usize::try_from(rva).ok()?));
+    let (_, _, size, rva) = directory
         .into_iter()
         .find(|&(_, t, _, _)| t == THREAD_LIST_STREAM)?;
     let list = usize::try_from(rva).ok()?;
-    if size < 4 + 48 || u32_at(dump, list)? == 0 {
-        return None;
-    }
-    // MINIDUMP_THREAD: ThreadId, …, ThreadContext { DataSize, Rva } at 40.
-    let thread = list + 4;
+    let count = usize::try_from(u32_at(dump, list)?).ok()?;
+    // MINIDUMP_THREAD is 48 bytes: ThreadId, …, ThreadContext { DataSize,
+    // Rva } at 40. Only the entries the stream's size holds are read.
+    let held = (usize::try_from(size).ok()?.saturating_sub(4)) / 48;
+    let thread = (0..count.min(held))
+        .map(|k| list + 4 + 48 * k)
+        .find(|&t| u32_at(dump, t).is_some_and(|id| Some(id) != named))?;
     let id = u32_at(dump, thread)?;
     let len = usize::try_from(u32_at(dump, thread + 40)?).ok()?;
     let at = usize::try_from(u32_at(dump, thread + 44)?).ok()?;
@@ -1370,6 +1383,40 @@ mod tests {
         let mut not = vec![0u8; 64];
         assert_eq!(strip_thread_list(&mut not), None);
         assert_eq!(zero_first_thread_context(&mut not), None);
+    }
+
+    /// A thread the exception stream names is read from that stream's copy
+    /// of its context, so zeroing its thread-list copy changes nothing rdex
+    /// reads (every certifying witness cell names its first listed thread
+    /// there): the injection zeroes the first thread the exception stream
+    /// does not name.
+    #[test]
+    fn a_lost_context_is_of_a_thread_the_exception_stream_does_not_name() {
+        let mut d = vec![0u8; 0x300];
+        d[..4].copy_from_slice(b"MDMP");
+        d[8..12].copy_from_slice(&2u32.to_le_bytes());
+        d[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        // entry 0: exception stream at 0x60 naming thread 77; entry 1: a
+        // thread list of two at 0x80 (4 + 2 * 48 bytes).
+        d[0x20..0x24].copy_from_slice(&6u32.to_le_bytes());
+        d[0x24..0x28].copy_from_slice(&0x20u32.to_le_bytes());
+        d[0x28..0x2c].copy_from_slice(&0x60u32.to_le_bytes());
+        d[0x60..0x64].copy_from_slice(&77u32.to_le_bytes());
+        d[0x2c..0x30].copy_from_slice(&3u32.to_le_bytes());
+        d[0x30..0x34].copy_from_slice(&100u32.to_le_bytes());
+        d[0x34..0x38].copy_from_slice(&0x80u32.to_le_bytes());
+        d[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        for (k, (id, at)) in [(77u32, 0x200u32), (78, 0x280)].into_iter().enumerate() {
+            let t = 0x84 + 48 * k;
+            d[t..t + 4].copy_from_slice(&id.to_le_bytes());
+            d[t + 40..t + 44].copy_from_slice(&16u32.to_le_bytes());
+            d[t + 44..t + 48].copy_from_slice(&at.to_le_bytes());
+            d[at as usize..at as usize + 16].fill(0xaa);
+        }
+        let said = zero_first_thread_context(&mut d).unwrap();
+        assert!(said.contains("thread 78"), "{said}");
+        assert!(d[0x280..0x290].iter().all(|&b| b == 0));
+        assert!(d[0x200..0x210].iter().all(|&b| b == 0xaa), "77's untouched");
     }
 
     /// Fix round G5b: `lower-stack-base` finds the thread, its stack
