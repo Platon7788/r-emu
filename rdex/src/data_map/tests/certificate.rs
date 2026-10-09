@@ -4,8 +4,10 @@
 //! off, and the budget.
 
 use super::*;
-use crate::diagnostics::{CRT_TABLE_BOUNDS_DISAGREE, CRT_WRAPPER_UNCERTIFIED, Severity};
-use crate::limits::MAX_CERTIFICATE_STEPS;
+use crate::diagnostics::{
+    CRT_TABLE_BOUNDS_DISAGREE, CRT_WRAPPER_UNCERTIFIED, DATA_MAP_CEILING, Severity,
+};
+use crate::limits::{MAX_CERTIFICATE_STEPS, MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS};
 
 /// `.rdata` offsets: the `__xc` table's brackets and its one slot.
 const XC_A: u32 = 0x2100;
@@ -465,6 +467,75 @@ fn a_cancel_during_a_certificate_run_returns_no_map() {
     }));
     let parsed = ParsedImage::new(&image);
     assert!(data_map(&parsed, &DataMapInputs::new(), &options).is_err());
+}
+
+// ===========================================================================
+// The table-shape budget
+// ===========================================================================
+
+#[test]
+fn pe0259_the_table_shape_check_stops_at_its_word_budget_and_the_map_is_partial() {
+    // Twenty-four calls of a local function, each framing the same run of
+    // MAX_CRT_TABLE_SLOTS null words between null brackets: unbudgeted, the
+    // shape check reads 24 * (2 + 65535) words, past 1.5 Mi.
+    const CALLS: u32 = 24;
+    const SITE: u32 = 19;
+    const WALKER_AT: u32 = 0x1800;
+    const A: u32 = 0x2000;
+    let z = A + MAX_CRT_TABLE_SLOTS * 8;
+    let mut code = vec![0xC3u8; 0x900];
+    for i in 0..CALLS {
+        let at = 0x1000 + i * SITE;
+        let mut call = vec![0x48, 0x8D, 0x0D];
+        call.extend_from_slice(&rel(A, at + 7));
+        call.extend_from_slice(&[0x48, 0x8D, 0x15]);
+        call.extend_from_slice(&rel(z, at + 14));
+        call.push(0xE8);
+        call.extend_from_slice(&rel(WALKER_AT, at + 19));
+        put(&mut code, (at - 0x1000) as usize, &call);
+    }
+    let rdata = vec![0u8; (z - A) as usize + 8];
+    let file = test_image::build_file(
+        true,
+        &[(".text", 0x1000, CODE, code), (".rdata", A, RDATA, rdata)],
+        &[],
+        0x1000,
+    );
+    let image = PeImage::load(&file).expect("the test image loads");
+    let map = map_with(&image, true);
+    let words_per_call = 2 + u64::from(MAX_CRT_TABLE_SLOTS) - 1;
+    assert!(u64::from(CALLS) * words_per_call > MAX_CRT_SHAPE_WORDS_PER_IMAGE);
+    let reached = match map.status() {
+        DataMapStatus::Partial(reasons) => reasons.iter().find_map(|r| match r {
+            PartialReason::Ceiling {
+                limit: "MAX_CRT_SHAPE_WORDS_PER_IMAGE",
+                cap,
+                reached,
+            } => Some((*cap, *reached)),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let Some((cap, reached)) = reached else {
+        panic!(
+            "the map is partial on MAX_CRT_SHAPE_WORDS_PER_IMAGE: {:?}
+{}",
+            map.status(),
+            map.diagnostics()
+        );
+    };
+    assert_eq!(cap, MAX_CRT_SHAPE_WORDS_PER_IMAGE);
+    assert!(reached <= MAX_CRT_SHAPE_WORDS_PER_IMAGE, "{reached}");
+    // Fifteen whole checks fit; the sixteenth is cut at the budget.
+    assert_eq!(reached, MAX_CRT_SHAPE_WORDS_PER_IMAGE);
+    let ceilings = map.diagnostics().by_code(DATA_MAP_CEILING);
+    assert!(
+        ceilings.iter().any(|f| f.message.contains(&format!(
+            "reads at most {MAX_CRT_SHAPE_WORDS_PER_IMAGE} words per image (MAX_CRT_SHAPE_WORDS_PER_IMAGE) and reached {reached}"
+        ))),
+        "{}",
+        map.diagnostics()
+    );
 }
 
 // ===========================================================================

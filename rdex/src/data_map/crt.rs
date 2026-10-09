@@ -52,9 +52,11 @@
 //! The decode that finds the consumer calls reads each function of the
 //! function map once, up to the next one, under
 //! [`MAX_CODE_SCAN_BYTES_PER_IMAGE`]; at most [`MAX_CRT_CONSUMER_CALLS`] are
-//! read; a table holds at most [`MAX_CRT_TABLE_SLOTS`] slots. Each ceiling
+//! read; a table holds at most [`MAX_CRT_TABLE_SLOTS`] slots; the shape
+//! check on a local call's two constant arguments reads at most
+//! [`MAX_CRT_SHAPE_WORDS_PER_IMAGE`] words over the image. Each ceiling
 //! reached is a `PE0259` naming the count and a partial map. The probe is
-//! asked every 256 KiB decoded and every 1024 slots.
+//! asked every 256 KiB decoded and every 1024 slots or words.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -67,7 +69,7 @@ use super::{
     CrtEntry, CrtSearch, CrtTable, CrtTableKind, CrtTables, CrtWrapper, CrtWrapperRole, ItemExtent,
     ItemKind, PartialReason,
 };
-use crate::cancel::{Cancelled, Checkpoint, PER_DECODED_KIB, PER_ITEM};
+use crate::cancel::{Cancelled, Checkpoint, PER_DECODED_KIB, PER_ITEM, Stride};
 use crate::diagnostics::{
     CRT_ENTRY_NOT_FUNCTION, CRT_TABLE_BOUNDS_DISAGREE, CRT_TABLE_NOT_FOUND,
     CRT_WRAPPER_UNCERTIFIED, DATA_MAP_CEILING, Refusal, TLS_CALLBACKS_DISAGREE,
@@ -76,7 +78,7 @@ use crate::evidence::{ProofStep, Tier};
 use crate::function_map::FunctionMap;
 use crate::limits::{
     MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CRT_CERTIFICATES, MAX_CRT_CONSUMER_CALLS,
-    MAX_CRT_TABLE_SLOTS,
+    MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS,
 };
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
@@ -1049,6 +1051,7 @@ fn consumer_calls(
     let mut unreadable = 0usize;
     let mut decoded: u64 = 0;
     let mut capped = false;
+    let mut shape = ShapeBudget::new(checkpoint);
     let mut stride = checkpoint.stride(PER_DECODED_KIB);
     for (i, &start) in starts.iter().enumerate() {
         let Some(section) = sections
@@ -1133,7 +1136,8 @@ fn consumer_calls(
                             OpKind::NearBranch64 | OpKind::NearBranch32
                         )
                         && let (Some(first), Some(last)) = bounds
-                        && table_shaped(image, first, last, inputs.width)
+                        && !shape.exhausted
+                        && table_shaped(image, first, last, inputs.width, &mut shape)?
                     {
                         seen_local += 1;
                         if local.len() < MAX_CRT_CONSUMER_CALLS {
@@ -1192,6 +1196,21 @@ fn consumer_calls(
             reached: decoded,
         });
     }
+    if shape.exhausted {
+        found.diagnostics.push(Refusal::degraded(
+            "data map ceiling",
+            format!(
+                "the CRT table-shape check reads at most {MAX_CRT_SHAPE_WORDS_PER_IMAGE} words per image (MAX_CRT_SHAPE_WORDS_PER_IMAGE) and reached {}: the calls of a local function with constant arguments past it are not checked",
+                shape.read
+            ),
+            DATA_MAP_CEILING,
+        ));
+        found.partial.push(PartialReason::Ceiling {
+            limit: "MAX_CRT_SHAPE_WORDS_PER_IMAGE",
+            cap: MAX_CRT_SHAPE_WORDS_PER_IMAGE,
+            reached: shape.read,
+        });
+    }
     if seen_local > MAX_CRT_CONSUMER_CALLS {
         found.diagnostics.push(Refusal::degraded(
             "data map ceiling",
@@ -1217,30 +1236,82 @@ fn consumer_calls(
     Ok((calls, note, local))
 }
 
+/// The words the table-shape check may still read in one image
+/// ([`MAX_CRT_SHAPE_WORDS_PER_IMAGE`]), and the probe it asks.
+struct ShapeBudget<'c, 'p> {
+    /// Words read so far, never past the budget.
+    read: u64,
+    /// Whether a check wanted a word past the budget.
+    exhausted: bool,
+    stride: Stride<'c, 'p>,
+}
+
+impl<'c, 'p> ShapeBudget<'c, 'p> {
+    fn new(checkpoint: &'c Checkpoint<'p>) -> Self {
+        ShapeBudget {
+            read: 0,
+            exhausted: false,
+            stride: checkpoint.stride(PER_ITEM),
+        }
+    }
+
+    /// Charge `words` about to be read: `false` (and the budget marked
+    /// exhausted) when they do not fit what is left.
+    fn charge(&mut self, words: u64) -> Result<bool, Cancelled> {
+        let fits = self
+            .read
+            .checked_add(words)
+            .is_some_and(|total| total <= MAX_CRT_SHAPE_WORDS_PER_IMAGE);
+        if !fits {
+            self.exhausted = true;
+            return Ok(false);
+        }
+        self.read += words;
+        if self
+            .stride
+            .tick_by(u32::try_from(words).unwrap_or(u32::MAX))
+        {
+            return Err(Cancelled);
+        }
+        Ok(true)
+    }
+}
+
 /// Whether `[first, last]` could be a table a CRT walk is handed: null
 /// brackets in one non-executable section (see [`bracket`]), and every
-/// word between them null or an address in an executable section.
-fn table_shaped(image: &PeImage, first: u32, last: u32, width: u32) -> bool {
-    if first >= last || bracket(image, first, last, width).is_err() {
-        return false;
+/// word between them null or an address in an executable section. Each
+/// word read, the brackets included, is charged to `budget`; a check the
+/// budget cuts short answers `false`.
+fn table_shaped(
+    image: &PeImage,
+    first: u32,
+    last: u32,
+    width: u32,
+    budget: &mut ShapeBudget<'_, '_>,
+) -> Result<bool, Cancelled> {
+    if first >= last || (last - first) / width > MAX_CRT_TABLE_SLOTS {
+        return Ok(false);
     }
-    if (last - first) / width > MAX_CRT_TABLE_SLOTS {
-        return false;
+    if !budget.charge(2)? || bracket(image, first, last, width).is_err() {
+        return Ok(false);
     }
     let mut slot = first + width;
     while slot < last {
+        if !budget.charge(1)? {
+            return Ok(false);
+        }
         match word(image, slot, width) {
             Some(0) => {}
             Some(value) => {
                 if !rva_in(image, value).is_some_and(|rva| image.is_code_rva(rva)) {
-                    return false;
+                    return Ok(false);
                 }
             }
-            None => return false,
+            None => return Ok(false),
         }
         slot += width;
     }
-    true
+    Ok(true)
 }
 
 // ===========================================================================

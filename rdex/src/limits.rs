@@ -1783,6 +1783,19 @@ pub const MAX_CRT_CONSUMER_CALLS: usize = 64;
 /// Enforced by `data_map/crt.rs`.
 pub const MAX_CRT_TABLE_SLOTS: u32 = 1 << 16;
 
+/// The most words the data map's table-shape check reads in one image (task
+/// K3d): 1 Mi, sixteen tables of [`MAX_CRT_TABLE_SLOTS`] slots. The check
+/// runs, before any per-image ceiling, on every direct call of a local
+/// function whose two constant arguments frame a run of words, reading
+/// the two null brackets and each word between them; a hostile image can
+/// repeat such a call at every 19 bytes of code. A real static CRT frames
+/// its tables in two to four calls of tens to a few thousand words. Past it
+/// the remaining calls are not checked, a `PE0259` names the words read,
+/// and the map is partial.
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_SHAPE_WORDS_PER_IMAGE: u64 = 1 << 20;
+
 /// The most functions the data map certifies by emulation in one image
 /// (task K3d, design D2's T2, the K3 design's figure): 16. A static CRT has
 /// one `_initterm`, one `_initterm_e`, one `__dyn_tls_init` (each TLS
