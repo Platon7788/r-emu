@@ -21,9 +21,10 @@ use crate::evidence::{ProofStep, Tier};
 use crate::function_map::{DataKind, FunctionMap, FunctionMapOptions, NameSource};
 use crate::parsed_image::ParsedImage;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_typed};
-use crate::pe_image::{PeImage, RelocationKind};
+use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
 use crate::pe_load_config::read_pe_load_config;
+use crate::pe_relocations::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks};
 use crate::pointer_tables::{
     JumpEntryKind, JumpTableKind, PointerTableOptions, PointerTablesError, PtrTable, TableShape,
     pointer_tables_from_parsed_with,
@@ -41,6 +42,8 @@ pub(super) struct Gathered {
     pub(super) crt_tables: CrtTables,
     pub(super) diagnostics: Diagnostics,
     pub(super) partial: Vec<PartialReason>,
+    /// The access groups of the data sections (task K3f).
+    pub(super) groups: Vec<super::references::AccessGroup>,
 }
 
 /// A `PE0244`: `source` refused, and the map is built from the rest.
@@ -399,34 +402,56 @@ pub(super) fn gather(
     // --- Relocated words, absorbed last.
     let mut words = Vec::new();
     if image.is_relocatable() {
-        let mut stride = checkpoint.stride(PER_ITEM);
-        for site in image.relocations() {
-            if stride.tick() {
-                return Err(Cancelled);
+        // The table itself, not `PeImage::relocations`: a load at the
+        // preferred base walks no table (`PE1003`), and the sites are the
+        // same wherever the image is mapped (task K3f).
+        match relocation_blocks(image) {
+            Ok((blocks, _)) => {
+                let mut stride = checkpoint.stride(PER_ITEM);
+                for block in &blocks {
+                    for &(kind, offset) in &block.entries {
+                        if stride.tick() {
+                            return Err(Cancelled);
+                        }
+                        let size: u8 = match kind {
+                            IMAGE_REL_BASED_DIR64 => 8,
+                            IMAGE_REL_BASED_HIGHLOW => 4,
+                            _ => continue,
+                        };
+                        let Some(rva) = block.page_rva.checked_add(u32::from(offset)) else {
+                            continue;
+                        };
+                        // A site in code is an instruction's operand, read
+                        // by the code scan: the map's pointers are data.
+                        if image.is_code_rva(rva) {
+                            continue;
+                        }
+                        let Some(value) = (if size == 8 {
+                            image.image().read_u64(rva as usize)
+                        } else {
+                            image.image().read_u32(rva as usize).map(u64::from)
+                        }) else {
+                            continue;
+                        };
+                        sink.offered += 1;
+                        if sink.claims.len() + words.len() >= ceilings.claims {
+                            sink.dropped += 1;
+                            continue;
+                        }
+                        let target = pointer_target(image, functions, &import_slots, value);
+                        words.push(Word {
+                            start: rva,
+                            width: size,
+                            target,
+                        });
+                    }
+                }
             }
-            let size: u8 = match site.kind {
-                RelocationKind::Dir64 => 8,
-                RelocationKind::HighLow => 4,
-                _ => continue,
-            };
-            let Some(value) = (if size == 8 {
-                image.image().read_u64(site.rva as usize)
-            } else {
-                image.image().read_u32(site.rva as usize).map(u64::from)
-            }) else {
-                continue;
-            };
-            sink.offered += 1;
-            if sink.claims.len() + words.len() >= ceilings.claims {
-                sink.dropped += 1;
-                continue;
-            }
-            let target = pointer_target(image, functions, &import_slots, value);
-            words.push(Word {
-                start: site.rva,
-                width: size,
-                target,
-            });
+            Err(error) => refused(
+                &mut diagnostics,
+                "the base relocations",
+                format!("{error:#}"),
+            ),
         }
     } else {
         diagnostics.push(Refusal::note(
@@ -438,6 +463,21 @@ pub(super) fn gather(
             },
             RELOCATIONS_STRIPPED,
         ));
+    }
+
+    // --- The code's access widths and the referenced strings (task K3f).
+    let found = super::references::gather(
+        parsed,
+        &words,
+        ceilings,
+        checkpoint,
+        &mut diagnostics,
+        &mut partial,
+    )?;
+    // The strings share the claim ceiling with the claims and the words.
+    sink.cap = ceilings.claims.saturating_sub(words.len());
+    for string in found.strings {
+        sink.push(string)?;
     }
     if sink.dropped > 0 {
         diagnostics.push(Refusal::degraded(
@@ -472,6 +512,7 @@ pub(super) fn gather(
         crt_tables,
         diagnostics,
         partial,
+        groups: found.groups,
     })
 }
 

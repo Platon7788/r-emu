@@ -30,11 +30,22 @@
 //! vtables and objects, vtables found without RTTI), the pointer-table scan,
 //! the base relocations, the POGO groups of the debug directory, the header
 //! structures (the data directories, the load config, the TLS directory) and
-//! the import address table. **Not yet:** the CRT tables' proofs beyond the
-//! TLS callbacks (task K3c), emulation certificates (K3d), the class of a
-//! global from its initializer (K3e), widths from accesses and referenced
-//! strings (K3f), and a dump's values (K3g). The doors' signatures are final;
-//! the dump and memory doors build the artifact map of the image they read.
+//! the import address table. The relocated words are read from the
+//! relocation table itself, wherever the image is mapped (task K3f: a load
+//! at the preferred base applies none, `PE1003`).
+//!
+//! # Sources (task K3f: the code)
+//!
+//! One decode of the code gives the widths the data is accessed at
+//! ([`Width::Accessed`], for the bytes no other claim covers) and, with the
+//! relocated words, the addresses that are referenced: a referenced run of
+//! characters with a terminator is an `Inferred` [`ItemKind::String`]. The
+//! rules are in `data_map/references.rs`.
+//!
+//! **Not yet:** the CRT tables' proofs beyond the TLS callbacks (task K3c),
+//! emulation certificates (K3d), the class of a global from its initializer
+//! (K3e), and a dump's values (K3g). The doors' signatures are final; the
+//! dump and memory doors build the artifact map of the image they read.
 //!
 //! # Names
 //!
@@ -45,8 +56,11 @@
 //! # Ceilings and cancellation
 //!
 //! [`MAX_DATA_CLAIMS_PER_IMAGE`] and [`MAX_DATA_ITEMS_PER_IMAGE`] bound the
-//! work; reaching either gives a `PE0259` naming the count reached and a
-//! [`DataMapStatus::Partial`] map. A source that refuses gives a `PE0244` and
+//! work, and so do the code's sources' own: the distinct addresses kept
+//! from the code ([`MAX_DATA_REFERENCED_ADDRESSES`]), the length of a
+//! string ([`MAX_DATA_STRING_BYTES`]) and the bytes the string reader
+//! examines in all ([`MAX_DATA_STRING_SCAN_BYTES`]); reaching any gives a
+//! `PE0259` naming the count reached and a [`DataMapStatus::Partial`] map. A source that refuses gives a `PE0244` and
 //! a partial map built from the rest. [`DataMapOptions::cancel`] takes a
 //! [`CancelProbe`]: the probe is asked by every reader the map runs, every
 //! 1024 claims and items, and once per section; a cancelled build returns
@@ -71,9 +85,13 @@ use crate::pointer_tables::PtrTable;
 use crate::rtti::{ClassId, TypeInfo};
 use crate::virtual_calls::ClassKey;
 
-pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
+pub use crate::limits::{
+    MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_REFERENCED_ADDRESSES,
+    MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
+};
 
 mod arbiter;
+mod references;
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -193,8 +211,9 @@ pub(crate) fn build(
     let mut arbiter = arbiter::Arbiter::new(ceilings, image.base());
     arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
     arbiter.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
+    let groups = std::mem::take(&mut gathered.groups);
     let (items, mut arbitration) =
-        arbiter.finish(&sources::Layout::of(image, origin), checkpoint)?;
+        arbiter.finish(&sources::Layout::of(image, origin), &groups, checkpoint)?;
     gathered
         .diagnostics
         .entries
@@ -227,6 +246,9 @@ pub(crate) struct Ceilings {
     pub(crate) proofs_per_item: usize,
     pub(crate) diagnostics: usize,
     pub(crate) steps: u64,
+    pub(crate) references: usize,
+    pub(crate) string_bytes: usize,
+    pub(crate) string_scan: u64,
 }
 
 impl Default for Ceilings {
@@ -234,6 +256,7 @@ impl Default for Ceilings {
         use crate::limits::{
             MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
             MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_NESTING_DEPTH, MAX_DATA_PROOFS_PER_ITEM,
+            MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
         };
         Ceilings {
             claims: MAX_DATA_CLAIMS_PER_IMAGE,
@@ -244,6 +267,9 @@ impl Default for Ceilings {
             proofs_per_item: MAX_DATA_PROOFS_PER_ITEM,
             diagnostics: MAX_DATA_DIAGNOSTICS_PER_IMAGE,
             steps: MAX_DATA_ARBITER_STEPS,
+            references: MAX_DATA_REFERENCED_ADDRESSES,
+            string_bytes: MAX_DATA_STRING_BYTES,
+            string_scan: MAX_DATA_STRING_SCAN_BYTES,
         }
     }
 }
@@ -548,9 +574,10 @@ impl DataItem {
                 GlobalType::Header(header) => Some(Cow::Borrowed(header.type_text())),
                 GlobalType::OnexitTable => Some(Cow::Borrowed("_onexit_table_t")),
             },
+            // The terminator is an element of the array.
             ItemKind::String { encoding, chars } => Some(Cow::Owned(match encoding {
-                StringEncoding::Narrow => format!("char[{chars}]"),
-                StringEncoding::Utf16 => format!("wchar_t[{chars}]"),
+                StringEncoding::Narrow => format!("char[{}]", u64::from(*chars) + 1),
+                StringEncoding::Utf16 => format!("wchar_t[{}]", u64::from(*chars) + 1),
             })),
             ItemKind::ImportSlot { .. } | ItemKind::Pointer { .. } => Some(Cow::Borrowed("void*")),
             ItemKind::PointerTable { slots, .. } => Some(Cow::Owned(format!("void*[{slots}]"))),
@@ -633,7 +660,9 @@ pub enum ItemKind {
         /// A delay-load slot.
         delay: bool,
     },
-    /// A string (task K3f; none in task K3b).
+    /// A string the code or a relocated pointer references at its first
+    /// byte (task K3f): `[start, end)` holds its characters and its
+    /// terminator, whose position a `data.string-terminator` proof states.
     #[non_exhaustive]
     String {
         /// Its encoding.
@@ -895,22 +924,35 @@ pub enum HeaderStructure {
     ClrHeader,
 }
 
-/// What is known of an unknown item's width.
+/// What is known of an unknown item's width (task K3f: from the access
+/// sizes of the instructions that name its bytes through a fixed operand).
+///
+/// A summary, never the access sites (VectRE sign-off item 6). Accesses
+/// whose extents overlap are one item: its width is the one its first byte
+/// is accessed at most often, and `mixed` says the item's bytes were
+/// accessed at more than one width; it is never split for that (sign-off
+/// item 7). Such an item's children are its accessed offsets, each from its
+/// offset to the next, with its own summary width and `mixed` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Width {
-    /// Accessed at these widths (task K3f).
+    /// Accessed by the code (task K3f). Bytes accessed in a section's zero
+    /// fill say this too; their [`ValueOrigin`] is
+    /// [`ZeroFill`](ValueOrigin::ZeroFill).
     #[non_exhaustive]
     Accessed {
-        /// The width.
+        /// The summary width: the width the item's first byte is accessed
+        /// at most often, the wider on a tie.
         bytes: u8,
         /// Accessed at more than one width.
         mixed: bool,
+        /// How many accesses were counted (saturating).
+        accesses: u32,
     },
-    /// No access seen (task K3b reads no accesses: every unknown item that
-    /// holds file bytes says this).
+    /// No access seen.
     NotAccessed,
-    /// The section's zero fill: bytes the file does not hold.
+    /// The section's zero fill, not accessed: bytes the file does not hold
+    /// (`.bss`, or a section past its file data).
     ZeroFill,
 }
 

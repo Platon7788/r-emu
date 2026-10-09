@@ -291,7 +291,12 @@
 //!   ([`DataMapStatus`], [`PartialReason`]), and the two ceilings
 //!   [`MAX_DATA_CLAIMS_PER_IMAGE`] and [`MAX_DATA_ITEMS_PER_IMAGE`]. Codes
 //!   `PE0244`..`PE0246`, `PE0257`, `PE0259` and `PE0260`. Every enum and
-//!   every struct with public fields is `#[non_exhaustive]`.
+//!   every struct with public fields is `#[non_exhaustive]`. Task K3f adds
+//!   the widths from the code's accesses ([`Width::Accessed`] with its
+//!   access count), the referenced strings, the relocated pointers read
+//!   from the relocation table itself, the ceilings
+//!   [`MAX_DATA_REFERENCED_ADDRESSES`], [`MAX_DATA_STRING_BYTES`] and
+//!   [`MAX_DATA_STRING_SCAN_BYTES`], and `PE0258`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -536,6 +541,10 @@ pub use crate::data_map::{
     Width, data_map, data_map_of_dump_module, data_map_of_memory,
 };
 pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
+// Task K3f: the ceilings of the widths and strings read from the code
+pub use crate::limits::{
+    MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
+};
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

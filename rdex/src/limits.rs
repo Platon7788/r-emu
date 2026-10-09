@@ -1764,6 +1764,37 @@ pub const MAX_DATA_DIAGNOSTICS_PER_IMAGE: usize = 4096;
 /// Enforced by `data_map/arbiter.rs`.
 pub const MAX_DATA_ARBITER_STEPS: u64 = 1 << 28;
 
+/// The most distinct data addresses the data map keeps from the code (task
+/// K3f): 1 Mi. Each is an address an instruction names through a fixed
+/// operand, with its access widths, about 64 bytes held. A real image names
+/// a few per KiB of code; a hostile one can name a new address every seven
+/// bytes. Namings of new addresses past it are not kept, a `PE0259` names
+/// the count reached, and the map's status is partial. A first guess, set
+/// from measurement in task K3h.
+///
+/// Enforced by `data_map/references.rs` (through `rtti/code_scan.rs`).
+pub const MAX_DATA_REFERENCED_ADDRESSES: usize = 1 << 20;
+
+/// The longest string the data map reads at a referenced address (task
+/// K3f, the K3 design's figure): 4096 bytes, its terminator excluded. A run
+/// of valid characters that has not ended by then is not a string of the
+/// map: a `PE0258` names it with the bytes read, a `PE0259` counts them, and
+/// the map's status is partial.
+///
+/// Enforced by `data_map/references.rs`.
+pub const MAX_DATA_STRING_BYTES: usize = 4096;
+
+/// The most bytes the data map's string reader examines for one image (task
+/// K3f): 64 MiB. Each referenced address costs at most
+/// [`MAX_DATA_STRING_BYTES`] twice (a narrow and a wide reading), and a
+/// hostile image can reference every byte of a long run of string-looking
+/// bytes; this bounds the sum. Past it no further address is read as a
+/// string, a `PE0259` names the bytes examined, and the map's status is
+/// partial.
+///
+/// Enforced by `data_map/references.rs`.
+pub const MAX_DATA_STRING_SCAN_BYTES: u64 = 64 << 20;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

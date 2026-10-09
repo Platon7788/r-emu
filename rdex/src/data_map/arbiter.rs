@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 
+use super::references::{AccessGroup, Offset};
 use super::sources::{Layout, display_name};
 use super::{
     Ceilings, ContestedClaim, DataItem, HeaderStructure, ItemExtent, ItemKind, ItemName,
@@ -429,6 +430,7 @@ impl Arbiter {
     pub(super) fn finish(
         mut self,
         layout: &Layout,
+        groups: &[AccessGroup],
         checkpoint: &Checkpoint<'_>,
     ) -> Result<(Vec<DataItem>, Arbitration), Cancelled> {
         let mut gaps = Vec::new();
@@ -438,11 +440,11 @@ impl Arbiter {
                 continue;
             }
             let mut cursor = start;
-            let add = |from: u32, to: u32, gaps: &mut Vec<(u32, u32, Width)>| {
+            let plain = |from: u32, to: u32, gaps: &mut Vec<Gap>| {
                 // Split at the end of the file's bytes.
                 let cut = file_end.clamp(from, to);
                 if from < cut {
-                    gaps.push((from, cut, Width::NotAccessed));
+                    gaps.push(Gap::Plain(from, cut, Width::NotAccessed));
                 }
                 if cut < to {
                     let width = if layout.origin == ValueOrigin::File {
@@ -450,34 +452,60 @@ impl Arbiter {
                     } else {
                         Width::NotAccessed
                     };
-                    gaps.push((cut, to, width));
+                    gaps.push(Gap::Plain(cut, to, width));
+                }
+            };
+            // A gap's accessed runs are items of their own (task K3f).
+            let add = |from: u32, to: u32, gaps: &mut Vec<Gap>, ctx: &mut Ctx| {
+                let mut at = from;
+                let first = groups.partition_point(|g| g.start < from);
+                for (index, group) in groups[first..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(_, g)| g.start < to)
+                {
+                    ctx.step(1);
+                    if group.start > at {
+                        plain(at, group.start, gaps);
+                    }
+                    let end = group.end.min(to);
+                    gaps.push(Gap::Accessed(first + index, end));
+                    at = end;
+                }
+                if at < to {
+                    plain(at, to, gaps);
                 }
             };
             for key in overlapping(&self.top, start, end, &mut self.ctx) {
                 let node = &self.top[&key];
-                if node.item.start > cursor {
-                    add(cursor, node.item.start, &mut gaps);
+                let node_start = node.item.start;
+                let node_end = node.item.end;
+                if node_start > cursor {
+                    add(cursor, node_start, &mut gaps, &mut self.ctx);
                 }
-                cursor = cursor.max(node.item.end);
+                cursor = cursor.max(node_end);
             }
             if cursor < end {
-                add(cursor, end, &mut gaps);
+                add(cursor, end, &mut gaps, &mut self.ctx);
             }
         }
-        for (start, end, width) in gaps {
+        for gap in gaps {
             if !self.ctx.room() {
                 continue;
             }
-            let node = self.ctx.node(Claim {
-                start,
-                end,
-                extent: ItemExtent::Stated,
-                kind: ItemKind::Unknown { width },
-                name: None,
-                tier: Tier::Proven,
-                proofs: Vec::new(),
-            });
-            self.top.insert(start, node);
+            let node = match gap {
+                Gap::Plain(start, end, width) => self.ctx.node(Claim {
+                    start,
+                    end,
+                    extent: ItemExtent::Stated,
+                    kind: ItemKind::Unknown { width },
+                    name: None,
+                    tier: Tier::Proven,
+                    proofs: Vec::new(),
+                }),
+                Gap::Accessed(index, end) => accessed(&groups[index], end, &mut self.ctx),
+            };
+            self.top.insert(node.item.start, node);
         }
         let partial = self.ceilings_reached();
         let mut stride = checkpoint.stride(PER_ITEM);
@@ -566,6 +594,86 @@ impl Arbiter {
         }
         partial
     }
+}
+
+/// Bytes of a data section no claim covers.
+enum Gap {
+    /// Not accessed, or the zero fill: one unknown item.
+    Plain(u32, u32, Width),
+    /// The access group at this index, cut at this end.
+    Accessed(usize, u32),
+}
+
+/// An accessed item's width: its first offset's summary, `mixed` when the
+/// bytes it holds were accessed at more than one width.
+fn accessed_width(offsets: &[Offset]) -> (Width, Option<ProofStep>) {
+    let Some(first) = offsets.first() else {
+        return (Width::NotAccessed, None);
+    };
+    let Some(bytes) = first.tally.summary() else {
+        return (Width::NotAccessed, None);
+    };
+    let mut widths: Vec<u8> = offsets
+        .iter()
+        .flat_map(|o| o.tally.widths().iter().map(|w| w.0))
+        .collect();
+    widths.sort_unstable();
+    widths.dedup();
+    let mixed = widths.len() > 1 || offsets.iter().any(|o| o.tally.mixed());
+    let accesses = offsets
+        .iter()
+        .fold(0u32, |n, o| n.saturating_add(o.tally.count()));
+    (
+        Width::Accessed {
+            bytes,
+            mixed,
+            accesses,
+        },
+        Some(ProofStep::AccessWidth {
+            site: first.site,
+            bytes,
+            accesses: first.tally.count(),
+        }),
+    )
+}
+
+/// The item of an access group, cut at `end`: one item, its accessed
+/// offsets its children when there is more than one (VectRE sign-off item 7:
+/// never a split at the top).
+fn accessed(group: &AccessGroup, end: u32, ctx: &mut Ctx) -> Node {
+    let offsets: Vec<Offset> = group
+        .offsets
+        .iter()
+        .copied()
+        .take_while(|o| o.rva < end)
+        .collect();
+    ctx.step(offsets.len());
+    let unknown = |start: u32, end: u32, offsets: &[Offset]| {
+        let (width, proof) = accessed_width(offsets);
+        Claim {
+            start,
+            end,
+            extent: ItemExtent::AtLeast,
+            kind: ItemKind::Unknown { width },
+            name: None,
+            tier: Tier::Proven,
+            proofs: proof.into_iter().collect(),
+        }
+    };
+    let mut node = ctx.node(unknown(group.start, end, &offsets));
+    if offsets.len() > 1 {
+        for (i, offset) in offsets.iter().enumerate() {
+            let child_end = offsets.get(i + 1).map_or(end, |next| next.rva);
+            if !ctx.room() {
+                break;
+            }
+            let mut child = ctx.node(unknown(offset.rva, child_end, std::slice::from_ref(offset)));
+            child.item.extent = ItemExtent::Stated;
+            node.kids.insert(offset.rva, child);
+        }
+        node.height = 1;
+    }
+    node
 }
 
 /// `level`'s nodes as items, children and values set, in order.

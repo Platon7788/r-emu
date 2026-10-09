@@ -908,6 +908,227 @@ fn step(
     true
 }
 
+// ===========================================================================
+// The data references (task K3f): what the data map reads from the code
+// ===========================================================================
+
+/// How many distinct access widths one address keeps by name; a fifth and
+/// later width is counted in [`AccessTally::others`].
+const TALLY_WIDTHS: usize = 4;
+
+/// The accesses of one address, by width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AccessTally {
+    /// `(bytes, count)`, the first `len` in use, in the order first seen.
+    widths: [(u8, u32); TALLY_WIDTHS],
+    len: u8,
+    /// Accesses at a width past the [`TALLY_WIDTHS`] kept.
+    pub others: u32,
+}
+
+impl AccessTally {
+    fn add(&mut self, bytes: u8) {
+        let used = usize::from(self.len);
+        if let Some(slot) = self.widths[..used].iter_mut().find(|w| w.0 == bytes) {
+            slot.1 = slot.1.saturating_add(1);
+        } else if used < TALLY_WIDTHS {
+            self.widths[used] = (bytes, 1);
+            self.len += 1;
+        } else {
+            self.others = self.others.saturating_add(1);
+        }
+    }
+
+    /// The widths seen, `(bytes, count)`.
+    pub(crate) fn widths(&self) -> &[(u8, u32)] {
+        &self.widths[..usize::from(self.len)]
+    }
+
+    /// Every access counted, at whatever width.
+    pub(crate) fn count(&self) -> u32 {
+        self.widths()
+            .iter()
+            .fold(self.others, |n, w| n.saturating_add(w.1))
+    }
+
+    /// Accessed at more than one width.
+    pub(crate) fn mixed(&self) -> bool {
+        self.len > 1 || self.others > 0
+    }
+
+    /// The summary width: the one accessed most often, the wider on a tie.
+    pub(crate) fn summary(&self) -> Option<u8> {
+        self.widths()
+            .iter()
+            .max_by_key(|(bytes, count)| (*count, *bytes))
+            .map(|w| w.0)
+    }
+}
+
+/// One address of the image the code names through a fixed operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DataReference {
+    /// The first instruction that names it.
+    pub site: u64,
+    /// A `lea` or an immediate takes it: an object's address.
+    pub taken: bool,
+    /// The reads and writes through it, by width.
+    pub accesses: AccessTally,
+    /// Where the image lists its code relocations, whether one vouches for
+    /// some occurrence (a RIP-relative operand needs none).
+    vouched: bool,
+}
+
+/// What [`scan_data_references`] found.
+#[derive(Debug, Default)]
+pub(crate) struct DataReferences {
+    /// By address.
+    pub refs: BTreeMap<u64, DataReference>,
+    /// Bytes handed to the decoder.
+    pub decoded: u64,
+    /// The ceiling that stopped the decode, when one did.
+    pub capped: Option<&'static str>,
+    /// Distinct addresses named past `ceiling`, not kept.
+    pub dropped: u64,
+    /// The ceiling on distinct addresses this scan ran under.
+    pub ceiling: usize,
+}
+
+/// Decode every code section of `module` once and keep each data address
+/// an instruction names through a fixed operand — a RIP-relative or an
+/// absolute memory operand, or an immediate that is an address of the
+/// image — with how: taken (`lea`, an immediate) or read and written at a
+/// width (the memory operand's size). The relocation rule is
+/// [`scan_code`]'s: an absolute operand counts at a relocated site, unless
+/// the table vouches for fewer than half of them.
+///
+/// At most `ceiling` distinct addresses are kept; the rest are counted in
+/// [`DataReferences::dropped`]. `Err` once `checkpoint` says the call is
+/// cancelled.
+pub(crate) fn scan_data_references(
+    module: &Module<'_>,
+    ceiling: usize,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<DataReferences, cancel::Cancelled> {
+    let sites = module.code_relocations.as_deref();
+    let bitness = if module.is_64 { 64 } else { 32 };
+    let mut out = DataReferences {
+        ceiling,
+        ..DataReferences::default()
+    };
+    let (mut absolute, mut relocated) = (0u64, 0u64);
+    let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB);
+    let mut next_kib = 1024u64;
+    let mut decoded_memory: BTreeMap<usize, usize> = BTreeMap::new();
+    'sections: for section in module.sections.iter().filter(|s| s.is_code) {
+        for (offset, bytes) in section.bytes.segments() {
+            if checkpoint.poll() {
+                return Err(cancel::Cancelled);
+            }
+            let ip = module.base + u64::from(section.rva) + *offset as u64;
+            let (from, to) = (
+                bytes.as_ptr() as usize,
+                bytes.as_ptr() as usize + bytes.len(),
+            );
+            if decoded_memory
+                .range(..to)
+                .next_back()
+                .is_some_and(|(_, end)| *end > from)
+            {
+                continue;
+            }
+            decoded_memory.insert(from, to);
+            if out.decoded + bytes.len() as u64 > MAX_CODE_SCAN_BYTES_PER_IMAGE {
+                out.capped = Some("MAX_CODE_SCAN_BYTES_PER_IMAGE");
+                break 'sections;
+            }
+            let before = out.decoded;
+            out.decoded += bytes.len() as u64;
+            let mut decoder = Decoder::with_ip(bitness, &bytes[..], ip, DecoderOptions::NONE);
+            let mut instruction = Instruction::default();
+            let first = (ip - module.base) as u32;
+            let mut cursor = sites.map_or(0, |s| s.partition_point(|r| *r < first));
+            while decoder.can_decode() {
+                decoder.decode_out(&mut instruction);
+                let at = instruction.ip();
+                let position = before + (at - ip);
+                while position >= next_kib {
+                    next_kib += 1024;
+                    if stride.tick() {
+                        return Err(cancel::Cancelled);
+                    }
+                }
+                if instruction.is_invalid() {
+                    continue;
+                }
+                let here = sites.map(|sites| {
+                    let rva = (at - module.base) as u32;
+                    while cursor < sites.len() && sites[cursor] < rva {
+                        cursor += 1;
+                    }
+                    let end = rva.saturating_add(instruction.len() as u32);
+                    let mut last = cursor;
+                    while last < sites.len() && sites[last] < end {
+                        last += 1;
+                    }
+                    &sites[cursor..last]
+                });
+                let operands = Operands::of(module, &decoder, &instruction, here);
+                if operands.fixed.is_none() && operands.immediate.is_none() {
+                    continue;
+                }
+                absolute += u64::from(operands.absolute);
+                relocated += u64::from(operands.relocated);
+                let lea = instruction.mnemonic() == Mnemonic::Lea;
+                if let Some((address, vouched)) = operands.fixed {
+                    let width = u8::try_from(instruction.memory_size().size())
+                        .ok()
+                        .filter(|w| *w != 0);
+                    if lea {
+                        note(&mut out, address, at, vouched, None);
+                    } else if let Some(width) = width {
+                        note(&mut out, address, at, vouched, Some(width));
+                    }
+                }
+                if let Some((address, vouched)) = operands.immediate {
+                    note(&mut out, address, at, vouched, None);
+                }
+            }
+        }
+    }
+    let keep_unvouched = sites.is_none() || relocated.saturating_mul(2) < absolute;
+    if !keep_unvouched {
+        out.refs.retain(|_, r| r.vouched);
+    }
+    Ok(out)
+}
+
+/// Count one naming of `address` at `site`: an access of `width` bytes, or
+/// (`None`) an address taken.
+fn note(out: &mut DataReferences, address: u64, site: u64, vouched: bool, width: Option<u8>) {
+    let len = out.refs.len();
+    let entry = match out.refs.entry(address) {
+        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            if len >= out.ceiling {
+                out.dropped += 1;
+                return;
+            }
+            e.insert(DataReference {
+                site,
+                taken: false,
+                accesses: AccessTally::default(),
+                vouched: false,
+            })
+        }
+    };
+    entry.vouched |= vouched;
+    match width {
+        Some(width) => entry.accesses.add(width),
+        None => entry.taken = true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
