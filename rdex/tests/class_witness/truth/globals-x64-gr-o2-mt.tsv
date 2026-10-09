@@ -206,8 +206,8 @@ gdata	0001e170	__acrt_flsindex	scope=local	section=.data	size=4	kind=global	clas
 gdata	0001e180	errno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
 gdata	0001e184	doserrno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
 gdata	0001e190	__acrt_initial_multibyte_data	scope=global	section=.data	size=552	kind=global-class	class=__crt_multibyte_data@@	count=-	width=-	own=0	type=__crt_multibyte_data
-gdata	0001e3c0	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=1	width=257	own=0	type=unsigned char[257][1]
-gdata	0001e4d0	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=1	width=256	own=0	type=unsigned char[256][1]
+gdata	0001e3c0	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=257	width=1	own=0	type=unsigned char[1][257]
+gdata	0001e4d0	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	type=unsigned char[1][256]
 gdata	0001e5d0	__rgctypeflag	scope=local	section=.data	size=4	kind=global	class=-	count=4	width=1	own=0	type=char[4]
 gdata	0001e5e0	__rgcode_page_info	scope=local	section=.data	size=240	kind=global-class-array	class=code_page_info@@	count=5	width=-	own=0	type=code_page_info[5]
 gdata	0001e6d0	__acrt_initial_locale_data	scope=global	section=.data	size=344	kind=global-class	class=__crt_locale_data@@	count=-	width=-	own=0	type=__crt_locale_data

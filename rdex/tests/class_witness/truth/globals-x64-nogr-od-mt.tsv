@@ -254,7 +254,7 @@ gdata	00073a00	__acrt_rg_language_count	scope=global	section=.rdata	size=8	kind=
 gdata	00073a10	__acrt_rg_country	scope=global	section=.rdata	size=368	kind=global-class-array	class=__crt_locale_string_table@@	count=23	width=-	own=0	type=const __crt_locale_string_table[23]
 gdata	00073b80	__acrt_rg_country_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
 gdata	000745c8	__rglangidNotDefault	scope=global	section=.rdata	size=20	kind=global	class=-	count=10	width=2	own=0	type=const unsigned short[10]
-gdata	000745e0	strings	scope=local	section=.rdata	size=128	kind=global	class=-	count=4	width=32	own=0	type=const char* const[32][4]
+gdata	000745e0	strings	scope=local	section=.rdata	size=128	kind=pointer-table	class=-	count=16	width=8	own=0	type=const char* const[4][4]
 gdata	00074710	LcidToLocaleNameTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LcidToLocaleName@?A0x881e4c05@@	count=228	width=-	own=0	type=const `anonymous-namespace'::LcidToLocaleName[228]
 gdata	00076170	LocaleNameToIndexTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LocaleNameIndex@?A0x881e4c05@@	count=228	width=-	own=0	type=const `anonymous-namespace'::LocaleNameIndex[228]
 gdata	00077a30	large_power_data	scope=local	section=.rdata	size=2312	kind=global	class=-	count=578	width=4	own=0	type=const unsigned int[578]
@@ -334,8 +334,8 @@ gdata	00084120	__acrt_flsindex	scope=local	section=.data	size=4	kind=global	clas
 gdata	00084130	errno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
 gdata	00084134	doserrno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
 gdata	00084140	__acrt_initial_multibyte_data	scope=global	section=.data	size=552	kind=global-class	class=__crt_multibyte_data@@	count=-	width=-	own=0	type=__crt_multibyte_data
-gdata	00084370	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=1	width=257	own=0	type=unsigned char[257][1]
-gdata	00084480	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=1	width=256	own=0	type=unsigned char[256][1]
+gdata	00084370	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=257	width=1	own=0	type=unsigned char[1][257]
+gdata	00084480	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	type=unsigned char[1][256]
 gdata	00084580	__rgctypeflag	scope=local	section=.data	size=4	kind=global	class=-	count=4	width=1	own=0	type=char[4]
 gdata	00084590	__rgcode_page_info	scope=local	section=.data	size=240	kind=global-class-array	class=code_page_info@@	count=5	width=-	own=0	type=code_page_info[5]
 gdata	00084680	__badioinfo	scope=global	section=.data	size=72	kind=global-class	class=__crt_lowio_handle_data@@	count=-	width=-	own=0	type=__crt_lowio_handle_data
