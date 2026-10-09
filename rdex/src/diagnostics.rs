@@ -194,7 +194,7 @@
 //! | `PE0223` | `module-set-without-bytes` | Degraded | images of the set the dump holds no byte of, counted in one entry: nothing is read out of them, so an analysis over them is empty rather than negative (task MODSRC) |
 //! | `PE0224` | `module-set-duplicate-base` | Note | two images of the set at one base — the shape a WoW64 dump read as the x86-64 process it describes has, where the process image is listed twice (task MODSRC) |
 //! | `PE0225` | `module-set-not-a-mapped-image` | Note | a page-aligned `MZ`/`PE` header no source covers that is **not** a module of the process: the memory manager maps no image there, or its bytes lie in file layout (task MODSRC) |
-//! | `PE0226` | `module-set-layout-undecided` | Degraded | a page-aligned `MZ`/`PE` header no source covers whose [`HeaderLayout`](crate::minidump_modules::HeaderLayout) is undecided on a dump with no memory-info list to ask — whether it is a module is not known (task MODSRC) |
+//! | `PE0226` | `module-set-layout-undecided` | Degraded | a page-aligned `MZ`/`PE` header no source covers that nothing decides: no executable evidence, and no memory-manager evidence that it is a data view (no memory-info row holds it, or its allocation's rows cannot be read because the writer does not record `AllocationBase`). Its [`HeaderLayout`](crate::minidump_modules::HeaderLayout) is only a hint — whether it is a module is not known (task MODSRC; k2int S1, S4) |
 //! | `PE0227` | `module-set-extent-not-proven` | Degraded | an image whose extent rests on its claim alone — the header at its base does not declare it, or the `MEM_IMAGE` allocation does not reach that far ([`ModuleExtent`](crate::minidump_modules::ModuleExtent)); its claimed range suppresses no evidence of another image inside it (task MODSRC fix round 1) |
 //! | `PE0228` | `module-set-images-overlap` | Degraded | two images of the set claim overlapping ranges, both reported with both extents and whether each is proven — the shape an over-claiming or tampered module entry has (task MODSRC fix round 1) |
 //! | `PE0229` | `module-set-ceiling` | Refused | the set reached `MAX_HIDDEN_MODULES` images and stopped before adding one, naming its base: a dump built to exhaust the reader (task MODSRC fix round 1) |
@@ -946,8 +946,11 @@ pub const MODULE_SET_WITHOUT_BYTES: &str = "PE0223";
 pub const MODULE_SET_DUPLICATE_BASE: &str = "PE0224";
 /// `PE0225`. A note: a page-aligned PE header that is not a module.
 pub const MODULE_SET_NOT_A_MAPPED_IMAGE: &str = "PE0225";
-/// `PE0226`. A page-aligned PE header whose layout is undecided, on a dump with
-/// no memory-info list to ask.
+/// `PE0226`. A page-aligned PE header that nothing decides: no executable
+/// evidence, and no memory-manager evidence that it is a data view. Either no
+/// memory-info row holds it, or the rows of its allocation cannot be read
+/// because the writer does not record `AllocationBase`. Its layout is only a
+/// hint.
 pub const MODULE_SET_LAYOUT_UNDECIDED: &str = "PE0226";
 /// `PE0227`. An image whose extent rests on its claim alone.
 pub const MODULE_SET_EXTENT_NOT_PROVEN: &str = "PE0227";
