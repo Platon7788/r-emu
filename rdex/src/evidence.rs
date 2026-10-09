@@ -368,6 +368,45 @@ pub enum ProofStep {
         /// The dispatching instruction.
         site: u64,
     },
+    /// The instruction at `site` names `address` through a fixed operand
+    /// (task K3f): a RIP-relative or relocated absolute memory operand, or an
+    /// immediate. The item starts where the code points.
+    #[non_exhaustive]
+    CodeReference {
+        /// The first instruction that names it.
+        site: u64,
+        /// The address it names.
+        address: u64,
+    },
+    /// The relocated word at `from` holds `to` (task K3f): a pointer the
+    /// loader adjusts points at the item's first byte.
+    #[non_exhaustive]
+    PointerReference {
+        /// The relocated word's address.
+        from: u64,
+        /// The address it holds.
+        to: u64,
+    },
+    /// The string ends at the terminator at `at` (task K3f): a zero code
+    /// unit of `unit` bytes, every unit before it a valid character.
+    #[non_exhaustive]
+    StringTerminator {
+        /// The terminator's address.
+        at: u64,
+        /// The code unit's size: 1 (narrow) or 2 (UTF-16).
+        unit: u8,
+    },
+    /// The code accesses the item's first byte `accesses` times, most often
+    /// at `bytes` bytes, first at `site` (task K3f).
+    #[non_exhaustive]
+    AccessWidth {
+        /// The first instruction that accesses it.
+        site: u64,
+        /// The summary width.
+        bytes: u8,
+        /// How many accesses were counted (saturating).
+        accesses: u32,
+    },
 }
 
 impl ProofStep {
@@ -399,6 +438,10 @@ impl ProofStep {
             ProofStep::RttiObject { .. } => "data.rtti-object",
             ProofStep::PointerTableScan { .. } => "data.pointer-table-scan",
             ProofStep::JumpTableDispatch { .. } => "data.jump-table-dispatch",
+            ProofStep::CodeReference { .. } => "data.code-reference",
+            ProofStep::PointerReference { .. } => "data.pointer-reference",
+            ProofStep::StringTerminator { .. } => "data.string-terminator",
+            ProofStep::AccessWidth { .. } => "data.access-width",
         }
     }
 }
@@ -537,6 +580,25 @@ impl fmt::Display for ProofStep {
                 f,
                 "the code at {site:#x} dispatches through the jump table at {table:#x}"
             ),
+            ProofStep::CodeReference { site, address } => write!(
+                f,
+                "the instruction at {site:#x} names {address:#x} through a fixed operand"
+            ),
+            ProofStep::PointerReference { from, to } => {
+                write!(f, "the relocated word at {from:#x} points at {to:#x}")
+            }
+            ProofStep::StringTerminator { at, unit } => write!(
+                f,
+                "a zero code unit of {unit} byte(s) at {at:#x} ends a run of valid characters"
+            ),
+            ProofStep::AccessWidth {
+                site,
+                bytes,
+                accesses,
+            } => write!(
+                f,
+                "the code accesses it {accesses} time(s), most often at {bytes} byte(s), first at {site:#x}"
+            ),
         }
     }
 }
@@ -670,6 +732,35 @@ mod tests {
                 },
                 "data.jump-table-dispatch",
             ),
+            (
+                ProofStep::CodeReference {
+                    site: 0x1000,
+                    address: 0x2000,
+                },
+                "data.code-reference",
+            ),
+            (
+                ProofStep::PointerReference {
+                    from: 0x3000,
+                    to: 0x2000,
+                },
+                "data.pointer-reference",
+            ),
+            (
+                ProofStep::StringTerminator {
+                    at: 0x2010,
+                    unit: 2,
+                },
+                "data.string-terminator",
+            ),
+            (
+                ProofStep::AccessWidth {
+                    site: 0x1000,
+                    bytes: 4,
+                    accesses: 3,
+                },
+                "data.access-width",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -686,8 +777,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 24, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 23, "23 distinct ids");
+        assert_eq!(pinned.len(), 28, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 27, "27 distinct ids");
     }
 
     #[test]

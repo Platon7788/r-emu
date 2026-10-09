@@ -490,3 +490,7 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # Its ceilings, PE0259
 + limits::MAX_DATA_CLAIMS_PER_IMAGE
 + limits::MAX_DATA_ITEMS_PER_IMAGE
+# The ceilings of the widths and strings read from the code, PE0258 and PE0259 (task K3f)
++ limits::MAX_DATA_REFERENCED_ADDRESSES
++ limits::MAX_DATA_STRING_BYTES
++ limits::MAX_DATA_STRING_SCAN_BYTES

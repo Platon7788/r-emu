@@ -7,7 +7,7 @@ use super::*;
 use crate::cancel::Checkpoint;
 use crate::diagnostics::{
     DATA_CLAIMS_CONTESTED, DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, POGO_ABSENT,
-    POGO_RANGE_INVALID, RELOCATIONS_STRIPPED, Severity,
+    POGO_RANGE_INVALID, RELOCATIONS_STRIPPED, STRING_UNTERMINATED, Severity,
 };
 use crate::function_map::test_image::{self, CODE, RDATA};
 
@@ -67,7 +67,7 @@ fn arbitrate(claims: Vec<Claim>, words: Vec<Word>, cap: usize) -> (Vec<DataItem>
         sections: Vec::new(),
         origin: ValueOrigin::File,
     };
-    let (items, arbitration) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    let (items, arbitration) = arbiter.finish(&layout, &[], &checkpoint).expect("no probe");
     (items, arbitration.diagnostics)
 }
 
@@ -315,7 +315,7 @@ fn pe0259_the_item_ceiling_stops_the_map_and_names_the_count() {
         sections: Vec::new(),
         origin: ValueOrigin::File,
     };
-    let (items, arbitration) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    let (items, arbitration) = arbiter.finish(&layout, &[], &checkpoint).expect("no probe");
     assert_eq!(items.len(), 3);
     let found = arbitration.diagnostics.by_code(DATA_MAP_CEILING);
     assert_eq!(found.len(), 1);
@@ -398,7 +398,7 @@ fn hostile_claims_overlapping_nested_and_repeated_stay_inside_every_ceiling() {
         sections: Vec::new(),
         origin: ValueOrigin::File,
     };
-    let (items, arbitration) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    let (items, arbitration) = arbiter.finish(&layout, &[], &checkpoint).expect("no probe");
 
     // The work: the budget, overshot by at most one claim's scan.
     assert!(
@@ -469,7 +469,7 @@ fn the_gaps_of_a_data_section_are_unknown_and_its_zero_fill_says_so() {
         ],
         origin: ValueOrigin::File,
     };
-    let (items, _) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    let (items, _) = arbiter.finish(&layout, &[], &checkpoint).expect("no probe");
     let got: Vec<_> = items
         .iter()
         .map(|i| (i.start, i.end, i.kind.clone(), i.value))
@@ -742,4 +742,435 @@ fn the_memory_door_refuses_headers_that_are_not_a_pes_with_pe0244() {
     assert!(map.items().is_empty());
     assert_eq!(codes(&map), vec![DATA_MAP_SOURCE_REFUSED]);
     assert!(matches!(map.status(), DataMapStatus::Partial(_)));
+}
+
+// ===========================================================================
+// Task K3f: widths from the code's accesses, referenced strings
+// ===========================================================================
+
+/// Read-write data.
+const DATA: u32 = 0xC000_0040;
+
+/// x64 code at RVA 0x1000, built one RIP-relative instruction at a time.
+struct Code(Vec<u8>);
+
+impl Code {
+    fn new() -> Self {
+        Code(Vec::new())
+    }
+
+    /// `opcode`, then the displacement to `target` (an RVA).
+    fn rip(&mut self, opcode: &[u8], target: u32) -> &mut Self {
+        let after = 0x1000 + self.0.len() + opcode.len() + 4;
+        let displacement = (i64::from(target) - after as i64) as i32;
+        self.0.extend_from_slice(opcode);
+        self.0.extend_from_slice(&displacement.to_le_bytes());
+        self
+    }
+
+    fn mov_eax(&mut self, target: u32) -> &mut Self {
+        self.rip(&[0x8B, 0x05], target)
+    }
+
+    fn mov_ax(&mut self, target: u32) -> &mut Self {
+        self.rip(&[0x66, 0x8B, 0x05], target)
+    }
+
+    fn mov_al(&mut self, target: u32) -> &mut Self {
+        self.rip(&[0x8A, 0x05], target)
+    }
+
+    fn mov_rax(&mut self, target: u32) -> &mut Self {
+        self.rip(&[0x48, 0x8B, 0x05], target)
+    }
+
+    fn lea_rcx(&mut self, target: u32) -> &mut Self {
+        self.rip(&[0x48, 0x8D, 0x0D], target)
+    }
+
+    fn movsd(&mut self, target: u32) -> &mut Self {
+        self.rip(&[0xF2, 0x0F, 0x10, 0x05], target)
+    }
+
+    fn done(&mut self) -> Vec<u8> {
+        let mut code = std::mem::take(&mut self.0);
+        code.push(0xC3);
+        code
+    }
+}
+
+fn accessed(bytes: u8, mixed: bool, accesses: u32) -> ItemKind {
+    ItemKind::Unknown {
+        width: Width::Accessed {
+            bytes,
+            mixed,
+            accesses,
+        },
+    }
+}
+
+fn unknown(width: Width) -> ItemKind {
+    ItemKind::Unknown { width }
+}
+
+#[test]
+fn widths_come_from_the_accesses_one_item_marked_mixed_never_split() {
+    let code = Code::new()
+        .mov_eax(0x3000)
+        .mov_eax(0x3000)
+        .mov_ax(0x3002)
+        .mov_al(0x3008)
+        .mov_eax(0x3008)
+        .mov_rax(0x3010)
+        .mov_eax(0x3800)
+        .done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".data", 0x3000, DATA, vec![0x11; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let got: Vec<_> = map
+        .items()
+        .iter()
+        .filter(|i| i.start >= 0x3000)
+        .map(|i| (i.start, i.end, i.kind.clone(), i.value))
+        .collect();
+    let file = ValueOrigin::File;
+    let zero = ValueOrigin::ZeroFill;
+    assert_eq!(
+        got,
+        vec![
+            (0x3000, 0x3004, accessed(4, true, 3), file),
+            (0x3004, 0x3008, unknown(Width::NotAccessed), file),
+            (0x3008, 0x300c, accessed(4, true, 2), file),
+            (0x300c, 0x3010, unknown(Width::NotAccessed), file),
+            (0x3010, 0x3018, accessed(8, false, 1), file),
+            (0x3018, 0x3100, unknown(Width::NotAccessed), file),
+            (0x3100, 0x3800, unknown(Width::ZeroFill), zero),
+            (0x3800, 0x3804, accessed(4, false, 1), zero),
+            (0x3804, 0x4000, unknown(Width::ZeroFill), zero),
+        ]
+    );
+    // The overlapping accesses: one item, its offsets its children, each
+    // with its own width; one offset read at two widths has no children.
+    let mixed = map
+        .items()
+        .iter()
+        .find(|i| i.start == 0x3000)
+        .expect("the item at 0x3000");
+    assert_eq!(map.item_at(0x3002).len(), 2, "the item, then its child");
+    let children: Vec<_> = mixed
+        .children
+        .iter()
+        .map(|c| (c.start, c.end, c.kind.clone()))
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (0x3000, 0x3002, accessed(4, false, 2)),
+            (0x3002, 0x3004, accessed(2, false, 1)),
+        ]
+    );
+    assert_eq!(mixed.extent, ItemExtent::AtLeast);
+    assert!(
+        mixed
+            .proofs
+            .iter()
+            .any(|p| p.rule_id() == "data.access-width")
+    );
+    let one_offset = map.items().iter().find(|i| i.start == 0x3008);
+    assert!(one_offset.is_some_and(|i| i.children.is_empty()));
+    assert_eq!(
+        map.status(),
+        &DataMapStatus::Complete,
+        "{}",
+        map.diagnostics()
+    );
+}
+
+#[test]
+fn referenced_strings_narrow_and_wide_are_items_and_unreferenced_ones_are_not() {
+    let mut rdata = Vec::new();
+    put(&mut rdata, 0x10, b"hello world\0");
+    let wide: Vec<u8> = "wide text\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    put(&mut rdata, 0x40, &wide);
+    put(&mut rdata, 0x80, b"orphan text\0");
+    put(&mut rdata, 0xa0, b"x\0");
+    put(&mut rdata, 0xb0, &1.0f64.to_le_bytes());
+    put(&mut rdata, 0xc0, b"\x01\x02ctl\0");
+    rdata.resize(0x100, 0);
+    let code = Code::new()
+        .lea_rcx(0x2010)
+        .lea_rcx(0x2040)
+        .lea_rcx(0x20a0)
+        .movsd(0x20b0)
+        .lea_rcx(0x20c0)
+        .done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let strings: Vec<_> = map
+        .walk()
+        .filter(|i| i.kind.name() == "string")
+        .map(|i| (i.start, i.end, i.kind.clone(), i.tier.clone()))
+        .collect();
+    assert_eq!(
+        strings,
+        vec![
+            (
+                0x2010,
+                0x201c,
+                ItemKind::String {
+                    encoding: StringEncoding::Narrow,
+                    chars: 11
+                },
+                Tier::Inferred
+            ),
+            (
+                0x2040,
+                0x2054,
+                ItemKind::String {
+                    encoding: StringEncoding::Utf16,
+                    chars: 9
+                },
+                Tier::Inferred
+            ),
+        ]
+    );
+    let narrow = map.innermost_at(0x2010).expect("the narrow string");
+    let rules: Vec<_> = narrow.proofs.iter().map(ProofStep::rule_id).collect();
+    assert_eq!(rules, vec!["data.code-reference", "data.string-terminator"]);
+    assert!(narrow.proofs.contains(&ProofStep::StringTerminator {
+        at: BASE + 0x201b,
+        unit: 1
+    }));
+    assert_eq!(narrow.type_text().as_deref(), Some("char[12]"));
+    // Sign-off item 3: an unreferenced string stays unknown bytes.
+    assert_eq!(
+        map.innermost_at(0x2080).map(|i| i.kind.name()),
+        Some("unknown")
+    );
+    assert!(!codes(&map).contains(&STRING_UNTERMINATED));
+}
+
+#[test]
+fn a_string_a_relocated_word_points_at_is_referenced_and_one_holding_a_word_is_not() {
+    let mut rdata = Vec::new();
+    put(&mut rdata, 0x10, b"pointed at\0");
+    put(&mut rdata, 0x40, b"abcdefghABCDEFGHijklmnop\0");
+    // A relocated word inside the second run.
+    put(&mut rdata, 0x48, &(BASE + 0x3008).to_le_bytes());
+    rdata.resize(0x80, 0);
+    let mut data = Vec::new();
+    put(&mut data, 0x00, &(BASE + 0x2010).to_le_bytes());
+    data.resize(0x10, 0);
+    // One block per page, one DIR64 entry and one ABSOLUTE pad each.
+    let mut reloc = Vec::new();
+    for (page, offset) in [(0x2000u32, 0x48u16), (0x3000, 0)] {
+        reloc.extend_from_slice(&page.to_le_bytes());
+        reloc.extend_from_slice(&12u32.to_le_bytes());
+        reloc.extend_from_slice(&((0xA << 12) | offset).to_le_bytes());
+        reloc.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let reloc_len = reloc.len() as u32;
+    let code = Code::new().lea_rcx(0x2040).done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+            (".data", 0x3000, DATA, data),
+            (".reloc", 0x4000, RDATA, reloc),
+        ],
+        &[(5, 0x4000, reloc_len)],
+        0x1000,
+    );
+    assert!(image.is_relocatable());
+    let map = map_of(&image, &Ceilings::default());
+    let pointed = map.innermost_at(0x2010).expect("the string");
+    assert_eq!(pointed.kind.name(), "string", "{pointed:?}");
+    assert!(pointed.proofs.contains(&ProofStep::PointerReference {
+        from: BASE + 0x3000,
+        to: BASE + 0x2010
+    }));
+    // The relocated pointer to it is a pointer item with its target.
+    assert_eq!(
+        map.innermost_at(0x3000).map(|i| i.kind.clone()),
+        Some(ItemKind::Pointer {
+            target: PointerTarget::Data(0x2010)
+        })
+    );
+    assert_ne!(
+        map.innermost_at(0x2040).map(|i| i.kind.name()),
+        Some("string"),
+        "a run holding a relocated word is not a string"
+    );
+}
+
+#[test]
+fn pe0258_a_referenced_run_with_no_terminator_is_refused_and_the_cap_is_a_ceiling() {
+    let mut rdata = vec![b'A'; 0x300];
+    rdata.push(0);
+    rdata.resize(0x380, 0);
+    // A run that reaches the end of the section's bytes.
+    rdata.extend(std::iter::repeat_n(b'B', 0x80));
+    let code = Code::new().lea_rcx(0x2000).lea_rcx(0x2380).done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(
+        &image,
+        &Ceilings {
+            string_bytes: 0x100,
+            ..Ceilings::default()
+        },
+    );
+    let found = map.diagnostics().by_code(STRING_UNTERMINATED);
+    assert_eq!(found.len(), 2, "{}", map.diagnostics());
+    assert!(
+        found[0].message.contains("MAX_DATA_STRING_BYTES (256)"),
+        "{}",
+        found[0].message
+    );
+    assert!(
+        found[1].message.contains("its section's bytes"),
+        "{}",
+        found[1].message
+    );
+    assert!(map.walk().all(|i| i.kind.name() != "string"));
+    let ceiling = map.diagnostics().by_code(DATA_MAP_CEILING);
+    assert_eq!(ceiling.len(), 1, "{}", map.diagnostics());
+    assert!(ceiling[0].message.contains("MAX_DATA_STRING_BYTES"));
+    match map.status() {
+        DataMapStatus::Partial(reasons) => assert!(reasons.iter().any(|r| matches!(
+            r,
+            PartialReason::Ceiling {
+                limit: "MAX_DATA_STRING_BYTES",
+                cap: 0x100,
+                ..
+            }
+        ))),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The partial reason of the ceiling `limit`, if the map reached it.
+fn reached(map: &DataMap, limit: &str) -> Option<(u64, u64)> {
+    match map.status() {
+        DataMapStatus::Partial(reasons) => reasons.iter().find_map(|r| match r {
+            PartialReason::Ceiling {
+                limit: l,
+                cap,
+                reached,
+            } if *l == limit => Some((*cap, *reached)),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+#[test]
+fn hostile_zero_fill_string_runs_and_repeated_references_stay_inside_the_ceilings() {
+    // One address accessed 5,000 times, 2,000 accesses spread over a 256 MiB
+    // `.bss`, and a 64 KiB run of string-looking bytes referenced at every
+    // one of its bytes.
+    const RUN: u32 = 0x1_0000;
+    const RDATA_AT: u32 = 0x10_0000;
+    const DATA_AT: u32 = 0x12_0000;
+    const BSS_AT: u32 = 0x20_0000;
+    const BSS_SIZE: u32 = 0x1000_0000;
+    let mut code = Code::new();
+    for _ in 0..5000 {
+        code.mov_eax(DATA_AT);
+    }
+    for i in 0..2000u32 {
+        code.mov_eax(BSS_AT + i * 0x1_0000);
+    }
+    for i in 0..RUN {
+        code.lea_rcx(RDATA_AT + i);
+    }
+    let code = code.done();
+    assert!(code.len() < (RDATA_AT - 0x1000) as usize);
+    let mut file = test_image::build_file(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", RDATA_AT, RDATA, vec![b'A'; RUN as usize]),
+            (".data", DATA_AT, DATA, vec![0; 0x10]),
+            (".bss", BSS_AT, 0xC000_0080, vec![0]),
+        ],
+        &[],
+        0x1000,
+    );
+    // The `.bss` holds no file bytes and is 256 MiB of zero fill.
+    let header = test_image::SECTION_TABLE + 3 * 40;
+    file[header + 8..header + 12].copy_from_slice(&BSS_SIZE.to_le_bytes());
+    file[header + 16..header + 24].copy_from_slice(&[0; 8]);
+    let size_of_image = test_image::OPTIONAL_HEADER + 56;
+    file[size_of_image..size_of_image + 4].copy_from_slice(&(BSS_AT + BSS_SIZE).to_le_bytes());
+    let image = PeImage::load(&file).expect("the hostile image loads");
+    let ceilings = Ceilings {
+        references: 3000,
+        string_scan: 1 << 20,
+        ..Ceilings::default()
+    };
+    let map = map_of(&image, &ceilings);
+
+    // Every ceiling names the count it reached, and the map is partial.
+    let (cap, count) = reached(&map, "MAX_DATA_REFERENCED_ADDRESSES").expect("references");
+    assert_eq!(cap, 3000);
+    assert!(count > 3000, "{count}");
+    let (cap, count) = reached(&map, "MAX_DATA_STRING_SCAN_BYTES").expect("string scan");
+    assert_eq!(cap, 1 << 20);
+    assert!(count <= 1 << 20, "{count}");
+    assert!(reached(&map, "MAX_DATA_STRING_BYTES").is_some());
+    let ceilings_said = map.diagnostics().by_code(DATA_MAP_CEILING);
+    assert!(
+        ceilings_said
+            .iter()
+            .any(|d| d.message.contains("MAX_DATA_REFERENCED_ADDRESSES (3000)")),
+        "{}",
+        map.diagnostics()
+    );
+    // The refusals of the run are listed up to a bound, then counted.
+    let unterminated = map.diagnostics().by_code(STRING_UNTERMINATED);
+    assert!(unterminated.len() <= 65, "{}", unterminated.len());
+    assert!(map.walk().all(|i| i.kind.name() != "string"));
+
+    // One address referenced 5,000 times is one item.
+    let hot = map.innermost_at(DATA_AT).expect("the hot address");
+    assert_eq!(
+        (hot.start, hot.end, hot.kind.clone()),
+        (DATA_AT, DATA_AT + 4, accessed(4, false, 5000))
+    );
+    // The `.bss` costs an item per access and one per gap, not its size.
+    let bss: Vec<_> = map.items().iter().filter(|i| i.start >= BSS_AT).collect();
+    assert!(bss.len() <= 2 * 2000 + 1, "{}", bss.len());
+    assert_eq!(bss.last().map(|i| i.end), Some(BSS_AT + BSS_SIZE));
+    assert!(
+        bss.iter()
+            .all(|i| i.value == ValueOrigin::ZeroFill && i.children.is_empty())
+    );
+    assert!(map.walk().count() < 20_000, "{}", map.walk().count());
 }

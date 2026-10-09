@@ -370,3 +370,39 @@ fn the_vectre_mode_reads_its_file_and_scores_what_it_types() {
     )];
     assert_eq!((c.truth, c.claims, c.matched), (13, 0, 0));
 }
+
+/// Task K3f: the string metric's scope. A literal the image references is
+/// in the truth `data-string` scores; one it does not is counted in the
+/// bucket outside the scope, and only there. With no image read
+/// (`string_reach: None`), every literal is in scope.
+#[test]
+fn the_string_scope_keeps_the_referenced_literals_and_counts_the_rest_apart() {
+    let truth = Truth::parse(
+        "binary\tglobals-scope\tmachine=x64\tptr=8\nstring\t00002000\t??_C@_03A@abc@\tencoding=narrow\tbytes=4\nstring\t00002010\t??_C@_03B@def@\tencoding=narrow\tbytes=4\nstring\t00002020\t??_C@_03C@ghi@\tencoding=narrow\tbytes=4\n",
+    )
+    .expect("the truth parses");
+    let mut answers = eval::DataAnswers {
+        string_reach: Some([0x2000, 0x2020].into_iter().collect()),
+        ..eval::DataAnswers::default()
+    };
+    answers
+        .items
+        .insert(("inferred".to_string(), "string".to_string(), 0x2000));
+    let scores = eval::score_data(&truth, &answers);
+    let string = scores[&("data-string".to_string(), "inferred".to_string())];
+    assert_eq!((string.truth, string.claims, string.matched), (2, 1, 1));
+    let outside = scores[&(eval::STRING_OUTSIDE_SCOPE.to_string(), "scope".to_string())];
+    assert_eq!(outside.truth, 1);
+    let all_in = eval::score_data(
+        &truth,
+        &eval::DataAnswers {
+            string_reach: None,
+            ..answers.clone()
+        },
+    );
+    assert_eq!(
+        all_in[&("data-string".to_string(), "inferred".to_string())].truth,
+        3
+    );
+    assert!(!all_in.contains_key(&(eval::STRING_OUTSIDE_SCOPE.to_string(), "scope".to_string())));
+}

@@ -216,6 +216,7 @@
 //! | `PE0245` | `pogo-absent` | Note | the image carries no POGO debug record, so no group bounds come from the linker (task K3b) |
 //! | `PE0246` | `pogo-range-invalid` | Degraded | a POGO group lies outside every section, crosses a section's end, or overlaps another group: the group is ignored (task K3b) |
 //! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
+//! | `PE0258` | `string-unterminated` | Degraded | a run of valid characters at an address the code or a relocation references does not end within [`MAX_DATA_STRING_BYTES`](crate::limits::MAX_DATA_STRING_BYTES) or before its section's bytes end: it is not a string of the data map, and the message names where it was read and how far (task K3f) |
 //! | `PE0259` | `data-map-ceiling` | Degraded | a data-map ceiling ([`MAX_DATA_CLAIMS_PER_IMAGE`](crate::limits::MAX_DATA_CLAIMS_PER_IMAGE), [`MAX_DATA_ITEMS_PER_IMAGE`](crate::limits::MAX_DATA_ITEMS_PER_IMAGE), the nesting depth, the contested claims per item and per image, the proofs per item, the findings, or the arbiter's step budget [`MAX_DATA_ARBITER_STEPS`](crate::limits::MAX_DATA_ARBITER_STEPS)) was reached: the message names the limit and the count reached, what lies past it is not in the map, and the map's status is partial (task K3b) |
 //! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
 //!
@@ -1023,6 +1024,9 @@ pub const POGO_RANGE_INVALID: &str = "PE0246";
 /// `PE0257`. Two incompatible claims at the same tier overlap: the item is
 /// contested.
 pub const DATA_CLAIMS_CONTESTED: &str = "PE0257";
+/// `PE0258`. A referenced run of characters with no terminator within the
+/// cap or its section: not a string of the map.
+pub const STRING_UNTERMINATED: &str = "PE0258";
 /// `PE0259`. A data-map ceiling was reached: the map is partial.
 pub const DATA_MAP_CEILING: &str = "PE0259";
 /// `PE0260`. A note: no relocation proves a pointer on this image.
@@ -1940,6 +1944,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Degraded],
     },
     CodeEntry {
+        code: STRING_UNTERMINATED,
+        name: "string-unterminated",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
         code: DATA_MAP_CEILING,
         name: "data-map-ceiling",
         severities: &[Severity::Degraded],
@@ -2079,9 +2088,10 @@ mod tests {
         for issued in ["PE0244", "PE0245", "PE0246", "PE0257", "PE0259", "PE0260"] {
             assert_eq!(known_code(issued), Some(issued), "K3b issued {issued}");
         }
+        assert_eq!(known_code("PE0258"), Some("PE0258"), "K3f issued PE0258");
         for later in [
             "PE0247", "PE0248", "PE0249", "PE0250", "PE0251", "PE0252", "PE0253", "PE0254",
-            "PE0255", "PE0256", "PE0258", "PE0261", "PE0262",
+            "PE0255", "PE0256", "PE0261", "PE0262",
         ] {
             assert_eq!(
                 known_code(later),
