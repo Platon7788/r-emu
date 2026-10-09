@@ -1182,5 +1182,59 @@ fn hostile_zero_fill_string_runs_and_repeated_references_stay_inside_the_ceiling
     assert!(map.walk().count() < 20_000, "{}", map.walk().count());
 }
 
+/// The x86 SafeSEH handler table the load config states is a pointer table
+/// of handler RVAs, proven by the header, not a header structure.
+#[test]
+fn the_safeseh_handler_table_is_a_proven_pointer_table_of_handler_rvas() {
+    const BASE32: u32 = 0x1000_0000;
+    let mut rdata = Vec::new();
+    // An x86 load config to `SEHandlerCount`: Size, then the table's VA and
+    // its count.
+    put(&mut rdata, 0x00, &0x48u32.to_le_bytes());
+    put(&mut rdata, 0x40, &(BASE32 + 0x2100).to_le_bytes());
+    put(&mut rdata, 0x44, &2u32.to_le_bytes());
+    put(&mut rdata, 0x100, &0x1000u32.to_le_bytes());
+    put(&mut rdata, 0x104, &0x1004u32.to_le_bytes());
+    rdata.resize(0x200, 0);
+    let image = test_image::build(
+        false,
+        &[
+            (".text", 0x1000, CODE, vec![0xC3; 0x10]),
+            (".rdata", 0x2000, RDATA, rdata),
+        ],
+        &[(10, 0x2000, 0x48)],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let table = map.innermost_at(0x2100).expect("the SafeSEH handler table");
+    assert_eq!(
+        (
+            table.start,
+            table.end,
+            table.kind.clone(),
+            table.tier.clone()
+        ),
+        (
+            0x2100,
+            0x2108,
+            ItemKind::PointerTable {
+                shape: PointerTableShape::SafeSehHandlers,
+                slots: 2,
+            },
+            Tier::Proven
+        ),
+        "{table:?}"
+    );
+    assert_eq!(table.extent, ItemExtent::Stated);
+    assert!(table.proofs.contains(&ProofStep::HeaderStated {
+        directory: 10,
+        field: "SEHandlerTable".to_string(),
+    }));
+    assert!(
+        map.walk()
+            .all(|i| i.kind != ItemKind::Structure(HeaderStructure::GuardTable))
+    );
+}
+
 // Task K3c: the CRT tables, one test per code.
 mod crt;

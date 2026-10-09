@@ -772,6 +772,10 @@ pub enum PointerTableShape {
     RustVTable,
     /// A run of code pointers the scan cannot call a table of functions.
     Unknown,
+    /// The SafeSEH handler table the load config states (`SEHandlerTable`,
+    /// `SEHandlerCount`; x86): each slot is a 4-byte **RVA** of an
+    /// exception handler, not a VA, so no relocation covers it.
+    SafeSehHandlers,
 }
 
 /// Which CRT table.
@@ -926,7 +930,8 @@ pub enum HeaderStructure {
     TlsDirectory,
     /// The load configuration structure.
     LoadConfig,
-    /// A Guard table or the SafeSEH table (the item's name says which).
+    /// A Guard table (the item's name says which). The SafeSEH table is a
+    /// [`PointerTableShape::SafeSehHandlers`] pointer table.
     GuardTable,
     /// The CLR header.
     ClrHeader,

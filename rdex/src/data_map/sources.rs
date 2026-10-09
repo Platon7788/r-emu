@@ -555,6 +555,11 @@ fn import_claims(
     Ok(())
 }
 
+/// The function map's name for the load config's SafeSEH handler table.
+const SAFE_SEH_TABLE: &str = "__safe_se_handler_table";
+/// The size of one SafeSEH table entry: a 4-byte RVA on every image.
+const SAFE_SEH_ENTRY: u32 = 4;
+
 /// A function-map data symbol the other sources do not already give: the
 /// header structures, the Guard tables, the TLS callback array, the exports.
 fn function_map_claim(
@@ -574,6 +579,24 @@ fn function_map_claim(
             return Ok(());
         }
         DataKind::IatSlot => return Ok(()),
+        // The SafeSEH handler table (x86): an array of handler RVAs the load
+        // config states (`SEHandlerTable`, `SEHandlerCount`), a table of
+        // pointers rather than a header structure.
+        DataKind::GuardTable
+            if symbol.source == NameSource::LoadConfig && symbol.name == SAFE_SEH_TABLE =>
+        {
+            let slots = stated
+                .as_ref()
+                .map_or(0, |r| (r.end - r.start) / SAFE_SEH_ENTRY);
+            (
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::SafeSehHandlers,
+                    slots,
+                },
+                pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+                "SEHandlerTable",
+            )
+        }
         DataKind::GuardTable => (
             ItemKind::Structure(HeaderStructure::GuardTable),
             pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
