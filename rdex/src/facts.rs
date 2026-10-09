@@ -269,7 +269,8 @@
 //!   with the census, names the innermost [`ReportedObject`] whose extent
 //!   `[start, end)` holds it; a [`ReportedObject`] gains `end` and
 //!   `extent`, an [`ObjectExtent`] (its heap block's end, or one past its
-//!   last vptr word).
+//!   last vptr word). [`Census`] is `Send + Sync`, pinned at compile time
+//!   by `rdex/tests/census_send_sync_test.rs`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a

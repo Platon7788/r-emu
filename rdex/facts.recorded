@@ -435,7 +435,7 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + minidump_modules::SetModule
 + minidump_modules::TypedRun
 
-version 20 additive 2026-10-09 (task FACTS20, VectRE request R30: the debug directory of an image or of a mapped module, R30.1; its refusal typed and coded, R30-CODES; Census::object_at and each object's extent)
+version 20 additive 2026-10-09 (task FACTS20, VectRE request R30: the debug directory of an image or of a mapped module, R30.1; its refusal typed and coded, R30-CODES; Census::object_at and each object's extent; Census pinned Send + Sync)
 baseline: 22516bdf70147b664149036092bf545eca5d102b
 # The debug directory: the PDB key and the other entries (R30.1)
 + pe_debug::DebugEntry
