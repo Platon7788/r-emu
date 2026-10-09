@@ -1892,6 +1892,23 @@ pub const MAX_INITIALIZER_BYTES: u32 = 4096;
 /// Enforced by `data_map/globals.rs`.
 pub const MAX_INITIALIZER_FLOW_STEPS: u64 = 1 << 20;
 
+/// The most units of work the data map spends on the classes of the globals
+/// of one image past decoding their code (task K3e, its security review):
+/// 16 Mi. A unit is a store compared with a global (each `atexit`
+/// destructor's stores against each global its initializer constructs), a
+/// proof merged or recorded when several initializers construct one global,
+/// a store, write or array call an initializer's S1 reads, or a relocated
+/// word read for a vptr. The decode itself is
+/// [`MAX_INITIALIZER_FLOW_STEPS`]'s; this bounds the products of what it
+/// found, which a hostile image can make quadratic (many class arrays in one
+/// initializer times many destructor stores). The witness spends under
+/// 10 Ki. Past it nothing further is compared or merged, the globals left
+/// undecided are not claimed, a `PE0259` names the units spent, and the map
+/// is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_DATA_GLOBALS_WORK: u64 = 1 << 24;
+
 /// The most bytes a class-typed global's lower bound grows by the writes
 /// its initializer and its constructor make into it (task K3e): 64 KiB.
 /// The item's end is the end of the run of written bytes from its start,

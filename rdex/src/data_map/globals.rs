@@ -89,8 +89,9 @@ use crate::diagnostics::{
 use crate::evidence::{ProofStep, Tier};
 use crate::function_map::FunctionMap;
 use crate::limits::{
-    MAX_DATA_INITIALIZERS, MAX_DATA_PROOFS_PER_ITEM, MAX_GLOBAL_EXTENT_BYTES,
-    MAX_INITIALIZER_BYTES, MAX_INITIALIZER_FLOW_STEPS, MAX_VECTOR_ITERATOR_CERTIFICATES,
+    MAX_DATA_GLOBALS_WORK, MAX_DATA_INITIALIZERS, MAX_DATA_PROOFS_PER_ITEM,
+    MAX_GLOBAL_EXTENT_BYTES, MAX_INITIALIZER_BYTES, MAX_INITIALIZER_FLOW_STEPS,
+    MAX_VECTOR_ITERATOR_CERTIFICATES,
 };
 use crate::objects::ClassExactness;
 use crate::parsed_image::ParsedImage;
@@ -125,6 +126,8 @@ pub(crate) struct Limits {
     pub(crate) steps: u64,
     pub(crate) bytes: u32,
     pub(crate) iterators: usize,
+    /// [`MAX_DATA_GLOBALS_WORK`].
+    pub(crate) work: u64,
 }
 
 impl Default for Limits {
@@ -134,6 +137,7 @@ impl Default for Limits {
             steps: MAX_INITIALIZER_FLOW_STEPS,
             bytes: MAX_INITIALIZER_BYTES,
             iterators: MAX_VECTOR_ITERATOR_CERTIFICATES,
+            work: MAX_DATA_GLOBALS_WORK,
         }
     }
 }
@@ -159,6 +163,10 @@ pub(super) struct Found {
     /// The steps the decode spent (read by the tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) steps: u64,
+    /// The work steps spent past the decode: comparisons, merges, words
+    /// read (read by the tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) work: u64,
 }
 
 /// What the map knows of one vtable head.
@@ -305,6 +313,10 @@ struct Search<'i, 'a, 'p> {
     heads: HashMap<u64, Head>,
     summaries: HashMap<u64, Summary>,
     steps: Steps,
+    /// Every unit of work past the decode — a store compared, a proof
+    /// merged, a word read — charged to [`MAX_DATA_GLOBALS_WORK`] (the K3e
+    /// security review: a ceiling on the results bounds no work).
+    work: Steps,
     sandbox: Option<Result<Sandbox<'p>, Verdict>>,
     iterators: HashMap<u64, Verdict>,
     iterators_skipped: usize,
@@ -401,6 +413,11 @@ fn find_with(
             spent: 0,
             exhausted: false,
         },
+        work: Steps {
+            left: limits.work,
+            spent: 0,
+            exhausted: false,
+        },
         sandbox: None,
         iterators: HashMap::new(),
         iterators_skipped: 0,
@@ -409,10 +426,11 @@ fn find_with(
         vptr_words: BTreeMap::new(),
         found: Found::default(),
     };
-    search.prepare();
+    search.prepare(checkpoint)?;
     search.run(checkpoint)?;
     let mut found = search.found;
     found.steps = search.steps.spent;
+    found.work = search.work.spent;
     Ok(found)
 }
 
@@ -512,8 +530,24 @@ fn is_or_derives(
 }
 
 impl Search<'_, '_, '_> {
-    /// The atexit callees and the relocated vptr words.
-    fn prepare(&mut self) {
+    /// Charge `n` units of work; `false` once the budget is spent.
+    fn charge(&mut self, n: usize) -> bool {
+        let n = n as u64;
+        if self.work.exhausted || n > self.work.left {
+            // What is left is spent: the work past it is not done.
+            self.work.spent = self.work.spent.saturating_add(self.work.left);
+            self.work.left = 0;
+            self.work.exhausted = true;
+            return false;
+        }
+        self.work.left -= n;
+        self.work.spent = self.work.spent.saturating_add(n);
+        true
+    }
+
+    /// The atexit callees and the relocated vptr words, a unit of work per
+    /// word.
+    fn prepare(&mut self, checkpoint: &Checkpoint<'_>) -> Result<(), Cancelled> {
         for wrapper in &self.inputs.tables.wrappers {
             if wrapper.role == CrtWrapperRole::Atexit
                 && let Some(va) = self.base.checked_add(u64::from(wrapper.function))
@@ -533,7 +567,14 @@ impl Search<'_, '_, '_> {
                 self.atexit_slots.insert(va, name.clone());
             }
         }
+        let mut stride = checkpoint.stride(crate::cancel::PER_ITEM);
         for word in self.inputs.words {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            if !self.charge(1) {
+                break;
+            }
             if let PointerTarget::Data(rva) = word.target
                 && let (Some(at), Some(value)) = (
                     self.base.checked_add(u64::from(word.start)),
@@ -544,6 +585,7 @@ impl Search<'_, '_, '_> {
                 self.vptr_words.insert(at, value);
             }
         }
+        Ok(())
     }
 
     fn va(&self, rva: u32) -> Option<u64> {
@@ -612,13 +654,13 @@ impl Search<'_, '_, '_> {
         let mut read = 0usize;
         for initializer in initializers {
             checkpoint.check()?;
-            if read >= self.limits.initializers || self.steps.exhausted {
+            if read >= self.limits.initializers || self.steps.exhausted || self.work.exhausted {
                 break;
             }
             read += 1;
             constructed.extend(self.initializer(initializer, checkpoint)?);
         }
-        if met > read && !self.steps.exhausted {
+        if met > read && !self.steps.exhausted && !self.work.exhausted {
             self.ceiling(
                 "MAX_DATA_INITIALIZERS",
                 self.limits.initializers as u64,
@@ -649,7 +691,18 @@ impl Search<'_, '_, '_> {
                 "the vector constructor candidates past it are not run",
             );
         }
-        self.settle(constructed, checkpoint)
+        self.settle(constructed, checkpoint)?;
+        if self.work.exhausted {
+            self.ceiling(
+                "MAX_DATA_GLOBALS_WORK",
+                self.limits.work,
+                self.work.spent,
+                &format!(
+                    "the stores, proofs and words past it are not compared or merged, and the globals they would have decided are not claimed ({read} of {met} initializers read)"
+                ),
+            );
+        }
+        Ok(())
     }
 
     fn ceiling(&mut self, limit: &'static str, cap: u64, reached: u64, what: &str) {
@@ -1094,6 +1147,7 @@ impl Search<'_, '_, '_> {
         };
         // The `atexit` registrations, and the destructors' stores (S4).
         let mut destructors: Vec<(u64, Vec<HeadStore>)> = Vec::new();
+        let first_registration = self.found.atexit.len();
         for (site, function, via, wrapper) in &events.atexit {
             // A function entry by the function map's evidence, or by the
             // CRT's contract: what `atexit` registers, the CRT calls, so a
@@ -1151,9 +1205,18 @@ impl Search<'_, '_, '_> {
         // S4: each destructor's stores into a global of this initializer.
         let mut kept = Vec::new();
         for mut global in out {
+            checkpoint.check()?;
             let mut consistent = true;
             let mut destroys = None;
+            let mut charged = true;
             for (function, stores) in &destructors {
+                // Each store compared is a unit of work: an initializer's
+                // globals times its destructors' stores is what a hostile
+                // image can drive.
+                if !self.charge(stores.len().saturating_add(1)) {
+                    charged = false;
+                    break;
+                }
                 for store in stores {
                     if store.address < global.start || store.address >= global.end {
                         continue;
@@ -1219,18 +1282,25 @@ impl Search<'_, '_, '_> {
                 );
                 self.contested(global.start, &why);
             }
+            if !charged {
+                // Not compared with its destructors: not claimed.
+                break;
+            }
             if !consistent {
                 continue;
             }
             if let Some(function) = destroys.and_then(|f| self.rva(f)) {
                 let global_rva = self.rva(global.start);
-                for registration in self.found.atexit.iter_mut().filter(|r| {
-                    r.function == function
-                        && r.source
-                            == AtexitSource::Static {
-                                initializer: init_rva,
-                            }
-                }) {
+                for registration in self.found.atexit[first_registration..]
+                    .iter_mut()
+                    .filter(|r| {
+                        r.function == function
+                            && r.source
+                                == AtexitSource::Static {
+                                    initializer: init_rva,
+                                }
+                    })
+                {
                     registration.destroys = global_rva;
                 }
             }
@@ -1242,6 +1312,15 @@ impl Search<'_, '_, '_> {
     /// S1: the final vptr stores, the constructor summaries, the arrays.
     fn s1(&mut self, initializer: u64, events: &Events) -> Vec<Constructed> {
         let mut out = Vec::new();
+        if !self.charge(
+            events
+                .stores
+                .len()
+                .saturating_add(events.arrays.len())
+                .saturating_add(events.writes.len()),
+        ) {
+            return out;
+        }
         // Every open concerns this initializer's one global: nothing is
         // claimed past one.
         let opened = !events.opens.is_empty();
@@ -1452,15 +1531,17 @@ impl Search<'_, '_, '_> {
         // The iterator's arrays.
         for array in &events.arrays {
             let summary = self.summary(array.ctor);
-            let why = if let Some(why) = &summary.open {
-                Some(why.clone())
-            } else if let Some(at) = self.deeper(&summary) {
-                Some(format!(
-                    "the element constructor at {:#x} hands this on at {at:#x} after its last vptr store: a chain deeper than one hop",
-                    array.ctor
-                ))
-            } else {
-                None
+            if !self.charge(summary.heads.len().saturating_add(1)) {
+                break;
+            }
+            let why = match &summary.open {
+                Some(why) => Some(why.clone()),
+                None => self.deeper(&summary).map(|at| {
+                    format!(
+                        "the element constructor at {:#x} hands this on at {at:#x} after its last vptr store: a chain deeper than one hop",
+                        array.ctor
+                    )
+                }),
             };
             if let Some(why) = why {
                 self.open(initializer, Some(array.array), &why);
@@ -1563,6 +1644,14 @@ impl Search<'_, '_, '_> {
     ) -> Vec<Constructed> {
         let mut out: Vec<Constructed> = Vec::new();
         for (function, stores) in destructors {
+            if !self.charge(
+                stores
+                    .len()
+                    .saturating_add(events.writes.len())
+                    .saturating_add(1),
+            ) {
+                return Vec::new();
+            }
             for store in stores {
                 let Some(word_head) = self.vptr_words.get(&store.address).copied() else {
                     continue;
@@ -1704,6 +1793,15 @@ impl Search<'_, '_, '_> {
         for (start, all) in by_start {
             if stride.tick() {
                 return Err(Cancelled);
+            }
+            // Merging and recording each construction is work: a proof
+            // compared and cloned per construction of the global.
+            let cost = all
+                .iter()
+                .map(|c| c.proofs.len().saturating_mul(2).saturating_add(1))
+                .fold(0usize, usize::saturating_add);
+            if !self.charge(cost) {
+                break;
             }
             let first = all[0].clone();
             let agree = all
@@ -1848,6 +1946,9 @@ impl Search<'_, '_, '_> {
         };
         let mut by_start: BTreeMap<u32, (ClassRef, Vec<u64>, u32)> = BTreeMap::new();
         let mut conflicted: BTreeSet<u32> = BTreeSet::new();
+        if !self.charge(self.vptr_words.len()) {
+            return Ok(());
+        }
         let mut stride = checkpoint.stride(crate::cancel::PER_ITEM);
         for (&word, &head) in &self.vptr_words {
             if stride.tick() {

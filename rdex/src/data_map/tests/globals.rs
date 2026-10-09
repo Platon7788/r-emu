@@ -187,7 +187,7 @@ fn image_file(asm: Asm) -> Vec<u8> {
         &[
             (".text", 0x1000, CODE, asm.code),
             (".rdata", 0x2_0000, RDATA, rdata),
-            (".data", 0x3_0000, DATA, vec![0u8; 0x200]),
+            (".data", 0x3_0000, DATA, vec![0u8; 0x4000]),
             (".pdata", PDATA, RDATA, pdata),
         ],
         &[(3, PDATA, size)],
@@ -755,4 +755,87 @@ fn hostile_an_image_near_the_top_of_the_address_space_does_not_overflow() {
         "{:?}",
         found.diagnostics
     );
+}
+
+/// The K3e security review: the work past the decode is charged too. One
+/// initializer constructs 200 class arrays through the certified iterator
+/// and registers a destructor that stores 200 vptrs: comparing every store
+/// with every global is 200 x 200 units, which no ceiling on the results
+/// bounds. Under a small `MAX_DATA_GLOBALS_WORK` the comparing stops at the
+/// budget with a `PE0259` naming the units spent, the globals left
+/// undecided are not claimed, and the map is partial.
+#[test]
+fn hostile_globals_times_destructor_stores_is_charged_to_the_work_budget() {
+    let arrays = 200u32;
+    let build = || {
+        let mut asm = Asm::new();
+        let mut f = F::at(0x8000);
+        for i in 0..arrays {
+            f = f
+                .lea(1, false, G + 0x30 * i)
+                .edx(0x10)
+                .r8d(3)
+                .lea(1, true, 0x6000)
+                .call(0x6100);
+        }
+        f.lea(1, false, 0x7000).jmp(WRAP).put(&mut asm);
+        F::at(0x6000)
+            .lea(0, false, VT_BASE)
+            .store_this(0)
+            .ret()
+            .put(&mut asm);
+        asm.at(0x6100, &iterator());
+        let mut d = F::at(0x7000);
+        for _ in 0..arrays {
+            d = d.lea(0, false, VT_BASE).store_rax(G);
+        }
+        d.ret().put(&mut asm);
+        F::at(WRAP).ret().put(&mut asm);
+        image(asm)
+    };
+    let limits = Limits {
+        bytes: 0x4000,
+        ..Limits::default()
+    };
+    // Unbounded but for the default budget: every array compared with
+    // every destructor store.
+    let found = search(&build(), &tables(&[0x8000]), &[], limits);
+    assert_eq!(
+        found.claims.len(),
+        arrays as usize,
+        "{:?}",
+        found.diagnostics
+    );
+    assert!(
+        found.work >= u64::from(arrays * arrays),
+        "{} units",
+        found.work
+    );
+    // A budget a tenth of that stops the comparing there.
+    let budget = u64::from(arrays * arrays) / 10;
+    let found = search(
+        &build(),
+        &tables(&[0x8000]),
+        &[],
+        Limits {
+            work: budget,
+            ..limits
+        },
+    );
+    assert!(found.work <= budget, "{} units past {budget}", found.work);
+    assert!(found.claims.len() < arrays as usize);
+    let ceiling = codes_of(&found, DATA_MAP_CEILING);
+    assert!(
+        ceiling
+            .iter()
+            .any(|m| m.contains("MAX_DATA_GLOBALS_WORK") && m.contains(&format!("({budget})"))),
+        "{ceiling:?}"
+    );
+    assert!(found.partial.iter().any(|p| matches!(
+        p,
+        PartialReason::Ceiling {
+            limit: "MAX_DATA_GLOBALS_WORK",
+            ..
+        }
+    )));
 }
