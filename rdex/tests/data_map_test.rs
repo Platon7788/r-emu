@@ -189,6 +189,49 @@ fn every_witness_md_crt_table_is_proven_by_three_sources() {
     }
 }
 
+/// Task K3d: on every pinned witness binary (all `/MD`), the emulation
+/// certificates run and fail nothing (no degraded `PE0250`, no partial
+/// map), and turning them off changes no CRT table the import calls found:
+/// what they add is the `__dyn_tls_init` and `atexit` wrappers alone.
+#[test]
+fn every_witness_md_map_with_certificates_keeps_the_tables_it_has_without_them() {
+    use rdex::data_map::{CrtTableKind, DataMapStatus};
+    use rdex::diagnostics::Severity;
+    for bin in witness_bins() {
+        let path = bin.display().to_string();
+        let bytes = std::fs::read(&bin).expect("readable");
+        let image = PeImage::load(&bytes).expect("a PE");
+        let parsed = ParsedImage::new(&image);
+        let on = data_map(&parsed, &DataMapInputs::new(), &DataMapOptions::new())
+            .expect("no cancel");
+        let off = data_map(
+            &parsed,
+            &DataMapInputs::new(),
+            &DataMapOptions::new().emulation_certificates(false),
+        )
+        .expect("no cancel");
+        assert!(
+            on.diagnostics()
+                .by_code("PE0250")
+                .iter()
+                .all(|f| f.severity == Severity::Note),
+            "{path}: {}",
+            on.diagnostics()
+        );
+        assert_eq!(on.status(), &DataMapStatus::Complete, "{path}");
+        assert!(off.crt_tables().wrappers.is_empty(), "{path}");
+        let tables = |map: &rdex::data_map::DataMap| {
+            map.crt_tables()
+                .found
+                .iter()
+                .filter(|t| t.kind != CrtTableKind::TlsDynamicInit)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tables(&on), tables(&off), "{path}");
+    }
+}
+
 #[test]
 fn the_memory_door_maps_the_image_the_file_door_maps() {
     let bin = witness_bins()

@@ -4,7 +4,7 @@
 //! off, and the budget.
 
 use super::*;
-use crate::diagnostics::{CRT_WRAPPER_UNCERTIFIED, Severity};
+use crate::diagnostics::{CRT_TABLE_BOUNDS_DISAGREE, CRT_WRAPPER_UNCERTIFIED, Severity};
 use crate::limits::MAX_CERTIFICATE_STEPS;
 
 /// `.rdata` offsets: the `__xc` table's brackets and its one slot.
@@ -134,11 +134,25 @@ fn with_pogo(rdata: &mut Vec<u8>, groups: &[(u32, u32, &str)]) -> (usize, u32, u
 /// lea rdx, [__xc_z]; call WALKER`; `walker` at [`WALKER`]; the `__xc`
 /// table holding [`ENTRY`]; and, when `groups` is given, its POGO record.
 fn static_image(walker: &[u8], groups: Option<&[(u32, u32, &str)]>) -> PeImage {
+    static_image_calling(walker, groups, (XC_A, XC_Z))
+}
+
+/// Another null-bracketed table of one function pointer, no `.CRT$` group.
+const OTHER_A: u32 = 0x2140;
+const OTHER_Z: u32 = 0x2150;
+
+/// [`static_image`] whose call passes `(first, last)`; the image also
+/// holds the table [`OTHER_A`]..[`OTHER_Z`].
+fn static_image_calling(
+    walker: &[u8],
+    groups: Option<&[(u32, u32, &str)]>,
+    (first, last): (u32, u32),
+) -> PeImage {
     let mut code = vec![0xC3u8; 0x200];
     let mut call = vec![0x48, 0x8D, 0x0D];
-    call.extend_from_slice(&rel(XC_A, CALLS + 7));
+    call.extend_from_slice(&rel(first, CALLS + 7));
     call.extend_from_slice(&[0x48, 0x8D, 0x15]);
-    call.extend_from_slice(&rel(XC_Z, CALLS + 14));
+    call.extend_from_slice(&rel(last, CALLS + 14));
     call.push(0xE8);
     call.extend_from_slice(&rel(WALKER, CALLS + 19));
     put(&mut code, (CALLS - 0x1000) as usize, &call);
@@ -146,6 +160,8 @@ fn static_image(walker: &[u8], groups: Option<&[(u32, u32, &str)]>) -> PeImage {
     let mut rdata = Vec::new();
     put(&mut rdata, 0x108, &(BASE + u64::from(ENTRY)).to_le_bytes());
     put(&mut rdata, 0x110, &[0; 8]);
+    put(&mut rdata, 0x148, &(BASE + u64::from(ENTRY)).to_le_bytes());
+    put(&mut rdata, 0x150, &[0; 8]);
     let mut directories = Vec::new();
     if let Some(groups) = groups {
         directories.push(with_pogo(&mut rdata, groups));
@@ -257,6 +273,25 @@ fn a_local_initterm_e_is_told_apart_by_its_stop_on_a_non_zero_return() {
     assert_eq!(rules(xi), vec!["crt.emulation-certificate", "crt.bracket"]);
     assert_eq!(map.crt_tables().wrappers[0].role, CrtWrapperRole::InittermE);
     assert!(table(&map, CrtTableKind::CxxInit).is_none());
+}
+
+#[test]
+fn a_certified_walker_of_a_table_no_crt_group_names_is_unclassified_not_xc() {
+    // The image's own walker of its own callback table behaves as
+    // `_initterm`: with a POGO record that names `__xc` elsewhere, its
+    // table takes no kind, and `__xc` is not disputed.
+    let image = static_image_calling(INITTERM, Some(XC), (OTHER_A, OTHER_Z));
+    let map = map_with(&image, true);
+    let xc = table(&map, CrtTableKind::CxxInit).expect("__xc from POGO");
+    assert_eq!(xc.tier, Tier::Inferred);
+    let other = table(&map, CrtTableKind::Unclassified).expect("the walked table");
+    assert_eq!((other.start, other.end), (OTHER_A, OTHER_Z));
+    assert_eq!(rules(other), vec!["crt.emulation-certificate", "crt.bracket"]);
+    assert!(
+        map.diagnostics().by_code(CRT_TABLE_BOUNDS_DISAGREE).is_empty(),
+        "{}",
+        map.diagnostics()
+    );
 }
 
 #[test]

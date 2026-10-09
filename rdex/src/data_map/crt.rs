@@ -233,9 +233,16 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
         };
         Some((group('A')?, group('Z')?))
     };
+    //
+    // A certified local function is the CRT's by its behaviour alone, and
+    // an image's own walker of its own callback table behaves the same: on
+    // an image with a POGO record, a certified call whose bounds no `.CRT$`
+    // group names is unclassified, so it can neither take a kind's name nor
+    // make the linker's bounds for that kind look disputed (task K3d).
+    let guessable = |call: &Call| call.certified.is_none() || !inputs.pogo;
     let distinct_initterm: BTreeSet<(u32, u32)> = calls
         .iter()
-        .filter(|c| c.import == "_initterm")
+        .filter(|c| c.import == "_initterm" && guessable(c))
         .map(|c| (c.first, c.last))
         .filter(|b| !KINDS.iter().any(|(_, l)| pogo_bounds(*l) == Some(*b)))
         .collect();
@@ -247,6 +254,7 @@ pub(super) fn find(inputs: &Inputs<'_>, checkpoint: &Checkpoint<'_>) -> Result<F
             .find(|(_, l)| pogo_bounds(*l) == Some(bounds))
             .map(|(k, _)| *k)
             .unwrap_or(match call.import {
+                _ if !guessable(call) => CrtTableKind::Unclassified,
                 "_initterm_e" => CrtTableKind::CInit,
                 _ if distinct_initterm.len() == 1 => CrtTableKind::CxxInit,
                 _ => CrtTableKind::Unclassified,
