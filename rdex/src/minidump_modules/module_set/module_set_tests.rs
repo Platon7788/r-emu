@@ -2215,7 +2215,7 @@ fn extent_witnesses_read_the_allocation_where_trusted_and_the_typed_run_elsewher
         run(0x3000_0000, 0x1000, None, false),
     ];
     let allocations = vec![(a, 0x83000), (a + 0x10_0000, 0x1000), (b, 0x83000)];
-    let seconds = ExtentWitnesses::new(Some(&witness), allocations, &runs);
+    let seconds = ExtentWitnesses::new(Some(&witness), allocations, &runs, Vec::new());
     assert!(seconds.trusts(a) && !seconds.trusts(b));
     assert_eq!(seconds.allocation(a), Some(0x83000));
     assert_eq!(
@@ -2248,7 +2248,7 @@ fn extent_witnesses_read_the_allocation_where_trusted_and_the_typed_run_elsewher
         None,
         "a run no source holds is not typed here"
     );
-    let none = ExtentWitnesses::new(None, Vec::new(), &runs);
+    let none = ExtentWitnesses::new(None, Vec::new(), &runs, Vec::new());
     assert!(!none.trusts(a));
     assert_eq!(none.allocation(a), None);
 }

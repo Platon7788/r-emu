@@ -1915,7 +1915,12 @@ impl MinidumpLoader<'_> {
         // witness agrees) and not on a 64 KiB boundary, where a mapping of its own
         // may begin. Inside a claim nothing proves, it is undecided (`PE0230`),
         // never silent.
-        let seconds = module_set::ExtentWitnesses::new(Some(&witness), allocations, &runs);
+        let starts: Vec<u64> = granule_headers
+            .iter()
+            .copied()
+            .chain(known.keys().copied())
+            .collect();
+        let seconds = module_set::ExtentWitnesses::new(Some(&witness), allocations, &runs, starts);
         let listed_modules: Vec<module_set::SetModule> = listed
             .iter()
             .map(|&(base, size, _)| module_set::SetModule {
@@ -3448,6 +3453,56 @@ mod tests {
             [(0x10_0000, 0x2_3000)]
         );
         assert!(diagnostics.is_empty(), "{diagnostics}");
+    }
+
+    /// A claim is never confirmed across another image's start: a captured PE
+    /// header on a 64 KiB granule, or a known base, strictly inside the
+    /// claimed range is foreign to it wherever the typed run ends — here the
+    /// run ends 0x4000 short of that header, inside the one-granule allowance
+    /// `confirms` gives a 64 KiB-aligned image's last section.
+    #[test]
+    fn a_typed_run_short_of_a_foreign_header_does_not_confirm_the_claim() {
+        let base = 0x1000_0000u64;
+        let claimed = 0x5_b000u64;
+        let foreign = base + 0x5_0000;
+        let run = module_set::ImageRun {
+            base,
+            extent: 0x4_c000,
+            header: Some(claimed),
+            known: true,
+            foreign: None,
+        };
+        // Without the start, the allowance confirms the claim.
+        let blind = module_set::ExtentWitnesses::new(None, Vec::new(), &[run], Vec::new());
+        assert!(blind.extent(base, claimed, Some(claimed)).is_proven());
+        // Its own base and the claim's end are not inside it.
+        let edges =
+            module_set::ExtentWitnesses::new(None, Vec::new(), &[run], vec![base, base + claimed]);
+        assert!(edges.extent(base, claimed, Some(claimed)).is_proven());
+        let seen = module_set::ExtentWitnesses::new(
+            None,
+            Vec::new(),
+            &[run],
+            vec![base + claimed, foreign, base],
+        );
+        let extent = seen.extent(base, claimed, Some(claimed));
+        assert_eq!(extent.typed.and_then(|typed| typed.foreign), Some(foreign));
+        assert!(
+            !extent.is_proven() && extent.is_contradicted(),
+            "{extent:?}"
+        );
+        // A foreign row the run already met, earlier, is kept.
+        let met = module_set::ImageRun {
+            foreign: Some(base + 0x2_0000),
+            ..run
+        };
+        let both = module_set::ExtentWitnesses::new(None, Vec::new(), &[met], vec![foreign]);
+        assert_eq!(
+            both.extent(base, claimed, Some(claimed))
+                .typed
+                .and_then(|typed| typed.foreign),
+            Some(base + 0x2_0000)
+        );
     }
 
     /// I3: the allocation that counts is the candidate's own, by

@@ -916,20 +916,27 @@ impl MinidumpLoader<'_> {
             .iter()
             .map(|module| (module.base, module.extent.header))
             .collect();
-        let runs = match &memory_info {
+        let (runs, granule_headers) = match &memory_info {
             Some(rows) => {
                 let granule_headers = granule_headers(&memory, checkpoint)?;
-                image_runs(
+                let runs = image_runs(
                     rows,
                     &known,
                     |base| size_of_image_at(&memory, base),
                     &granule_headers,
                     |row| trusts_row(row),
-                )
+                );
+                (runs, granule_headers)
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
-        let seconds = ExtentWitnesses::new(witness.as_ref(), image_allocations_found, &runs);
+        let starts: Vec<u64> = granule_headers
+            .iter()
+            .copied()
+            .chain(known.keys().copied())
+            .collect();
+        let seconds =
+            ExtentWitnesses::new(witness.as_ref(), image_allocations_found, &runs, starts);
         for module in &mut set.modules {
             module.extent =
                 seconds.extent(module.base, module.extent.claimed, module.extent.header);
@@ -1576,14 +1583,22 @@ pub(super) struct ExtentWitnesses<'w> {
     allocations: Vec<(u64, u64)>,
     /// The typed run of each image a source already holds (`run.known`).
     typed_at: std::collections::HashMap<u64, TypedRun>,
+    /// Every address another image starts at, sorted: a captured PE header on
+    /// a 64 KiB granule, and every base a source holds.
+    starts: Vec<u64>,
 }
 
 impl<'w> ExtentWitnesses<'w> {
+    /// `starts` are the addresses an image starts at (captured PE headers on
+    /// a 64 KiB granule and the bases a source holds), in any order.
     pub(super) fn new(
         witness: Option<&'w AllocationWitness>,
         allocations: Vec<(u64, u64)>,
         runs: &[ImageRun],
+        mut starts: Vec<u64>,
     ) -> Self {
+        starts.sort_unstable();
+        starts.dedup();
         ExtentWitnesses {
             witness,
             allocations,
@@ -1592,7 +1607,19 @@ impl<'w> ExtentWitnesses<'w> {
                 .filter(|run| run.known)
                 .map(|run| (run.base, run.typed()))
                 .collect(),
+            starts,
         }
+    }
+
+    /// The first address another image starts at strictly inside
+    /// `(base, base + claimed)`.
+    fn start_inside(&self, base: u64, claimed: u64) -> Option<u64> {
+        let end = u128::from(base) + u128::from(claimed);
+        let at = self.starts.partition_point(|&start| start <= base);
+        self.starts
+            .get(at)
+            .copied()
+            .filter(|&start| u128::from(start) < end)
     }
 
     /// `AllocationBase` is evidence for the image at `base` (false with no
@@ -1623,10 +1650,20 @@ impl<'w> ExtentWitnesses<'w> {
             claimed,
             header,
             allocation: self.allocation(base),
+            // The standing rule: a PE header on a 64 KiB granule, or a known
+            // base, is never absorbed by another image's extent. One strictly
+            // inside the claim is foreign to it wherever the typed run ends
+            // (a row clipped by `PE0234` can end it short of that header,
+            // inside the one-granule allowance of `TypedRun::confirms`).
             typed: if self.trusts(base) {
                 None
             } else {
-                self.typed_at.get(&base).copied()
+                self.typed_at.get(&base).copied().map(|mut typed| {
+                    if let Some(start) = self.start_inside(base, claimed) {
+                        typed.foreign = Some(typed.foreign.map_or(start, |at| at.min(start)));
+                    }
+                    typed
+                })
             },
         }
     }
