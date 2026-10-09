@@ -45,6 +45,40 @@ The gate does not run either command. It runs these instead:
 - `rdex/tests/heap_host_oracle.rs`, which builds and parks the object
   witness.
 
+### The globals witness (task K3g)
+
+`cargo xtask dump-corpus --globals` (or `--only globals-<config>`) dumps
+the global-objects witness of task K3a, `rdex/tests/class_witness/src/
+globals.cpp`, for the data map's dump door:
+
+- the sixteen executables `cargo xtask class-witness` builds, taken from
+  `target/class-witness/<config>/` only when their SHA-256 is the one the
+  class witness's `manifest.tsv` records, so its committed
+  `truth/<config>.tsv` is their truth (copied beside the dumps);
+- two DLL legs, the same source with `/LD` (x64 and x86, `/GR /O2 /MD`),
+  loaded by `globals_host.c`; their truth is extracted from their own PDB
+  (`examples/class_eval.rs --extract`).
+
+`dump_at.c` starts each one under the debugging API and writes the dump
+when it reaches `main` (the DLL host's `host_loaded`): every dynamic
+initializer has run and no `atexit` function has. Each leg is dumped with
+`MiniDumpWithFullMemory` and with `MiniDumpNormal`, 36 cells of the spec.
+
+`corpus-check` reads each with `examples/globals_dump_eval.rs` (the
+object census, then `data_map_of_dump_module` with it) and fails on:
+- a class claim of the map that is wrong, at any tier, on any dump;
+- an item the census contests, or a `PE0252`: at `main` no global is
+  destroyed;
+- on a full-memory dump, a class claim that is not `Observed`, or a `/GR`
+  leg with no class claim;
+- an executable built `/MD` without its `PE0255` (its table lives in the
+  CRT DLL; a `/MT` one calls no CRT import, and no table is located);
+- a DLL leg's full dump whose onexit table does not decode to exactly the
+  truth's registrations, or with a `PE0254`.
+
+Under `--inject`, one right `Observed` claim is turned wrong in the
+parsed counts (`flip-global-class`), and the rule must report it.
+
 ### `corpus-check`'s exit
 
 `corpus-check` fails in these cases:
