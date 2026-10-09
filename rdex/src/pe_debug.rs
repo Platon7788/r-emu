@@ -41,10 +41,13 @@
 //! `file_offset` beside it, which is where it is. Each refusal names the
 //! number and the entry.
 
-use anyhow::{Context, Result, bail};
+use core::fmt;
+
+use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::diagnostics::{self, Refusal, Severity};
 use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 
 /// `sizeof(IMAGE_DEBUG_DIRECTORY)`.
@@ -142,14 +145,280 @@ pub struct DebugEntry {
     pub payload: DebugPayload,
 }
 
+/// Which bytes of a debug directory a [`PeDebugError`] is about.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugRange {
+    /// The directory: the array of 28-byte entries the data directory names.
+    Directory,
+    /// One entry's 28 bytes.
+    Entry {
+        /// The entry's index in the directory.
+        index: u32,
+    },
+    /// The payload one entry's `AddressOfRawData` and `SizeOfData` name.
+    Payload {
+        /// The entry's index in the directory.
+        index: u32,
+        /// The entry's `Type`.
+        kind: u32,
+    },
+}
+
+impl fmt::Display for DebugRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DebugRange::Directory => f.write_str("the debug directory"),
+            DebugRange::Entry { index } => write!(f, "debug directory entry {index}"),
+            DebugRange::Payload { index, kind } => write!(
+                f,
+                "the payload of debug directory entry {index} (type {kind})"
+            ),
+        }
+    }
+}
+
+/// Why a debug directory was refused — one variant per refusal the two
+/// readers make, each with its own diagnostics code ([`PeDebugError::code`],
+/// `PE0236`..`PE0243`; task FACTS20, VectRE request R30). The readers are
+/// all-or-nothing: a refusal is the whole answer, never a shorter list.
+///
+/// `Display` is the sentence the `anyhow` door printed before, substring for
+/// substring (the conversion route of [`crate::diagnostics`]): the `anyhow`
+/// doors are now `typed(..).map_err(anyhow::Error::from)`, and
+/// `error.downcast_ref::<PeDebugError>()` gives the type back.
+///
+/// `image` is how the reader names what it read: `this image` for a
+/// [`PeImage`], `the module mapped at 0x…` for guest memory.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeDebugError {
+    /// `PE0236`: the headers of a module in guest memory could not be read as
+    /// a PE's, or its debug directory slot could not be read —
+    /// [`mapped_headers`]'s sentence.
+    Headers {
+        /// The module's base.
+        base: u64,
+        /// The sentence.
+        reason: String,
+    },
+    /// `PE0237`: the directory's size is not a whole number of 28-byte
+    /// entries.
+    NotWholeEntries {
+        /// Which image.
+        image: String,
+        /// The directory's RVA.
+        rva: u32,
+        /// Its declared size.
+        size: u32,
+    },
+    /// `PE0238`: the directory declares more entries than
+    /// [`MAX_DEBUG_ENTRIES`].
+    TooManyEntries {
+        /// Which image.
+        image: String,
+        /// The directory's RVA.
+        rva: u32,
+        /// The entries it declares.
+        count: u32,
+        /// [`MAX_DEBUG_ENTRIES`].
+        cap: usize,
+    },
+    /// `PE0239`: `rva + size` of the directory or of a payload overflows a
+    /// 32-bit RVA.
+    OverflowsRva {
+        /// Which image.
+        image: String,
+        /// The directory or the payload.
+        range: DebugRange,
+        /// Its RVA.
+        rva: u32,
+        /// Its size.
+        size: u32,
+    },
+    /// `PE0240`: the directory or a payload ends past `SizeOfImage`.
+    OutsideImage {
+        /// Which image.
+        image: String,
+        /// The directory or the payload.
+        range: DebugRange,
+        /// Its RVA.
+        rva: u32,
+        /// Its size.
+        size: u32,
+        /// `SizeOfImage`.
+        size_of_image: u32,
+    },
+    /// `PE0241`: a payload larger than [`MAX_DEBUG_PAYLOAD_SIZE`], refused
+    /// before anything is allocated for it.
+    PayloadAboveCeiling {
+        /// Which image.
+        image: String,
+        /// The entry's index.
+        index: u32,
+        /// The entry's `Type`.
+        kind: u32,
+        /// The payload's RVA.
+        rva: u32,
+        /// The payload's declared size.
+        size: u32,
+        /// [`MAX_DEBUG_PAYLOAD_SIZE`].
+        cap: u32,
+    },
+    /// `PE0242`: `base + rva` overflows a 64-bit address — a module mapped
+    /// so close to the top of the address space that the range is above it.
+    RvaAboveBase {
+        /// Which image.
+        image: String,
+        /// The entry or the payload being read.
+        range: DebugRange,
+        /// The module's base.
+        base: u64,
+        /// The RVA.
+        rva: u32,
+    },
+    /// `PE0243`: the bytes could not be read — pages a dump did not capture.
+    Unreadable {
+        /// Which image.
+        image: String,
+        /// The entry or the payload being read.
+        range: DebugRange,
+        /// Its RVA.
+        rva: u32,
+        /// The bytes asked for.
+        size: u32,
+        /// The memory's own sentence.
+        reason: String,
+    },
+}
+
+impl PeDebugError {
+    /// The diagnostics code, one per variant: `PE0236`..`PE0243`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            PeDebugError::Headers { .. } => diagnostics::DEBUG_DIRECTORY_HEADERS_UNREADABLE,
+            PeDebugError::NotWholeEntries { .. } => diagnostics::DEBUG_DIRECTORY_NOT_WHOLE_ENTRIES,
+            PeDebugError::TooManyEntries { .. } => diagnostics::DEBUG_DIRECTORY_TOO_MANY_ENTRIES,
+            PeDebugError::OverflowsRva { .. } => diagnostics::DEBUG_RANGE_OVERFLOWS_RVA,
+            PeDebugError::OutsideImage { .. } => diagnostics::DEBUG_RANGE_PAST_IMAGE,
+            PeDebugError::PayloadAboveCeiling { .. } => diagnostics::DEBUG_PAYLOAD_ABOVE_CEILING,
+            PeDebugError::RvaAboveBase { .. } => diagnostics::DEBUG_RVA_ABOVE_BASE,
+            PeDebugError::Unreadable { .. } => diagnostics::DEBUG_DIRECTORY_UNREADABLE,
+        }
+    }
+
+    /// The refusal as a [`Refusal`]: `Refused`, subject `debug directory`,
+    /// this sentence and [`code`](Self::code).
+    pub fn to_refusal(&self) -> Refusal {
+        Refusal::new(
+            Severity::Refused,
+            "debug directory",
+            self.to_string(),
+            self.code(),
+        )
+    }
+}
+
+impl fmt::Display for PeDebugError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeDebugError::Headers { reason, .. } => f.write_str(reason),
+            PeDebugError::NotWholeEntries { image, rva, size } => write!(
+                f,
+                "the debug directory of {image} at RVA {rva:#x} declares size {size:#x}, which is not a multiple of the 28-byte IMAGE_DEBUG_DIRECTORY"
+            ),
+            PeDebugError::TooManyEntries {
+                image,
+                rva,
+                count,
+                cap,
+            } => write!(
+                f,
+                "the debug directory of {image} at RVA {rva:#x} declares {count} entries, above the {cap} this reader will read (pe_debug::MAX_DEBUG_ENTRIES)"
+            ),
+            PeDebugError::OverflowsRva {
+                image,
+                range,
+                rva,
+                size,
+            } => write!(
+                f,
+                "{range} of {image} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
+            ),
+            PeDebugError::OutsideImage {
+                image,
+                range,
+                rva,
+                size,
+                size_of_image,
+            } => write!(
+                f,
+                "{range} of {image} declares RVA {rva:#x} and size {size:#x}, ending at RVA {:#x} past the image's SizeOfImage {size_of_image:#x}",
+                u64::from(*rva) + u64::from(*size)
+            ),
+            PeDebugError::PayloadAboveCeiling {
+                image,
+                index,
+                kind,
+                rva,
+                size,
+                cap,
+            } => write!(
+                f,
+                "debug directory entry {index} of {image} (type {kind}) declares a payload of {size:#x} bytes at RVA {rva:#x}, above the {cap:#x} this reader will allocate for (pe_debug::MAX_DEBUG_PAYLOAD_SIZE)"
+            ),
+            PeDebugError::RvaAboveBase {
+                image,
+                range,
+                base,
+                rva,
+            } => write!(
+                f,
+                "reading {range} of {image}: RVA {rva:#x} does not fit above the base {base:#x}"
+            ),
+            PeDebugError::Unreadable {
+                image,
+                range,
+                rva,
+                size,
+                reason,
+            } => write!(
+                f,
+                "reading {range} of {image}: {size} bytes at RVA {rva:#x}: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeDebugError {}
+
+/// Why one read of the walk failed; [`read_directory`] names the range.
+enum ReadFault {
+    /// `base + rva` overflows.
+    AboveBase { base: u64 },
+    /// The bytes are not there; the sentence says why.
+    Missing(String),
+}
+
+/// One read of the walk: `read(rva, buffer)`.
+type ReadAt<'a> = dyn Fn(u32, &mut [u8]) -> std::result::Result<(), ReadFault> + 'a;
+
 /// The debug directory of `image`, every entry with its payload decoded.
 ///
 /// An image with no debug directory is an empty `Vec`. A directory that is
 /// present but not a whole number of entries, declares more than
 /// [`MAX_DEBUG_ENTRIES`], runs past the image, or names a payload larger
 /// than [`MAX_DEBUG_PAYLOAD_SIZE`] or outside the image, is an error naming
-/// the entry and the number — never a shorter list.
+/// the entry and the number — never a shorter list. The error downcasts to
+/// [`PeDebugError`]; [`read_pe_debug_directory_typed`] answers it typed.
 pub fn read_pe_debug_directory(image: &PeImage) -> Result<Vec<DebugEntry>> {
+    read_pe_debug_directory_typed(image).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_debug_directory`] with its refusal typed.
+pub fn read_pe_debug_directory_typed(
+    image: &PeImage,
+) -> std::result::Result<Vec<DebugEntry>, PeDebugError> {
     let Some((directory_rva, directory_size)) =
         image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_DEBUG)
     else {
@@ -157,13 +426,12 @@ pub fn read_pe_debug_directory(image: &PeImage) -> Result<Vec<DebugEntry>> {
     };
     let bytes = image.image();
     let size_of_image = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    let read = |rva: u32, buffer: &mut [u8]| -> Result<()> {
+    let read = |rva: u32, buffer: &mut [u8]| -> std::result::Result<(), ReadFault> {
         if !bytes.copy_into(rva as usize, buffer) {
-            bail!(
-                "{} bytes at RVA {rva:#x} run past the mapped image ({:#x} bytes)",
-                buffer.len(),
+            return Err(ReadFault::Missing(format!(
+                "they run past the mapped image ({:#x} bytes)",
                 bytes.len()
-            );
+            )));
         }
         Ok(())
     };
@@ -186,39 +454,71 @@ pub fn read_pe_debug_directory(image: &PeImage) -> Result<Vec<DebugEntry>> {
 /// payload is bounded to the image's `SizeOfImage` and to
 /// [`MAX_DEBUG_PAYLOAD_SIZE`] before it is allocated. A payload the memory
 /// does not hold — pages a dump did not capture — is an error naming the
-/// range, never a shorter list.
+/// range, never a shorter list. The error downcasts to [`PeDebugError`];
+/// [`read_pe_debug_directory_from_memory_typed`] answers it typed.
 pub fn read_pe_debug_directory_from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> Result<Vec<DebugEntry>> {
-    let headers = mapped_headers(memory, base)?;
-    let Some((directory_rva, directory_size)) =
-        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_DEBUG)?
+    read_pe_debug_directory_from_memory_typed(memory, base).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_debug_directory_from_memory`] with its refusal typed.
+pub fn read_pe_debug_directory_from_memory_typed(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<Vec<DebugEntry>, PeDebugError> {
+    let Some((directory_rva, directory_size, size_of_image)) = mapped_debug_slot(memory, base)?
     else {
         return Ok(Vec::new());
     };
-    if directory_rva == 0 || directory_size == 0 {
-        return Ok(Vec::new());
-    }
-    let read = |rva: u32, buffer: &mut [u8]| -> Result<()> {
-        let address = base
-            .checked_add(u64::from(rva))
-            .ok_or_else(|| anyhow::anyhow!("RVA {rva:#x} does not fit above the base {base:#x}"))?;
-        memory.read(address, buffer).with_context(|| {
-            format!(
-                "reading {} bytes at RVA {rva:#x} ({address:#x}) of the module mapped at {base:#x}",
-                buffer.len()
-            )
-        })
-    };
     read_directory(
-        &read,
+        &memory_reader(memory, base),
         &format!("the module mapped at {base:#x}"),
         directory_rva,
         directory_size,
-        headers.size_of_image,
+        size_of_image,
         None,
     )
+}
+
+/// The debug slot of the module mapped at `base` and its `SizeOfImage`, or
+/// `None` when it declares no directory.
+fn mapped_debug_slot(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<Option<(u32, u32, u32)>, PeDebugError> {
+    let headers = |error: anyhow::Error| PeDebugError::Headers {
+        base,
+        reason: format!("{error:#}"),
+    };
+    let mapped = mapped_headers(memory, base).map_err(headers)?;
+    let Some((rva, size)) =
+        directory_slot(memory, base, &mapped, pe::IMAGE_DIRECTORY_ENTRY_DEBUG).map_err(headers)?
+    else {
+        return Ok(None);
+    };
+    if rva == 0 || size == 0 {
+        return Ok(None);
+    }
+    Ok(Some((rva, size, mapped.size_of_image)))
+}
+
+/// `read(rva, buffer)` over the module mapped at `base`.
+fn memory_reader(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> impl Fn(u32, &mut [u8]) -> std::result::Result<(), ReadFault> + '_ {
+    move |rva: u32, buffer: &mut [u8]| {
+        let address = base
+            .checked_add(u64::from(rva))
+            .ok_or(ReadFault::AboveBase { base })?;
+        memory.read(address, buffer).map_err(|error| {
+            ReadFault::Missing(format!(
+                "the memory does not hold them at {address:#x}: {error}"
+            ))
+        })
+    }
 }
 
 /// The `RSDS` record of the module mapped at `base`, and nothing else: the
@@ -240,32 +540,16 @@ pub(crate) fn read_codeview_from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> Result<Option<PdbInfo>> {
-    let headers = mapped_headers(memory, base)?;
-    let Some((directory_rva, directory_size)) =
-        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_DEBUG)?
+    let Some((directory_rva, directory_size, size_of_image)) = mapped_debug_slot(memory, base)?
     else {
         return Ok(None);
     };
-    if directory_rva == 0 || directory_size == 0 {
-        return Ok(None);
-    }
-    let read = |rva: u32, buffer: &mut [u8]| -> Result<()> {
-        let address = base
-            .checked_add(u64::from(rva))
-            .ok_or_else(|| anyhow::anyhow!("RVA {rva:#x} does not fit above the base {base:#x}"))?;
-        memory.read(address, buffer).with_context(|| {
-            format!(
-                "reading {} bytes at RVA {rva:#x} ({address:#x}) of the module mapped at {base:#x}",
-                buffer.len()
-            )
-        })
-    };
     let entries = read_directory(
-        &read,
+        &memory_reader(memory, base),
         &format!("the module mapped at {base:#x}"),
         directory_rva,
         directory_size,
-        headers.size_of_image,
+        size_of_image,
         Some(IMAGE_DEBUG_TYPE_CODEVIEW),
     )?;
     Ok(entries.into_iter().find_map(|entry| match entry.payload {
@@ -282,39 +566,59 @@ pub(crate) fn read_codeview_from_memory(
 /// [`DebugPayload::Other`] — so a refusal can only be about the kind asked
 /// for (see [`read_codeview_from_memory`]).
 fn read_directory(
-    read: &dyn Fn(u32, &mut [u8]) -> Result<()>,
+    read: &ReadAt<'_>,
     who: &str,
     directory_rva: u32,
     directory_size: u32,
     size_of_image: u32,
     only_kind: Option<u32>,
-) -> Result<Vec<DebugEntry>> {
+) -> std::result::Result<Vec<DebugEntry>, PeDebugError> {
     let entry_size = u32::try_from(DEBUG_DIRECTORY_ENTRY_SIZE).expect("28 fits");
     if !directory_size.is_multiple_of(entry_size) {
-        bail!(
-            "the debug directory of {who} at RVA {directory_rva:#x} declares size {directory_size:#x}, which is not a multiple of the 28-byte IMAGE_DEBUG_DIRECTORY"
-        );
+        return Err(PeDebugError::NotWholeEntries {
+            image: who.to_string(),
+            rva: directory_rva,
+            size: directory_size,
+        });
     }
     let count = directory_size / entry_size;
     if count as usize > MAX_DEBUG_ENTRIES {
-        bail!(
-            "the debug directory of {who} at RVA {directory_rva:#x} declares {count} entries, above the {MAX_DEBUG_ENTRIES} this reader will read (pe_debug::MAX_DEBUG_ENTRIES)"
-        );
+        return Err(PeDebugError::TooManyEntries {
+            image: who.to_string(),
+            rva: directory_rva,
+            count,
+            cap: MAX_DEBUG_ENTRIES,
+        });
     }
     check_inside(
         who,
-        "the debug directory",
+        DebugRange::Directory,
         directory_rva,
         directory_size,
         size_of_image,
     )?;
+    let fault = |range: DebugRange, rva: u32, size: usize, fault: ReadFault| match fault {
+        ReadFault::AboveBase { base } => PeDebugError::RvaAboveBase {
+            image: who.to_string(),
+            range,
+            base,
+            rva,
+        },
+        ReadFault::Missing(reason) => PeDebugError::Unreadable {
+            image: who.to_string(),
+            range,
+            rva,
+            size: u32::try_from(size).unwrap_or(u32::MAX),
+            reason,
+        },
+    };
 
     let mut entries = Vec::with_capacity(count as usize);
     for index in 0..count {
         let entry_rva = directory_rva + index * entry_size;
         let mut raw = [0u8; DEBUG_DIRECTORY_ENTRY_SIZE];
         read(entry_rva, &mut raw)
-            .with_context(|| format!("reading debug directory entry {index} of {who}"))?;
+            .map_err(|f| fault(DebugRange::Entry { index }, entry_rva, raw.len(), f))?;
         let field =
             |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
         let time_date_stamp = field(4);
@@ -328,23 +632,19 @@ fn read_directory(
             Vec::new()
         } else {
             if size > MAX_DEBUG_PAYLOAD_SIZE {
-                bail!(
-                    "debug directory entry {index} of {who} (type {kind}) declares a payload of {size:#x} bytes at RVA {rva:#x}, above the {MAX_DEBUG_PAYLOAD_SIZE:#x} this reader will allocate for (pe_debug::MAX_DEBUG_PAYLOAD_SIZE)"
-                );
+                return Err(PeDebugError::PayloadAboveCeiling {
+                    image: who.to_string(),
+                    index,
+                    kind,
+                    rva,
+                    size,
+                    cap: MAX_DEBUG_PAYLOAD_SIZE,
+                });
             }
-            check_inside(
-                who,
-                &format!("the payload of debug directory entry {index} (type {kind})"),
-                rva,
-                size,
-                size_of_image,
-            )?;
+            let range = DebugRange::Payload { index, kind };
+            check_inside(who, range, rva, size, size_of_image)?;
             let mut bytes = vec![0u8; size as usize];
-            read(rva, &mut bytes).with_context(|| {
-                format!(
-                    "reading the payload of debug directory entry {index} (type {kind}) of {who}"
-                )
-            })?;
+            read(rva, &mut bytes).map_err(|f| fault(range, rva, bytes.len(), f))?;
             bytes
         };
         let payload = if rva == 0 || skipped {
@@ -365,16 +665,29 @@ fn read_directory(
 }
 
 /// `rva + size` must not overflow and must end inside `size_of_image`.
-fn check_inside(who: &str, what: &str, rva: u32, size: u32, size_of_image: u32) -> Result<()> {
-    let end = rva.checked_add(size).ok_or_else(|| {
-        anyhow::anyhow!(
-            "{what} of {who} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
-        )
-    })?;
+fn check_inside(
+    who: &str,
+    range: DebugRange,
+    rva: u32,
+    size: u32,
+    size_of_image: u32,
+) -> std::result::Result<(), PeDebugError> {
+    let end = rva
+        .checked_add(size)
+        .ok_or_else(|| PeDebugError::OverflowsRva {
+            image: who.to_string(),
+            range,
+            rva,
+            size,
+        })?;
     if end > size_of_image {
-        bail!(
-            "{what} of {who} declares RVA {rva:#x} and size {size:#x}, ending at RVA {end:#x} past the image's SizeOfImage {size_of_image:#x}"
-        );
+        return Err(PeDebugError::OutsideImage {
+            image: who.to_string(),
+            range,
+            rva,
+            size,
+            size_of_image,
+        });
     }
     Ok(())
 }

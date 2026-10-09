@@ -145,8 +145,9 @@ pub use minidump_streams::{
 };
 pub use pe_certificates::{PeCertificate, read_pe_certificates};
 pub use pe_debug::{
-    DebugEntry, DebugPayload, MAX_DEBUG_ENTRIES, MAX_DEBUG_PAYLOAD_SIZE, PdbInfo,
-    read_pe_debug_directory, read_pe_debug_directory_from_memory,
+    DebugEntry, DebugPayload, DebugRange, MAX_DEBUG_ENTRIES, MAX_DEBUG_PAYLOAD_SIZE, PdbInfo,
+    PeDebugError, read_pe_debug_directory, read_pe_debug_directory_from_memory,
+    read_pe_debug_directory_from_memory_typed, read_pe_debug_directory_typed,
 };
 pub use pe_exception::{
     GsHandlerData, HandlerKind, HandlerNames, MAX_EXCEPTION_DIRECTORY_SIZE, MAX_SCOPE_RECORDS,

@@ -258,7 +258,13 @@
 //!   `RSDS` record among them as a [`PdbInfo`] (the GUID and age a sidecar
 //!   PDB is matched by) (R30.1). [`DebugPayload`] is `#[non_exhaustive]`;
 //!   [`DebugEntry`] and [`PdbInfo`] stay plain structs of public fields, as
-//!   they were before they entered the facade.
+//!   they were before they entered the facade. Their refusal is typed and
+//!   coded (R30-CODES): [`PeDebugError`], one variant per refusal, whose
+//!   `code()` is one of `PE0236`..`PE0243`, naming the bytes it is about
+//!   with a [`DebugRange`]; [`read_pe_debug_directory_typed`] and
+//!   [`read_pe_debug_directory_from_memory_typed`] answer it, and the two
+//!   `anyhow` doors' errors downcast to it. Both enums are
+//!   `#[non_exhaustive]`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -361,6 +367,11 @@ pub use crate::pe_imports_rebuild::{
 // ── Debug directory: the PDB key and the other entries (R30.1) ─────────────
 pub use crate::pe_debug::{
     DebugEntry, DebugPayload, PdbInfo, read_pe_debug_directory, read_pe_debug_directory_from_memory,
+};
+// Their refusal, coded `PE0236`..`PE0243`, and the typed doors (R30-CODES)
+pub use crate::pe_debug::{
+    DebugRange, PeDebugError, read_pe_debug_directory_from_memory_typed,
+    read_pe_debug_directory_typed,
 };
 
 // ── Exception directory: `.pdata`, chains, handler names ───────────────────
