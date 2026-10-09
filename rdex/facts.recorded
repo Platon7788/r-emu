@@ -497,3 +497,14 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # The CRT functions an emulation certificate identified, PE0250 (task K3d)
 + data_map::CrtWrapper
 + data_map::CrtWrapperRole
+# The ceilings of the initializer search, PE0251..PE0253 and PE0259 (task
+# K3e); K3e also gave CrtWrapperRole the variant VectorConstructorIterator
+# (the certified vector constructor iterator behind a class array), and task
+# K3e-R1 the method DataItem::address_point (a vtable item starts at its
+# RTTI meta word), neither an item of its own
++ limits::MAX_DATA_INITIALIZERS
++ limits::MAX_INITIALIZER_BYTES
++ limits::MAX_INITIALIZER_FLOW_STEPS
++ limits::MAX_DATA_GLOBALS_WORK
++ limits::MAX_GLOBAL_EXTENT_BYTES
++ limits::MAX_VECTOR_ITERATOR_CERTIFICATES
