@@ -1272,7 +1272,7 @@ impl Want {
 /// candidate), the verdicts so far, and the budget of functions run.
 struct Certifier<'i, 'a> {
     inputs: &'i Inputs<'a>,
-    sandbox: Option<Result<Sandbox<'a>, String>>,
+    sandbox: Option<Result<Sandbox<'a>, Verdict>>,
     verdicts: HashMap<(u64, Want), Verdict>,
     /// Distinct candidates run, and those the ceiling left unrun.
     run: usize,
@@ -1336,7 +1336,7 @@ impl<'i, 'a> Certifier<'i, 'a> {
             .sandbox
             .get_or_insert_with(|| Sandbox::new(self.inputs.image, self.inputs.imports));
         let verdict = match sandbox {
-            Err(why) => Verdict::Refused(why.clone()),
+            Err(verdict) => verdict.clone(),
             Ok(sandbox) => match want {
                 Want::Initterm => certificate::certify_initterm(sandbox, entry, checkpoint)?,
                 Want::DynTlsInit(a, z) => {
@@ -1359,6 +1359,11 @@ impl<'i, 'a> Certifier<'i, 'a> {
         let why = match verdict {
             Verdict::Certified { .. } => return,
             Verdict::Refused(why) => why.clone(),
+            // A value the image states that no sandbox layout can hold.
+            Verdict::Arithmetic(why) => {
+                note = true;
+                why.clone()
+            }
             Verdict::Budget {
                 limit,
                 cap,

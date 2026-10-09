@@ -27,6 +27,11 @@
 //! mapped pages; reaching either ends it uncertified, and the caller reports
 //! the count reached. The cancel probe is asked every 64 instructions.
 //!
+//! Every address, size, count and offset derived from the image's bytes,
+//! its headers or the emulator's state is computed with checked arithmetic.
+//! One that does not fit is no certificate: [`Verdict::Arithmetic`], a
+//! `PE0250` note naming the field, never a panic.
+//!
 //! # The certificates
 //!
 //! * **`_initterm` and `_initterm_e`** ([`certify_initterm`]): two runs on
@@ -139,6 +144,48 @@ pub(super) enum Verdict {
         cap: u64,
         reached: u64,
     },
+    /// An address, size, count or offset the image or the run supplied did
+    /// not fit its arithmetic: the sentence names the field. Not certified,
+    /// and a note rather than a gap: no layout of the sandbox holds it.
+    Arithmetic(String),
+}
+
+/// A checked operation on a value derived from the image's bytes, its
+/// headers or the emulator's state failed: the sentence naming the field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Arith(String);
+
+impl From<Arith> for Verdict {
+    fn from(arith: Arith) -> Self {
+        Verdict::Arithmetic(arith.0)
+    }
+}
+
+impl From<Arith> for Ending {
+    fn from(arith: Arith) -> Self {
+        Ending::Arithmetic(arith.0)
+    }
+}
+
+fn arith(field: &str, a: u64, op: char, b: u64) -> Arith {
+    Arith(format!(
+        "the {field} cannot be computed: {a:#x} {op} {b:#x} leaves the 64-bit range"
+    ))
+}
+
+/// `a + b`, or the field it was computing.
+fn add(a: u64, b: u64, field: &str) -> Result<u64, Arith> {
+    a.checked_add(b).ok_or_else(|| arith(field, a, '+', b))
+}
+
+/// `a - b`, or the field it was computing.
+fn sub(a: u64, b: u64, field: &str) -> Result<u64, Arith> {
+    a.checked_sub(b).ok_or_else(|| arith(field, a, '-', b))
+}
+
+/// `a * b`, or the field it was computing.
+fn mul(a: u64, b: u64, field: &str) -> Result<u64, Arith> {
+    a.checked_mul(b).ok_or_else(|| arith(field, a, '*', b))
 }
 
 /// One word laid in a table or over the image.
@@ -158,6 +205,8 @@ enum Ending {
     Pages,
     Tripwire(usize),
     Fault(String),
+    /// A checked operation on the run's state failed (see [`Arith`]).
+    Arithmetic(String),
     Cancelled,
 }
 
@@ -196,8 +245,19 @@ struct Spec<'s> {
 pub(super) struct Sandbox<'a> {
     image: &'a PeImage,
     width: u64,
-    /// Where the sandbox's own pages start.
-    region: u64,
+    /// The sandbox's own pages: each is the region the layout chose plus
+    /// its offset, computed once in [`Sandbox::new`], checked.
+    stubs: u64,
+    stubs_end: u64,
+    table: u64,
+    teb: u64,
+    tls_array: u64,
+    stack: u64,
+    stack_top: u64,
+    tls_block: u64,
+    import_stubs: u64,
+    import_stubs_end: u64,
+    ret: u64,
     /// Each named import, by stub index.
     imports: Vec<String>,
     /// The IAT words rewritten, by page: `(va, stub address)`.
@@ -207,26 +267,58 @@ pub(super) struct Sandbox<'a> {
 }
 
 impl<'a> Sandbox<'a> {
-    /// The sandbox for `image`, or why there can be none (no room in a
-    /// 32-bit address space).
-    pub(super) fn new(image: &'a PeImage, imports: Option<&[PeImport]>) -> Result<Self, String> {
+    /// The sandbox for `image`, or why there can be none: no room in the
+    /// address space ([`Verdict::Refused`]), or a header value whose
+    /// arithmetic does not fit ([`Verdict::Arithmetic`]).
+    pub(super) fn new(image: &'a PeImage, imports: Option<&[PeImport]>) -> Result<Self, Verdict> {
         let base = image.base();
         let size = image.size_of_image();
         let is_64 = image.is_64_bit();
         let imports = imports.unwrap_or(&[]);
-        let span = SPAN + imports.len() as u64 + PAGE;
+        let span = add(
+            add(SPAN, imports.len() as u64, "sandbox's span (import count)")?,
+            PAGE,
+            "sandbox's span (import count)",
+        )?;
         let limit: u64 = if is_64 { 1 << 47 } else { 1 << 32 };
-        let above = (base + size + 0xFFFF) & !0xFFFF;
-        let above = above + 0x1_0000;
+        let end = add(base, size, "image's end (ImageBase + SizeOfImage)")?;
+        let above = add(
+            end,
+            0xFFFF,
+            "sandbox's start above the image (ImageBase + SizeOfImage, rounded up to 64 KiB)",
+        )? & !0xFFFF;
+        let above = add(
+            above,
+            0x1_0000,
+            "sandbox's start above the image (ImageBase + SizeOfImage + a 64 KiB guard)",
+        )?;
+        let room_below = add(span, 0x2_0000, "sandbox's span below the image")?;
         let region = if above.checked_add(span).is_some_and(|end| end <= limit) {
             above
-        } else if base >= span + 0x2_0000 {
-            (base - span - 0x1_0000) & !0xFFFF
+        } else if base >= room_below {
+            sub(
+                sub(
+                    base,
+                    span,
+                    "sandbox's start below the image (ImageBase - span)",
+                )?,
+                0x1_0000,
+                "sandbox's start below the image (ImageBase - span - a 64 KiB guard)",
+            )? & !0xFFFF
         } else {
-            return Err(format!(
+            return Err(Verdict::Refused(format!(
                 "the image at {base:#x} ({size:#x} bytes) leaves no room for the sandbox's {span:#x} bytes in the address space"
-            ));
+            )));
         };
+        let at = |offset: u64, what: &str| add(region, offset, what);
+        let stubs = at(SENTINELS_AT, "sandbox's sentinel page")?;
+        let stubs_end = add(stubs, PAGE, "sandbox's sentinel page end")?;
+        let import_stubs = at(IMPORTS_AT, "sandbox's import stubs")?;
+        let import_stubs_end = add(
+            import_stubs,
+            imports.len() as u64,
+            "sandbox's import stubs end (import count)",
+        )?;
         let width = if is_64 { 8 } else { 4 };
         let mut names = Vec::new();
         let mut patches: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
@@ -236,53 +328,90 @@ impl<'a> Sandbox<'a> {
                 ImportName::Ordinal(ordinal) => format!("#{ordinal}"),
             };
             names.push(format!("{}!{name}", import.library));
-            let va = base + u64::from(import.iat_rva);
+            let va = add(
+                base,
+                u64::from(import.iat_rva),
+                "import address table slot (ImageBase + IAT RVA)",
+            )?;
+            let stub = add(import_stubs, i as u64, "import stub address (import index)")?;
             patches
                 .entry(va & !(PAGE - 1))
                 .or_default()
-                .push((va, region + IMPORTS_AT + i as u64));
+                .push((va, stub));
         }
         let tls_template = match image.tls_directory() {
-            Ok(Some(tls)) => tls.template_size().and_then(|total| {
-                let start = tls.raw_data_start.checked_sub(base)?;
-                let raw = tls.raw_data_end.checked_sub(tls.raw_data_start)?;
-                if total > IMPORTS_AT - TLS_BLOCK_AT {
-                    return None;
-                }
-                let mut bytes = image
-                    .image()
-                    .get(start as usize..(start + raw) as usize)
-                    .map(|b| b.into_owned())?;
-                bytes.resize(total as usize, 0);
-                Some(bytes)
-            }),
+            Ok(Some(tls)) => Self::tls_template(image, &tls)?,
             _ => None,
         };
         Ok(Sandbox {
             image,
             width,
-            region,
+            stubs,
+            stubs_end,
+            table: at(TABLE_AT, "sandbox's table page")?,
+            teb: at(TEB_AT, "sandbox's thread block")?,
+            tls_array: at(TLS_ARRAY_AT, "sandbox's TLS array")?,
+            stack: at(STACK_AT, "sandbox's stack")?,
+            stack_top: at(STACK_TOP, "sandbox's stack top")?,
+            tls_block: at(TLS_BLOCK_AT, "sandbox's TLS block")?,
+            import_stubs,
+            import_stubs_end,
+            ret: at(RET, "sandbox's return address")?,
             imports: names,
             patches,
             tls_template,
         })
     }
 
+    /// The image's TLS template, raw data then zero fill; `None` when the
+    /// directory states none the sandbox can copy.
+    fn tls_template(
+        image: &PeImage,
+        tls: &crate::pe_image::TlsDirectory,
+    ) -> Result<Option<Vec<u8>>, Verdict> {
+        let Some(total) = tls.template_size() else {
+            return Ok(None);
+        };
+        let Some(start) = tls.raw_data_start.checked_sub(image.base()) else {
+            return Ok(None);
+        };
+        let Some(raw) = tls.raw_data_end.checked_sub(tls.raw_data_start) else {
+            return Ok(None);
+        };
+        if total > IMPORTS_AT - TLS_BLOCK_AT {
+            return Ok(None);
+        }
+        let end = add(
+            start,
+            raw,
+            "TLS template's end (StartAddressOfRawData + its length)",
+        )?;
+        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+            return Ok(None);
+        };
+        let Some(mut bytes) = image.image().get(start..end).map(|b| b.into_owned()) else {
+            return Ok(None);
+        };
+        bytes.resize(total as usize, 0);
+        Ok(Some(bytes))
+    }
+
     fn is_64(&self) -> bool {
         self.width == 8
     }
 
-    fn sentinel(&self, index: usize) -> u64 {
-        self.region + SENTINELS_AT + STUB * index as u64
+    fn sentinel(&self, index: usize) -> Result<u64, Arith> {
+        let offset = mul(STUB, index as u64, "sentinel's offset (index * 16)")?;
+        add(self.stubs, offset, "sentinel's address")
     }
 
-    fn tripwire(&self, index: usize) -> u64 {
-        self.sentinel(SENTINELS + index)
+    fn tripwire(&self, index: usize) -> Result<u64, Arith> {
+        self.sentinel(add(SENTINELS as u64, index as u64, "tripwire's stub index")? as usize)
     }
 
-    fn word(&self, word: Word) -> u64 {
+    fn word(&self, word: Word) -> Result<u64, Arith> {
         match word {
-            Word::Null => 0,
+            Word::Null => Ok(0),
             Word::Sentinel(i) => self.sentinel(i),
             Word::Tripwire(i) => self.tripwire(i),
         }
@@ -297,16 +426,15 @@ impl<'a> Sandbox<'a> {
     }
 
     /// Run `spec` once.
-    fn run(&self, spec: &Spec<'_>, checkpoint: &Checkpoint<'_>) -> Result<Run, String> {
+    fn run(&self, spec: &Spec<'_>, checkpoint: &Checkpoint<'_>) -> Result<Run, Verdict> {
         let mode = if self.is_64() {
             EngineMode::Mode64
         } else {
             EngineMode::Mode32
         };
         let mut engine = Engine::new(mode);
-        let r = self.region;
         let fail = |what: &str, e: remu64::EmulatorError| {
-            format!("the sandbox's {what} could not be laid: {e}")
+            Verdict::Refused(format!("the sandbox's {what} could not be laid: {e}"))
         };
         let mut pages = 0usize;
         let mut map =
@@ -320,7 +448,7 @@ impl<'a> Sandbox<'a> {
         // The sentinels and tripwires.
         map(
             &mut engine,
-            r + SENTINELS_AT,
+            self.stubs,
             PAGE,
             Permission::READ | Permission::EXEC,
             "sentinels",
@@ -339,32 +467,34 @@ impl<'a> Sandbox<'a> {
         }
         engine
             .memory
-            .write_code(r + SENTINELS_AT, &stubs)
+            .write_code(self.stubs, &stubs)
             .map_err(|e| fail("sentinels", e))?;
         // The table.
-        map(&mut engine, r + TABLE_AT, PAGE, Permission::READ, "table")?;
+        map(&mut engine, self.table, PAGE, Permission::READ, "table")?;
         let mut table = Vec::new();
         for word in spec.table {
-            table.extend(self.word_bytes(self.word(*word)));
+            table.extend(self.word_bytes(self.word(*word)?));
         }
         if table.len() as u64 > PAGE {
-            return Err("the synthetic table is larger than its page".to_string());
+            return Err(Verdict::Refused(
+                "the synthetic table is larger than its page".to_string(),
+            ));
         }
         engine
             .memory
-            .write_code(r + TABLE_AT, &table)
+            .write_code(self.table, &table)
             .map_err(|e| fail("table", e))?;
         // The thread block, its TLS array, the TLS copy.
         map(
             &mut engine,
-            r + TEB_AT,
+            self.teb,
             PAGE,
             Permission::READ | Permission::WRITE,
             "thread block",
         )?;
         map(
             &mut engine,
-            r + TLS_ARRAY_AT,
+            self.tls_array,
             PAGE,
             Permission::READ,
             "TLS array",
@@ -373,72 +503,76 @@ impl<'a> Sandbox<'a> {
         engine
             .memory
             .write_code(
-                r + TEB_AT + tls_array_offset,
-                &self.word_bytes(r + TLS_ARRAY_AT),
+                add(self.teb, tls_array_offset, "thread block's TLS array field")?,
+                &self.word_bytes(self.tls_array),
             )
             .map_err(|e| fail("thread block", e))?;
         if let Some(template) = &self.tls_template {
-            let len = (template.len() as u64).max(1).div_ceil(PAGE) * PAGE;
+            let len = mul(
+                (template.len() as u64).max(1).div_ceil(PAGE),
+                PAGE,
+                "TLS block's length (the template's pages)",
+            )?;
             map(
                 &mut engine,
-                r + TLS_BLOCK_AT,
+                self.tls_block,
                 len,
                 Permission::READ | Permission::WRITE,
                 "TLS block",
             )?;
             engine
                 .memory
-                .write_code(r + TLS_BLOCK_AT, template)
+                .write_code(self.tls_block, template)
                 .map_err(|e| fail("TLS block", e))?;
             // Whatever index the loader would assign, it finds the copy.
-            let slot = self.word_bytes(r + TLS_BLOCK_AT);
+            let slot = self.word_bytes(self.tls_block);
             let array: Vec<u8> = slot.iter().copied().cycle().take(PAGE as usize).collect();
             engine
                 .memory
-                .write_code(r + TLS_ARRAY_AT, &array)
+                .write_code(self.tls_array, &array)
                 .map_err(|e| fail("TLS array", e))?;
         }
         if self.is_64() {
-            engine.set_gs_base(r + TEB_AT);
+            engine.set_gs_base(self.teb);
         } else {
-            engine.set_fs_base(r + TEB_AT);
+            engine.set_fs_base(self.teb);
         }
         // The stack, the arguments and the return address.
         map(
             &mut engine,
-            r + STACK_AT,
+            self.stack,
             STACK_TOP - STACK_AT,
             Permission::READ | Permission::WRITE,
             "stack",
         )?;
-        let top = r + STACK_TOP - 0x200;
+        let top = sub(self.stack_top, 0x200, "stack's starting top")?;
         let expected_sp;
         if self.is_64() {
             let registers = [Register::RCX, Register::RDX, Register::R8, Register::R9];
             for (register, value) in registers.iter().zip(spec.args) {
                 engine.reg_write(*register, *value);
             }
-            let sp = top - 8;
+            let sp = sub(top, 8, "stack pointer below the return address")?;
             engine
                 .memory
-                .write_code(sp, &(r + RET).to_le_bytes())
+                .write_code(sp, &self.ret.to_le_bytes())
                 .map_err(|e| fail("stack", e))?;
             engine.reg_write(Register::RSP, sp);
             expected_sp = top;
         } else {
             let mut sp = top;
             for value in spec.args.iter().rev() {
-                sp -= 4;
+                sp = sub(sp, 4, "stack pointer below an argument")?;
                 engine
                     .memory
                     .write_code(sp, &(*value as u32).to_le_bytes())
                     .map_err(|e| fail("stack", e))?;
             }
             expected_sp = if spec.callee_pops { top } else { sp };
-            sp -= 4;
+            sp = sub(sp, 4, "stack pointer below the return address")?;
             engine
                 .memory
-                .write_code(sp, &((r + RET) as u32).to_le_bytes())
+                .write_code(sp, &(self.ret as u32).to_le_bytes())
                 .map_err(|e| fail("stack", e))?;
             engine.reg_write(Register::RSP, sp);
         }
@@ -447,7 +581,7 @@ impl<'a> Sandbox<'a> {
             overrides
                 .entry(va & !(PAGE - 1))
                 .or_default()
-                .push((*va, self.word(*word)));
+                .push((*va, self.word(*word)?));
         }
         let mut hooks = Hooks {
             sandbox: self,
@@ -506,7 +640,7 @@ impl Hooks<'_, '_, '_, '_> {
 
     /// Map the image page holding `va`, its IAT slots rewritten and the
     /// run's overrides laid; `false` past the page budget.
-    fn page_in(&mut self, engine: &mut Engine<OwnedMemory>, va: u64) -> Result<bool, String> {
+    fn page_in(&mut self, engine: &mut Engine<OwnedMemory>, va: u64) -> Result<bool, Ending> {
         let image = self.sandbox.image;
         let page = va & !(PAGE - 1);
         if engine.memory.is_mapped(page) {
@@ -515,8 +649,12 @@ impl Hooks<'_, '_, '_, '_> {
         if self.pages >= MAX_CERTIFICATE_PAGES {
             return Ok(false);
         }
-        let rva = page - image.base();
-        let end = (rva + PAGE).min(image.size_of_image());
+        let rva = sub(
+            page,
+            image.base(),
+            "image page's RVA (the page below ImageBase)",
+        )?;
+        let end = add(rva, PAGE, "image page's end RVA")?.min(image.size_of_image());
         let executable = image.sections().iter().any(|s| {
             s.characteristics & (pe::IMAGE_SCN_MEM_EXECUTE.0 | pe::IMAGE_SCN_CNT_CODE.0) != 0
                 && u64::from(s.rva) < end
@@ -527,9 +665,12 @@ impl Hooks<'_, '_, '_, '_> {
         } else {
             Permission::READ
         };
-        let mut bytes = image
-            .image()
-            .get(rva as usize..end as usize)
+        let range = usize::try_from(rva)
+            .ok()
+            .zip(usize::try_from(end).ok())
+            .map(|(rva, end)| rva..end);
+        let mut bytes = range
+            .and_then(|range| image.image().get(range))
             .map(|b| b.into_owned())
             .unwrap_or_default();
         bytes.resize(PAGE as usize, 0);
@@ -542,8 +683,11 @@ impl Hooks<'_, '_, '_, '_> {
             .flatten()
             .chain(self.overrides.get(&page).into_iter().flatten());
         for (at, value) in words {
-            let offset = (at - page) as usize;
-            if offset + width <= bytes.len() {
+            let offset = sub(*at, page, "patched word's offset in its page")? as usize;
+            if offset
+                .checked_add(width)
+                .is_some_and(|end| end <= bytes.len())
+            {
                 bytes[offset..offset + width]
                     .copy_from_slice(&self.sandbox.word_bytes(*value)[..width]);
             }
@@ -552,7 +696,9 @@ impl Hooks<'_, '_, '_, '_> {
             .memory
             .map(page, PAGE as usize, perms)
             .and_then(|()| engine.memory.write_code(page, &bytes))
-            .map_err(|e| format!("the image page {page:#x} could not be mapped: {e}"))?;
+            .map_err(|e| {
+                Ending::Fault(format!("the image page {page:#x} could not be mapped: {e}"))
+            })?;
         self.pages += 1;
         Ok(true)
     }
@@ -580,9 +726,15 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
             self.end(engine, Ending::Steps);
             return Ok(HookAction::Stop);
         }
-        let stubs = self.sandbox.region + SENTINELS_AT;
-        if (stubs..stubs + PAGE).contains(&address) {
-            let offset = address - stubs;
+        let stubs = self.sandbox.stubs;
+        if (stubs..self.sandbox.stubs_end).contains(&address) {
+            let offset = match sub(address, stubs, "sentinel's offset in its page") {
+                Ok(offset) => offset,
+                Err(arith) => {
+                    self.end(engine, arith.into());
+                    return Ok(HookAction::Stop);
+                }
+            };
             let index = (offset / STUB) as usize;
             if offset % STUB == SENTINEL_RET && index < SENTINELS {
                 // The sentinel's own `ret`.
@@ -597,8 +749,8 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
                 );
                 return Ok(HookAction::Stop);
             }
-            if index >= SENTINELS {
-                self.end(engine, Ending::Tripwire(index - SENTINELS));
+            if let Some(tripwire) = index.checked_sub(SENTINELS) {
+                self.end(engine, Ending::Tripwire(tripwire));
                 return Ok(HookAction::Stop);
             }
             // A sentinel is entered by a call from the image's code.
@@ -638,31 +790,44 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
         address: u64,
         size: usize,
     ) -> remu64::Result<FaultOutcome> {
-        let r = self.sandbox.region;
-        if kind == AccessKind::Fetch && address == r + RET {
+        if kind == AccessKind::Fetch && address == self.sandbox.ret {
             self.end(engine, Ending::Returned);
             return Ok(FaultOutcome::Stop);
         }
-        let imports = r + IMPORTS_AT;
+        let imports = self.sandbox.import_stubs;
         if kind == AccessKind::Fetch
             && address >= imports
-            && address < imports + self.sandbox.imports.len() as u64
+            && address < self.sandbox.import_stubs_end
         {
             let sp = engine.reg_read(Register::RSP);
+            let index = match sub(address, imports, "import stub's index") {
+                Ok(index) => index as usize,
+                Err(arith) => {
+                    self.end(engine, arith.into());
+                    return Ok(FaultOutcome::Stop);
+                }
+            };
             self.import_args = if self.sandbox.is_64() {
                 [
                     engine.reg_read(Register::RCX),
                     engine.reg_read(Register::RDX),
                 ]
             } else {
+                let at = match add(sp, 4, "import's first argument (stack pointer + 4)") {
+                    Ok(at) => at,
+                    Err(arith) => {
+                        self.end(engine, arith.into());
+                        return Ok(FaultOutcome::Stop);
+                    }
+                };
                 let mut words = [0u8; 8];
-                let _ = engine.memory.read(sp + 4, &mut words);
+                let _ = engine.memory.read(at, &mut words);
                 [
                     u64::from(u32::from_le_bytes(words[0..4].try_into().unwrap_or([0; 4]))),
                     u64::from(u32::from_le_bytes(words[4..8].try_into().unwrap_or([0; 4]))),
                 ]
             };
-            self.end(engine, Ending::Import((address - imports) as usize));
+            self.end(engine, Ending::Import(index));
             return Ok(FaultOutcome::Stop);
         }
         let last = address.saturating_add(size.max(1) as u64 - 1);
@@ -677,8 +842,8 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
                         self.end(engine, Ending::Pages);
                         return Ok(FaultOutcome::Stop);
                     }
-                    Err(why) => {
-                        self.end(engine, Ending::Fault(why));
+                    Err(ending) => {
+                        self.end(engine, ending);
                         return Ok(FaultOutcome::Stop);
                     }
                 }
@@ -771,6 +936,7 @@ fn ended_wrong(sandbox: &Sandbox<'_>, run: &Run, want_import: bool) -> Option<Ve
             "it called the tripwire {i}, a word outside the bounds it was given"
         )),
         Ending::Fault(why) => Verdict::Refused(why.clone()),
+        Ending::Arithmetic(why) => Verdict::Arithmetic(why.clone()),
         Ending::Cancelled => unreachable!("a cancel is answered before the verdict"),
     })
 }
@@ -794,7 +960,19 @@ pub(super) fn certify_initterm(
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Verdict, Cancelled> {
     let w = sandbox.width;
-    let table = sandbox.region + TABLE_AT;
+    let table = sandbox.table;
+    let at = |slot: u64| -> Result<u64, Arith> {
+        add(
+            table,
+            mul(slot, w, "table slot's offset")?,
+            "table slot's address",
+        )
+    };
+    let bounds = (|| Ok::<_, Arith>([at(1)?, at(6)?, at(4)?]))();
+    let [first_slot, first_end, second_end] = match bounds {
+        Ok(bounds) => bounds,
+        Err(arith) => return Ok(arith.into()),
+    };
     // Run 1: [T0] 0 S0 S1 0 S2 [T1].
     let first = [
         Word::Tripwire(0),
@@ -807,7 +985,7 @@ pub(super) fn certify_initterm(
     ];
     let spec = Spec {
         entry,
-        args: &[table + w, table + 6 * w],
+        args: &[first_slot, first_end],
         callee_pops: false,
         table: &first,
         overrides: &[],
@@ -815,7 +993,7 @@ pub(super) fn certify_initterm(
     };
     let one = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
-        Err(why) => return Ok(Verdict::Refused(why)),
+        Err(verdict) => return Ok(verdict),
     };
     if one.ending == Ending::Cancelled {
         return Err(Cancelled);
@@ -840,7 +1018,7 @@ pub(super) fn certify_initterm(
     const NONZERO: u32 = 0x5A;
     let spec = Spec {
         entry,
-        args: &[table + w, table + 4 * w],
+        args: &[first_slot, second_end],
         callee_pops: false,
         table: &second,
         overrides: &[],
@@ -848,7 +1026,7 @@ pub(super) fn certify_initterm(
     };
     let two = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
-        Err(why) => return Ok(Verdict::Refused(why)),
+        Err(verdict) => return Ok(verdict),
     };
     if two.ending == Ending::Cancelled {
         return Err(Cancelled);
@@ -856,7 +1034,14 @@ pub(super) fn certify_initterm(
     if let Some(verdict) = ended_wrong(sandbox, &two, false) {
         return Ok(verdict);
     }
-    let steps = one.steps + two.steps;
+    let steps = match add(
+        one.steps,
+        two.steps,
+        "certificate's instructions over its two runs",
+    ) {
+        Ok(steps) => steps,
+        Err(arith) => return Ok(arith.into()),
+    };
     let role = match two.calls.as_slice() {
         [3, 4, 5] => Role::Initterm,
         [3, 4] if (two.rax as u32) == NONZERO && (one.rax as u32) == 0 => Role::InittermE,
@@ -891,9 +1076,16 @@ pub(super) fn certify_dyn_tls_init(
             "the table holds {slots} slots, more than the sandbox's {SENTINELS} sentinels"
         )));
     }
-    let mut overrides: Vec<(u64, Word)> = (0..slots)
-        .map(|i| (a + w * (i as u64 + 1), Word::Sentinel(i)))
+    let overrides: Result<Vec<(u64, Word)>, Arith> = (0..slots)
+        .map(|i| {
+            let offset = mul(w, i as u64 + 1, "`__xd` slot's offset")?;
+            Ok((add(a, offset, "`__xd` slot's address")?, Word::Sentinel(i)))
+        })
         .collect();
+    let mut overrides = match overrides {
+        Ok(overrides) => overrides,
+        Err(arith) => return Ok(arith.into()),
+    };
     overrides.push((z, Word::Tripwire(0)));
     let base = sandbox.image.base();
     let spec = Spec {
@@ -906,7 +1098,7 @@ pub(super) fn certify_dyn_tls_init(
     };
     let run = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
-        Err(why) => return Ok(Verdict::Refused(why)),
+        Err(verdict) => return Ok(verdict),
     };
     if run.ending == Ending::Cancelled {
         return Err(Cancelled);
@@ -955,7 +1147,10 @@ pub(super) fn certify_atexit(
     entry: u64,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Verdict, Cancelled> {
-    let function = sandbox.sentinel(0);
+    let function = match sandbox.sentinel(0) {
+        Ok(function) => function,
+        Err(arith) => return Ok(arith.into()),
+    };
     let spec = Spec {
         entry,
         args: &[function],
@@ -966,7 +1161,7 @@ pub(super) fn certify_atexit(
     };
     let run = match sandbox.run(&spec, checkpoint) {
         Ok(run) => run,
-        Err(why) => return Ok(Verdict::Refused(why)),
+        Err(verdict) => return Ok(verdict),
     };
     if run.ending == Ending::Cancelled {
         return Err(Cancelled);

@@ -190,7 +190,12 @@ fn static_file(
 
 /// [`static_image`] loaded at `base`, its header saying so.
 fn static_image_based(base: u64) -> Option<PeImage> {
-    let mut file = static_file(INITTERM, Some(XC), (XC_A, XC_Z));
+    static_image_based_walking(INITTERM, base)
+}
+
+/// [`static_image_based`] with `walker` at [`WALKER`].
+fn static_image_based_walking(walker: &[u8], base: u64) -> Option<PeImage> {
+    let mut file = static_file(walker, Some(XC), (XC_A, XC_Z));
     let at = test_image::OPTIONAL_HEADER + 24;
     file[at..at + 8].copy_from_slice(&base.to_le_bytes());
     // The table's slot names the initializer at the new base (`.rdata`,
@@ -237,6 +242,31 @@ fn an_image_base_off_a_page_boundary_does_not_underflow_the_paging() {
         "either certified or refused with a code: {}",
         map.diagnostics()
     );
+}
+
+#[test]
+fn pe0250_an_image_page_below_the_image_base_is_a_note_not_a_panic() {
+    // The walker reads the image's first byte before it walks: with the base
+    // off a page boundary, that byte's page starts below the base, and its
+    // RVA is a subtraction below zero.
+    let mut walker = vec![0x8A, 0x05]; // mov al, [rip + disp32]
+    walker.extend_from_slice(&rel(0, WALKER + 6));
+    walker.extend_from_slice(INITTERM);
+    let image =
+        static_image_based_walking(&walker, 0x1_4000_0800).expect("the loader takes the base");
+    let map = map_with(&image, true);
+    let found: Vec<_> = map.diagnostics().by_code(CRT_WRAPPER_UNCERTIFIED);
+    assert_eq!(found.len(), 1, "{}", map.diagnostics());
+    assert_eq!(found[0].severity, Severity::Note, "{}", found[0].message);
+    assert!(
+        found[0]
+            .message
+            .contains("the image page's RVA (the page below ImageBase) cannot be computed: 0x140000000 - 0x140000800"),
+        "{}",
+        found[0].message
+    );
+    let xc = table(&map, CrtTableKind::CxxInit).expect("__xc from POGO");
+    assert!(!rules(xc).contains(&"crt.emulation-certificate"));
 }
 
 fn map_with(image: &PeImage, certificates: bool) -> DataMap {
@@ -347,9 +377,14 @@ fn a_certified_walker_of_a_table_no_crt_group_names_is_unclassified_not_xc() {
     assert_eq!(xc.tier, Tier::Inferred);
     let other = table(&map, CrtTableKind::Unclassified).expect("the walked table");
     assert_eq!((other.start, other.end), (OTHER_A, OTHER_Z));
-    assert_eq!(rules(other), vec!["crt.emulation-certificate", "crt.bracket"]);
+    assert_eq!(
+        rules(other),
+        vec!["crt.emulation-certificate", "crt.bracket"]
+    );
     assert!(
-        map.diagnostics().by_code(CRT_TABLE_BOUNDS_DISAGREE).is_empty(),
+        map.diagnostics()
+            .by_code(CRT_TABLE_BOUNDS_DISAGREE)
+            .is_empty(),
         "{}",
         map.diagnostics()
     );
