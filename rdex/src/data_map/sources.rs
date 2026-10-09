@@ -49,6 +49,8 @@ pub(super) struct Gathered {
     /// Each RTTI vftable's meta word (task K3e-R1), for the arbiter to make
     /// the vtable's first child.
     pub(super) metas: Vec<Meta>,
+    /// What the dump door reads past the map (task K3g).
+    pub(super) hints: super::DumpHints,
 }
 
 /// A `PE0244`: `source` refused, and the map is built from the rest.
@@ -400,6 +402,7 @@ pub(super) fn gather(
         checkpoint,
     )?;
     diagnostics.entries.extend(crt.diagnostics);
+    let onexit_calls = crt.onexit;
     // Added after the last source refusal below, which borrows `partial`.
     let mut crt_partial = crt.partial;
     let mut crt_tables = crt.tables;
@@ -563,6 +566,44 @@ pub(super) fn gather(
         });
     }
     let claims = sink.claims;
+    // What the dump door reads past the map (task K3g): the onexit tables
+    // the code locates, each with whether the call lies in the certified
+    // `atexit` wrapper, and the function entries a decoded entry must be.
+    let atexit_wrappers: BTreeSet<u32> = crt_tables
+        .wrappers
+        .iter()
+        .filter(|w| w.role == super::CrtWrapperRole::Atexit)
+        .map(|w| w.function)
+        .collect();
+    let mut function_starts: Vec<u32> = functions.functions().iter().map(|f| f.start).collect();
+    function_starts.sort_unstable();
+    function_starts.dedup();
+    // The function a call lies in: the one whose `.pdata` extent holds it,
+    // or the nearest start at or below it among the function map's and the
+    // certified functions' (an x86 image has no `.pdata`, and its function
+    // map may not hold the CRT's small functions the certificates found).
+    let mut known_starts = function_starts.clone();
+    known_starts.extend(crt_tables.wrappers.iter().map(|w| w.function));
+    known_starts.sort_unstable();
+    known_starts.dedup();
+    let onexit = onexit_calls
+        .into_iter()
+        .map(|call| {
+            let atexit = rva_in(image, call.site).is_some_and(|site| {
+                let nearest = known_starts
+                    .partition_point(|s| *s <= site)
+                    .checked_sub(1)
+                    .and_then(|i| known_starts.get(i))
+                    .copied();
+                let containing = functions.function_containing(site).map(|f| f.start);
+                [nearest, containing]
+                    .into_iter()
+                    .flatten()
+                    .any(|start| atexit_wrappers.contains(&start))
+            });
+            (call, atexit)
+        })
+        .collect();
     if let Some(types) = owned_types {
         checkpoint.release(types);
     }
@@ -581,6 +622,10 @@ pub(super) fn gather(
         groups: found.groups,
         atexit,
         metas,
+        hints: super::DumpHints {
+            onexit,
+            function_starts,
+        },
     })
 }
 

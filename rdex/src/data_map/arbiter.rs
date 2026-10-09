@@ -347,6 +347,7 @@ impl Ctx {
                 contested: Vec::new(),
                 children: Vec::new(),
                 value: ValueOrigin::File,
+                current: None,
             },
             kids: BTreeMap::new(),
             height: 0,

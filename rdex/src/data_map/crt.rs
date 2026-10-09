@@ -106,7 +106,26 @@ pub(super) struct Found {
     pub(super) claims: Vec<Claim>,
     pub(super) diagnostics: Vec<Refusal>,
     pub(super) partial: Vec<PartialReason>,
+    /// The calls that hand the CRT's `_register_onexit_function` import a
+    /// constant table (task K3g): where a module-local onexit table lives.
+    pub(super) onexit: Vec<OnexitCall>,
 }
+
+/// A call (or tail jump) that reaches the CRT's `_register_onexit_function`
+/// import with a constant first argument inside the image (task K3g): the
+/// module-local onexit table it registers in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OnexitCall {
+    /// The calling instruction's VA.
+    pub(crate) site: u64,
+    /// The table's RVA.
+    pub(crate) table: u32,
+    /// The import address table slot's RVA the call goes through.
+    pub(crate) slot: u32,
+}
+
+/// The CRT import whose first argument locates a module-local onexit table.
+const REGISTER_ONEXIT: &str = "_register_onexit_function";
 
 /// What the search reads.
 pub(super) struct Inputs<'a> {
@@ -1054,12 +1073,29 @@ fn consumer_calls(
         None if inputs.certificates => &[],
         None => return Ok((Vec::new(), refused.to_string(), Vec::new())),
     };
-    // The consumer imports' slots, as VAs.
+    // The consumer imports' slots, as VAs; and (task K3g) the
+    // `_register_onexit_function` slots, whose calls locate an onexit table.
     let mut slots: HashMap<u64, &'static str> = HashMap::new();
+    let mut onexit_slots: HashMap<u64, u32> = HashMap::new();
     for import in imports {
         let ImportName::Named(name) = &import.name else {
             continue;
         };
+        if name == REGISTER_ONEXIT && is_crt_library(&import.library) {
+            match va_of(image, import.iat_rva) {
+                Some(slot) => {
+                    onexit_slots.insert(slot, import.iat_rva);
+                }
+                None => unaddressable(
+                    found,
+                    format!(
+                        "the `{REGISTER_ONEXIT}` import slot at RVA {:#x}",
+                        import.iat_rva
+                    ),
+                ),
+            }
+            continue;
+        }
         let which = match name.as_str() {
             "_initterm" => "_initterm",
             "_initterm_e" => "_initterm_e",
@@ -1082,7 +1118,7 @@ fn consumer_calls(
     } else {
         "the image imports neither `_initterm` nor `_initterm_e` from a CRT library (msvcr*, ucrtbase, api-ms-win-crt-runtime-l1-1-0)".to_string()
     };
-    if slots.is_empty() && !inputs.certificates {
+    if slots.is_empty() && onexit_slots.is_empty() && !inputs.certificates {
         return Ok((Vec::new(), no_import, Vec::new()));
     }
     let is_64 = image.is_64_bit();
@@ -1092,10 +1128,11 @@ fn consumer_calls(
     // gives them, for an x86 image that has them.
     let relocated: &[u32] = inputs.relocated;
     let needs_relocation = image.is_relocatable() && !is_64;
-    // A direct call's target, resolved once: the consumer it reaches
-    // through a `jmp [slot]` stub, if any.
-    let mut stubs: HashMap<u64, Option<&'static str>> = HashMap::new();
-    let mut stub_of = |target: u64| -> Option<&'static str> {
+    // A direct call's target, resolved once: the import slot it reaches
+    // through a `jmp [slot]` stub, if any (a consumer's, or task K3g's
+    // `_register_onexit_function`'s).
+    let mut stubs: HashMap<u64, Option<u64>> = HashMap::new();
+    let mut stub_of = |target: u64| -> Option<u64> {
         *stubs.entry(target).or_insert_with(|| {
             let rva = rva_in(image, target)?;
             let bytes = image
@@ -1106,9 +1143,10 @@ fn consumer_calls(
             (jump.mnemonic() == Mnemonic::Jmp && jump.op0_kind() == OpKind::Memory)
                 .then(|| fixed_address(&jump))
                 .flatten()
-                .and_then(|slot| slots.get(&slot).copied())
+                .filter(|slot| slots.contains_key(slot) || onexit_slots.contains_key(slot))
         })
     };
+    let mut onexit_seen = 0usize;
 
     // Where decoding restarts: every executable section's first byte and
     // every function start the map holds; each run ends at the next.
@@ -1171,11 +1209,55 @@ fn consumer_calls(
                 args.reset();
                 continue;
             }
+            // Task K3g: a call or tail jump that reaches the
+            // `_register_onexit_function` import, with its first argument.
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call
+                    | FlowControl::IndirectCall
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+            ) && !onexit_slots.is_empty()
+            {
+                let slot = match instruction.op0_kind() {
+                    OpKind::NearBranch64 | OpKind::NearBranch32 => {
+                        stub_of(instruction.near_branch_target())
+                    }
+                    OpKind::Memory => fixed_address(&instruction),
+                    _ => None,
+                };
+                if let Some(&slot_rva) = slot.and_then(|slot| onexit_slots.get(&slot)) {
+                    let tail = matches!(
+                        instruction.flow_control(),
+                        FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+                    );
+                    // A tail jump's first argument is still in RCX on x64;
+                    // on x86 it is on the caller's stack, unread.
+                    let first = if is_64 {
+                        args.regs[RCX]
+                    } else if tail {
+                        None
+                    } else {
+                        args.pushed.last().copied().flatten()
+                    };
+                    if let Some(table) = first.and_then(|v| rva_in(image, v)) {
+                        onexit_seen += 1;
+                        if found.onexit.len() < MAX_CRT_CONSUMER_CALLS {
+                            found.onexit.push(OnexitCall {
+                                site: instruction.ip(),
+                                table,
+                                slot: slot_rva,
+                            });
+                        }
+                    }
+                }
+            }
             match instruction.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     let consumer = match instruction.op0_kind() {
                         OpKind::NearBranch64 | OpKind::NearBranch32 => {
                             stub_of(instruction.near_branch_target())
+                                .and_then(|slot| slots.get(&slot).copied())
                         }
                         OpKind::Memory => {
                             fixed_address(&instruction).and_then(|slot| slots.get(&slot).copied())
@@ -1245,6 +1327,20 @@ fn consumer_calls(
                 ),
             }
         }
+    }
+    if onexit_seen > MAX_CRT_CONSUMER_CALLS {
+        found.diagnostics.push(Refusal::degraded(
+            "data map ceiling",
+            format!(
+                "the data map reads at most {MAX_CRT_CONSUMER_CALLS} calls of `{REGISTER_ONEXIT}` (MAX_CRT_CONSUMER_CALLS) and met {onexit_seen}: the tables past it are not located"
+            ),
+            DATA_MAP_CEILING,
+        ));
+        found.partial.push(PartialReason::Ceiling {
+            limit: "MAX_CRT_CONSUMER_CALLS",
+            cap: MAX_CRT_CONSUMER_CALLS as u64,
+            reached: onexit_seen as u64,
+        });
     }
     if seen_calls > MAX_CRT_CONSUMER_CALLS {
         found.diagnostics.push(Refusal::degraded(

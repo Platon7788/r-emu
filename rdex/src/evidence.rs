@@ -511,6 +511,38 @@ pub enum ProofStep {
         /// The import's name, or `atexit wrapper at <VA>`.
         via: String,
     },
+    /// A dump's object census (task K2) reports an object at the global's
+    /// start, in the module's data, whose class is the one the static
+    /// sources name (task K3g, design D3's S2): the run-time proof, apart
+    /// from the image's.
+    #[non_exhaustive]
+    InitCensusGlobal {
+        /// The global's VA (an element's, for a class array).
+        global: u64,
+        /// The census object's width: its world (4 or 8).
+        width: u8,
+        /// The vftable the census names the object's class by.
+        vftable: u64,
+    },
+    /// A module-local onexit table read from a dump and decoded (task
+    /// K3g): the table at `table`, located as the first argument of the
+    /// `_register_onexit_function` call at `site`, decoded with the
+    /// `__security_cookie` of the module at `key_module` (the CRT DLL the
+    /// import resolves into); `slot` and `function` name one decoded entry,
+    /// and are `None` on the table's own step.
+    #[non_exhaustive]
+    AtexitDecodedEntry {
+        /// The call that hands the table to the CRT.
+        site: u64,
+        /// The table's VA.
+        table: u64,
+        /// The base of the module whose cookie decoded it.
+        key_module: u64,
+        /// The entry's index in the table's array.
+        slot: Option<u32>,
+        /// The function the entry decodes to.
+        function: Option<u64>,
+    },
 }
 
 impl ProofStep {
@@ -553,6 +585,8 @@ impl ProofStep {
             ProofStep::InitConstructorSummary { .. } => "init.constructor-summary",
             ProofStep::InitAtexitDestructor { .. } => "init.atexit-destructor",
             ProofStep::InitAtexitCall { .. } => "init.atexit-call",
+            ProofStep::InitCensusGlobal { .. } => "init.census-global",
+            ProofStep::AtexitDecodedEntry { .. } => "atexit.decoded-entry",
         }
     }
 }
@@ -781,6 +815,31 @@ impl fmt::Display for ProofStep {
                 f,
                 "the initializer at {initializer:#x} hands {function:#x} to the CRT's atexit at {site:#x}, through {via}"
             ),
+            ProofStep::InitCensusGlobal {
+                global,
+                width,
+                vftable,
+            } => write!(
+                f,
+                "the dump's object census reports a {}-bit object at {global:#x} whose class is named by the vftable {vftable:#x}",
+                u32::from(*width) * 8
+            ),
+            ProofStep::AtexitDecodedEntry {
+                site,
+                table,
+                key_module,
+                slot,
+                function,
+            } => match (slot, function) {
+                (Some(slot), Some(function)) => write!(
+                    f,
+                    "entry {slot} of the onexit table at {table:#x} (handed to the CRT at {site:#x}) decodes with the cookie of the module at {key_module:#x} to the function entry {function:#x}"
+                ),
+                _ => write!(
+                    f,
+                    "the onexit table at {table:#x}, handed to the CRT at {site:#x}, decodes with the cookie of the module at {key_module:#x}, every entry a function entry"
+                ),
+            },
         }
     }
 }
@@ -1004,6 +1063,24 @@ mod tests {
                 },
                 "init.atexit-call",
             ),
+            (
+                ProofStep::InitCensusGlobal {
+                    global: 0x5000,
+                    width: 8,
+                    vftable: 0x3000,
+                },
+                "init.census-global",
+            ),
+            (
+                ProofStep::AtexitDecodedEntry {
+                    site: 0x1100,
+                    table: 0x5400,
+                    key_module: 0x7ff0_0000_0000,
+                    slot: Some(0),
+                    function: Some(0x1530),
+                },
+                "atexit.decoded-entry",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -1020,8 +1097,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 35, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 34, "34 distinct ids");
+        assert_eq!(pinned.len(), 37, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 36, "36 distinct ids");
     }
 
     #[test]

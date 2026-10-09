@@ -311,7 +311,16 @@
 //!   [`MAX_INITIALIZER_FLOW_STEPS`], [`MAX_DATA_GLOBALS_WORK`],
 //!   [`MAX_GLOBAL_EXTENT_BYTES`] and [`MAX_VECTOR_ITERATOR_CERTIFICATES`].
 //!   Task K3e-R1: a vtable item starts at its RTTI meta word, its first
-//!   child, and [`DataItem::address_point`] gives the address point.
+//!   child, and [`DataItem::address_point`] gives the address point. Task
+//!   K3g fills the dump door: each item's [`ValueOrigin`] against the
+//!   module's file and its current value ([`DataItem::current`], a
+//!   [`DumpValue`] whose pointer carries an [`ObjectEdge`] into the census),
+//!   the census join (a class global `Observed`, or contested with
+//!   `PE0252`), a DLL's onexit table decoded
+//!   ([`AtexitSource::DumpTable`]), [`DataMapOptions::dump_identity`],
+//!   `PE0254`, `PE0255`, `PE0261`, and the ceilings
+//!   [`MAX_DATA_DUMP_COMPARE_BYTES`], [`MAX_DATA_ITEM_VALUE_BYTES`],
+//!   [`MAX_DATA_CENSUS_JOIN_OBJECTS`] and [`MAX_ONEXIT_ENTRIES`].
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -567,6 +576,13 @@ pub use crate::data_map::{CrtWrapper, CrtWrapperRole};
 pub use crate::limits::{
     MAX_DATA_GLOBALS_WORK, MAX_DATA_INITIALIZERS, MAX_GLOBAL_EXTENT_BYTES, MAX_INITIALIZER_BYTES,
     MAX_INITIALIZER_FLOW_STEPS, MAX_VECTOR_ITERATOR_CERTIFICATES,
+};
+// Task K3g: a dump item's current value and its edge into the census, and
+// the dump door's ceilings, PE0254, PE0255, PE0261 and PE0259
+pub use crate::data_map::{DumpValue, ObjectEdge};
+pub use crate::limits::{
+    MAX_DATA_CENSUS_JOIN_OBJECTS, MAX_DATA_DUMP_COMPARE_BYTES, MAX_DATA_ITEM_VALUE_BYTES,
+    MAX_ONEXIT_ENTRIES,
 };
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─

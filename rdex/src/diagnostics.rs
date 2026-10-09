@@ -222,11 +222,14 @@
 //! | `PE0251` | `initializer-class-open` | Degraded | a dynamic initializer constructs a global whose class the data map does not claim: no final vptr store was found, because a call with `this` in the global goes to a constructor that hands `this` on after its last store (a chain deeper than one hop), reaches no summary (an indirect call, a flow cut short or open), the vtable stored names no class or no subobject offset, the stores place objects at more than one start that are no array, the vector constructor iterator is not certified, or an address does not fit; the message names the initializer, the global and the reason (task K3e) |
 //! | `PE0252` | `initializer-class-contested` | Degraded | the static sources of a global's class disagree: two final vptr stores at one start name different classes, the `atexit` destructor stores a vtable of a class that is neither the constructed class nor a base of it, the relocated vptr word names an unrelated class, or two initializers construct one global as different classes; no class is claimed and both are listed (task K3e; task K3g adds the dump's census class) |
 //! | `PE0253` | `atexit-target-not-function` | Degraded | an initializer hands a CRT `atexit`-family function (an import, or the local wrapper an emulation certificate identified) an argument that is not a function entry by the function map's evidence: no registration is recorded (task K3e) |
+//! | `PE0254` | `onexit-table-undecodable` | Degraded | a DLL's module-local onexit table, located as the constant first argument its code hands the CRT's `_register_onexit_function` import, is not decoded from a dump: a word of it or of its array is not captured, the CRT key (the `__security_cookie` of the module the import resolves into, read from the dump) cannot be read, its three bounds do not decode in order inside the address space, the array overlaps the table itself, or a decoded entry is not a function entry of the module (not a start the function map gives, no function a static `atexit` registration names, not in an executable section); no registration of that table is reported, never a guessed one (task K3g) |
+//! | `PE0255` | `onexit-table-foreign` | Note | an EXE registers its `atexit` functions through the CRT DLL (`_crt_atexit`, or `_register_onexit_function` on a table its own CRT start-up leaves at the `-1` sentinel): the table lives in the CRT DLL's memory and is not read (task K3g; reading it is task K9) |
 //! | `PE0256` | `tls-callbacks-disagree` | Degraded | the TLS directory's callback array and the `.CRT$XLA`/`.CRT$XLZ` groups or their null brackets disagree: the `__xl` table is not found, and the directory's own array stays the TLS callbacks (task K3c) |
 //! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
 //! | `PE0258` | `string-unterminated` | Degraded | a run of valid characters at an address the code or a relocation references does not end within [`MAX_DATA_STRING_BYTES`](crate::limits::MAX_DATA_STRING_BYTES) or before its section's bytes end: it is not a string of the data map, and the message names where it was read and how far (task K3f) |
 //! | `PE0259` | `data-map-ceiling` | Degraded | a data-map ceiling ([`MAX_DATA_CLAIMS_PER_IMAGE`](crate::limits::MAX_DATA_CLAIMS_PER_IMAGE), [`MAX_DATA_ITEMS_PER_IMAGE`](crate::limits::MAX_DATA_ITEMS_PER_IMAGE), the nesting depth, the contested claims per item and per image, the proofs per item, the findings, or the arbiter's step budget [`MAX_DATA_ARBITER_STEPS`](crate::limits::MAX_DATA_ARBITER_STEPS)) was reached: the message names the limit and the count reached, what lies past it is not in the map, and the map's status is partial (task K3b) |
 //! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
+//! | `PE0261` | `data-not-captured` | Degraded | a dump does not capture bytes of a module's data section that no file can stand in for (a writable section, or a module whose file is not on this machine): the items over them carry `ValueOrigin::NotCaptured` and no current value; the message names the section and the bytes missing (task K3g) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1051,6 +1054,13 @@ pub const INITIALIZER_CLASS_CONTESTED: &str = "PE0252";
 /// `PE0253`. An `atexit` registration's argument is not a function entry
 /// (task K3e).
 pub const ATEXIT_TARGET_NOT_FUNCTION: &str = "PE0253";
+/// `PE0254`. A DLL's module-local onexit table is not decoded from a dump:
+/// a word is not captured, the CRT key cannot be read, or a decoded entry is
+/// not a function entry (task K3g).
+pub const ONEXIT_TABLE_UNDECODABLE: &str = "PE0254";
+/// `PE0255`. A note: an EXE's `atexit` table lives in the CRT DLL and is not
+/// read (task K3g; task K9 reads it).
+pub const ONEXIT_TABLE_FOREIGN: &str = "PE0255";
 /// `PE0256`. The TLS directory's callback array and the `__xl` groups or
 /// their brackets disagree.
 pub const TLS_CALLBACKS_DISAGREE: &str = "PE0256";
@@ -1064,6 +1074,9 @@ pub const STRING_UNTERMINATED: &str = "PE0258";
 pub const DATA_MAP_CEILING: &str = "PE0259";
 /// `PE0260`. A note: no relocation proves a pointer on this image.
 pub const RELOCATIONS_STRIPPED: &str = "PE0260";
+/// `PE0261`. A dump does not capture bytes of a data section no file can
+/// stand in for: their items carry `ValueOrigin::NotCaptured` (task K3g).
+pub const DATA_NOT_CAPTURED: &str = "PE0261";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2007,6 +2020,16 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Degraded],
     },
     CodeEntry {
+        code: ONEXIT_TABLE_UNDECODABLE,
+        name: "onexit-table-undecodable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: ONEXIT_TABLE_FOREIGN,
+        name: "onexit-table-foreign",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
         code: TLS_CALLBACKS_DISAGREE,
         name: "tls-callbacks-disagree",
         severities: &[Severity::Degraded],
@@ -2030,6 +2053,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: RELOCATIONS_STRIPPED,
         name: "relocations-stripped",
         severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: DATA_NOT_CAPTURED,
+        name: "data-not-captured",
+        severities: &[Severity::Degraded],
     },
 ];
 
@@ -2169,13 +2197,14 @@ mod tests {
         for issued in ["PE0251", "PE0252", "PE0253"] {
             assert_eq!(known_code(issued), Some(issued), "K3e issued {issued}");
         }
-        for later in ["PE0254", "PE0255", "PE0261", "PE0262"] {
-            assert_eq!(
-                known_code(later),
-                None,
-                "{later} is K3g's (or a fix round's), not issued by K3b..K3f"
-            );
+        for issued in ["PE0254", "PE0255", "PE0261"] {
+            assert_eq!(known_code(issued), Some(issued), "K3g issued {issued}");
         }
+        assert_eq!(
+            known_code("PE0262"),
+            None,
+            "K3 issued PE0244..PE0261; PE0262..PE0269 are reserved for its fix rounds"
+        );
         assert_eq!(
             known_code("PE0219"),
             None,
