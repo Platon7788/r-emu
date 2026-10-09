@@ -451,6 +451,66 @@ pub enum ProofStep {
         /// The instructions the certificate's runs executed.
         steps: u64,
     },
+    /// The last vptr store into the global at `global` (task K3e, design
+    /// D3's S1): the dynamic initializer at `initializer` stores the vtable
+    /// head `head` into it at `at` (directly, or in the constructor it calls
+    /// with `this` in the global, whose step names it), and no later store of
+    /// the initializer or that constructor writes a vptr there.
+    #[non_exhaustive]
+    InitFinalStore {
+        /// The initializer's VA.
+        initializer: u64,
+        /// The storing instruction.
+        at: u64,
+        /// The global's VA.
+        global: u64,
+        /// The vtable head stored.
+        head: u64,
+    },
+    /// The initializer's call at `site` hands the constructor at
+    /// `constructor` `this` = `this`, and that constructor's own stores
+    /// through its `this` (its summary, by the P2 scan's data flow) are the
+    /// global's vptr stores; it hands `this` to nothing after its last one
+    /// (task K3e: one hop, never more).
+    #[non_exhaustive]
+    InitConstructorSummary {
+        /// The calling instruction.
+        site: u64,
+        /// The constructor's VA.
+        constructor: u64,
+        /// The `this` the call passes.
+        this: u64,
+    },
+    /// The `atexit` destructor at `function`, which the initializer at
+    /// `initializer` registers, stores the vtable head `head` into the
+    /// global at `at` (directly or through the destructor it calls with
+    /// `this` in the global): a vtable of the global's class or of a base
+    /// of it (task K3e, design D3's S4).
+    #[non_exhaustive]
+    InitAtexitDestructor {
+        /// The initializer's VA.
+        initializer: u64,
+        /// The registered destructor's VA.
+        function: u64,
+        /// The address it stores the head at.
+        at: u64,
+        /// The vtable head stored.
+        head: u64,
+    },
+    /// The initializer at `initializer` hands `function` to the CRT's
+    /// `atexit` at `site`: through the import `via`, or the local wrapper
+    /// an emulation certificate identified (`via` names it), task K3e.
+    #[non_exhaustive]
+    InitAtexitCall {
+        /// The initializer's VA.
+        initializer: u64,
+        /// The calling instruction (or tail jump).
+        site: u64,
+        /// The function registered.
+        function: u64,
+        /// The import's name, or `atexit wrapper at <VA>`.
+        via: String,
+    },
 }
 
 impl ProofStep {
@@ -489,6 +549,10 @@ impl ProofStep {
             ProofStep::CrtConsumer { .. } => "crt.consumer-import",
             ProofStep::CrtBracket { .. } => "crt.bracket",
             ProofStep::CrtEmulationCertificate { .. } => "crt.emulation-certificate",
+            ProofStep::InitFinalStore { .. } => "init.final-store",
+            ProofStep::InitConstructorSummary { .. } => "init.constructor-summary",
+            ProofStep::InitAtexitDestructor { .. } => "init.atexit-destructor",
+            ProofStep::InitAtexitCall { .. } => "init.atexit-call",
         }
     }
 }
@@ -682,6 +746,41 @@ impl fmt::Display for ProofStep {
                     _ => Ok(()),
                 }
             }
+            ProofStep::InitFinalStore {
+                initializer,
+                at,
+                global,
+                head,
+            } => write!(
+                f,
+                "the last vptr store of the initializer at {initializer:#x} into the global at {global:#x} writes the vtable {head:#x}, at {at:#x}"
+            ),
+            ProofStep::InitConstructorSummary {
+                site,
+                constructor,
+                this,
+            } => write!(
+                f,
+                "the call at {site:#x} passes this = {this:#x} to the constructor at {constructor:#x}, whose own stores through this are the vptr stores, and which passes this on to nothing after its last one"
+            ),
+            ProofStep::InitAtexitDestructor {
+                initializer,
+                function,
+                at,
+                head,
+            } => write!(
+                f,
+                "the atexit destructor at {function:#x}, which the initializer at {initializer:#x} registers, stores the vtable {head:#x} at {at:#x}"
+            ),
+            ProofStep::InitAtexitCall {
+                initializer,
+                site,
+                function,
+                via,
+            } => write!(
+                f,
+                "the initializer at {initializer:#x} hands {function:#x} to the CRT's atexit at {site:#x}, through {via}"
+            ),
         }
     }
 }
@@ -870,6 +969,41 @@ mod tests {
                 },
                 "crt.emulation-certificate",
             ),
+            (
+                ProofStep::InitFinalStore {
+                    initializer: 0x1000,
+                    at: 0x1010,
+                    global: 0x5000,
+                    head: 0x3000,
+                },
+                "init.final-store",
+            ),
+            (
+                ProofStep::InitConstructorSummary {
+                    site: 0x1004,
+                    constructor: 0x1200,
+                    this: 0x5000,
+                },
+                "init.constructor-summary",
+            ),
+            (
+                ProofStep::InitAtexitDestructor {
+                    initializer: 0x1000,
+                    function: 0x2600,
+                    at: 0x5000,
+                    head: 0x3000,
+                },
+                "init.atexit-destructor",
+            ),
+            (
+                ProofStep::InitAtexitCall {
+                    initializer: 0x1000,
+                    site: 0x1020,
+                    function: 0x2600,
+                    via: "_crt_atexit".into(),
+                },
+                "init.atexit-call",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -886,8 +1020,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 31, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 30, "30 distinct ids");
+        assert_eq!(pinned.len(), 35, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 34, "34 distinct ids");
     }
 
     #[test]

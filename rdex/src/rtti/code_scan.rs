@@ -1256,7 +1256,7 @@ pub(crate) struct AccessTally {
 }
 
 impl AccessTally {
-    fn add(&mut self, bytes: u8) {
+    pub(crate) fn add(&mut self, bytes: u8) {
         let used = usize::from(self.len);
         if let Some(slot) = self.widths[..used].iter_mut().find(|w| w.0 == bytes) {
             slot.1 = slot.1.saturating_add(1);

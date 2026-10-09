@@ -1241,3 +1241,6 @@ mod crt;
 
 // Task K3d: the emulation certificates.
 mod certificate;
+
+// Task K3e: the classes of the globals and the static atexit registrations.
+mod globals;

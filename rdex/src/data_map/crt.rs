@@ -898,7 +898,7 @@ fn tls(found: &mut Found, inputs: &Inputs<'_>) {
 // ===========================================================================
 
 /// The general-purpose register index of `register`'s full register.
-fn gpr(register: Register) -> Option<usize> {
+pub(super) fn gpr(register: Register) -> Option<usize> {
     let full = register.full_register();
     let index = (full as u32).checked_sub(Register::RAX as u32)? as usize;
     (index < 16).then_some(index)
@@ -924,7 +924,7 @@ impl Args {
 
 /// Mnemonics that write registers they do not name as their destination:
 /// the reader forgets everything when it meets one.
-fn writes_implicitly(mnemonic: Mnemonic) -> bool {
+pub(super) fn writes_implicitly(mnemonic: Mnemonic) -> bool {
     matches!(
         mnemonic,
         Mnemonic::Xchg
@@ -962,7 +962,7 @@ fn writes_implicitly(mnemonic: Mnemonic) -> bool {
 
 /// The address an instruction's memory operand names, when it is fixed: a
 /// RIP-relative operand, or an absolute one with no base and no index.
-fn fixed_address(instruction: &Instruction) -> Option<u64> {
+pub(super) fn fixed_address(instruction: &Instruction) -> Option<u64> {
     if instruction.is_ip_rel_memory_operand() {
         return Some(instruction.ip_rel_memory_address());
     }
@@ -1471,6 +1471,7 @@ impl<'i, 'a> Certifier<'i, 'a> {
             Role::InittermE => CrtWrapperRole::InittermE,
             Role::DynTlsInit => CrtWrapperRole::DynTlsInit,
             Role::Atexit => CrtWrapperRole::Atexit,
+            Role::VectorConstructor => CrtWrapperRole::VectorConstructorIterator,
         };
         if found
             .tables
