@@ -167,6 +167,11 @@ pub(super) struct Found {
     /// read (read by the tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) work: u64,
+    /// The destructor stores actually compared with a global, counted where
+    /// the comparison is made, independently of the budget's charge (read
+    /// by the hostile test: it must never pass the budget).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) compared: u64,
 }
 
 /// What the map knows of one vtable head.
@@ -500,36 +505,45 @@ fn heads_of(types: Option<&TypeInfo>, caller_types: bool) -> HashMap<u64, Head> 
     heads
 }
 
-/// Whether `derived` is `base` or derives from it, by type recovery's
-/// hierarchy (by name where either has no id).
-fn is_or_derives(
-    types: Option<&TypeInfo>,
-    derived: (&ClassRef, Option<ClassId>),
-    base: (&ClassRef, Option<ClassId>),
-) -> bool {
-    if derived.0.name == base.0.name && derived.0.key == base.0.key {
-        return true;
-    }
-    let (Some(types), Some(from), Some(to)) = (types, derived.1, base.1) else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    let mut frontier = vec![from];
-    while let Some(id) = frontier.pop() {
-        if id == to {
-            return true;
-        }
-        if !seen.insert(id.0) || seen.len() > types.classes.len() {
-            continue;
-        }
-        if let Some(class) = types.try_class(id) {
-            frontier.extend(class.bases.iter().map(|b| b.base));
-        }
-    }
-    false
-}
-
 impl Search<'_, '_, '_> {
+    /// Whether `derived` is `base` or derives from it, by type recovery's
+    /// hierarchy (by name where either has no id), every class visited
+    /// charged to the work budget before the visit: `None` once the budget
+    /// is spent.
+    fn derives(
+        &mut self,
+        derived: (&ClassRef, Option<ClassId>),
+        base: (&ClassRef, Option<ClassId>),
+    ) -> Option<bool> {
+        if !self.charge(1) {
+            return None;
+        }
+        if derived.0.name == base.0.name && derived.0.key == base.0.key {
+            return Some(true);
+        }
+        let types = self.inputs.types;
+        let (Some(types), Some(from), Some(to)) = (types, derived.1, base.1) else {
+            return Some(false);
+        };
+        let mut seen = BTreeSet::new();
+        let mut frontier = vec![from];
+        while let Some(id) = frontier.pop() {
+            if !self.charge(1) {
+                return None;
+            }
+            if id == to {
+                return Some(true);
+            }
+            if !seen.insert(id.0) || seen.len() > types.classes.len() {
+                continue;
+            }
+            if let Some(class) = types.try_class(id) {
+                frontier.extend(class.bases.iter().map(|b| b.base));
+            }
+        }
+        Some(false)
+    }
+
     /// Charge `n` units of work; `false` once the budget is spent.
     fn charge(&mut self, n: usize) -> bool {
         let n = n as u64;
@@ -833,8 +847,14 @@ impl Search<'_, '_, '_> {
     }
 
     /// The function a direct branch lands in, past one `jmp rel` thunk, or
-    /// the import slot a `jmp [slot]` thunk reads.
-    fn through_thunk(&self, target: u64) -> Callee {
+    /// the import slot a `jmp [slot]` thunk reads. The one instruction it
+    /// decodes is charged to the decode budget before it is read; past the
+    /// budget the branch is answered as indirect (nothing is known of it).
+    fn through_thunk(&mut self, target: u64) -> Callee {
+        if self.steps.exhausted {
+            return Callee::Indirect;
+        }
+        self.steps.take(1);
         let bitness = if self.image.is_64_bit() { 64 } else { 32 };
         let Some(rva) = self.rva(target) else {
             return Callee::Direct(target);
@@ -862,7 +882,7 @@ impl Search<'_, '_, '_> {
 
     /// The `atexit` route a call takes, if it takes one: its description,
     /// and the certified wrapper's VA when it is one.
-    fn atexit_via(&self, callee: Callee) -> Option<(String, Option<u64>)> {
+    fn atexit_via(&mut self, callee: Callee) -> Option<(String, Option<u64>)> {
         let resolved = match callee {
             Callee::Direct(target) => self.through_thunk(target),
             other => other,
@@ -1209,15 +1229,16 @@ impl Search<'_, '_, '_> {
             let mut consistent = true;
             let mut destroys = None;
             let mut charged = true;
-            for (function, stores) in &destructors {
-                // Each store compared is a unit of work: an initializer's
-                // globals times its destructors' stores is what a hostile
-                // image can drive.
-                if !self.charge(stores.len().saturating_add(1)) {
-                    charged = false;
-                    break;
-                }
+            'destructors: for (function, stores) in &destructors {
                 for store in stores {
+                    // Each store compared is a unit of work, charged before
+                    // it: an initializer's globals times its destructors'
+                    // stores is what a hostile image can drive.
+                    if !self.charge(1) {
+                        charged = false;
+                        break 'destructors;
+                    }
+                    self.found.compared += 1;
                     if store.address < global.start || store.address >= global.end {
                         continue;
                     }
@@ -1235,11 +1256,13 @@ impl Search<'_, '_, '_> {
                         }
                         _ => continue,
                     };
-                    if is_or_derives(
-                        self.inputs.types,
-                        (&class_ref, constructed),
-                        (&stored.0, stored.1),
-                    ) {
+                    let Some(derives) =
+                        self.derives((&class_ref, constructed), (&stored.0, stored.1))
+                    else {
+                        charged = false;
+                        break 'destructors;
+                    };
+                    if derives {
                         destroys = Some(*function);
                         if global.proofs.len() < MAX_DATA_PROOFS_PER_ITEM
                             && !global.proofs.iter().any(|p| matches!(p, ProofStep::InitAtexitDestructor { function: f, .. } if f == function))
@@ -1261,19 +1284,27 @@ impl Search<'_, '_, '_> {
                     }
                 }
             }
+            if !charged {
+                // Not compared with its destructors: not claimed.
+                break;
+            }
             // The relocated word the compiler wrote, against the final store.
+            let word = self
+                .vptr_words
+                .get(&global.start)
+                .and_then(|head| self.heads.get(head))
+                .and_then(|h| h.class.clone());
             if consistent
-                && let Some(head) = self.vptr_words.get(&global.start).copied()
-                && let Some(Head {
-                    class: Some(word_class),
-                    ..
-                }) = self.heads.get(&head).cloned()
+                && let Some(word_class) = word
                 && let GlobalType::Class { class, .. } = &global.ty
-                && !is_or_derives(
-                    self.inputs.types,
-                    (class, global.id),
-                    (&word_class.0, word_class.1),
-                )
+                && {
+                    let Some(derives) =
+                        self.derives((class, global.id), (&word_class.0, word_class.1))
+                    else {
+                        break;
+                    };
+                    !derives
+                }
             {
                 consistent = false;
                 let why = format!(
@@ -1281,10 +1312,6 @@ impl Search<'_, '_, '_> {
                     class.name, word_class.0.name
                 );
                 self.contested(global.start, &why);
-            }
-            if !charged {
-                // Not compared with its destructors: not claimed.
-                break;
             }
             if !consistent {
                 continue;
@@ -1312,26 +1339,24 @@ impl Search<'_, '_, '_> {
     /// S1: the final vptr stores, the constructor summaries, the arrays.
     fn s1(&mut self, initializer: u64, events: &Events) -> Vec<Constructed> {
         let mut out = Vec::new();
-        if !self.charge(
-            events
-                .stores
-                .len()
-                .saturating_add(events.arrays.len())
-                .saturating_add(events.writes.len()),
-        ) {
-            return out;
-        }
         // Every open concerns this initializer's one global: nothing is
         // claimed past one.
         let opened = !events.opens.is_empty();
-        // The last store at each address.
+        // The last store at each address, each store charged before it is
+        // read.
         let mut finals: BTreeMap<u64, HeadStore> = BTreeMap::new();
         for store in &events.stores {
+            if !self.charge(1) {
+                return out;
+            }
             finals.insert(store.address, *store);
         }
         let mut starts: BTreeMap<u64, Vec<HeadStore>> = BTreeMap::new();
         let mut refused: Vec<(Option<u64>, String)> = Vec::new();
         for store in finals.values() {
+            if !self.charge(1) {
+                return out;
+            }
             let head = self.heads.get(&store.head).cloned();
             let Some(Head {
                 class: Some(_),
@@ -1413,12 +1438,19 @@ impl Search<'_, '_, '_> {
         for (start, stores) in &starts {
             let mut classes: Vec<(ClassRef, Option<ClassId>)> = Vec::new();
             for store in stores {
+                if !self.charge(1) {
+                    return out;
+                }
                 if let Some(Head {
                     class: Some(class), ..
                 }) = self.heads.get(&store.head)
                     && !classes.iter().any(|c| c.0 == class.0)
                 {
                     classes.push(class.clone());
+                    // Two classes decide the contest: no more are read.
+                    if classes.len() > 1 {
+                        break;
+                    }
                 }
             }
             match classes.as_slice() {
@@ -1441,6 +1473,12 @@ impl Search<'_, '_, '_> {
                 let (start, class, id, stores) = placed.remove(0);
                 let mut proofs = Vec::new();
                 for store in &stores {
+                    if proofs.len() >= MAX_DATA_PROOFS_PER_ITEM {
+                        break;
+                    }
+                    if !self.charge(1) {
+                        return out;
+                    }
                     if let Some((site, constructor, this)) = store.via {
                         let step = ProofStep::InitConstructorSummary {
                             site,
@@ -1459,7 +1497,9 @@ impl Search<'_, '_, '_> {
                     });
                 }
                 proofs.truncate(MAX_DATA_PROOFS_PER_ITEM);
-                let end = self.extent(start, &stores, &events.writes);
+                let Some(end) = self.extent(start, &stores, &events.writes) else {
+                    return out;
+                };
                 out.push(Constructed {
                     start,
                     end,
@@ -1485,8 +1525,14 @@ impl Search<'_, '_, '_> {
                         let start = placed[0].0;
                         let (class, id) = (placed[0].1.clone(), placed[0].2);
                         let mut proofs = Vec::new();
-                        for (_, _, _, stores) in &placed {
+                        'proofs: for (_, _, _, stores) in &placed {
                             for store in stores {
+                                if proofs.len() >= MAX_DATA_PROOFS_PER_ITEM {
+                                    break 'proofs;
+                                }
+                                if !self.charge(1) {
+                                    return out;
+                                }
                                 proofs.push(ProofStep::InitFinalStore {
                                     initializer,
                                     at: store.at,
@@ -1530,10 +1576,10 @@ impl Search<'_, '_, '_> {
         }
         // The iterator's arrays.
         for array in &events.arrays {
-            let summary = self.summary(array.ctor);
-            if !self.charge(summary.heads.len().saturating_add(1)) {
+            if !self.charge(1) {
                 break;
             }
+            let summary = self.summary(array.ctor);
             let why = match &summary.open {
                 Some(why) => Some(why.clone()),
                 None => self.deeper(&summary).map(|at| {
@@ -1548,12 +1594,27 @@ impl Search<'_, '_, '_> {
                 continue;
             }
             let mut last: BTreeMap<i64, u64> = BTreeMap::new();
+            let mut charged = true;
             for &(_, k, _, head) in &summary.heads {
+                if !self.charge(1) {
+                    charged = false;
+                    break;
+                }
                 last.insert(k, head);
+            }
+            if !charged {
+                break;
             }
             let mut classes: Vec<(ClassRef, Option<ClassId>)> = Vec::new();
             let mut unnamed = false;
             for (k, head) in &last {
+                if !self.charge(1) {
+                    charged = false;
+                    break;
+                }
+                if classes.len() > 1 {
+                    break;
+                }
                 match self.heads.get(head) {
                     Some(Head {
                         class: Some(class),
@@ -1565,6 +1626,9 @@ impl Search<'_, '_, '_> {
                     }
                     _ => unnamed = true,
                 }
+            }
+            if !charged {
+                break;
             }
             let (Ok(count), Ok(stride)) = (u32::try_from(array.count), u32::try_from(array.size))
             else {
@@ -1643,16 +1707,16 @@ impl Search<'_, '_, '_> {
         destructors: &[(u64, Vec<HeadStore>)],
     ) -> Vec<Constructed> {
         let mut out: Vec<Constructed> = Vec::new();
-        for (function, stores) in destructors {
-            if !self.charge(
-                stores
-                    .len()
-                    .saturating_add(events.writes.len())
-                    .saturating_add(1),
-            ) {
-                return Vec::new();
-            }
+        'destructors: for (function, stores) in destructors {
             for store in stores {
+                // Each store read is a unit of work, charged before it; two
+                // objects already refuse, so no more are read past them.
+                if out.len() > 1 {
+                    break 'destructors;
+                }
+                if !self.charge(1) {
+                    return Vec::new();
+                }
                 let Some(word_head) = self.vptr_words.get(&store.address).copied() else {
                     continue;
                 };
@@ -1670,8 +1734,10 @@ impl Search<'_, '_, '_> {
                 else {
                     continue;
                 };
-                if !is_or_derives(self.inputs.types, (&class, id), (&stored.0, stored.1)) {
-                    continue;
+                match self.derives((&class, id), (&stored.0, stored.1)) {
+                    None => return Vec::new(),
+                    Some(false) => continue,
+                    Some(true) => {}
                 }
                 let Some(start) = u64::try_from(offset)
                     .ok()
@@ -1689,7 +1755,9 @@ impl Search<'_, '_, '_> {
                     head: word_head,
                     via: None,
                 }];
-                let end = self.extent(start, &words, &events.writes);
+                let Some(end) = self.extent(start, &words, &events.writes) else {
+                    return Vec::new();
+                };
                 out.push(Constructed {
                     start,
                     end,
@@ -1731,11 +1799,16 @@ impl Search<'_, '_, '_> {
 
     /// The end of the run of bytes written from `start`: the vptr words and
     /// the writes, gaps of at most a pointer, at most the extent ceiling.
-    fn extent(&self, start: u64, stores: &[HeadStore], writes: &[(u64, u8)]) -> u64 {
+    /// Each store and write read is a unit of work, charged before it:
+    /// `None` once the budget is spent.
+    fn extent(&mut self, start: u64, stores: &[HeadStore], writes: &[(u64, u8)]) -> Option<u64> {
         let width = self.width;
         let cap = start.saturating_add(u64::from(MAX_GLOBAL_EXTENT_BYTES));
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for store in stores {
+            if !self.charge(1) {
+                return None;
+            }
             let at = if store.indexed {
                 // Its word is at the head's own offset from the start.
                 match self.heads.get(&store.head).and_then(|h| h.offset) {
@@ -1750,7 +1823,12 @@ impl Search<'_, '_, '_> {
             }
         }
         for &(at, size) in writes {
-            spans.push((at, at.saturating_add(u64::from(size))));
+            if !self.charge(1) {
+                return None;
+            }
+            if at >= start && at < cap {
+                spans.push((at, at.saturating_add(u64::from(size))));
+            }
         }
         spans.retain(|(at, _)| *at >= start && *at < cap);
         spans.sort_unstable();
@@ -1770,7 +1848,7 @@ impl Search<'_, '_, '_> {
             }
             end = end.max(to);
         }
-        end.min(cap)
+        Some(end.min(cap))
     }
 
     /// Merge what every initializer constructed: one claim per start whose
@@ -1794,26 +1872,35 @@ impl Search<'_, '_, '_> {
             if stride.tick() {
                 return Err(Cancelled);
             }
-            // Merging and recording each construction is work: a proof
-            // compared and cloned per construction of the global.
-            let cost = all
-                .iter()
-                .map(|c| c.proofs.len().saturating_mul(2).saturating_add(1))
-                .fold(0usize, usize::saturating_add);
-            if !self.charge(cost) {
+            // Merging and recording each construction is work, each unit
+            // charged before it: a construction compared, a proof compared
+            // with the ones kept, a proof list cloned.
+            let first = all[0].clone();
+            let mut agree = true;
+            let mut charged = true;
+            for c in &all {
+                if !self.charge(1) {
+                    charged = false;
+                    break;
+                }
+                if c.ty != first.ty || c.exactness != first.exactness {
+                    agree = false;
+                    break;
+                }
+            }
+            if !charged {
                 break;
             }
-            let first = all[0].clone();
-            let agree = all
-                .iter()
-                .all(|c| c.ty == first.ty && c.exactness == first.exactness);
             if !agree {
+                // The first few are named, the rest counted in the units.
                 let initializers: BTreeSet<String> = all
                     .iter()
+                    .take(8)
                     .map(|c| format!("{:#x}", c.initializer))
                     .collect();
                 let types: BTreeSet<String> = all
                     .iter()
+                    .take(8)
                     .map(|c| match &c.ty {
                         GlobalType::Class { class, .. } => class.name.clone(),
                         GlobalType::ClassArray {
@@ -1835,19 +1922,30 @@ impl Search<'_, '_, '_> {
                 continue;
             }
             let mut one = first;
-            for c in all.iter().skip(1) {
+            'merge: for c in all.iter().skip(1) {
                 one.end = one.end.max(c.end);
                 for proof in &c.proofs {
                     if one.proofs.len() >= MAX_DATA_PROOFS_PER_ITEM {
                         break;
+                    }
+                    if !self.charge(one.proofs.len().saturating_add(1)) {
+                        charged = false;
+                        break 'merge;
                     }
                     if !one.proofs.contains(proof) {
                         one.proofs.push(proof.clone());
                     }
                 }
             }
+            if !charged {
+                break;
+            }
             let global = self.rva(start).unwrap_or(0);
             for c in &all {
+                if !self.charge(c.proofs.len().saturating_add(1)) {
+                    charged = false;
+                    break;
+                }
                 if let Some(rva) = self.rva(c.initializer)
                     && let GlobalType::Class { class, .. } | GlobalType::ClassArray { class, .. } =
                         &c.ty
@@ -1864,6 +1962,9 @@ impl Search<'_, '_, '_> {
                             proofs: c.proofs.clone(),
                         });
                 }
+            }
+            if !charged {
+                break;
             }
             merged.push(one);
         }
@@ -1936,8 +2037,9 @@ impl Search<'_, '_, '_> {
                 .and_then(|i| claimed.get(i))
                 .is_some_and(|c| rva < c.1)
         };
+        let image = self.image;
         let writable = |rva: u32| {
-            self.image.sections().iter().any(|s| {
+            image.sections().iter().any(|s| {
                 rva >= s.rva
                     && rva < s.end_rva()
                     && s.characteristics & object::pe::IMAGE_SCN_MEM_WRITE.0 != 0
@@ -1946,13 +2048,15 @@ impl Search<'_, '_, '_> {
         };
         let mut by_start: BTreeMap<u32, (ClassRef, Vec<u64>, u32)> = BTreeMap::new();
         let mut conflicted: BTreeSet<u32> = BTreeSet::new();
-        if !self.charge(self.vptr_words.len()) {
-            return Ok(());
-        }
         let mut stride = checkpoint.stride(crate::cancel::PER_ITEM);
-        for (&word, &head) in &self.vptr_words {
+        let words = std::mem::take(&mut self.vptr_words);
+        for (&word, &head) in &words {
             if stride.tick() {
                 return Err(Cancelled);
+            }
+            // Each word read is a unit of work, charged before it.
+            if !self.charge(1) {
+                break;
             }
             let Some(Head {
                 class: Some((class, _)),
@@ -1982,7 +2086,9 @@ impl Search<'_, '_, '_> {
                     if known.key != class.key || known.name != class.name {
                         conflicted.insert(start);
                     }
-                    words.push(word);
+                    if words.len() < MAX_DATA_PROOFS_PER_ITEM {
+                        words.push(word);
+                    }
                     *known_end = (*known_end).max(end);
                 }
                 None => {
@@ -1990,6 +2096,7 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
+        self.vptr_words = words;
         for (start, (class, words, end)) in by_start {
             if conflicted.contains(&start) {
                 continue;

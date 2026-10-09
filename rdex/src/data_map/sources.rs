@@ -506,7 +506,7 @@ pub(super) fn gather(
     // vptr), not an object: it is dropped. The others are claimed as found.
     let mut spans: Vec<(u32, u32)> = sink.claims.iter().map(|c| (c.start, c.end)).collect();
     spans.sort_unstable();
-    let mut reach = Vec::with_capacity(spans.len());
+    let mut reach = Vec::new();
     let mut furthest = 0u32;
     for (_, end) in &spans {
         furthest = furthest.max(*end);

@@ -806,10 +806,11 @@ fn hostile_globals_times_destructor_stores_is_charged_to_the_work_budget() {
         "{:?}",
         found.diagnostics
     );
+    // Counted where each comparison is made, not where it is charged.
     assert!(
-        found.work >= u64::from(arrays * arrays),
-        "{} units",
-        found.work
+        found.compared >= u64::from(arrays * arrays),
+        "{} compared",
+        found.compared
     );
     // A budget a tenth of that stops the comparing there.
     let budget = u64::from(arrays * arrays) / 10;
@@ -823,6 +824,14 @@ fn hostile_globals_times_destructor_stores_is_charged_to_the_work_budget() {
         },
     );
     assert!(found.work <= budget, "{} units past {budget}", found.work);
+    // The comparisons themselves stop at the budget: a check outside the
+    // innermost loop (one charge per global or per destructor) would let
+    // them run to 200 x 200 here.
+    assert!(
+        found.compared <= budget,
+        "{} compared past {budget}",
+        found.compared
+    );
     assert!(found.claims.len() < arrays as usize);
     let ceiling = codes_of(&found, DATA_MAP_CEILING);
     assert!(
