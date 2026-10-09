@@ -7,9 +7,9 @@ use object::pe;
 
 use super::arbiter::{Claim, Word};
 use super::{
-    Ceilings, ClassRef, CrtSearch, CrtTable, CrtTableKind, CrtTables, DataMapInputs,
-    DataMapOptions, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason,
-    PointerTableShape, PointerTarget, RttiObject, ValueOrigin, Width,
+    Ceilings, ClassRef, CrtTableKind, CrtTables, DataMapInputs, DataMapOptions, HeaderGlobal,
+    HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason, PointerTableShape,
+    PointerTarget, RttiObject, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::demangle::msvc_signature::{Builtin, MsvcSymbol, MsvcType};
@@ -341,6 +341,7 @@ pub(super) fn gather(
             Some(Vec::new())
         }
     };
+    let pogo_absent = groups.is_none();
     let groups = match groups {
         None => {
             diagnostics.push(Refusal::note(
@@ -353,47 +354,42 @@ pub(super) fn gather(
         Some(groups) => valid_groups(image, groups, &mut diagnostics),
     };
 
-    // --- The TLS callbacks: the TLS directory's array, tied to the
-    // `.CRT$XLA`/`.CRT$XLZ` groups where the linker recorded them.
-    let mut crt_tables = CrtTables {
-        not_searched: vec![
-            CrtTableKind::CInit,
-            CrtTableKind::CxxInit,
-            CrtTableKind::PreTerminators,
-            CrtTableKind::Terminators,
-            CrtTableKind::TlsDynamicInit,
-        ],
-        ..CrtTables::default()
-    };
-    match tls_table(image, &groups, width) {
-        Ok(table) => {
-            let end = table.end + width;
-            // The directory's array is the table's body: the table holds it.
-            sink.claims.retain(|c| {
-                !(matches!(
-                    c.kind,
-                    ItemKind::PointerTable {
-                        shape: PointerTableShape::TlsCallbacks,
-                        ..
-                    }
-                ) && table.start <= c.start
-                    && c.end <= end)
-            });
-            sink.push(claim(
-                table.start,
-                end,
-                ItemExtent::Stated,
-                ItemKind::CrtTable(CrtTableKind::TlsCallbacks),
-                None,
-                Tier::Proven,
-                table.proofs.clone(),
-            ))?;
-            crt_tables.found.push(table);
+    // --- The CRT tables (task K3c): the POGO groups, the consumer calls and
+    // the bracket bytes; the TLS callbacks tied to the TLS directory.
+    let crt = super::crt::find(
+        &super::crt::Inputs {
+            image,
+            functions,
+            imports: parsed.imports_with_notes().ok().map(|(imports, _)| imports),
+            groups: &groups,
+            pogo: !pogo_absent,
+            tables,
+            width,
+        },
+        checkpoint,
+    )?;
+    diagnostics.entries.extend(crt.diagnostics);
+    partial.extend(crt.partial);
+    let crt_tables = crt.tables;
+    for table in &crt_tables.found {
+        if table.kind != CrtTableKind::TlsCallbacks {
+            continue;
         }
-        Err(why) => crt_tables.not_found.push(CrtSearch {
-            kind: CrtTableKind::TlsCallbacks,
-            reasons: vec![why],
-        }),
+        // The directory's array is the table's body: the table holds it.
+        let end = table.end + width;
+        sink.claims.retain(|c| {
+            !(matches!(
+                c.kind,
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::TlsCallbacks,
+                    ..
+                }
+            ) && table.start <= c.start
+                && c.end <= end)
+        });
+    }
+    for c in crt.claims {
+        sink.push(c)?;
     }
 
     // --- Relocated words, absorbed last.
@@ -1073,82 +1069,6 @@ fn valid_groups(
         .filter(|(i, _)| !invalid.contains_key(i))
         .map(|(_, g)| g)
         .collect()
-}
-
-/// The `__xl` table: the TLS directory's callback array starts one word
-/// past the `.CRT$XLA` group, which is one word long, and ends at the null
-/// word the `.CRT$XLZ` group holds. The linker's record and the loader's
-/// directory agree, so the bounds are proven. Anything else is why the
-/// table was not found; a disagreement is not this task's to judge (K3c
-/// ties the rest and names one, `PE0256`).
-fn tls_table(
-    image: &PeImage,
-    groups: &[(u32, u32, String)],
-    width: u32,
-) -> Result<CrtTable, String> {
-    let tls = match image.tls_directory() {
-        Ok(Some(tls)) => tls,
-        Ok(None) => return Err("the image has no TLS directory".to_string()),
-        Err(error) => return Err(format!("the TLS directory was refused: {error:#}")),
-    };
-    if tls.callbacks_address == 0 {
-        return Err("the TLS directory names no callback array".to_string());
-    }
-    let array = rva_in(image, tls.callbacks_address)
-        .ok_or("the TLS callback array lies outside the image")?;
-    let group = |name: &str| groups.iter().find(|(_, _, n)| n == name);
-    let (Some((a, a_size, _)), Some((z, z_size, _))) = (group(".CRT$XLA"), group(".CRT$XLZ"))
-    else {
-        return Err(
-            "no valid POGO group `.CRT$XLA` and `.CRT$XLZ`: the brackets are not recorded"
-                .to_string(),
-        );
-    };
-    let terminator = u32::try_from(tls.callbacks.len())
-        .ok()
-        .and_then(|n| n.checked_mul(width))
-        .and_then(|len| array.checked_add(len));
-    if *a_size != width
-        || a.checked_add(width) != Some(array)
-        || Some(*z) != terminator
-        || *z_size != width
-    {
-        return Err(format!(
-            "the POGO brackets `.CRT$XLA` at {a:#x} ({a_size:#x} bytes) and `.CRT$XLZ` at {z:#x} ({z_size:#x} bytes) do not bracket the TLS directory's array at {array:#x} of {} callbacks",
-            tls.callbacks.len()
-        ));
-    }
-    let entries = tls
-        .callbacks
-        .iter()
-        .zip(0u32..)
-        .map(|(&target, i)| super::CrtEntry {
-            slot: array + i * width,
-            target: rva_in(image, target),
-            constructs: Vec::new(),
-            registers: Vec::new(),
-        })
-        .collect();
-    Ok(CrtTable {
-        kind: CrtTableKind::TlsCallbacks,
-        start: *a,
-        end: *z,
-        entries,
-        tier: Tier::Proven,
-        proofs: vec![
-            ProofStep::PogoGroup {
-                name: ".CRT$XLA".to_string(),
-                rva: *a,
-                size: *a_size,
-            },
-            ProofStep::PogoGroup {
-                name: ".CRT$XLZ".to_string(),
-                rva: *z,
-                size: *z_size,
-            },
-            header(pe::IMAGE_DIRECTORY_ENTRY_TLS, "AddressOfCallBacks"),
-        ],
-    })
 }
 
 /// What a relocated word's value points at.

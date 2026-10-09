@@ -13,6 +13,10 @@
 //! * a claim inside another of a kind that holds it nests as a child;
 //! * two claims of the same kind at the same start, with extents that agree,
 //!   are one item: the better tier, every proof;
+//! * a CRT table two sources found (`Inferred` or better) holds the run of
+//!   function pointers a shape-only pointer-table claim saw inside it,
+//!   whatever that claim's tier: the run is kept on the table as
+//!   [`ContestedClaim`] (no code; task K3c);
 //! * otherwise the better tier wins an overlap, and the loser is kept on the
 //!   winner as [`ContestedClaim`] (no code);
 //! * two incompatible claims at the same tier are never resolved by a pick:
@@ -30,10 +34,12 @@
 //! vtables and objects, vtables found without RTTI), the pointer-table scan,
 //! the base relocations, the POGO groups of the debug directory, the header
 //! structures (the data directories, the load config, the TLS directory) and
-//! the import address table. **Not yet:** the CRT tables' proofs beyond the
-//! TLS callbacks (task K3c), emulation certificates (K3d), the class of a
-//! global from its initializer (K3e), widths from accesses and referenced
-//! strings (K3f), and a dump's values (K3g). The doors' signatures are final;
+//! the import address table; and (task K3c) the CRT tables, from the POGO
+//! groups, the `_initterm`/`_initterm_e` import calls and the bracket bytes
+//! (`crt.rs`, design D2: `PE0247`, `PE0248`, `PE0249`, `PE0256`). **Not
+//! yet:** emulation certificates (K3d), the class of a global from its
+//! initializer (K3e), widths from accesses and referenced strings (K3f),
+//! and a dump's values (K3g). The doors' signatures are final;
 //! the dump and memory doors build the artifact map of the image they read.
 //!
 //! # Names
@@ -74,6 +80,7 @@ use crate::virtual_calls::ClassKey;
 pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
 
 mod arbiter;
+mod crt;
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -946,8 +953,8 @@ pub struct CrtTables {
     pub found: Vec<CrtTable>,
     /// The tables searched for and not found, with what was tried.
     pub not_found: Vec<CrtSearch>,
-    /// The kinds not looked for by this build (task K3b looks only for the
-    /// TLS callbacks; K3c looks for the rest).
+    /// The kinds not looked for by this build: none since task K3c, which
+    /// looks for every kind (a kind no source reaches is in `not_found`).
     pub not_searched: Vec<CrtTableKind>,
 }
 

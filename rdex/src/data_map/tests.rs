@@ -607,7 +607,14 @@ fn pe0245_and_pe0260_an_image_without_pogo_or_relocations_is_noted_and_whole() {
     );
     // Without the linker's brackets the TLS array is the directory's own.
     assert!(map.crt_tables().found.is_empty());
-    assert_eq!(map.crt_tables().not_found.len(), 1);
+    // Every kind was searched for (task K3c), and none is found.
+    assert_eq!(map.crt_tables().not_found.len(), 6);
+    assert!(
+        map.crt_tables()
+            .not_found
+            .iter()
+            .any(|s| s.kind == CrtTableKind::TlsCallbacks)
+    );
     let array = map.innermost_at(0x2048).expect("the array");
     assert_eq!(
         (array.start, array.end, array.kind.name()),
@@ -743,3 +750,6 @@ fn the_memory_door_refuses_headers_that_are_not_a_pes_with_pe0244() {
     assert_eq!(codes(&map), vec![DATA_MAP_SOURCE_REFUSED]);
     assert!(matches!(map.status(), DataMapStatus::Partial(_)));
 }
+
+// Task K3c: the CRT tables, one test per code.
+mod crt;

@@ -368,6 +368,30 @@ pub enum ProofStep {
         /// The dispatching instruction.
         site: u64,
     },
+    /// The CRT consumes the table (task K3c, design D2's T1): the call at
+    /// `site` reaches the import `import` (`_initterm` or `_initterm_e`)
+    /// with the constant arguments `first` and `last`, as RVAs.
+    #[non_exhaustive]
+    CrtConsumer {
+        /// The import's name.
+        import: String,
+        /// The calling instruction.
+        site: u64,
+        /// The first argument: the table's start bracket.
+        first: u32,
+        /// The second argument: its end bracket, where the walk stops.
+        last: u32,
+    },
+    /// The table's bracket bytes hold (task K3c): a null word at `start`
+    /// and at `end`, both in one section, `end - start` a whole number of
+    /// words.
+    #[non_exhaustive]
+    CrtBracket {
+        /// The start bracket's RVA.
+        start: u32,
+        /// The end bracket's RVA.
+        end: u32,
+    },
 }
 
 impl ProofStep {
@@ -399,6 +423,8 @@ impl ProofStep {
             ProofStep::RttiObject { .. } => "data.rtti-object",
             ProofStep::PointerTableScan { .. } => "data.pointer-table-scan",
             ProofStep::JumpTableDispatch { .. } => "data.jump-table-dispatch",
+            ProofStep::CrtConsumer { .. } => "crt.consumer-import",
+            ProofStep::CrtBracket { .. } => "crt.bracket",
         }
     }
 }
@@ -537,6 +563,19 @@ impl fmt::Display for ProofStep {
                 f,
                 "the code at {site:#x} dispatches through the jump table at {table:#x}"
             ),
+            ProofStep::CrtConsumer {
+                import,
+                site,
+                first,
+                last,
+            } => write!(
+                f,
+                "the call at {site:#x} reaches the import `{import}` with the constant arguments RVA {first:#x} and RVA {last:#x}"
+            ),
+            ProofStep::CrtBracket { start, end } => write!(
+                f,
+                "the words at RVA {start:#x} and RVA {end:#x} are null brackets in one section, a whole number of words apart"
+            ),
         }
     }
 }
@@ -670,6 +709,22 @@ mod tests {
                 },
                 "data.jump-table-dispatch",
             ),
+            (
+                ProofStep::CrtConsumer {
+                    import: "_initterm".into(),
+                    site: 0x1000,
+                    first: 0x3000,
+                    last: 0x3010,
+                },
+                "crt.consumer-import",
+            ),
+            (
+                ProofStep::CrtBracket {
+                    start: 0x3000,
+                    end: 0x3010,
+                },
+                "crt.bracket",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -686,8 +741,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 24, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 23, "23 distinct ids");
+        assert_eq!(pinned.len(), 26, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 25, "25 distinct ids");
     }
 
     #[test]

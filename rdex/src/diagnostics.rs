@@ -215,6 +215,10 @@
 //! | `PE0244` | `data-map-source-refused` | Degraded | an input reader of the data map refused (type recovery, the pointer-table scan, the imports, the debug directory, the TLS directory, the load config): the map is built from the rest, the message quotes the refusal, and the map's status is partial (task K3b) |
 //! | `PE0245` | `pogo-absent` | Note | the image carries no POGO debug record, so no group bounds come from the linker (task K3b) |
 //! | `PE0246` | `pogo-range-invalid` | Degraded | a POGO group lies outside every section, crosses a section's end, or overlaps another group: the group is ignored (task K3b) |
+//! | `PE0247` | `crt-table-not-found` | Note | a CRT table kind (`__xi`, `__xc`, `__xp`, `__xt`, `__xd`, `__xl`) was searched for and not found: the message names every method tried (the POGO groups, the `_initterm`/`_initterm_e` import calls, the bracket bytes, the TLS directory) and why each failed; "not found" is never "absent" (task K3c) |
+//! | `PE0248` | `crt-table-bounds-disagree` | Degraded | the POGO groups, the consumer call's constant arguments and the bracket bytes (null sentinels at both ends) disagree on a CRT table's bounds: every source's bounds are listed, and a table whose bounds two sources give differently is refused, never picked (task K3c) |
+//! | `PE0249` | `crt-entry-not-function` | Degraded | a non-null slot of a found CRT table is not a function entry by evidence (the function map, a run of function entries the pointer-table scan found, or, for a table two sources agree on, a target in an executable section, which the CRT calls): the entry is kept, unconstructed (task K3c) |
+//! | `PE0256` | `tls-callbacks-disagree` | Degraded | the TLS directory's callback array and the `.CRT$XLA`/`.CRT$XLZ` groups or their null brackets disagree: the `__xl` table is not found, and the directory's own array stays the TLS callbacks (task K3c) |
 //! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
 //! | `PE0259` | `data-map-ceiling` | Degraded | a data-map ceiling ([`MAX_DATA_CLAIMS_PER_IMAGE`](crate::limits::MAX_DATA_CLAIMS_PER_IMAGE), [`MAX_DATA_ITEMS_PER_IMAGE`](crate::limits::MAX_DATA_ITEMS_PER_IMAGE), the nesting depth, the contested claims per item and per image, the proofs per item, the findings, or the arbiter's step budget [`MAX_DATA_ARBITER_STEPS`](crate::limits::MAX_DATA_ARBITER_STEPS)) was reached: the message names the limit and the count reached, what lies past it is not in the map, and the map's status is partial (task K3b) |
 //! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
@@ -1020,6 +1024,18 @@ pub const DATA_MAP_SOURCE_REFUSED: &str = "PE0244";
 pub const POGO_ABSENT: &str = "PE0245";
 /// `PE0246`. A POGO range outside its section or overlapping another: ignored.
 pub const POGO_RANGE_INVALID: &str = "PE0246";
+/// `PE0247`. A CRT table searched for and not found: every method tried,
+/// and why each failed.
+pub const CRT_TABLE_NOT_FOUND: &str = "PE0247";
+/// `PE0248`. The POGO groups, the consumer call's arguments and the bracket
+/// bytes disagree on a CRT table's bounds: each source's bounds are listed.
+pub const CRT_TABLE_BOUNDS_DISAGREE: &str = "PE0248";
+/// `PE0249`. A non-null CRT table slot that is not a function entry by
+/// evidence: the entry is kept, unconstructed.
+pub const CRT_ENTRY_NOT_FUNCTION: &str = "PE0249";
+/// `PE0256`. The TLS directory's callback array and the `__xl` groups or
+/// their brackets disagree.
+pub const TLS_CALLBACKS_DISAGREE: &str = "PE0256";
 /// `PE0257`. Two incompatible claims at the same tier overlap: the item is
 /// contested.
 pub const DATA_CLAIMS_CONTESTED: &str = "PE0257";
@@ -1935,6 +1951,26 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Degraded],
     },
     CodeEntry {
+        code: CRT_TABLE_NOT_FOUND,
+        name: "crt-table-not-found",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CRT_TABLE_BOUNDS_DISAGREE,
+        name: "crt-table-bounds-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CRT_ENTRY_NOT_FUNCTION,
+        name: "crt-entry-not-function",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: TLS_CALLBACKS_DISAGREE,
+        name: "tls-callbacks-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
         code: DATA_CLAIMS_CONTESTED,
         name: "data-claims-contested",
         severities: &[Severity::Degraded],
@@ -2079,14 +2115,17 @@ mod tests {
         for issued in ["PE0244", "PE0245", "PE0246", "PE0257", "PE0259", "PE0260"] {
             assert_eq!(known_code(issued), Some(issued), "K3b issued {issued}");
         }
+        for issued in ["PE0247", "PE0248", "PE0249", "PE0256"] {
+            assert_eq!(known_code(issued), Some(issued), "K3c issued {issued}");
+        }
         for later in [
-            "PE0247", "PE0248", "PE0249", "PE0250", "PE0251", "PE0252", "PE0253", "PE0254",
-            "PE0255", "PE0256", "PE0258", "PE0261", "PE0262",
+            "PE0250", "PE0251", "PE0252", "PE0253", "PE0254", "PE0255", "PE0258", "PE0261",
+            "PE0262",
         ] {
             assert_eq!(
                 known_code(later),
                 None,
-                "{later} is K3c..K3g's (or a fix round's), not issued by K3b"
+                "{later} is K3d..K3g's (or a fix round's), not issued by K3b or K3c"
             );
         }
         assert_eq!(
