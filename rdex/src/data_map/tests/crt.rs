@@ -95,6 +95,18 @@ fn crt_image(
     args: (u32, u32),
     entry: u64,
 ) -> PeImage {
+    PeImage::load(&crt_image_file(groups, calls, args, entry, false)).expect("the image loads")
+}
+
+/// [`crt_image`]'s file bytes; with `atexit`, the image also imports
+/// `ucrtbase.dll!_crt_atexit` (its slot at `IAT + 8`).
+fn crt_image_file(
+    groups: Option<&[(u32, u32, &str)]>,
+    calls: usize,
+    args: (u32, u32),
+    entry: u64,
+    atexit: bool,
+) -> Vec<u8> {
     // `ret`s throughout: the one at ENTRY is a function's, and the calls,
     // from 0x1100 (the entry point), end in one.
     let mut code: Vec<u8> = Vec::new();
@@ -116,10 +128,19 @@ fn crt_image(
     put(&mut rdata, 0x40, &descriptor);
     put(&mut rdata, 0x80, b"ucrtbase.dll\0");
     put(&mut rdata, 0x92, b"_initterm\0");
+    let iat_size = if atexit {
+        // The second import: its hint/name at 0x20A0, after `_initterm`'s.
+        put(&mut rdata, 0x08, &0x20A0u64.to_le_bytes());
+        put(&mut rdata, 0x28, &0x20A0u64.to_le_bytes());
+        put(&mut rdata, 0xA2, b"_crt_atexit\0");
+        24
+    } else {
+        16
+    };
     // The table: null, the entry, null.
     put(&mut rdata, 0x108, &entry.to_le_bytes());
     put(&mut rdata, 0x110, &[0; 8]);
-    let mut directories = vec![(1usize, 0x2040u32, 40u32), (12, IAT, 16)];
+    let mut directories = vec![(1usize, 0x2040u32, 40u32), (12, IAT, iat_size)];
     if let Some(groups) = groups {
         let payload = pogo(groups);
         let mut debug = [0u8; 28];
@@ -131,7 +152,7 @@ fn crt_image(
         directories.push((6, 0x2180, 28));
     }
     rdata.resize(0x300, 0);
-    test_image::build(
+    test_image::build_file(
         true,
         &[
             (".text", 0x1000, CODE, code),
@@ -380,4 +401,151 @@ fn a_cancel_during_the_consumer_search_returns_no_map() {
     let options = DataMapOptions::new().cancel(std::sync::Arc::new(|| true));
     let parsed = ParsedImage::new(&image);
     assert!(data_map(&parsed, &DataMapInputs::new(), &options).is_err());
+}
+
+// ===========================================================================
+// Task K3e-R1: every sum over the image's values is checked
+// ===========================================================================
+
+/// An image base within a few pages of the top of the 64-bit address
+/// space: `base + SizeOfImage` fits, so the loader accepts it.
+const TOP: u64 = 0xFFFF_FFFF_FFF0_0000;
+
+/// [`crt_image`] mapped at [`TOP`], with the `_crt_atexit` import when
+/// `atexit`.
+fn near_the_top(atexit: bool) -> PeImage {
+    let mut bytes = crt_image_file(Some(XC), 1, (XC_A, XC_Z), TOP + u64::from(ENTRY), atexit);
+    let at = test_image::OPTIONAL_HEADER + 24;
+    bytes[at..at + 8].copy_from_slice(&TOP.to_le_bytes());
+    PeImage::load(&bytes).expect("the loader holds the base: base + SizeOfImage fits")
+}
+
+/// The whole CRT search on an image near the top of the address space:
+/// the import slot's VA, the decode's first byte, the table's slots and
+/// end, and (with the `atexit` import) the initializers' VAs are all
+/// checked sums that fit, so the table is found as it is at a low base and
+/// nothing is refused.
+#[test]
+fn hostile_an_image_near_the_top_of_the_address_space_reads_its_crt_tables_with_checked_sums() {
+    for atexit in [false, true] {
+        let image = near_the_top(atexit);
+        assert_eq!(image.base(), TOP);
+        let map = map_of(&image, &Ceilings::default());
+        let xc = table(&map, CrtTableKind::CxxInit).expect("__xc");
+        assert_eq!(
+            (xc.start, xc.end, xc.tier.clone()),
+            (XC_A, XC_Z, Tier::Proven),
+            "{}",
+            map.diagnostics()
+        );
+        assert_eq!(xc.entries[0].target, Some(ENTRY));
+        let item = map.innermost_at(0x2108).expect("the table's item");
+        assert_eq!((item.start, item.end), (XC_A, XC_Z + 8));
+        for code in [
+            CRT_TABLE_BOUNDS_DISAGREE,
+            crate::diagnostics::DATA_MAP_SOURCE_REFUSED,
+        ] {
+            assert!(!codes(&map).contains(&code), "{}", map.diagnostics());
+        }
+    }
+}
+
+/// A sum over the image's values that does not fit is a coded refusal,
+/// never a panic: a table whose `__x?_z` bracket ends past the 32-bit RVA
+/// space is a `PE0248` and no table; `__xd` bounds and an initializer past
+/// the top of the address space above the base are each a `PE0250` note,
+/// and nothing runs on them.
+#[test]
+fn hostile_a_sum_over_image_values_that_overflows_is_a_coded_refusal() {
+    use crate::data_map::crt::{self, Certifier, Found, FunctionEvidence, Inputs};
+    use crate::diagnostics::CRT_WRAPPER_UNCERTIFIED;
+    let image = near_the_top(true);
+    let parsed = ParsedImage::new(&image);
+    let (imports, _) = parsed.imports_with_notes().expect("the imports");
+    let functions = FunctionMap::of(&image, None);
+    let inputs = Inputs {
+        image: &image,
+        functions: &functions,
+        imports: Some(imports),
+        groups: &[],
+        pogo: false,
+        tables: &[],
+        width: 8,
+        relocated: &[],
+        certificates: true,
+    };
+    let checkpoint = Checkpoint::never();
+    let mut found = Found::default();
+    let coded = |found: &Found, code: &str| {
+        found
+            .diagnostics
+            .iter()
+            .filter(|r| r.code == code)
+            .map(|r| r.message.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // The table's end past `__x?_z` does not fit in a 32-bit RVA.
+    crt::table(
+        &mut found,
+        &inputs,
+        &FunctionEvidence::of(&inputs),
+        CrtTableKind::CxxInit,
+        (u32::MAX - 15, u32::MAX - 7),
+        Tier::Inferred,
+        Vec::new(),
+        &checkpoint,
+    )
+    .expect("no probe");
+    assert!(found.tables.found.is_empty() && found.claims.is_empty());
+    let refused = coded(&found, CRT_TABLE_BOUNDS_DISAGREE);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].contains("do not fit in a 32-bit RVA"),
+        "{refused:?}"
+    );
+
+    // `__xd`'s bounds past the top of the address space above the base.
+    let mut certifier = Certifier::new(&inputs);
+    let certified = certifier
+        .dyn_tls_init(&mut found, (u32::MAX - 16, u32::MAX - 8), &checkpoint)
+        .expect("no probe");
+    assert_eq!(certified, None);
+    // An initializer there, handed to the `atexit` search.
+    found.tables.found.push(CrtTable {
+        kind: CrtTableKind::CxxInit,
+        start: XC_A,
+        end: XC_Z,
+        entries: vec![CrtEntry {
+            slot: 0x2108,
+            target: Some(u32::MAX - 1),
+            constructs: Vec::new(),
+            registers: Vec::new(),
+        }],
+        tier: Tier::Proven,
+        proofs: Vec::new(),
+    });
+    certifier.atexit(&mut found, &checkpoint).expect("no probe");
+    let notes = coded(&found, CRT_WRAPPER_UNCERTIFIED);
+    assert!(
+        notes
+            .iter()
+            .any(|m| m.contains("`__xd` table") && m.contains("past the top")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|m| m.contains("initializer at RVA 0xfffffffe") && m.contains("past the top")),
+        "{notes:?}"
+    );
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .filter(|r| r.code == CRT_WRAPPER_UNCERTIFIED)
+            .all(|r| r.severity == Severity::Note)
+    );
+    assert_eq!(crt::va_of(&image, u32::MAX), None);
+    assert_eq!(crt::va_of(&image, 0x2000), Some(TOP + 0x2000));
 }
