@@ -1,3 +1,745 @@
-//! The data map's unit tests (task K3b).
+//! The data map's unit tests (task K3b): the arbiter's rules on claims made
+//! by hand, and one test per code on images laid by hand.
 
+use super::arbiter::{Arbiter, Claim, Word};
+use super::sources::Layout;
 use super::*;
+use crate::cancel::Checkpoint;
+use crate::diagnostics::{
+    DATA_CLAIMS_CONTESTED, DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, POGO_ABSENT,
+    POGO_RANGE_INVALID, RELOCATIONS_STRIPPED, Severity,
+};
+use crate::function_map::test_image::{self, CODE, RDATA};
+
+// ===========================================================================
+// The arbiter
+// ===========================================================================
+
+fn c(start: u32, end: u32, kind: ItemKind, tier: Tier) -> Claim {
+    Claim {
+        start,
+        end,
+        extent: ItemExtent::Stated,
+        kind,
+        name: None,
+        tier,
+        proofs: vec![ProofStep::RttiObject {
+            va: u64::from(start),
+        }],
+    }
+}
+
+fn vtable() -> ItemKind {
+    ItemKind::VTable { class: None }
+}
+
+fn fn_slice(slots: u32) -> ItemKind {
+    ItemKind::PointerTable {
+        shape: PointerTableShape::FnSlice,
+        slots,
+    }
+}
+
+fn structure(s: HeaderStructure) -> ItemKind {
+    ItemKind::Structure(s)
+}
+
+fn slot() -> ItemKind {
+    ItemKind::ImportSlot {
+        dll: "KERNEL32.dll".into(),
+        import: ImportName::Named("Sleep".into()),
+        delay: false,
+    }
+}
+
+fn arbitrate(claims: Vec<Claim>, words: Vec<Word>, cap: usize) -> (Vec<DataItem>, Diagnostics) {
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(
+        &Ceilings {
+            items: cap,
+            ..Ceilings::default()
+        },
+        0,
+    );
+    arbiter.place_all(claims, &checkpoint).expect("no probe");
+    arbiter.absorb_words(words, &checkpoint).expect("no probe");
+    let layout = Layout {
+        sections: Vec::new(),
+        origin: ValueOrigin::File,
+    };
+    let (items, arbitration) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    (items, arbitration.diagnostics)
+}
+
+fn spans(items: &[DataItem]) -> Vec<(u32, u32, &'static str)> {
+    items
+        .iter()
+        .map(|i| (i.start, i.end, i.kind.name()))
+        .collect()
+}
+
+#[test]
+fn the_better_tier_wins_an_overlap_and_keeps_the_loser_as_contested() {
+    let claims = vec![
+        c(0x100, 0x110, vtable(), Tier::Proven),
+        c(0x108, 0x120, fn_slice(3), Tier::Inferred),
+    ];
+    let mut reversed = claims.clone();
+    reversed.reverse();
+    for input in [claims, reversed] {
+        let (items, diagnostics) = arbitrate(input, Vec::new(), usize::MAX);
+        assert_eq!(spans(&items), vec![(0x100, 0x110, "vtable")]);
+        assert_eq!(items[0].contested.len(), 1);
+        let loser = &items[0].contested[0];
+        assert_eq!((loser.start, loser.end, loser.code), (0x108, 0x120, None));
+        assert_eq!(loser.tier, Tier::Inferred);
+        assert!(
+            diagnostics.is_empty(),
+            "a loser is no finding: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn a_better_claim_placed_later_takes_the_bytes_and_keeps_what_it_beat() {
+    // A candidate run, then a relocated word straddling its end: the word is
+    // proven, so it wins and the run is kept on it.
+    let claims = vec![c(
+        0x200,
+        0x210,
+        ItemKind::PointerTable {
+            shape: PointerTableShape::Unknown,
+            slots: 2,
+        },
+        Tier::Candidate,
+    )];
+    let words = vec![Word {
+        start: 0x20c,
+        width: 8,
+        target: PointerTarget::Data(0x10),
+    }];
+    let (items, diagnostics) = arbitrate(claims, words, usize::MAX);
+    assert_eq!(spans(&items), vec![(0x20c, 0x214, "pointer")]);
+    assert_eq!(items[0].contested[0].tier, Tier::Candidate);
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn pe0257_two_incompatible_claims_at_one_tier_are_one_contested_item_never_a_pick() {
+    let claims = vec![
+        c(0x100, 0x110, vtable(), Tier::Proven),
+        c(
+            0x108,
+            0x118,
+            structure(HeaderStructure::LoadConfig),
+            Tier::Proven,
+        ),
+        c(
+            0x114,
+            0x120,
+            structure(HeaderStructure::GuardTable),
+            Tier::Proven,
+        ),
+    ];
+    let (items, diagnostics) = arbitrate(claims, Vec::new(), usize::MAX);
+    assert_eq!(spans(&items), vec![(0x100, 0x120, "unknown")]);
+    let item = &items[0];
+    assert_eq!(item.tier, Tier::Proven);
+    assert!(item.proofs.is_empty(), "no pick: the item proves no kind");
+    let rivals: Vec<_> = item
+        .contested
+        .iter()
+        .map(|r| (r.start, r.end, r.kind.name(), r.code))
+        .collect();
+    assert_eq!(
+        rivals,
+        vec![
+            (0x100, 0x110, "vtable", Some(DATA_CLAIMS_CONTESTED)),
+            (0x108, 0x118, "structure", Some(DATA_CLAIMS_CONTESTED)),
+            (0x114, 0x120, "structure", Some(DATA_CLAIMS_CONTESTED)),
+        ],
+        "every rival is kept, the contest flattened"
+    );
+    let found = diagnostics.by_code(DATA_CLAIMS_CONTESTED);
+    assert_eq!(found.len(), 2, "one finding per contested overlap");
+    assert_eq!(found[0].severity, Severity::Degraded);
+    assert!(found[0].message.contains("`vtable` at 0x100..0x110"));
+    assert!(found[0].message.contains("`structure` at 0x108..0x118"));
+}
+
+#[test]
+fn claims_that_agree_are_one_item_with_every_proof() {
+    let class = ClassRef {
+        name: "ns::Foo".into(),
+        id: None,
+        key: Some(ClassKey::RttiName(".?AVFoo@ns@@".into())),
+    };
+    let mut export = c(
+        0x300,
+        0x301,
+        ItemKind::VTable {
+            class: Some(ClassRef {
+                name: "ns::Foo".into(),
+                id: None,
+                key: None,
+            }),
+        },
+        Tier::Proven,
+    );
+    export.extent = ItemExtent::AtLeast;
+    export.proofs = vec![ProofStep::ExportName {
+        name: "??_7Foo@ns@@6B@".into(),
+    }];
+    let rtti = c(
+        0x300,
+        0x318,
+        ItemKind::VTable {
+            class: Some(class.clone()),
+        },
+        Tier::Proven,
+    );
+    let mut scan = c(0x300, 0x318, fn_slice(3), Tier::Inferred);
+    scan.proofs = vec![ProofStep::PointerTableScan { va: 0x300 }];
+    let (items, diagnostics) = arbitrate(vec![export, rtti, scan], Vec::new(), usize::MAX);
+    assert_eq!(spans(&items), vec![(0x300, 0x318, "vtable")]);
+    let item = &items[0];
+    assert_eq!(item.extent, ItemExtent::Stated);
+    assert_eq!(item.kind, ItemKind::VTable { class: Some(class) });
+    assert!(item.contested.is_empty());
+    assert_eq!(item.proofs.len(), 3, "{:?}", item.proofs);
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn import_slots_nest_in_the_import_address_table_and_a_stray_one_does_not() {
+    let claims = vec![
+        c(0x400, 0x408, slot(), Tier::Proven),
+        c(
+            0x400,
+            0x420,
+            structure(HeaderStructure::ImportAddressTable),
+            Tier::Proven,
+        ),
+        c(0x410, 0x418, slot(), Tier::Proven),
+        c(0x500, 0x508, slot(), Tier::Proven),
+    ];
+    let (items, diagnostics) = arbitrate(claims, Vec::new(), usize::MAX);
+    assert_eq!(
+        spans(&items),
+        vec![(0x400, 0x420, "structure"), (0x500, 0x508, "import-slot")]
+    );
+    assert_eq!(
+        spans(&items[0].children),
+        vec![(0x400, 0x408, "import-slot"), (0x410, 0x418, "import-slot")]
+    );
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn a_container_placed_after_its_contents_adopts_them() {
+    let claims = vec![
+        c(0x600, 0x608, slot(), Tier::Proven),
+        c(
+            0x600,
+            0x610,
+            structure(HeaderStructure::ImportAddressTable),
+            Tier::Inferred,
+        ),
+    ];
+    let (items, _) = arbitrate(claims, Vec::new(), usize::MAX);
+    assert_eq!(spans(&items), vec![(0x600, 0x610, "structure")]);
+    assert_eq!(
+        spans(&items[0].children),
+        vec![(0x600, 0x608, "import-slot")]
+    );
+}
+
+#[test]
+fn relocated_words_are_absorbed_by_what_holds_them_and_are_pointers_elsewhere() {
+    let cookie = ItemKind::Global {
+        ty: GlobalType::Header(HeaderGlobal::GuardCheckIcall),
+    };
+    let claims = vec![
+        c(0x100, 0x118, vtable(), Tier::Proven),
+        c(0x200, 0x208, cookie, Tier::Proven),
+    ];
+    let word = |start| Word {
+        start,
+        width: 8,
+        target: PointerTarget::FunctionEntry(0x1000),
+    };
+    let words = vec![word(0x108), word(0x200), word(0x300)];
+    let (items, diagnostics) = arbitrate(claims, words, usize::MAX);
+    assert_eq!(
+        spans(&items),
+        vec![
+            (0x100, 0x118, "vtable"),
+            (0x200, 0x208, "global"),
+            (0x300, 0x308, "pointer")
+        ]
+    );
+    assert!(
+        items[0].children.is_empty(),
+        "a vtable's slot is the vtable's"
+    );
+    assert!(
+        items[1]
+            .proofs
+            .contains(&ProofStep::Relocation { at: 0x200 }),
+        "a pointer-wide global gains the relocation's proof"
+    );
+    assert_eq!(
+        items[2].kind,
+        ItemKind::Pointer {
+            target: PointerTarget::FunctionEntry(0x1000)
+        }
+    );
+    assert!(diagnostics.is_empty());
+}
+
+#[test]
+fn pe0259_the_item_ceiling_stops_the_map_and_names_the_count() {
+    let claims = (0..5)
+        .map(|i| c(0x100 + i * 0x10, 0x108 + i * 0x10, vtable(), Tier::Proven))
+        .collect();
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(
+        &Ceilings {
+            items: 3,
+            ..Ceilings::default()
+        },
+        0,
+    );
+    arbiter.place_all(claims, &checkpoint).expect("no probe");
+    let layout = Layout {
+        sections: Vec::new(),
+        origin: ValueOrigin::File,
+    };
+    let (items, arbitration) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    assert_eq!(items.len(), 3);
+    let found = arbitration.diagnostics.by_code(DATA_MAP_CEILING);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].message.contains("MAX_DATA_ITEMS_PER_IMAGE (3)")
+            && found[0].message.contains("count reached is 5"),
+        "{}",
+        found[0].message
+    );
+    assert_eq!(
+        arbitration.partial,
+        vec![PartialReason::Ceiling {
+            limit: "MAX_DATA_ITEMS_PER_IMAGE",
+            cap: 3,
+            reached: 5
+        }]
+    );
+}
+
+/// The deepest nesting of `items`, counting the top level as 1.
+fn depth_of(items: &[DataItem]) -> usize {
+    items
+        .iter()
+        .map(|i| 1 + depth_of(&i.children))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The K3b security review's hostile input: claims that overlap in a chain
+/// at one tier, nest inside each other, repeat one item with fresh proofs,
+/// and span thousands of better items as losers. Every list stays inside
+/// its ceiling, the work inside the step budget, and the map says partial.
+#[test]
+fn hostile_claims_overlapping_nested_and_repeated_stay_inside_every_ceiling() {
+    let n: u32 = 20_000;
+    let mut claims = Vec::new();
+    // A chain at one tier, two kinds that never agree: every claim contests
+    // the contest before it.
+    for i in 0..n {
+        let kind = if i % 2 == 0 {
+            vtable()
+        } else {
+            structure(HeaderStructure::LoadConfig)
+        };
+        claims.push(c(i * 4, i * 4 + 8, kind, Tier::Inferred));
+    }
+    // Structures each inside the one before: nesting n deep.
+    let nest = 0x1000_0000;
+    for i in 0..n {
+        claims.push(c(
+            nest + i,
+            nest + 2 * n - i,
+            structure(HeaderStructure::DebugDirectory),
+            Tier::Proven,
+        ));
+    }
+    // One item claimed n times, each with a fresh proof.
+    for i in 0..n {
+        let mut same = c(0x2000_0000, 0x2000_0008, vtable(), Tier::Proven);
+        same.proofs = vec![ProofStep::RttiObject { va: u64::from(i) }];
+        claims.push(same);
+    }
+    // n small proven items, and n candidates spanning them all.
+    let span = 0x3000_0000;
+    for i in 0..n {
+        claims.push(c(span + i * 8, span + i * 8 + 4, vtable(), Tier::Proven));
+    }
+    for _ in 0..n {
+        claims.push(c(span, span + n * 8, fn_slice(1), Tier::Candidate));
+    }
+    let ceilings = Ceilings {
+        steps: 4_000_000,
+        diagnostics: 100,
+        ..Ceilings::default()
+    };
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(&ceilings, 0);
+    arbiter.place_all(claims, &checkpoint).expect("no probe");
+    let layout = Layout {
+        sections: Vec::new(),
+        origin: ValueOrigin::File,
+    };
+    let (items, arbitration) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+
+    // The work: the budget, overshot by at most one claim's scan.
+    assert!(
+        arbitration.steps <= ceilings.steps + 4 * u64::from(n),
+        "{} steps",
+        arbitration.steps
+    );
+    // The lists.
+    let mut all = Vec::new();
+    let mut stack: Vec<&DataItem> = items.iter().collect();
+    while let Some(item) = stack.pop() {
+        stack.extend(item.children.iter());
+        all.push(item);
+    }
+    assert!(all.len() <= ceilings.items);
+    assert!(depth_of(&items) <= ceilings.depth, "{}", depth_of(&items));
+    for item in &all {
+        assert!(item.contested.len() <= ceilings.contested_per_item);
+        assert!(item.proofs.len() <= ceilings.proofs_per_item);
+    }
+    assert!(all.iter().map(|i| i.contested.len()).sum::<usize>() <= ceilings.contested);
+    assert!(arbitration.diagnostics.by_code(DATA_CLAIMS_CONTESTED).len() <= ceilings.diagnostics);
+    // And it says so: partial, each ceiling by name with the count reached.
+    let limits: Vec<&str> = arbitration
+        .partial
+        .iter()
+        .map(|r| match r {
+            PartialReason::Ceiling {
+                limit,
+                reached,
+                cap,
+            } => {
+                assert!(*reached > 0 && *cap > 0, "{limit}");
+                *limit
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    for limit in [
+        "MAX_DATA_ARBITER_STEPS",
+        "MAX_DATA_NESTING_DEPTH",
+        "MAX_DATA_PROOFS_PER_ITEM",
+        "MAX_DATA_DIAGNOSTICS_PER_IMAGE",
+        "MAX_DATA_CONTESTED_PER_ITEM and MAX_DATA_CONTESTED_PER_IMAGE",
+    ] {
+        assert!(limits.contains(&limit), "{limit} not reached: {limits:?}");
+    }
+    assert_eq!(
+        arbitration.diagnostics.by_code(DATA_MAP_CEILING).len(),
+        limits.len(),
+        "one PE0259 per ceiling reached"
+    );
+}
+
+#[test]
+fn the_gaps_of_a_data_section_are_unknown_and_its_zero_fill_says_so() {
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(&Ceilings::default(), 0);
+    arbiter
+        .place_all(vec![c(0x1010, 0x1018, vtable(), Tier::Proven)], &checkpoint)
+        .expect("no probe");
+    let layout = Layout {
+        // .rdata: 0x1000..0x1100 file bytes, zero fill to 0x2000; .text is
+        // not filled.
+        sections: vec![
+            (0x1000, 0x1100, 0x2000, false),
+            (0x3000, 0x3100, 0x4000, true),
+        ],
+        origin: ValueOrigin::File,
+    };
+    let (items, _) = arbiter.finish(&layout, &checkpoint).expect("no probe");
+    let got: Vec<_> = items
+        .iter()
+        .map(|i| (i.start, i.end, i.kind.clone(), i.value))
+        .collect();
+    let unknown = |width| ItemKind::Unknown { width };
+    assert_eq!(
+        got,
+        vec![
+            (
+                0x1000,
+                0x1010,
+                unknown(Width::NotAccessed),
+                ValueOrigin::File
+            ),
+            (0x1010, 0x1018, vtable(), ValueOrigin::File),
+            (
+                0x1018,
+                0x1100,
+                unknown(Width::NotAccessed),
+                ValueOrigin::File
+            ),
+            (
+                0x1100,
+                0x2000,
+                unknown(Width::ZeroFill),
+                ValueOrigin::ZeroFill
+            ),
+        ]
+    );
+}
+
+// ===========================================================================
+// One test per code, on images laid by hand
+// ===========================================================================
+
+const BASE: u64 = 0x1_4000_0000;
+
+fn put(bytes: &mut Vec<u8>, at: usize, value: &[u8]) {
+    if bytes.len() < at + value.len() {
+        bytes.resize(at + value.len(), 0);
+    }
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
+/// A POGO payload: the signature, then `(rva, size, name)` records.
+fn pogo(groups: &[(u32, u32, &str)]) -> Vec<u8> {
+    let mut out = b"PGU\0".to_vec();
+    for (rva, size, name) in groups {
+        out.extend_from_slice(&rva.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// An x64 image: `.text` at 0x1000, `.rdata` at 0x2000 with a TLS directory
+/// at 0x2000 (callback array at 0x2048: one callback, its null at 0x2050;
+/// `__xl_a` at 0x2040; the index at 0x2060), and, when `groups` is given, a
+/// debug directory at 0x2100 whose POGO payload at 0x2200 records them.
+fn tls_image(groups: Option<&[(u32, u32, &str)]>, tls_size: u32) -> PeImage {
+    let mut rdata = Vec::new();
+    put(&mut rdata, 0x10, &(BASE + 0x2060).to_le_bytes()); // AddressOfIndex
+    put(&mut rdata, 0x18, &(BASE + 0x2048).to_le_bytes()); // AddressOfCallBacks
+    put(&mut rdata, 0x48, &(BASE + 0x1000).to_le_bytes());
+    put(&mut rdata, 0x60, &[0; 8]);
+    let mut directories = vec![(9usize, 0x2000u32, tls_size)];
+    if let Some(groups) = groups {
+        let payload = pogo(groups);
+        let mut entry = [0u8; 28];
+        entry[12..16].copy_from_slice(&13u32.to_le_bytes());
+        entry[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        entry[20..24].copy_from_slice(&0x2200u32.to_le_bytes());
+        put(&mut rdata, 0x100, &entry);
+        put(&mut rdata, 0x200, &payload);
+        directories.push((6, 0x2100, 28));
+    }
+    rdata.resize(0x300, 0);
+    test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, vec![0xC3; 0x20]),
+            (".rdata", 0x2000, RDATA, rdata),
+        ],
+        &directories,
+        0x1000,
+    )
+}
+
+const XL: &[(u32, u32, &str)] = &[
+    (0x1000, 0x20, ".text$mn"),
+    (0x2040, 8, ".CRT$XLA"),
+    (0x2048, 8, ".CRT$XLB"),
+    (0x2050, 8, ".CRT$XLZ"),
+];
+
+fn map_of(image: &PeImage, ceilings: &Ceilings) -> DataMap {
+    build(
+        &ParsedImage::new(image),
+        &DataMapInputs::new(),
+        &DataMapOptions::new(),
+        ceilings,
+        ValueOrigin::File,
+        &Checkpoint::never(),
+    )
+    .expect("no probe")
+}
+
+fn codes(map: &DataMap) -> Vec<&'static str> {
+    map.diagnostics().iter().map(|d| d.code).collect()
+}
+
+#[test]
+fn pe0245_and_pe0260_an_image_without_pogo_or_relocations_is_noted_and_whole() {
+    let image = tls_image(None, 40);
+    let map = map_of(&image, &Ceilings::default());
+    let notes = map.diagnostics().notes();
+    assert!(
+        notes.iter().any(|n| n.code == POGO_ABSENT),
+        "{}",
+        map.diagnostics()
+    );
+    assert!(
+        notes.iter().any(|n| n.code == RELOCATIONS_STRIPPED),
+        "{}",
+        map.diagnostics()
+    );
+    assert_eq!(
+        map.status(),
+        &DataMapStatus::Complete,
+        "notes leave the map whole"
+    );
+    // Without the linker's brackets the TLS array is the directory's own.
+    assert!(map.crt_tables().found.is_empty());
+    assert_eq!(map.crt_tables().not_found.len(), 1);
+    let array = map.innermost_at(0x2048).expect("the array");
+    assert_eq!(
+        (array.start, array.end, array.kind.name()),
+        (0x2048, 0x2058, "pointer-table")
+    );
+    // The `.rdata` bytes no claim covers are unknown, end to end.
+    let mut cursor = 0x2000;
+    for item in map.items().iter().filter(|i| i.start >= 0x2000) {
+        assert_eq!(item.start, cursor, "the partition of .rdata is total");
+        cursor = item.end;
+    }
+    assert_eq!(cursor, 0x3000);
+}
+
+#[test]
+fn the_tls_table_is_proven_where_the_pogo_brackets_and_the_tls_directory_agree() {
+    let image = tls_image(Some(XL), 40);
+    let map = map_of(&image, &Ceilings::default());
+    assert!(!codes(&map).contains(&POGO_ABSENT));
+    let tables = &map.crt_tables().found;
+    assert_eq!(tables.len(), 1);
+    let table = &tables[0];
+    assert_eq!(
+        (table.kind, table.start, table.end, table.tier.clone()),
+        (CrtTableKind::TlsCallbacks, 0x2040, 0x2050, Tier::Proven)
+    );
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].target, Some(0x1000));
+    let path = map.item_at(0x2048);
+    assert_eq!(path.len(), 1, "the array is the table's body, not a child");
+    assert_eq!(
+        (path[0].start, path[0].end, &path[0].kind),
+        (
+            0x2040,
+            0x2058,
+            &ItemKind::CrtTable(CrtTableKind::TlsCallbacks)
+        )
+    );
+    assert!(
+        path[0]
+            .proofs
+            .iter()
+            .any(|p| p.rule_id() == "data.pogo-group")
+    );
+    let index = map.innermost_at(0x2060).expect("the TLS index");
+    assert_eq!(
+        index.kind,
+        ItemKind::Global {
+            ty: GlobalType::Header(HeaderGlobal::TlsIndex)
+        }
+    );
+    assert_eq!(
+        map.innermost_at(0x2000).map(|i| &i.kind),
+        Some(&ItemKind::Structure(HeaderStructure::TlsDirectory))
+    );
+}
+
+#[test]
+fn pe0246_a_pogo_group_outside_its_section_or_overlapping_another_is_ignored() {
+    let mut groups = XL.to_vec();
+    groups.push((0x9000, 8, ".outside"));
+    groups.push((0x2100, 0x40, ".big"));
+    groups.push((0x2120, 8, ".inside$big"));
+    let image = tls_image(Some(&groups), 40);
+    let map = map_of(&image, &Ceilings::default());
+    let found = map.diagnostics().by_code(POGO_RANGE_INVALID);
+    assert_eq!(found.len(), 3, "{}", map.diagnostics());
+    assert!(found.iter().any(|f| f.message.contains("`.outside`")));
+    assert!(found.iter().all(|f| f.severity == Severity::Degraded));
+    // The valid groups still tie the TLS table.
+    assert_eq!(map.crt_tables().found.len(), 1);
+}
+
+#[test]
+fn pe0244_a_refused_source_leaves_a_partial_map_built_from_the_rest() {
+    // A TLS directory too small for its layout: the directory is refused.
+    let image = tls_image(Some(XL), 8);
+    let map = map_of(&image, &Ceilings::default());
+    let found = map.diagnostics().by_code(DATA_MAP_SOURCE_REFUSED);
+    assert!(
+        found.iter().any(|f| f.subject == "the TLS directory"),
+        "{}",
+        map.diagnostics()
+    );
+    assert!(matches!(
+        map.status(),
+        DataMapStatus::Partial(reasons)
+            if reasons.contains(&PartialReason::SourceRefused { source: "the TLS directory" })
+    ));
+    assert!(
+        map.items().iter().any(|i| i.start >= 0x2000),
+        "the rest is mapped"
+    );
+}
+
+#[test]
+fn pe0259_the_claim_ceiling_names_the_count_reached_and_the_map_is_partial() {
+    let image = tls_image(Some(XL), 40);
+    let map = map_of(
+        &image,
+        &Ceilings {
+            claims: 2,
+            ..Ceilings::default()
+        },
+    );
+    let found = map.diagnostics().by_code(DATA_MAP_CEILING);
+    assert_eq!(found.len(), 1, "{}", map.diagnostics());
+    assert!(found[0].message.contains("MAX_DATA_CLAIMS_PER_IMAGE"));
+    match map.status() {
+        DataMapStatus::Partial(reasons) => assert!(reasons.iter().any(|r| matches!(
+            r,
+            PartialReason::Ceiling {
+                limit: "MAX_DATA_CLAIMS_PER_IMAGE",
+                cap: 2,
+                reached
+            } if *reached > 2
+        ))),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_memory_door_refuses_headers_that_are_not_a_pes_with_pe0244() {
+    let memory = remu64::memory::OwnedMemory::new();
+    let map = data_map_of_memory(
+        &memory,
+        0x1000_0000,
+        &DataMapInputs::new(),
+        &DataMapOptions::new(),
+    )
+    .expect("no probe");
+    assert!(map.items().is_empty());
+    assert_eq!(codes(&map), vec![DATA_MAP_SOURCE_REFUSED]);
+    assert!(matches!(map.status(), DataMapStatus::Partial(_)));
+}

@@ -190,7 +190,7 @@ pub(crate) fn build(
 ) -> Result<DataMap, Cancelled> {
     let mut gathered = sources::gather(parsed, inputs, options, ceilings, checkpoint)?;
     let image = parsed.image();
-    let mut arbiter = arbiter::Arbiter::new(ceilings.items, image.base());
+    let mut arbiter = arbiter::Arbiter::new(ceilings, image.base());
     arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
     arbiter.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
     let (items, mut arbitration) =
@@ -221,13 +221,29 @@ pub(crate) fn build(
 pub(crate) struct Ceilings {
     pub(crate) claims: usize,
     pub(crate) items: usize,
+    pub(crate) depth: usize,
+    pub(crate) contested_per_item: usize,
+    pub(crate) contested: usize,
+    pub(crate) proofs_per_item: usize,
+    pub(crate) diagnostics: usize,
+    pub(crate) steps: u64,
 }
 
 impl Default for Ceilings {
     fn default() -> Self {
+        use crate::limits::{
+            MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
+            MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_NESTING_DEPTH, MAX_DATA_PROOFS_PER_ITEM,
+        };
         Ceilings {
             claims: MAX_DATA_CLAIMS_PER_IMAGE,
             items: MAX_DATA_ITEMS_PER_IMAGE,
+            depth: MAX_DATA_NESTING_DEPTH,
+            contested_per_item: MAX_DATA_CONTESTED_PER_ITEM,
+            contested: MAX_DATA_CONTESTED_PER_IMAGE,
+            proofs_per_item: MAX_DATA_PROOFS_PER_ITEM,
+            diagnostics: MAX_DATA_DIAGNOSTICS_PER_IMAGE,
+            steps: MAX_DATA_ARBITER_STEPS,
         }
     }
 }

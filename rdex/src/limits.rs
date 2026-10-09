@@ -1716,6 +1716,54 @@ pub const MAX_DATA_CLAIMS_PER_IMAGE: usize = 1 << 22;
 /// Enforced by `data_map.rs`.
 pub const MAX_DATA_ITEMS_PER_IMAGE: usize = 1 << 21;
 
+/// The deepest the data map nests one item inside another (task K3b): 16
+/// levels. Real nesting is two deep (an import slot in the import address
+/// table, a table in a CRT group); the ceiling bounds the arbiter's descent
+/// and its recursion on hostile claims nested inside each other. A claim
+/// that would nest deeper is not placed, and a `PE0259` counts them.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_NESTING_DEPTH: usize = 16;
+
+/// The most contested claims the data map keeps on one item (task K3b): 64.
+/// A real item loses to at most a handful of rival readers; past the
+/// ceiling the rivals are counted in a `PE0259`, not kept.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_CONTESTED_PER_ITEM: usize = 64;
+
+/// The most contested claims the data map keeps in all (task K3b): 1 Mi,
+/// half the item ceiling. Past it they are counted in a `PE0259`, not kept.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_CONTESTED_PER_IMAGE: usize = 1 << 20;
+
+/// The most proofs the data map keeps on one item (task K3b): 64. An item
+/// merges the claims of every reader that saw it, a handful in practice;
+/// a vtable found without RTTI carries one proof per store, which a hostile
+/// image can multiply. Past the ceiling proofs are counted in a `PE0259`.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_PROOFS_PER_ITEM: usize = 64;
+
+/// The most findings the data map's arbiter records (task K3b): 4096
+/// `PE0257`s. A compiler's own output has none; past the ceiling they are
+/// counted in a `PE0259`, not kept.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_DIAGNOSTICS_PER_IMAGE: usize = 4096;
+
+/// The arbiter's step budget for one image (task K3b): 2^28 steps, each a
+/// node visited, moved, merged or a proof compared — 64 per claim at the
+/// claim ceiling. Placing a real claim costs a few steps (a lookup in a
+/// sorted map); overlapping or nested hostile claims cost more, and the
+/// budget bounds the total whatever their pattern. Past it the remaining
+/// claims are not placed, a `PE0259` names the steps spent, and the map is
+/// partial. A first guess, set from measurement in task K3h.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_ARBITER_STEPS: u64 = 1 << 28;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

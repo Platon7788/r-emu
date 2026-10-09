@@ -1,16 +1,53 @@
 //! The arbiter: claims in, a sorted and disjoint tree of items out (task
 //! K3b, design D1). The rules are the module doc's (`super`).
+//!
+//! # What bounds the work (K3b security review)
+//!
+//! A ceiling bounds the work, not only the result. Every list the arbiter
+//! grows has its own ceiling in [`crate::limits`], and reaching one is a
+//! `PE0259` naming the count reached with a partial map:
+//!
+//! * items, at every level: [`MAX_DATA_ITEMS_PER_IMAGE`];
+//! * nesting: [`MAX_DATA_NESTING_DEPTH`] levels, so a claim descends at most
+//!   that far and no recursion is deeper;
+//! * the contested claims of one item and of the map:
+//!   [`MAX_DATA_CONTESTED_PER_ITEM`], [`MAX_DATA_CONTESTED_PER_IMAGE`]; a
+//!   claim that loses is kept on one winner, not on every item it overlaps;
+//! * the proofs of one item: [`MAX_DATA_PROOFS_PER_ITEM`];
+//! * the findings: [`MAX_DATA_DIAGNOSTICS_PER_IMAGE`], and a `PE0257`
+//!   lists at most [`LISTED`] claims by name;
+//! * the work itself: every node visited, moved, merged or compared is a
+//!   step, at most [`MAX_DATA_ARBITER_STEPS`] in all; the probe is asked
+//!   every [`POLL_STEPS`] steps, and the claims past the budget are not
+//!   placed.
+//!
+//! The moves that could repeat (a contest absorbing an earlier contest's
+//! children) merge the smaller map into the larger, so each child moves
+//! `O(log n)` times; with the step budget on top, the total is bounded
+//! whatever the claims' pattern.
 
 use std::collections::BTreeMap;
 
 use super::sources::{Layout, display_name};
 use super::{
-    ContestedClaim, DataItem, HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason,
-    PointerTableShape, PointerTarget, ValueOrigin, Width,
+    Ceilings, ContestedClaim, DataItem, HeaderStructure, ItemExtent, ItemKind, ItemName,
+    PartialReason, PointerTableShape, PointerTarget, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::diagnostics::{DATA_CLAIMS_CONTESTED, DATA_MAP_CEILING, Diagnostics, Refusal};
 use crate::evidence::{ProofStep, Tier};
+#[cfg(doc)]
+use crate::limits::{
+    MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
+    MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_NESTING_DEPTH,
+    MAX_DATA_PROOFS_PER_ITEM,
+};
+
+/// The claims a `PE0257` names one by one; the rest are counted.
+const LISTED: usize = 8;
+
+/// How many steps pass between two asks of the probe.
+const POLL_STEPS: u64 = 1 << 16;
 
 /// One source's statement about a range.
 #[derive(Debug, Clone)]
@@ -44,59 +81,29 @@ fn rank(tier: &Tier) -> u8 {
     }
 }
 
-/// An item being built: its children in a map until the end.
+/// An item being built: its children in a map until the end, and how many
+/// levels lie below it (an upper bound: it never shrinks).
 #[derive(Debug)]
 struct Node {
     item: DataItem,
     kids: BTreeMap<u32, Node>,
+    height: usize,
 }
 
 impl Node {
-    fn of(claim: Claim) -> Node {
-        Node {
-            item: DataItem {
-                start: claim.start,
-                end: claim.end,
-                extent: claim.extent,
-                kind: claim.kind,
-                name: claim.name,
-                tier: claim.tier,
-                proofs: claim.proofs,
-                contested: Vec::new(),
-                children: Vec::new(),
-                value: ValueOrigin::File,
-            },
-            kids: BTreeMap::new(),
-        }
-    }
-
     fn contains(&self, start: u32, end: u32) -> bool {
         self.item.start <= start && end <= self.item.end
     }
 
-    /// A same-tier contest's item: an unknown range whose claims are all
+    /// A same-tier contest's item: an unknown range whose claims include
     /// `PE0257` rivals.
     fn is_contest(&self) -> bool {
         matches!(self.item.kind, ItemKind::Unknown { .. })
-            && !self.item.contested.is_empty()
             && self
                 .item
                 .contested
                 .iter()
                 .any(|c| c.code == Some(DATA_CLAIMS_CONTESTED))
-    }
-}
-
-/// `claim` as a contested claim with `code`.
-fn contested_of(claim: Claim, code: Option<&'static str>) -> ContestedClaim {
-    ContestedClaim {
-        start: claim.start,
-        end: claim.end,
-        kind: claim.kind,
-        name: claim.name,
-        tier: claim.tier,
-        proofs: claim.proofs,
-        code,
     }
 }
 
@@ -113,18 +120,17 @@ fn contested_item(item: DataItem, code: Option<&'static str>) -> ContestedClaim 
     }
 }
 
-/// The keys of the nodes of `level` that overlap `[start, end)`, ascending.
-fn overlapping(level: &BTreeMap<u32, Node>, start: u32, end: u32) -> Vec<u32> {
-    let mut keys = Vec::new();
-    for (key, node) in level.range(..end).rev() {
-        if node.item.end > start {
-            keys.push(*key);
-        } else {
-            break;
-        }
+/// `claim` as a contested claim with `code`.
+fn contested_of(claim: Claim, code: Option<&'static str>) -> ContestedClaim {
+    ContestedClaim {
+        start: claim.start,
+        end: claim.end,
+        kind: claim.kind,
+        name: claim.name,
+        tier: claim.tier,
+        proofs: claim.proofs,
+        code,
     }
-    keys.reverse();
-    keys
 }
 
 /// Whether an item of kind `parent` holds a claim of kind `child` as its
@@ -193,51 +199,168 @@ fn merge_kind(a: &ItemKind, b: &ItemKind) -> Option<ItemKind> {
     }
 }
 
+/// One ceiling's counter: how many were kept, how many were not.
+#[derive(Debug, Default, Clone, Copy)]
+struct Counter {
+    kept: u64,
+    dropped: u64,
+}
+
 /// The work counters and the findings of one arbitration.
 struct Ctx {
-    cap: usize,
-    count: usize,
-    dropped: u64,
+    ceilings: Ceilings,
+    base: u64,
+    steps: u64,
+    /// The step budget ran out: no claim is placed past it.
+    exhausted: bool,
+    items: Counter,
+    nesting: Counter,
+    contested: Counter,
+    proofs: Counter,
+    findings: Counter,
+    unplaced: u64,
     diagnostics: Diagnostics,
 }
 
 impl Ctx {
+    /// Charge `n` steps; `false` once the budget is spent.
+    fn step(&mut self, n: usize) -> bool {
+        self.steps = self.steps.saturating_add(n as u64);
+        if self.steps > self.ceilings.steps {
+            self.exhausted = true;
+        }
+        !self.exhausted
+    }
+
+    /// Room for one more item.
     fn room(&mut self) -> bool {
-        if self.count < self.cap {
-            self.count += 1;
+        if self.items.kept < self.ceilings.items as u64 {
+            self.items.kept += 1;
             true
         } else {
-            self.dropped += 1;
+            self.items.dropped += 1;
             false
         }
     }
+
+    /// Keep `claim` on `item`, under the per-item and the per-image ceiling.
+    fn contest(&mut self, item: &mut DataItem, claim: ContestedClaim) {
+        if item.contested.len() < self.ceilings.contested_per_item
+            && self.contested.kept < self.ceilings.contested as u64
+        {
+            self.contested.kept += 1;
+            item.contested.push(claim);
+        } else {
+            self.contested.dropped += 1;
+        }
+    }
+
+    /// Add `proof` to `item` unless it is there, under the per-item ceiling.
+    fn prove(&mut self, item: &mut DataItem, proof: ProofStep) {
+        self.step(item.proofs.len());
+        if item.proofs.contains(&proof) {
+            return;
+        }
+        if item.proofs.len() < self.ceilings.proofs_per_item {
+            item.proofs.push(proof);
+        } else {
+            self.proofs.dropped += 1;
+        }
+    }
+
+    /// Record a finding, under the ceiling.
+    fn say(&mut self, finding: Refusal) {
+        if self.findings.kept < self.ceilings.diagnostics as u64 {
+            self.findings.kept += 1;
+            self.diagnostics.push(finding);
+        } else {
+            self.findings.dropped += 1;
+        }
+    }
+
+    /// A node of `claim`, its proofs held to the ceiling.
+    fn node(&mut self, mut claim: Claim) -> Node {
+        if claim.proofs.len() > self.ceilings.proofs_per_item {
+            self.proofs.dropped += (claim.proofs.len() - self.ceilings.proofs_per_item) as u64;
+            claim.proofs.truncate(self.ceilings.proofs_per_item);
+        }
+        Node {
+            item: DataItem {
+                start: claim.start,
+                end: claim.end,
+                extent: claim.extent,
+                kind: claim.kind,
+                name: claim.name,
+                tier: claim.tier,
+                proofs: claim.proofs,
+                contested: Vec::new(),
+                children: Vec::new(),
+                value: ValueOrigin::File,
+            },
+            kids: BTreeMap::new(),
+            height: 0,
+        }
+    }
+}
+
+/// The keys of the nodes of `level` that overlap `[start, end)`, ascending,
+/// each a step.
+fn overlapping(level: &BTreeMap<u32, Node>, start: u32, end: u32, ctx: &mut Ctx) -> Vec<u32> {
+    let mut keys = Vec::new();
+    for (key, node) in level.range(..end).rev() {
+        if node.item.end > start {
+            keys.push(*key);
+        } else {
+            break;
+        }
+    }
+    keys.reverse();
+    ctx.step(keys.len() + 1);
+    keys
+}
+
+/// Merge `from` into `into`, the smaller into the larger, a step per move.
+fn merge_maps(into: &mut BTreeMap<u32, Node>, mut from: BTreeMap<u32, Node>, ctx: &mut Ctx) {
+    if from.len() > into.len() {
+        std::mem::swap(into, &mut from);
+    }
+    ctx.step(from.len());
+    into.extend(from);
 }
 
 /// What the arbitration adds to the map's findings.
 pub(super) struct Arbitration {
     pub(super) diagnostics: Diagnostics,
     pub(super) partial: Vec<PartialReason>,
+    /// The steps spent (read by the hostile-input test).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) steps: u64,
 }
 
 /// The arbiter of one image.
 pub(super) struct Arbiter {
     top: BTreeMap<u32, Node>,
     ctx: Ctx,
-    base: u64,
 }
 
 impl Arbiter {
-    /// An empty map of at most `cap` items, for an image at `base`.
-    pub(super) fn new(cap: usize, base: u64) -> Arbiter {
+    /// An empty map under `ceilings`, for an image at `base`.
+    pub(super) fn new(ceilings: &Ceilings, base: u64) -> Arbiter {
         Arbiter {
             top: BTreeMap::new(),
             ctx: Ctx {
-                cap,
-                count: 0,
-                dropped: 0,
+                ceilings: *ceilings,
+                base,
+                steps: 0,
+                exhausted: false,
+                items: Counter::default(),
+                nesting: Counter::default(),
+                contested: Counter::default(),
+                proofs: Counter::default(),
+                findings: Counter::default(),
+                unplaced: 0,
                 diagnostics: Diagnostics::new(),
             },
-            base,
         }
     }
 
@@ -256,11 +379,20 @@ impl Arbiter {
             ))
         });
         let mut stride = checkpoint.stride(PER_ITEM);
+        let mut next_poll = self.ctx.steps + POLL_STEPS;
         for claim in claims {
             if stride.tick() {
                 return Err(Cancelled);
             }
-            place_in(&mut self.top, claim, u32::MAX, &mut self.ctx, self.base);
+            if self.ctx.steps >= next_poll {
+                next_poll = self.ctx.steps + POLL_STEPS;
+                checkpoint.check()?;
+            }
+            if self.ctx.exhausted {
+                self.ctx.unplaced += 1;
+                continue;
+            }
+            place_in(&mut self.top, claim, u32::MAX, 0, &mut self.ctx);
         }
         Ok(())
     }
@@ -274,11 +406,20 @@ impl Arbiter {
     ) -> Result<(), Cancelled> {
         words.sort_by_key(|w| w.start);
         let mut stride = checkpoint.stride(PER_ITEM);
+        let mut next_poll = self.ctx.steps + POLL_STEPS;
         for word in words {
             if stride.tick() {
                 return Err(Cancelled);
             }
-            absorb(&mut self.top, word, u32::MAX, &mut self.ctx, self.base);
+            if self.ctx.steps >= next_poll {
+                next_poll = self.ctx.steps + POLL_STEPS;
+                checkpoint.check()?;
+            }
+            if self.ctx.exhausted {
+                self.ctx.unplaced += 1;
+                continue;
+            }
+            absorb(&mut self.top, word, u32::MAX, 0, &mut self.ctx);
         }
         Ok(())
     }
@@ -312,7 +453,7 @@ impl Arbiter {
                     gaps.push((cut, to, width));
                 }
             };
-            for key in overlapping(&self.top, start, end) {
+            for key in overlapping(&self.top, start, end, &mut self.ctx) {
                 let node = &self.top[&key];
                 if node.item.start > cursor {
                     add(cursor, node.item.start, &mut gaps);
@@ -327,7 +468,7 @@ impl Arbiter {
             if !self.ctx.room() {
                 continue;
             }
-            let node = Node::of(Claim {
+            let node = self.ctx.node(Claim {
                 start,
                 end,
                 extent: ItemExtent::Stated,
@@ -338,23 +479,7 @@ impl Arbiter {
             });
             self.top.insert(start, node);
         }
-        let mut partial = Vec::new();
-        if self.ctx.dropped > 0 {
-            let reached = self.ctx.cap as u64 + self.ctx.dropped;
-            self.ctx.diagnostics.push(Refusal::degraded(
-                "data map items",
-                format!(
-                    "the data map holds at most {} items (MAX_DATA_ITEMS_PER_IMAGE) and reached {reached}: the {} claims and gaps past the ceiling are not in the map",
-                    self.ctx.cap, self.ctx.dropped
-                ),
-                DATA_MAP_CEILING,
-            ));
-            partial.push(PartialReason::Ceiling {
-                limit: "MAX_DATA_ITEMS_PER_IMAGE",
-                cap: self.ctx.cap as u64,
-                reached,
-            });
-        }
+        let partial = self.ceilings_reached();
         let mut stride = checkpoint.stride(PER_ITEM);
         let items = into_items(self.top, layout, &mut stride)?;
         Ok((
@@ -362,8 +487,84 @@ impl Arbiter {
             Arbitration {
                 diagnostics: self.ctx.diagnostics,
                 partial,
+                steps: self.ctx.steps,
             },
         ))
+    }
+
+    /// A `PE0259` and a partial reason for each ceiling the arbitration
+    /// reached, naming the count reached.
+    fn ceilings_reached(&mut self) -> Vec<PartialReason> {
+        let c = self.ctx.ceilings;
+        let rows: [(&'static str, u64, u64, u64, &str); 6] = [
+            (
+                "MAX_DATA_ITEMS_PER_IMAGE",
+                c.items as u64,
+                self.ctx.items.kept + self.ctx.items.dropped,
+                self.ctx.items.dropped,
+                "claims and gaps past it are not in the map",
+            ),
+            (
+                "MAX_DATA_NESTING_DEPTH",
+                c.depth as u64,
+                c.depth as u64 + self.ctx.nesting.dropped,
+                self.ctx.nesting.dropped,
+                "claims nested deeper are not in the map",
+            ),
+            (
+                "MAX_DATA_CONTESTED_PER_ITEM and MAX_DATA_CONTESTED_PER_IMAGE",
+                c.contested as u64,
+                self.ctx.contested.kept + self.ctx.contested.dropped,
+                self.ctx.contested.dropped,
+                "contested claims past them are counted, not kept",
+            ),
+            (
+                "MAX_DATA_PROOFS_PER_ITEM",
+                c.proofs_per_item as u64,
+                c.proofs_per_item as u64 + self.ctx.proofs.dropped,
+                self.ctx.proofs.dropped,
+                "proofs past it are not kept on their item",
+            ),
+            (
+                "MAX_DATA_DIAGNOSTICS_PER_IMAGE",
+                c.diagnostics as u64,
+                self.ctx.findings.kept + self.ctx.findings.dropped,
+                self.ctx.findings.dropped,
+                "findings past it are counted, not kept",
+            ),
+            (
+                "MAX_DATA_ARBITER_STEPS",
+                c.steps,
+                self.ctx.steps,
+                self.ctx.unplaced,
+                "claims past the budget are not placed",
+            ),
+        ];
+        let mut partial = Vec::new();
+        for (limit, cap, reached, dropped, what) in rows {
+            let hit = if limit == "MAX_DATA_ARBITER_STEPS" {
+                self.ctx.exhausted
+            } else {
+                dropped > 0
+            };
+            if !hit {
+                continue;
+            }
+            // Ceiling findings are never themselves dropped.
+            self.ctx.diagnostics.push(Refusal::degraded(
+                "data map ceiling",
+                format!(
+                    "the data map reached its ceiling {limit} ({cap}): the count reached is {reached}, and the {dropped} {what}"
+                ),
+                DATA_MAP_CEILING,
+            ));
+            partial.push(PartialReason::Ceiling {
+                limit,
+                cap,
+                reached,
+            });
+        }
+        partial
     }
 }
 
@@ -373,7 +574,7 @@ fn into_items(
     layout: &Layout,
     stride: &mut crate::cancel::Stride<'_, '_>,
 ) -> Result<Vec<DataItem>, Cancelled> {
-    let mut out = Vec::with_capacity(level.len());
+    let mut out = Vec::new();
     for (_, node) in level {
         if stride.tick() {
             return Err(Cancelled);
@@ -396,14 +597,23 @@ fn described(kind: &ItemKind, start: u32, end: u32, base: u64) -> String {
     )
 }
 
-/// Place `claim` in `level` (whose items lie below `bound`).
-fn place_in(level: &mut BTreeMap<u32, Node>, claim: Claim, bound: u32, ctx: &mut Ctx, base: u64) {
-    let keys = overlapping(level, claim.start, claim.end);
+/// Place `claim` in `level`, `depth` levels down (whose items lie below
+/// `bound`). Answers the height of the node at this level that now holds
+/// the claim (0 when it was not placed).
+fn place_in(
+    level: &mut BTreeMap<u32, Node>,
+    claim: Claim,
+    bound: u32,
+    depth: usize,
+    ctx: &mut Ctx,
+) -> usize {
+    let keys = overlapping(level, claim.start, claim.end, ctx);
     if keys.is_empty() {
         if ctx.room() {
-            level.insert(claim.start, Node::of(claim));
+            let node = ctx.node(claim);
+            level.insert(node.item.start, node);
         }
-        return;
+        return 0;
     }
     if let [key] = keys[..] {
         let next_start = level
@@ -437,9 +647,16 @@ fn place_in(level: &mut BTreeMap<u32, Node>, claim: Claim, bound: u32, ctx: &mut
                 }
                 _ => None,
             };
+            // Only the last child can end past a grown end.
+            let kids_fit = |end: u32| {
+                node.kids
+                    .values()
+                    .next_back()
+                    .is_none_or(|k| k.item.end <= end)
+            };
             if let Some((end, extent)) = merged
                 && end <= next_start
-                && node.kids.values().all(|k| k.item.end <= end)
+                && kids_fit(end)
             {
                 node.item.kind = kind;
                 node.item.end = end;
@@ -450,89 +667,102 @@ fn place_in(level: &mut BTreeMap<u32, Node>, claim: Claim, bound: u32, ctx: &mut
                 if node.item.name.is_none() {
                     node.item.name = claim.name;
                 }
+                let height = node.height;
                 for proof in claim.proofs {
-                    if !node.item.proofs.contains(&proof) {
-                        node.item.proofs.push(proof);
-                    }
+                    ctx.prove(&mut node.item, proof);
                 }
-                return;
+                return height;
             }
         }
         if node.contains(claim.start, claim.end) && admits(&node.item.kind, &claim.kind) {
+            if depth + 1 >= ctx.ceilings.depth {
+                ctx.nesting.dropped += 1;
+                return 0;
+            }
             let end = node.item.end;
-            place_in(&mut node.kids, claim, end, ctx, base);
-            return;
+            let below = place_in(&mut node.kids, claim, end, depth + 1, ctx);
+            node.height = node.height.max(below + 1);
+            return node.height;
         }
     }
-    // A container of what it overlaps: it adopts them.
-    if keys.iter().all(|k| {
+    // A container of what it overlaps: it adopts them, unless that nests
+    // them past the depth ceiling.
+    let adopts = keys.iter().all(|k| {
         let node = &level[k];
         claim.start <= node.item.start
             && node.item.end <= claim.end
             && admits(&claim.kind, &node.item.kind)
-    }) {
-        if !ctx.room() {
-            return;
+    });
+    if adopts {
+        let height = 1 + keys.iter().map(|k| level[k].height).max().unwrap_or(0);
+        if depth + height >= ctx.ceilings.depth {
+            ctx.nesting.dropped += 1;
+            return 0;
         }
-        let mut node = Node::of(claim);
+        if !ctx.room() {
+            return 0;
+        }
+        let mut node = ctx.node(claim);
+        node.height = height;
+        ctx.step(keys.len());
         for key in keys {
             let kid = level.remove(&key).expect("an overlapping key");
             node.kids.insert(key, kid);
         }
         level.insert(node.item.start, node);
-        return;
+        return height;
     }
-    conflict(level, claim, keys, ctx, base);
+    conflict(level, claim, keys, ctx)
 }
 
 /// `claim` overlaps the nodes at `keys` and nests with none of them: the
 /// better tier wins, and a tie is a contest (`PE0257`).
-fn conflict(
-    level: &mut BTreeMap<u32, Node>,
-    claim: Claim,
-    keys: Vec<u32>,
-    ctx: &mut Ctx,
-    base: u64,
-) {
+fn conflict(level: &mut BTreeMap<u32, Node>, claim: Claim, keys: Vec<u32>, ctx: &mut Ctx) -> usize {
     let mine = rank(&claim.tier);
-    let best = keys
+    // A better tier holds some of the bytes: the claim is kept on the first
+    // item that beat it (once, not on every item it overlaps).
+    if let Some(key) = keys
         .iter()
-        .map(|k| rank(&level[k].item.tier))
-        .min()
-        .unwrap_or(u8::MAX);
-    if best < mine {
-        // A better tier holds the bytes: the claim is kept on each item that
-        // beat it.
-        for key in &keys {
-            let node = level.get_mut(key).expect("an overlapping key");
-            if rank(&node.item.tier) < mine {
-                node.item.contested.push(contested_of(claim.clone(), None));
-            }
-        }
-        return;
+        .find(|k| rank(&level[*k].item.tier) < mine)
+        .copied()
+    {
+        let node = level.get_mut(&key).expect("an overlapping key");
+        ctx.contest(&mut node.item, contested_of(claim, None));
+        return 0;
     }
     let removed: Vec<Node> = keys
         .iter()
         .map(|k| level.remove(k).expect("an overlapping key"))
         .collect();
+    ctx.step(removed.len());
+    let best = removed
+        .iter()
+        .map(|n| rank(&n.item.tier))
+        .min()
+        .unwrap_or(u8::MAX);
     if best > mine {
         // The claim beats every item it overlaps: they are kept on it, and
-        // their children it holds stay its children.
-        let mut node = Node::of(claim);
+        // the children it holds stay its children.
+        let mut node = ctx.node(claim);
         for old in removed {
+            node.height = node.height.max(old.height);
+            ctx.step(old.kids.len());
+            let mut adopted = BTreeMap::new();
             for (key, kid) in old.kids {
                 if node.contains(kid.item.start, kid.item.end)
                     && admits(&node.item.kind, &kid.item.kind)
                 {
-                    node.kids.insert(key, kid);
+                    adopted.insert(key, kid);
                 } else {
-                    node.item.contested.push(contested_item(kid.item, None));
+                    ctx.contest(&mut node.item, contested_item(kid.item, None));
                 }
             }
-            node.item.contested.push(contested_item(old.item, None));
+            merge_maps(&mut node.kids, adopted, ctx);
+            ctx.contest(&mut node.item, contested_item(old.item, None));
         }
+        let height = node.height;
         level.insert(node.item.start, node);
-        return;
+        return height;
     }
     // Same tier: never a pick. One unknown item covers them all.
     let start = removed
@@ -547,45 +777,8 @@ fn conflict(
         .chain([claim.end])
         .max()
         .unwrap_or(claim.end);
-    let mut rivals = Vec::new();
-    let mut kids = BTreeMap::new();
-    let mut said = Vec::new();
-    for old in removed {
-        kids.extend(old.kids);
-        let contest = matches!(old.item.kind, ItemKind::Unknown { .. })
-            && old
-                .item
-                .contested
-                .iter()
-                .any(|c| c.code == Some(DATA_CLAIMS_CONTESTED));
-        if contest {
-            rivals.extend(old.item.contested);
-        } else {
-            said.push(described(
-                &old.item.kind,
-                old.item.start,
-                old.item.end,
-                base,
-            ));
-            let code = (rank(&old.item.tier) == mine).then_some(DATA_CLAIMS_CONTESTED);
-            rivals.push(contested_item(old.item, code));
-        }
-    }
-    said.push(described(&claim.kind, claim.start, claim.end, base));
     let tier = claim.tier.clone();
-    ctx.diagnostics.push(Refusal::degraded(
-        format!("data at {:#x}", base + u64::from(start)),
-        format!(
-            "the claims {} overlap at tier {}, and neither nests in the other: the range {:#x}..{:#x} is one contested item of unknown kind, and neither claim is picked",
-            said.join(" and "),
-            tier.name(),
-            base + u64::from(start),
-            base + u64::from(end)
-        ),
-        DATA_CLAIMS_CONTESTED,
-    ));
-    rivals.push(contested_of(claim, Some(DATA_CLAIMS_CONTESTED)));
-    let item = DataItem {
+    let mut contest = ctx.node(Claim {
         start,
         end,
         extent: ItemExtent::Stated,
@@ -593,26 +786,79 @@ fn conflict(
             width: Width::NotAccessed,
         },
         name: None,
-        tier,
+        tier: tier.clone(),
         proofs: Vec::new(),
-        contested: rivals,
-        children: Vec::new(),
-        value: ValueOrigin::File,
+    });
+    let mut said = Vec::new();
+    let mut unsaid = 0usize;
+    for old in removed {
+        contest.height = contest.height.max(old.height);
+        let was_contest = old.is_contest();
+        merge_maps(&mut contest.kids, old.kids, ctx);
+        if was_contest {
+            ctx.step(old.item.contested.len());
+            for rival in old.item.contested {
+                // Already counted once against the image's ceiling.
+                if contest.item.contested.len() < ctx.ceilings.contested_per_item {
+                    contest.item.contested.push(rival);
+                } else {
+                    ctx.contested.dropped += 1;
+                }
+            }
+        } else {
+            if said.len() < LISTED {
+                said.push(described(
+                    &old.item.kind,
+                    old.item.start,
+                    old.item.end,
+                    ctx.base,
+                ));
+            } else {
+                unsaid += 1;
+            }
+            let code = (rank(&old.item.tier) == mine).then_some(DATA_CLAIMS_CONTESTED);
+            ctx.contest(&mut contest.item, contested_item(old.item, code));
+        }
+    }
+    said.push(described(&claim.kind, claim.start, claim.end, ctx.base));
+    let more = if unsaid == 0 {
+        String::new()
+    } else {
+        format!(" and {unsaid} more")
     };
-    level.insert(start, Node { item, kids });
+    ctx.say(Refusal::degraded(
+        format!("data at {:#x}", ctx.base + u64::from(start)),
+        format!(
+            "the claims {}{more} overlap at tier {}, and neither nests in the other: the range {:#x}..{:#x} is one contested item of unknown kind, and neither claim is picked",
+            said.join(" and "),
+            tier.name(),
+            ctx.base + u64::from(start),
+            ctx.base + u64::from(end)
+        ),
+        DATA_CLAIMS_CONTESTED,
+    ));
+    ctx.contest(
+        &mut contest.item,
+        contested_of(claim, Some(DATA_CLAIMS_CONTESTED)),
+    );
+    let height = contest.height;
+    level.insert(start, contest);
+    height
 }
 
 /// Absorb a relocated word into the innermost item of `level` that holds
 /// it; place it as a pointer where none does.
-fn absorb(level: &mut BTreeMap<u32, Node>, word: Word, bound: u32, ctx: &mut Ctx, base: u64) {
+fn absorb(level: &mut BTreeMap<u32, Node>, word: Word, bound: u32, depth: usize, ctx: &mut Ctx) {
     let end = word.start.saturating_add(u32::from(word.width));
-    let keys = overlapping(level, word.start, end);
+    let keys = overlapping(level, word.start, end, ctx);
     if let [key] = keys[..] {
         let node = level.get_mut(&key).expect("an overlapping key");
         if node.contains(word.start, end) {
-            if !overlapping(&node.kids, word.start, end).is_empty() {
+            if depth + 1 < ctx.ceilings.depth
+                && !overlapping(&node.kids, word.start, end, ctx).is_empty()
+            {
                 let parent_end = node.item.end;
-                absorb(&mut node.kids, word, parent_end, ctx, base);
+                absorb(&mut node.kids, word, parent_end, depth + 1, ctx);
                 return;
             }
             // The word is the item's own: a typed global exactly one pointer
@@ -625,15 +871,14 @@ fn absorb(level: &mut BTreeMap<u32, Node>, word: Word, bound: u32, ctx: &mut Ctx
                 )
             {
                 let proof = ProofStep::Relocation {
-                    at: base + u64::from(word.start),
+                    at: ctx.base + u64::from(word.start),
                 };
-                if !node.item.proofs.contains(&proof) {
-                    node.item.proofs.push(proof);
-                }
+                ctx.prove(&mut node.item, proof);
             }
             return;
         }
     }
+    let at = ctx.base + u64::from(word.start);
     place_in(
         level,
         Claim {
@@ -645,12 +890,10 @@ fn absorb(level: &mut BTreeMap<u32, Node>, word: Word, bound: u32, ctx: &mut Ctx
             },
             name: None,
             tier: Tier::Proven,
-            proofs: vec![ProofStep::Relocation {
-                at: base + u64::from(word.start),
-            }],
+            proofs: vec![ProofStep::Relocation { at }],
         },
         bound,
+        depth,
         ctx,
-        base,
     );
 }

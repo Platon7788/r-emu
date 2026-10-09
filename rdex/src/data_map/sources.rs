@@ -7,8 +7,8 @@ use object::pe;
 
 use super::arbiter::{Claim, Word};
 use super::{
-    Ceilings, ClassRef, CrtTable, CrtTableKind, CrtTables, DataMapInputs, DataMapOptions,
-    HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason,
+    Ceilings, ClassRef, CrtSearch, CrtTable, CrtTableKind, CrtTables, DataMapInputs,
+    DataMapOptions, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason,
     PointerTableShape, PointerTarget, RttiObject, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
@@ -358,18 +358,35 @@ pub(super) fn gather(
         ],
         ..CrtTables::default()
     };
-    if let Some(table) = tls_table(image, &groups, width) {
-        let end = table.end + width;
-        sink.push(claim(
-            table.start,
-            end,
-            ItemExtent::Stated,
-            ItemKind::CrtTable(CrtTableKind::TlsCallbacks),
-            None,
-            Tier::Proven,
-            table.proofs.clone(),
-        ))?;
-        crt_tables.found.push(table);
+    match tls_table(image, &groups, width) {
+        Ok(table) => {
+            let end = table.end + width;
+            // The directory's array is the table's body: the table holds it.
+            sink.claims.retain(|c| {
+                !(matches!(
+                    c.kind,
+                    ItemKind::PointerTable {
+                        shape: PointerTableShape::TlsCallbacks,
+                        ..
+                    }
+                ) && table.start <= c.start
+                    && c.end <= end)
+            });
+            sink.push(claim(
+                table.start,
+                end,
+                ItemExtent::Stated,
+                ItemKind::CrtTable(CrtTableKind::TlsCallbacks),
+                None,
+                Tier::Proven,
+                table.proofs.clone(),
+            ))?;
+            crt_tables.found.push(table);
+        }
+        Err(why) => crt_tables.not_found.push(CrtSearch {
+            kind: CrtTableKind::TlsCallbacks,
+            reasons: vec![why],
+        }),
     }
 
     // --- Relocated words, absorbed last.
@@ -1006,6 +1023,9 @@ fn valid_groups(
     groups.sort();
     let sections = image.sections();
     let mut invalid: BTreeMap<usize, String> = BTreeMap::new();
+    // The group reaching furthest so far: a later group starting before its
+    // end overlaps it.
+    let mut furthest: Option<(usize, u64)> = None;
     for (i, (rva, size, name)) in groups.iter().enumerate() {
         let end = u64::from(*rva) + u64::from(*size);
         let inside = sections
@@ -1019,15 +1039,19 @@ fn valid_groups(
                 ),
             );
         }
-        if let Some((next_rva, _, next_name)) = groups.get(i + 1)
-            && end > u64::from(*next_rva)
+        if let Some((j, reach)) = furthest
+            && u64::from(*rva) < reach
             && *size != 0
         {
+            let (other_rva, other_size, other) = &groups[j];
             let why = format!(
-                "the POGO group `{name}` at RVA {rva:#x}, {size:#x} bytes, overlaps `{next_name}` at RVA {next_rva:#x}"
+                "the POGO group `{name}` at RVA {rva:#x}, {size:#x} bytes, overlaps `{other}` at RVA {other_rva:#x}, {other_size:#x} bytes"
             );
-            invalid.entry(i).or_insert_with(|| why.clone());
-            invalid.entry(i + 1).or_insert(why);
+            invalid.entry(j).or_insert_with(|| why.clone());
+            invalid.entry(i).or_insert(why);
+        }
+        if furthest.is_none_or(|(_, reach)| end > reach) {
+            furthest = Some((i, end));
         }
     }
     for why in invalid.values() {
@@ -1048,34 +1072,58 @@ fn valid_groups(
 /// The `__xl` table: the TLS directory's callback array starts one word
 /// past the `.CRT$XLA` group, which is one word long, and ends at the null
 /// word the `.CRT$XLZ` group holds. The linker's record and the loader's
-/// directory agree, so the bounds are proven; anything else is not this
-/// task's to judge (K3c ties the rest and names a disagreement, `PE0256`).
-fn tls_table(image: &PeImage, groups: &[(u32, u32, String)], width: u32) -> Option<CrtTable> {
-    let tls = image.tls_directory().ok()??;
+/// directory agree, so the bounds are proven. Anything else is why the
+/// table was not found; a disagreement is not this task's to judge (K3c
+/// ties the rest and names one, `PE0256`).
+fn tls_table(
+    image: &PeImage,
+    groups: &[(u32, u32, String)],
+    width: u32,
+) -> Result<CrtTable, String> {
+    let tls = match image.tls_directory() {
+        Ok(Some(tls)) => tls,
+        Ok(None) => return Err("the image has no TLS directory".to_string()),
+        Err(error) => return Err(format!("the TLS directory was refused: {error:#}")),
+    };
     if tls.callbacks_address == 0 {
-        return None;
+        return Err("the TLS directory names no callback array".to_string());
     }
-    let array = rva_in(image, tls.callbacks_address)?;
+    let array = rva_in(image, tls.callbacks_address)
+        .ok_or("the TLS callback array lies outside the image")?;
     let group = |name: &str| groups.iter().find(|(_, _, n)| n == name);
-    let (a, a_size, _) = group(".CRT$XLA")?;
-    let (z, z_size, _) = group(".CRT$XLZ")?;
-    let count = u32::try_from(tls.callbacks.len()).ok()?;
-    let terminator = array.checked_add(count.checked_mul(width)?)?;
-    if *a_size != width || a.checked_add(width)? != array || *z != terminator || *z_size != width {
-        return None;
+    let (Some((a, a_size, _)), Some((z, z_size, _))) = (group(".CRT$XLA"), group(".CRT$XLZ"))
+    else {
+        return Err(
+            "no valid POGO group `.CRT$XLA` and `.CRT$XLZ`: the brackets are not recorded"
+                .to_string(),
+        );
+    };
+    let terminator = u32::try_from(tls.callbacks.len())
+        .ok()
+        .and_then(|n| n.checked_mul(width))
+        .and_then(|len| array.checked_add(len));
+    if *a_size != width
+        || a.checked_add(width) != Some(array)
+        || Some(*z) != terminator
+        || *z_size != width
+    {
+        return Err(format!(
+            "the POGO brackets `.CRT$XLA` at {a:#x} ({a_size:#x} bytes) and `.CRT$XLZ` at {z:#x} ({z_size:#x} bytes) do not bracket the TLS directory's array at {array:#x} of {} callbacks",
+            tls.callbacks.len()
+        ));
     }
     let entries = tls
         .callbacks
         .iter()
-        .enumerate()
-        .map(|(i, &target)| super::CrtEntry {
-            slot: array + u32::try_from(i).unwrap_or(0) * width,
+        .zip(0u32..)
+        .map(|(&target, i)| super::CrtEntry {
+            slot: array + i * width,
             target: rva_in(image, target),
             constructs: Vec::new(),
             registers: Vec::new(),
         })
         .collect();
-    Some(CrtTable {
+    Ok(CrtTable {
         kind: CrtTableKind::TlsCallbacks,
         start: *a,
         end: *z,
