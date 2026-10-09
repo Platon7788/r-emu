@@ -4376,3 +4376,32 @@ fn an_uncertain_tail_is_an_unseen_frame_and_leaves_the_types_closed() {
         reasons_at(&census, a)
     );
 }
+
+/// Only a preparation ceiling other than the deleting-destructor search cuts
+/// every lifecycle: a refusal of another code, or that search's own ceiling,
+/// leaves the parked constructor deciding (fix round G4, M-4). Closes the
+/// open survivor `replace && with || in LifeAnalysis::new_under`.
+#[test]
+fn only_a_store_ceiling_cuts_every_lifecycle() {
+    let a = 0x40_0000u64;
+    let s = 0x30_0000u64;
+    for (code, subject) in [
+        (CENSUS_STACK_UNBOUNDED, "vptr stores"),
+        (CENSUS_ANALYSIS_CAPPED, super::prepare::SEED_SEARCH),
+    ] {
+        let mut l = lifecycle();
+        l.prepared.refusals.push(refused(code, subject, "a refusal"));
+        let oa = object(l.vt);
+        let bytes = stack(&[l.ctor_ret, a]);
+        let regions = [(a, oa.as_slice()), (s, bytes.as_slice())];
+        let walked = heaps(vec![block(a, 0x20, BlockState::Busy)]);
+        let threads = [ThreadRoots::new(1, 8, (s, s + 0x10)).with_context(s, vec![])];
+        let census = run(&regions, &walked, &l.prepared, &threads, &l.code);
+        assert_eq!(
+            life_at(&census, a),
+            Some("in_construction"),
+            "{code} {subject}: {:?}",
+            reasons_at(&census, a)
+        );
+    }
+}

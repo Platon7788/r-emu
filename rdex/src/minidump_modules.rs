@@ -3446,6 +3446,8 @@ mod tests {
                 state: 0x1_0000,
                 ..row(0x30_0000, 0x30_0000, 0x1000, 0x02, MEM_IMAGE)
             },
+            // A committed row of another type is no image allocation.
+            row(0x40_0000, 0x40_0000, 0x1000, 0x02, 0x2_0000),
         ];
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
