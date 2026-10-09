@@ -1,0 +1,1989 @@
+# The class-recovery truth of globals-x64-nogr-od-mt (task CLASS-EVAL), read from globals.pdb by examples/class_eval.rs --extract; format in tests/class_witness/eval.rs.
+binary	globals-x64-nogr-od-mt	machine=x64	ptr=8
+atexit	00001310	-	source=explicit	global=-	name=gw_on_exit
+atexit	0006ed50	00084dc0	source=destructor	global=gw::g_base_array	name=gw::`dynamic atexit destructor for 'g_base_array''
+atexit	0006ed80	00084df0	source=destructor	global=gw::g_inline	name=gw::`dynamic atexit destructor for 'g_inline''
+atexit	0006eda0	00084e30	source=destructor	global=gw::g_multi	name=gw::`dynamic atexit destructor for 'g_multi''
+atexit	0006edc0	00084da8	source=destructor	global=gw::g_out_of_line	name=gw::`dynamic atexit destructor for 'g_out_of_line''
+atexit	0006ede0	00084e00	source=destructor	global=gw::g_plain	name=gw::`dynamic atexit destructor for 'g_plain''
+atexit	0006ee00	00084e08	source=destructor	global=gw::g_vderived	name=gw::`dynamic atexit destructor for 'g_vderived''
+base	DNameStatusNode@@	DNameNode@@	virtual=0	offset=0
+base	Multi@gw@@	Left@gw@@	virtual=0	offset=0
+base	Multi@gw@@	Right@gw@@	virtual=0	offset=16
+base	OutOfLine@gw@@	Base@gw@@	virtual=0	offset=0
+base	VDerived@gw@@	VBase@gw@@	virtual=1	vbptr=0	vbindex=1
+base	bad_exception@std@@	exception@std@@	virtual=0	offset=0
+base	charNode@@	DNameNode@@	virtual=0	offset=0
+base	pDNameNode@@	DNameNode@@	virtual=0	offset=0
+base	pairNode@@	DNameNode@@	virtual=0	offset=0
+base	pcharNode@@	DNameNode@@	virtual=0	offset=0
+class	Base@gw@@	name=gw::Base	size=16
+class	DNameNode@@	name=DNameNode	size=8
+class	DNameStatusNode@@	name=DNameStatusNode	size=16
+class	Left@gw@@	name=gw::Left	size=16
+class	Literal@gw@@	name=gw::Literal	size=16
+class	Multi@gw@@	name=gw::Multi	size=40
+class	OutOfLine@gw@@	name=gw::OutOfLine	size=24
+class	Right@gw@@	name=gw::Right	size=16
+class	VBase@gw@@	name=gw::VBase	size=16
+class	VDerived@gw@@	name=gw::VDerived	size=40
+class	bad_exception@std@@	name=std::bad_exception	size=24
+class	charNode@@	name=charNode	size=16
+class	exception@std@@	name=std::exception	size=24
+class	pDNameNode@@	name=pDNameNode	size=16
+class	pairNode@@	name=pairNode	size=32
+class	pcharNode@@	name=pcharNode	size=24
+class	type_info@@	name=type_info	size=24
+crt	c	a=0006f2f8	z=0006f340	slots=8	section=.rdata
+crt	d	a=0006f348	z=0006f358	slots=1	section=.rdata
+crt	i	a=0006f360	z=0006f3a0	slots=7	section=.rdata
+crt	l	a=0006f3a8	z=0006f3c0	slots=2	section=.rdata
+crt	p	a=0006f3c8	z=0006f3e8	slots=3	section=.rdata
+crt	t	a=0006f3f0	z=0006f3f8	slots=0	section=.rdata
+crtentry	c	0006f300	target=00002ca0	name=pre_cpp_initialization
+crtentry	c	0006f308	target=00001040	name=gw::`dynamic initializer for 'g_inline''
+crtentry	c	0006f310	target=000010a0	name=gw::`dynamic initializer for 'g_out_of_line''
+crtentry	c	0006f318	target=00001070	name=gw::`dynamic initializer for 'g_multi''
+crtentry	c	0006f320	target=00001130	name=gw::`dynamic initializer for 'g_vderived''
+crtentry	c	0006f328	target=00001000	name=gw::`dynamic initializer for 'g_base_array''
+crtentry	c	0006f330	target=000010d0	name=gw::`dynamic initializer for 'g_plain''
+crtentry	c	0006f338	target=00001100	name=gw::`dynamic initializer for 'g_registered''
+crtentry	d	0006f350	target=00001160	name=gw::`dynamic initializer for 't_dynamic''
+crtentry	i	0006f368	target=00002bd0	name=pre_c_initialization
+crtentry	i	0006f370	target=00002c90	name=post_pgo_initialization
+crtentry	i	0006f378	target=0005f7bc	name=initialize_multibyte
+crtentry	i	0006f380	target=00056dec	name=__acrt_initialize_stdio
+crtentry	i	0006f388	target=00057f14	name=__acrt_initialize_fmode
+crtentry	i	0006f390	target=0006b4e0	name=__acrt_initialize_fma3
+crtentry	i	0006f398	target=00001330	name=gw_c_initializer
+crtentry	l	0006f3b0	target=00001340	name=gw_tls_callback
+crtentry	l	0006f3b8	target=00002500	name=__dyn_tls_init
+crtentry	p	0006f3d0	target=00023970	name=__acrt_uninitialize_locale
+crtentry	p	0006f3d8	target=0006a1a8	name=__dcrt_terminate_console_output
+crtentry	p	0006f3e0	target=00056f38	name=__acrt_uninitialize_stdio
+field	Base@gw@@	b	offset=8	width=4	type=int
+field	DNameStatusNode@@	me	offset=8	width=4	type=DNameStatus
+field	DNameStatusNode@@	myLen	offset=12	width=4	type=int
+field	Left@gw@@	lv	offset=8	width=4	type=int
+field	Literal@gw@@	x	offset=8	width=4	type=int
+field	Multi@gw@@	m	offset=32	width=4	type=int
+field	OutOfLine@gw@@	o	offset=16	width=4	type=int
+field	Right@gw@@	rv	offset=8	width=4	type=int
+field	VBase@gw@@	vb	offset=8	width=4	type=int
+field	VDerived@gw@@	vd	offset=8	width=4	type=int
+field	charNode@@	me	offset=8	width=1	type=char
+field	exception@std@@	_Data	offset=8	width=16	type=__std_exception_data
+field	pDNameNode@@	me	offset=8	width=8	type=DName*
+field	pairNode@@	left	offset=8	width=8	type=const DNameNode*
+field	pairNode@@	myLen	offset=24	width=4	type=int
+field	pairNode@@	right	offset=16	width=8	type=const DNameNode*
+field	pcharNode@@	me	offset=8	width=8	type=const char*
+field	pcharNode@@	myLen	offset=16	width=4	type=int
+field	type_info@@	_Data	offset=8	width=16	type=__std_type_info_data
+gdata	000026ec		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00002700		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000028b4		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000028c8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0000296c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00002980		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00002b60		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00002b74		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00011af0		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00011b1c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00011b3c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00011b4c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00011b6c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00011bb8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000123cc		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000144b4		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000144d4		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00014bb4		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00018120		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001813c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001819c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000181d0		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	00018230		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001928c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	000192bc		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001931c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001ade8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001ae00		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001cfd8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001d02c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001d7e4		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001d80c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001d860		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001d874		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0001d8e0		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0005f26c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0005f2a8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0005f2e8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
+gdata	0006d480	_guard_dispatch_icall_nop	scope=global	section=.text	size=1	kind=global	class=-	count=-	width=1	own=0	type=const unsigned char
+gdata	0006d4a0	_guard_xfg_dispatch_icall_nop	scope=global	section=.text	size=1	kind=global	class=-	count=-	width=1	own=0	type=const unsigned char
+gdata	0006f2c0	__guard_check_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	0006f2c8	__guard_xfg_check_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	0006f2d0	__guard_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	0006f2d8	__guard_xfg_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	0006f2e0	__guard_xfg_table_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	0006f2e8	__castguard_check_failure_os_handled_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*)*
+gdata	0006f2f0	__guard_memcpy_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void* (void*,void*,unsigned __int64)*
+gdata	0006f2f8	__xc_a	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=8	own=0	type=void ()*[0]
+gdata	0006f300	pre_cpp_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()*
+gdata	0006f308	gw::g_inline$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f310	gw::g_out_of_line$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f318	gw::g_multi$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f320	gw::g_vderived$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f328	gw::g_base_array$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f330	gw::g_plain$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f338	gw::g_registered$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f340	__xc_z	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=8	own=0	type=void ()*[0]
+gdata	0006f348	__xd_a	scope=local	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void ()*
+gdata	0006f350	gw::t_dynamic$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
+gdata	0006f358	__xd_z	scope=local	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void ()*
+gdata	0006f360	__xi_a	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=8	own=0	type=int ()*[0]
+gdata	0006f368	pre_c_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()*
+gdata	0006f370	post_pgo_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()*
+gdata	0006f378	__acrt_multibyte_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
+gdata	0006f380	__acrt_stdio_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
+gdata	0006f388	__acrt_fmode_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
+gdata	0006f390	__acrt_tran_fma3_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
+gdata	0006f398	gw_xiu_entry	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=int ()* const
+gdata	0006f3a0	__xi_z	scope=global	section=.rdata	size=0	kind=crt-bracket	class=-	count=0	width=8	own=0	type=int ()*[0]
+gdata	0006f3a8	__xl_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
+gdata	0006f3b0	gw_tls_entry	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void (void*,unsigned long,void*)* const
+gdata	0006f3b8	__xl_c	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
+gdata	0006f3c0	__xl_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
+gdata	0006f3c8	__xp_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
+gdata	0006f3d0	__acrt_locale_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()* const
+gdata	0006f3d8	__dcrt_console_output_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()* const
+gdata	0006f3e0	__acrt_stdio_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()* const
+gdata	0006f3e8	__xp_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
+gdata	0006f3f0	__xt_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
+gdata	0006f3f8	__xt_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
+gdata	0006f400	gw::g_const_table	scope=local	section=.rdata	size=24	kind=global	class=-	count=6	width=4	own=1	type=const int[6]
+gdata	0006f418	gw::g_name_array	scope=local	section=.rdata	size=34	kind=global	class=-	count=34	width=1	own=1	type=const char[34]
+gdata	0006f440	gw::g_fn_table	scope=local	section=.rdata	size=24	kind=pointer-table	class=-	count=3	width=8	own=1	type=int (int)* const[3]
+gdata	0006f458	gw::g_decoy_bracket	scope=local	section=.rdata	size=32	kind=pointer-table	class=-	count=4	width=8	own=1	type=void ()* const[4]
+gdata	0006f4d0	gw::Literal::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=1	width=8	own=1	type=void ()* const[1]
+gdata	0006f4d8	gw::Base::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f4e8	gw::OutOfLine::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f4f8	gw::Left::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f508	gw::Right::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f518	gw::Multi::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f528	gw::Multi::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f538	gw::VBase::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f548	gw::VDerived::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
+gdata	0006f570	__dyn_tls_init_callback	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)* const
+gdata	0006f578	FH4::s_negLengthTab	scope=global	section=.rdata	size=16	kind=global	class=-	count=16	width=1	own=0	type=const char[16]
+gdata	0006f588	FH4::s_shiftTab	scope=global	section=.rdata	size=16	kind=global	class=-	count=16	width=1	own=0	type=const unsigned char[16]
+gdata	0006f5a0	ExceptionTemplate	scope=local	section=.rdata	size=152	kind=global-class	class=_EXCEPTION_RECORD@@	count=-	width=-	own=0	type=_EXCEPTION_RECORD
+gdata	0006f640	ExceptionTemplate	scope=local	section=.rdata	size=152	kind=global-class	class=_EXCEPTION_RECORD@@	count=-	width=-	own=0	type=_EXCEPTION_RECORD
+gdata	0006f6d8	_pDestructExceptionObject	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (EHExceptionRecord*,unsigned char)* const
+gdata	0006f6e8	std::exception::`vftable'	scope=global	section=.rdata	size=24	kind=vtable	class=-	count=3	width=8	own=0	type=void ()* const[3]
+gdata	0006f718	std::bad_exception::`vftable'	scope=global	section=.rdata	size=24	kind=vtable	class=-	count=3	width=8	own=0	type=void ()* const[3]
+gdata	0006f740	tokenTable	scope=local	section=.rdata	size=272	kind=global-class-array	class=StringLiteral@@	count=17	width=-	own=0	type=const StringLiteral[17]
+gdata	0006f850	nameTable	scope=local	section=.rdata	size=1328	kind=global-class-array	class=StringLiteral@@	count=83	width=-	own=0	type=const StringLiteral[83]
+gdata	0006fd80	rttiTable	scope=local	section=.rdata	size=80	kind=global-class-array	class=StringLiteral@@	count=5	width=-	own=0	type=const StringLiteral[5]
+gdata	0006fdd0	IndirectionName	scope=local	section=.rdata	size=96	kind=global-class-array	class=StringLiteral@@	count=6	width=-	own=0	type=const StringLiteral[6]
+gdata	0006fe30	PrefixName	scope=local	section=.rdata	size=32	kind=global-class-array	class=StringLiteral@@	count=2	width=-	own=0	type=const StringLiteral[2]
+gdata	00070a80	DNameNode::`vftable'	scope=global	section=.rdata	size=40	kind=vtable	class=-	count=5	width=8	own=0	type=void ()* const[5]
+gdata	00070aa8	charNode::`vftable'	scope=global	section=.rdata	size=40	kind=vtable	class=-	count=5	width=8	own=0	type=void ()* const[5]
+gdata	00070ad0	pcharNode::`vftable'	scope=global	section=.rdata	size=40	kind=vtable	class=-	count=5	width=8	own=0	type=void ()* const[5]
+gdata	00070af8	pDNameNode::`vftable'	scope=global	section=.rdata	size=40	kind=vtable	class=-	count=5	width=8	own=0	type=void ()* const[5]
+gdata	00070b20	DNameStatusNode::`vftable'	scope=global	section=.rdata	size=40	kind=vtable	class=-	count=5	width=8	own=0	type=void ()* const[5]
+gdata	00070b48	pairNode::`vftable'	scope=global	section=.rdata	size=40	kind=vtable	class=-	count=5	width=8	own=0	type=void ()* const[5]
+gdata	00070b70	result	scope=local	section=.rdata	size=256	kind=global-class	class=<unnamed-type-result>@?1??InitValidIdentChar@@YA@XZ@`ef3937a0	count=-	width=-	own=0	type=InitValidIdentChar::__l2::<unnamed-type-result>
+gdata	00070c80	nodes	scope=local	section=.rdata	size=64	kind=global-class-array	class=DNameStatusNode@@	count=4	width=-	own=0	type=const DNameStatusNode[4]
+gdata	00070cc0	__acrt_exception_action_table	scope=global	section=.rdata	size=0	kind=global-class-array	class=__crt_signal_action_t@@	count=0	width=-	own=0	type=const __crt_signal_action_t[0]
+gdata	00070d80	__acrt_signal_action_table_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	00070d88	__acrt_signal_action_table_size	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	00070d90	__acrt_signal_action_first_fpe_index	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	00070d98	__acrt_signal_action_fpe_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	00070f10	__acrt_initializers	scope=local	section=.rdata	size=256	kind=global-class-array	class=__acrt_initializer@@	count=16	width=-	own=0	type=const __acrt_initializer[16]
+gdata	000710e0	_first_127char	scope=local	section=.rdata	size=127	kind=global	class=-	count=127	width=1	own=0	type=const char[127]
+gdata	00071160	__lc_category	scope=global	section=.rdata	size=144	kind=global-class-array	class=<unnamed-type-__lc_category>@@	count=6	width=-	own=0	type=const <unnamed-type-__lc_category>[6]
+gdata	000712a8	_Fenv1	scope=global	section=.rdata	size=8	kind=global-class	class=fenv_t@@	count=-	width=-	own=0	type=fenv_t
+gdata	000712b0	__crt_stdio_output::standard_lookup_table_spectre	scope=global	section=.rdata	size=256	kind=global-class	class=?$spectre_mitigated_lookup_table@Ustate_transition_pair@__crt_stdio_output@@$0IA@@__crt_stdio_output@@	count=-	width=-	own=0	type=__crt_stdio_output::spectre_mitigated_lookup_table<__crt_stdio_output::state_transition_pair,128>
+gdata	000713b0	__crt_stdio_output::format_validation_lookup_table_spectre	scope=global	section=.rdata	size=256	kind=global-class	class=?$spectre_mitigated_lookup_table@Ustate_transition_pair@__crt_stdio_output@@$0IA@@__crt_stdio_output@@	count=-	width=-	own=0	type=__crt_stdio_output::spectre_mitigated_lookup_table<__crt_stdio_output::state_transition_pair,128>
+gdata	00071ae0	RtlNtPathSeperatorString	scope=global	section=.rdata	size=16	kind=global-class	class=_UNICODE_STRING@@	count=-	width=-	own=0	type=_UNICODE_STRING
+gdata	00071af8	RtlDosPathSeperatorsString	scope=global	section=.rdata	size=16	kind=global-class	class=_UNICODE_STRING@@	count=-	width=-	own=0	type=_UNICODE_STRING
+gdata	00071b10	RtlAlternateDosPathSeperatorString	scope=global	section=.rdata	size=16	kind=global-class	class=_UNICODE_STRING@@	count=-	width=-	own=0	type=_UNICODE_STRING
+gdata	00071b30	errtable	scope=local	section=.rdata	size=360	kind=global-class-array	class=errentry@?A0x31fdb9ec@@	count=45	width=-	own=0	type=const `anonymous-namespace'::errentry[45]
+gdata	00071c98	_mb_locale_names	scope=local	section=.rdata	size=32	kind=pointer-table	class=-	count=4	width=8	own=0	type=const wchar_t* const[4]
+gdata	00071d20	module_names	scope=local	section=.rdata	size=184	kind=pointer-table	class=-	count=23	width=8	own=0	type=const wchar_t* const[23]
+gdata	00072378	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	00072390	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000723a8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000723c8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000723e0	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000723f8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072410	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072428	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072450	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072478	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072498	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000724b0	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000724d0	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	000724f8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072510	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072538	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072560	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072580	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000725a0	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000725b8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000725d8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	000725f8	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072618	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072630	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072644	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	00072658	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	00072670	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	000726a0	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	000726d0	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	000726fc	candidate_modules	scope=local	section=.rdata	size=4	kind=global	class=-	count=1	width=4	own=0	type=const `anonymous-namespace'::module_id[1]
+gdata	00072720	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072740	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
+gdata	00072760	__lc_time_c	scope=global	section=.rdata	size=704	kind=global-class	class=__crt_lc_time_data@@	count=-	width=-	own=0	type=__crt_lc_time_data
+gdata	00072de0	__newctype	scope=global	section=.rdata	size=0	kind=global	class=-	count=0	width=2	own=0	type=const unsigned short[0]
+gdata	000730e0	__newclmap	scope=global	section=.rdata	size=0	kind=global	class=-	count=0	width=1	own=0	type=const unsigned char[0]
+gdata	00073260	__newcumap	scope=global	section=.rdata	size=0	kind=global	class=-	count=0	width=1	own=0	type=const unsigned char[0]
+gdata	000733e0	_wctype	scope=global	section=.rdata	size=0	kind=global	class=-	count=0	width=2	own=0	type=const unsigned short[0]
+gdata	000735f0	__acrt_rg_language	scope=global	section=.rdata	size=0	kind=global-class-array	class=__crt_locale_string_table@@	count=0	width=-	own=0	type=const __crt_locale_string_table[0]
+gdata	00073a00	__acrt_rg_language_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	00073a10	__acrt_rg_country	scope=global	section=.rdata	size=0	kind=global-class-array	class=__crt_locale_string_table@@	count=0	width=-	own=0	type=const __crt_locale_string_table[0]
+gdata	00073b80	__acrt_rg_country_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	000745c8	__rglangidNotDefault	scope=global	section=.rdata	size=20	kind=global	class=-	count=10	width=2	own=0	type=const unsigned short[10]
+gdata	000745e0	strings	scope=local	section=.rdata	size=128	kind=global	class=-	count=4	width=32	own=0	type=const char* const[32][4]
+gdata	00074710	LcidToLocaleNameTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LcidToLocaleName@?A0x881e4c05@@	count=228	width=-	own=0	type=const `anonymous-namespace'::LcidToLocaleName[228]
+gdata	00076170	LocaleNameToIndexTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LocaleNameIndex@?A0x881e4c05@@	count=228	width=-	own=0	type=const `anonymous-namespace'::LocaleNameIndex[228]
+gdata	00077a30	large_power_data	scope=local	section=.rdata	size=2312	kind=global	class=-	count=578	width=4	own=0	type=const unsigned int[578]
+gdata	00078340	large_power_indices	scope=local	section=.rdata	size=152	kind=global-class-array	class=unpack_index@?1??multiply_by_power_of_ten@__crt_strtox@@YA_NAEAUbig_integer@2@I@Z@`71ca7cfb	count=38	width=-	own=0	type=const __crt_strtox::multiply_by_power_of_ten::__l2::unpack_index[38]
+gdata	000783d8	small_powers_of_ten	scope=local	section=.rdata	size=36	kind=global	class=-	count=9	width=4	own=0	type=const unsigned int[9]
+gdata	000784a0	__mask_001	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00078560	__mask_100	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00078570	__real_1_over_512	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00078600	__real_near_one_lt	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00078610	__real_near_one_gt	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00078620	__real_min_norm	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00079f40	_names	scope=local	section=.rdata	size=464	kind=global-class-array	class=<unnamed-type-_names>@?1??_get_fname@@YAPEADI@Z@`c997117b	count=29	width=-	own=0	type=const _get_fname::__l2::<unnamed-type-_names>[29]
+gdata	0007a1e0	_d_inf	scope=global	section=.rdata	size=8	kind=global-class	class=_dbl@@	count=-	width=-	own=0	type=_dbl
+gdata	0007a1e8	_d_ind	scope=global	section=.rdata	size=8	kind=global-class	class=_dbl@@	count=-	width=-	own=0	type=_dbl
+gdata	0007a1f0	_d_max	scope=global	section=.rdata	size=8	kind=global-class	class=_dbl@@	count=-	width=-	own=0	type=_dbl
+gdata	0007a1f8	_d_min	scope=global	section=.rdata	size=8	kind=global-class	class=_dbl@@	count=-	width=-	own=0	type=_dbl
+gdata	0007a200	_d_mzero	scope=global	section=.rdata	size=8	kind=global-class	class=_dbl@@	count=-	width=-	own=0	type=_dbl
+gdata	0007a208	_d_signmask	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	0007a210	_d_posinf	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	0007a218	_d_expmask	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	0007a220	_d_signmantmask	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	0007a228	_d_mantmask	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
+gdata	0007a230	_d_expshiftbits	scope=local	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=0	type=const unsigned int
+gdata	0007a234	_f_signmask	scope=local	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=0	type=const unsigned int
+gdata	0007a238	_f_posinf	scope=local	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=0	type=const unsigned int
+gdata	0007a23c	_f_expmask	scope=local	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=0	type=const unsigned int
+gdata	0007a248	type_info::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=0	type=void ()* const[2]
+gdata	0007a250	_load_config_used	scope=global	section=.rdata	size=320	kind=structure	class=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	count=-	width=-	own=0	type=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64
+gdata	0007a580	__CastGuardVftablesStart	scope=global	section=.rdata	size=128	kind=global-class	class=CastGuardVftables@@	count=-	width=-	own=0	type=CastGuardVftables
+gdata	0007a600	__CastGuardVftablesEnd	scope=global	section=.rdata	size=128	kind=global-class	class=CastGuardVftables@@	count=-	width=-	own=0	type=CastGuardVftables
+gdata	0007a680	_tls_used	scope=global	section=.rdata	size=40	kind=structure	class=_IMAGE_TLS_DIRECTORY64@@	count=-	width=-	own=0	type=_IMAGE_TLS_DIRECTORY64
+gdata	0007ab0c	__volatile_metadata	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	0007b7c8	__rtc_iaa	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
+gdata	0007b7d0	__rtc_izz	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
+gdata	0007b7d8	__rtc_taa	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
+gdata	0007b7e0	__rtc_tzz	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
+gdata	0007b7e8	_tls_start	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
+gdata	0007b7ec	gw::t_dynamic	scope=tls	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	0007b7f0	__tls_guard	scope=tls	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	0007b7f1	_tls_end	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
+gdata	0007bb90	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	0007bca0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	0007bca8	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	0007c808	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	0007d820	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	0007d8a0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	00080070	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	000802a8	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	000808b0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	000823d0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	00082870	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	00082888	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	00082890	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
+gdata	00084000	gw::g_seed	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=volatile int
+gdata	00084004	gw::g_counter_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	00084008	gw::g_counter_short	scope=global	section=.data	size=2	kind=global	class=-	count=-	width=2	own=1	type=short
+gdata	0008400a	gw::g_counter_char	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=1	type=char
+gdata	0008400c	gw::g_exported_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	00084010	gw::g_exported_doubles	scope=global	section=.data	size=24	kind=global	class=-	count=3	width=8	own=1	type=double[3]
+gdata	00084028	gw::g_fn_table_rw	scope=global	section=.data	size=16	kind=pointer-table	class=-	count=2	width=8	own=1	type=int (int)*[2]
+gdata	00084038	gw::g_pointer_to_counter	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=1	type=int*
+gdata	00084040	gw::g_constinit_poly	scope=global	section=.data	size=16	kind=global-class	class=Literal@gw@@	count=-	width=-	own=1	type=gw::Literal
+gdata	00084050	__scrt_native_dllmain_reason	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00084080	__security_cookie	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	000840c0	__security_cookie_complement	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	000840c8	__isa_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000840cc	__isa_enabled	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000840d0	__memset_fast_string_threshold	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=__int64
+gdata	000840d8	__memset_nt_threshold	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=__int64
+gdata	000840e0	__isa_inverted	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	000840e8	__scrt_default_matherr	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000840f0	__vcrt_flsindex	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
+gdata	00084100	prefix	scope=local	section=.data	size=16	kind=global-class	class=StringLiteral@@	count=-	width=-	own=0	type=StringLiteral
+gdata	00084110	_ctype_loc_style	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=const unsigned short*
+gdata	00084118	__abort_behavior	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00084120	__acrt_flsindex	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
+gdata	00084130	errno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00084134	doserrno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
+gdata	00084140	__acrt_initial_multibyte_data	scope=global	section=.data	size=552	kind=global-class	class=__crt_multibyte_data@@	count=-	width=-	own=0	type=__crt_multibyte_data
+gdata	00084370	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=1	width=257	own=0	type=unsigned char[257][1]
+gdata	00084480	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=1	width=256	own=0	type=unsigned char[256][1]
+gdata	00084580	__rgctypeflag	scope=local	section=.data	size=4	kind=global	class=-	count=4	width=1	own=0	type=char[4]
+gdata	00084590	__rgcode_page_info	scope=local	section=.data	size=240	kind=global-class-array	class=code_page_info@@	count=5	width=-	own=0	type=code_page_info[5]
+gdata	00084680	__badioinfo	scope=global	section=.data	size=72	kind=global-class	class=__crt_lowio_handle_data@@	count=-	width=-	own=0	type=__crt_lowio_handle_data
+gdata	000846d0	__acrt_initial_locale_data	scope=global	section=.data	size=344	kind=global-class	class=__crt_locale_data@@	count=-	width=-	own=0	type=__crt_locale_data
+gdata	00084828	__acrt_initial_locale_pointers	scope=global	section=.data	size=16	kind=global-class	class=__crt_locale_pointers@@	count=-	width=-	own=0	type=__crt_locale_pointers
+gdata	00084838	__acrt_wide_c_locale_string	scope=global	section=.data	size=4	kind=global	class=-	count=2	width=2	own=0	type=wchar_t[2]
+gdata	0008483c	__mb_cur_max	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00084840	_iob	scope=global	section=.data	size=264	kind=global-class-array	class=__crt_stdio_stream_data@@	count=3	width=-	own=0	type=__crt_stdio_stream_data[3]
+gdata	00084948	_pctype	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=const unsigned short*
+gdata	00084950	_pwctype	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=const unsigned short*
+gdata	00084960	__acrt_lconv_c	scope=global	section=.data	size=152	kind=global-class	class=lconv@@	count=-	width=-	own=0	type=lconv
+gdata	000849f8	__acrt_lconv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=lconv*
+gdata	00084a00	__acrt_lconv_static_decimal	scope=global	section=.data	size=2	kind=global	class=-	count=2	width=1	own=0	type=char[2]
+gdata	00084a04	__acrt_lconv_static_W_decimal	scope=global	section=.data	size=4	kind=global	class=-	count=2	width=2	own=0	type=wchar_t[2]
+gdata	00084a08	__globallocalestatus	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00084a10	_lookuptrailbytes	scope=global	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	type=char[256]
+gdata	00084b10	__dcrt_lowio_console_output_handle	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	00084b18	dazSupported	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
+gdata	00084b20	dazSupported	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
+gdata	00084b24	_fltused	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00084ca0	gw::g_bss_block	scope=global	section=.data	size=256	kind=global	class=-	count=64	width=4	own=1	type=int[64]
+gdata	00084da0	gw::g_registered	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	00084da8	gw::g_out_of_line	scope=global	section=.data	size=24	kind=global-class	class=OutOfLine@gw@@	count=-	width=-	own=1	type=gw::OutOfLine
+gdata	00084dc0	gw::g_base_array	scope=global	section=.data	size=48	kind=global-class-array	class=Base@gw@@	count=3	width=-	own=1	type=gw::Base[3]
+gdata	00084df0	gw::g_inline	scope=global	section=.data	size=16	kind=global-class	class=Base@gw@@	count=-	width=-	own=1	type=gw::Base
+gdata	00084e00	gw::g_plain	scope=global	section=.data	size=8	kind=global-class	class=Plain@gw@@	count=-	width=-	own=1	type=gw::Plain
+gdata	00084e08	gw::g_vderived	scope=global	section=.data	size=40	kind=global-class	class=VDerived@gw@@	count=-	width=-	own=1	type=gw::VDerived
+gdata	00084e30	gw::g_multi	scope=global	section=.data	size=40	kind=global-class	class=Multi@gw@@	count=-	width=-	own=1	type=gw::Multi
+gdata	00084e58	g_sink	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=1	type=const volatile void*
+gdata	00084e60	__scrt_current_native_startup_state	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=__scrt_native_startup_state
+gdata	00084e68	__scrt_native_startup_lock	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	00084e70	is_initialized_as_dll	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	00084e71	module_local_atexit_table_initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	00084e78	module_local_atexit_table	scope=local	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
+gdata	00084e90	module_local_at_quick_exit_table	scope=local	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
+gdata	00084ea8	_tls_index	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
+gdata	00084eb0	__castguard_check_failure_user_handled_fptr	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*)*
+gdata	00084eb8	__favor	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00084ebc	__avx10_version	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00084ec0	__scrt_debugger_hook_flag	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00084ed0	__type_info_root_node	scope=global	section=.data	size=16	kind=global-class	class=__type_info_node@@	count=-	width=-	own=0	type=__type_info_node
+gdata	00084ee0	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00084ee8	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00084ef0	__WinRTOutOfMemoryExceptionCallback	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void* ()*
+gdata	00084f00	__vcrt_startup_thread_ptd	scope=local	section=.data	size=128	kind=global-class	class=__vcrt_ptd@@	count=-	width=-	own=0	type=__vcrt_ptd
+gdata	00084f80	__vcrt_lock_table	scope=local	section=.data	size=40	kind=global-class-array	class=_RTL_CRITICAL_SECTION@@	count=1	width=-	own=0	type=_RTL_CRITICAL_SECTION[1]
+gdata	00084fa8	__vcrt_locks_initialized	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00084fb0	__pPurecall	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void ()*
+gdata	00084fb8	c_termination_complete	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
+gdata	00084fc0	thread_local_exit_callback_func	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
+gdata	00084fc8	c_exit_complete	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	00084fd0	program_name	scope=local	section=.data	size=261	kind=global	class=-	count=261	width=1	own=0	type=char[261]
+gdata	000850e0	program_name	scope=local	section=.data	size=522	kind=global	class=-	count=261	width=2	own=0	type=wchar_t[261]
+gdata	000852f0	_environ_table	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAPEAD@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<char * *>
+gdata	000852f8	_wenviron_table	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAPEA_W@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<wchar_t * *>
+gdata	00085300	__dcrt_initial_wide_environment	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t**
+gdata	00085308	__dcrt_initial_narrow_environment	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char**
+gdata	00085310	__acrt_atexit_table	scope=global	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
+gdata	00085328	__acrt_at_quick_exit_table	scope=global	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
+gdata	00085340	__acrt_app_type	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=_crt_app_type
+gdata	00085350	outmsg	scope=local	section=.data	size=1576	kind=global	class=-	count=788	width=2	own=0	type=wchar_t[788]
+gdata	00085978	user_matherr	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AHPEAU_exception@@@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<int (__cdecl*)(_exception *)>
+gdata	00085980	__argc	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00085988	__argv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char**
+gdata	00085990	__wargv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t**
+gdata	00085998	_acmdln	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char*
+gdata	000859a0	_wcmdln	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t*
+gdata	000859a8	_pgmptr	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char*
+gdata	000859b0	_wpgmptr	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t*
+gdata	000859b8	__acrt_locale_changed_data	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
+gdata	000859bc	__acrt_global_new_mode	scope=local	section=.data	size=4	kind=global-class	class=?$dual_state_global@J@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<long>
+gdata	000859c0	_commode	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000859c4	__acrt_use_tls2_apis	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	000859d0	__acrt_lock_table	scope=local	section=.data	size=600	kind=global-class-array	class=_RTL_CRITICAL_SECTION@@	count=15	width=-	own=0	type=_RTL_CRITICAL_SECTION[15]
+gdata	00085c28	__acrt_locks_initialized	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00085c2c	state_cache	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
+gdata	00085c30	state_cache	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
+gdata	00085c34	state_cache	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
+gdata	00085c38	__acrt_invalid_parameter_handler	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXPEB_W00I_K@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(wchar_t const *,wchar_t const *,wchar_t const *,unsigned int,unsigned __int64)>
+gdata	00085c40	_mbctype	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAE@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<unsigned char *>
+gdata	00085c48	_mbcasemap	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAE@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<unsigned char *>
+gdata	00085c50	__acrt_current_multibyte_data	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAU__crt_multibyte_data@@@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<__crt_multibyte_data *>
+gdata	00085c58	fSystemSet	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00085c5c	initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	00085c60	module_handles	scope=local	section=.data	size=184	kind=pointer-table	class=-	count=23	width=8	own=0	type=HINSTANCE__*[23]
+gdata	00085d18	static_enum_proc	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=int (wchar_t*,unsigned long,__int64)*
+gdata	00085d20	__acrt_heap	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	00085d30	__pioinfo	scope=global	section=.data	size=1024	kind=pointer-table	class=-	count=128	width=8	own=0	type=__crt_lowio_handle_data*[128]
+gdata	00086130	_nhandle	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00086138	__acrt_new_handler	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AH_K@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<int (__cdecl*)(unsigned __int64)>
+gdata	00086140	console_ctrl_handler_installed	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	00086148	ctrlc_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	00086150	ctrlbreak_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	00086158	abort_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	00086160	term_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	00086168	__acrt_current_locale_data	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAU__crt_locale_data@@@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<__crt_locale_data *>
+gdata	00086170	_nstream	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00086178	__piob	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=__crt_stdio_stream_data**
+gdata	00086180	_cflush	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00086188	__acrt_stdout_buffer	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	00086190	__acrt_stderr_buffer	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
+gdata	00086198	__acrt_error_mode	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	0008619c	_fmode	scope=global	section=.data	size=4	kind=global-class	class=?$dual_state_global@H@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<int>
+gdata	000861a0	__acrt_lconv_static_null	scope=global	section=.data	size=1	kind=global	class=-	count=1	width=1	own=0	type=char[1]
+gdata	000861a4	__acrt_lconv_static_W_null	scope=global	section=.data	size=2	kind=global	class=-	count=1	width=2	own=0	type=wchar_t[1]
+gdata	000861a8	_Avx2WmemEnabledWeakValue	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000861b0	internal_state	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
+gdata	000861b8	internal_pst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
+gdata	000861c0	internal_pst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
+gdata	000861c8	mbst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
+gdata	000861d0	mbst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
+gdata	000861d8	mbst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
+gdata	000861e0	enable_percent_n	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	000861e8	__use_fma3_lib	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000861ec	__fma3_is_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000861f0	__dyn_tls_dtor_callback	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)* const
+gdata	000861f8	__scrt_ucrt_dll_is_in_use	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=const int
+gdata	0008d000	function_pointers	scope=local	section=.fptable	size=256	kind=pointer-table	class=-	count=32	width=8	own=0	type=void*[32]
+imp	0006f000	__imp_SetUnhandledExceptionFilter
+imp	0006f008	__imp_GetStartupInfoW
+imp	0006f010	__imp_GetModuleHandleW
+imp	0006f018	__imp_QueryPerformanceCounter
+imp	0006f020	__imp_GetCurrentProcessId
+imp	0006f028	__imp_GetCurrentThreadId
+imp	0006f030	__imp_GetSystemTimeAsFileTime
+imp	0006f038	__imp_InitializeSListHead
+imp	0006f040	__imp_WriteConsoleW
+imp	0006f048	__imp_RtlLookupFunctionEntry
+imp	0006f050	__imp_RtlUnwindEx
+imp	0006f058	__imp_InterlockedPushEntrySList
+imp	0006f060	__imp_InterlockedFlushSList
+imp	0006f068	__imp_GetLastError
+imp	0006f070	__imp_SetLastError
+imp	0006f078	__imp_FlsAlloc
+imp	0006f080	__imp_FlsGetValue
+imp	0006f088	__imp_FlsSetValue
+imp	0006f090	__imp_FlsFree
+imp	0006f098	__imp_EncodePointer
+imp	0006f0a0	__imp_RaiseException
+imp	0006f0a8	__imp_EnterCriticalSection
+imp	0006f0b0	__imp_LeaveCriticalSection
+imp	0006f0b8	__imp_InitializeCriticalSectionEx
+imp	0006f0c0	__imp_DeleteCriticalSection
+imp	0006f0c8	__imp_RtlPcToFileHeader
+imp	0006f0d0	__imp_GetCurrentProcess
+imp	0006f0d8	__imp_ExitProcess
+imp	0006f0e0	__imp_TerminateProcess
+imp	0006f0e8	__imp_FreeLibrary
+imp	0006f0f0	__imp_GetModuleHandleExW
+imp	0006f0f8	__imp_GetProcAddress
+imp	0006f100	__imp_GetModuleFileNameW
+imp	0006f108	__imp_GetStdHandle
+imp	0006f110	__imp_WriteFile
+imp	0006f118	__imp_GetCommandLineA
+imp	0006f120	__imp_GetCommandLineW
+imp	0006f128	__imp_IsProcessorFeaturePresent
+imp	0006f130	__imp_GetCurrentThread
+imp	0006f138	__imp_RtlCaptureContext
+imp	0006f140	__imp_RtlVirtualUnwind
+imp	0006f148	__imp_IsDebuggerPresent
+imp	0006f150	__imp_UnhandledExceptionFilter
+imp	0006f158	__imp_HeapAlloc
+imp	0006f160	__imp_HeapFree
+imp	0006f168	__imp_FindClose
+imp	0006f170	__imp_FindFirstFileExW
+imp	0006f178	__imp_FindNextFileW
+imp	0006f180	__imp_IsValidCodePage
+imp	0006f188	__imp_GetACP
+imp	0006f190	__imp_GetOEMCP
+imp	0006f198	__imp_GetCPInfo
+imp	0006f1a0	__imp_MultiByteToWideChar
+imp	0006f1a8	__imp_WideCharToMultiByte
+imp	0006f1b0	__imp_GetEnvironmentStringsW
+imp	0006f1b8	__imp_FreeEnvironmentStringsW
+imp	0006f1c0	__imp_SetEnvironmentVariableW
+imp	0006f1c8	__imp_GetTempPathW
+imp	0006f1d0	__imp_IsThreadAFiber
+imp	0006f1d8	__imp_VirtualProtect
+imp	0006f1e0	__imp_LoadLibraryExW
+imp	0006f1e8	__imp_GetDateFormatW
+imp	0006f1f0	__imp_GetTimeFormatW
+imp	0006f1f8	__imp_CompareStringW
+imp	0006f200	__imp_LCMapStringW
+imp	0006f208	__imp_GetLocaleInfoW
+imp	0006f210	__imp_IsValidLocale
+imp	0006f218	__imp_GetUserDefaultLCID
+imp	0006f220	__imp_EnumSystemLocalesW
+imp	0006f228	__imp_GetProcessHeap
+imp	0006f230	__imp_GetFileType
+imp	0006f238	__imp_SetConsoleCtrlHandler
+imp	0006f240	__imp_OutputDebugStringW
+imp	0006f248	__imp_SetStdHandle
+imp	0006f250	__imp_GetStringTypeW
+imp	0006f258	__imp_HeapSize
+imp	0006f260	__imp_HeapReAlloc
+imp	0006f268	__imp_FlushFileBuffers
+imp	0006f270	__imp_GetConsoleOutputCP
+imp	0006f278	__imp_GetConsoleMode
+imp	0006f280	__imp_GetFileSizeEx
+imp	0006f288	__imp_SetFilePointerEx
+imp	0006f290	__imp_ReadFile
+imp	0006f298	__imp_ReadConsoleW
+imp	0006f2a0	__imp_CreateFileW
+imp	0006f2a8	__imp_CloseHandle
+imp	0006f2b0	__imp_RtlUnwind
+init	00001000	00084dc0	global=gw::g_base_array	name=gw::`dynamic initializer for 'g_base_array''
+init	00001040	00084df0	global=gw::g_inline	name=gw::`dynamic initializer for 'g_inline''
+init	00001070	00084e30	global=gw::g_multi	name=gw::`dynamic initializer for 'g_multi''
+init	000010a0	00084da8	global=gw::g_out_of_line	name=gw::`dynamic initializer for 'g_out_of_line''
+init	000010d0	00084e00	global=gw::g_plain	name=gw::`dynamic initializer for 'g_plain''
+init	00001100	00084da0	global=gw::g_registered	name=gw::`dynamic initializer for 'g_registered''
+init	00001130	00084e08	global=gw::g_vderived	name=gw::`dynamic initializer for 'g_vderived''
+init	00001160	0007b7ec	global=gw::t_dynamic	name=gw::`dynamic initializer for 't_dynamic''
+npclass	DName
+npclass	FH4::FuncInfo4
+npclass	FH4::FuncInfoHeader
+npclass	FH4::HandlerMap4
+npclass	FH4::HandlerMap4::iterator
+npclass	FH4::HandlerType4
+npclass	FH4::TryBlockMap4
+npclass	FH4::TryBlockMap4::iterator
+npclass	FH4::UWMap4
+npclass	FH4::UWMap4::iterator
+npclass	Replicator
+npclass	StringLiteral
+npclass	UnDecorator
+npclass	UnDecorator::OptionalValue
+npclass	_HeapManager
+npclass	_HeapManager::Block
+npclass	_LocaleUpdate
+npclass	__FrameHandler3
+npclass	__FrameHandler3::HandlerMap
+npclass	__FrameHandler3::HandlerMap::iterator
+npclass	__FrameHandler3::TryBlockMap
+npclass	__FrameHandler3::TryBlockMap::iterator
+npclass	__FrameHandler4
+npclass	__acrt_stdio_char_traits<char>
+npclass	__acrt_stdio_char_traits<wchar_t>
+npclass	__acrt_stdio_temporary_buffering_guard
+npclass	__crt_cached_ptd_host
+npclass	__crt_cached_ptd_host::cached<int>
+npclass	__crt_cached_ptd_host::cached<int>::guard
+npclass	__crt_cached_ptd_host::cached<unsignedlong>
+npclass	__crt_char_traits<char>
+npclass	__crt_char_traits<wchar_t>
+npclass	__crt_fast_encoded_nullptr_t
+npclass	__crt_findfile_traits
+npclass	__crt_hmodule_traits
+npclass	__crt_internal_free_policy
+npclass	__crt_public_free_policy
+npclass	__crt_scoped_get_last_error_reset
+npclass	__crt_scoped_stack_ptr<wchar_t>
+npclass	__crt_scoped_stack_ptr_tag<wchar_t>
+npclass	__crt_seh_guarded_call<int>
+npclass	__crt_seh_guarded_call<unsignedshort>
+npclass	__crt_seh_guarded_call<void(__cdecl*)(int)>
+npclass	__crt_seh_guarded_call<void>
+npclass	__crt_simd_cleanup_guard<0>
+npclass	__crt_simd_cleanup_guard<1>
+npclass	__crt_simd_pack_traits<0>
+npclass	__crt_simd_pack_traits<1>
+npclass	__crt_simd_traits<0,unsignedchar>
+npclass	__crt_simd_traits<0,unsignedshort>
+npclass	__crt_simd_traits<1,unsignedchar>
+npclass	__crt_simd_traits<1,unsignedshort>
+npclass	__crt_state_management::dual_state_global<__crt_locale_data*>
+npclass	__crt_state_management::dual_state_global<__crt_multibyte_data*>
+npclass	__crt_state_management::dual_state_global<char**>
+npclass	__crt_state_management::dual_state_global<int(__cdecl*)(_exception*)>
+npclass	__crt_state_management::dual_state_global<int(__cdecl*)(unsigned__int64)>
+npclass	__crt_state_management::dual_state_global<int>
+npclass	__crt_state_management::dual_state_global<long>
+npclass	__crt_state_management::dual_state_global<unsignedchar*>
+npclass	__crt_state_management::dual_state_global<void(__cdecl*)(int)>
+npclass	__crt_state_management::dual_state_global<void(__cdecl*)(wchar_tconst*,wchar_tconst*,wchar_tconst*,unsignedint,unsigned__int64)>
+npclass	__crt_state_management::dual_state_global<wchar_t**>
+npclass	__crt_state_management::scoped_global_state_reset
+npclass	__crt_stdio_output::common_data<char>
+npclass	__crt_stdio_output::common_data<wchar_t>
+npclass	__crt_stdio_output::format_validation_base<char,__crt_stdio_output::stream_output_adapter<char>>
+npclass	__crt_stdio_output::format_validation_base<char,__crt_stdio_output::string_output_adapter<char>>
+npclass	__crt_stdio_output::format_validation_base<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::format_validation_base<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::formatting_buffer
+npclass	__crt_stdio_output::output_adapter_common<char,__crt_stdio_output::stream_output_adapter<char>>
+npclass	__crt_stdio_output::output_adapter_common<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::output_processor<char,__crt_stdio_output::stream_output_adapter<char>,__crt_stdio_output::format_validation_base<char,__crt_stdio_output::stream_output_adapter<char>>>
+npclass	__crt_stdio_output::output_processor<char,__crt_stdio_output::stream_output_adapter<char>,__crt_stdio_output::positional_parameter_base<char,__crt_stdio_output::stream_output_adapter<char>>>
+npclass	__crt_stdio_output::output_processor<char,__crt_stdio_output::stream_output_adapter<char>,__crt_stdio_output::standard_base<char,__crt_stdio_output::stream_output_adapter<char>>>
+npclass	__crt_stdio_output::output_processor<char,__crt_stdio_output::string_output_adapter<char>,__crt_stdio_output::format_validation_base<char,__crt_stdio_output::string_output_adapter<char>>>
+npclass	__crt_stdio_output::output_processor<char,__crt_stdio_output::string_output_adapter<char>,__crt_stdio_output::positional_parameter_base<char,__crt_stdio_output::string_output_adapter<char>>>
+npclass	__crt_stdio_output::output_processor<char,__crt_stdio_output::string_output_adapter<char>,__crt_stdio_output::standard_base<char,__crt_stdio_output::string_output_adapter<char>>>
+npclass	__crt_stdio_output::output_processor<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>,__crt_stdio_output::format_validation_base<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>>
+npclass	__crt_stdio_output::output_processor<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>,__crt_stdio_output::positional_parameter_base<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>>
+npclass	__crt_stdio_output::output_processor<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>,__crt_stdio_output::standard_base<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>>
+npclass	__crt_stdio_output::output_processor<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>,__crt_stdio_output::format_validation_base<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>>>
+npclass	__crt_stdio_output::output_processor<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>,__crt_stdio_output::positional_parameter_base<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>>>
+npclass	__crt_stdio_output::output_processor<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>,__crt_stdio_output::standard_base<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>>>
+npclass	__crt_stdio_output::positional_parameter_base<char,__crt_stdio_output::stream_output_adapter<char>>
+npclass	__crt_stdio_output::positional_parameter_base<char,__crt_stdio_output::string_output_adapter<char>>
+npclass	__crt_stdio_output::positional_parameter_base<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::positional_parameter_base<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::spectre_mitigated_lookup_table<__crt_stdio_output::state_transition_pair,128>
+npclass	__crt_stdio_output::standard_base<char,__crt_stdio_output::stream_output_adapter<char>>
+npclass	__crt_stdio_output::standard_base<char,__crt_stdio_output::string_output_adapter<char>>
+npclass	__crt_stdio_output::standard_base<wchar_t,__crt_stdio_output::stream_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::standard_base<wchar_t,__crt_stdio_output::string_output_adapter<wchar_t>>
+npclass	__crt_stdio_output::stream_output_adapter<char>
+npclass	__crt_stdio_output::stream_output_adapter<wchar_t>
+npclass	__crt_stdio_output::string_output_adapter<char>
+npclass	__crt_stdio_output::string_output_adapter<wchar_t>
+npclass	__crt_stdio_stream
+npclass	__crt_strtox::big_integer
+npclass	__crt_strtox::c_string_character_source<char>
+npclass	__crt_strtox::c_string_character_source<wchar_t>
+npclass	__crt_unique_handle_t<__crt_findfile_traits>
+npclass	__crt_unique_handle_t<__crt_hmodule_traits>
+npclass	__crt_unique_handle_t<`anonymousnamespace'::environment_strings_traits>
+npclass	__crt_unique_heap_ptr<__acrt_ptd,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_lc_time_data,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_locale_data,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_locale_pointers,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_lowio_handle_data,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_multibyte_data,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_stdio_stream_data*,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__crt_stdio_stream_data,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<__vcrt_ptd,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<char*,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<char,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<char,__crt_public_free_policy>
+npclass	__crt_unique_heap_ptr<lconv,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<long,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<unsignedchar,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<unsignedshort,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<void(__cdecl*)(void),__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<void,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<wchar_t*,__crt_internal_free_policy>
+npclass	__crt_unique_heap_ptr<wchar_t,__crt_internal_free_policy>
+npclass	__crt_win32_buffer<char,__crt_win32_buffer_internal_dynamic_resizing>
+npclass	__crt_win32_buffer<char,__crt_win32_buffer_no_resizing>
+npclass	__crt_win32_buffer<wchar_t,__crt_win32_buffer_internal_dynamic_resizing>
+npclass	__crt_win32_buffer_internal_dynamic_resizing
+npclass	__crt_win32_buffer_no_resizing
+npclass	__scrt_file_policy
+npclass	__scrt_main_policy
+npclass	__scrt_narrow_argv_policy
+npclass	__scrt_narrow_environment_policy
+npclass	_expandlocale_locale_name_cache
+npclass	gw::Plain
+pubdata	0006f2b8	KERNEL32_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	0006f2c0	__guard_check_icall_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2c8	__guard_xfg_check_icall_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2d0	__guard_dispatch_icall_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2d8	__guard_xfg_dispatch_icall_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2e0	__guard_xfg_table_dispatch_icall_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2e8	__castguard_check_failure_os_handled_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2f0	__guard_memcpy_fptr	section=.rdata	kind=public	own=0
+pubdata	0006f2f8	__xc_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f340	__xc_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f360	__xi_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f378	__acrt_multibyte_initializer	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f380	__acrt_stdio_initializer	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f388	__acrt_fmode_initializer	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f390	__acrt_tran_fma3_initializer	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f398	gw_xiu_entry	section=.rdata	kind=crt-entry	own=1
+pubdata	0006f3a0	__xi_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f3a8	__xl_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f3b0	gw_tls_entry	section=.rdata	kind=crt-entry	own=1
+pubdata	0006f3c0	__xl_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f3c8	__xp_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f3d0	__acrt_locale_terminator	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f3d8	__dcrt_console_output_terminator	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f3e0	__acrt_stdio_terminator	section=.rdata	kind=crt-entry	own=0
+pubdata	0006f3e8	__xp_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f3f0	__xt_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f3f8	__xt_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	0006f4d0	??_7Literal@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f4d8	??_7Base@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f4e8	??_7OutOfLine@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f4f8	??_7Left@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f508	??_7Right@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f518	??_7Multi@gw@@6BLeft@1@@	section=.rdata	kind=vtable	own=1
+pubdata	0006f528	??_7Multi@gw@@6BRight@1@@	section=.rdata	kind=vtable	own=1
+pubdata	0006f538	??_7VBase@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f548	??_7VDerived@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0006f558	??_8VDerived@gw@@7B@	section=.rdata	kind=public	own=1
+pubdata	0006f560	__xmm@ffffffffffffffffffffffffffffffff	section=.rdata	kind=public	own=0
+pubdata	0006f570	__dyn_tls_init_callback	section=.rdata	kind=public	own=0
+pubdata	0006f578	?s_negLengthTab@FH4@@3QBCB	section=.rdata	kind=global	own=0
+pubdata	0006f588	?s_shiftTab@FH4@@3QBEB	section=.rdata	kind=global	own=0
+pubdata	0006f6d8	_pDestructExceptionObject	section=.rdata	kind=public	own=0
+pubdata	0006f6e8	??_7exception@std@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	0006f718	??_7bad_exception@std@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070a80	??_7DNameNode@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070aa8	??_7charNode@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070ad0	??_7pcharNode@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070af8	??_7pDNameNode@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070b20	??_7DNameStatusNode@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070b48	??_7pairNode@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	00070c80	?nodes@?1??make@DNameStatusNode@@SAPEBV2@W4DNameStatus@@@Z@4QBV2@B	section=.rdata	kind=public	own=0
+pubdata	00070cc0	__acrt_exception_action_table	section=.rdata	kind=public	own=0
+pubdata	00070d80	__acrt_signal_action_table_count	section=.rdata	kind=public	own=0
+pubdata	00070d88	__acrt_signal_action_table_size	section=.rdata	kind=public	own=0
+pubdata	00070d90	__acrt_signal_action_first_fpe_index	section=.rdata	kind=public	own=0
+pubdata	00070d98	__acrt_signal_action_fpe_count	section=.rdata	kind=public	own=0
+pubdata	00071160	__lc_category	section=.rdata	kind=public	own=0
+pubdata	000712a8	_Fenv1	section=.rdata	kind=public	own=0
+pubdata	000712b0	?standard_lookup_table_spectre@__crt_stdio_output@@3V?$spectre_mitigated_lookup_table@Ustate_transition_pair@__crt_stdio_output@@$0IA@@1@B	section=.rdata	kind=global	own=0
+pubdata	000713b0	?format_validation_lookup_table_spectre@__crt_stdio_output@@3V?$spectre_mitigated_lookup_table@Ustate_transition_pair@__crt_stdio_output@@$0IA@@1@B	section=.rdata	kind=global	own=0
+pubdata	00071ae0	RtlNtPathSeperatorString	section=.rdata	kind=public	own=0
+pubdata	00071af8	RtlDosPathSeperatorsString	section=.rdata	kind=public	own=0
+pubdata	00071b10	RtlAlternateDosPathSeperatorString	section=.rdata	kind=public	own=0
+pubdata	00071d00	__xmm@00000003000000020000000100000000	section=.rdata	kind=public	own=0
+pubdata	00071d10	__xmm@000000ff000000ff000000ff000000ff	section=.rdata	kind=public	own=0
+pubdata	00072760	__lc_time_c	section=.rdata	kind=public	own=0
+pubdata	00072de0	__newctype	section=.rdata	kind=public	own=0
+pubdata	000730e0	__newclmap	section=.rdata	kind=public	own=0
+pubdata	00073260	__newcumap	section=.rdata	kind=public	own=0
+pubdata	000733e0	_wctype	section=.rdata	kind=public	own=0
+pubdata	000735f0	__acrt_rg_language	section=.rdata	kind=public	own=0
+pubdata	00073a00	__acrt_rg_language_count	section=.rdata	kind=public	own=0
+pubdata	00073a10	__acrt_rg_country	section=.rdata	kind=public	own=0
+pubdata	00073b80	__acrt_rg_country_count	section=.rdata	kind=public	own=0
+pubdata	000745c8	__rglangidNotDefault	section=.rdata	kind=public	own=0
+pubdata	00077a30	?large_power_data@?1??multiply_by_power_of_ten@__crt_strtox@@YA_NAEAUbig_integer@2@I@Z@4QBIB	section=.rdata	kind=public	own=0
+pubdata	00078340	?large_power_indices@?1??multiply_by_power_of_ten@__crt_strtox@@YA_NAEAUbig_integer@2@I@Z@4QBUunpack_index@?1??12@YA_N0I@Z@B	section=.rdata	kind=public	own=0
+pubdata	000783d8	?small_powers_of_ten@?1??multiply_by_power_of_ten@__crt_strtox@@YA_NAEAUbig_integer@2@I@Z@4QBIB	section=.rdata	kind=public	own=0
+pubdata	00078448	__real@3ff0000000000000	section=.rdata	kind=public	own=0
+pubdata	000786f0	__log10_256_lead	section=.rdata	kind=public	own=0
+pubdata	00078f00	__log10_256_tail	section=.rdata	kind=public	own=0
+pubdata	00079710	__log_F_inv_qword	section=.rdata	kind=public	own=0
+pubdata	0007a1d0	__xmm@80000000000000008000000000000000	section=.rdata	kind=public	own=0
+pubdata	0007a1e0	_d_inf	section=.rdata	kind=public	own=0
+pubdata	0007a1e8	_d_ind	section=.rdata	kind=public	own=0
+pubdata	0007a1f0	_d_max	section=.rdata	kind=public	own=0
+pubdata	0007a1f8	_d_min	section=.rdata	kind=public	own=0
+pubdata	0007a200	_d_mzero	section=.rdata	kind=public	own=0
+pubdata	0007a248	??_7type_info@@6B@	section=.rdata	kind=vtable	own=0
+pubdata	0007a250	_load_config_used	section=.rdata	kind=structure	own=0
+pubdata	0007a580	__CastGuardVftablesStart	section=.rdata	kind=public	own=0
+pubdata	0007a600	__CastGuardVftablesEnd	section=.rdata	kind=public	own=0
+pubdata	0007a680	_tls_used	section=.rdata	kind=structure	own=0
+pubdata	0007a6a8	??_R4exception@std@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a6d0	??_R3exception@std@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a6e8	??_R2exception@std@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a6f8	??_R1A@?0A@EA@exception@std@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a720	??_R4bad_exception@std@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a748	??_R3bad_exception@std@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a760	??_R2bad_exception@std@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a778	??_R1A@?0A@EA@bad_exception@std@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a7a0	??_R4DNameNode@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a7c8	??_R3DNameNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a7e0	??_R2DNameNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a7f0	??_R1A@?0A@EA@DNameNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a818	??_R4charNode@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a840	??_R3charNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a858	??_R2charNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a870	??_R1A@?0A@EA@charNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a898	??_R4pcharNode@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a8c0	??_R3pcharNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a8d8	??_R2pcharNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a8f0	??_R1A@?0A@EA@pcharNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a918	??_R4pDNameNode@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a940	??_R3pDNameNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a958	??_R2pDNameNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a970	??_R1A@?0A@EA@pDNameNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a998	??_R4DNameStatusNode@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007a9c0	??_R3DNameStatusNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a9d8	??_R2DNameStatusNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007a9f0	??_R1A@?0A@EA@DNameStatusNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007aa18	??_R4pairNode@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007aa40	??_R3pairNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007aa58	??_R2pairNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007aa70	??_R1A@?0A@EA@pairNode@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007aa98	??_R4type_info@@6B@	section=.rdata	kind=rtti	own=0
+pubdata	0007aac0	??_R3type_info@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007aad8	??_R2type_info@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007aae8	??_R1A@?0A@EA@type_info@@8	section=.rdata	kind=rtti	own=0
+pubdata	0007ab0c	__volatile_metadata	section=.rdata	kind=public	own=0
+pubdata	0007b7c8	__rtc_iaa	section=.rdata	kind=public	own=0
+pubdata	0007b7d0	__rtc_izz	section=.rdata	kind=public	own=0
+pubdata	0007b7d8	__rtc_taa	section=.rdata	kind=public	own=0
+pubdata	0007b7e0	__rtc_tzz	section=.rdata	kind=public	own=0
+pubdata	0007b7e8	_tls_start	section=.rdata	kind=public	own=0
+pubdata	0007b7ec	?t_dynamic@gw@@3HA	section=.rdata	kind=global	own=1
+pubdata	0007b7f0	__tls_guard	section=.rdata	kind=public	own=0
+pubdata	0007b7f1	_tls_end	section=.rdata	kind=public	own=0
+pubdata	000828b0	_TI2?AVbad_exception@std@@	section=.rdata	kind=public	own=0
+pubdata	000828d0	_CTA2?AVbad_exception@std@@	section=.rdata	kind=public	own=0
+pubdata	000828e8	_CT??_R0?AVbad_exception@std@@@8??0bad_exception@std@@QEAA@AEBV01@@Z24	section=.rdata	kind=public	own=0
+pubdata	00082910	_CT??_R0?AVexception@std@@@8??0exception@std@@QEAA@AEBV01@@Z24	section=.rdata	kind=public	own=0
+pubdata	000829c0	__IMPORT_DESCRIPTOR_KERNEL32	section=.rdata	kind=public	own=0
+pubdata	000829d4	__NULL_IMPORT_DESCRIPTOR	section=.rdata	kind=public	own=0
+pubdata	00084000	?g_seed@gw@@3HC	section=.data	kind=global	own=1
+pubdata	00084004	?g_counter_int@gw@@3HA	section=.data	kind=global	own=1
+pubdata	00084008	?g_counter_short@gw@@3FA	section=.data	kind=global	own=1
+pubdata	0008400a	?g_counter_char@gw@@3DA	section=.data	kind=global	own=1
+pubdata	0008400c	?g_exported_int@gw@@3HA	section=.data	kind=global	own=1
+pubdata	00084010	?g_exported_doubles@gw@@3PANA	section=.data	kind=global	own=1
+pubdata	00084028	?g_fn_table_rw@gw@@3PAP6AHH@ZA	section=.data	kind=global	own=1
+pubdata	00084038	?g_pointer_to_counter@gw@@3PEAHEA	section=.data	kind=global	own=1
+pubdata	00084040	?g_constinit_poly@gw@@3ULiteral@1@A	section=.data	kind=global	own=1
+pubdata	00084050	__scrt_native_dllmain_reason	section=.data	kind=public	own=0
+pubdata	00084080	__security_cookie	section=.data	kind=public	own=0
+pubdata	000840c0	__security_cookie_complement	section=.data	kind=public	own=0
+pubdata	000840c8	__isa_available	section=.data	kind=public	own=0
+pubdata	000840cc	__isa_enabled	section=.data	kind=public	own=0
+pubdata	000840d0	__memset_fast_string_threshold	section=.data	kind=public	own=0
+pubdata	000840d8	__memset_nt_threshold	section=.data	kind=public	own=0
+pubdata	000840e0	__isa_inverted	section=.data	kind=public	own=0
+pubdata	000840e8	__scrt_default_matherr	section=.data	kind=public	own=0
+pubdata	00084118	__abort_behavior	section=.data	kind=public	own=0
+pubdata	00084140	__acrt_initial_multibyte_data	section=.data	kind=public	own=0
+pubdata	00084680	__badioinfo	section=.data	kind=public	own=0
+pubdata	000846d0	__acrt_initial_locale_data	section=.data	kind=public	own=0
+pubdata	00084828	__acrt_initial_locale_pointers	section=.data	kind=public	own=0
+pubdata	00084838	__acrt_wide_c_locale_string	section=.data	kind=public	own=0
+pubdata	0008483c	__mb_cur_max	section=.data	kind=public	own=0
+pubdata	00084840	_iob	section=.data	kind=public	own=0
+pubdata	00084948	_pctype	section=.data	kind=public	own=0
+pubdata	00084950	_pwctype	section=.data	kind=public	own=0
+pubdata	00084960	__acrt_lconv_c	section=.data	kind=public	own=0
+pubdata	000849f8	__acrt_lconv	section=.data	kind=public	own=0
+pubdata	00084a00	__acrt_lconv_static_decimal	section=.data	kind=public	own=0
+pubdata	00084a04	__acrt_lconv_static_W_decimal	section=.data	kind=public	own=0
+pubdata	00084a08	__globallocalestatus	section=.data	kind=public	own=0
+pubdata	00084a10	_lookuptrailbytes	section=.data	kind=public	own=0
+pubdata	00084b24	_fltused	section=.data	kind=public	own=0
+pubdata	00084b30	??_R0?AVbad_alloc@std@@@8	section=.data	kind=rtti	own=0
+pubdata	00084b58	??_R0?AVbad_exception@std@@@8	section=.data	kind=rtti	own=0
+pubdata	00084b80	??_R0?AVexception@std@@@8	section=.data	kind=rtti	own=0
+pubdata	00084ba8	??_R0?AVDNameNode@@@8	section=.data	kind=rtti	own=0
+pubdata	00084bc8	??_R0?AVcharNode@@@8	section=.data	kind=rtti	own=0
+pubdata	00084be8	??_R0?AVpcharNode@@@8	section=.data	kind=rtti	own=0
+pubdata	00084c08	??_R0?AVpDNameNode@@@8	section=.data	kind=rtti	own=0
+pubdata	00084c30	??_R0?AVDNameStatusNode@@@8	section=.data	kind=rtti	own=0
+pubdata	00084c58	??_R0?AVpairNode@@@8	section=.data	kind=rtti	own=0
+pubdata	00084c78	??_R0?AVtype_info@@@8	section=.data	kind=rtti	own=0
+pubdata	00084ca0	?g_bss_block@gw@@3PAHA	section=.data	kind=global	own=1
+pubdata	00084da0	?g_registered@gw@@3HA	section=.data	kind=global	own=1
+pubdata	00084da8	?g_out_of_line@gw@@3UOutOfLine@1@A	section=.data	kind=global	own=1
+pubdata	00084dc0	?g_base_array@gw@@3PAUBase@1@A	section=.data	kind=global	own=1
+pubdata	00084df0	?g_inline@gw@@3UBase@1@A	section=.data	kind=global	own=1
+pubdata	00084e00	?g_plain@gw@@3UPlain@1@A	section=.data	kind=global	own=1
+pubdata	00084e08	?g_vderived@gw@@3UVDerived@1@A	section=.data	kind=global	own=1
+pubdata	00084e30	?g_multi@gw@@3UMulti@1@A	section=.data	kind=global	own=1
+pubdata	00084e60	__scrt_current_native_startup_state	section=.data	kind=public	own=0
+pubdata	00084e68	__scrt_native_startup_lock	section=.data	kind=public	own=0
+pubdata	00084ea8	_tls_index	section=.data	kind=public	own=0
+pubdata	00084eb0	__castguard_check_failure_user_handled_fptr	section=.data	kind=public	own=0
+pubdata	00084eb8	__favor	section=.data	kind=public	own=0
+pubdata	00084ebc	__avx10_version	section=.data	kind=public	own=0
+pubdata	00084ec0	__scrt_debugger_hook_flag	section=.data	kind=public	own=0
+pubdata	00084ed0	?__type_info_root_node@@3U__type_info_node@@A	section=.data	kind=global	own=0
+pubdata	00084ee0	?_OptionsStorage@?1??__local_stdio_printf_options@@9@4_KA	section=.data	kind=public	own=0
+pubdata	00084ee8	?_OptionsStorage@?1??__local_stdio_scanf_options@@9@4_KA	section=.data	kind=public	own=0
+pubdata	00084ef0	?__WinRTOutOfMemoryExceptionCallback@@3P6APEAXXZEA	section=.data	kind=global	own=0
+pubdata	00084fb0	__pPurecall	section=.data	kind=public	own=0
+pubdata	000852f0	_environ_table	section=.data	kind=public	own=0
+pubdata	000852f8	_wenviron_table	section=.data	kind=public	own=0
+pubdata	00085300	__dcrt_initial_wide_environment	section=.data	kind=public	own=0
+pubdata	00085308	__dcrt_initial_narrow_environment	section=.data	kind=public	own=0
+pubdata	00085310	__acrt_atexit_table	section=.data	kind=public	own=0
+pubdata	00085328	__acrt_at_quick_exit_table	section=.data	kind=public	own=0
+pubdata	00085980	__argc	section=.data	kind=public	own=0
+pubdata	00085988	__argv	section=.data	kind=public	own=0
+pubdata	00085990	__wargv	section=.data	kind=public	own=0
+pubdata	00085998	_acmdln	section=.data	kind=public	own=0
+pubdata	000859a0	_wcmdln	section=.data	kind=public	own=0
+pubdata	000859a8	_pgmptr	section=.data	kind=public	own=0
+pubdata	000859b0	_wpgmptr	section=.data	kind=public	own=0
+pubdata	000859b8	__acrt_locale_changed_data	section=.data	kind=public	own=0
+pubdata	000859c0	_commode	section=.data	kind=public	own=0
+pubdata	000859c4	?__acrt_use_tls2_apis@@3_NA	section=.data	kind=global	own=0
+pubdata	00085c40	_mbctype	section=.data	kind=public	own=0
+pubdata	00085c48	_mbcasemap	section=.data	kind=public	own=0
+pubdata	00085c50	__acrt_current_multibyte_data	section=.data	kind=public	own=0
+pubdata	00085d20	__acrt_heap	section=.data	kind=public	own=0
+pubdata	00085d30	__pioinfo	section=.data	kind=public	own=0
+pubdata	00086130	_nhandle	section=.data	kind=public	own=0
+pubdata	00086168	__acrt_current_locale_data	section=.data	kind=public	own=0
+pubdata	00086170	_nstream	section=.data	kind=public	own=0
+pubdata	00086178	__piob	section=.data	kind=public	own=0
+pubdata	00086180	_cflush	section=.data	kind=public	own=0
+pubdata	00086188	__acrt_stdout_buffer	section=.data	kind=public	own=0
+pubdata	00086190	__acrt_stderr_buffer	section=.data	kind=public	own=0
+pubdata	0008619c	_fmode	section=.data	kind=public	own=0
+pubdata	000861a0	__acrt_lconv_static_null	section=.data	kind=public	own=0
+pubdata	000861a4	__acrt_lconv_static_W_null	section=.data	kind=public	own=0
+pubdata	000861a8	_Avx2WmemEnabledWeakValue	section=.data	kind=public	own=0
+pubdata	000861e8	__use_fma3_lib	section=.data	kind=public	own=0
+pubdata	000861ec	__fma3_is_available	section=.data	kind=public	own=0
+pubdata	000861f0	__dyn_tls_dtor_callback	section=.data	kind=public	own=0
+pubdata	000861f8	__scrt_ucrt_dll_is_in_use	section=.data	kind=public	own=0
+string	0006f6f8	??_C@_0BC@EOODALEL@Unknown?5exception@	encoding=narrow	bytes=18
+string	0006f728	??_C@_0O@DPKOEFFH@bad?5exception@	encoding=narrow	bytes=14
+string	0006fe50	??_C@_08EHJDFFNH@__based?$CI@	encoding=narrow	bytes=9
+string	0006fe60	??_C@_07KOLFKCDI@__cdecl@	encoding=narrow	bytes=8
+string	0006fe68	??_C@_09IFJBGAPI@__stdcall@	encoding=narrow	bytes=10
+string	0006fe78	??_C@_0L@NPHFGOKO@__thiscall@	encoding=narrow	bytes=11
+string	0006fe88	??_C@_0L@JMKHOMEK@__fastcall@	encoding=narrow	bytes=11
+string	0006fe98	??_C@_0N@BCKKPABJ@__vectorcall@	encoding=narrow	bytes=13
+string	0006fea8	??_C@_0BA@NAGGFLJK@__preserve_none@	encoding=narrow	bytes=16
+string	0006feb8	??_C@_09HIJEGCPM@__clrcall@	encoding=narrow	bytes=10
+string	0006fec4	??_C@_06GHPCKEAG@__eabi@	encoding=narrow	bytes=7
+string	0006fed0	??_C@_09IOPIDJLG@__swift_1@	encoding=narrow	bytes=10
+string	0006fee0	??_C@_09KFNFGKHF@__swift_2@	encoding=narrow	bytes=10
+string	0006fef0	??_C@_09LMMOFLDE@__swift_3@	encoding=narrow	bytes=10
+string	0006ff00	??_C@_07JOMMBBKO@__ptr64@	encoding=narrow	bytes=8
+string	0006ff08	??_C@_0L@PILCLIHE@__restrict@	encoding=narrow	bytes=11
+string	0006ff18	??_C@_0M@GFIIJFMG@__unaligned@	encoding=narrow	bytes=12
+string	0006ff28	??_C@_09DHDLOLLB@restrict?$CI@	encoding=narrow	bytes=10
+string	0006ff32	??_C@_00CNPNBAHC@@	encoding=narrow	bytes=1
+string	0006ff34	??_C@_04NIHEBCM@?5new@	encoding=narrow	bytes=5
+string	0006ff40	??_C@_07FPCDHGMM@?5delete@	encoding=narrow	bytes=8
+string	0006ff48	??_C@_01NEMOKFLO@?$DN@	encoding=narrow	bytes=2
+string	0006ff4c	??_C@_02GPIOPFAK@?$DO?$DO@	encoding=narrow	bytes=3
+string	0006ff50	??_C@_02FODMEDOG@?$DM?$DM@	encoding=narrow	bytes=3
+string	0006ff54	??_C@_01DCLJPIOD@?$CB@	encoding=narrow	bytes=2
+string	0006ff58	??_C@_02EGOFBIJA@?$DN?$DN@	encoding=narrow	bytes=3
+string	0006ff5c	??_C@_02FDNJECIE@?$CB?$DN@	encoding=narrow	bytes=3
+string	0006ff60	??_C@_02GPECMEKF@?$FL?$FN@	encoding=narrow	bytes=3
+string	0006ff68	??_C@_08LHJFAFGD@operator@	encoding=narrow	bytes=9
+string	0006ff74	??_C@_02HBOOOICD@?9?$DO@	encoding=narrow	bytes=3
+string	0006ff78	??_C@_01NBENCBCI@?$CK@	encoding=narrow	bytes=2
+string	0006ff7c	??_C@_02ECNGHCIF@?$CL?$CL@	encoding=narrow	bytes=3
+string	0006ff80	??_C@_02BAABKJLB@?9?9@	encoding=narrow	bytes=3
+string	0006ff84	??_C@_01JOAMLHOP@?9@	encoding=narrow	bytes=2
+string	0006ff88	??_C@_01MIFGBAGJ@?$CL@	encoding=narrow	bytes=2
+string	0006ff8c	??_C@_01HNPIGOCE@?$CG@	encoding=narrow	bytes=2
+string	0006ff90	??_C@_03MNHNFDLC@?9?$DO?$CK@	encoding=narrow	bytes=4
+string	0006ff94	??_C@_01KMDKNFGN@?1@	encoding=narrow	bytes=2
+string	0006ff98	??_C@_01FGNFDNOH@?$CF@	encoding=narrow	bytes=2
+string	0006ff9c	??_C@_01MNNFJEPP@?$DM@	encoding=narrow	bytes=2
+string	0006ffa0	??_C@_02EHCHHCKH@?$DM?$DN@	encoding=narrow	bytes=3
+string	0006ffa4	??_C@_01PPODPGHN@?$DO@	encoding=narrow	bytes=2
+string	0006ffa8	??_C@_02EEKDKGMJ@?$DO?$DN@	encoding=narrow	bytes=3
+string	0006ffac	??_C@_01IHBHIGKO@?0@	encoding=narrow	bytes=2
+string	0006ffb0	??_C@_02HCKGKOFO@?$CI?$CJ@	encoding=narrow	bytes=3
+string	0006ffb4	??_C@_01PJKLJHI@?$HO@	encoding=narrow	bytes=2
+string	0006ffb8	??_C@_01JKBOJNNK@?$FO@	encoding=narrow	bytes=2
+string	0006ffbc	??_C@_01DNKMNLPK@?$HM@	encoding=narrow	bytes=2
+string	0006ffc0	??_C@_02PPKAJPJL@?$CG?$CG@	encoding=narrow	bytes=3
+string	0006ffc4	??_C@_02NONPIBCD@?$HM?$HM@	encoding=narrow	bytes=3
+string	0006ffc8	??_C@_02FPIMKNGF@?$CK?$DN@	encoding=narrow	bytes=3
+string	0006ffcc	??_C@_02FOEOMHFC@?$CL?$DN@	encoding=narrow	bytes=3
+string	0006ffd0	??_C@_02FKMDLLOA@?9?$DN@	encoding=narrow	bytes=3
+string	0006ffd4	??_C@_02FJEHGPIO@?1?$DN@	encoding=narrow	bytes=3
+string	0006ffd8	??_C@_02FENAOKFI@?$CF?$DN@	encoding=narrow	bytes=3
+string	0006ffdc	??_C@_03IKFCCPFF@?$DO?$DO?$DN@	encoding=narrow	bytes=4
+string	0006ffe0	??_C@_03CDNPDDLA@?$DM?$DM?$DN@	encoding=narrow	bytes=4
+string	0006ffe4	??_C@_02FGJGFEAB@?$CG?$DN@	encoding=narrow	bytes=3
+string	0006ffe8	??_C@_02DHLNPPGH@?$HM?$DN@	encoding=narrow	bytes=3
+string	0006ffec	??_C@_02MHEGNOJ@?$FO?$DN@	encoding=narrow	bytes=3
+string	0006fff0	??_C@_09IFPLHPGF@?$GAvftable?8@	encoding=narrow	bytes=10
+string	00070000	??_C@_09BLBHBJP@?$GAvbtable?8@	encoding=narrow	bytes=10
+string	00070010	??_C@_07FEEIOKP@?$GAvcall?8@	encoding=narrow	bytes=8
+string	00070018	??_C@_08LLFFHHDJ@?$GAtypeof?8@	encoding=narrow	bytes=9
+string	00070028	??_C@_0BF@KDPPACIK@?$GAlocal?5static?5guard?8@	encoding=narrow	bytes=21
+string	00070040	??_C@_08OBABFOLI@?$GAstring?8@	encoding=narrow	bytes=9
+string	00070050	??_C@_0BD@JDLKDPAB@?$GAvbase?5destructor?8@	encoding=narrow	bytes=19
+string	00070068	??_C@_0BN@DEGPLNFK@?$GAvector?5deleting?5destructor?8@	encoding=narrow	bytes=29
+string	00070088	??_C@_0BO@OBMKPJIG@?$GAdefault?5constructor?5closure?8@	encoding=narrow	bytes=30
+string	000700a8	??_C@_0BN@IMDCHIKM@?$GAscalar?5deleting?5destructor?8@	encoding=narrow	bytes=29
+string	000700c8	??_C@_0BO@PFGOCPJJ@?$GAvector?5constructor?5iterator?8@	encoding=narrow	bytes=30
+string	000700e8	??_C@_0BN@LFPFMEDL@?$GAvector?5destructor?5iterator?8@	encoding=narrow	bytes=29
+string	00070108	??_C@_0CE@IKBNEHA@?$GAvector?5vbase?5constructor?5itera@	encoding=narrow	bytes=36
+string	00070130	??_C@_0BL@NILFHHPC@?$GAvirtual?5displacement?5map?8@	encoding=narrow	bytes=27
+string	00070150	??_C@_0CB@JONCMFFK@?$GAeh?5vector?5constructor?5iterator@	encoding=narrow	bytes=33
+string	00070178	??_C@_0CA@GCEOPDGL@?$GAeh?5vector?5destructor?5iterator?8@	encoding=narrow	bytes=32
+string	00070198	??_C@_0CH@OOJPLCPH@?$GAeh?5vector?5vbase?5constructor?5it@	encoding=narrow	bytes=39
+string	000701c0	??_C@_0BL@LLKPOHJI@?$GAcopy?5constructor?5closure?8@	encoding=narrow	bytes=27
+string	000701e0	??_C@_0BA@KBCDOMBN@?$GAudt?5returning?8@	encoding=narrow	bytes=16
+string	000701f0	??_C@_03KLGMFNMG@?$GAEH@	encoding=narrow	bytes=4
+string	000701f4	??_C@_05KHLCHHI@?$GARTTI@	encoding=narrow	bytes=6
+string	00070200	??_C@_0BA@KKLDJDLB@?$GAlocal?5vftable?8@	encoding=narrow	bytes=16
+string	00070210	??_C@_0CE@IIHCMGGL@?$GAlocal?5vftable?5constructor?5clos@	encoding=narrow	bytes=36
+string	00070234	??_C@_06FHBGPFGH@?5new?$FL?$FN@	encoding=narrow	bytes=7
+string	00070240	??_C@_09LBNFPBCA@?5delete?$FL?$FN@	encoding=narrow	bytes=10
+string	00070250	??_C@_0P@HJKNJFNN@?$GAomni?5callsig?8@	encoding=narrow	bytes=15
+string	00070260	??_C@_0BL@CNOONJFP@?$GAplacement?5delete?5closure?8@	encoding=narrow	bytes=27
+string	00070280	??_C@_0BN@CKNJLHMB@?$GAplacement?5delete?$FL?$FN?5closure?8@	encoding=narrow	bytes=29
+string	000702a0	??_C@_0CG@CFDHKGGD@?$GAmanaged?5vector?5constructor?5ite@	encoding=narrow	bytes=38
+string	000702c8	??_C@_0CF@IMGKMJNO@?$GAmanaged?5vector?5destructor?5iter@	encoding=narrow	bytes=37
+string	000702f0	??_C@_0CG@HLDDJMAG@?$GAeh?5vector?5copy?5constructor?5ite@	encoding=narrow	bytes=38
+string	00070318	??_C@_0CM@FCBBDIGB@?$GAeh?5vector?5vbase?5copy?5construct@	encoding=narrow	bytes=44
+string	00070348	??_C@_0BL@CLIPGLGB@?$GAdynamic?5initializer?5for?5?8@	encoding=narrow	bytes=27
+string	00070368	??_C@_0CB@PDBIFEP@?$GAdynamic?5atexit?5destructor?5for?5@	encoding=narrow	bytes=33
+string	00070390	??_C@_0CD@CGAJBKEJ@?$GAvector?5copy?5constructor?5iterat@	encoding=narrow	bytes=35
+string	000703b8	??_C@_0CJ@GJELGAMM@?$GAvector?5vbase?5copy?5constructor?5@	encoding=narrow	bytes=41
+string	000703e8	??_C@_0CL@FGIJHLCE@?$GAmanaged?5vector?5copy?5constructo@	encoding=narrow	bytes=43
+string	00070418	??_C@_0BM@PMGGMLDN@?$GAlocal?5static?5thread?5guard?8@	encoding=narrow	bytes=28
+string	00070438	??_C@_0N@BDNMDMOL@operator?5?$CC?$CC?5@	encoding=narrow	bytes=13
+string	00070448	??_C@_0BC@GGEBGALA@operator?5co_await@	encoding=narrow	bytes=18
+string	00070460	??_C@_0M@GAAIMMOH@operator?$DM?$DN?$DO@	encoding=narrow	bytes=12
+string	00070470	??_C@_0BC@DAFEJGAK@?5Type?5Descriptor?8@	encoding=narrow	bytes=18
+string	00070488	??_C@_0BM@LDKODKLH@?5Base?5Class?5Descriptor?5at?5?$CI@	encoding=narrow	bytes=28
+string	000704a8	??_C@_0BD@LGICGFMM@?5Base?5Class?5Array?8@	encoding=narrow	bytes=19
+string	000704c0	??_C@_0BN@MECKDCOJ@?5Class?5Hierarchy?5Descriptor?8@	encoding=narrow	bytes=29
+string	000704e0	??_C@_0BK@CFCOFLF@?5Complete?5Object?5Locator?8@	encoding=narrow	bytes=26
+string	00070500	??_C@_0BG@JNJLAMPM@?$GAanonymous?5namespace?8@	encoding=narrow	bytes=22
+string	00070518	??_C@_04HEJADOOB@CV?3?5@	encoding=narrow	bytes=5
+string	00070520	??_C@_02MOLJINC@?3?3@	encoding=narrow	bytes=3
+string	00070528	??_C@_0BE@JAEOCHPE@template?9parameter?9@	encoding=narrow	bytes=20
+string	00070540	??_C@_0BF@LNLGBBNL@?$GAtemplate?9parameter?9@	encoding=narrow	bytes=21
+string	00070558	??_C@_0O@KHGCOMHP@generic?9type?9@	encoding=narrow	bytes=14
+string	00070568	??_C@_0P@ODDENDLM@?$GAgeneric?9type?9@	encoding=narrow	bytes=15
+string	00070578	??_C@_02OHHJMEON@?8?8@	encoding=narrow	bytes=3
+string	00070580	??_C@_0BN@IBLMMFAP@?$GAnon?9type?9template?9parameter@	encoding=narrow	bytes=29
+string	000705a0	??_C@_03DLDNIBIK@?$CFlf@	encoding=narrow	bytes=4
+string	000705a4	??_C@_04OFALKAJ@?$DP?$DP_C@	encoding=narrow	bytes=5
+string	000705ac	??_C@_03KHICJKCI@?4?4?4@	encoding=narrow	bytes=4
+string	000705b0	??_C@_04HIBGFPH@NULL@	encoding=narrow	bytes=5
+string	000705b8	??_C@_02DPKJAMEF@?$CFd@	encoding=narrow	bytes=3
+string	000705c0	??_C@_0BK@IHCCFNEL@?$GAtemplate?9type?9parameter?9@	encoding=narrow	bytes=26
+string	000705e0	??_C@_0BK@OFCNNNKO@?$GAgeneric?9class?9parameter?9@	encoding=narrow	bytes=26
+string	00070600	??_C@_0BL@NGJBLFIL@?$GAgeneric?9method?9parameter?9@	encoding=narrow	bytes=27
+string	00070620	??_C@_07OHNGEDJK@nullptr@	encoding=narrow	bytes=8
+string	00070628	??_C@_06COJIGPIB@lambda@	encoding=narrow	bytes=7
+string	00070630	??_C@_04GKJNKENE@void@	encoding=narrow	bytes=5
+string	00070638	??_C@_0BE@EODMJLIF@?$GAtemplate?9parameter@	encoding=narrow	bytes=20
+string	0007064c	??_C@_03OPGICMGF@?$HN?8?5@	encoding=narrow	bytes=4
+string	00070650	??_C@_02IGFCGPIL@?$HN?8@	encoding=narrow	bytes=3
+string	00070658	??_C@_0N@CBHHHENL@?$GAvtordispex?$HL@	encoding=narrow	bytes=13
+string	00070668	??_C@_0L@GHPFDFH@?$GAvtordisp?$HL@	encoding=narrow	bytes=11
+string	00070678	??_C@_0L@HNGCOGAE@?$GAadjustor?$HL@	encoding=narrow	bytes=11
+string	00070688	??_C@_0CB@KJDOOODE@?$GAlocal?5static?5destructor?5helper@	encoding=narrow	bytes=33
+string	000706b0	??_C@_0DB@ILEFOCIJ@?$GAtemplate?5static?5data?5member?5co@	encoding=narrow	bytes=49
+string	000706e8	??_C@_0DA@HGFJFBBE@?$GAtemplate?5static?5data?5member?5de@	encoding=narrow	bytes=48
+string	00070718	??_C@_07PGOEDBHP@static?5@	encoding=narrow	bytes=8
+string	00070720	??_C@_08NIEOINHE@virtual?5@	encoding=narrow	bytes=9
+string	00070730	??_C@_09LAPHOOG@private?3?5@	encoding=narrow	bytes=10
+string	00070740	??_C@_0M@GAIFPFIP@protected?3?5@	encoding=narrow	bytes=12
+string	00070750	??_C@_08GPDDCMKI@public?3?5@	encoding=narrow	bytes=9
+string	00070760	??_C@_08KJLFOPNE@?$FLthunk?$FN?3@	encoding=narrow	bytes=9
+string	00070770	??_C@_0M@DHNBOJMP@extern?5?$CCC?$CC?5@	encoding=narrow	bytes=12
+string	0007077c	??_C@_02KCKGHPCA@?$CJ?5@	encoding=narrow	bytes=3
+string	00070780	??_C@_05CIHEBHNO@char?5@	encoding=narrow	bytes=6
+string	00070788	??_C@_06EHJMALKF@short?5@	encoding=narrow	bytes=7
+string	00070790	??_C@_04LAHKHJMA@int?5@	encoding=narrow	bytes=5
+string	00070798	??_C@_05CJIMAING@long?5@	encoding=narrow	bytes=6
+string	000707a0	??_C@_09EBBEKKIH@unsigned?5@	encoding=narrow	bytes=10
+string	000707ac	??_C@_05BEFAKPML@void?5@	encoding=narrow	bytes=6
+string	000707b8	??_C@_09GAIEOBLP@volatile?5@	encoding=narrow	bytes=10
+string	000707c8	??_C@_08PABEKFH@volatile@	encoding=narrow	bytes=9
+string	000707d4	??_C@_01OHGJGJJP@?$FL@	encoding=narrow	bytes=2
+string	000707d8	??_C@_02OMMIPCFP@?$FL?$CB@	encoding=narrow	bytes=3
+string	000707dc	??_C@_06GIBMGPCF@svbool@	encoding=narrow	bytes=7
+string	000707e4	??_C@_06GJNEONJA@svint8@	encoding=narrow	bytes=7
+string	000707f0	??_C@_07HGKLONFD@svint16@	encoding=narrow	bytes=8
+string	000707f8	??_C@_07BBEDPMDJ@svint32@	encoding=narrow	bytes=8
+string	00070800	??_C@_07EBNCJJFE@svint64@	encoding=narrow	bytes=8
+string	00070808	??_C@_07GHOJCGPN@svuint8@	encoding=narrow	bytes=8
+string	00070810	??_C@_08EFKGMNHN@svuint16@	encoding=narrow	bytes=9
+string	00070820	??_C@_08CCEONMBH@svuint32@	encoding=narrow	bytes=9
+string	00070830	??_C@_08HCNPLJHK@svuint64@	encoding=narrow	bytes=9
+string	00070840	??_C@_0L@DFPAGDNK@svbfloat16@	encoding=narrow	bytes=11
+string	00070850	??_C@_09MNDIFGIL@svfloat16@	encoding=narrow	bytes=10
+string	00070860	??_C@_09KKNAEHOB@svfloat32@	encoding=narrow	bytes=10
+string	00070870	??_C@_09PKEBCCIM@svfloat64@	encoding=narrow	bytes=10
+string	0007087c	??_C@_02LHCMELHE@x2@	encoding=narrow	bytes=3
+string	00070880	??_C@_02KODHHKDF@x3@	encoding=narrow	bytes=3
+string	00070884	??_C@_02OBHGOMPC@x4@	encoding=narrow	bytes=3
+string	00070888	??_C@_0BA@LKIJLKPP@std?3?3nullptr_t?5@	encoding=narrow	bytes=16
+string	00070898	??_C@_0P@GCOCNKDM@std?3?3nullptr_t@	encoding=narrow	bytes=15
+string	000708a8	??_C@_0L@EGPHHEKN@?$DMellipsis?$DO@	encoding=narrow	bytes=11
+string	000708b4	??_C@_04EENFHACM@?0?4?4?4@	encoding=narrow	bytes=5
+string	000708c0	??_C@_0M@ELJOJFFH@?0?$DMellipsis?$DO@	encoding=narrow	bytes=12
+string	000708d0	??_C@_09DNHFEOJI@?5noexcept@	encoding=narrow	bytes=10
+string	000708dc	??_C@_03PBJBJNON@cpu@	encoding=narrow	bytes=4
+string	000708e0	??_C@_03DCBBJBAA@amp@	encoding=narrow	bytes=4
+string	000708e4	??_C@_02KEGNLNML@?0?5@	encoding=narrow	bytes=3
+string	000708e8	??_C@_04ENMBGAPA@char@	encoding=narrow	bytes=5
+string	000708f0	??_C@_05BFKKPKCG@short@	encoding=narrow	bytes=6
+string	000708f8	??_C@_03JBIPMCLC@int@	encoding=narrow	bytes=4
+string	000708fc	??_C@_04GOKPGOLB@long@	encoding=narrow	bytes=5
+string	00070904	??_C@_05KNFBNCOH@float@	encoding=narrow	bytes=6
+string	0007090c	??_C@_06BNJCAIGJ@double@	encoding=narrow	bytes=7
+string	00070914	??_C@_04DDKJGDCM@bool@	encoding=narrow	bytes=5
+string	0007091c	??_C@_06EBGKOKIG@__int8@	encoding=narrow	bytes=7
+string	00070928	??_C@_07ICFHOGAF@__int16@	encoding=narrow	bytes=8
+string	00070930	??_C@_07OFLPPHGP@__int32@	encoding=narrow	bytes=8
+string	00070938	??_C@_07LFCOJCAC@__int64@	encoding=narrow	bytes=8
+string	00070940	??_C@_08GAHOLHEO@__int128@	encoding=narrow	bytes=9
+string	00070950	??_C@_09EEKGDCPH@?$DMunknown?$DO@	encoding=narrow	bytes=10
+string	00070960	??_C@_07CFHGOPCN@char8_t@	encoding=narrow	bytes=8
+string	00070968	??_C@_08HBIPOFJB@char16_t@	encoding=narrow	bytes=9
+string	00070978	??_C@_08IECNCBKG@char32_t@	encoding=narrow	bytes=9
+string	00070988	??_C@_07CLGGIAMF@wchar_t@	encoding=narrow	bytes=8
+string	00070990	??_C@_04HAPDLBFF@auto@	encoding=narrow	bytes=5
+string	00070998	??_C@_0P@LHCGKIGK@decltype?$CIauto?$CJ@	encoding=narrow	bytes=15
+string	000709a8	??_C@_05PCNBGHCF@this?5@	encoding=narrow	bytes=6
+string	000709b0	??_C@_06GCICPBLB@__w64?5@	encoding=narrow	bytes=7
+string	000709b8	??_C@_07NFANNNEC@UNKNOWN@	encoding=narrow	bytes=8
+string	000709c0	??_C@_07EDHNAJHC@signed?5@	encoding=narrow	bytes=8
+string	000709c8	??_C@_05BNCCCJPP@const@	encoding=narrow	bytes=6
+string	000709d0	??_C@_09EFNPDFFP@?5volatile@	encoding=narrow	bytes=10
+string	000709e0	??_C@_0P@GCIFDJCJ@?$GAunknown?5ecsu?8@	encoding=narrow	bytes=15
+string	000709f0	??_C@_06MOJHIBMG@union?5@	encoding=narrow	bytes=7
+string	000709f8	??_C@_07DIBCDNGL@struct?5@	encoding=narrow	bytes=8
+string	00070a00	??_C@_06LJBABKPM@class?5@	encoding=narrow	bytes=7
+string	00070a08	??_C@_08KOFANOFK@coclass?5@	encoding=narrow	bytes=9
+string	00070a18	??_C@_0N@DLIEFKNA@cointerface?5@	encoding=narrow	bytes=13
+string	00070a28	??_C@_05LJGMCFOG@enum?5@	encoding=narrow	bytes=6
+string	00070a30	??_C@_06LIJLOJAG@const?5@	encoding=narrow	bytes=7
+string	00070a38	??_C@_02KJPKDIBN@?$CG?5@	encoding=narrow	bytes=3
+string	00070a3c	??_C@_03PCKGMOPB@?$CG?$CG?5@	encoding=narrow	bytes=4
+string	00070a40	??_C@_0M@EALIELKG@cli?3?3array?$DM@	encoding=narrow	bytes=12
+string	00070a50	??_C@_0O@GKABPPIF@cli?3?3pin_ptr?$DM@	encoding=narrow	bytes=14
+string	00070a60	??_C@_02GOGNNPBN@?$CJ?$FL@	encoding=narrow	bytes=3
+string	00070a64	??_C@_06EEGAIFAK@?$HLflat?$HN@	encoding=narrow	bytes=7
+string	00070a6c	??_C@_05JIBOFOHK@?$HLfor?5@	encoding=narrow	bytes=6
+string	00070a74	??_C@_02MDINNEEG@s?5@	encoding=narrow	bytes=3
+string	00070c70	??_C@_04OKOHEJBO@?5?$DP?$DP?5@	encoding=narrow	bytes=5
+string	00070e18	??_C@_1BI@BGOHAHKC@?$AAm?$AAs?$AAc?$AAo?$AAr?$AAe?$AAe?$AA?4?$AAd?$AAl?$AAl@	encoding=wide	bytes=24
+string	00070e30	??_C@_0P@MIGLKIOC@CorExitProcess@	encoding=narrow	bytes=15
+string	00071010	??_C@_1DE@JNGNBFGO@?$AAR?$AAu?$AAn?$AAt?$AAi?$AAm?$AAe?$AA?5?$AAE?$AAr?$AAr?$AAo?$AAr?$AA?$CB?$AA?6@	encoding=wide	bytes=52
+string	00071048	??_C@_1CO@EAEJAADC@?$AA?$DM?$AAp?$AAr?$AAo?$AAg?$AAr?$AAa?$AAm?$AA?5?$AAn?$AAa?$AAm?$AAe?$AA?5?$AAu@	encoding=wide	bytes=46
+string	00071078	??_C@_17LGKOMLJ@?$AA?4?$AA?4?$AA?4@	encoding=wide	bytes=8
+string	00071080	??_C@_15IABLJNFO@?$AA?6?$AA?6@	encoding=wide	bytes=6
+string	00071090	??_C@_1EK@MBDPDCGA@?$AAM?$AAi?$AAc?$AAr?$AAo?$AAs?$AAo?$AAf?$AAt?$AA?5?$AAV?$AAi?$AAs?$AAu?$AAa@	encoding=wide	bytes=74
+string	000711f0	??_C@_1O@GIFLHMA@?$AAL?$AAC?$AA_?$AAA?$AAL?$AAL@	encoding=wide	bytes=14
+string	00071200	??_C@_1BG@PPOMIBNJ@?$AAL?$AAC?$AA_?$AAC?$AAO?$AAL?$AAL?$AAA?$AAT?$AAE@	encoding=wide	bytes=22
+string	00071218	??_C@_1BC@FFJGAPJM@?$AAL?$AAC?$AA_?$AAC?$AAT?$AAY?$AAP?$AAE@	encoding=wide	bytes=18
+string	00071230	??_C@_1BI@PCKFNJFB@?$AAL?$AAC?$AA_?$AAM?$AAO?$AAN?$AAE?$AAT?$AAA?$AAR?$AAY@	encoding=wide	bytes=24
+string	00071248	??_C@_1BG@ENIEDKID@?$AAL?$AAC?$AA_?$AAN?$AAU?$AAM?$AAE?$AAR?$AAI?$AAC@	encoding=wide	bytes=22
+string	00071260	??_C@_1BA@HAAOMIIG@?$AAL?$AAC?$AA_?$AAT?$AAI?$AAM?$AAE@	encoding=wide	bytes=16
+string	00071270	??_C@_15NBPDDFIP@?$AA?$DN?$AA?$DL@	encoding=wide	bytes=6
+string	00071278	??_C@_13PJJBFPED@?$AA?$DL@	encoding=wide	bytes=4
+string	0007127c	??_C@_13NMPKAAJP@?$AA?$DN@	encoding=wide	bytes=4
+string	00071280	??_C@_13IMODFHAA@?$AA?9@	encoding=wide	bytes=4
+string	00071288	??_C@_17EFJLDFDO@?$AA?9?$AA_?$AA?4@	encoding=wide	bytes=8
+string	00071290	??_C@_13FHBKNHDA@?$AAC@	encoding=wide	bytes=4
+string	00071298	??_C@_17MBJJLFDM@?$AA_?$AA?4?$AA?0@	encoding=wide	bytes=8
+string	000712a0	??_C@_13ENNFDPBH@?$AA_@	encoding=wide	bytes=4
+string	000712a4	??_C@_13JOFGPIOO@?$AA?4@	encoding=wide	bytes=4
+string	00071960	??_C@_1O@CEDCILHN@?$AA?$CI?$AAn?$AAu?$AAl?$AAl?$AA?$CJ@	encoding=wide	bytes=14
+string	00071970	??_C@_06OJHGLDPL@?$CInull?$CJ@	encoding=narrow	bytes=7
+string	00071af0	??_C@_13FPGAJAPJ@?$AA?2@	encoding=wide	bytes=4
+string	00071b08	??_C@_15MNCACJLI@?$AA?2?$AA?1@	encoding=wide	bytes=6
+string	00071b20	??_C@_13CGOKJPIL@?$AA?1@	encoding=wide	bytes=4
+string	00071cb8	??_C@_1M@HPNHIDJI@?$AAj?$AAa?$AA?9?$AAJ?$AAP@	encoding=wide	bytes=12
+string	00071cc8	??_C@_1M@BIBDDEMK@?$AAz?$AAh?$AA?9?$AAC?$AAN@	encoding=wide	bytes=12
+string	00071cd8	??_C@_1M@JLOOOEGK@?$AAk?$AAo?$AA?9?$AAK?$AAR@	encoding=wide	bytes=12
+string	00071ce8	??_C@_1M@CLNBBOPM@?$AAz?$AAh?$AA?9?$AAT?$AAW@	encoding=wide	bytes=12
+string	00071de0	??_C@_1EA@JGEFHKEI@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=64
+string	00071e20	??_C@_1DM@LFJCLCKP@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=60
+string	00071e60	??_C@_1DI@KMEPCBPN@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=56
+string	00071e98	??_C@_1DI@IJCEHOCB@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=56
+string	00071ed0	??_C@_1DI@FFFOPEOO@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=56
+string	00071f10	??_C@_1EI@MPIAOHOC@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=72
+string	00071f60	??_C@_1FK@FPHCKFIE@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=90
+string	00071fc0	??_C@_1EM@DILCGIIO@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=76
+string	00072010	??_C@_1DM@LNCGDDPN@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=60
+string	00072050	??_C@_1DK@LPPGFMPP@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=58
+string	00072090	??_C@_1DO@FPAPJEMD@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=62
+string	000720d0	??_C@_1DK@NDHNAHIO@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=58
+string	00072110	??_C@_1DM@KGHDGBCM@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAc?$AAo?$AAr?$AAe@	encoding=wide	bytes=60
+string	00072150	??_C@_1EO@IJIOEFOH@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAr?$AAt?$AAc?$AAo@	encoding=wide	bytes=78
+string	000721a0	??_C@_1FG@HHGEKANL@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAs?$AAe?$AAc?$AAu@	encoding=wide	bytes=86
+string	00072200	??_C@_1EG@DBIOJECG@?$AAe?$AAx?$AAt?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAn?$AAt?$AAu?$AAs@	encoding=wide	bytes=70
+string	00072250	??_C@_1EO@FIHMJCLF@?$AAe?$AAx?$AAt?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAn?$AAt?$AAu?$AAs@	encoding=wide	bytes=78
+string	000722a0	??_C@_1BC@DNHGCMLG@?$AAa?$AAd?$AAv?$AAa?$AAp?$AAi?$AA3?$AA2@	encoding=wide	bytes=18
+string	000722b8	??_C@_1BC@GDMECMAK@?$AAk?$AAe?$AAr?$AAn?$AAe?$AAl?$AA3?$AA2@	encoding=wide	bytes=18
+string	000722d0	??_C@_1BG@CJPGBMEF@?$AAk?$AAe?$AAr?$AAn?$AAe?$AAl?$AAb?$AAa?$AAs?$AAe@	encoding=wide	bytes=22
+string	000722e8	??_C@_1M@OAIMIKLP@?$AAn?$AAt?$AAd?$AAl?$AAl@	encoding=wide	bytes=12
+string	00072300	??_C@_1EG@DPGNFKGC@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9?$AAw?$AAi?$AAn?$AA?9?$AAa?$AAp?$AAp?$AAm@	encoding=wide	bytes=70
+string	00072348	??_C@_1O@BCCLBEOE@?$AAu?$AAs?$AAe?$AAr?$AA3?$AA2@	encoding=wide	bytes=14
+string	00072358	??_C@_1BA@PFFKHIOG@?$AAa?$AAp?$AAi?$AA?9?$AAm?$AAs?$AA?9@	encoding=wide	bytes=16
+string	00072368	??_C@_1BA@IAIFMGEF@?$AAe?$AAx?$AAt?$AA?9?$AAm?$AAs?$AA?9@	encoding=wide	bytes=16
+string	00072380	??_C@_0BA@FHFNEAED@AreFileApisANSI@	encoding=narrow	bytes=16
+string	00072398	??_C@_0BA@IHGNDAEB@CompareStringEx@	encoding=narrow	bytes=16
+string	000723b0	??_C@_0BE@LJANKFHF@EnumSystemLocalesEx@	encoding=narrow	bytes=20
+string	000723d0	??_C@_0N@MFBBDCAC@FlsGetValue2@	encoding=narrow	bytes=13
+string	000723e8	??_C@_0BA@HNOPNCHB@GetActiveWindow@	encoding=narrow	bytes=16
+string	00072400	??_C@_0BA@EPCJIIPD@GetDateFormatEx@	encoding=narrow	bytes=16
+string	00072418	??_C@_0O@NNMIPI@GetTempPath2W@	encoding=narrow	bytes=14
+string	00072430	??_C@_0BJ@IGDICJAB@GetFileInformationByName@	encoding=narrow	bytes=25
+string	00072458	??_C@_0BJ@DIBIJBHA@GetEnabledXStateFeatures@	encoding=narrow	bytes=25
+string	00072480	??_C@_0BD@HHGDFDBJ@GetLastActivePopup@	encoding=narrow	bytes=19
+string	000724a0	??_C@_0BA@ONOKGCMP@GetLocaleInfoEx@	encoding=narrow	bytes=16
+string	000724b8	??_C@_0BI@DFKBFLJE@GetProcessWindowStation@	encoding=narrow	bytes=24
+string	000724d8	??_C@_0BP@FPNJPEJC@GetSystemTimePreciseAsFileTime@	encoding=narrow	bytes=31
+string	00072500	??_C@_0BA@CIJJKCJJ@GetTimeFormatEx@	encoding=narrow	bytes=16
+string	00072518	??_C@_0BJ@PBCCBIPI@GetUserDefaultLocaleName@	encoding=narrow	bytes=25
+string	00072540	??_C@_0BK@DEKFELLI@GetUserObjectInformationW@	encoding=narrow	bytes=26
+string	00072568	??_C@_0BG@IKLDMBLM@GetXStateFeaturesMask@	encoding=narrow	bytes=22
+string	00072588	??_C@_0BC@CELBKLLA@IsValidLocaleName@	encoding=narrow	bytes=18
+string	000725a8	??_C@_0O@KKBNKAPF@LCMapStringEx@	encoding=narrow	bytes=14
+string	000725c0	??_C@_0BB@CDHDDLLP@LCIDToLocaleName@	encoding=narrow	bytes=17
+string	000725e0	??_C@_0BB@HBDEELFH@LocaleNameToLCID@	encoding=narrow	bytes=17
+string	00072600	??_C@_0BE@KINNKFDA@LocateXStateFeature@	encoding=narrow	bytes=20
+string	00072620	??_C@_0M@CHKKJDAI@MessageBoxA@	encoding=narrow	bytes=12
+string	00072638	??_C@_0M@DLDCCGNP@MessageBoxW@	encoding=narrow	bytes=12
+string	00072648	??_C@_0N@PPOMPGGK@RoInitialize@	encoding=narrow	bytes=13
+string	00072660	??_C@_0P@LLFHBIJD@RoUninitialize@	encoding=narrow	bytes=15
+string	00072678	??_C@_0CF@OJOFEIGO@AppPolicyGetProcessTerminationM@	encoding=narrow	bytes=37
+string	000726a8	??_C@_0CF@NNDFDCOC@AppPolicyGetThreadInitializatio@	encoding=narrow	bytes=37
+string	000726d8	??_C@_0CE@OICFMIKE@AppPolicyGetShowDeveloperDiagno@	encoding=narrow	bytes=36
+string	00072700	??_C@_0BL@ODDJNEDA@AppPolicyGetWindowingModel@	encoding=narrow	bytes=27
+string	00072728	??_C@_0BI@BKLFFAPO@SetThreadStackGuarantee@	encoding=narrow	bytes=24
+string	00072748	??_C@_0BC@JEAENNKH@SystemFunction036@	encoding=narrow	bytes=18
+string	00072a20	??_C@_03KOEHGMDN@Sun@	encoding=narrow	bytes=4
+string	00072a24	??_C@_03PDAGKDH@Mon@	encoding=narrow	bytes=4
+string	00072a28	??_C@_03NAGEINEP@Tue@	encoding=narrow	bytes=4
+string	00072a2c	??_C@_03MHOMLAJA@Wed@	encoding=narrow	bytes=4
+string	00072a30	??_C@_03IOFIKPDN@Thu@	encoding=narrow	bytes=4
+string	00072a34	??_C@_03IDIOELNC@Fri@	encoding=narrow	bytes=4
+string	00072a38	??_C@_03FEFJNEK@Sat@	encoding=narrow	bytes=4
+string	00072a3c	??_C@_06OOPIFAJ@Sunday@	encoding=narrow	bytes=7
+string	00072a44	??_C@_06JLEDEDGH@Monday@	encoding=narrow	bytes=7
+string	00072a50	??_C@_07BAAGCFCM@Tuesday@	encoding=narrow	bytes=8
+string	00072a58	??_C@_09DLIGFAKA@Wednesday@	encoding=narrow	bytes=10
+string	00072a68	??_C@_08HACCIKIA@Thursday@	encoding=narrow	bytes=9
+string	00072a74	??_C@_06JECMNKMI@Friday@	encoding=narrow	bytes=7
+string	00072a80	??_C@_08INBOOONO@Saturday@	encoding=narrow	bytes=9
+string	00072a8c	??_C@_03JIHJHPIE@Jan@	encoding=narrow	bytes=4
+string	00072a90	??_C@_03HJBDCHOM@Feb@	encoding=narrow	bytes=4
+string	00072a94	??_C@_03ODNJBKGA@Mar@	encoding=narrow	bytes=4
+string	00072a98	??_C@_03LEOLGMJP@Apr@	encoding=narrow	bytes=4
+string	00072a9c	??_C@_03CNMDKL@May@	encoding=narrow	bytes=4
+string	00072aa0	??_C@_03IDFGHECI@Jun@	encoding=narrow	bytes=4
+string	00072aa4	??_C@_03LBGABGKK@Jul@	encoding=narrow	bytes=4
+string	00072aa8	??_C@_03IFJFEIGA@Aug@	encoding=narrow	bytes=4
+string	00072aac	??_C@_03GGCAPAJC@Sep@	encoding=narrow	bytes=4
+string	00072ab0	??_C@_03BMAOKBAD@Oct@	encoding=narrow	bytes=4
+string	00072ab4	??_C@_03JPJOFNIA@Nov@	encoding=narrow	bytes=4
+string	00072ab8	??_C@_03MKABNOCG@Dec@	encoding=narrow	bytes=4
+string	00072ac0	??_C@_07CGJPFGJA@January@	encoding=narrow	bytes=8
+string	00072ac8	??_C@_08GNJGEPFN@February@	encoding=narrow	bytes=9
+string	00072ad4	??_C@_05HPCKOFNC@March@	encoding=narrow	bytes=6
+string	00072adc	??_C@_05DMJDNLEJ@April@	encoding=narrow	bytes=6
+string	00072ae4	??_C@_04CNLMGBGM@June@	encoding=narrow	bytes=5
+string	00072aec	??_C@_04MIEPOIFP@July@	encoding=narrow	bytes=5
+string	00072af4	??_C@_06LBBHFDDG@August@	encoding=narrow	bytes=7
+string	00072b00	??_C@_09BHHEALKD@September@	encoding=narrow	bytes=10
+string	00072b10	??_C@_07JJNFCEND@October@	encoding=narrow	bytes=8
+string	00072b18	??_C@_08HCHEGEOA@November@	encoding=narrow	bytes=9
+string	00072b28	??_C@_08EDHMEBNP@December@	encoding=narrow	bytes=9
+string	00072b34	??_C@_02DEDBPAFC@AM@	encoding=narrow	bytes=3
+string	00072b38	??_C@_02CJNFDJBF@PM@	encoding=narrow	bytes=3
+string	00072b40	??_C@_08BPBNCDIB@MM?1dd?1yy@	encoding=narrow	bytes=9
+string	00072b50	??_C@_0BE@CKGJFCPC@dddd?0?5MMMM?5dd?0?5yyyy@	encoding=narrow	bytes=20
+string	00072b68	??_C@_08JCCMCCIL@HH?3mm?3ss@	encoding=narrow	bytes=9
+string	00072b78	??_C@_17MBGCMIPB@?$AAS?$AAu?$AAn@	encoding=wide	bytes=8
+string	00072b80	??_C@_17KBOMKBF@?$AAM?$AAo?$AAn@	encoding=wide	bytes=8
+string	00072b88	??_C@_17BMKGEGOJ@?$AAT?$AAu?$AAe@	encoding=wide	bytes=8
+string	00072b90	??_C@_17CJEDCEPE@?$AAW?$AAe?$AAd@	encoding=wide	bytes=8
+string	00072b98	??_C@_17PDPHAADD@?$AAT?$AAh?$AAu@	encoding=wide	bytes=8
+string	00072ba0	??_C@_17HFOLPPLP@?$AAF?$AAr?$AAi@	encoding=wide	bytes=8
+string	00072ba8	??_C@_17GGIBDPIH@?$AAS?$AAa?$AAt@	encoding=wide	bytes=8
+string	00072bb0	??_C@_1O@IHNHDHPB@?$AAS?$AAu?$AAn?$AAd?$AAa?$AAy@	encoding=wide	bytes=14
+string	00072bc0	??_C@_1O@MMNBFLIA@?$AAM?$AAo?$AAn?$AAd?$AAa?$AAy@	encoding=wide	bytes=14
+string	00072bd0	??_C@_1BA@ENFBFFEK@?$AAT?$AAu?$AAe?$AAs?$AAd?$AAa?$AAy@	encoding=wide	bytes=16
+string	00072be0	??_C@_1BE@EBOGMDOH@?$AAW?$AAe?$AAd?$AAn?$AAe?$AAs?$AAd?$AAa?$AAy@	encoding=wide	bytes=20
+string	00072bf8	??_C@_1BC@HHMNLIHE@?$AAT?$AAh?$AAu?$AAr?$AAs?$AAd?$AAa?$AAy@	encoding=wide	bytes=18
+string	00072c10	??_C@_1O@PDICJHAG@?$AAF?$AAr?$AAi?$AAd?$AAa?$AAy@	encoding=wide	bytes=14
+string	00072c20	??_C@_1BC@ENMNNPAJ@?$AAS?$AAa?$AAt?$AAu?$AAr?$AAd?$AAa?$AAy@	encoding=wide	bytes=18
+string	00072c38	??_C@_17DKNBKCHM@?$AAJ?$AAa?$AAn@	encoding=wide	bytes=8
+string	00072c40	??_C@_17LMDJEKJN@?$AAF?$AAe?$AAb@	encoding=wide	bytes=8
+string	00072c48	??_C@_17CKNLEDEC@?$AAM?$AAa?$AAr@	encoding=wide	bytes=8
+string	00072c50	??_C@_17LFPOIHDD@?$AAA?$AAp?$AAr@	encoding=wide	bytes=8
+string	00072c58	??_C@_17PNNKMEED@?$AAM?$AAa?$AAy@	encoding=wide	bytes=8
+string	00072c60	??_C@_17KCJGOCPB@?$AAJ?$AAu?$AAn@	encoding=wide	bytes=8
+string	00072c68	??_C@_17IJPCKHK@?$AAJ?$AAu?$AAl@	encoding=wide	bytes=8
+string	00072c70	??_C@_17ICPELBCN@?$AAA?$AAu?$AAg@	encoding=wide	bytes=8
+string	00072c78	??_C@_17HCHCOKMG@?$AAS?$AAe?$AAp@	encoding=wide	bytes=8
+string	00072c80	??_C@_17FNLKOI@?$AAO?$AAc?$AAt@	encoding=wide	bytes=8
+string	00072c88	??_C@_17BBDMLCIG@?$AAN?$AAo?$AAv@	encoding=wide	bytes=8
+string	00072c90	??_C@_17EGKACKIF@?$AAD?$AAe?$AAc@	encoding=wide	bytes=8
+string	00072c98	??_C@_1BA@EFMEIEBA@?$AAJ?$AAa?$AAn?$AAu?$AAa?$AAr?$AAy@	encoding=wide	bytes=16
+string	00072ca8	??_C@_1BC@JGDDFFAM@?$AAF?$AAe?$AAb?$AAr?$AAu?$AAa?$AAr?$AAy@	encoding=wide	bytes=18
+string	00072cc0	??_C@_1M@IKEENEDF@?$AAM?$AAa?$AAr?$AAc?$AAh@	encoding=wide	bytes=12
+string	00072cd0	??_C@_1M@GJNLMHFD@?$AAA?$AAp?$AAr?$AAi?$AAl@	encoding=wide	bytes=12
+string	00072ce0	??_C@_19EPFLPGAP@?$AAJ?$AAu?$AAn?$AAe@	encoding=wide	bytes=10
+string	00072cf0	??_C@_19BIFMLPCD@?$AAJ?$AAu?$AAl?$AAy@	encoding=wide	bytes=10
+string	00072d00	??_C@_1O@PAHLKOAC@?$AAA?$AAu?$AAg?$AAu?$AAs?$AAt@	encoding=wide	bytes=14
+string	00072d10	??_C@_1BE@DKAAMBJL@?$AAS?$AAe?$AAp?$AAt?$AAe?$AAm?$AAb?$AAe?$AAr@	encoding=wide	bytes=20
+string	00072d28	??_C@_1BA@EPANDLNG@?$AAO?$AAc?$AAt?$AAo?$AAb?$AAe?$AAr@	encoding=wide	bytes=16
+string	00072d38	??_C@_1BC@BGLIFPF@?$AAN?$AAo?$AAv?$AAe?$AAm?$AAb?$AAe?$AAr@	encoding=wide	bytes=18
+string	00072d50	??_C@_1BC@FEMKIFH@?$AAD?$AAe?$AAc?$AAe?$AAm?$AAb?$AAe?$AAr@	encoding=wide	bytes=18
+string	00072d64	??_C@_15ODEHAHHF@?$AAA?$AAM@	encoding=wide	bytes=6
+string	00072d6c	??_C@_15CLMNNGEL@?$AAP?$AAM@	encoding=wide	bytes=6
+string	00072d78	??_C@_1BC@IEBCMHCM@?$AAM?$AAM?$AA?1?$AAd?$AAd?$AA?1?$AAy?$AAy@	encoding=wide	bytes=18
+string	00072d90	??_C@_1CI@KNAKOEBC@?$AAd?$AAd?$AAd?$AAd?$AA?0?$AA?5?$AAM?$AAM?$AAM?$AAM?$AA?5?$AAd?$AAd?$AA?0?$AA?5@	encoding=wide	bytes=40
+string	00072db8	??_C@_1BC@GDGBMEMK@?$AAH?$AAH?$AA?3?$AAm?$AAm?$AA?3?$AAs?$AAs@	encoding=wide	bytes=18
+string	00072dd0	??_C@_1M@BMHNFIME@?$AAe?$AAn?$AA?9?$AAU?$AAS@	encoding=wide	bytes=12
+string	00073b88	??_C@_1BC@LLOKLNP@?$AAa?$AAm?$AAe?$AAr?$AAi?$AAc?$AAa?$AAn@	encoding=wide	bytes=18
+string	00073ba0	??_C@_1CC@HEIGCDGG@?$AAa?$AAm?$AAe?$AAr?$AAi?$AAc?$AAa?$AAn?$AA?5?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs@	encoding=wide	bytes=34
+string	00073bc8	??_C@_1CC@IHCNOMIN@?$AAa?$AAm?$AAe?$AAr?$AAi?$AAc?$AAa?$AAn?$AA?9?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs@	encoding=wide	bytes=34
+string	00073bf0	??_C@_1BG@GKAGPCGG@?$AAa?$AAu?$AAs?$AAt?$AAr?$AAa?$AAl?$AAi?$AAa?$AAn@	encoding=wide	bytes=22
+string	00073c08	??_C@_1BA@GMENCENF@?$AAb?$AAe?$AAl?$AAg?$AAi?$AAa?$AAn@	encoding=wide	bytes=16
+string	00073c18	??_C@_1BC@PJMIIAAN@?$AAc?$AAa?$AAn?$AAa?$AAd?$AAi?$AAa?$AAn@	encoding=wide	bytes=18
+string	00073c30	??_C@_17NOIMNFBF@?$AAc?$AAh?$AAh@	encoding=wide	bytes=8
+string	00073c38	??_C@_17GGDALCHA@?$AAc?$AAh?$AAi@	encoding=wide	bytes=8
+string	00073c40	??_C@_1BA@NPNJKIBL@?$AAc?$AAh?$AAi?$AAn?$AAe?$AAs?$AAe@	encoding=wide	bytes=16
+string	00073c50	??_C@_1CC@DINBAMMJ@?$AAc?$AAh?$AAi?$AAn?$AAe?$AAs?$AAe?$AA?9?$AAh?$AAo?$AAn?$AAg?$AAk?$AAo?$AAn@	encoding=wide	bytes=34
+string	00073c78	??_C@_1CG@IOBJPACO@?$AAc?$AAh?$AAi?$AAn?$AAe?$AAs?$AAe?$AA?9?$AAs?$AAi?$AAm?$AAp?$AAl?$AAi?$AAf@	encoding=wide	bytes=38
+string	00073ca0	??_C@_1CE@GAJNDCKG@?$AAc?$AAh?$AAi?$AAn?$AAe?$AAs?$AAe?$AA?9?$AAs?$AAi?$AAn?$AAg?$AAa?$AAp?$AAo@	encoding=wide	bytes=36
+string	00073cc8	??_C@_1CI@PAJPIOOD@?$AAc?$AAh?$AAi?$AAn?$AAe?$AAs?$AAe?$AA?9?$AAt?$AAr?$AAa?$AAd?$AAi?$AAt?$AAi@	encoding=wide	bytes=40
+string	00073cf0	??_C@_1BM@NILJBMMD@?$AAd?$AAu?$AAt?$AAc?$AAh?$AA?9?$AAb?$AAe?$AAl?$AAg?$AAi?$AAa?$AAn@	encoding=wide	bytes=28
+string	00073d10	??_C@_1CC@OOJPJNEJ@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAa?$AAm?$AAe?$AAr?$AAi?$AAc?$AAa@	encoding=wide	bytes=34
+string	00073d38	??_C@_1BI@IOLFEEM@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAa?$AAu?$AAs@	encoding=wide	bytes=24
+string	00073d50	??_C@_1BO@HFFNLENJ@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAb?$AAe?$AAl?$AAi?$AAz?$AAe@	encoding=wide	bytes=30
+string	00073d70	??_C@_1BI@HAPKJMPO@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAc?$AAa?$AAn@	encoding=wide	bytes=24
+string	00073d88	??_C@_1CE@HLNDMIOJ@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAc?$AAa?$AAr?$AAi?$AAb?$AAb?$AAe@	encoding=wide	bytes=36
+string	00073db0	??_C@_1BI@LDHJHHAC@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAi?$AAr?$AAe@	encoding=wide	bytes=24
+string	00073dc8	??_C@_1CA@NJMMCFOC@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAj?$AAa?$AAm?$AAa?$AAi?$AAc?$AAa@	encoding=wide	bytes=32
+string	00073de8	??_C@_1BG@BHJEBBGG@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAn?$AAz@	encoding=wide	bytes=22
+string	00073e00	??_C@_1CK@FGOEJJCO@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAs?$AAo?$AAu?$AAt?$AAh?$AA?5?$AAa@	encoding=wide	bytes=42
+string	00073e30	??_C@_1DE@PDBJPCJ@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAt?$AAr?$AAi?$AAn?$AAi?$AAd?$AAa@	encoding=wide	bytes=52
+string	00073e68	??_C@_1BG@JGCANDME@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAu?$AAk@	encoding=wide	bytes=22
+string	00073e80	??_C@_1BG@DINKMLE@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAu?$AAs@	encoding=wide	bytes=22
+string	00073e98	??_C@_1BI@NMFDBHJE@?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh?$AA?9?$AAu?$AAs?$AAa@	encoding=wide	bytes=24
+string	00073eb0	??_C@_1BO@OIHKJKII@?$AAf?$AAr?$AAe?$AAn?$AAc?$AAh?$AA?9?$AAb?$AAe?$AAl?$AAg?$AAi?$AAa?$AAn@	encoding=wide	bytes=30
+string	00073ed0	??_C@_1CA@NKAELJKI@?$AAf?$AAr?$AAe?$AAn?$AAc?$AAh?$AA?9?$AAc?$AAa?$AAn?$AAa?$AAd?$AAi?$AAa?$AAn@	encoding=wide	bytes=32
+string	00073ef0	??_C@_1CE@MGKCNLGN@?$AAf?$AAr?$AAe?$AAn?$AAc?$AAh?$AA?9?$AAl?$AAu?$AAx?$AAe?$AAm?$AAb?$AAo?$AAu@	encoding=wide	bytes=36
+string	00073f18	??_C@_1BK@CEGEAILM@?$AAf?$AAr?$AAe?$AAn?$AAc?$AAh?$AA?9?$AAs?$AAw?$AAi?$AAs?$AAs@	encoding=wide	bytes=26
+string	00073f38	??_C@_1CA@PAFKEOCC@?$AAg?$AAe?$AAr?$AAm?$AAa?$AAn?$AA?9?$AAa?$AAu?$AAs?$AAt?$AAr?$AAi?$AAa?$AAn@	encoding=wide	bytes=32
+string	00073f58	??_C@_1CI@HCFHGOFD@?$AAg?$AAe?$AAr?$AAm?$AAa?$AAn?$AA?9?$AAl?$AAi?$AAc?$AAh?$AAt?$AAe?$AAn?$AAs@	encoding=wide	bytes=40
+string	00073f80	??_C@_1CE@FEDDNPDG@?$AAg?$AAe?$AAr?$AAm?$AAa?$AAn?$AA?9?$AAl?$AAu?$AAx?$AAe?$AAm?$AAb?$AAo?$AAu@	encoding=wide	bytes=36
+string	00073fa8	??_C@_1BK@LIMINNMN@?$AAg?$AAe?$AAr?$AAm?$AAa?$AAn?$AA?9?$AAs?$AAw?$AAi?$AAs?$AAs@	encoding=wide	bytes=26
+string	00073fc8	??_C@_1BM@LGMDBEPD@?$AAi?$AAr?$AAi?$AAs?$AAh?$AA?9?$AAe?$AAn?$AAg?$AAl?$AAi?$AAs?$AAh@	encoding=wide	bytes=28
+string	00073fe8	??_C@_1BM@NNCFBAEE@?$AAi?$AAt?$AAa?$AAl?$AAi?$AAa?$AAn?$AA?9?$AAs?$AAw?$AAi?$AAs?$AAs@	encoding=wide	bytes=28
+string	00074008	??_C@_1BE@FEDJNPIB@?$AAn?$AAo?$AAr?$AAw?$AAe?$AAg?$AAi?$AAa?$AAn@	encoding=wide	bytes=20
+string	00074020	??_C@_1CC@CILKDEIE@?$AAn?$AAo?$AAr?$AAw?$AAe?$AAg?$AAi?$AAa?$AAn?$AA?9?$AAb?$AAo?$AAk?$AAm?$AAa@	encoding=wide	bytes=34
+string	00074048	??_C@_1CE@DHMMHEPL@?$AAn?$AAo?$AAr?$AAw?$AAe?$AAg?$AAi?$AAa?$AAn?$AA?9?$AAn?$AAy?$AAn?$AAo?$AAr@	encoding=wide	bytes=36
+string	00074070	??_C@_1CK@OPNMHECD@?$AAp?$AAo?$AAr?$AAt?$AAu?$AAg?$AAu?$AAe?$AAs?$AAe?$AA?9?$AAb?$AAr?$AAa?$AAz@	encoding=wide	bytes=42
+string	000740a0	??_C@_1CE@KEEHCDB@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAa?$AAr?$AAg?$AAe?$AAn?$AAt?$AAi@	encoding=wide	bytes=36
+string	000740c8	??_C@_1CA@GIAOLHJD@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAb?$AAo?$AAl?$AAi?$AAv?$AAi?$AAa@	encoding=wide	bytes=32
+string	000740e8	??_C@_1BM@OJNDFNPD@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAc?$AAh?$AAi?$AAl?$AAe@	encoding=wide	bytes=28
+string	00074108	??_C@_1CC@OCOLPALL@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAc?$AAo?$AAl?$AAo?$AAm?$AAb?$AAi@	encoding=wide	bytes=34
+string	00074130	??_C@_1CG@BPOFMKBB@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAc?$AAo?$AAs?$AAt?$AAa?$AA?5?$AAr@	encoding=wide	bytes=38
+string	00074158	??_C@_1DG@IGOBAPBB@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAd?$AAo?$AAm?$AAi?$AAn?$AAi?$AAc@	encoding=wide	bytes=54
+string	00074190	??_C@_1CA@JHAPGEGI@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAe?$AAc?$AAu?$AAa?$AAd?$AAo?$AAr@	encoding=wide	bytes=32
+string	000741b0	??_C@_1CI@LAPALJPP@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAe?$AAl?$AA?5?$AAs?$AAa?$AAl?$AAv@	encoding=wide	bytes=40
+string	000741d8	??_C@_1CE@PDGBOFOM@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAg?$AAu?$AAa?$AAt?$AAe?$AAm?$AAa@	encoding=wide	bytes=36
+string	00074200	??_C@_1CC@NBEBAODI@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAh?$AAo?$AAn?$AAd?$AAu?$AAr?$AAa@	encoding=wide	bytes=34
+string	00074228	??_C@_1CA@LLKGHBMF@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAm?$AAe?$AAx?$AAi?$AAc?$AAa?$AAn@	encoding=wide	bytes=32
+string	00074248	??_C@_1BO@LKNDOIGD@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAm?$AAo?$AAd?$AAe?$AAr?$AAn@	encoding=wide	bytes=30
+string	00074268	??_C@_1CE@NMDMOEEB@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAn?$AAi?$AAc?$AAa?$AAr?$AAa?$AAg@	encoding=wide	bytes=36
+string	00074290	??_C@_1BO@LLCBEJGB@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAp?$AAa?$AAn?$AAa?$AAm?$AAa@	encoding=wide	bytes=30
+string	000742b0	??_C@_1CC@FKPGGIHO@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAp?$AAa?$AAr?$AAa?$AAg?$AAu?$AAa@	encoding=wide	bytes=34
+string	000742d8	??_C@_1BK@CDEIHOOP@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAp?$AAe?$AAr?$AAu@	encoding=wide	bytes=26
+string	000742f8	??_C@_1CI@GAHAKKGP@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAp?$AAu?$AAe?$AAr?$AAt?$AAo?$AA?5@	encoding=wide	bytes=40
+string	00074320	??_C@_1CA@NKJBCAGP@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAu?$AAr?$AAu?$AAg?$AAu?$AAa?$AAy@	encoding=wide	bytes=32
+string	00074340	??_C@_1CE@ODILCONM@?$AAs?$AAp?$AAa?$AAn?$AAi?$AAs?$AAh?$AA?9?$AAv?$AAe?$AAn?$AAe?$AAz?$AAu?$AAe@	encoding=wide	bytes=36
+string	00074368	??_C@_1CA@OBNMCGFO@?$AAs?$AAw?$AAe?$AAd?$AAi?$AAs?$AAh?$AA?9?$AAf?$AAi?$AAn?$AAl?$AAa?$AAn?$AAd@	encoding=wide	bytes=32
+string	00074388	??_C@_1M@PIPDDPPI@?$AAs?$AAw?$AAi?$AAs?$AAs@	encoding=wide	bytes=12
+string	00074394	??_C@_15PJPFLCCM@?$AAu?$AAk@	encoding=wide	bytes=6
+string	0007439c	??_C@_15GMFIMNFM@?$AAu?$AAs@	encoding=wide	bytes=6
+string	000743a8	??_C@_17HAEBFAGL@?$AAu?$AAs?$AAa@	encoding=wide	bytes=8
+string	000743b0	??_C@_1BA@DPFJEPHB@?$AAa?$AAm?$AAe?$AAr?$AAi?$AAc?$AAa@	encoding=wide	bytes=16
+string	000743c0	??_C@_1BA@ELOGGFK@?$AAb?$AAr?$AAi?$AAt?$AAa?$AAi?$AAn@	encoding=wide	bytes=16
+string	000743d0	??_C@_1M@GHBGIGDA@?$AAc?$AAh?$AAi?$AAn?$AAa@	encoding=wide	bytes=12
+string	000743e0	??_C@_1M@NCHEJOPO@?$AAc?$AAz?$AAe?$AAc?$AAh@	encoding=wide	bytes=12
+string	000743f0	??_C@_1BA@BKPAPBLA@?$AAe?$AAn?$AAg?$AAl?$AAa?$AAn?$AAd@	encoding=wide	bytes=16
+string	00074400	??_C@_1BM@HKBCKIPC@?$AAg?$AAr?$AAe?$AAa?$AAt?$AA?5?$AAb?$AAr?$AAi?$AAt?$AAa?$AAi?$AAn@	encoding=wide	bytes=28
+string	00074420	??_C@_1BA@PPCHPGJB@?$AAh?$AAo?$AAl?$AAl?$AAa?$AAn?$AAd@	encoding=wide	bytes=16
+string	00074430	??_C@_1BE@JBMPEGDG@?$AAh?$AAo?$AAn?$AAg?$AA?9?$AAk?$AAo?$AAn?$AAg@	encoding=wide	bytes=20
+string	00074448	??_C@_1BI@KOELBBPJ@?$AAn?$AAe?$AAw?$AA?9?$AAz?$AAe?$AAa?$AAl?$AAa?$AAn?$AAd@	encoding=wide	bytes=24
+string	00074460	??_C@_15HIEBHAIO@?$AAn?$AAz@	encoding=wide	bytes=6
+string	00074468	??_C@_1BC@CHBCPFPI@?$AAp?$AAr?$AA?5?$AAc?$AAh?$AAi?$AAn?$AAa@	encoding=wide	bytes=18
+string	00074480	??_C@_1BC@JAOIIFKD@?$AAp?$AAr?$AA?9?$AAc?$AAh?$AAi?$AAn?$AAa@	encoding=wide	bytes=18
+string	00074498	??_C@_1BI@BEHPPHKC@?$AAp?$AAu?$AAe?$AAr?$AAt?$AAo?$AA?9?$AAr?$AAi?$AAc?$AAo@	encoding=wide	bytes=24
+string	000744b0	??_C@_1O@PAEOFKDI@?$AAs?$AAl?$AAo?$AAv?$AAa?$AAk@	encoding=wide	bytes=14
+string	000744c0	??_C@_1BK@FIHMCKAM@?$AAs?$AAo?$AAu?$AAt?$AAh?$AA?5?$AAa?$AAf?$AAr?$AAi?$AAc?$AAa@	encoding=wide	bytes=26
+string	000744e0	??_C@_1BI@NAEOODKB@?$AAs?$AAo?$AAu?$AAt?$AAh?$AA?5?$AAk?$AAo?$AAr?$AAe?$AAa@	encoding=wide	bytes=24
+string	000744f8	??_C@_1BK@FBDGGIFF@?$AAs?$AAo?$AAu?$AAt?$AAh?$AA?9?$AAa?$AAf?$AAr?$AAi?$AAc?$AAa@	encoding=wide	bytes=26
+string	00074518	??_C@_1BI@GHLEJDPK@?$AAs?$AAo?$AAu?$AAt?$AAh?$AA?9?$AAk?$AAo?$AAr?$AAe?$AAa@	encoding=wide	bytes=24
+string	00074530	??_C@_1CE@PLHLOMJF@?$AAt?$AAr?$AAi?$AAn?$AAi?$AAd?$AAa?$AAd?$AA?5?$AA?$CG?$AA?5?$AAt?$AAo?$AAb?$AAa@	encoding=wide	bytes=36
+string	00074558	??_C@_1BO@MODIMHHI@?$AAu?$AAn?$AAi?$AAt?$AAe?$AAd?$AA?9?$AAk?$AAi?$AAn?$AAg?$AAd?$AAo?$AAm@	encoding=wide	bytes=30
+string	00074578	??_C@_1BM@FFHJONBJ@?$AAu?$AAn?$AAi?$AAt?$AAe?$AAd?$AA?9?$AAs?$AAt?$AAa?$AAt?$AAe?$AAs@	encoding=wide	bytes=28
+string	00074598	??_C@_19MPDNHKDG@?$AAu?$AAt?$AAf?$AA8@	encoding=wide	bytes=10
+string	000745a8	??_C@_17DNCLJFIF@?$AAA?$AAC?$AAP@	encoding=wide	bytes=8
+string	000745b0	??_C@_1M@FPEIIFAM@?$AAu?$AAt?$AAf?$AA?9?$AA8@	encoding=wide	bytes=12
+string	000745c0	??_C@_17CIKBIHLH@?$AAO?$AAC?$AAP@	encoding=wide	bytes=8
+string	00074660	??_C@_03OEIAHPBN@INF@	encoding=narrow	bytes=4
+string	00074664	??_C@_03OJHLLCGB@inf@	encoding=narrow	bytes=4
+string	00074668	??_C@_03LKNCIKJB@NAN@	encoding=narrow	bytes=4
+string	0007466c	??_C@_03LHCJEHON@nan@	encoding=narrow	bytes=4
+string	00074670	??_C@_09OFJJIMPC@NAN?$CISNAN?$CJ@	encoding=narrow	bytes=10
+string	00074680	??_C@_09IPFBKMDL@nan?$CIsnan?$CJ@	encoding=narrow	bytes=10
+string	00074690	??_C@_08IKHNHAJ@NAN?$CIIND?$CJ@	encoding=narrow	bytes=9
+string	000746a0	??_C@_08OFCDMILK@nan?$CIind?$CJ@	encoding=narrow	bytes=9
+string	000746ac	??_C@_05KLBDPFGC@e?$CL000@	encoding=narrow	bytes=6
+string	00075550	??_C@_15EMKDOKLE@?$AAa?$AAr@	encoding=wide	bytes=6
+string	00075558	??_C@_15KNPADPLH@?$AAb?$AAg@	encoding=wide	bytes=6
+string	00075560	??_C@_15EDMHLDMO@?$AAc?$AAa@	encoding=wide	bytes=6
+string	00075568	??_C@_1O@BPEAJADD@?$AAz?$AAh?$AA?9?$AAC?$AAH?$AAS@	encoding=wide	bytes=14
+string	00075578	??_C@_15LJNHCMNK@?$AAc?$AAs@	encoding=wide	bytes=6
+string	00075580	??_C@_15FOMCIDHG@?$AAd?$AAa@	encoding=wide	bytes=6
+string	00075588	??_C@_15NBKABECB@?$AAd?$AAe@	encoding=wide	bytes=6
+string	00075590	??_C@_15GHPEIIAO@?$AAe?$AAl@	encoding=wide	bytes=6
+string	00075598	??_C@_15MNPNEAIF@?$AAe?$AAn@	encoding=wide	bytes=6
+string	000755a0	??_C@_15GPIOMPMH@?$AAe?$AAs@	encoding=wide	bytes=6
+string	000755a8	??_C@_15NGLOAKJC@?$AAf?$AAi@	encoding=wide	bytes=6
+string	000755b0	??_C@_15FBKGNKAM@?$AAf?$AAr@	encoding=wide	bytes=6
+string	000755b8	??_C@_15KGGCNEFK@?$AAh?$AAe@	encoding=wide	bytes=6
+string	000755c0	??_C@_15PGHLIDMF@?$AAh?$AAu@	encoding=wide	bytes=6
+string	000755c8	??_C@_15BIEMAPLM@?$AAi?$AAs@	encoding=wide	bytes=6
+string	000755d0	??_C@_15IFJLDHAF@?$AAi?$AAt@	encoding=wide	bytes=6
+string	000755d8	??_C@_15GEMIOCAG@?$AAj?$AAa@	encoding=wide	bytes=6
+string	000755e0	??_C@_15EPELEGJA@?$AAk?$AAo@	encoding=wide	bytes=6
+string	000755e8	??_C@_15NDDHIMN@?$AAn?$AAl@	encoding=wide	bytes=6
+string	000755f0	??_C@_15BPIGNHCD@?$AAn?$AAo@	encoding=wide	bytes=6
+string	000755f8	??_C@_15DEOPBLCG@?$AAp?$AAl@	encoding=wide	bytes=6
+string	00075600	??_C@_15KBECGEFG@?$AAp?$AAt@	encoding=wide	bytes=6
+string	00075608	??_C@_15GLJCBFMD@?$AAr?$AAo@	encoding=wide	bytes=6
+string	00075610	??_C@_15FEDGKCDI@?$AAr?$AAu@	encoding=wide	bytes=6
+string	00075618	??_C@_15GLKMLLHM@?$AAh?$AAr@	encoding=wide	bytes=6
+string	00075620	??_C@_15CPKMFBDB@?$AAs?$AAk@	encoding=wide	bytes=6
+string	00075628	??_C@_15BAAIOGMK@?$AAs?$AAq@	encoding=wide	bytes=6
+string	00075630	??_C@_15INNPNOHD@?$AAs?$AAv@	encoding=wide	bytes=6
+string	00075638	??_C@_15CABMMOGH@?$AAt?$AAh@	encoding=wide	bytes=6
+string	00075640	??_C@_15BPLIHJJM@?$AAt?$AAr@	encoding=wide	bytes=6
+string	00075648	??_C@_15NEOEKKDJ@?$AAu?$AAr@	encoding=wide	bytes=6
+string	00075650	??_C@_15NFICGAJK@?$AAi?$AAd@	encoding=wide	bytes=6
+string	00075658	??_C@_15HPJPHDM@?$AAb?$AAe@	encoding=wide	bytes=6
+string	00075660	??_C@_15LCHLGJII@?$AAs?$AAl@	encoding=wide	bytes=6
+string	00075668	??_C@_15PCFJPHHO@?$AAe?$AAt@	encoding=wide	bytes=6
+string	00075670	??_C@_15HPFPGODN@?$AAl?$AAv@	encoding=wide	bytes=6
+string	00075678	??_C@_15NFFGKGLG@?$AAl?$AAt@	encoding=wide	bytes=6
+string	00075680	??_C@_15BDAKCCHN@?$AAf?$AAa@	encoding=wide	bytes=6
+string	00075688	??_C@_15NFGIAIAJ@?$AAv?$AAi@	encoding=wide	bytes=6
+string	00075690	??_C@_15LMKNDMHN@?$AAh?$AAy@	encoding=wide	bytes=6
+string	00075698	??_C@_15IJBHMCFL@?$AAa?$AAz@	encoding=wide	bytes=6
+string	000756a0	??_C@_15EKOFJABL@?$AAe?$AAu@	encoding=wide	bytes=6
+string	000756a8	??_C@_15BGHADCNK@?$AAm?$AAk@	encoding=wide	bytes=6
+string	000756b0	??_C@_15JDNICKHM@?$AAa?$AAf@	encoding=wide	bytes=6
+string	000756b8	??_C@_15KPJEDBKD@?$AAk?$AAa@	encoding=wide	bytes=6
+string	000756c0	??_C@_15PDNFFFEO@?$AAf?$AAo@	encoding=wide	bytes=6
+string	000756c8	??_C@_15OMLEGLOC@?$AAh?$AAi@	encoding=wide	bytes=6
+string	000756d0	??_C@_15IDNNENKK@?$AAm?$AAs@	encoding=wide	bytes=6
+string	000756d8	??_C@_15MACJNBMH@?$AAk?$AAk@	encoding=wide	bytes=6
+string	000756e0	??_C@_15DKDJEOND@?$AAk?$AAy@	encoding=wide	bytes=6
+string	000756e8	??_C@_15DFGDLJBG@?$AAs?$AAw@	encoding=wide	bytes=6
+string	000756f0	??_C@_15BBFAICNG@?$AAu?$AAz@	encoding=wide	bytes=6
+string	000756f8	??_C@_15DKNDCGEA@?$AAt?$AAt@	encoding=wide	bytes=6
+string	00075700	??_C@_15MGIFMDPL@?$AAp?$AAa@	encoding=wide	bytes=6
+string	00075708	??_C@_15HCNDBBA@?$AAg?$AAu@	encoding=wide	bytes=6
+string	00075710	??_C@_15FNBEIBON@?$AAt?$AAa@	encoding=wide	bytes=6
+string	00075718	??_C@_15NCHGBGLK@?$AAt?$AAe@	encoding=wide	bytes=6
+string	00075720	??_C@_15PHPHCBPF@?$AAk?$AAn@	encoding=wide	bytes=6
+string	00075728	??_C@_15DLGBCKMP@?$AAm?$AAr@	encoding=wide	bytes=6
+string	00075730	??_C@_15EABBLBFF@?$AAs?$AAa@	encoding=wide	bytes=6
+string	00075738	??_C@_15CBKOMCOI@?$AAm?$AAn@	encoding=wide	bytes=6
+string	00075740	??_C@_15CKDMCJAF@?$AAg?$AAl@	encoding=wide	bytes=6
+string	00075748	??_C@_17CNJFBPG@?$AAk?$AAo?$AAk@	encoding=wide	bytes=8
+string	00075750	??_C@_17FFBJICPL@?$AAs?$AAy?$AAr@	encoding=wide	bytes=8
+string	00075758	??_C@_17KPNDCPAF@?$AAd?$AAi?$AAv@	encoding=wide	bytes=8
+string	00075760	??_C@_11LOCGONAA@@	encoding=wide	bytes=2
+string	00075768	??_C@_1M@OKAHONE@?$AAa?$AAr?$AA?9?$AAS?$AAA@	encoding=wide	bytes=12
+string	00075778	??_C@_1M@FFFIGIGK@?$AAb?$AAg?$AA?9?$AAB?$AAG@	encoding=wide	bytes=12
+string	00075788	??_C@_1M@BJNKEDC@?$AAc?$AAa?$AA?9?$AAE?$AAS@	encoding=wide	bytes=12
+string	00075798	??_C@_1M@IJJHFJHA@?$AAc?$AAs?$AA?9?$AAC?$AAZ@	encoding=wide	bytes=12
+string	000757a8	??_C@_1M@CLPEOBGI@?$AAd?$AAa?$AA?9?$AAD?$AAK@	encoding=wide	bytes=12
+string	000757b8	??_C@_1M@MCMADGCB@?$AAd?$AAe?$AA?9?$AAD?$AAE@	encoding=wide	bytes=12
+string	000757c8	??_C@_1M@OOCKEMAM@?$AAe?$AAl?$AA?9?$AAG?$AAR@	encoding=wide	bytes=12
+string	000757d8	??_C@_1M@DDNJFGID@?$AAf?$AAi?$AA?9?$AAF?$AAI@	encoding=wide	bytes=12
+string	000757e8	??_C@_1M@GLIPPMAC@?$AAf?$AAr?$AA?9?$AAF?$AAR@	encoding=wide	bytes=12
+string	000757f8	??_C@_1M@GFMCHPE@?$AAh?$AAe?$AA?9?$AAI?$AAL@	encoding=wide	bytes=12
+string	00075808	??_C@_1M@MHLPGNKM@?$AAh?$AAu?$AA?9?$AAH?$AAU@	encoding=wide	bytes=12
+string	00075818	??_C@_1M@LPDDNNPN@?$AAi?$AAs?$AA?9?$AAI?$AAS@	encoding=wide	bytes=12
+string	00075828	??_C@_1M@MADIPODN@?$AAi?$AAt?$AA?9?$AAI?$AAT@	encoding=wide	bytes=12
+string	00075838	??_C@_1M@IHBJJGG@?$AAn?$AAl?$AA?9?$AAN?$AAL@	encoding=wide	bytes=12
+string	00075848	??_C@_1M@EANAGDL@?$AAn?$AAb?$AA?9?$AAN?$AAO@	encoding=wide	bytes=12
+string	00075858	??_C@_1M@NEIEMEGP@?$AAp?$AAl?$AA?9?$AAP?$AAL@	encoding=wide	bytes=12
+string	00075868	??_C@_1M@BOCFIGEP@?$AAp?$AAt?$AA?9?$AAB?$AAR@	encoding=wide	bytes=12
+string	00075878	??_C@_1M@IMPFOPBG@?$AAr?$AAo?$AA?9?$AAR?$AAO@	encoding=wide	bytes=12
+string	00075888	??_C@_1M@IDNNEJMM@?$AAr?$AAu?$AA?9?$AAR?$AAU@	encoding=wide	bytes=12
+string	00075898	??_C@_1M@LILEEOGM@?$AAh?$AAr?$AA?9?$AAH?$AAR@	encoding=wide	bytes=12
+string	000758a8	??_C@_1M@FKIFEHPB@?$AAs?$AAk?$AA?9?$AAS?$AAK@	encoding=wide	bytes=12
+string	000758b8	??_C@_1M@LJMAMNPJ@?$AAs?$AAq?$AA?9?$AAA?$AAL@	encoding=wide	bytes=12
+string	000758c8	??_C@_1M@GIAKDKJK@?$AAs?$AAv?$AA?9?$AAS?$AAE@	encoding=wide	bytes=12
+string	000758d8	??_C@_1M@MKJKIKCL@?$AAt?$AAh?$AA?9?$AAT?$AAH@	encoding=wide	bytes=12
+string	000758e8	??_C@_1M@MFLCCMPB@?$AAt?$AAr?$AA?9?$AAT?$AAR@	encoding=wide	bytes=12
+string	000758f8	??_C@_1M@OIJHDKJN@?$AAu?$AAr?$AA?9?$AAP?$AAK@	encoding=wide	bytes=12
+string	00075908	??_C@_1M@LHIPCIEK@?$AAi?$AAd?$AA?9?$AAI?$AAD@	encoding=wide	bytes=12
+string	00075918	??_C@_1M@MFMOBGI@?$AAu?$AAk?$AA?9?$AAU?$AAA@	encoding=wide	bytes=12
+string	00075928	??_C@_1M@OBGLJIPL@?$AAb?$AAe?$AA?9?$AAB?$AAY@	encoding=wide	bytes=12
+string	00075938	??_C@_1M@BCFAJEAD@?$AAs?$AAl?$AA?9?$AAS?$AAI@	encoding=wide	bytes=12
+string	00075948	??_C@_1M@FKFFEDDN@?$AAe?$AAt?$AA?9?$AAE?$AAE@	encoding=wide	bytes=12
+string	00075958	??_C@_1M@KGKKAACI@?$AAl?$AAv?$AA?9?$AAL?$AAV@	encoding=wide	bytes=12
+string	00075968	??_C@_1M@IFGBIJO@?$AAl?$AAt?$AA?9?$AAL?$AAT@	encoding=wide	bytes=12
+string	00075978	??_C@_1M@FGEAHEDM@?$AAf?$AAa?$AA?9?$AAI?$AAR@	encoding=wide	bytes=12
+string	00075988	??_C@_1M@KBMAIBFN@?$AAv?$AAi?$AA?9?$AAV?$AAN@	encoding=wide	bytes=12
+string	00075998	??_C@_1M@GPCBKDJK@?$AAh?$AAy?$AA?9?$AAA?$AAM@	encoding=wide	bytes=12
+string	000759a8	??_C@_1BG@BECMDDJB@?$AAa?$AAz?$AA?9?$AAA?$AAZ?$AA?9?$AAL?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	000759c0	??_C@_1M@MAOFCAEA@?$AAe?$AAu?$AA?9?$AAE?$AAS@	encoding=wide	bytes=12
+string	000759d0	??_C@_1M@IGHABKPI@?$AAm?$AAk?$AA?9?$AAM?$AAK@	encoding=wide	bytes=12
+string	000759e0	??_C@_1M@IAIGNEJG@?$AAt?$AAn?$AA?9?$AAZ?$AAA@	encoding=wide	bytes=12
+string	000759f0	??_C@_1M@IIJCOJFA@?$AAx?$AAh?$AA?9?$AAZ?$AAA@	encoding=wide	bytes=12
+string	00075a00	??_C@_1M@LGPJHNJH@?$AAz?$AAu?$AA?9?$AAZ?$AAA@	encoding=wide	bytes=12
+string	00075a10	??_C@_1M@HOKAOIO@?$AAa?$AAf?$AA?9?$AAZ?$AAA@	encoding=wide	bytes=12
+string	00075a20	??_C@_1M@DPCLHLIE@?$AAk?$AAa?$AA?9?$AAG?$AAE@	encoding=wide	bytes=12
+string	00075a30	??_C@_1M@BLKMHJBI@?$AAf?$AAo?$AA?9?$AAF?$AAO@	encoding=wide	bytes=12
+string	00075a40	??_C@_1M@LGGJAPPB@?$AAh?$AAi?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075a50	??_C@_1M@FIKPIHFE@?$AAm?$AAt?$AA?9?$AAM?$AAT@	encoding=wide	bytes=12
+string	00075a60	??_C@_1M@HEGGPBFA@?$AAs?$AAe?$AA?9?$AAN?$AAO@	encoding=wide	bytes=12
+string	00075a70	??_C@_1M@EIBJEEPA@?$AAm?$AAs?$AA?9?$AAM?$AAY@	encoding=wide	bytes=12
+string	00075a80	??_C@_1M@FHLBGMPP@?$AAk?$AAk?$AA?9?$AAK?$AAZ@	encoding=wide	bytes=12
+string	00075a90	??_C@_1M@NGJJLCGI@?$AAk?$AAy?$AA?9?$AAK?$AAG@	encoding=wide	bytes=12
+string	00075aa0	??_C@_1M@GIENNBFC@?$AAs?$AAw?$AA?9?$AAK?$AAE@	encoding=wide	bytes=12
+string	00075ab0	??_C@_1BG@NDGMJIMJ@?$AAu?$AAz?$AA?9?$AAU?$AAZ?$AA?9?$AAL?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00075ac8	??_C@_1M@IDCCIHBC@?$AAt?$AAt?$AA?9?$AAR?$AAU@	encoding=wide	bytes=12
+string	00075ad8	??_C@_1M@LOICPMOJ@?$AAb?$AAn?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075ae8	??_C@_1M@KPKKNEAH@?$AAp?$AAa?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075af8	??_C@_1M@PJGPPBOG@?$AAg?$AAu?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b08	??_C@_1M@KMKMOPHI@?$AAt?$AAa?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b18	??_C@_1M@KFEHEPAC@?$AAt?$AAe?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b28	??_C@_1M@CDCLMGHI@?$AAk?$AAn?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b38	??_C@_1M@MIODLDKF@?$AAm?$AAl?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b48	??_C@_1M@PBIEACPO@?$AAm?$AAr?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b58	??_C@_1M@NIDEAGPH@?$AAs?$AAa?$AA?9?$AAI?$AAN@	encoding=wide	bytes=12
+string	00075b68	??_C@_1M@FHIHCBIO@?$AAm?$AAn?$AA?9?$AAM?$AAN@	encoding=wide	bytes=12
+string	00075b78	??_C@_1M@JAIJPENP@?$AAc?$AAy?$AA?9?$AAG?$AAB@	encoding=wide	bytes=12
+string	00075b88	??_C@_1M@PHGFBEPN@?$AAg?$AAl?$AA?9?$AAE?$AAS@	encoding=wide	bytes=12
+string	00075b98	??_C@_1O@KPIPDNCP@?$AAk?$AAo?$AAk?$AA?9?$AAI?$AAN@	encoding=wide	bytes=14
+string	00075ba8	??_C@_1O@KNHJLDJA@?$AAs?$AAy?$AAr?$AA?9?$AAS?$AAY@	encoding=wide	bytes=14
+string	00075bb8	??_C@_1O@MKEKBLAH@?$AAd?$AAi?$AAv?$AA?9?$AAM?$AAV@	encoding=wide	bytes=14
+string	00075bc8	??_C@_1O@OHDCKDDF@?$AAq?$AAu?$AAz?$AA?9?$AAB?$AAO@	encoding=wide	bytes=14
+string	00075bd8	??_C@_1M@LEPJNLFD@?$AAn?$AAs?$AA?9?$AAZ?$AAA@	encoding=wide	bytes=12
+string	00075be8	??_C@_1M@OMLEIIJB@?$AAm?$AAi?$AA?9?$AAN?$AAZ@	encoding=wide	bytes=12
+string	00075bf8	??_C@_1M@PMPEAILG@?$AAa?$AAr?$AA?9?$AAI?$AAQ@	encoding=wide	bytes=12
+string	00075c08	??_C@_1M@CNKPNOEE@?$AAd?$AAe?$AA?9?$AAC?$AAH@	encoding=wide	bytes=12
+string	00075c18	??_C@_1M@LKMGMLKO@?$AAe?$AAn?$AA?9?$AAG?$AAB@	encoding=wide	bytes=12
+string	00075c28	??_C@_1M@PGKJFFGL@?$AAe?$AAs?$AA?9?$AAM?$AAX@	encoding=wide	bytes=12
+string	00075c38	??_C@_1M@DNNANBDC@?$AAf?$AAr?$AA?9?$AAB?$AAE@	encoding=wide	bytes=12
+string	00075c48	??_C@_1M@HLGMDFHM@?$AAi?$AAt?$AA?9?$AAC?$AAH@	encoding=wide	bytes=12
+string	00075c58	??_C@_1M@CLLBGJH@?$AAn?$AAl?$AA?9?$AAB?$AAE@	encoding=wide	bytes=12
+string	00075c68	??_C@_1M@BODBOGLF@?$AAn?$AAn?$AA?9?$AAN?$AAO@	encoding=wide	bytes=12
+string	00075c78	??_C@_1M@HFFAHKAD@?$AAp?$AAt?$AA?9?$AAP?$AAT@	encoding=wide	bytes=12
+string	00075c88	??_C@_1BG@LNOAKHIE@?$AAs?$AAr?$AA?9?$AAS?$AAP?$AA?9?$AAL?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00075ca0	??_C@_1M@HBMHBGAK@?$AAs?$AAv?$AA?9?$AAF?$AAI@	encoding=wide	bytes=12
+string	00075cb0	??_C@_1BG@DGCJGJBE@?$AAa?$AAz?$AA?9?$AAA?$AAZ?$AA?9?$AAC?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00075cc8	??_C@_1M@KEJDAAHB@?$AAs?$AAe?$AA?9?$AAS?$AAE@	encoding=wide	bytes=12
+string	00075cd8	??_C@_1M@HEIBJJAD@?$AAm?$AAs?$AA?9?$AAB?$AAN@	encoding=wide	bytes=12
+string	00075ce8	??_C@_1BG@PBGJMCEM@?$AAu?$AAz?$AA?9?$AAU?$AAZ?$AA?9?$AAC?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00075d00	??_C@_1O@LAOBCMDF@?$AAq?$AAu?$AAz?$AA?9?$AAE?$AAC@	encoding=wide	bytes=14
+string	00075d10	??_C@_1M@POEEMAIO@?$AAa?$AAr?$AA?9?$AAE?$AAG@	encoding=wide	bytes=12
+string	00075d20	??_C@_1M@EFAKDEDL@?$AAz?$AAh?$AA?9?$AAH?$AAK@	encoding=wide	bytes=12
+string	00075d30	??_C@_1M@HKKIJHGI@?$AAd?$AAe?$AA?9?$AAA?$AAT@	encoding=wide	bytes=12
+string	00075d40	??_C@_1M@KBFBEHJF@?$AAe?$AAn?$AA?9?$AAA?$AAU@	encoding=wide	bytes=12
+string	00075d50	??_C@_1M@MNPLFAAH@?$AAe?$AAs?$AA?9?$AAE?$AAS@	encoding=wide	bytes=12
+string	00075d60	??_C@_1M@HJOOJFMA@?$AAf?$AAr?$AA?9?$AAC?$AAA@	encoding=wide	bytes=12
+string	00075d70	??_C@_1BG@JPOFPNAB@?$AAs?$AAr?$AA?9?$AAS?$AAP?$AA?9?$AAC?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00075d88	??_C@_1M@LNFOCMOB@?$AAs?$AAe?$AA?9?$AAF?$AAI@	encoding=wide	bytes=12
+string	00075d98	??_C@_1O@MGJBOAMB@?$AAq?$AAu?$AAz?$AA?9?$AAP?$AAE@	encoding=wide	bytes=14
+string	00075da8	??_C@_1M@GJINLBOK@?$AAa?$AAr?$AA?9?$AAL?$AAY@	encoding=wide	bytes=12
+string	00075db8	??_C@_1M@GGMNHJNL@?$AAz?$AAh?$AA?9?$AAS?$AAG@	encoding=wide	bytes=12
+string	00075dc8	??_C@_1M@HOIKODND@?$AAd?$AAe?$AA?9?$AAL?$AAU@	encoding=wide	bytes=12
+string	00075dd8	??_C@_1M@DDOCCGFG@?$AAe?$AAn?$AA?9?$AAC?$AAA@	encoding=wide	bytes=12
+string	00075de8	??_C@_1M@BNOEMJLF@?$AAe?$AAs?$AA?9?$AAG?$AAT@	encoding=wide	bytes=12
+string	00075df8	??_C@_1M@EOGNKEK@?$AAf?$AAr?$AA?9?$AAC?$AAH@	encoding=wide	bytes=12
+string	00075e08	??_C@_1M@FLIDJFHL@?$AAh?$AAr?$AA?9?$AAB?$AAA@	encoding=wide	bytes=12
+string	00075e18	??_C@_1O@FMCELNAJ@?$AAs?$AAm?$AAj?$AA?9?$AAN?$AAO@	encoding=wide	bytes=14
+string	00075e28	??_C@_1M@JHGLJMGJ@?$AAa?$AAr?$AA?9?$AAD?$AAZ@	encoding=wide	bytes=12
+string	00075e38	??_C@_1M@JKKFDCNP@?$AAz?$AAh?$AA?9?$AAM?$AAO@	encoding=wide	bytes=12
+string	00075e48	??_C@_1M@GEEFALPE@?$AAd?$AAe?$AA?9?$AAL?$AAI@	encoding=wide	bytes=12
+string	00075e58	??_C@_1M@IGEOFBG@?$AAe?$AAn?$AA?9?$AAN?$AAZ@	encoding=wide	bytes=12
+string	00075e68	??_C@_1M@KDBONEHP@?$AAe?$AAs?$AA?9?$AAC?$AAR@	encoding=wide	bytes=12
+string	00075e78	??_C@_1M@FHMDOHNN@?$AAf?$AAr?$AA?9?$AAL?$AAU@	encoding=wide	bytes=12
+string	00075e88	??_C@_1BG@NFKKMAFG@?$AAb?$AAs?$AA?9?$AAB?$AAA?$AA?9?$AAL?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00075ea0	??_C@_1O@IMNBEMCI@?$AAs?$AAm?$AAj?$AA?9?$AAS?$AAE@	encoding=wide	bytes=14
+string	00075eb0	??_C@_1M@DHHMBNDP@?$AAa?$AAr?$AA?9?$AAM?$AAA@	encoding=wide	bytes=12
+string	00075ec0	??_C@_1M@BNBLJCGH@?$AAe?$AAn?$AA?9?$AAI?$AAE@	encoding=wide	bytes=12
+string	00075ed0	??_C@_1M@GEPAFMDL@?$AAe?$AAs?$AA?9?$AAP?$AAA@	encoding=wide	bytes=12
+string	00075ee0	??_C@_1M@OJONDMDL@?$AAf?$AAr?$AA?9?$AAM?$AAC@	encoding=wide	bytes=12
+string	00075ef0	??_C@_1BG@OBCNFJB@?$AAs?$AAr?$AA?9?$AAB?$AAA?$AA?9?$AAL?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00075f08	??_C@_1O@KEMEEGPO@?$AAs?$AAm?$AAa?$AA?9?$AAN?$AAO@	encoding=wide	bytes=14
+string	00075f18	??_C@_1M@ELMGFODK@?$AAa?$AAr?$AA?9?$AAT?$AAN@	encoding=wide	bytes=12
+string	00075f28	??_C@_1M@BHDLHFAF@?$AAe?$AAn?$AA?9?$AAZ?$AAA@	encoding=wide	bytes=12
+string	00075f38	??_C@_1M@BMGIGLIF@?$AAe?$AAs?$AA?9?$AAD?$AAO@	encoding=wide	bytes=12
+string	00075f48	??_C@_1BG@CMBHIPBE@?$AAs?$AAr?$AA?9?$AAB?$AAA?$AA?9?$AAC?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00075f60	??_C@_1O@HEDBLHNP@?$AAs?$AAm?$AAa?$AA?9?$AAS?$AAE@	encoding=wide	bytes=14
+string	00075f70	??_C@_1M@DAGCADIM@?$AAa?$AAr?$AA?9?$AAO?$AAM@	encoding=wide	bytes=12
+string	00075f80	??_C@_1M@FODLMICG@?$AAe?$AAn?$AA?9?$AAJ?$AAM@	encoding=wide	bytes=12
+string	00075f90	??_C@_1M@DNMLCIHB@?$AAe?$AAs?$AA?9?$AAV?$AAE@	encoding=wide	bytes=12
+string	00075fa0	??_C@_1O@EOKHMKJK@?$AAs?$AAm?$AAs?$AA?9?$AAF?$AAI@	encoding=wide	bytes=14
+string	00075fb0	??_C@_1M@CAFJMKOF@?$AAa?$AAr?$AA?9?$AAY?$AAE@	encoding=wide	bytes=12
+string	00075fc0	??_C@_1M@CBFHIJLI@?$AAe?$AAn?$AA?9?$AAC?$AAB@	encoding=wide	bytes=12
+string	00075fd0	??_C@_1M@BGNFLDN@?$AAe?$AAs?$AA?9?$AAC?$AAO@	encoding=wide	bytes=12
+string	00075fe0	??_C@_1O@JMPHMAMC@?$AAs?$AAm?$AAn?$AA?9?$AAF?$AAI@	encoding=wide	bytes=14
+string	00075ff0	??_C@_1M@JLANABKE@?$AAa?$AAr?$AA?9?$AAS?$AAY@	encoding=wide	bytes=12
+string	00076000	??_C@_1M@HPKGCFGN@?$AAe?$AAn?$AA?9?$AAB?$AAZ@	encoding=wide	bytes=12
+string	00076010	??_C@_1M@OLJCMLGM@?$AAe?$AAs?$AA?9?$AAP?$AAE@	encoding=wide	bytes=12
+string	00076020	??_C@_1M@MKKGFKLE@?$AAa?$AAr?$AA?9?$AAJ?$AAO@	encoding=wide	bytes=12
+string	00076030	??_C@_1M@EKPGLDNI@?$AAe?$AAn?$AA?9?$AAT?$AAT@	encoding=wide	bytes=12
+string	00076040	??_C@_1M@OONGHFHE@?$AAe?$AAs?$AA?9?$AAA?$AAR@	encoding=wide	bytes=12
+string	00076050	??_C@_1M@OOJFGBHE@?$AAa?$AAr?$AA?9?$AAL?$AAB@	encoding=wide	bytes=12
+string	00076060	??_C@_1M@GCEJHNEG@?$AAe?$AAn?$AA?9?$AAZ?$AAW@	encoding=wide	bytes=12
+string	00076070	??_C@_1M@JNOCAHJI@?$AAe?$AAs?$AA?9?$AAE?$AAC@	encoding=wide	bytes=12
+string	00076080	??_C@_1M@JEFHPGGB@?$AAa?$AAr?$AA?9?$AAK?$AAW@	encoding=wide	bytes=12
+string	00076090	??_C@_1M@MLKIBJOJ@?$AAe?$AAn?$AA?9?$AAP?$AAH@	encoding=wide	bytes=12
+string	000760a0	??_C@_1M@BDNIPEND@?$AAe?$AAs?$AA?9?$AAC?$AAL@	encoding=wide	bytes=12
+string	000760b0	??_C@_1M@MPNMEKBD@?$AAa?$AAr?$AA?9?$AAA?$AAE@	encoding=wide	bytes=12
+string	000760c0	??_C@_1M@KBJALCPI@?$AAe?$AAs?$AA?9?$AAU?$AAY@	encoding=wide	bytes=12
+string	000760d0	??_C@_1M@LLCCOAGA@?$AAa?$AAr?$AA?9?$AAB?$AAH@	encoding=wide	bytes=12
+string	000760e0	??_C@_1M@PBFNCDEL@?$AAe?$AAs?$AA?9?$AAP?$AAY@	encoding=wide	bytes=12
+string	000760f0	??_C@_1M@EDGINPNP@?$AAa?$AAr?$AA?9?$AAQ?$AAA@	encoding=wide	bytes=12
+string	00076100	??_C@_1M@MKDBIIJI@?$AAe?$AAs?$AA?9?$AAB?$AAO@	encoding=wide	bytes=12
+string	00076110	??_C@_1M@CPKKEBLD@?$AAe?$AAs?$AA?9?$AAS?$AAV@	encoding=wide	bytes=12
+string	00076120	??_C@_1M@NDBGMMJL@?$AAe?$AAs?$AA?9?$AAH?$AAN@	encoding=wide	bytes=12
+string	00076130	??_C@_1M@JIJIBHDP@?$AAe?$AAs?$AA?9?$AAN?$AAI@	encoding=wide	bytes=12
+string	00076140	??_C@_1M@CGFMKEEK@?$AAe?$AAs?$AA?9?$AAP?$AAR@	encoding=wide	bytes=12
+string	00076150	??_C@_1O@ICJHKIIK@?$AAz?$AAh?$AA?9?$AAC?$AAH?$AAT@	encoding=wide	bytes=14
+string	00076160	??_C@_15CLNEJCE@?$AAs?$AAr@	encoding=wide	bytes=6
+string	00076fb0	??_C@_1M@KAHEKEIG@?$AAa?$AAf?$AA?9?$AAz?$AAa@	encoding=wide	bytes=12
+string	00076fc0	??_C@_1M@GIECOABL@?$AAa?$AAr?$AA?9?$AAa?$AAe@	encoding=wide	bytes=12
+string	00076fd0	??_C@_1M@BMLMEKGI@?$AAa?$AAr?$AA?9?$AAb?$AAh@	encoding=wide	bytes=12
+string	00076fe0	??_C@_1M@DAPFDGGB@?$AAa?$AAr?$AA?9?$AAd?$AAz@	encoding=wide	bytes=12
+string	00076ff0	??_C@_1M@FJNKGKIG@?$AAa?$AAr?$AA?9?$AAe?$AAg@	encoding=wide	bytes=12
+string	00077000	??_C@_1M@FLGKKCLO@?$AAa?$AAr?$AA?9?$AAi?$AAq@	encoding=wide	bytes=12
+string	00077010	??_C@_1M@GNDIPALM@?$AAa?$AAr?$AA?9?$AAj?$AAo@	encoding=wide	bytes=12
+string	00077020	??_C@_1M@DDMJFMGJ@?$AAa?$AAr?$AA?9?$AAk?$AAw@	encoding=wide	bytes=12
+string	00077030	??_C@_1M@EJALMLHM@?$AAa?$AAr?$AA?9?$AAl?$AAb@	encoding=wide	bytes=12
+string	00077040	??_C@_1M@MOBDBLOC@?$AAa?$AAr?$AA?9?$AAl?$AAy@	encoding=wide	bytes=12
+string	00077050	??_C@_1M@JAOCLHDH@?$AAa?$AAr?$AA?9?$AAm?$AAa@	encoding=wide	bytes=12
+string	00077060	??_C@_1M@JHPMKJIE@?$AAa?$AAr?$AA?9?$AAo?$AAm@	encoding=wide	bytes=12
+string	00077070	??_C@_1M@OEPGHFNH@?$AAa?$AAr?$AA?9?$AAq?$AAa@	encoding=wide	bytes=12
+string	00077080	??_C@_1M@KJDONENM@?$AAa?$AAr?$AA?9?$AAs?$AAa@	encoding=wide	bytes=12
+string	00077090	??_C@_1M@DMJDKLKM@?$AAa?$AAr?$AA?9?$AAs?$AAy@	encoding=wide	bytes=12
+string	000770a0	??_C@_1M@OMFIPEDC@?$AAa?$AAr?$AA?9?$AAt?$AAn@	encoding=wide	bytes=12
+string	000770b0	??_C@_1M@IHMHGAON@?$AAa?$AAr?$AA?9?$AAy?$AAe@	encoding=wide	bytes=12
+string	000770c0	??_C@_1BG@KDCPGJGB@?$AAa?$AAz?$AA?9?$AAa?$AAz?$AA?9?$AAc?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	000770d8	??_C@_1BG@IBCKDDOE@?$AAa?$AAz?$AA?9?$AAa?$AAz?$AA?9?$AAl?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	000770f0	??_C@_1M@EGPFDCPD@?$AAb?$AAe?$AA?9?$AAb?$AAy@	encoding=wide	bytes=12
+string	00077100	??_C@_1M@PCMGMCGC@?$AAb?$AAg?$AA?9?$AAb?$AAg@	encoding=wide	bytes=12
+string	00077110	??_C@_1M@BJBMFGOB@?$AAb?$AAn?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	00077120	??_C@_1BG@EAKMMACD@?$AAb?$AAs?$AA?9?$AAb?$AAa?$AA?9?$AAl?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00077138	??_C@_1M@KGADAODK@?$AAc?$AAa?$AA?9?$AAe?$AAs@	encoding=wide	bytes=12
+string	00077148	??_C@_1M@COAJPDHI@?$AAc?$AAs?$AA?9?$AAc?$AAz@	encoding=wide	bytes=12
+string	00077158	??_C@_1M@DHBHFONH@?$AAc?$AAy?$AA?9?$AAg?$AAb@	encoding=wide	bytes=12
+string	00077168	??_C@_1M@IMGKELGA@?$AAd?$AAa?$AA?9?$AAd?$AAk@	encoding=wide	bytes=12
+string	00077178	??_C@_1M@NNDGDNGA@?$AAd?$AAe?$AA?9?$AAa?$AAt@	encoding=wide	bytes=12
+string	00077188	??_C@_1M@IKDBHEEM@?$AAd?$AAe?$AA?9?$AAc?$AAh@	encoding=wide	bytes=12
+string	00077198	??_C@_1M@GFFOJMCJ@?$AAd?$AAe?$AA?9?$AAd?$AAe@	encoding=wide	bytes=12
+string	000771a8	??_C@_1M@MDNLKBPM@?$AAd?$AAe?$AA?9?$AAl?$AAi@	encoding=wide	bytes=12
+string	000771b8	??_C@_1M@NJBEEJNL@?$AAd?$AAe?$AA?9?$AAl?$AAu@	encoding=wide	bytes=12
+string	000771c8	??_C@_1O@GNNELBAP@?$AAd?$AAi?$AAv?$AA?9?$AAm?$AAv@	encoding=wide	bytes=14
+string	000771d8	??_C@_1M@EJLEOGAE@?$AAe?$AAl?$AA?9?$AAg?$AAr@	encoding=wide	bytes=12
+string	000771e8	??_C@_1M@GMPONJN@?$AAe?$AAn?$AA?9?$AAa?$AAu@	encoding=wide	bytes=12
+string	000771f8	??_C@_1M@NIDIIPGF@?$AAe?$AAn?$AA?9?$AAb?$AAz@	encoding=wide	bytes=12
+string	00077208	??_C@_1M@JEHMIMFO@?$AAe?$AAn?$AA?9?$AAc?$AAa@	encoding=wide	bytes=12
+string	00077218	??_C@_1M@IGMJCDLA@?$AAe?$AAn?$AA?9?$AAc?$AAb@	encoding=wide	bytes=12
+string	00077228	??_C@_1M@BNFIGBKG@?$AAe?$AAn?$AA?9?$AAg?$AAb@	encoding=wide	bytes=12
+string	00077238	??_C@_1M@LKIFDIGP@?$AAe?$AAn?$AA?9?$AAi?$AAe@	encoding=wide	bytes=12
+string	00077248	??_C@_1M@PJKFGCCO@?$AAe?$AAn?$AA?9?$AAj?$AAm@	encoding=wide	bytes=12
+string	00077258	??_C@_1M@KPPKEPBO@?$AAe?$AAn?$AA?9?$AAn?$AAz@	encoding=wide	bytes=12
+string	00077268	??_C@_1M@GMDGLDOB@?$AAe?$AAn?$AA?9?$AAp?$AAh@	encoding=wide	bytes=12
+string	00077278	??_C@_1M@ONGIBJNA@?$AAe?$AAn?$AA?9?$AAt?$AAt@	encoding=wide	bytes=12
+string	00077288	??_C@_1M@LLODPCMM@?$AAe?$AAn?$AA?9?$AAu?$AAs@	encoding=wide	bytes=12
+string	00077298	??_C@_1M@LAKFNPAN@?$AAe?$AAn?$AA?9?$AAz?$AAa@	encoding=wide	bytes=12
+string	000772a8	??_C@_1M@MFNHNHEO@?$AAe?$AAn?$AA?9?$AAz?$AAw@	encoding=wide	bytes=12
+string	000772b8	??_C@_1M@EJEINPHM@?$AAe?$AAs?$AA?9?$AAa?$AAr@	encoding=wide	bytes=12
+string	000772c8	??_C@_1M@GNKPCCJA@?$AAe?$AAs?$AA?9?$AAb?$AAo@	encoding=wide	bytes=12
+string	000772d8	??_C@_1M@LEEGFONL@?$AAe?$AAs?$AA?9?$AAc?$AAl@	encoding=wide	bytes=12
+string	000772e8	??_C@_1M@KGPDPBDF@?$AAe?$AAs?$AA?9?$AAc?$AAo@	encoding=wide	bytes=12
+string	000772f8	??_C@_1M@EIAHOHH@?$AAe?$AAs?$AA?9?$AAc?$AAr@	encoding=wide	bytes=12
+string	00077308	??_C@_1M@LLPGMBIN@?$AAe?$AAs?$AA?9?$AAd?$AAo@	encoding=wide	bytes=12
+string	00077318	??_C@_1M@DKHMKNJA@?$AAe?$AAs?$AA?9?$AAe?$AAc@	encoding=wide	bytes=12
+string	00077328	??_C@_1M@GKGFPKAP@?$AAe?$AAs?$AA?9?$AAe?$AAs@	encoding=wide	bytes=12
+string	00077338	??_C@_1M@LKHKGDLN@?$AAe?$AAs?$AA?9?$AAg?$AAt@	encoding=wide	bytes=12
+string	00077348	??_C@_1M@HEIIGGJD@?$AAe?$AAs?$AA?9?$AAh?$AAn@	encoding=wide	bytes=12
+string	00077358	??_C@_1M@FBDHPPGD@?$AAe?$AAs?$AA?9?$AAm?$AAx@	encoding=wide	bytes=12
+string	00077368	??_C@_1M@DPAGLNDH@?$AAe?$AAs?$AA?9?$AAn?$AAi@	encoding=wide	bytes=12
+string	00077378	??_C@_1M@MDGOPGDD@?$AAe?$AAs?$AA?9?$AAp?$AAa@	encoding=wide	bytes=12
+string	00077388	??_C@_1M@EMAMGBGE@?$AAe?$AAs?$AA?9?$AAp?$AAe@	encoding=wide	bytes=12
+string	00077398	??_C@_1M@IBMCAOEC@?$AAe?$AAs?$AA?9?$AAp?$AAr@	encoding=wide	bytes=12
+string	000773a8	??_C@_1M@FGMDIJED@?$AAe?$AAs?$AA?9?$AAp?$AAy@	encoding=wide	bytes=12
+string	000773b8	??_C@_1M@IIDEOLLL@?$AAe?$AAs?$AA?9?$AAs?$AAv@	encoding=wide	bytes=12
+string	000773c8	??_C@_1M@GAOBIPA@?$AAe?$AAs?$AA?9?$AAu?$AAy@	encoding=wide	bytes=12
+string	000773d8	??_C@_1M@JKFFICHJ@?$AAe?$AAs?$AA?9?$AAv?$AAe@	encoding=wide	bytes=12
+string	000773e8	??_C@_1M@PNMLOJDF@?$AAe?$AAt?$AA?9?$AAe?$AAe@	encoding=wide	bytes=12
+string	000773f8	??_C@_1M@GHHLIKEI@?$AAe?$AAu?$AA?9?$AAe?$AAs@	encoding=wide	bytes=12
+string	00077408	??_C@_1M@PBNONODE@?$AAf?$AAa?$AA?9?$AAi?$AAr@	encoding=wide	bytes=12
+string	00077418	??_C@_1M@JEEHPMIL@?$AAf?$AAi?$AA?9?$AAf?$AAi@	encoding=wide	bytes=12
+string	00077428	??_C@_1M@LMDCNDBA@?$AAf?$AAo?$AA?9?$AAf?$AAo@	encoding=wide	bytes=12
+string	00077438	??_C@_1M@JKEOHLDK@?$AAf?$AAr?$AA?9?$AAb?$AAe@	encoding=wide	bytes=12
+string	00077448	??_C@_1M@NOHADPMI@?$AAf?$AAr?$AA?9?$AAc?$AAa@	encoding=wide	bytes=12
+string	00077458	??_C@_1M@KDHIHAEC@?$AAf?$AAr?$AA?9?$AAc?$AAh@	encoding=wide	bytes=12
+string	00077468	??_C@_1M@MMBBFGAK@?$AAf?$AAr?$AA?9?$AAf?$AAr@	encoding=wide	bytes=12
+string	00077478	??_C@_1M@PAFNENNF@?$AAf?$AAr?$AA?9?$AAl?$AAu@	encoding=wide	bytes=12
+string	00077488	??_C@_1M@EOHDJGDD@?$AAf?$AAr?$AA?9?$AAm?$AAc@	encoding=wide	bytes=12
+string	00077498	??_C@_1M@FAPLLOPF@?$AAg?$AAl?$AA?9?$AAe?$AAs@	encoding=wide	bytes=12
+string	000774a8	??_C@_1M@FOPBFLOO@?$AAg?$AAu?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	000774b8	??_C@_1M@KBMCINPM@?$AAh?$AAe?$AA?9?$AAi?$AAl@	encoding=wide	bytes=12
+string	000774c8	??_C@_1M@BBPHKFPJ@?$AAh?$AAi?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	000774d8	??_C@_1M@PMBNDPHD@?$AAh?$AAr?$AA?9?$AAb?$AAa@	encoding=wide	bytes=12
+string	000774e8	??_C@_1M@BPCKOEGE@?$AAh?$AAr?$AA?9?$AAh?$AAr@	encoding=wide	bytes=12
+string	000774f8	??_C@_1M@GACBMHKE@?$AAh?$AAu?$AA?9?$AAh?$AAu@	encoding=wide	bytes=12
+string	00077508	??_C@_1M@MILPAJJC@?$AAh?$AAy?$AA?9?$AAa?$AAm@	encoding=wide	bytes=12
+string	00077518	??_C@_1M@BABBICEC@?$AAi?$AAd?$AA?9?$AAi?$AAd@	encoding=wide	bytes=12
+string	00077528	??_C@_1M@BIKNHHPF@?$AAi?$AAs?$AA?9?$AAi?$AAs@	encoding=wide	bytes=12
+string	00077538	??_C@_1M@NMPCJPHE@?$AAi?$AAt?$AA?9?$AAc?$AAh@	encoding=wide	bytes=12
+string	00077548	??_C@_1M@GHKGFEDF@?$AAi?$AAt?$AA?9?$AAi?$AAt@	encoding=wide	bytes=12
+string	00077558	??_C@_1M@NIEJCJJA@?$AAj?$AAa?$AA?9?$AAj?$AAp@	encoding=wide	bytes=12
+string	00077568	??_C@_1M@JILFNBIM@?$AAk?$AAa?$AA?9?$AAg?$AAe@	encoding=wide	bytes=12
+string	00077578	??_C@_1M@PACPMGPH@?$AAk?$AAk?$AA?9?$AAk?$AAz@	encoding=wide	bytes=12
+string	00077588	??_C@_1M@IELFGMHA@?$AAk?$AAn?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	00077598	??_C@_1O@IBBJHCH@?$AAk?$AAo?$AAk?$AA?9?$AAi?$AAn@	encoding=wide	bytes=14
+string	000775a8	??_C@_1M@DMHAEOGC@?$AAk?$AAo?$AA?9?$AAk?$AAr@	encoding=wide	bytes=12
+string	000775b8	??_C@_1M@HBAHBIGA@?$AAk?$AAy?$AA?9?$AAk?$AAg@	encoding=wide	bytes=12
+string	000775c8	??_C@_1M@KPMILCJG@?$AAl?$AAt?$AA?9?$AAl?$AAt@	encoding=wide	bytes=12
+string	000775d8	??_C@_1M@BDEKKCA@?$AAl?$AAv?$AA?9?$AAl?$AAv@	encoding=wide	bytes=12
+string	000775e8	??_C@_1M@ELCKCCJJ@?$AAm?$AAi?$AA?9?$AAn?$AAz@	encoding=wide	bytes=12
+string	000775f8	??_C@_1M@CBOOLAPA@?$AAm?$AAk?$AA?9?$AAm?$AAk@	encoding=wide	bytes=12
+string	00077608	??_C@_1M@GPHNBJKN@?$AAm?$AAl?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	00077618	??_C@_1M@PABJILIG@?$AAm?$AAn?$AA?9?$AAm?$AAn@	encoding=wide	bytes=12
+string	00077628	??_C@_1M@FGBKKIPG@?$AAm?$AAr?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	00077638	??_C@_1M@NDBPDDAL@?$AAm?$AAs?$AA?9?$AAb?$AAn@	encoding=wide	bytes=12
+string	00077648	??_C@_1M@OPIHOOPI@?$AAm?$AAs?$AA?9?$AAm?$AAy@	encoding=wide	bytes=12
+string	00077658	??_C@_1M@PPDBCNFM@?$AAm?$AAt?$AA?9?$AAm?$AAt@	encoding=wide	bytes=12
+string	00077668	??_C@_1M@KDJDKMDD@?$AAn?$AAb?$AA?9?$AAn?$AAo@	encoding=wide	bytes=12
+string	00077678	??_C@_1M@KFCFLMJP@?$AAn?$AAl?$AA?9?$AAb?$AAe@	encoding=wide	bytes=12
+string	00077688	??_C@_1M@KPOPDDGO@?$AAn?$AAl?$AA?9?$AAn?$AAl@	encoding=wide	bytes=12
+string	00077698	??_C@_1M@LJKPEMLN@?$AAn?$AAn?$AA?9?$AAn?$AAo@	encoding=wide	bytes=12
+string	000776a8	??_C@_1M@BDGHHBFL@?$AAn?$AAs?$AA?9?$AAz?$AAa@	encoding=wide	bytes=12
+string	000776b8	??_C@_1M@IDEHOAP@?$AAp?$AAa?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	000776c8	??_C@_1M@HDBKGOGH@?$AAp?$AAl?$AA?9?$AAp?$AAl@	encoding=wide	bytes=12
+string	000776d8	??_C@_1M@LJLLCMEH@?$AAp?$AAt?$AA?9?$AAb?$AAr@	encoding=wide	bytes=12
+string	000776e8	??_C@_1M@NCMONAAL@?$AAp?$AAt?$AA?9?$AAp?$AAt@	encoding=wide	bytes=12
+string	000776f8	??_C@_1O@EAKMAJDN@?$AAq?$AAu?$AAz?$AA?9?$AAb?$AAo@	encoding=wide	bytes=14
+string	00077708	??_C@_1O@BHHPIGDN@?$AAq?$AAu?$AAz?$AA?9?$AAe?$AAc@	encoding=wide	bytes=14
+string	00077718	??_C@_1O@GBAPEKMJ@?$AAq?$AAu?$AAz?$AA?9?$AAp?$AAe@	encoding=wide	bytes=14
+string	00077728	??_C@_1M@CLGLEFBO@?$AAr?$AAo?$AA?9?$AAr?$AAo@	encoding=wide	bytes=12
+string	00077738	??_C@_1M@CEEDODME@?$AAr?$AAu?$AA?9?$AAr?$AAu@	encoding=wide	bytes=12
+string	00077748	??_C@_1M@HPKKKMPP@?$AAs?$AAa?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	00077758	??_C@_1M@BKMAIGOJ@?$AAs?$AAe?$AA?9?$AAf?$AAi@	encoding=wide	bytes=12
+string	00077768	??_C@_1M@NDPIFLFI@?$AAs?$AAe?$AA?9?$AAn?$AAo@	encoding=wide	bytes=12
+string	00077778	??_C@_1M@DANKKHJ@?$AAs?$AAe?$AA?9?$AAs?$AAe@	encoding=wide	bytes=12
+string	00077788	??_C@_1M@PNBLONPJ@?$AAs?$AAk?$AA?9?$AAs?$AAk@	encoding=wide	bytes=12
+string	00077798	??_C@_1M@LFMODOAL@?$AAs?$AAl?$AA?9?$AAs?$AAi@	encoding=wide	bytes=12
+string	000777a8	??_C@_1O@DFKOMPG@?$AAs?$AAm?$AAa?$AA?9?$AAn?$AAo@	encoding=wide	bytes=14
+string	000777b8	??_C@_1O@NDKPBNNH@?$AAs?$AAm?$AAa?$AA?9?$AAs?$AAe@	encoding=wide	bytes=14
+string	000777c8	??_C@_1O@PLLKBHAB@?$AAs?$AAm?$AAj?$AA?9?$AAn?$AAo@	encoding=wide	bytes=14
+string	000777d8	??_C@_1O@CLEPOGCA@?$AAs?$AAm?$AAj?$AA?9?$AAs?$AAe@	encoding=wide	bytes=14
+string	000777e8	??_C@_1O@DLGJGKMK@?$AAs?$AAm?$AAn?$AA?9?$AAf?$AAi@	encoding=wide	bytes=14
+string	000777f8	??_C@_1O@OJDJGAJC@?$AAs?$AAm?$AAs?$AA?9?$AAf?$AAi@	encoding=wide	bytes=14
+string	00077808	??_C@_1M@BOFOGHPB@?$AAs?$AAq?$AA?9?$AAa?$AAl@	encoding=wide	bytes=12
+string	00077818	??_C@_1BG@LJBBIPGB@?$AAs?$AAr?$AA?9?$AAb?$AAa?$AA?9?$AAc?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00077830	??_C@_1BG@JLBENFOE@?$AAs?$AAr?$AA?9?$AAb?$AAa?$AA?9?$AAl?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00077848	??_C@_1BG@KODPNHE@?$AAs?$AAr?$AA?9?$AAs?$AAp?$AA?9?$AAc?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00077860	??_C@_1BG@CIOGKHPB@?$AAs?$AAr?$AA?9?$AAs?$AAp?$AA?9?$AAl?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00077878	??_C@_1M@NGFJLMAC@?$AAs?$AAv?$AA?9?$AAf?$AAi@	encoding=wide	bytes=12
+string	00077888	??_C@_1M@MPJEJAJC@?$AAs?$AAv?$AA?9?$AAs?$AAe@	encoding=wide	bytes=12
+string	00077898	??_C@_1M@MPNDHLFK@?$AAs?$AAw?$AA?9?$AAk?$AAe@	encoding=wide	bytes=12
+string	000778a8	??_C@_1O@KOHBJJI@?$AAs?$AAy?$AAr?$AA?9?$AAs?$AAy@	encoding=wide	bytes=14
+string	000778b8	??_C@_1M@LDCEFHA@?$AAt?$AAa?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	000778c8	??_C@_1M@CNJOFAK@?$AAt?$AAe?$AA?9?$AAi?$AAn@	encoding=wide	bytes=12
+string	000778d8	??_C@_1M@GNAECACD@?$AAt?$AAh?$AA?9?$AAt?$AAh@	encoding=wide	bytes=12
+string	000778e8	??_C@_1M@CHBIHOJO@?$AAt?$AAn?$AA?9?$AAz?$AAa@	encoding=wide	bytes=12
+string	000778f8	??_C@_1M@GCCMIGPJ@?$AAt?$AAr?$AA?9?$AAt?$AAr@	encoding=wide	bytes=12
+string	00077908	??_C@_1M@CELMCNBK@?$AAt?$AAt?$AA?9?$AAr?$AAu@	encoding=wide	bytes=12
+string	00077918	??_C@_1M@KLMCELGA@?$AAu?$AAk?$AA?9?$AAu?$AAa@	encoding=wide	bytes=12
+string	00077928	??_C@_1M@EPAJJAJF@?$AAu?$AAr?$AA?9?$AAp?$AAk@	encoding=wide	bytes=12
+string	00077938	??_C@_1BG@GEGPMCDJ@?$AAu?$AAz?$AA?9?$AAu?$AAz?$AA?9?$AAc?$AAy?$AAr?$AAl@	encoding=wide	bytes=22
+string	00077950	??_C@_1BG@EGGKJILM@?$AAu?$AAz?$AA?9?$AAu?$AAz?$AA?9?$AAl?$AAa?$AAt?$AAn@	encoding=wide	bytes=22
+string	00077968	??_C@_1M@GFOCLFF@?$AAv?$AAi?$AA?9?$AAv?$AAn@	encoding=wide	bytes=12
+string	00077978	??_C@_1M@CPAMEDFI@?$AAx?$AAh?$AA?9?$AAz?$AAa@	encoding=wide	bytes=12
+string	00077988	??_C@_1O@EBKIFIGN@?$AAz?$AAh?$AA?9?$AAc?$AAh?$AAs@	encoding=wide	bytes=14
+string	00077998	??_C@_1O@NMHPGANE@?$AAz?$AAh?$AA?9?$AAc?$AAh?$AAt@	encoding=wide	bytes=14
+string	000779a8	??_C@_1M@LPINJOMC@?$AAz?$AAh?$AA?9?$AAc?$AAn@	encoding=wide	bytes=12
+string	000779b8	??_C@_1M@OCJEJODD@?$AAz?$AAh?$AA?9?$AAh?$AAk@	encoding=wide	bytes=12
+string	000779c8	??_C@_1M@DNDLJINH@?$AAz?$AAh?$AA?9?$AAm?$AAo@	encoding=wide	bytes=12
+string	000779d8	??_C@_1M@MBFDNDND@?$AAz?$AAh?$AA?9?$AAs?$AAg@	encoding=wide	bytes=12
+string	000779e8	??_C@_1M@IMEPLEPE@?$AAz?$AAh?$AA?9?$AAt?$AAw@	encoding=wide	bytes=12
+string	000779f8	??_C@_1M@BBGHNHJP@?$AAz?$AAu?$AA?9?$AAz?$AAa@	encoding=wide	bytes=12
+string	000783fc	??_C@_01GBGANLPD@0@	encoding=narrow	bytes=2
+string	00078400	??_C@_05DNEBIAHO@1?$CDINF@	encoding=narrow	bytes=6
+string	00078408	??_C@_06IMKFLFPG@1?$CDQNAN@	encoding=narrow	bytes=7
+string	00078410	??_C@_06PGGFOGJG@1?$CDSNAN@	encoding=narrow	bytes=7
+string	00078418	??_C@_05PHHOCPM@1?$CDIND@	encoding=narrow	bytes=6
+string	000786a0	??_C@_1BA@BALFACEM@?$AAC?$AAO?$AAN?$AAO?$AAU?$AAT?$AA$@	encoding=wide	bytes=16
+string	00079f20	??_C@_04HIGFGEHP@logf@	encoding=narrow	bytes=5
+string	00079f28	??_C@_06KDGOKGLH@log10f@	encoding=narrow	bytes=7
+string	00079f30	??_C@_03MGHMBJCF@log@	encoding=narrow	bytes=4
+string	00079f34	??_C@_05HGHHAHAP@log10@	encoding=narrow	bytes=6
+string	0007a110	??_C@_03KHJOGHMM@exp@	encoding=narrow	bytes=4
+string	0007a114	??_C@_03JGHBODFD@pow@	encoding=narrow	bytes=4
+string	0007a118	??_C@_04COOMCNPB@sinh@	encoding=narrow	bytes=5
+string	0007a120	??_C@_04HPJJNFIM@cosh@	encoding=narrow	bytes=5
+string	0007a128	??_C@_04FJHINJAO@tanh@	encoding=narrow	bytes=5
+string	0007a130	??_C@_04FIHNOPOL@asin@	encoding=narrow	bytes=5
+string	0007a138	??_C@_04PDIFKINK@acos@	encoding=narrow	bytes=5
+string	0007a140	??_C@_04MLLJIGOK@atan@	encoding=narrow	bytes=5
+string	0007a148	??_C@_05KNGEOGJB@atan2@	encoding=narrow	bytes=6
+string	0007a150	??_C@_04EIAKFFMI@sqrt@	encoding=narrow	bytes=5
+string	0007a158	??_C@_03BLEJJJBH@sin@	encoding=narrow	bytes=4
+string	0007a15c	??_C@_03LALBNOCG@cos@	encoding=narrow	bytes=4
+string	0007a160	??_C@_03IIINPABG@tan@	encoding=narrow	bytes=4
+string	0007a164	??_C@_04GFPJNGEK@ceil@	encoding=narrow	bytes=5
+string	0007a16c	??_C@_05PBJFFIGL@floor@	encoding=narrow	bytes=6
+string	0007a174	??_C@_04ODHECPBC@fabs@	encoding=narrow	bytes=5
+string	0007a17c	??_C@_04EHEDPDJG@modf@	encoding=narrow	bytes=5
+string	0007a184	??_C@_05CEJMAHNP@ldexp@	encoding=narrow	bytes=6
+string	0007a18c	??_C@_05KBKMEMPO@_cabs@	encoding=narrow	bytes=6
+string	0007a194	??_C@_06MEIMCGCF@_hypot@	encoding=narrow	bytes=7
+string	0007a19c	??_C@_04KEPJIHGP@fmod@	encoding=narrow	bytes=5
+string	0007a1a4	??_C@_05GKKHEGJL@frexp@	encoding=narrow	bytes=6
+string	0007a1ac	??_C@_03MJLDFKDL@_y0@	encoding=narrow	bytes=4
+string	0007a1b0	??_C@_03NAKIGLHK@_y1@	encoding=narrow	bytes=4
+string	0007a1b4	??_C@_03ONILCKOB@_yn@	encoding=narrow	bytes=4
+string	0007a1b8	??_C@_05JGDBENOH@_logb@	encoding=narrow	bytes=6
+string	0007a1c0	??_C@_0L@KDOEJCKC@_nextafter@	encoding=narrow	bytes=11
+tls	00001340	slot=0006f3b0	name=gw_tls_callback
+tls	00002500	slot=0006f3b8	name=__dyn_tls_init
+vfptr	Base@gw@@	offset=0	shape=2
+vfptr	DNameNode@@	offset=0	shape=4
+vfptr	Left@gw@@	offset=0	shape=2
+vfptr	Literal@gw@@	offset=0	shape=1
+vfptr	Right@gw@@	offset=0	shape=2
+vfptr	VBase@gw@@	offset=0	shape=2
+vfptr	exception@std@@	offset=0	shape=2
+vfptr	type_info@@	offset=0	shape=1
+vmethod	Base@gw@@	__vecDelDtor	slot=0	vfptr=Base@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	Base@gw@@	f	slot=1	vfptr=Base@gw@@	intro=1	pure=0	proto=int __cdecl ()
+vmethod	Base@gw@@	~Base	slot=0	vfptr=Base@gw@@	intro=1	pure=0	proto=void __cdecl ()
+vmethod	DNameNode@@	getLastChar	slot=2	vfptr=DNameNode@@	intro=1	pure=1	proto=char __cdecl ()
+vmethod	DNameNode@@	getString	slot=3	vfptr=DNameNode@@	intro=1	pure=1	proto=char* __cdecl (char*,char*)
+vmethod	DNameNode@@	length	slot=0	vfptr=DNameNode@@	intro=1	pure=1	proto=int __cdecl ()
+vmethod	DNameNode@@	raw_length	slot=1	vfptr=DNameNode@@	intro=1	pure=1	proto=int __cdecl ()
+vmethod	DNameStatusNode@@	getLastChar	slot=2	vfptr=DNameNode@@	intro=0	pure=0	proto=char __cdecl ()
+vmethod	DNameStatusNode@@	getString	slot=3	vfptr=DNameNode@@	intro=0	pure=0	proto=char* __cdecl (char*,char*)
+vmethod	DNameStatusNode@@	length	slot=0	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	DNameStatusNode@@	raw_length	slot=1	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	Left@gw@@	__vecDelDtor	slot=0	vfptr=Left@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	Left@gw@@	left	slot=1	vfptr=Left@gw@@	intro=1	pure=0	proto=int __cdecl ()
+vmethod	Left@gw@@	~Left	slot=0	vfptr=Left@gw@@	intro=1	pure=0	proto=void __cdecl ()
+vmethod	Literal@gw@@	lit	slot=0	vfptr=Literal@gw@@	intro=1	pure=0	proto=int __cdecl ()
+vmethod	Multi@gw@@	__vecDelDtor	slot=0	vfptr=Multi@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	Multi@gw@@	left	slot=1	vfptr=Left@gw@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	Multi@gw@@	right	slot=1	vfptr=Right@gw@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	Multi@gw@@	~Multi	slot=0	vfptr=Left@gw@@	intro=0	pure=0	proto=void __cdecl ()
+vmethod	OutOfLine@gw@@	__vecDelDtor	slot=0	vfptr=OutOfLine@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	OutOfLine@gw@@	f	slot=1	vfptr=Base@gw@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	OutOfLine@gw@@	~OutOfLine	slot=0	vfptr=Base@gw@@	intro=0	pure=0	proto=void __cdecl ()
+vmethod	Right@gw@@	__vecDelDtor	slot=0	vfptr=Right@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	Right@gw@@	right	slot=1	vfptr=Right@gw@@	intro=1	pure=0	proto=int __cdecl ()
+vmethod	Right@gw@@	~Right	slot=0	vfptr=Right@gw@@	intro=1	pure=0	proto=void __cdecl ()
+vmethod	VBase@gw@@	__vecDelDtor	slot=0	vfptr=VBase@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	VBase@gw@@	v	slot=1	vfptr=VBase@gw@@	intro=1	pure=0	proto=int __cdecl ()
+vmethod	VBase@gw@@	~VBase	slot=0	vfptr=VBase@gw@@	intro=1	pure=0	proto=void __cdecl ()
+vmethod	VDerived@gw@@	__vecDelDtor	slot=0	vfptr=VDerived@gw@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	VDerived@gw@@	v	slot=1	vfptr=VBase@gw@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	VDerived@gw@@	~VDerived	slot=0	vfptr=VBase@gw@@	intro=0	pure=0	proto=void __cdecl ()
+vmethod	bad_exception@std@@	__vecDelDtor	slot=0	vfptr=bad_exception@std@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	bad_exception@std@@	~bad_exception	slot=0	vfptr=exception@std@@	intro=0	pure=0	proto=void __cdecl ()
+vmethod	charNode@@	getLastChar	slot=2	vfptr=DNameNode@@	intro=0	pure=0	proto=char __cdecl ()
+vmethod	charNode@@	getString	slot=3	vfptr=DNameNode@@	intro=0	pure=0	proto=char* __cdecl (char*,char*)
+vmethod	charNode@@	length	slot=0	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	charNode@@	raw_length	slot=1	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	exception@std@@	__vecDelDtor	slot=0	vfptr=exception@std@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	exception@std@@	what	slot=1	vfptr=exception@std@@	intro=1	pure=0	proto=const char* __cdecl ()
+vmethod	exception@std@@	~exception	slot=0	vfptr=exception@std@@	intro=1	pure=0	proto=void __cdecl ()
+vmethod	pDNameNode@@	getLastChar	slot=2	vfptr=DNameNode@@	intro=0	pure=0	proto=char __cdecl ()
+vmethod	pDNameNode@@	getString	slot=3	vfptr=DNameNode@@	intro=0	pure=0	proto=char* __cdecl (char*,char*)
+vmethod	pDNameNode@@	length	slot=0	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	pDNameNode@@	raw_length	slot=1	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	pairNode@@	getLastChar	slot=2	vfptr=DNameNode@@	intro=0	pure=0	proto=char __cdecl ()
+vmethod	pairNode@@	getString	slot=3	vfptr=DNameNode@@	intro=0	pure=0	proto=char* __cdecl (char*,char*)
+vmethod	pairNode@@	length	slot=0	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	pairNode@@	raw_length	slot=1	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	pcharNode@@	getLastChar	slot=2	vfptr=DNameNode@@	intro=0	pure=0	proto=char __cdecl ()
+vmethod	pcharNode@@	getString	slot=3	vfptr=DNameNode@@	intro=0	pure=0	proto=char* __cdecl (char*,char*)
+vmethod	pcharNode@@	length	slot=0	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	pcharNode@@	raw_length	slot=1	vfptr=DNameNode@@	intro=0	pure=0	proto=int __cdecl ()
+vmethod	type_info@@	__vecDelDtor	slot=0	vfptr=type_info@@	intro=1	pure=0	proto=void* __cdecl (unsigned int)
+vmethod	type_info@@	~type_info	slot=0	vfptr=type_info@@	intro=1	pure=0	proto=void __cdecl ()
+vtable	0006f4d0	??_7Literal@gw@@6B@	class=Literal@gw@@	rtti=0	slots=1	shape=1	image=1	symbol=public
+vtable	0006f4d0	gw::Literal::`vftable'	class=Literal@gw@@	rtti=0	slots=1	shape=1	image=1	symbol=data
+vtable	0006f4d8	??_7Base@gw@@6B@	class=Base@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f4d8	gw::Base::`vftable'	class=Base@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f4e8	??_7OutOfLine@gw@@6B@	class=OutOfLine@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f4e8	gw::OutOfLine::`vftable'	class=OutOfLine@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f4f8	??_7Left@gw@@6B@	class=Left@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f4f8	gw::Left::`vftable'	class=Left@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f508	??_7Right@gw@@6B@	class=Right@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f508	gw::Right::`vftable'	class=Right@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f518	??_7Multi@gw@@6BLeft@1@@	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f518	gw::Multi::`vftable'	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f528	??_7Multi@gw@@6BRight@1@@	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f528	gw::Multi::`vftable'	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f538	??_7VBase@gw@@6B@	class=VBase@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0006f538	gw::VBase::`vftable'	class=VBase@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f548	??_7VDerived@gw@@6B@	class=VDerived@gw@@	rtti=0	slots=2	shape=-	image=2	symbol=public
+vtable	0006f548	gw::VDerived::`vftable'	class=VDerived@gw@@	rtti=0	slots=2	shape=-	image=2	symbol=data
+vtable	0006f6e8	??_7exception@std@@6B@	class=exception@std@@	rtti=1	slots=2	shape=2	image=2	symbol=public
+vtable	0006f6e8	std::exception::`vftable'	class=exception@std@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0006f718	??_7bad_exception@std@@6B@	class=bad_exception@std@@	rtti=1	slots=2	shape=2	image=2	symbol=public
+vtable	0006f718	std::bad_exception::`vftable'	class=bad_exception@std@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	00070a80	??_7DNameNode@@6B@	class=DNameNode@@	rtti=1	slots=4	shape=4	image=4	symbol=public
+vtable	00070a80	DNameNode::`vftable'	class=DNameNode@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	00070aa8	??_7charNode@@6B@	class=charNode@@	rtti=1	slots=4	shape=4	image=4	symbol=public
+vtable	00070aa8	charNode::`vftable'	class=charNode@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	00070ad0	??_7pcharNode@@6B@	class=pcharNode@@	rtti=1	slots=4	shape=4	image=4	symbol=public
+vtable	00070ad0	pcharNode::`vftable'	class=pcharNode@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	00070af8	??_7pDNameNode@@6B@	class=pDNameNode@@	rtti=1	slots=4	shape=4	image=4	symbol=public
+vtable	00070af8	pDNameNode::`vftable'	class=pDNameNode@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	00070b20	??_7DNameStatusNode@@6B@	class=DNameStatusNode@@	rtti=1	slots=4	shape=4	image=4	symbol=public
+vtable	00070b20	DNameStatusNode::`vftable'	class=DNameStatusNode@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	00070b48	??_7pairNode@@6B@	class=pairNode@@	rtti=1	slots=4	shape=4	image=4	symbol=public
+vtable	00070b48	pairNode::`vftable'	class=pairNode@@	rtti=0	slots=4	shape=4	image=4	symbol=data
+vtable	0007a248	??_7type_info@@6B@	class=type_info@@	rtti=1	slots=1	shape=1	image=1	symbol=public
+vtable	0007a248	type_info::`vftable'	class=type_info@@	rtti=0	slots=1	shape=1	image=1	symbol=data
+slot	0006f4d0	0	000017c0	target=gw::Literal::lit
+slot	0006f4d8	0	00001b40	target=gw::Base::`scalar deleting destructor'
+slot	0006f4d8	1	00001d10	target=gw::Base::f
+slot	0006f4e8	0	00001c00	target=gw::OutOfLine::`scalar deleting destructor'
+slot	0006f4e8	1	00001250	target=gw::OutOfLine::f
+slot	0006f4f8	0	00001b80	target=gw::Left::`scalar deleting destructor'
+slot	0006f4f8	1	00001d20	target=gw::Left::left
+slot	0006f508	0	00001c40	target=gw::Right::`scalar deleting destructor'
+slot	0006f508	1	00001d70	target=gw::Right::right
+slot	0006f518	0	00001bc0	target=gw::Multi::`scalar deleting destructor'
+slot	0006f518	1	00001d30	target=gw::Multi::left
+slot	0006f528	0	00001b24	target=[thunk][thunk]:gw::Multi::`vector deleting destructor'
+slot	0006f528	1	00001d50	target=gw::Multi::right
+slot	0006f538	0	00001c80	target=gw::VBase::`scalar deleting destructor'
+slot	0006f538	1	00001d80	target=gw::VBase::v
+slot	0006f548	0	00001b30	target=[thunk]gw::VDerived::`vector deleting destructor'
+slot	0006f548	1	00001d90	target=[thunk]gw::VDerived::v
+slot	0006f6e8	0	000084c0	target=std::exception::`scalar deleting destructor'
+slot	0006f6e8	1	00009be0	target=std::exception::what
+slot	0006f718	0	00008470	target=std::bad_exception::`scalar deleting destructor'
+slot	0006f718	1	00009be0	target=std::exception::what
+slot	00070a80	0	000201e0	target=_purecall
+slot	00070a80	1	000201e0	target=_purecall
+slot	00070a80	2	000201e0	target=_purecall
+slot	00070a80	3	000201e0	target=_purecall
+slot	00070aa8	0	0001f580	target=charNode::length
+slot	00070aa8	1	0001f780	target=charNode::raw_length
+slot	00070aa8	2	00015f30	target=charNode::getLastChar
+slot	00070aa8	3	0001b320	target=charNode::getString
+slot	00070ad0	0	0001f620	target=pcharNode::length
+slot	00070ad0	1	0001f7b0	target=pcharNode::raw_length
+slot	00070ad0	2	00015fb0	target=pcharNode::getLastChar
+slot	00070ad0	3	0001b3c0	target=pcharNode::getString
+slot	00070af8	0	0001f590	target=pDNameNode::length
+slot	00070af8	1	0001f790	target=pDNameNode::raw_length
+slot	00070af8	2	00015f40	target=pDNameNode::getLastChar
+slot	00070af8	3	0001b340	target=pDNameNode::getString
+slot	00070b20	0	0001f570	target=DNameStatusNode::length
+slot	00070b20	1	0001f770	target=DNameStatusNode::raw_length
+slot	00070b20	2	00015f20	target=DNameStatusNode::getLastChar
+slot	00070b20	3	0001b2d0	target=DNameStatusNode::getString
+slot	00070b48	0	0001f5c0	target=pairNode::length
+slot	00070b48	1	0001f7a0	target=pairNode::raw_length
+slot	00070b48	2	00015f70	target=pairNode::getLastChar
+slot	00070b48	3	0001b370	target=pairNode::getString
+slot	0007a248	0	0006ce30	target=type_info::`scalar deleting destructor'

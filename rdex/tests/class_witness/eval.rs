@@ -21,6 +21,31 @@
 //! | `slot` | vtable rva, index, target rva | `target` (its PDB name) |
 //! | `site` | id | `call` (rva, `-` when devirtualised), `slot` (the vftable index the call reads, `-` unknown), `targets`, `names` |
 //!
+//!
+//! The data truth (task K3a, plan K3), written by
+//! `examples/class_eval_parts/data_truth.rs`:
+//!
+//! | record | positional | named |
+//! |---|---|---|
+//! | `gdata` | rva, name | `scope` (`global`, `local`, `tls`), `section`, `size`, `kind`, `class`, `count`, `width`, `own`, `type` |
+//! | `pubdata` | rva, public name | `section`, `kind`, `own` |
+//! | `crt` | table letter (`c`, `i`, `p`, `t`, `l`, `d`) | `a`, `z` (the brackets' RVAs), `slots`, `section` |
+//! | `crtentry` | table letter, slot rva | `target` (rva, `-` for a null slot), `name` |
+//! | `tls` | callback rva | `slot`, `name` |
+//! | `init` | initializer rva, global rva (`-` unresolved) | `global`, `name` |
+//! | `atexit` | registered function rva, global rva (`-`) | `source` (`destructor`, `explicit`), `global`, `name` |
+//! | `string` | rva, `??_C@` name | `encoding` (`narrow`, `wide`), `bytes` |
+//! | `imp` | rva, `__imp_` name | |
+//!
+//! A `gdata` or `pubdata` `kind` is the K3 facade's item kind as the truth
+//! sees it: `vtable`, `rtti`, `global`, `global-class`,
+//! `global-class-array`, `pointer-table`, `pointer`, `structure`,
+//! `crt-bracket` (a table's bracket) and `crt-entry` (a datum between a
+//! table's brackets), both judged as part of their table, or
+//! `public` (a data public nothing else classifies). `width` is the size of
+//! the base type (the element's for an array); `own` says whether the
+//! witness's own object file contributed the bytes.
+//!
 //! A site's `targets` are groups separated by `,`, one per target function,
 //! each the function's RVA and its thunks' separated by `/`: a slot may hold
 //! any of them. The site is contained when every group has a member in the
@@ -173,6 +198,112 @@ pub struct Truth {
     /// Squeezed display names of the classes with code in the image and no
     /// vftable (`npclass`): real classes no vftable-based reader can see.
     pub npclasses: BTreeSet<String>,
+    /// The data truth (task K3a); empty in a truth written before it.
+    pub data: DataTruth,
+}
+
+/// One `gdata` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruthDatum {
+    pub rva: u32,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub class: Option<String>,
+    pub width: Option<u64>,
+    pub own: Option<bool>,
+}
+
+/// The data records of a truth file (task K3a).
+#[derive(Debug, Default, Clone)]
+pub struct DataTruth {
+    /// Whether the file carries any data record: a truth written before
+    /// K3a has none, and is not scored on data.
+    pub present: bool,
+    pub gdata: Vec<TruthDatum>,
+    /// (rva, name, kind).
+    pub pubdata: Vec<(u32, String, String)>,
+    /// Table letter -> (`__x?_a`, `__x?_z`).
+    pub crt: BTreeMap<char, (u32, u32)>,
+    /// (table letter, slot rva, target rva).
+    pub crt_entries: Vec<(char, u32, Option<u32>)>,
+    pub tls: BTreeSet<u32>,
+    /// (initializer rva, global rva).
+    pub inits: Vec<(u32, Option<u32>)>,
+    /// (registered function rva, global rva, source).
+    pub atexits: Vec<(u32, Option<u32>, String)>,
+    pub strings: BTreeSet<u32>,
+    pub imports: BTreeSet<u32>,
+}
+
+/// The item kinds the data metric scores, in the order it prints them.
+pub const DATA_KINDS: &[&str] = &[
+    "vtable",
+    "rtti",
+    "string",
+    "import-slot",
+    "crt-table",
+    "tls-callbacks",
+    "pointer-table",
+    "pointer",
+    "global",
+    "global-class",
+    "global-class-array",
+    "structure",
+];
+
+/// The proof tiers the data metric scores separately (`rdex::evidence::Tier`
+/// without `Observed`, which needs a dump).
+pub const DATA_TIERS: &[&str] = &["proven", "inferred", "candidate"];
+
+/// The figures the data metric prints beside the item kinds.
+pub const DATA_FIGURES: &[&str] = &[
+    "data-class-exact",
+    "data-class-atleast",
+    "data-width",
+    "crt-bounds",
+    "tls-bounds",
+    "atexit-entries",
+];
+
+impl DataTruth {
+    /// The truth's items: start RVAs per item kind. A table's brackets are
+    /// its table, a `public` nothing classifies is no kind's.
+    pub fn items(&self, vtables: &[TruthVTable]) -> BTreeMap<&'static str, BTreeSet<u32>> {
+        let mut out: BTreeMap<&'static str, BTreeSet<u32>> = BTreeMap::new();
+        let kind = |k: &str| DATA_KINDS.iter().copied().find(|d| *d == k);
+        for v in vtables {
+            out.entry("vtable").or_default().insert(v.rva);
+        }
+        for d in &self.gdata {
+            if let Some(k) = kind(&d.kind) {
+                out.entry(k).or_default().insert(d.rva);
+            }
+        }
+        let named: BTreeSet<u32> = self.gdata.iter().map(|d| d.rva).collect();
+        for (rva, _, k) in &self.pubdata {
+            if let Some(k) = kind(k)
+                && !named.contains(rva)
+            {
+                out.entry(k).or_default().insert(*rva);
+            }
+        }
+        for (group, (a, _)) in &self.crt {
+            let k = if *group == 'l' {
+                "tls-callbacks"
+            } else {
+                "crt-table"
+            };
+            out.entry(k).or_default().insert(*a);
+        }
+        if !self.strings.is_empty() {
+            out.insert("string", self.strings.clone());
+        }
+        if !self.imports.is_empty() {
+            out.insert("import-slot", self.imports.clone());
+        }
+        out
+    }
 }
 
 fn named<'a>(fields: &'a [&'a str], key: &str) -> Option<&'a str> {
@@ -183,6 +314,81 @@ fn named<'a>(fields: &'a [&'a str], key: &str) -> Option<&'a str> {
 
 fn hex(text: &str) -> Result<u32, String> {
     u32::from_str_radix(text.trim_start_matches("0x"), 16).map_err(|e| format!("{text}: {e}"))
+}
+
+/// An RVA field that may be `-`.
+fn opt_hex(text: &str) -> Result<Option<u32>, String> {
+    if text == "-" {
+        Ok(None)
+    } else {
+        hex(text).map(Some)
+    }
+}
+
+/// The table letter of a `crt`, `crtentry` record.
+fn letter(text: &str) -> Result<char, String> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_lowercase() => Ok(c),
+        _ => Err(format!("not a table letter: {text}")),
+    }
+}
+
+/// One data record (task K3a) into `data`.
+fn parse_data(data: &mut DataTruth, fields: &[&str]) -> Result<(), String> {
+    let at = |i: usize| {
+        fields
+            .get(i)
+            .copied()
+            .ok_or_else(|| format!("field {i} missing"))
+    };
+    let need = |key: &str| named(fields, key).ok_or_else(|| format!("no `{key}`"));
+    data.present = true;
+    match fields[0] {
+        "gdata" => data.gdata.push(TruthDatum {
+            rva: hex(at(1)?)?,
+            name: at(2)?.to_string(),
+            kind: need("kind")?.to_string(),
+            size: need("size")?.parse().map_err(|_| "size".to_string())?,
+            class: named(fields, "class")
+                .filter(|c| *c != "-")
+                .map(str::to_string),
+            width: named(fields, "width").and_then(|w| w.parse().ok()),
+            own: match named(fields, "own") {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            },
+        }),
+        "pubdata" => {
+            data.pubdata
+                .push((hex(at(1)?)?, at(2)?.to_string(), need("kind")?.to_string()))
+        }
+        "crt" => {
+            data.crt
+                .insert(letter(at(1)?)?, (hex(need("a")?)?, hex(need("z")?)?));
+        }
+        "crtentry" => {
+            data.crt_entries
+                .push((letter(at(1)?)?, hex(at(2)?)?, opt_hex(need("target")?)?))
+        }
+        "tls" => {
+            data.tls.insert(hex(at(1)?)?);
+        }
+        "init" => data.inits.push((hex(at(1)?)?, opt_hex(at(2)?)?)),
+        "atexit" => {
+            data.atexits
+                .push((hex(at(1)?)?, opt_hex(at(2)?)?, need("source")?.to_string()))
+        }
+        "string" => {
+            data.strings.insert(hex(at(1)?)?);
+        }
+        "imp" => {
+            data.imports.insert(hex(at(1)?)?);
+        }
+        other => return Err(format!("not a data record: {other}")),
+    }
+    Ok(())
 }
 
 impl Truth {
@@ -292,6 +498,10 @@ impl Truth {
                 }
                 "npclass" => {
                     truth.npclasses.insert(at(1)?.to_string());
+                }
+                "gdata" | "pubdata" | "crt" | "crtentry" | "tls" | "init" | "atexit" | "string"
+                | "imp" => {
+                    parse_data(&mut truth.data, &fields).map_err(|e| bad(&e))?;
                 }
                 other => return Err(bad(&format!("unknown record `{other}`"))),
             }
@@ -415,6 +625,8 @@ pub struct Answers {
     pub index: Option<VirtualCallIndex>,
     /// The image base the index's addresses are relative to.
     pub image_base: u64,
+    /// The data map's claims (task K3a): empty until K3b builds the map.
+    pub data: DataAnswers,
 }
 
 /// Run today's readers over `image`.
@@ -875,7 +1087,172 @@ pub fn score(truth: &Truth, answers: &Answers, types: Option<&SiteTypes>) -> Sco
             put("vcall-setsize", &name, size);
         }
     }
+    if truth.data.present {
+        s.extend(score_data(truth, &answers.data));
+    }
     s
+}
+
+/// The data map's claims in the truth's terms (task K3a), each at its proof
+/// tier (`proven`, `inferred`, `candidate`). Empty today: nothing in rdex
+/// builds a data map yet (task K3b fills this from `rdex::data_map`), so
+/// every data figure is RED, and visibly so rather than missing.
+#[derive(Debug, Default, Clone)]
+pub struct DataAnswers {
+    /// (tier, item kind, start rva).
+    pub items: BTreeSet<(String, String, u32)>,
+    /// (tier, global rva, class key) of each global a class is claimed for.
+    pub classes: BTreeSet<(String, u32, String)>,
+    /// (tier, rva, width in bytes) of each item a width is claimed for.
+    pub widths: BTreeSet<(String, u32, u64)>,
+    /// (tier, table letter, `__x?_a`, `__x?_z`) of each CRT table found.
+    pub crt: BTreeSet<(String, char, u32, u32)>,
+    /// (tier, registered function rva) of each `atexit` entry.
+    pub atexit: BTreeSet<(String, u32)>,
+}
+
+/// The data metric (task K3a; the "oracle and its floors" of the K3 design):
+/// precision and recall per item kind and per tier, plus the class of each
+/// typed global (exact, and at-least: a claimed class the truth's class
+/// derives from), the widths, the CRT and TLS tables' bounds and the
+/// `atexit` entries. A row is written where the truth or a claim has
+/// something, so a claim of a kind the truth lacks still shows.
+pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
+    let mut s = Scores::new();
+    let items = truth.data.items(&truth.vtables);
+    let empty = BTreeSet::new();
+    let mut put = |metric: &str, tier: &str, count: Count| {
+        if count.truth > 0 || count.claims > 0 {
+            s.insert((metric.to_string(), tier.to_string()), count);
+        }
+    };
+    for tier in DATA_TIERS {
+        for kind in DATA_KINDS {
+            let claims: BTreeSet<u32> = answers
+                .items
+                .iter()
+                .filter(|(t, k, _)| t == tier && k == kind)
+                .map(|(_, _, rva)| *rva)
+                .collect();
+            let truth_set = items.get(kind).unwrap_or(&empty);
+            put(&format!("data-{kind}"), tier, Count::of(truth_set, &claims));
+        }
+
+        // The class of each global of a class type, and of each element of
+        // a class array.
+        let truth_classes: BTreeSet<(u32, String)> = truth
+            .data
+            .gdata
+            .iter()
+            .filter(|d| matches!(d.kind.as_str(), "global-class" | "global-class-array"))
+            .filter_map(|d| Some((d.rva, d.class.clone()?)))
+            .collect();
+        let claims: BTreeSet<(u32, String)> = answers
+            .classes
+            .iter()
+            .filter(|(t, _, _)| t == tier)
+            .map(|(_, rva, class)| (*rva, class.clone()))
+            .collect();
+        put("data-class-exact", tier, Count::of(&truth_classes, &claims));
+        let at_least = claims
+            .iter()
+            .filter(|(rva, claimed)| {
+                truth_classes.iter().any(|(r, class)| {
+                    r == rva && (class == claimed || derives_from(truth, class, claimed))
+                })
+            })
+            .count();
+        put(
+            "data-class-atleast",
+            tier,
+            Count {
+                truth: truth_classes.len(),
+                claims: claims.len(),
+                matched: at_least,
+            },
+        );
+
+        // Widths: the base type's size of each plain global, pointer and
+        // pointer table.
+        let truth_widths: BTreeSet<(u32, u64)> = truth
+            .data
+            .gdata
+            .iter()
+            .filter(|d| matches!(d.kind.as_str(), "global" | "pointer" | "pointer-table"))
+            .filter_map(|d| Some((d.rva, d.width.filter(|w| *w > 0)?)))
+            .collect();
+        let claims: BTreeSet<(u32, u64)> = answers
+            .widths
+            .iter()
+            .filter(|(t, _, _)| t == tier)
+            .map(|(_, rva, w)| (*rva, *w))
+            .collect();
+        put("data-width", tier, Count::of(&truth_widths, &claims));
+
+        // The CRT tables and the TLS callbacks, on their bounds.
+        for (metric, tls) in [("crt-bounds", false), ("tls-bounds", true)] {
+            let truth_bounds: BTreeSet<(char, u32, u32)> = truth
+                .data
+                .crt
+                .iter()
+                .filter(|(group, _)| (**group == 'l') == tls)
+                .map(|(group, (a, z))| (*group, *a, *z))
+                .collect();
+            let claims: BTreeSet<(char, u32, u32)> = answers
+                .crt
+                .iter()
+                .filter(|(t, group, _, _)| t == tier && (*group == 'l') == tls)
+                .map(|(_, group, a, z)| (*group, *a, *z))
+                .collect();
+            put(metric, tier, Count::of(&truth_bounds, &claims));
+        }
+
+        // The `atexit` entries: every destructor and explicit registration.
+        let truth_atexit: BTreeSet<u32> = truth.data.atexits.iter().map(|(f, _, _)| *f).collect();
+        let claims: BTreeSet<u32> = answers
+            .atexit
+            .iter()
+            .filter(|(t, _)| t == tier)
+            .map(|(_, f)| *f)
+            .collect();
+        put("atexit-entries", tier, Count::of(&truth_atexit, &claims));
+    }
+    s
+}
+
+/// Whether the truth's `base` records make `class` derive from `base`,
+/// directly or not.
+fn derives_from(truth: &Truth, class: &str, base: &str) -> bool {
+    let mut frontier = vec![class.to_string()];
+    let mut seen = BTreeSet::new();
+    while let Some(c) = frontier.pop() {
+        if !seen.insert(c.clone()) {
+            continue;
+        }
+        for (derived, b, _) in truth.bases.keys() {
+            if *derived == c {
+                if b == base {
+                    return true;
+                }
+                frontier.push(b.clone());
+            }
+        }
+    }
+    false
+}
+
+/// The claims of each tier over every data item kind: the tier
+/// distribution the K3 design asks to be printed, so a map that pushes
+/// everything to `candidate` shows it.
+pub fn data_tier_distribution(answers: &DataAnswers) -> BTreeMap<String, usize> {
+    let mut out: BTreeMap<String, usize> = DATA_TIERS
+        .iter()
+        .map(|t| ((*t).to_string(), 0usize))
+        .collect();
+    for (tier, _, _) in &answers.items {
+        *out.entry(tier.clone()).or_default() += 1;
+    }
+    out
 }
 
 /// Today's answer to "which functions can slot `slot` of an object of static
