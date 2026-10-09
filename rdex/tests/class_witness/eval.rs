@@ -913,7 +913,10 @@ pub fn data_answers(map: &DataMap) -> DataAnswers {
     let mut out = DataAnswers::default();
     for item in map.items() {
         if let Some(kind) = truth_kind(&item.kind) {
-            let key = (item.tier.name().to_string(), kind.to_string(), item.start);
+            // A vtable is the truth's at its address point: past the RTTI
+            // meta word the item starts at (task K3e-R1).
+            let start = item.address_point().unwrap_or(item.start);
+            let key = (item.tier.name().to_string(), kind.to_string(), start);
             out.item_ends.insert(key.clone(), item.end);
             out.items.insert(key);
             note_reach(&mut out, item, kind);
@@ -1704,10 +1707,12 @@ pub const UNJUDGED_CAPS: &[(&str, &str, usize)] = &[
     // and the bracket-shaped runs no `.CRT$` group holds.
     ("pointer-table", "proven", 46),
     ("pointer-table", "candidate", 60),
-    // Relocated words between the PDB's data symbols: the vftables' RTTI
-    // meta words, CRT tables of internal linkage.
-    ("pointer", "proven", 498),
-    ("pointer-child", "proven", 120),
+    // Relocated words between the PDB's data symbols (CRT data of internal
+    // linkage); among the children, the words of the candidate pointer
+    // tables no record covers and (task K3e-R1) the 40 vftable meta words no vftable record before
+    // them covers.
+    ("pointer", "proven", 458),
+    ("pointer-child", "proven", 160),
     // Header-directory structures the PDB names nothing in.
     ("structure", "proven", 120),
     ("width", "proven", 108),

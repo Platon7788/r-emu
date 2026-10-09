@@ -102,6 +102,32 @@ fn every_witness_map_is_a_sorted_disjoint_tree_with_its_artifact_kinds() {
         if path.contains("-gr-") {
             assert!(count("vtable") > 0, "{path}: no vtable");
             assert!(count("rtti") > 0, "{path}: no RTTI object");
+            // Task K3e-R1: every RTTI vtable starts at its meta word, the
+            // pointer to its complete object locator, which is its first
+            // child; the address point is past it.
+            let width = if image.is_64_bit() { 8 } else { 4 };
+            for item in map.items() {
+                let rtti = item
+                    .proofs
+                    .iter()
+                    .any(|p| matches!(p, rdex::evidence::ProofStep::RttiObject { .. }));
+                if !matches!(item.kind, ItemKind::VTable { .. }) || !rtti {
+                    continue;
+                }
+                assert_eq!(
+                    item.address_point(),
+                    Some(item.start + width),
+                    "{path}: the RTTI vtable at {:#x} holds no meta word",
+                    item.start
+                );
+                let point = item.start + width;
+                assert!(
+                    map.item_at(point)
+                        .first()
+                        .is_some_and(|top| top.start == item.start),
+                    "{path}: item_at({point:#x}) does not find its vtable"
+                );
+            }
         }
         // Every import slot is a child of the import address table.
         for item in map.items() {
