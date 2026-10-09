@@ -1505,9 +1505,26 @@ pub struct Judged {
     pub right: Vec<u32>,
     /// (start, end) of each wrong claim.
     pub wrong: Vec<(u32, u32)>,
-    pub unjudged: Vec<u32>,
+    /// The starts of the unjudged claims, by why (task K3h).
+    pub unjudged: BTreeMap<Unjudged, Vec<u32>>,
     pub reach: BTreeMap<Reach, usize>,
     pub found: BTreeSet<u32>,
+}
+
+impl Judged {
+    /// File one claim at `[start, end)` under its judgment.
+    pub fn record(&mut self, judgment: Judgment, start: u32, end: u32) {
+        match judgment {
+            Judgment::Right => self.right.push(start),
+            Judgment::Wrong => self.wrong.push((start, end)),
+            Judgment::Unjudged(why) => self.unjudged.entry(why).or_default().push(start),
+        }
+    }
+
+    /// The unjudged claims for `why`.
+    pub fn unjudged(&self, why: Unjudged) -> &[u32] {
+        self.unjudged.get(&why).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// Every item claim the data map makes, judged (task K3e-R1), by (`<kind>`
@@ -1536,21 +1553,13 @@ pub fn judge_items(truth: &Truth, answers: &DataAnswers) -> BTreeMap<(String, St
         if scoped.get(kind.as_str()).unwrap_or(&empty).contains(start) {
             row.found.insert(*start);
         }
-        match judge(truth, &all, kind, *start, end) {
-            Judgment::Right => row.right.push(*start),
-            Judgment::Wrong => row.wrong.push((*start, end)),
-            Judgment::Unjudged => row.unjudged.push(*start),
-        }
+        row.record(judge(truth, &all, kind, *start, end), *start, end);
     }
     for (tier, kind, start, end) in &answers.children {
         let row = out
             .entry((format!("{kind}-child"), tier.clone()))
             .or_default();
-        match judge(truth, &all, kind, *start, *end) {
-            Judgment::Right => row.right.push(*start),
-            Judgment::Wrong => row.wrong.push((*start, *end)),
-            Judgment::Unjudged => row.unjudged.push(*start),
-        }
+        row.record(judge(truth, &all, kind, *start, *end), *start, *end);
     }
     out
 }
@@ -1591,17 +1600,19 @@ pub fn judge_widths(truth: &Truth, answers: &DataAnswers) -> BTreeMap<(String, S
             }
             if ok { Judgment::Right } else { Judgment::Wrong }
         } else if !covered {
-            Judgment::Unjudged
-        } else if access_ok && (kindless || contained(truth, start, end, "unknown")) {
+            Judgment::Unjudged(Unjudged::NoRecord)
+        } else if !access_ok {
+            Judgment::Wrong
+        } else if kindless {
             Judgment::Right
         } else {
-            Judgment::Wrong
+            match placement(truth, start, end, "unknown") {
+                Placement::Fits => Judgment::Right,
+                Placement::LayoutUnknown => Judgment::Unjudged(Unjudged::LayoutUnknown),
+                Placement::No => Judgment::Wrong,
+            }
         };
-        match verdict {
-            Judgment::Right => row.right.push(start),
-            Judgment::Wrong => row.wrong.push((start, end)),
-            Judgment::Unjudged => row.unjudged.push(start),
-        }
+        row.record(verdict, start, end);
     };
     for (tier, start, width) in &answers.widths {
         let end = u32::try_from(u64::from(*start).saturating_add(*width)).unwrap_or(u32::MAX);
@@ -1659,20 +1670,19 @@ pub fn data_differences(truth: &Truth, answers: &DataAnswers) -> Vec<String> {
         }
     }
     for ((kind, tier), row) in &judged {
-        if row.unjudged.is_empty() {
-            continue;
+        for (why, starts) in &row.unjudged {
+            let examples: Vec<String> = starts
+                .iter()
+                .take(UNJUDGED_EXAMPLES)
+                .map(|rva| format!("{rva:#x}"))
+                .collect();
+            out.push(format!(
+                "data: unjudged {tier} {kind} ({}): {} claim(s), e.g. {}",
+                why.reason(),
+                starts.len(),
+                examples.join(", ")
+            ));
         }
-        let examples: Vec<String> = row
-            .unjudged
-            .iter()
-            .take(UNJUDGED_EXAMPLES)
-            .map(|rva| format!("{rva:#x}"))
-            .collect();
-        out.push(format!(
-            "data: unjudged {tier} {kind}: {} claim(s) at addresses no truth record covers, e.g. {}",
-            row.unjudged.len(),
-            examples.join(", ")
-        ));
     }
     out
 }
@@ -1685,10 +1695,15 @@ pub fn reach_metric(kind: &str, reach: Reach) -> String {
     format!("reach {kind} {}", reach.key())
 }
 
-/// The metric name of the unjudged claims of a kind at a level (task
-/// K3e-R1): `unjudged <kind>`, `unjudged <kind>-child`, `unjudged width`.
-pub fn unjudged_metric(kind_level: &str) -> String {
-    format!("unjudged {kind_level}")
+/// The metric name of the unjudged claims of a kind at a level, for one
+/// reason (task K3e-R1; task K3h the reason): `unjudged <kind>`,
+/// `unjudged <kind>-child`, `unjudged width` where no record covers them,
+/// `unjudged <kind> layout-unknown` where the layout is unknown.
+pub fn unjudged_metric(kind_level: &str, why: Unjudged) -> String {
+    match why {
+        Unjudged::NoRecord => format!("unjudged {kind_level}"),
+        Unjudged::LayoutUnknown => format!("unjudged {kind_level} {}", why.key()),
+    }
 }
 
 /// Every unjudged row's `<kind>` or `<kind>-child`, in the report's order:
@@ -1701,47 +1716,67 @@ pub fn unjudged_rows() -> Vec<String> {
         .collect()
 }
 
-/// The ceiling on the claims the truth cannot judge, per kind, level and
-/// tier, summed over the sixteen `globals` witness builds (task K3e-R1):
-/// `(kind or kind-child, tier, cap)`, a row not listed has cap 0. A claim
-/// no truth record covers is left out of precision, so a map that grows
-/// claims in the PDB's blind spots would otherwise look no worse; growth
-/// past a cap turns `cargo xtask class-eval --witness` red (the gate's
-/// replay pins no `globals` build, so the command holds it, and
-/// `class_witness_replay.rs` holds the rule).
+/// The ceiling on the claims the truth cannot judge, per kind, level, tier
+/// and reason, summed over the sixteen `globals` witness builds (task
+/// K3e-R1; task K3h the reason): `(kind or kind-child, tier, reason, cap)`,
+/// a row not listed has cap 0. An unjudged claim is left out of precision,
+/// so a map that grows claims in the PDB's blind spots would otherwise look
+/// no worse; growth past a cap turns `cargo xtask class-eval --witness` red
+/// (the gate's replay pins no `globals` build, so the command holds it,
+/// and `class_witness_replay.rs` holds the rule).
 ///
 /// measured: 2026-10-09 by `cargo xtask class-eval --witness rdex/tests/class_witness`
-pub const UNJUDGED_CAPS: &[(&str, &str, usize)] = &[
+pub const UNJUDGED_CAPS: &[(&str, &str, Unjudged, usize)] = &[
     // Literals the code references that no `??_C@` public names: a run of
     // characters inside an array, or a CRT string with a local name only.
-    ("string", "inferred", 24),
+    ("string", "inferred", Unjudged::NoRecord, 24),
     // The switch tables (no data symbol; the compiler's label is size 0),
     // and the bracket-shaped runs no `.CRT$` group holds.
-    ("pointer-table", "proven", 46),
-    ("pointer-table", "candidate", 60),
+    ("pointer-table", "proven", Unjudged::NoRecord, 46),
+    ("pointer-table", "candidate", Unjudged::NoRecord, 60),
     // Relocated words between the PDB's data symbols (CRT data of internal
     // linkage); among the children, the words of the candidate pointer
     // tables no record covers and (task K3e-R1) the 40 vftable meta words no vftable record before
     // them covers.
-    ("pointer", "proven", 458),
-    ("pointer-child", "proven", 160),
+    ("pointer", "proven", Unjudged::NoRecord, 458),
+    ("pointer-child", "proven", Unjudged::NoRecord, 160),
     // Header-directory structures the PDB names nothing in.
-    ("structure", "proven", 120),
-    ("width", "proven", 108),
+    ("structure", "proven", Unjudged::NoRecord, 120),
+    ("width", "proven", Unjudged::NoRecord, 108),
+    // Task K3h, `layout unknown`: claims inside a truth item whose type the
+    // truth lays out no fields of. Nearly all lie in the /MT builds' CRT
+    // structures and class arrays (`LcidToLocaleNameTable`,
+    // `__acrt_rg_language`, `nameTable`, `__acrt_initializers`, …), which
+    // have no `class` record because the extraction writes one for each
+    // class with a vftable only; the rest past the part of
+    // `gw::g_vderived` the truth places (its virtual base `VBase`). Until
+    // K3h they counted right by non-contradiction alone.
+    ("pointer-table", "inferred", Unjudged::LayoutUnknown, 2),
+    ("pointer-table", "candidate", Unjudged::LayoutUnknown, 22),
+    ("pointer", "proven", Unjudged::LayoutUnknown, 6076),
+    ("pointer-child", "proven", Unjudged::LayoutUnknown, 172),
+    ("width", "proven", Unjudged::LayoutUnknown, 384),
+    ("width-child", "proven", Unjudged::LayoutUnknown, 16),
 ];
 
+/// The cap `UNJUDGED_CAPS` holds a row to, 0 for a row it does not list.
+pub fn unjudged_cap(kind: &str, tier: &str, why: Unjudged) -> usize {
+    UNJUDGED_CAPS
+        .iter()
+        .find(|(k, t, w, _)| *k == kind && *t == tier && *w == why)
+        .map_or(0, |(_, _, _, cap)| *cap)
+}
+
 /// The rows over their cap: `totals` is the unjudged claims by (kind or
-/// kind-child, tier), summed over the images measured.
-pub fn unjudged_over_caps(totals: &BTreeMap<(String, String), usize>) -> Vec<String> {
+/// kind-child, tier, reason), summed over the images measured.
+pub fn unjudged_over_caps(totals: &BTreeMap<(String, String, Unjudged), usize>) -> Vec<String> {
     let mut red = Vec::new();
-    for ((kind, tier), n) in totals {
-        let cap = UNJUDGED_CAPS
-            .iter()
-            .find(|(k, t, _)| k == kind && t == tier)
-            .map_or(0, |(_, _, cap)| *cap);
+    for ((kind, tier, why), n) in totals {
+        let cap = unjudged_cap(kind, tier, *why);
         if *n > cap {
             red.push(format!(
-                "{n} {tier} {kind} claims lie where no truth record covers them, above UNJUDGED_CAPS ({cap}): a source claims more in the PDB's blind spots; read them with CLASS_EVAL_DIFF=1, and raise the cap only with the reason"
+                "{n} {tier} {kind} claims are unjudged ({}), above UNJUDGED_CAPS ({cap}): a source claims more in the PDB's blind spots; read them with CLASS_EVAL_DIFF=1, and raise the cap only with the reason",
+                why.reason()
             ));
         }
     }
@@ -1758,8 +1793,9 @@ pub fn unjudged_over_caps(totals: &BTreeMap<(String, String), usize>) -> Vec<Str
 /// Task K3e-R1: a claim is wrong only where a truth record covers its
 /// address and contradicts it ([`judge`]); one no record covers is
 /// unjudged, counted in its own row (`unjudged <kind>`), and precision is
-/// over the judged claims. Recall counts the truth's items of the kind the
-/// claims found by their start.
+/// over the judged claims. Task K3h: so is one inside an item whose layout
+/// the truth does not give (`unjudged <kind> layout-unknown`). Recall
+/// counts the truth's items of the kind the claims found by their start.
 pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
     let mut s = Scores::new();
     let (items, outside) = string_scope(truth.data.items(&truth.vtables), answers);
@@ -1821,14 +1857,16 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
                 },
             );
             for (level, r) in [(kind.to_string(), top), (format!("{kind}-child"), child)] {
-                put(
-                    &unjudged_metric(&level),
-                    tier,
-                    Count {
-                        claims: r.unjudged.len(),
-                        ..Count::default()
-                    },
-                );
+                for why in Unjudged::ALL {
+                    put(
+                        &unjudged_metric(&level, why),
+                        tier,
+                        Count {
+                            claims: r.unjudged(why).len(),
+                            ..Count::default()
+                        },
+                    );
+                }
             }
             // The recall over every level: a child found by its start.
             let mut found = top.found.clone();
@@ -1933,14 +1971,16 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
                     recalled: (truth_n > 0).then_some(r.found.len()),
                 },
             );
-            put(
-                &unjudged_metric(level),
-                tier,
-                Count {
-                    claims: r.unjudged.len(),
-                    ..Count::default()
-                },
-            );
+            for why in Unjudged::ALL {
+                put(
+                    &unjudged_metric(level, why),
+                    tier,
+                    Count {
+                        claims: r.unjudged(why).len(),
+                        ..Count::default()
+                    },
+                );
+            }
         }
 
         // The CRT tables and the TLS callbacks, on their bounds.
@@ -2130,18 +2170,23 @@ pub fn image_access_widths(image: &PeImage) -> BTreeMap<u32, u64> {
         .collect()
 }
 
+/// One field of a class layout: (offset, width, whether its type is a
+/// pointer).
+type Field = (u64, u64, bool);
+
 /// The layout the truth gives a class: `(offset, width, pointer)` of its
 /// vfptr, its own fields and its non-virtual bases' (recursively, at their
-/// offsets), `pointer` where the field's type is one (task K3e-R1); `None`
-/// where the truth does not give it whole (no `class` record, or a virtual
-/// base, whose offset is not fixed).
-fn layout(truth: &Truth, class: &str, ptr: u64, depth: usize) -> Option<Vec<(u64, u64, bool)>> {
+/// offsets), `pointer` where the field's type is one (task K3e-R1), and
+/// whether that is the whole of it; `None` where the truth gives no layout
+/// at all (no `class` record). A class with a virtual base is laid out in
+/// part (task K3h): its own fields, its vfptr, its non-virtual bases and
+/// the vbptr each direct virtual base record places, but not the virtual
+/// bases themselves, whose offset the truth does not fix.
+fn layout(truth: &Truth, class: &str, ptr: u64, depth: usize) -> Option<(Vec<Field>, bool)> {
     if depth > 16 || !truth.classes.contains_key(class) {
         return None;
     }
-    if truth.bases.keys().any(|(d, _, v)| d == class && *v) {
-        return None;
-    }
+    let mut whole = true;
     let mut out = Vec::new();
     if truth.vfptrs.contains_key(class) {
         out.push((0, ptr, true));
@@ -2153,15 +2198,31 @@ fn layout(truth: &Truth, class: &str, ptr: u64, depth: usize) -> Option<Vec<(u64
         }
     }
     for ((derived, base, virtual_), offset) in &truth.bases {
-        if derived != class || *virtual_ {
+        if derived != class {
             continue;
         }
-        let offset = u64::try_from((*offset)?).ok()?;
-        for (o, w, p) in layout(truth, base, ptr, depth + 1)? {
-            out.push((offset + o, w, p));
+        if *virtual_ {
+            whole = false;
+            if let Some((vbptr, _)) = truth.vbases.get(&(derived.clone(), base.clone()))
+                && let Ok(vbptr) = u64::try_from(*vbptr)
+            {
+                out.push((vbptr, ptr, true));
+            }
+            continue;
+        }
+        let Some(offset) = offset.and_then(|o| u64::try_from(o).ok()) else {
+            whole = false;
+            continue;
+        };
+        match layout(truth, base, ptr, depth + 1) {
+            Some((fields, base_whole)) => {
+                whole &= base_whole;
+                out.extend(fields.into_iter().map(|(o, w, p)| (offset + o, w, p)));
+            }
+            None => whole = false,
         }
     }
-    Some(out)
+    Some((out, whole))
 }
 
 /// The `gdata` kinds whose type is a pointer or an array of pointers: a
@@ -2176,24 +2237,48 @@ const POINTER_TYPED: &[&str] = &[
     "crt-bracket",
 ];
 
-/// Whether an item of `kind` at `[start, end)` lies inside an item of the
-/// truth, at a place its type allows (task K3e; K3e-R1: a pointer only
-/// where the PDB's type is one): inside a class global or a class array
-/// whose class the truth lays out, at a field's offset (a pointer at a
-/// field of a pointer type); inside an array or a pointer table, at an
-/// element's start (a pointer in an array of pointers); inside a scalar,
-/// at its start (a pointer in a pointer); inside a CRT table or a vftable,
-/// at a slot; an import slot; inside anything else the truth types no
-/// further, anywhere. At a field, an element or a scalar, an item of a kind
-/// other than an accessed width (`unknown`) must also be as long as it
-/// (task K3e-R1: a claim of another extent contradicts the type).
-pub fn contained(truth: &Truth, start: u32, end: u32, kind: &str) -> bool {
+/// Where an item of a claimed kind lies against the truth's types
+/// ([`placement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Inside a truth item, at a place its type allows.
+    Fits,
+    /// Inside a truth item whose type the truth gives no field layout
+    /// (task K3h): nothing it states says what lies at the place, so a
+    /// claim there is neither confirmed nor contradicted.
+    LayoutUnknown,
+    /// Inside no truth item at a place its type allows, and inside none
+    /// whose layout is unknown.
+    No,
+}
+
+/// Where an item of `kind` at `[start, end)` lies inside an item of the
+/// truth (task K3e; K3e-R1: a pointer only where the PDB's type is one):
+/// [`Placement::Fits`] inside a class global or a class array whose class
+/// the truth lays out, at a field's offset (a pointer at a field of a
+/// pointer type); inside an array or a pointer table, at an element's
+/// start (a pointer in an array of pointers); inside a scalar, at its
+/// start (a pointer in a pointer); inside a CRT table or a vftable, at a
+/// slot; an import slot. At a field, an element or a scalar, an item of a
+/// kind other than an accessed width (`unknown`) must also be as long as
+/// it (task K3e-R1: a claim of another extent contradicts the type).
+///
+/// Task K3h: inside an item whose type the truth gives no field layout —
+/// a class or class array with no `class` record to lay it out (the
+/// extraction writes one for each class with a vftable only, so the CRT's
+/// own structures have none), the part of a class with a virtual base past
+/// the fields the truth places (the virtual base's offset is not fixed),
+/// a class-typed global whose class the PDB names no key for —
+/// the place is [`Placement::LayoutUnknown`] unless another item fits it.
+/// Until K3h such a claim counted right by non-contradiction alone.
+pub fn placement(truth: &Truth, start: u32, end: u32, kind: &str) -> Placement {
     let ptr: u64 = if truth.machine == "x64" { 8 } else { 4 };
     let pointer = kind == "pointer";
     let exact = |width: u64| kind == "unknown" || u64::from(end.saturating_sub(start)) == width;
     let inside = |at: u32, size: u64| {
         u64::from(at) <= u64::from(start) && u64::from(end) <= u64::from(at) + size
     };
+    let mut unknown = false;
     for d in &truth.data.gdata {
         if d.size == 0 || !inside(d.rva, d.size) {
             continue;
@@ -2206,13 +2291,22 @@ pub fn contained(truth: &Truth, start: u32, end: u32, kind: &str) -> bool {
                     _ => d.size,
                 };
                 match layout(truth, class, ptr, 0) {
-                    Some(fields) if element > 0 => {
+                    Some((fields, whole)) if element > 0 => {
                         let at = offset % element;
-                        fields.iter().any(|(o, w, p)| {
+                        let fits = fields.iter().any(|(o, w, p)| {
                             *o == at && exact(*w) && (!pointer || (*p && *w == ptr))
-                        })
+                        });
+                        // Past the part the truth lays out (a virtual
+                        // base), nothing it states judges the place; a
+                        // place inside a field it does lay out is judged.
+                        let in_a_field = fields.iter().any(|(o, w, _)| *o <= at && at < o + w);
+                        unknown |= !fits && !whole && !in_a_field;
+                        fits
                     }
-                    _ => true,
+                    _ => {
+                        unknown = true;
+                        false
+                    }
                 }
             }
             _ => {
@@ -2226,26 +2320,74 @@ pub fn contained(truth: &Truth, start: u32, end: u32, kind: &str) -> bool {
                     Some(width) => {
                         offset == 0 && exact(width) && (!pointer || (pointer_typed && width == ptr))
                     }
-                    None => true,
+                    None => {
+                        unknown = true;
+                        false
+                    }
                 }
             }
         };
         if fits {
-            return true;
+            return Placement::Fits;
         }
     }
     for (a, z) in truth.data.crt.values() {
         if inside(*a, u64::from(z.saturating_sub(*a)) + ptr) && u64::from(start - a) % ptr == 0 {
-            return true;
+            return Placement::Fits;
         }
     }
     for v in &truth.vtables {
         let size = u64::from(v.slots.max(1)) * ptr;
         if inside(v.rva, size) && u64::from(start - v.rva) % ptr == 0 {
-            return true;
+            return Placement::Fits;
         }
     }
-    truth.data.imports.contains(&start)
+    if truth.data.imports.contains(&start) {
+        Placement::Fits
+    } else if unknown {
+        Placement::LayoutUnknown
+    } else {
+        Placement::No
+    }
+}
+
+/// Whether an item of `kind` at `[start, end)` lies inside an item of the
+/// truth at a place its type allows ([`placement`] is
+/// [`Placement::Fits`]).
+pub fn contained(truth: &Truth, start: u32, end: u32, kind: &str) -> bool {
+    placement(truth, start, end, kind) == Placement::Fits
+}
+
+/// Why the truth leaves a claim unjudged (task K3h): each reason is
+/// counted, capped and printed apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unjudged {
+    /// No truth record covers the claim's address (task K3e-R1).
+    NoRecord,
+    /// A truth record covers the address, but the type of the item holding
+    /// it has no field layout in the truth ([`Placement::LayoutUnknown`]).
+    LayoutUnknown,
+}
+
+impl Unjudged {
+    /// Every reason, in the report's order.
+    pub const ALL: [Unjudged; 2] = [Unjudged::NoRecord, Unjudged::LayoutUnknown];
+
+    /// The reason's short key, as the report and the scores spell it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Unjudged::NoRecord => "no-record",
+            Unjudged::LayoutUnknown => "layout-unknown",
+        }
+    }
+
+    /// The reason in words.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Unjudged::NoRecord => "no truth record covers it",
+            Unjudged::LayoutUnknown => "layout unknown",
+        }
+    }
 }
 
 /// How the truth judges one data claim (task K3e-R1).
@@ -2257,9 +2399,9 @@ pub enum Judgment {
     /// kind states its start, or the type of the item holding it puts no
     /// item of the claim's kind (or extent) there.
     Wrong,
-    /// No truth record covers the claim's address: the PDB says nothing
-    /// there, and the claim is neither right nor wrong.
-    Unjudged,
+    /// The truth neither confirms nor contradicts the claim, for the
+    /// reason given: the claim is neither right nor wrong.
+    Unjudged(Unjudged),
 }
 
 /// Whether some truth record covers `at`, and whether every record that
@@ -2324,7 +2466,7 @@ pub fn judge(
     }
     let (covered, kindless) = covers(truth, start);
     if !covered {
-        return Judgment::Unjudged;
+        return Judgment::Unjudged(Unjudged::NoRecord);
     }
     // A pointer is one word: the type at its place judges it, at an
     // aggregate's start as at its other elements (the first slot of an
@@ -2336,10 +2478,13 @@ pub fn judge(
     {
         return Judgment::Wrong;
     }
-    if kindless || contained(truth, start, end, kind) {
-        Judgment::Right
-    } else {
-        Judgment::Wrong
+    if kindless {
+        return Judgment::Right;
+    }
+    match placement(truth, start, end, kind) {
+        Placement::Fits => Judgment::Right,
+        Placement::LayoutUnknown => Judgment::Unjudged(Unjudged::LayoutUnknown),
+        Placement::No => Judgment::Wrong,
     }
 }
 

@@ -418,7 +418,7 @@ fn the_string_scope_keeps_the_referenced_literals_and_counts_the_rest_apart() {
 /// rule for a switch table that coverage made redundant is gone.
 #[test]
 fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
-    use eval::{DataAnswers, Reach, reach_metric, score_data, unjudged_metric};
+    use eval::{DataAnswers, Reach, Unjudged, reach_metric, score_data, unjudged_metric};
     let truth = Truth::parse(concat!(
         "binary\tt\tmachine=x64\tptr=8\n",
         "gdata\t00001000\t\tscope=local\tsection=.text\tsize=0\tkind=global\tclass=-\tcount=-\twidth=0\town=0\ttype=...\n",
@@ -481,14 +481,17 @@ fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
         Some((1, 0)),
         "only the container whose start the truth gives its child's kind"
     );
-    assert_eq!(row(&unjudged_metric("pointer-table")), Some((1, 0)));
+    assert_eq!(
+        row(&unjudged_metric("pointer-table", Unjudged::NoRecord)),
+        Some((1, 0))
+    );
     assert_eq!(
         row("data-pointer-table"),
         Some((1, 0)),
         "the typed global's start is judged"
     );
     assert_eq!(
-        row(&unjudged_metric("structure")),
+        row(&unjudged_metric("structure", Unjudged::NoRecord)),
         Some((2, 0)),
         "the debug payload and the claim no rule covers, where no record is"
     );
@@ -519,7 +522,7 @@ fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
 /// no bucket excuses an unmatched claim.
 #[test]
 fn the_data_map_is_scored_by_level_and_children_by_containment() {
-    use eval::{DataAnswers, score_data, unjudged_metric};
+    use eval::{DataAnswers, Unjudged, score_data, unjudged_metric};
     use std::collections::BTreeMap;
     let truth = Truth::parse(concat!(
         "binary\tt\tmachine=x64\tptr=8\n",
@@ -591,7 +594,10 @@ fn the_data_map_is_scored_by_level_and_children_by_containment() {
     assert_eq!(row("data-pointer", "proven"), Some((1, 2, 1)));
     assert_eq!(row("data-pointer-child", "proven"), Some((0, 3, 2)));
     assert_eq!(
-        row(&unjudged_metric("pointer-child"), "proven"),
+        row(
+            &unjudged_metric("pointer-child", Unjudged::NoRecord),
+            "proven"
+        ),
         Some((0, 1, 0))
     );
     assert_eq!(row("data-pointer-recall", "proven"), Some((1, 0, 1)));
@@ -614,7 +620,7 @@ fn the_data_map_is_scored_by_level_and_children_by_containment() {
 /// nothing is right, and recall still counts only the truth's items found.
 #[test]
 fn a_claim_is_wrong_only_where_the_truth_covers_and_contradicts_it() {
-    use eval::{DataAnswers, Judgment, judge, score_data, unjudged_metric};
+    use eval::{DataAnswers, Judgment, Unjudged, judge, score_data, unjudged_metric};
     let truth = Truth::parse(concat!(
         "binary\tt\tmachine=x64\tptr=8\n",
         "gdata\t00002000\tg_fns\tscope=global\tsection=.rdata\tsize=24\tkind=pointer-table\tclass=-\tcount=3\twidth=8\town=1\ttype=void ()* const[3]\n",
@@ -644,8 +650,14 @@ fn a_claim_is_wrong_only_where_the_truth_covers_and_contradicts_it() {
     assert_eq!(j("pointer", 0x2400, 0x2408), Judgment::Right);
     // The byte after the literal, and the second byte of the public: no
     // record covers them.
-    assert_eq!(j("pointer", 0x2308, 0x2310), Judgment::Unjudged);
-    assert_eq!(j("pointer", 0x2401, 0x2409), Judgment::Unjudged);
+    assert_eq!(
+        j("pointer", 0x2308, 0x2310),
+        Judgment::Unjudged(Unjudged::NoRecord)
+    );
+    assert_eq!(
+        j("pointer", 0x2401, 0x2409),
+        Judgment::Unjudged(Unjudged::NoRecord)
+    );
 
     let mut answers = DataAnswers::default();
     for (start, end) in [
@@ -673,7 +685,11 @@ fn a_claim_is_wrong_only_where_the_truth_covers_and_contradicts_it() {
         (0, 4, 3, 0)
     );
     assert_eq!(
-        scores[&(unjudged_metric("pointer"), "proven".to_string())].claims,
+        scores[&(
+            unjudged_metric("pointer", Unjudged::NoRecord),
+            "proven".to_string()
+        )]
+            .claims,
         1
     );
 }
@@ -685,32 +701,111 @@ fn a_claim_is_wrong_only_where_the_truth_covers_and_contradicts_it() {
 /// is red and named.
 #[test]
 fn the_unjudged_claims_are_held_to_their_caps() {
-    use eval::{DATA_TIERS, UNJUDGED_CAPS, unjudged_over_caps, unjudged_rows};
+    use eval::{DATA_TIERS, UNJUDGED_CAPS, Unjudged, unjudged_over_caps, unjudged_rows};
     use std::collections::{BTreeMap, BTreeSet};
     let rows = unjudged_rows();
     let mut seen = BTreeSet::new();
-    for (kind, tier, _) in UNJUDGED_CAPS {
+    for (kind, tier, why, _) in UNJUDGED_CAPS {
         assert!(
             rows.iter().any(|r| r == kind) && DATA_TIERS.contains(tier),
             "UNJUDGED_CAPS names no row: {kind} {tier}"
         );
-        assert!(seen.insert((kind, tier)), "{kind} {tier} is capped twice");
+        assert!(
+            seen.insert((kind, tier, why)),
+            "{kind} {tier} {why:?} is capped twice"
+        );
     }
-    let mut totals: BTreeMap<(String, String), usize> = UNJUDGED_CAPS
+    let mut totals: BTreeMap<(String, String, Unjudged), usize> = UNJUDGED_CAPS
         .iter()
-        .map(|(k, t, cap)| (((*k).to_string(), (*t).to_string()), *cap))
+        .map(|(k, t, w, cap)| (((*k).to_string(), (*t).to_string(), *w), *cap))
         .collect();
     assert!(unjudged_over_caps(&totals).is_empty());
+    // Task K3h: every reason has a capped row, and one more claim in each
+    // is red and named with its reason.
+    for why in Unjudged::ALL {
+        let key = totals
+            .keys()
+            .find(|(_, _, w)| *w == why)
+            .unwrap_or_else(|| panic!("no cap for {why:?}"))
+            .clone();
+        let mut over = totals.clone();
+        *over.get_mut(&key).expect("the key") += 1;
+        let red = unjudged_over_caps(&over);
+        assert_eq!(red.len(), 1, "{red:?}");
+        assert!(
+            red[0].contains(&key.0) && red[0].contains(&key.1) && red[0].contains(why.reason()),
+            "{red:?}"
+        );
+    }
     let (key, _) = totals.iter().next().expect("a cap");
     let key = key.clone();
     *totals.get_mut(&key).expect("the key") += 1;
-    let red = unjudged_over_caps(&totals);
-    assert_eq!(red.len(), 1, "{red:?}");
-    assert!(
-        red[0].contains(&key.0) && red[0].contains(&key.1),
-        "{red:?}"
-    );
+    assert_eq!(unjudged_over_caps(&totals).len(), 1);
     let mut uncapped = BTreeMap::new();
-    uncapped.insert(("rtti".to_string(), "proven".to_string()), 1);
+    uncapped.insert(
+        ("rtti".to_string(), "proven".to_string(), Unjudged::NoRecord),
+        1,
+    );
     assert_eq!(unjudged_over_caps(&uncapped).len(), 1);
+}
+
+/// Task K3h: a claim inside a truth item whose type the truth gives no
+/// field layout is unjudged for that reason, not right by
+/// non-contradiction: a pointer inside a class array whose class has no
+/// `class` record, and past the part of a class with a virtual base that
+/// the truth lays out. Inside a class the truth lays out, the field still
+/// judges it.
+#[test]
+fn a_claim_where_the_layout_is_unknown_is_unjudged_for_that_reason() {
+    use eval::{DataAnswers, Judgment, Unjudged, judge, score_data, unjudged_metric};
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x64\tptr=8\n",
+        "class\tFoo@@\tname=Foo\tsize=16\n",
+        "field\tFoo@@\tp\toffset=0\twidth=8\ttype=int*\n",
+        "field\tFoo@@\tn\toffset=8\twidth=8\ttype=__int64\n",
+        "class\tV@@\tname=V\tsize=16\n",
+        "base\tV@@\tB@@\tvirtual=1\tvbptr=0\tvbindex=1\n",
+        "gdata\t00002000\tg_crt\tscope=local\tsection=.rdata\tsize=48\tkind=global-class-array\tclass=Opaque@@\tcount=3\twidth=-\town=0\ttype=Opaque[3]\n",
+        "gdata\t00003000\tg_foo\tscope=global\tsection=.data\tsize=16\tkind=global-class\tclass=Foo@@\tcount=-\twidth=-\town=1\ttype=Foo\n",
+        "gdata\t00004000\tg_v\tscope=global\tsection=.data\tsize=16\tkind=global-class\tclass=V@@\tcount=-\twidth=-\town=1\ttype=V\n",
+    ))
+    .expect("the truth parses");
+    let items = truth.data.items(&truth.vtables);
+    let j = |start: u32| judge(&truth, &items, "pointer", start, start + 8);
+    let unknown = Judgment::Unjudged(Unjudged::LayoutUnknown);
+    assert_eq!(j(0x2008), unknown, "inside a class array with no layout");
+    assert_eq!(j(0x4008), unknown, "past the part of V the truth lays out");
+    assert_eq!(
+        j(0x4000),
+        Judgment::Right,
+        "V's vbptr, which its base record places"
+    );
+    assert_eq!(j(0x3000), Judgment::Right, "the pointer field");
+    assert_eq!(j(0x3008), Judgment::Wrong, "the integer field");
+    assert_eq!(j(0x5000), Judgment::Unjudged(Unjudged::NoRecord));
+
+    let mut answers = DataAnswers::default();
+    for start in [0x2008u32, 0x2010, 0x3000, 0x3008, 0x5000] {
+        answers.children.insert((
+            "proven".to_string(),
+            "pointer".to_string(),
+            start,
+            start + 8,
+        ));
+    }
+    let scores = score_data(&truth, &answers);
+    let row = |metric: &str| {
+        scores
+            .get(&(metric.to_string(), "proven".to_string()))
+            .map(|c| (c.claims, c.matched))
+    };
+    assert_eq!(row("data-pointer-child"), Some((2, 1)));
+    assert_eq!(
+        row(&unjudged_metric("pointer-child", Unjudged::LayoutUnknown)),
+        Some((2, 0))
+    );
+    assert_eq!(
+        row(&unjudged_metric("pointer-child", Unjudged::NoRecord)),
+        Some((1, 0))
+    );
 }
