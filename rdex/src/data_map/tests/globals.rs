@@ -54,8 +54,8 @@ impl Asm {
     /// The function's bytes at `rva` (in `.text`, from 0x1000).
     fn at(&mut self, rva: u32, bytes: &[u8]) {
         let at = (rva - 0x1000) as usize;
-        if self.code.len() < at + bytes.len() {
-            self.code.resize(at + bytes.len(), 0xCC);
+        while self.code.len() < at + bytes.len() {
+            self.code.push(0xCC);
         }
         self.code[at..at + bytes.len()].copy_from_slice(bytes);
         self.functions.push((rva, rva + bytes.len().max(1) as u32));

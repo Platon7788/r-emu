@@ -559,9 +559,12 @@ pub(crate) fn scan_function(
     let start = module.base + u64::from(section.rva);
     let offset = (entry - start) as usize;
     let available = section.bytes.len() - offset;
+    // The window: the caller's `end`, the bytes the section holds, and never
+    // more than one function's ceiling, whatever `end` says.
     let len = usize::try_from(end.saturating_sub(entry))
         .unwrap_or(usize::MAX)
-        .min(available);
+        .min(available)
+        .min(crate::limits::MAX_INITIALIZER_BYTES as usize);
     let mut bytes = vec![0u8; len];
     if !section.bytes.read(offset, &mut bytes) {
         return (facts, FunctionEnd::NotCode, 0);
