@@ -228,7 +228,10 @@ pub(crate) fn find(
                         function_guessed: s.function_guessed,
                         this_offset: match s.base {
                             StoreBase::This(k) => Some(k),
-                            StoreBase::Other(_) => None,
+                            StoreBase::Other(_)
+                            | StoreBase::Image(_)
+                            | StoreBase::ThisIndexed(_)
+                            | StoreBase::ImageIndexed(_) => None,
                         },
                     })
                     .collect()

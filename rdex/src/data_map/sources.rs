@@ -44,6 +44,8 @@ pub(super) struct Gathered {
     pub(super) partial: Vec<PartialReason>,
     /// The access groups of the data sections (task K3f).
     pub(super) groups: Vec<super::references::AccessGroup>,
+    /// The static `atexit` registrations (task K3e).
+    pub(super) atexit: Vec<super::AtexitRegistration>,
 }
 
 /// A `PE0244`: `source` refused, and the map is built from the rest.
@@ -395,8 +397,8 @@ pub(super) fn gather(
     )?;
     diagnostics.entries.extend(crt.diagnostics);
     // Added after the last source refusal below, which borrows `partial`.
-    let crt_partial = crt.partial;
-    let crt_tables = crt.tables;
+    let mut crt_partial = crt.partial;
+    let mut crt_tables = crt.tables;
     for table in &crt_tables.found {
         if table.kind != CrtTableKind::TlsCallbacks {
             continue;
@@ -467,6 +469,62 @@ pub(super) fn gather(
         ));
     }
 
+    // --- The classes of the globals the initializers construct, and their
+    // static `atexit` registrations (task K3e).
+    let globals = super::globals::find(
+        &super::globals::Inputs {
+            parsed,
+            functions,
+            types,
+            caller_types,
+            tables: &crt_tables,
+            imports: parsed.imports_with_notes().ok().map(|(imports, _)| imports),
+            words: &words,
+            relocated: &highlow_sites,
+            certificates: options.runs_emulation_certificates(),
+        },
+        ceilings.globals,
+        checkpoint,
+    )?;
+    diagnostics.entries.extend(globals.diagnostics);
+    crt_partial.extend(globals.partial);
+    for table in &mut crt_tables.found {
+        for entry in &mut table.entries {
+            let Some(target) = entry.target else { continue };
+            if let Some(constructs) = globals.constructs.get(&target) {
+                entry.constructs.clone_from(constructs);
+            }
+            if let Some(registers) = globals.registers.get(&target) {
+                entry.registers.clone_from(registers);
+            }
+        }
+    }
+    crt_tables.wrappers.extend(globals.wrappers);
+    let atexit = globals.atexit;
+    // A candidate class global (a relocated vptr word alone) that another
+    // claim holds is that claim's word (a type descriptor's `type_info`
+    // vptr), not an object: it is dropped. The others are claimed as found.
+    let mut spans: Vec<(u32, u32)> = sink.claims.iter().map(|c| (c.start, c.end)).collect();
+    spans.sort_unstable();
+    let mut reach = Vec::new();
+    let mut furthest = 0u32;
+    for (_, end) in &spans {
+        furthest = furthest.max(*end);
+        reach.push(furthest);
+    }
+    let held = |start: u32, end: u32| {
+        let after = spans.partition_point(|s| s.0 <= start);
+        after
+            .checked_sub(1)
+            .and_then(|i| reach.get(i))
+            .is_some_and(|furthest| *furthest >= end)
+    };
+    for c in globals.claims {
+        if c.tier == Tier::Candidate && held(c.start, c.end) {
+            continue;
+        }
+        sink.push(c)?;
+    }
     partial.extend(crt_partial);
 
     // --- The code's access widths and the referenced strings (task K3f).
@@ -517,6 +575,7 @@ pub(super) fn gather(
         diagnostics,
         partial,
         groups: found.groups,
+        atexit,
     })
 }
 

@@ -623,6 +623,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "a section's words, whose bytes are held",
     ),
     (
+        "rtti/code_scan.rs",
+        "len",
+        1,
+        "one function's window for scan_function (task K3e): at most the bytes the code section holds past the entry and MAX_INITIALIZER_BYTES (4096), whatever end the caller passes",
+    ),
+    (
         "rtti/scan.rs",
         "order.len()",
         1,

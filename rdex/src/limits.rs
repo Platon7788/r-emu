@@ -1859,6 +1859,75 @@ pub const MAX_DATA_STRING_BYTES: usize = 4096;
 /// Enforced by `data_map/references.rs`.
 pub const MAX_DATA_STRING_SCAN_BYTES: u64 = 64 << 20;
 
+/// The most distinct dynamic initializers the data map reads for the class
+/// of a global in one image (task K3e, design D3): 16 Ki. They are the
+/// targets of the `__xc` and `__xi` tables found at `Inferred` or better: a
+/// real image has one per dynamically initialized global, tens to a few
+/// thousand (the witness's static CRT has under forty). Past it the
+/// remaining initializers are not read, a `PE0259` names the count met,
+/// and the map is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_DATA_INITIALIZERS: usize = 1 << 14;
+
+/// The most bytes of one function the data map decodes for the class of a
+/// global (task K3e): 4096, an initializer, the constructor it calls, the
+/// `atexit` destructor it registers, or the destructor that one calls. The
+/// witness's longest is under 0x100 bytes (the `/Od` virtual-base
+/// constructor). A function longer than that is decoded only that far,
+/// and what it would have said is open (`PE0251`).
+///
+/// Enforced by `data_map/globals.rs` (through `rtti/code_scan.rs`).
+pub const MAX_INITIALIZER_BYTES: u32 = 4096;
+
+/// The most instructions the data map decodes for the classes of the
+/// globals of one image, over every initializer, constructor and
+/// destructor it reads (task K3e, the K3 design's `MAX_INITIALIZER_FLOW_STEPS`):
+/// 1 Mi, each instruction one step charged as it is decoded. A function's
+/// summary is decoded once and kept, so many initializers calling one
+/// constructor cost it once; a hostile table of distinct initializers costs
+/// at most this. Past it no further function is read, a `PE0259` names the
+/// steps spent, and the map is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_INITIALIZER_FLOW_STEPS: u64 = 1 << 20;
+
+/// The most units of work the data map spends on the classes of the globals
+/// of one image past decoding their code (task K3e, its security review):
+/// 16 Mi. A unit is a store compared with a global (each `atexit`
+/// destructor's stores against each global its initializer constructs), a
+/// proof merged or recorded when several initializers construct one global,
+/// a store, write or array call an initializer's S1 reads, or a relocated
+/// word read for a vptr. The decode itself is
+/// [`MAX_INITIALIZER_FLOW_STEPS`]'s; this bounds the products of what it
+/// found, which a hostile image can make quadratic (many class arrays in one
+/// initializer times many destructor stores). The witness spends under
+/// 10 Ki. Past it nothing further is compared or merged, the globals left
+/// undecided are not claimed, a `PE0259` names the units spent, and the map
+/// is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_DATA_GLOBALS_WORK: u64 = 1 << 24;
+
+/// The most bytes a class-typed global's lower bound grows by the writes
+/// its initializer and its constructor make into it (task K3e): 64 KiB.
+/// The item's end is the end of the run of written bytes from its start,
+/// gaps of at most a pointer allowed; the witness's largest object is 40
+/// bytes. A run longer than this is cut there, and the item says `AtLeast`.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_GLOBAL_EXTENT_BYTES: u32 = 1 << 16;
+
+/// The most local functions the data map certifies by emulation as the
+/// vector constructor iterator in one image (task K3e): 8. MSVC links one
+/// or two (`eh vector constructor iterator`, `__ehvec_ctor`); each run is
+/// bounded by [`MAX_CERTIFICATE_STEPS`] and [`MAX_CERTIFICATE_PAGES`].
+/// Candidates past it are not run, a `PE0259` names the count met, and the
+/// map is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_VECTOR_ITERATOR_CERTIFICATES: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

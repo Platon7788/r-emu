@@ -297,6 +297,116 @@ fn relocated_words_are_absorbed_by_what_holds_them_and_are_pointers_elsewhere() 
     assert!(diagnostics.is_empty());
 }
 
+/// Task K3e, the controller's nesting ruling: a relocated word inside a
+/// class global, a class array, a CRT table or a pointer table is that
+/// item's child pointer, never an item of its own beside it; so is an
+/// accessed field. A word nothing claims stays a top-level pointer.
+#[test]
+fn words_and_fields_inside_a_class_global_a_table_or_an_array_are_its_children() {
+    let class = || ClassRef {
+        name: "Foo".to_string(),
+        id: None,
+        key: None,
+    };
+    let global = ItemKind::Global {
+        ty: GlobalType::Class {
+            class: class(),
+            exactness: ClassExactness::Exact,
+        },
+    };
+    let array = ItemKind::Global {
+        ty: GlobalType::ClassArray {
+            class: class(),
+            count: 2,
+            stride: 0x10,
+        },
+    };
+    let claims = vec![
+        c(0x100, 0x110, global, Tier::Inferred),
+        c(0x200, 0x220, array, Tier::Inferred),
+        c(
+            0x300,
+            0x318,
+            ItemKind::CrtTable(CrtTableKind::CxxInit),
+            Tier::Proven,
+        ),
+        c(0x400, 0x410, fn_slice(2), Tier::Inferred),
+    ];
+    let word = |start| Word {
+        start,
+        width: 8,
+        target: PointerTarget::Data(0x2000),
+    };
+    let words = [0x100, 0x200, 0x210, 0x308, 0x400, 0x408, 0x500]
+        .into_iter()
+        .map(word)
+        .collect();
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(&Ceilings::default(), 0);
+    arbiter.place_all(claims, &checkpoint).expect("no probe");
+    arbiter.absorb_words(words, &checkpoint).expect("no probe");
+    let field = |start: u32, bytes: u8| super::references::Offset {
+        rva: start,
+        tally: {
+            let mut tally = crate::rtti::code_scan::AccessTally::default();
+            tally.add(bytes);
+            tally
+        },
+        site: 0x1000,
+    };
+    // A field of the global, the vptr word read, and a run outside.
+    let groups = vec![
+        super::references::AccessGroup {
+            start: 0x100,
+            end: 0x108,
+            offsets: vec![field(0x100, 8)],
+        },
+        super::references::AccessGroup {
+            start: 0x108,
+            end: 0x10C,
+            offsets: vec![field(0x108, 4)],
+        },
+    ];
+    let layout = Layout {
+        sections: Vec::new(),
+        origin: ValueOrigin::File,
+    };
+    let (items, _) = arbiter
+        .finish(&layout, &groups, &checkpoint)
+        .expect("no probe");
+    assert_eq!(
+        spans(&items),
+        vec![
+            (0x100, 0x110, "global"),
+            (0x200, 0x220, "global"),
+            (0x300, 0x318, "crt-table"),
+            (0x400, 0x410, "pointer-table"),
+            (0x500, 0x508, "pointer"),
+        ]
+    );
+    assert_eq!(
+        spans(&items[0].children),
+        vec![(0x100, 0x108, "pointer"), (0x108, 0x10C, "unknown")]
+    );
+    // The vptr word read by the code is one child: the pointer, with the
+    // access width's proof.
+    let rules: Vec<&str> = items[0].children[0]
+        .proofs
+        .iter()
+        .map(ProofStep::rule_id)
+        .collect();
+    assert_eq!(rules, vec!["data.relocation", "data.access-width"]);
+    assert_eq!(
+        spans(&items[1].children),
+        vec![(0x200, 0x208, "pointer"), (0x210, 0x218, "pointer")]
+    );
+    assert_eq!(spans(&items[2].children), vec![(0x308, 0x310, "pointer")]);
+    assert_eq!(
+        spans(&items[3].children),
+        vec![(0x400, 0x408, "pointer"), (0x408, 0x410, "pointer")]
+    );
+}
+
 #[test]
 fn pe0259_the_item_ceiling_stops_the_map_and_names_the_count() {
     let claims = (0..5)
@@ -1241,3 +1351,6 @@ mod crt;
 
 // Task K3d: the emulation certificates.
 mod certificate;
+
+// Task K3e: the classes of the globals and the static atexit registrations.
+mod globals;

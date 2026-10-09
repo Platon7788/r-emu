@@ -23,10 +23,14 @@
 //!   one item of [`ItemKind::Unknown`] covers both, both are its contested
 //!   claims, and a `PE0257` names them.
 //!
-//! A relocated word is a pointer by the loader's own record; one that lies
-//! inside another item is that item's (a vtable's slot, a table's entry) and
-//! is not an item of its own. Bytes of a data section no claim covers are
-//! [`ItemKind::Unknown`] with their [`Width`]: a fact, not a guess.
+//! A relocated word is a pointer by the loader's own record. One that lies
+//! inside a class global, a class array, a CRT table or a pointer table is
+//! that item's **child** pointer, and so is a field the code accesses inside
+//! one (task K3e, the controller's nesting ruling); one inside any other
+//! item is that item's (a vtable's slot) and is not an item of its own; one
+//! nothing claims is a top-level pointer. Bytes of a data section no claim
+//! covers are [`ItemKind::Unknown`] with their [`Width`]: a fact, not a
+//! guess.
 //!
 //! # Sources (task K3b: artifacts only)
 //!
@@ -62,10 +66,20 @@
 //! whose run reached a budget also leaves the map partial.
 //! [`DataMapOptions::emulation_certificates`]`(false)` turns all of it off.
 //!
-//! **Not yet:** the class of a global from its
-//! initializer (K3e), and a dump's values (K3g). The doors' signatures are
-//! final; the dump and memory doors build the artifact map of the image they
-//! read.
+//! # Sources (task K3e: the initializers)
+//!
+//! Each initializer of the `__xc` and `__xi` tables names the class of the
+//! global it constructs by its final vptr store, directly or through the
+//! constructor it calls one hop deep (design D3's S1); the `atexit`
+//! destructor it registers corroborates it (S4); a certified vector
+//! constructor iterator makes a class array. Every such class is
+//! `Inferred`; a relocated vptr word no initializer accounts for names one
+//! at `Candidate` only. The initializers' static `atexit` registrations are
+//! [`DataMap::atexit`]. The rules, the codes (`PE0251`, `PE0252`, `PE0253`)
+//! and the ceilings are in `data_map/globals.rs`.
+//!
+//! **Not yet:** a dump's values (K3g). The doors' signatures are final; the
+//! dump and memory doors build the artifact map of the image they read.
 //!
 //! # Names
 //!
@@ -113,6 +127,7 @@ pub use crate::limits::{
 mod arbiter;
 mod certificate;
 mod crt;
+mod globals;
 mod references;
 mod sources;
 #[cfg(test)]
@@ -250,7 +265,7 @@ pub(crate) fn build(
         base: image.base(),
         items,
         crt_tables: gathered.crt_tables,
-        atexit: Vec::new(),
+        atexit: std::mem::take(&mut gathered.atexit),
         diagnostics: gathered.diagnostics,
         status,
     })
@@ -271,6 +286,8 @@ pub(crate) struct Ceilings {
     pub(crate) references: usize,
     pub(crate) string_bytes: usize,
     pub(crate) string_scan: u64,
+    /// The initializer search's (task K3e).
+    pub(crate) globals: globals::Limits,
 }
 
 impl Default for Ceilings {
@@ -292,6 +309,7 @@ impl Default for Ceilings {
             references: MAX_DATA_REFERENCED_ADDRESSES,
             string_bytes: MAX_DATA_STRING_BYTES,
             string_scan: MAX_DATA_STRING_SCAN_BYTES,
+            globals: globals::Limits::default(),
         }
     }
 }
@@ -484,8 +502,8 @@ impl DataMap {
         &self.crt_tables
     }
 
-    /// The `atexit` registrations (task K3e and, in a dump, K3g; empty in
-    /// task K3b).
+    /// The `atexit` registrations: the static ones the initializers make
+    /// (task K3e) and, in a dump, the onexit table's (task K3g).
     #[must_use]
     pub fn atexit(&self) -> &[AtexitRegistration] {
         &self.atexit
@@ -1064,6 +1082,12 @@ pub enum CrtWrapperRole {
     /// `atexit`-family import (`_crt_atexit`, `_register_onexit_function`,
     /// …). Which table it registers in is task K3e's and K3g's.
     Atexit,
+    /// The vector constructor iterator (`eh vector constructor iterator'`,
+    /// `__ehvec_ctor`): handed an array, an element size and count and a
+    /// constructor, it calls the constructor once per element, in order,
+    /// with `this` the element (task K3e: the initializer of a class array
+    /// calls it).
+    VectorConstructorIterator,
 }
 
 /// One CRT table.

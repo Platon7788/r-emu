@@ -50,6 +50,12 @@
 //!   (`_crt_atexit`, `_register_onexit_function`, `_onexit`, `__dllonexit`,
 //!   `atexit`) with that sentinel in the import's function argument, never
 //!   having called it.
+//! * **The vector constructor iterator** ([`certify_vector_constructor`],
+//!   task K3e): run as `(array, 0x18, 3, S0, T0)` — the array a page it may
+//!   not write, the constructor a sentinel, the destructor a tripwire — it
+//!   must call `S0` three times with `this` = `array`, `array + 0x18`,
+//!   `array + 0x30`, in that order, and return with the stack balanced
+//!   (`__stdcall` on x86).
 
 use std::collections::HashMap;
 
@@ -117,6 +123,9 @@ pub(super) enum Role {
     DynTlsInit,
     /// It hands its argument to a CRT `atexit`-family import.
     Atexit,
+    /// `eh vector constructor iterator'(array, size, count, ctor, dtor):
+    /// it calls `ctor` once per element with `this` the element (task K3e).
+    VectorConstructor,
 }
 
 impl Role {
@@ -127,6 +136,7 @@ impl Role {
             Role::InittermE => "_initterm_e",
             Role::DynTlsInit => "__dyn_tls_init",
             Role::Atexit => "atexit",
+            Role::VectorConstructor => "`eh vector constructor iterator'",
         }
     }
 }
@@ -225,6 +235,8 @@ struct Run {
     balanced: bool,
     /// The first two arguments when an import stub was reached.
     import_args: [u64; 2],
+    /// `this` (`rcx`, x86 `ecx`) at each sentinel call, in order.
+    this_args: Vec<u64>,
 }
 
 /// One run's inputs.
@@ -557,6 +569,15 @@ impl<'a> Sandbox<'a> {
                 .memory
                 .write_code(sp, &self.ret.to_le_bytes())
                 .map_err(|e| fail("stack", e))?;
+            // A fifth argument and on: above the 32-byte home area.
+            for (i, value) in spec.args.iter().enumerate().skip(4) {
+                let offset = mul(i as u64, 8, "stack argument's offset")?;
+                let at = add(top, offset, "stack argument's address")?;
+                engine
+                    .memory
+                    .write_code(at, &value.to_le_bytes())
+                    .map_err(|e| fail("stack", e))?;
+            }
             engine.reg_write(Register::RSP, sp);
             expected_sp = top;
         } else {
@@ -592,6 +613,7 @@ impl<'a> Sandbox<'a> {
             calls: Vec::new(),
             ending: None,
             import_args: [0; 2],
+            this_args: Vec::new(),
         };
         let result = engine.emu_start_with_hooks(
             spec.entry,
@@ -614,6 +636,7 @@ impl<'a> Sandbox<'a> {
             rax: engine.reg_read(Register::RAX),
             balanced: sp == expected_sp,
             import_args: hooks.import_args,
+            this_args: hooks.this_args,
         })
     }
 }
@@ -628,6 +651,7 @@ struct Hooks<'s, 'a, 'c, 'p> {
     calls: Vec<usize>,
     ending: Option<Ending>,
     import_args: [u64; 2],
+    this_args: Vec<u64>,
 }
 
 impl Hooks<'_, '_, '_, '_> {
@@ -779,6 +803,12 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
                 return Ok(HookAction::Stop);
             }
             self.calls.push(index);
+            let this = engine.reg_read(Register::RCX);
+            self.this_args.push(if self.sandbox.is_64() {
+                this
+            } else {
+                this & 0xFFFF_FFFF
+            });
         }
         Ok(HookAction::Continue)
     }
@@ -1130,7 +1160,7 @@ pub(super) fn imports_atexit(sandbox: &Sandbox<'_>) -> bool {
 
 /// The function argument's position, when `name` (`library!function`) is a
 /// CRT `atexit`-family import.
-fn atexit_import(name: &str) -> Option<usize> {
+pub(super) fn atexit_import(name: &str) -> Option<usize> {
     let (library, function) = name.split_once('!')?;
     if !super::crt::is_crt_library(library) {
         return None;
@@ -1191,4 +1221,69 @@ pub(super) fn certify_atexit(
             "it reached the import `{name}`, which is no CRT atexit-family function"
         ))),
     }
+}
+
+/// The element size the vector constructor certificate hands the iterator.
+const VECTOR_SIZE: u64 = 0x18;
+/// The element count it hands it.
+const VECTOR_COUNT: u64 = 3;
+
+/// Certify the function at `entry` as the vector constructor iterator
+/// (`eh vector constructor iterator'(array, size, count, ctor, dtor)`, task
+/// K3e): handed an array it may not write, an element size and count, a
+/// sentinel constructor and a tripwire destructor, it must call the
+/// constructor once per element, in order, with `this` the element, and
+/// return with the stack balanced (`__stdcall` on x86).
+pub(super) fn certify_vector_constructor(
+    sandbox: &Sandbox<'_>,
+    entry: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Verdict, Cancelled> {
+    let array = sandbox.table;
+    let (ctor, dtor) = match (sandbox.sentinel(0), sandbox.tripwire(0)) {
+        (Ok(ctor), Ok(dtor)) => (ctor, dtor),
+        (Err(arith), _) | (_, Err(arith)) => return Ok(arith.into()),
+    };
+    let want: Result<Vec<u64>, Arith> = (0..VECTOR_COUNT)
+        .map(|i| {
+            add(
+                array,
+                mul(i, VECTOR_SIZE, "element's offset")?,
+                "element's address",
+            )
+        })
+        .collect();
+    let want = match want {
+        Ok(want) => want,
+        Err(arith) => return Ok(arith.into()),
+    };
+    let spec = Spec {
+        entry,
+        args: &[array, VECTOR_SIZE, VECTOR_COUNT, ctor, dtor],
+        callee_pops: true,
+        table: &[],
+        overrides: &[],
+        returns: &[],
+    };
+    let run = match sandbox.run(&spec, checkpoint) {
+        Ok(run) => run,
+        Err(verdict) => return Ok(verdict),
+    };
+    if run.ending == Ending::Cancelled {
+        return Err(Cancelled);
+    }
+    if let Some(verdict) = ended_wrong(sandbox, &run, false) {
+        return Ok(verdict);
+    }
+    if run.calls != [0, 0, 0] || run.this_args != want {
+        return Ok(Verdict::Refused(format!(
+            "handed an array of {VECTOR_COUNT} elements of {VECTOR_SIZE:#x} bytes at {array:#x} and a sentinel constructor, it called {} with this = {:x?}, not the constructor once per element in order",
+            calls_text(&run.calls),
+            run.this_args
+        )));
+    }
+    Ok(Verdict::Certified {
+        role: Role::VectorConstructor,
+        steps: run.steps,
+    })
 }

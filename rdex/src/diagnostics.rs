@@ -219,6 +219,9 @@
 //! | `PE0248` | `crt-table-bounds-disagree` | Degraded | the POGO groups, the consumer call's constant arguments and the bracket bytes (null sentinels at both ends) disagree on a CRT table's bounds: every source's bounds are listed, and a table whose bounds two sources give differently is refused, never picked (task K3c) |
 //! | `PE0249` | `crt-entry-not-function` | Degraded | a non-null slot of a found CRT table is not a function entry by evidence (the function map, a run of function entries the pointer-table scan found, or, for a table two sources agree on, a target in an executable section, which the CRT calls): the entry is kept, unconstructed (task K3c) |
 //! | `PE0250` | `crt-wrapper-uncertified` | Degraded / Note | a candidate CRT function — a local function called with a table's two constant bounds (`_initterm`, `_initterm_e`), a TLS callback (`__dyn_tls_init`), a function an initializer hands a function to (`atexit`) — was run in the emulation sandbox and is not certified: the message says what it did instead (the sentinels it called, the import it reached, the memory it touched outside the sandbox), or which budget it reached and the count, and a budget reached leaves the map partial; as a `Note`, an `atexit` candidate that is simply not one (task K3d) |
+//! | `PE0251` | `initializer-class-open` | Degraded | a dynamic initializer constructs a global whose class the data map does not claim: no final vptr store was found, because a call with `this` in the global goes to a constructor that hands `this` on after its last store (a chain deeper than one hop), reaches no summary (an indirect call, a flow cut short or open), the vtable stored names no class or no subobject offset, the stores place objects at more than one start that are no array, the vector constructor iterator is not certified, or an address does not fit; the message names the initializer, the global and the reason (task K3e) |
+//! | `PE0252` | `initializer-class-contested` | Degraded | the static sources of a global's class disagree: two final vptr stores at one start name different classes, the `atexit` destructor stores a vtable of a class that is neither the constructed class nor a base of it, the relocated vptr word names an unrelated class, or two initializers construct one global as different classes; no class is claimed and both are listed (task K3e; task K3g adds the dump's census class) |
+//! | `PE0253` | `atexit-target-not-function` | Degraded | an initializer hands a CRT `atexit`-family function (an import, or the local wrapper an emulation certificate identified) an argument that is not a function entry by the function map's evidence: no registration is recorded (task K3e) |
 //! | `PE0256` | `tls-callbacks-disagree` | Degraded | the TLS directory's callback array and the `.CRT$XLA`/`.CRT$XLZ` groups or their null brackets disagree: the `__xl` table is not found, and the directory's own array stays the TLS callbacks (task K3c) |
 //! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
 //! | `PE0258` | `string-unterminated` | Degraded | a run of valid characters at an address the code or a relocation references does not end within [`MAX_DATA_STRING_BYTES`](crate::limits::MAX_DATA_STRING_BYTES) or before its section's bytes end: it is not a string of the data map, and the message names where it was read and how far (task K3f) |
@@ -1039,6 +1042,15 @@ pub const CRT_ENTRY_NOT_FUNCTION: &str = "PE0249";
 /// did not do what the CRT function does, it touched memory outside the
 /// sandbox, or it ran out of budget.
 pub const CRT_WRAPPER_UNCERTIFIED: &str = "PE0250";
+/// `PE0251`. A dynamic initializer's global is constructed and its class is
+/// not claimed: no final vptr store was found (task K3e).
+pub const INITIALIZER_CLASS_OPEN: &str = "PE0251";
+/// `PE0252`. The static sources of a global's class disagree: no class is
+/// claimed (task K3e).
+pub const INITIALIZER_CLASS_CONTESTED: &str = "PE0252";
+/// `PE0253`. An `atexit` registration's argument is not a function entry
+/// (task K3e).
+pub const ATEXIT_TARGET_NOT_FUNCTION: &str = "PE0253";
 /// `PE0256`. The TLS directory's callback array and the `__xl` groups or
 /// their brackets disagree.
 pub const TLS_CALLBACKS_DISAGREE: &str = "PE0256";
@@ -1980,6 +1992,21 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Degraded, Severity::Note],
     },
     CodeEntry {
+        code: INITIALIZER_CLASS_OPEN,
+        name: "initializer-class-open",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: INITIALIZER_CLASS_CONTESTED,
+        name: "initializer-class-contested",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: ATEXIT_TARGET_NOT_FUNCTION,
+        name: "atexit-target-not-function",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
         code: TLS_CALLBACKS_DISAGREE,
         name: "tls-callbacks-disagree",
         severities: &[Severity::Degraded],
@@ -2139,13 +2166,14 @@ mod tests {
         }
         assert_eq!(known_code("PE0258"), Some("PE0258"), "K3f issued PE0258");
         assert_eq!(known_code("PE0250"), Some("PE0250"), "K3d issued PE0250");
-        for later in [
-            "PE0251", "PE0252", "PE0253", "PE0254", "PE0255", "PE0261", "PE0262",
-        ] {
+        for issued in ["PE0251", "PE0252", "PE0253"] {
+            assert_eq!(known_code(issued), Some(issued), "K3e issued {issued}");
+        }
+        for later in ["PE0254", "PE0255", "PE0261", "PE0262"] {
             assert_eq!(
                 known_code(later),
                 None,
-                "{later} is K3e or K3g's (or a fix round's), not issued by K3b, K3c, K3d or K3f"
+                "{later} is K3g's (or a fix round's), not issued by K3b..K3f"
             );
         }
         assert_eq!(

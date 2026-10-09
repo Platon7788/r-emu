@@ -41,6 +41,55 @@ pub(crate) enum StoreBase {
     /// Any other register (an object `operator new` returned, a local on the
     /// stack, a pointer loaded from memory): the store's displacement.
     Other(i64),
+    /// A fixed image address (task K3e): `mov [rip+X], r`, an x86
+    /// `mov dword ptr [X], imm`, or `mov [r+d], ...` where `r` holds the
+    /// image constant `X - d`. Only [`scan_function`] records it.
+    Image(u64),
+    /// `[this + k + index]`: through `this` with an index register, the
+    /// offset not a constant (a virtual base's vptr, stored at the
+    /// displacement its vbtable gives). Only [`scan_function`] records it;
+    /// [`scan_code`] keeps such a store as [`Other`](Self::Other).
+    ThisIndexed(i64),
+    /// `[X + index]`: an image address `X` (a register's image constant or
+    /// the displacement) plus a register the pass cannot place (task K3e).
+    /// Only [`scan_function`] records it.
+    ImageIndexed(u64),
+}
+
+/// One write of any width through `this` or an image address, recorded by
+/// [`scan_function`] only (task K3e): the bytes of an object its
+/// constructor or initializer writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FieldWrite {
+    /// The writing instruction.
+    pub at: u64,
+    /// Through what: [`StoreBase::This`] or [`StoreBase::Image`].
+    pub base: StoreBase,
+    /// How many bytes.
+    pub size: u8,
+}
+
+/// What a call (or a tail jump) recorded by [`scan_function`] hands its
+/// callee as `this` (`rcx`, x86 `ecx`), task K3e.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThisArg {
+    /// The caller's own `this` plus a constant.
+    This(i64),
+    /// An image address, and whether the relocations vouch for it.
+    Image(u64, bool),
+}
+
+/// One call or tail jump recorded by [`scan_function`] (task K3e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ThisCall {
+    /// The calling instruction.
+    pub at: u64,
+    /// The direct target, or `None` for an indirect call.
+    pub target: Option<u64>,
+    /// What `rcx`/`ecx` holds at the call, when the pass knows.
+    pub this: Option<ThisArg>,
+    /// A tail jump, not a call.
+    pub tail: bool,
 }
 
 /// One store of an image address into memory.
@@ -72,6 +121,11 @@ pub(crate) struct CodeFacts {
     /// Pointer-sized stores of an image address into `[reg + k]`, in address
     /// order.
     pub stores: Vec<AddressStore>,
+    /// Writes of any width through `this` or an image address
+    /// ([`scan_function`] only), in address order.
+    pub writes: Vec<FieldWrite>,
+    /// The calls and tail jumps ([`scan_function`] only), in address order.
+    pub calls: Vec<ThisCall>,
     /// Bytes handed to the decoder.
     pub decoded: u64,
     /// The ceiling that stopped the pass, when one did.
@@ -261,6 +315,10 @@ struct Operands {
     /// image, and how many of them the relocations vouch for.
     absolute: u8,
     relocated: u8,
+    /// A base register's displacement that is an address of the image is
+    /// vouched for by a relocation (or the image lists none): what
+    /// [`scan_function`] needs of an x86 `[reg + X]` (task K3e).
+    displacement_vouched: bool,
 }
 
 impl Operands {
@@ -294,7 +352,10 @@ impl Operands {
         let fixed = fixed.filter(|(v, _)| inside(*v));
         let immediate = immediate.filter(|v| inside(*v));
         if fixed.is_none() && immediate.is_none() {
-            return Operands::default();
+            return Operands {
+                displacement_vouched: here.is_none(),
+                ..Operands::default()
+            };
         }
         let absolute = u8::from(fixed.is_some_and(|(_, rip)| !rip)) + u8::from(immediate.is_some());
         let Some(sites) = here else {
@@ -303,6 +364,7 @@ impl Operands {
                 immediate: immediate.map(|v| (v, true)),
                 absolute,
                 relocated: absolute,
+                displacement_vouched: true,
             };
         };
         let offsets = (!sites.is_empty()).then(|| decoder.get_constant_offsets(instruction));
@@ -328,6 +390,8 @@ impl Operands {
             absolute,
             relocated: u8::from(fixed.is_some_and(|(_, rip, vouched)| !rip && vouched))
                 + u8::from(immediate.is_some_and(|(_, vouched)| vouched)),
+            displacement_vouched: offsets
+                .is_some_and(|o| o.has_displacement() && relocated(o.displacement_offset())),
         }
     }
 }
@@ -446,6 +510,141 @@ pub(crate) fn scan_code(
     facts.settled = HashMap::new();
     facts.named = Vec::new();
     Ok(facts)
+}
+
+/// How [`scan_function`]'s decode ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FunctionEnd {
+    /// A return.
+    Return,
+    /// A direct tail jump (recorded in [`CodeFacts::calls`]).
+    TailJump,
+    /// An indirect jump, an interrupt or an undecodable byte: what follows
+    /// is not known.
+    Open,
+    /// The bytes ran out (the window or the code section) before an end.
+    Cut,
+    /// The instruction budget ran out.
+    Budget,
+    /// `entry` is not in a code section the module holds.
+    NotCode,
+}
+
+/// One function's facts by the same data flow as [`scan_code`], in
+/// [`step`]'s image mode (task K3e, the data map's initializers and the
+/// constructors they call): the stores (through `this`, a fixed image
+/// address, indexed), the writes of any width through `this` or an image
+/// address, and each call and tail jump with what `rcx`/`ecx` holds. The
+/// decode runs straight from `entry` (`this` in `rcx`/`ecx`, and on x86 the
+/// first stack argument) through `[entry, end)`, conditional branches
+/// fallen through, and stops at the first return, unconditional jump,
+/// interrupt or undecodable byte; at most `budget` instructions, each
+/// charged. Answers the facts, how the decode ended, and the instructions
+/// charged.
+pub(crate) fn scan_function(
+    module: &Module<'_>,
+    entry: u64,
+    end: u64,
+    budget: u64,
+) -> (CodeFacts, FunctionEnd, u64) {
+    let mut facts = CodeFacts::default();
+    let Some(section) = module.sections.iter().find(|s| {
+        let start = module.base.checked_add(u64::from(s.rva));
+        start.is_some_and(|start| {
+            s.is_code && entry >= start && entry - start < s.bytes.len() as u64
+        })
+    }) else {
+        return (facts, FunctionEnd::NotCode, 0);
+    };
+    let start = module.base + u64::from(section.rva);
+    let offset = (entry - start) as usize;
+    let available = section.bytes.len() - offset;
+    // The window: the caller's `end`, the bytes the section holds, and never
+    // more than one function's ceiling, whatever `end` says.
+    let len = usize::try_from(end.saturating_sub(entry))
+        .unwrap_or(usize::MAX)
+        .min(available)
+        .min(crate::limits::MAX_INITIALIZER_BYTES as usize);
+    let mut bytes = vec![0u8; len];
+    if !section.bytes.read(offset, &mut bytes) {
+        return (facts, FunctionEnd::NotCode, 0);
+    }
+    facts.decoded = len as u64;
+    let bitness = if module.is_64 { 64 } else { 32 };
+    let sites = module.code_relocations.as_deref();
+    let mut decoder = Decoder::with_ip(bitness, &bytes, entry, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    let mut state = State::entry(entry, module.is_64, false);
+    let mut charged = 0u64;
+    while decoder.can_decode() {
+        if charged >= budget {
+            return (facts, FunctionEnd::Budget, charged);
+        }
+        charged += 1;
+        decoder.decode_out(&mut instruction);
+        if instruction.is_invalid() {
+            return (facts, FunctionEnd::Open, charged);
+        }
+        let at = instruction.ip();
+        let here = sites.map(|sites| {
+            let rva = module.rva_of(at).unwrap_or(u32::MAX);
+            let end = rva.saturating_add(instruction.len() as u32);
+            let first = sites.partition_point(|r| *r < rva);
+            let last = sites.partition_point(|r| *r < end);
+            &sites[first..last.max(first)]
+        });
+        let operands = Operands::of(module, &decoder, &instruction, here);
+        let flow = instruction.flow_control();
+        let direct = matches!(
+            instruction.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        )
+        .then(|| instruction.near_branch_target());
+        // A jump out of the window is a tail call; one inside it is a
+        // branch of the function's own, past which nothing is known.
+        let window = entry..entry.saturating_add(len as u64);
+        let tail_target = direct.filter(|t| !window.contains(t));
+        if matches!(
+            flow,
+            FlowControl::Call | FlowControl::IndirectCall | FlowControl::UnconditionalBranch
+        ) {
+            let this = state.this[1].map(ThisArg::This).or_else(|| {
+                state.constant[1].map(|(address, vouched)| ThisArg::Image(address, vouched))
+            });
+            let tail = flow == FlowControl::UnconditionalBranch;
+            if !tail || tail_target.is_some() {
+                facts.calls.push(ThisCall {
+                    at,
+                    target: direct,
+                    this,
+                    tail,
+                });
+            }
+        }
+        if !step(
+            module,
+            &instruction,
+            flow,
+            operands,
+            &mut state,
+            &mut facts,
+            true,
+        ) {
+            return (facts, FunctionEnd::Budget, charged);
+        }
+        match flow {
+            FlowControl::Return => return (facts, FunctionEnd::Return, charged),
+            FlowControl::UnconditionalBranch if tail_target.is_some() => {
+                return (facts, FunctionEnd::TailJump, charged);
+            }
+            FlowControl::UnconditionalBranch
+            | FlowControl::IndirectBranch
+            | FlowControl::Interrupt
+            | FlowControl::Exception => return (facts, FunctionEnd::Open, charged),
+            _ => {}
+        }
+    }
+    (facts, FunctionEnd::Cut, charged)
 }
 
 /// The image's sections as sorted address ranges, searched by halving, for
@@ -615,7 +814,17 @@ fn scan_with(
                 let taken = mnemonic == Mnemonic::Lea;
                 references(module, sections, operands, taken, width, &mut facts);
                 let flow = instruction.flow_control();
-                if stores && !step(module, &instruction, flow, operands, &mut state, &mut facts) {
+                if stores
+                    && !step(
+                        module,
+                        &instruction,
+                        flow,
+                        operands,
+                        &mut state,
+                        &mut facts,
+                        false,
+                    )
+                {
                     facts.capped = Some(
                         "MAX_CODE_SCAN_STORES_PER_IMAGE (or one store per 16 bytes decoded, when fewer)",
                     );
@@ -697,8 +906,81 @@ fn settle(module: &Module<'_>, sections: &Sections, facts: &mut CodeFacts) {
     facts.named = named;
 }
 
+/// Where a memory operand points, for [`scan_function`]'s stores and
+/// writes (task K3e): through `this`, through an image address, indexed or
+/// not; `None` when the pass cannot place it. Every sum wraps, as the
+/// pass's other offsets do: a wrapped address is one no item holds.
+fn placed(
+    module: &Module<'_>,
+    instruction: &Instruction,
+    operands: Operands,
+    state: &State,
+) -> Option<(StoreBase, bool)> {
+    let displacement = instruction.memory_displacement64() as i64;
+    let base = gpr(instruction.memory_base());
+    let index = instruction.memory_index();
+    let index_reg = gpr(index);
+    let indexed = index != Register::None;
+    let inside = |va: u64| module.contains_va(va);
+    match base {
+        None if instruction.memory_base() == Register::None
+            || instruction.is_ip_rel_memory_operand() =>
+        {
+            // RIP-relative, or an absolute address with no base register.
+            let (address, vouched) = operands.fixed?;
+            if !indexed {
+                Some((StoreBase::Image(address), vouched))
+            } else {
+                Some((StoreBase::ImageIndexed(address), vouched))
+            }
+        }
+        None => None,
+        Some(b) => {
+            if let Some(k) = state.this[b] {
+                let k = k.wrapping_add(displacement);
+                return Some(if indexed {
+                    (StoreBase::ThisIndexed(k), true)
+                } else {
+                    (StoreBase::This(k), true)
+                });
+            }
+            if let Some((constant, vouched)) = state.constant[b] {
+                let address = constant.wrapping_add(displacement as u64);
+                return inside(address).then_some(if indexed {
+                    (StoreBase::ImageIndexed(address), vouched)
+                } else {
+                    (StoreBase::Image(address), vouched)
+                });
+            }
+            // `[unknown + X]` with an image address `X` as the index's
+            // constant (scale 1) or the displacement.
+            if let Some(i) = index_reg
+                && instruction.memory_index_scale() == 1
+            {
+                if let Some(k) = state.this[i] {
+                    return Some((StoreBase::ThisIndexed(k.wrapping_add(displacement)), true));
+                }
+                if let Some((constant, vouched)) = state.constant[i] {
+                    let address = constant.wrapping_add(displacement as u64);
+                    return inside(address).then_some((StoreBase::ImageIndexed(address), vouched));
+                }
+            }
+            let address = displacement as u64;
+            (!module.is_64 && instruction.memory_displ_size() >= 4 && inside(address)).then_some((
+                StoreBase::ImageIndexed(address),
+                operands.displacement_vouched,
+            ))
+        }
+    }
+}
+
 /// Apply `instruction` to `state`, recording a store of an image address.
-/// `false` once the store ceiling is reached.
+/// `false` once the store ceiling is reached. `image`: [`scan_function`]'s
+/// mode (task K3e), which also records the stores through a fixed image
+/// address, the indexed ones by their own kinds, and every write through
+/// `this` or an image address; [`scan_code`] passes `false` and records
+/// what it always has.
+#[allow(clippy::too_many_arguments)]
 fn step(
     module: &Module<'_>,
     instruction: &Instruction,
@@ -706,6 +988,7 @@ fn step(
     operands: Operands,
     state: &mut State,
     facts: &mut CodeFacts,
+    image: bool,
 ) -> bool {
     let mnemonic = instruction.mnemonic();
     let is_64 = module.is_64;
@@ -716,7 +999,56 @@ fn step(
     } else {
         None
     };
+    // Writes of any width, for the extents (task K3e).
+    if image
+        && op0 == OpKind::Memory
+        && !reads_only(mnemonic)
+        && let Ok(size) = u8::try_from(instruction.memory_size().size())
+        && size != 0
+        && let Some((base @ (StoreBase::This(_) | StoreBase::Image(_)), _)) =
+            placed(module, instruction, operands, state)
+    {
+        facts.writes.push(FieldWrite {
+            at: instruction.ip(),
+            base,
+            size,
+        });
+    }
     // Stores.
+    if image && mnemonic == Mnemonic::Mov && op0 == OpKind::Memory {
+        let value = match op1 {
+            Some(OpKind::Register) => {
+                gpr(instruction.op1_register()).and_then(|r| state.constant[r])
+            }
+            Some(OpKind::Immediate32 | OpKind::Immediate32to64) => operands.immediate,
+            _ => None,
+        };
+        let this_value = match op1 {
+            Some(OpKind::Register) => gpr(instruction.op1_register()).and_then(|r| state.this[r]),
+            _ => None,
+        };
+        let pointer_sized = instruction.memory_size().size() as i64 == width;
+        if let Some(slot) = state.slot_of(instruction) {
+            state.set_spill(slot, this_value.filter(|_| pointer_sized));
+        }
+        if let (Some((address, vouched)), true) = (value, pointer_sized)
+            && module.contains_va(address)
+            && let Some((base, base_vouched)) = placed(module, instruction, operands, state)
+        {
+            if facts.stores.len() >= store_ceiling(facts.decoded) {
+                return false;
+            }
+            facts.stores.push(AddressStore {
+                at: instruction.ip(),
+                function: state.function,
+                function_guessed: state.function_guessed,
+                value: address,
+                base,
+                vouched: vouched && base_vouched,
+            });
+        }
+        return true;
+    }
     if mnemonic == Mnemonic::Mov && op0 == OpKind::Memory {
         let value = match op1 {
             Some(OpKind::Register) => {
@@ -927,7 +1259,7 @@ pub(crate) struct AccessTally {
 }
 
 impl AccessTally {
-    fn add(&mut self, bytes: u8) {
+    pub(crate) fn add(&mut self, bytes: u8) {
         let used = usize::from(self.len);
         if let Some(slot) = self.widths[..used].iter_mut().find(|w| w.0 == bytes) {
             slot.1 = slot.1.saturating_add(1);
@@ -1937,5 +2269,176 @@ mod tests {
         let facts = scan(&m);
         let named: Vec<u64> = facts.referenced.iter().copied().collect();
         assert_eq!(named, [0x40_2000 + 50 * 4]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Task K3e: `scan_function`, the image mode
+    // -----------------------------------------------------------------------
+
+    /// The x64 test module's base.
+    const B64: u64 = 0x1_4000_0000;
+
+    /// `rel32` from the instruction ending at `next` (an RVA) to `target`.
+    fn rel(target: u32, next: u32) -> [u8; 4] {
+        ((i64::from(target) - i64::from(next)) as i32).to_le_bytes()
+    }
+
+    fn function(module: &Module<'_>, budget: u64) -> (CodeFacts, FunctionEnd, u64) {
+        let entry = module.base + 0x1000;
+        scan_function(module, entry, entry + 0x100, budget)
+    }
+
+    /// x64 `/O2`: `lea rax, [rip+vt]; mov [rip+g], rax; ret` stores the head
+    /// to a fixed image address; `scan_code` does not record it.
+    #[test]
+    fn a_rip_relative_store_is_an_image_store_in_the_image_mode() {
+        let mut code = vec![0x48, 0x8D, 0x05];
+        code.extend_from_slice(&rel(0x2000, 0x1007));
+        code.extend_from_slice(&[0x48, 0x89, 0x05]);
+        code.extend_from_slice(&rel(0x2800, 0x100E));
+        code.push(0xC3);
+        let m = module(true, code);
+        assert!(scan(&m).stores.is_empty());
+        let (facts, ended, charged) = function(&m, 100);
+        assert_eq!(ended, FunctionEnd::Return);
+        assert_eq!(charged, 3);
+        assert_eq!(bases(&facts), [StoreBase::Image(B64 + 0x2800)]);
+        assert_eq!(facts.stores[0].value, B64 + 0x2000);
+        assert!(facts.stores[0].vouched);
+        assert_eq!(
+            facts.writes,
+            [FieldWrite {
+                at: B64 + 0x1007,
+                base: StoreBase::Image(B64 + 0x2800),
+                size: 8
+            }]
+        );
+    }
+
+    /// x86 `/O2`: `mov dword ptr [g], vt` and `mov dword ptr [eax+g], vt`
+    /// (a virtual base's vptr through the vbtable's displacement).
+    #[test]
+    fn x86_absolute_and_indexed_image_stores() {
+        let g = 0x40_2800u32;
+        let mut code = vec![0xC7, 0x05];
+        code.extend_from_slice(&g.to_le_bytes());
+        code.extend_from_slice(&VT.to_le_bytes());
+        // mov eax, [g]; mov dword ptr [eax+g], vt
+        code.push(0xA1);
+        code.extend_from_slice(&g.to_le_bytes());
+        code.extend_from_slice(&[0xC7, 0x80]);
+        code.extend_from_slice(&g.to_le_bytes());
+        code.extend_from_slice(&VT.to_le_bytes());
+        code.push(0xC3);
+        let m = module(false, code);
+        let entry = m.base + 0x1000;
+        let (facts, ended, _) = scan_function(&m, entry, entry + 0x100, 100);
+        assert_eq!(ended, FunctionEnd::Return);
+        assert_eq!(
+            bases(&facts),
+            [
+                StoreBase::Image(u64::from(g)),
+                StoreBase::ImageIndexed(u64::from(g))
+            ]
+        );
+    }
+
+    /// x64: a register holding an image address places `[reg + 8]`; an
+    /// index register makes it indexed; `this` plus an index is
+    /// `ThisIndexed`.
+    #[test]
+    fn a_register_constant_and_an_index_place_the_store() {
+        let mut code = vec![0x48, 0x8D, 0x05]; // lea rax, [vt]
+        code.extend_from_slice(&rel(0x2000, 0x1007));
+        code.extend_from_slice(&[0x4C, 0x8D, 0x05]); // lea r8, [g]
+        code.extend_from_slice(&rel(0x2800, 0x100E));
+        code.extend_from_slice(&[0x49, 0x89, 0x40, 0x08]); // mov [r8+8], rax
+        code.extend_from_slice(&[0x4A, 0x89, 0x04, 0x01]); // mov [rcx+r8], rax
+        code.extend_from_slice(&[0x48, 0x8B, 0x15]); // mov rdx, [rip+x]
+        code.extend_from_slice(&rel(0x2900, 0x101D));
+        code.extend_from_slice(&[0x4A, 0x89, 0x04, 0x02]); // mov [rdx+r8], rax
+        code.push(0xC3);
+        let m = module(true, code);
+        let (facts, ended, _) = function(&m, 100);
+        assert_eq!(ended, FunctionEnd::Return);
+        assert_eq!(
+            bases(&facts),
+            [
+                StoreBase::Image(B64 + 0x2808),
+                StoreBase::ThisIndexed(0),
+                StoreBase::ImageIndexed(B64 + 0x2800)
+            ]
+        );
+    }
+
+    /// The calls and the tail jump, with what `rcx` holds: an image address,
+    /// the incoming `this` plus a constant; a jump inside the window is a
+    /// branch, past which nothing is known.
+    #[test]
+    fn calls_and_tail_jumps_carry_their_this() {
+        let mut code = vec![0x48, 0x8D, 0x0D]; // lea rcx, [g]
+        code.extend_from_slice(&rel(0x2800, 0x1007));
+        code.push(0xE8); // call 0x1800
+        code.extend_from_slice(&rel(0x1800, 0x100C));
+        code.extend_from_slice(&[0x48, 0x8D, 0x0D]); // lea rcx, [g]
+        code.extend_from_slice(&rel(0x2800, 0x1013));
+        code.push(0xE9); // jmp 0x1900 (past the window: a tail call)
+        code.extend_from_slice(&rel(0x1900, 0x1018));
+        let m = module(true, code);
+        let (facts, ended, _) = function(&m, 100);
+        assert_eq!(ended, FunctionEnd::TailJump);
+        let calls: Vec<(Option<u64>, Option<ThisArg>, bool)> = facts
+            .calls
+            .iter()
+            .map(|c| (c.target, c.this, c.tail))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (
+                    Some(B64 + 0x1800),
+                    Some(ThisArg::Image(B64 + 0x2800, true)),
+                    false
+                ),
+                (
+                    Some(B64 + 0x1900),
+                    Some(ThisArg::Image(B64 + 0x2800, true)),
+                    true
+                ),
+            ]
+        );
+        // A constructor: `add rcx, 10h; call f` hands `this + 0x10` on; a
+        // `jmp` back inside the window is open.
+        let mut code = vec![0x48, 0x83, 0xC1, 0x10, 0xE8];
+        code.extend_from_slice(&rel(0x1800, 0x1009));
+        code.extend_from_slice(&[0xEB, 0xF5]);
+        let m = module(true, code);
+        let (facts, ended, _) = function(&m, 100);
+        assert_eq!(ended, FunctionEnd::Open);
+        assert_eq!(facts.calls[0].this, Some(ThisArg::This(0x10)));
+    }
+
+    /// Writes of any width through `this` are recorded with their size; the
+    /// instruction budget ends the decode; an entry outside the code is no
+    /// function.
+    #[test]
+    fn writes_the_budget_and_an_entry_outside_the_code() {
+        // mov [rcx+8], eax; mov word ptr [rcx+0Ch], ax; cmp [rcx], eax; ret
+        let code = vec![0x89, 0x41, 0x08, 0x66, 0x89, 0x41, 0x0C, 0x39, 0x01, 0xC3];
+        let m = module(true, code);
+        let (facts, ended, charged) = function(&m, 100);
+        assert_eq!(ended, FunctionEnd::Return);
+        assert_eq!(charged, 4);
+        let writes: Vec<(StoreBase, u8)> = facts.writes.iter().map(|w| (w.base, w.size)).collect();
+        assert_eq!(writes, [(StoreBase::This(8), 4), (StoreBase::This(12), 2)]);
+        let (_, ended, charged) = function(&m, 2);
+        assert_eq!((ended, charged), (FunctionEnd::Budget, 2));
+        let (facts, ended, charged) = scan_function(&m, B64 + 0x2000, B64 + 0x2100, 100);
+        assert_eq!((ended, charged), (FunctionEnd::NotCode, 0));
+        assert!(facts.stores.is_empty());
+        // An entry near the top of the address space neither overflows nor
+        // finds code.
+        let (_, ended, _) = scan_function(&m, u64::MAX - 4, u64::MAX, 100);
+        assert_eq!(ended, FunctionEnd::NotCode);
     }
 }
