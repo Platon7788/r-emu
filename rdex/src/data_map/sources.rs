@@ -57,6 +57,7 @@ struct Sink<'c, 'p> {
     claims: Vec<Claim>,
     cap: usize,
     offered: u64,
+    dropped: u64,
     stride: crate::cancel::Stride<'c, 'p>,
 }
 
@@ -66,9 +67,14 @@ impl Sink<'_, '_> {
         if self.stride.tick() {
             return Err(Cancelled);
         }
+        if claim.end <= claim.start {
+            return Ok(());
+        }
         self.offered += 1;
-        if self.claims.len() < self.cap && claim.end > claim.start {
+        if self.claims.len() < self.cap {
             self.claims.push(claim);
+        } else {
+            self.dropped += 1;
         }
         Ok(())
     }
@@ -214,6 +220,7 @@ pub(super) fn gather(
         claims: Vec::new(),
         cap: ceilings.claims,
         offered: 0,
+        dropped: 0,
         stride: checkpoint.stride(PER_ITEM),
     };
 
@@ -409,13 +416,17 @@ pub(super) fn gather(
             }) else {
                 continue;
             };
+            sink.offered += 1;
+            if sink.claims.len() + words.len() >= ceilings.claims {
+                sink.dropped += 1;
+                continue;
+            }
             let target = pointer_target(image, functions, &import_slots, value);
             words.push(Word {
                 start: site.rva,
                 width: size,
                 target,
             });
-            sink.offered += 1;
         }
     } else {
         diagnostics.push(Refusal::note(
@@ -428,19 +439,14 @@ pub(super) fn gather(
             RELOCATIONS_STRIPPED,
         ));
     }
-    let room = ceilings.claims.saturating_sub(sink.claims.len());
-    if words.len() > room {
-        words.truncate(room);
-    }
-    let kept = sink.claims.len() + words.len();
-    if sink.offered > kept as u64 {
+    if sink.dropped > 0 {
         diagnostics.push(Refusal::degraded(
             "data map claims",
             format!(
                 "the data map gathers at most {} claims (MAX_DATA_CLAIMS_PER_IMAGE) and reached {}: the {} past the ceiling are not in the map",
                 ceilings.claims,
                 sink.offered,
-                sink.offered - kept as u64
+                sink.dropped
             ),
             DATA_MAP_CEILING,
         ));

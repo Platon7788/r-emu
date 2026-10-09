@@ -86,8 +86,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use rdex::data_map::{
+    CrtTableKind, DataMap, DataMapInputs, DataMapOptions, GlobalType, HeaderGlobal, ItemKind,
+    data_map,
+};
 use rdex::demangle::msvc_signature::MsvcSymbol;
 use rdex::function_map::{FunctionMap, NameSource};
+use rdex::parsed_image::ParsedImage;
 use rdex::pe_exports::read_pe_exports;
 use rdex::pe_image::PeImage;
 use rdex::pointer_tables::{TableShape, pointer_tables};
@@ -812,6 +817,69 @@ pub fn answers(image: &PeImage) -> Answers {
             .whole_program()
             .build()
     });
+    // Task K3b: the data map, over the type recovery above.
+    let parsed = ParsedImage::new(image);
+    let mut inputs = DataMapInputs::new();
+    if let Some(types) = &types {
+        inputs = inputs.types(types);
+    }
+    match data_map(&parsed, &inputs, &DataMapOptions::new()) {
+        Ok(map) => out.data = data_answers(&map),
+        Err(e) => out.notes.push(format!("data_map: {e}")),
+    }
+    out
+}
+
+/// The truth's item kind for a data-map item, or `None` for a kind the
+/// truth does not score (unknown bytes, strings until K3f).
+pub fn truth_kind(kind: &ItemKind) -> Option<&'static str> {
+    Some(match kind {
+        ItemKind::VTable { .. } => "vtable",
+        ItemKind::Rtti(_) => "rtti",
+        ItemKind::ImportSlot { .. } => "import-slot",
+        ItemKind::CrtTable(CrtTableKind::TlsCallbacks) => "tls-callbacks",
+        ItemKind::CrtTable(_) => "crt-table",
+        ItemKind::PointerTable { .. } => "pointer-table",
+        ItemKind::Pointer { .. } => "pointer",
+        // The truth's `pointer` is a global of a pointer type.
+        ItemKind::Global {
+            ty: GlobalType::Header(HeaderGlobal::GuardCheckIcall),
+            ..
+        } => "pointer",
+        ItemKind::Global {
+            ty: GlobalType::Class { .. },
+            ..
+        } => "global-class",
+        ItemKind::Global {
+            ty: GlobalType::ClassArray { .. },
+            ..
+        } => "global-class-array",
+        ItemKind::Global { .. } => "global",
+        ItemKind::Structure(_) => "structure",
+        _ => return None,
+    })
+}
+
+/// The data map's claims in the truth's terms: every item at every level,
+/// at its tier, and the CRT tables found.
+pub fn data_answers(map: &DataMap) -> DataAnswers {
+    let mut out = DataAnswers::default();
+    for item in map.walk() {
+        if let Some(kind) = truth_kind(&item.kind) {
+            out.items
+                .insert((item.tier.name().to_string(), kind.to_string(), item.start));
+        }
+    }
+    for table in &map.crt_tables().found {
+        if let Some(letter) = table.kind.letter() {
+            out.crt.insert((
+                table.tier.name().to_string(),
+                letter,
+                table.start,
+                table.end,
+            ));
+        }
+    }
     out
 }
 
