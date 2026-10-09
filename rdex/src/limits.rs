@@ -1695,6 +1695,27 @@ pub const MAX_MODULE_SET_NAME: usize = 256;
 /// Enforced by `minidump_modules/module_set.rs`.
 pub const MAX_MODULE_SET_NAMES_PER_BASE: usize = 8;
 
+/// The most claims the data map gathers from its sources for one image
+/// (task K3b): 4 Mi. Every relocated data word is a claim, so this is the
+/// ceiling a hostile `.reloc` meets; the largest real figure the plan names
+/// is in the hundreds of thousands (a browser DLL's relocations), and the
+/// value is a first guess that task K3h sets from measurement. Claims past it
+/// are not gathered, a `PE0259` names the count reached, and the map's
+/// status is partial.
+///
+/// Enforced by `data_map.rs`.
+pub const MAX_DATA_CLAIMS_PER_IMAGE: usize = 1 << 22;
+
+/// The most items the data map holds for one image, at every level of
+/// nesting (task K3b): 2 Mi. One item is about 200 bytes with its proofs, so
+/// this bounds the map near 400 MiB on a hostile image. A first guess, set
+/// from measurement in task K3h. Claims the arbiter would place past it are
+/// not placed, the unknown gaps past it are not filled, a `PE0259` names the
+/// count reached, and the map's status is partial.
+///
+/// Enforced by `data_map.rs`.
+pub const MAX_DATA_ITEMS_PER_IMAGE: usize = 1 << 21;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

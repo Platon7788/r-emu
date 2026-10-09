@@ -271,6 +271,27 @@
 //!   `extent`, an [`ObjectExtent`] (its heap block's end, or one past its
 //!   last vptr word). [`Census`] is `Send + Sync`, pinned at compile time
 //!   by `rdex/tests/census_send_sync_test.rs`.
+//! * **Since version 21 (task K3b, plan K3, the facade VectRE signed off on
+//!   2026-10-09; not yet published: publication waits for task K3h's floors
+//!   and a green gate):** the data map of a module — the three doors
+//!   [`data_map`] (an image), [`data_map_of_dump_module`] (a module of a
+//!   dump) and [`data_map_of_memory`] (an image mapped in any memory), their
+//!   [`DataMapInputs`] and [`DataMapOptions`] (private fields, builders), and
+//!   the answer, a [`DataMap`] (private fields; `Send + Sync`, pinned by
+//!   `rdex/tests/data_map_test.rs`) of [`DataItem`]s — sorted, disjoint,
+//!   children inside their parents — with [`DataMap::item_at`] (the path to
+//!   the innermost item) and [`DataMap::innermost_at`], each item's
+//!   [`ItemKind`] ([`ClassRef`], [`RttiObject`], [`PointerTableShape`],
+//!   [`CrtTableKind`], [`StringEncoding`], [`PointerTarget`], [`GlobalType`],
+//!   [`HeaderGlobal`], [`HeaderStructure`], [`Width`]), [`ItemExtent`],
+//!   [`ItemName`], [`ContestedClaim`] and [`ValueOrigin`]; the CRT tables
+//!   ([`CrtTables`], [`CrtTable`], [`CrtEntry`], [`CrtSearch`],
+//!   [`GlobalConstruction`]), the `atexit` registrations
+//!   ([`AtexitRegistration`], [`AtexitSource`]), the status
+//!   ([`DataMapStatus`], [`PartialReason`]), and the two ceilings
+//!   [`MAX_DATA_CLAIMS_PER_IMAGE`] and [`MAX_DATA_ITEMS_PER_IMAGE`]. Codes
+//!   `PE0244`..`PE0246`, `PE0257`, `PE0259` and `PE0260`. Every enum and
+//!   every struct with public fields is `#[non_exhaustive]`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -324,8 +345,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 20);`.
-pub const FACTS_VERSION: u32 = 20;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 21);`.
+pub const FACTS_VERSION: u32 = 21;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -505,6 +526,16 @@ pub use crate::objects::{
 };
 // What an object's extent rests on, the range `Census::object_at` answers in (FACTS20)
 pub use crate::objects::ObjectExtent;
+
+// ── The data map of a module: claims arbitrated into items (task K3b) ──────
+pub use crate::data_map::{
+    AtexitRegistration, AtexitSource, ClassRef, ContestedClaim, CrtEntry, CrtSearch, CrtTable,
+    CrtTableKind, CrtTables, DataItem, DataMap, DataMapInputs, DataMapOptions, DataMapStatus,
+    GlobalConstruction, GlobalType, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName,
+    PartialReason, PointerTableShape, PointerTarget, RttiObject, StringEncoding, ValueOrigin,
+    Width, data_map, data_map_of_dump_module, data_map_of_memory,
+};
+pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

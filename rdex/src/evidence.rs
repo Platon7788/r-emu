@@ -313,6 +313,61 @@ pub enum ProofStep {
         /// Its mangled name (exported, or the caller's symbols').
         name: String,
     },
+    /// The linker's POGO debug record names the group `name` at `rva`,
+    /// `size` bytes long (task K3b, the data map): the bounds of what the
+    /// linker laid out there, as it wrote them.
+    #[non_exhaustive]
+    PogoGroup {
+        /// The group's name (`.CRT$XLA`, `.idata$5`, …).
+        name: String,
+        /// Where it starts, as an RVA.
+        rva: u32,
+        /// Its size in bytes.
+        size: u32,
+    },
+    /// A base relocation applies at `at` (task K3b): the word there is an
+    /// address the loader adjusts, so it is a pointer.
+    #[non_exhaustive]
+    Relocation {
+        /// The relocated word's address.
+        at: u64,
+    },
+    /// The PE headers state the range (task K3b): data directory
+    /// `directory`, or the field `field` of the structure it names (the
+    /// load config's `SecurityCookie`, the TLS directory's
+    /// `AddressOfIndex`, an import descriptor's `FirstThunk`).
+    #[non_exhaustive]
+    HeaderStated {
+        /// The data directory's index (`IMAGE_DIRECTORY_ENTRY_*`).
+        directory: u8,
+        /// The field read, or empty when the directory entry itself states
+        /// the range.
+        field: String,
+    },
+    /// An RTTI object read as its ABI defines it, at `va` (task K3b): a
+    /// complete object locator, a type descriptor, a class hierarchy
+    /// descriptor, a base class array or descriptor.
+    #[non_exhaustive]
+    RttiObject {
+        /// The object's address.
+        va: u64,
+    },
+    /// The data scan of the pointer-table reader found a run of pointers at
+    /// `va` (task K3b): its shape is the reader's, from the words alone.
+    #[non_exhaustive]
+    PointerTableScan {
+        /// The run's first word.
+        va: u64,
+    },
+    /// Code dispatches through the table at `table` (task K3b): the jump
+    /// table reader decoded it from the dispatch at `site`.
+    #[non_exhaustive]
+    JumpTableDispatch {
+        /// The table's first entry.
+        table: u64,
+        /// The dispatching instruction.
+        site: u64,
+    },
 }
 
 impl ProofStep {
@@ -338,6 +393,12 @@ impl ProofStep {
             ProofStep::SymbolName { .. } => "symbol.name",
             ProofStep::VptrStore { .. } => "vptr.store",
             ProofStep::ConstructorStore { .. } => "ctor.store",
+            ProofStep::PogoGroup { .. } => "data.pogo-group",
+            ProofStep::Relocation { .. } => "data.relocation",
+            ProofStep::HeaderStated { .. } => "data.header-stated",
+            ProofStep::RttiObject { .. } => "data.rtti-object",
+            ProofStep::PointerTableScan { .. } => "data.pointer-table-scan",
+            ProofStep::JumpTableDispatch { .. } => "data.jump-table-dispatch",
         }
     }
 }
@@ -446,6 +507,36 @@ impl fmt::Display for ProofStep {
                 f,
                 "the constructor `{name}` at {function:#x} installs it as its class's own vptr"
             ),
+            ProofStep::PogoGroup { name, rva, size } => write!(
+                f,
+                "the linker's POGO record names the group `{name}` at RVA {rva:#x}, {size:#x} bytes"
+            ),
+            ProofStep::Relocation { at } => {
+                write!(f, "a base relocation applies to the word at {at:#x}")
+            }
+            ProofStep::HeaderStated { directory, field } => {
+                if field.is_empty() {
+                    write!(f, "data directory {directory} states the range")
+                } else {
+                    write!(
+                        f,
+                        "the field `{field}` of the structure data directory {directory} names states it"
+                    )
+                }
+            }
+            ProofStep::RttiObject { va } => {
+                write!(f, "the RTTI object at {va:#x}, read as its ABI defines it")
+            }
+            ProofStep::PointerTableScan { va } => {
+                write!(
+                    f,
+                    "the pointer-table scan found a run of pointers at {va:#x}"
+                )
+            }
+            ProofStep::JumpTableDispatch { table, site } => write!(
+                f,
+                "the code at {site:#x} dispatches through the jump table at {table:#x}"
+            ),
         }
     }
 }
@@ -551,6 +642,34 @@ mod tests {
                 },
                 "ctor.store",
             ),
+            (
+                ProofStep::PogoGroup {
+                    name: ".CRT$XLA".into(),
+                    rva: 0x3000,
+                    size: 8,
+                },
+                "data.pogo-group",
+            ),
+            (ProofStep::Relocation { at: 0x1000 }, "data.relocation"),
+            (
+                ProofStep::HeaderStated {
+                    directory: 9,
+                    field: "AddressOfIndex".into(),
+                },
+                "data.header-stated",
+            ),
+            (ProofStep::RttiObject { va: 0x1000 }, "data.rtti-object"),
+            (
+                ProofStep::PointerTableScan { va: 0x1000 },
+                "data.pointer-table-scan",
+            ),
+            (
+                ProofStep::JumpTableDispatch {
+                    table: 0x2000,
+                    site: 0x1000,
+                },
+                "data.jump-table-dispatch",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -567,8 +686,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 18, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 17, "17 distinct ids");
+        assert_eq!(pinned.len(), 24, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 23, "23 distinct ids");
     }
 
     #[test]

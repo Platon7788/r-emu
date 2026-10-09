@@ -105,6 +105,8 @@ pub mod evidence;
 pub mod virtual_calls;
 // Task K2: live C++ objects in a dump. The census, not an engine registry.
 pub mod objects;
+// Task K3b: the data map of a module, claims arbitrated into items.
+pub mod data_map;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;

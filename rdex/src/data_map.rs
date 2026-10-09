@@ -1,0 +1,1028 @@
+//! The data map of one module: every item of its data sections, each with a
+//! kind, a proof tier and the proofs behind it (task K3b, plan
+//! `docs/superpowers/plans/2026-10-09-k3-data-map.md`, decision D1 and the
+//! facade signed off by VectRE on 2026-10-09).
+//!
+//! # Claims and arbitration
+//!
+//! Every reader rdex already has emits **claims**: a range, a kind, a tier
+//! and its proofs. One arbiter turns them into a sorted, disjoint list of
+//! top-level items, each of which may hold children that lie inside it (the
+//! slots of the import address table, the tables of a CRT group):
+//!
+//! * a claim inside another of a kind that holds it nests as a child;
+//! * two claims of the same kind at the same start, with extents that agree,
+//!   are one item: the better tier, every proof;
+//! * otherwise the better tier wins an overlap, and the loser is kept on the
+//!   winner as [`ContestedClaim`] (no code);
+//! * two incompatible claims at the same tier are never resolved by a pick:
+//!   one item of [`ItemKind::Unknown`] covers both, both are its contested
+//!   claims, and a `PE0257` names them.
+//!
+//! A relocated word is a pointer by the loader's own record; one that lies
+//! inside another item is that item's (a vtable's slot, a table's entry) and
+//! is not an item of its own. Bytes of a data section no claim covers are
+//! [`ItemKind::Unknown`] with their [`Width`]: a fact, not a guess.
+//!
+//! # Sources (task K3b: artifacts only)
+//!
+//! The function map's data symbols, type recovery ([`TypeInfo`]: RTTI
+//! vtables and objects, vtables found without RTTI), the pointer-table scan,
+//! the base relocations, the POGO groups of the debug directory, the header
+//! structures (the data directories, the load config, the TLS directory) and
+//! the import address table. **Not yet:** the CRT tables' proofs beyond the
+//! TLS callbacks (task K3c), emulation certificates (K3d), the class of a
+//! global from its initializer (K3e), widths from accesses and referenced
+//! strings (K3f), and a dump's values (K3g). The doors' signatures are final;
+//! the dump and memory doors build the artifact map of the image they read.
+//!
+//! # Names
+//!
+//! An item's [`ItemName`] comes only from an artifact (VectRE sign-off item
+//! 1): an export, an import, an RTTI symbol computed by the compiler's rule,
+//! a structure the function map names. rdex never suggests a label.
+//!
+//! # Ceilings and cancellation
+//!
+//! [`MAX_DATA_CLAIMS_PER_IMAGE`] and [`MAX_DATA_ITEMS_PER_IMAGE`] bound the
+//! work; reaching either gives a `PE0259` naming the count reached and a
+//! [`DataMapStatus::Partial`] map. A source that refuses gives a `PE0244` and
+//! a partial map built from the rest. [`DataMapOptions::cancel`] takes a
+//! [`CancelProbe`]: the probe is asked by every reader the map runs, every
+//! 1024 claims and items, and once per section; a cancelled build returns
+//! [`Cancelled`], never a map built in part.
+
+use std::borrow::Cow;
+use std::fmt;
+
+use remu64::memory::MemoryTrait;
+
+use crate::cancel::{CancelProbe, Cancelled, Checkpoint, HeldProbe};
+use crate::diagnostics::Diagnostics;
+use crate::evidence::{ProofStep, Tier};
+use crate::function_map::{FunctionMap, NameSource};
+use crate::minidump_loader::MinidumpLoader;
+use crate::minidump_modules::SetModule;
+use crate::objects::{Census, ClassExactness};
+use crate::parsed_image::ParsedImage;
+use crate::pe_image::PeImage;
+use crate::pe_imports::ImportName;
+use crate::pointer_tables::PtrTable;
+use crate::rtti::{ClassId, TypeInfo};
+use crate::virtual_calls::ClassKey;
+
+pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
+
+mod arbiter;
+mod sources;
+#[cfg(test)]
+mod tests;
+
+// ===========================================================================
+// The doors
+// ===========================================================================
+
+/// The data map of one module from its image (a file, or an image a caller
+/// read out of memory into a [`PeImage`]).
+///
+/// `inputs` names what the caller already built; what it does not hand in,
+/// rdex builds (type recovery, the function map, the pointer tables), under
+/// the same probe. `Err` only for a cancel: a source that refuses is a
+/// `PE0244` and a partial map.
+pub fn data_map(
+    parsed: &ParsedImage<'_>,
+    inputs: &DataMapInputs<'_>,
+    options: &DataMapOptions,
+) -> Result<DataMap, Cancelled> {
+    let checkpoint = options.checkpoint();
+    let map = build(
+        parsed,
+        inputs,
+        options,
+        &Ceilings::default(),
+        ValueOrigin::File,
+        &checkpoint,
+    );
+    checkpoint.settle(map)
+}
+
+/// The data map of one module of a dump: the module's image as the dump
+/// holds it, with its file's read-only sections where the dump left them out
+/// ([`MinidumpLoader::memory_with_disk_images`]).
+///
+/// **Task K3b:** the artifact map of that image; `census` is not read yet,
+/// and every item's value is [`ValueOrigin::Memory`]. Task K3g joins the
+/// census (`Observed` classes) and tells a file value from a run-time one.
+/// The signature is final.
+pub fn data_map_of_dump_module(
+    loader: &MinidumpLoader<'_>,
+    module: &SetModule,
+    census: Option<&Census>,
+    options: &DataMapOptions,
+) -> Result<DataMap, Cancelled> {
+    let _ = census;
+    let memory = loader.memory_with_disk_images();
+    data_map_of_memory(&memory, module.base, &DataMapInputs::new(), options)
+}
+
+/// The data map of an image mapped in `memory` at `base` (VectRE sign-off
+/// item 8): an image unpacked by emulation, an engine snapshot, a module of
+/// any process source. Every item's value is [`ValueOrigin::Memory`].
+///
+/// Headers that do not read as a PE's give an empty map with a `PE0244`
+/// naming the refusal, and a partial status.
+pub fn data_map_of_memory(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    inputs: &DataMapInputs<'_>,
+    options: &DataMapOptions,
+) -> Result<DataMap, Cancelled> {
+    let checkpoint = options.checkpoint();
+    let image = PeImage::from_mapped_memory_under(memory, base, &checkpoint);
+    if checkpoint.was_cancelled() {
+        checkpoint.bury(image);
+        return Err(Cancelled);
+    }
+    let map = match image {
+        Ok(image) => {
+            let parsed = ParsedImage::new(&image);
+            let map = build(
+                &parsed,
+                inputs,
+                options,
+                &Ceilings::default(),
+                ValueOrigin::Memory,
+                &checkpoint,
+            );
+            drop(parsed);
+            checkpoint.release(image);
+            map
+        }
+        Err(error) => {
+            let mut diagnostics = Diagnostics::new();
+            diagnostics.push(sources::source_refused(
+                "image headers",
+                &format!("the image at {base:#x} was not read: {error:#}"),
+            ));
+            Ok(DataMap {
+                base,
+                items: Vec::new(),
+                crt_tables: CrtTables::default(),
+                atexit: Vec::new(),
+                diagnostics,
+                status: DataMapStatus::Partial(vec![PartialReason::SourceRefused {
+                    source: "image headers",
+                }]),
+            })
+        }
+    };
+    checkpoint.settle(map)
+}
+
+/// The build behind every door, with its ceilings.
+pub(crate) fn build(
+    parsed: &ParsedImage<'_>,
+    inputs: &DataMapInputs<'_>,
+    options: &DataMapOptions,
+    ceilings: &Ceilings,
+    origin: ValueOrigin,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<DataMap, Cancelled> {
+    let mut gathered = sources::gather(parsed, inputs, options, ceilings, checkpoint)?;
+    let image = parsed.image();
+    let mut arbiter = arbiter::Arbiter::new(ceilings.items, image.base());
+    arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
+    arbiter.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
+    let (items, mut arbitration) =
+        arbiter.finish(&sources::Layout::of(image, origin), checkpoint)?;
+    gathered
+        .diagnostics
+        .entries
+        .append(&mut arbitration.diagnostics.entries);
+    gathered.partial.append(&mut arbitration.partial);
+    let status = if gathered.partial.is_empty() {
+        DataMapStatus::Complete
+    } else {
+        DataMapStatus::Partial(gathered.partial)
+    };
+    Ok(DataMap {
+        base: image.base(),
+        items,
+        crt_tables: gathered.crt_tables,
+        atexit: Vec::new(),
+        diagnostics: gathered.diagnostics,
+        status,
+    })
+}
+
+/// The ceilings one build runs under: the registry's in every door, small
+/// ones in the tests that reach them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ceilings {
+    pub(crate) claims: usize,
+    pub(crate) items: usize,
+}
+
+impl Default for Ceilings {
+    fn default() -> Self {
+        Ceilings {
+            claims: MAX_DATA_CLAIMS_PER_IMAGE,
+            items: MAX_DATA_ITEMS_PER_IMAGE,
+        }
+    }
+}
+
+// ===========================================================================
+// Inputs and options
+// ===========================================================================
+
+/// What the caller already built for the image: each is used as it is, and
+/// what is left out rdex builds itself. A [`ClassRef::id`] is set only when
+/// the caller handed the [`TypeInfo`] in (an id into a recovery the caller
+/// does not hold would index nothing).
+#[derive(Clone, Copy, Default)]
+pub struct DataMapInputs<'a> {
+    types: Option<&'a TypeInfo>,
+    functions: Option<&'a FunctionMap>,
+    pointer_tables: Option<&'a [PtrTable]>,
+}
+
+impl<'a> DataMapInputs<'a> {
+    /// Nothing handed in.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The image's type recovery.
+    #[must_use]
+    pub fn types(mut self, types: &'a TypeInfo) -> Self {
+        self.types = Some(types);
+        self
+    }
+
+    /// The image's function map.
+    #[must_use]
+    pub fn functions(mut self, functions: &'a FunctionMap) -> Self {
+        self.functions = Some(functions);
+        self
+    }
+
+    /// The image's pointer tables, from the scan over the same image (and,
+    /// for their class ids to mean anything, over the [`TypeInfo`] handed to
+    /// [`types`](Self::types)).
+    #[must_use]
+    pub fn pointer_tables(mut self, tables: &'a [PtrTable]) -> Self {
+        self.pointer_tables = Some(tables);
+        self
+    }
+}
+
+impl fmt::Debug for DataMapInputs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataMapInputs")
+            .field("types", &self.types.is_some())
+            .field("functions", &self.functions.is_some())
+            .field("pointer_tables", &self.pointer_tables.map(<[_]>::len))
+            .finish()
+    }
+}
+
+/// How a data map is built: a cancel probe, and whether emulation
+/// certificates may be run (on by default; task K3d is the first to run
+/// one, so in task K3b the switch changes nothing).
+#[derive(Clone)]
+pub struct DataMapOptions {
+    cancel: Option<HeldProbe>,
+    emulation_certificates: bool,
+}
+
+impl Default for DataMapOptions {
+    fn default() -> Self {
+        DataMapOptions {
+            cancel: None,
+            emulation_certificates: true,
+        }
+    }
+}
+
+impl DataMapOptions {
+    /// No probe; emulation certificates on.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask `probe` while the map is built, and return [`Cancelled`] once it
+    /// answers `true` — see [`crate::cancel`] for the contract.
+    #[must_use]
+    pub fn cancel(mut self, probe: CancelProbe) -> Self {
+        self.cancel = Some(HeldProbe(probe));
+        self
+    }
+
+    /// Whether emulation certificates may be run (default `true`).
+    #[must_use]
+    pub fn emulation_certificates(mut self, on: bool) -> Self {
+        self.emulation_certificates = on;
+        self
+    }
+
+    /// The probe, if one was given.
+    #[must_use]
+    pub fn probe(&self) -> Option<&CancelProbe> {
+        self.cancel.as_ref().map(HeldProbe::get)
+    }
+
+    /// Whether emulation certificates may be run.
+    #[must_use]
+    pub fn runs_emulation_certificates(&self) -> bool {
+        self.emulation_certificates
+    }
+
+    fn checkpoint(&self) -> Checkpoint<'_> {
+        Checkpoint::new(self.probe())
+    }
+}
+
+impl fmt::Debug for DataMapOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataMapOptions")
+            .field("cancel", &crate::cancel::probe_label(self.probe()))
+            .field("emulation_certificates", &self.emulation_certificates)
+            .finish()
+    }
+}
+
+// ===========================================================================
+// The map
+// ===========================================================================
+
+/// The data map of one module. `Send + Sync`, pinned at compile time by
+/// `rdex/tests/data_map_test.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataMap {
+    base: u64,
+    items: Vec<DataItem>,
+    crt_tables: CrtTables,
+    atexit: Vec<AtexitRegistration>,
+    diagnostics: Diagnostics,
+    status: DataMapStatus,
+}
+
+impl DataMap {
+    /// The base every RVA of the map is relative to.
+    #[must_use]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The top-level items, sorted by start and disjoint; each item's
+    /// children are sorted, disjoint and inside it, at every level.
+    #[must_use]
+    pub fn items(&self) -> &[DataItem] {
+        &self.items
+    }
+
+    /// The path from the top-level item holding `rva` to the innermost
+    /// child holding it (VectRE sign-off item 2), in `O(depth · log n)`.
+    /// Empty when no item holds `rva`.
+    #[must_use]
+    pub fn item_at(&self, rva: u32) -> Vec<&DataItem> {
+        let mut path = Vec::new();
+        let mut level = self.items.as_slice();
+        while let Some(item) = holding(level, rva) {
+            path.push(item);
+            level = &item.children;
+        }
+        path
+    }
+
+    /// The innermost item holding `rva`: the last of
+    /// [`item_at`](Self::item_at).
+    #[must_use]
+    pub fn innermost_at(&self, rva: u32) -> Option<&DataItem> {
+        let mut found = None;
+        let mut level = self.items.as_slice();
+        while let Some(item) = holding(level, rva) {
+            found = Some(item);
+            level = &item.children;
+        }
+        found
+    }
+
+    /// The CRT tables found, the ones searched for and not found, and the
+    /// ones not looked for.
+    #[must_use]
+    pub fn crt_tables(&self) -> &CrtTables {
+        &self.crt_tables
+    }
+
+    /// The `atexit` registrations (task K3e and, in a dump, K3g; empty in
+    /// task K3b).
+    #[must_use]
+    pub fn atexit(&self) -> &[AtexitRegistration] {
+        &self.atexit
+    }
+
+    /// What the build noted, degraded or refused: `PE0244`..`PE0261` and the
+    /// codes of the readers it ran.
+    #[must_use]
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.diagnostics
+    }
+
+    /// Whether the map is whole.
+    #[must_use]
+    pub fn status(&self) -> &DataMapStatus {
+        &self.status
+    }
+
+    /// Every item at every level, parents before their children, in address
+    /// order.
+    pub fn walk(&self) -> impl Iterator<Item = &DataItem> {
+        let mut stack: Vec<&DataItem> = self.items.iter().rev().collect();
+        std::iter::from_fn(move || {
+            let item = stack.pop()?;
+            stack.extend(item.children.iter().rev());
+            Some(item)
+        })
+    }
+}
+
+/// The item of `level` (sorted, disjoint) whose `[start, end)` holds `rva`.
+fn holding(level: &[DataItem], rva: u32) -> Option<&DataItem> {
+    let after = level.partition_point(|item| item.start <= rva);
+    let item = level.get(after.checked_sub(1)?)?;
+    (rva < item.end).then_some(item)
+}
+
+/// Whether a map is whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DataMapStatus {
+    /// Every source was read and no ceiling was reached.
+    Complete,
+    /// Something is missing, each reason with its code in the diagnostics.
+    Partial(Vec<PartialReason>),
+}
+
+/// Why a map is partial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PartialReason {
+    /// A ceiling was reached (`PE0259`).
+    #[non_exhaustive]
+    Ceiling {
+        /// The constant's name (`MAX_DATA_ITEMS_PER_IMAGE`).
+        limit: &'static str,
+        /// Its value.
+        cap: u64,
+        /// The count reached when the build stopped adding.
+        reached: u64,
+    },
+    /// A source refused (`PE0244`): the map is built from the rest.
+    #[non_exhaustive]
+    SourceRefused {
+        /// The source (`type recovery`, `imports`, …).
+        source: &'static str,
+    },
+}
+
+/// One item of the map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DataItem {
+    /// Where it starts, as an RVA.
+    pub start: u32,
+    /// One past its last byte, as an RVA.
+    pub end: u32,
+    /// Whether `end` is stated or a lower bound (a deviation from the
+    /// signed-off facade, task K3b: an exported variable's size is in no
+    /// artifact, so its item covers the bytes the export proves and says so).
+    pub extent: ItemExtent,
+    /// What it is.
+    pub kind: ItemKind,
+    /// Its name, only from an artifact; never invented.
+    pub name: Option<ItemName>,
+    /// How sure the kind is.
+    pub tier: Tier,
+    /// Why, in the order the claims were merged.
+    pub proofs: Vec<ProofStep>,
+    /// The claims that lost to this item, and same-tier rivals (`PE0257`).
+    pub contested: Vec<ContestedClaim>,
+    /// The items inside it: sorted, disjoint, each inside this one.
+    pub children: Vec<DataItem>,
+    /// Where its bytes' value comes from.
+    pub value: ValueOrigin,
+}
+
+impl DataItem {
+    /// The C type of the item as text, where its kind states one: `Foo`,
+    /// `Foo[4]`, `char[12]`, `void*`.
+    #[must_use]
+    pub fn type_text(&self) -> Option<Cow<'_, str>> {
+        match &self.kind {
+            ItemKind::Global { ty } => match ty {
+                GlobalType::Class { class, .. } => Some(Cow::Borrowed(class.name.as_str())),
+                GlobalType::ClassArray { class, count, .. } => {
+                    Some(Cow::Owned(format!("{}[{count}]", class.name)))
+                }
+                GlobalType::FromMangledName { type_text } => Some(Cow::Borrowed(type_text)),
+                GlobalType::Header(header) => Some(Cow::Borrowed(header.type_text())),
+                GlobalType::OnexitTable => Some(Cow::Borrowed("_onexit_table_t")),
+            },
+            ItemKind::String { encoding, chars } => Some(Cow::Owned(match encoding {
+                StringEncoding::Narrow => format!("char[{chars}]"),
+                StringEncoding::Utf16 => format!("wchar_t[{chars}]"),
+            })),
+            ItemKind::ImportSlot { .. } | ItemKind::Pointer { .. } => Some(Cow::Borrowed("void*")),
+            ItemKind::PointerTable { slots, .. } => Some(Cow::Owned(format!("void*[{slots}]"))),
+            _ => None,
+        }
+    }
+}
+
+/// Whether an item's `end` is stated by its sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ItemExtent {
+    /// A source states the end.
+    Stated,
+    /// No source states the end: the item is at least this long, and the
+    /// bytes past it are another item (often [`ItemKind::Unknown`]).
+    AtLeast,
+}
+
+/// An item's name and the artifact it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ItemName {
+    /// The name as the artifact spells it (`??_7Foo@@6B@`, `__imp_CreateFileW`).
+    pub text: String,
+    /// Which table it came from.
+    pub source: NameSource,
+}
+
+/// A claim the arbiter did not make the item: a loser to a better tier
+/// (`code` is `None`), or a same-tier rival (`PE0257`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ContestedClaim {
+    /// Its range.
+    pub start: u32,
+    /// One past its end.
+    pub end: u32,
+    /// What it claimed.
+    pub kind: ItemKind,
+    /// Its name, if an artifact gave one.
+    pub name: Option<ItemName>,
+    /// Its tier.
+    pub tier: Tier,
+    /// Its proofs.
+    pub proofs: Vec<ProofStep>,
+    /// `PE0257` for a same-tier rival; `None` for a claim a better tier beat.
+    pub code: Option<&'static str>,
+}
+
+/// What an item is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ItemKind {
+    /// A vtable, from its address point to its last slot.
+    #[non_exhaustive]
+    VTable {
+        /// The class its header names, when one does.
+        class: Option<ClassRef>,
+    },
+    /// An RTTI object.
+    Rtti(RttiObject),
+    /// A table of pointers.
+    #[non_exhaustive]
+    PointerTable {
+        /// Its shape.
+        shape: PointerTableShape,
+        /// How many slots.
+        slots: u32,
+    },
+    /// A CRT table, its brackets included.
+    CrtTable(CrtTableKind),
+    /// One import address table slot.
+    #[non_exhaustive]
+    ImportSlot {
+        /// The library, as the descriptor spells it.
+        dll: String,
+        /// What it imports.
+        import: ImportName,
+        /// A delay-load slot.
+        delay: bool,
+    },
+    /// A string (task K3f; none in task K3b).
+    #[non_exhaustive]
+    String {
+        /// Its encoding.
+        encoding: StringEncoding,
+        /// Its length in characters, the terminator excluded.
+        chars: u32,
+    },
+    /// A relocated word no other item holds.
+    #[non_exhaustive]
+    Pointer {
+        /// What it points at.
+        target: PointerTarget,
+    },
+    /// A typed global.
+    #[non_exhaustive]
+    Global {
+        /// Its type.
+        ty: GlobalType,
+    },
+    /// A structure the headers state.
+    Structure(HeaderStructure),
+    /// Bytes no claim covers, or a range of contested claims (`PE0257`).
+    #[non_exhaustive]
+    Unknown {
+        /// What is known of their width.
+        width: Width,
+    },
+}
+
+impl ItemKind {
+    /// A stable one-word name of the kind (`vtable`, `rtti`, `import-slot`, …).
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            ItemKind::VTable { .. } => "vtable",
+            ItemKind::Rtti(_) => "rtti",
+            ItemKind::PointerTable { .. } => "pointer-table",
+            ItemKind::CrtTable(_) => "crt-table",
+            ItemKind::ImportSlot { .. } => "import-slot",
+            ItemKind::String { .. } => "string",
+            ItemKind::Pointer { .. } => "pointer",
+            ItemKind::Global { .. } => "global",
+            ItemKind::Structure(_) => "structure",
+            ItemKind::Unknown { .. } => "unknown",
+        }
+    }
+}
+
+/// A class an item names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ClassRef {
+    /// Its display name (`ns::Foo`).
+    pub name: String,
+    /// Its id in the [`TypeInfo`] the caller handed in; `None` when rdex
+    /// recovered the types itself.
+    pub id: Option<ClassId>,
+    /// Its content key, where an artifact gives one (the RTTI decorated name).
+    pub key: Option<ClassKey>,
+}
+
+/// Which RTTI object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RttiObject {
+    /// MSVC `??_R4`.
+    CompleteObjectLocator,
+    /// MSVC `??_R0`, Itanium `_ZTI`.
+    TypeDescriptor,
+    /// MSVC `??_R3`.
+    ClassHierarchyDescriptor,
+    /// MSVC `??_R2`.
+    BaseClassArray,
+    /// MSVC `??_R1`.
+    BaseClassDescriptor,
+    /// Itanium `_ZTS`.
+    TypeName,
+    /// Itanium `_ZTV`, the whole group.
+    VTableGroup,
+    /// Itanium `_ZTC`.
+    ConstructionVTable,
+    /// Itanium `_ZTT`.
+    Vtt,
+}
+
+/// The shape of a pointer table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerTableShape {
+    /// A `switch` jump table, decoded from its dispatch.
+    JumpTable,
+    /// The TLS callback array the TLS directory names.
+    TlsCallbacks,
+    /// A run of function entries no header claims.
+    FnSlice,
+    /// An Itanium VTT.
+    Vtt,
+    /// A Rust trait-object vtable.
+    RustVTable,
+    /// A run of code pointers the scan cannot call a table of functions.
+    Unknown,
+}
+
+/// Which CRT table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CrtTableKind {
+    /// `__xi`: C initializers.
+    CInit,
+    /// `__xc`: C++ dynamic initializers.
+    CxxInit,
+    /// `__xp`: pre-terminators.
+    PreTerminators,
+    /// `__xt`: terminators.
+    Terminators,
+    /// `__xl`: TLS callbacks.
+    TlsCallbacks,
+    /// `__xd`: dynamic TLS initializers.
+    TlsDynamicInit,
+    /// A table whose kind no source states.
+    Unclassified,
+}
+
+impl CrtTableKind {
+    /// The table's letter in `__x?_a` (`c`, `i`, `p`, `t`, `l`, `d`), or
+    /// `None` for [`Unclassified`](Self::Unclassified).
+    #[must_use]
+    pub fn letter(self) -> Option<char> {
+        match self {
+            CrtTableKind::CInit => Some('i'),
+            CrtTableKind::CxxInit => Some('c'),
+            CrtTableKind::PreTerminators => Some('p'),
+            CrtTableKind::Terminators => Some('t'),
+            CrtTableKind::TlsCallbacks => Some('l'),
+            CrtTableKind::TlsDynamicInit => Some('d'),
+            CrtTableKind::Unclassified => None,
+        }
+    }
+}
+
+/// A string's encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StringEncoding {
+    /// Bytes.
+    Narrow,
+    /// UTF-16 code units.
+    Utf16,
+}
+
+/// What a relocated word points at, as an RVA of the image or a VA outside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PointerTarget {
+    /// A function's first byte, by the function map's evidence.
+    FunctionEntry(u32),
+    /// Other bytes of an executable section.
+    Code(u32),
+    /// An import address table slot.
+    ImportSlot(u32),
+    /// Other bytes of the image.
+    Data(u32),
+    /// An address outside the image.
+    Outside(u64),
+}
+
+/// The type of a global.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GlobalType {
+    /// An object of a class (task K3e).
+    #[non_exhaustive]
+    Class {
+        /// The class.
+        class: ClassRef,
+        /// Exact, or at least.
+        exactness: ClassExactness,
+    },
+    /// An array of objects of a class (task K3e).
+    #[non_exhaustive]
+    ClassArray {
+        /// The element's class.
+        class: ClassRef,
+        /// The elements.
+        count: u32,
+        /// Bytes per element.
+        stride: u32,
+    },
+    /// The type a data export's mangled name states.
+    #[non_exhaustive]
+    FromMangledName {
+        /// The type as the demangler prints it.
+        type_text: String,
+    },
+    /// A global the headers name.
+    Header(HeaderGlobal),
+    /// A module-local onexit table (task K3g).
+    OnexitTable,
+}
+
+/// A global the PE headers name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HeaderGlobal {
+    /// The load config's `SecurityCookie`: `__security_cookie`.
+    SecurityCookie,
+    /// The TLS directory's `AddressOfIndex`: `_tls_index`.
+    TlsIndex,
+    /// The load config's `GuardCFCheckFunctionPointer` slot:
+    /// `__guard_check_icall_fptr`.
+    GuardCheckIcall,
+}
+
+impl HeaderGlobal {
+    /// The C type of the global.
+    #[must_use]
+    pub fn type_text(self) -> &'static str {
+        match self {
+            HeaderGlobal::SecurityCookie => "uintptr_t",
+            HeaderGlobal::TlsIndex => "unsigned long",
+            HeaderGlobal::GuardCheckIcall => "void*",
+        }
+    }
+}
+
+/// A structure the headers state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HeaderStructure {
+    /// The export directory.
+    ExportDirectory,
+    /// The import descriptors.
+    ImportDirectory,
+    /// The import address table (data directory 12); its slots are children.
+    ImportAddressTable,
+    /// The delay-load descriptors.
+    DelayImportDirectory,
+    /// The resource directory.
+    ResourceDirectory,
+    /// The exception directory (`.pdata`).
+    ExceptionDirectory,
+    /// The base relocations.
+    BaseRelocations,
+    /// The debug directory's entries.
+    DebugDirectory,
+    /// One debug entry's payload, by `IMAGE_DEBUG_TYPE_*`.
+    #[non_exhaustive]
+    DebugPayload {
+        /// The entry's `Type`.
+        kind: u32,
+    },
+    /// The TLS directory.
+    TlsDirectory,
+    /// The load configuration structure.
+    LoadConfig,
+    /// A Guard table or the SafeSEH table (the item's name says which).
+    GuardTable,
+    /// The CLR header.
+    ClrHeader,
+}
+
+/// What is known of an unknown item's width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Width {
+    /// Accessed at these widths (task K3f).
+    #[non_exhaustive]
+    Accessed {
+        /// The width.
+        bytes: u8,
+        /// Accessed at more than one width.
+        mixed: bool,
+    },
+    /// No access seen (task K3b reads no accesses: every unknown item that
+    /// holds file bytes says this).
+    NotAccessed,
+    /// The section's zero fill: bytes the file does not hold.
+    ZeroFill,
+}
+
+/// Where an item's value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ValueOrigin {
+    /// The image file's bytes.
+    File,
+    /// The section's zero fill.
+    ZeroFill,
+    /// A dump's bytes, equal to the file's (task K3g).
+    DumpEqualsFile,
+    /// A dump's bytes, different from the file's (task K3g).
+    DumpDiffers,
+    /// The dump did not capture it (task K3g).
+    NotCaptured,
+    /// The bytes of the memory the map was read from (the memory door, and
+    /// the dump door until task K3g tells file values from run-time ones; a
+    /// deviation from the signed-off facade's list).
+    Memory,
+}
+
+// ===========================================================================
+// CRT tables and atexit
+// ===========================================================================
+
+/// The CRT tables: found, searched for and not found, and not looked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CrtTables {
+    /// The tables found.
+    pub found: Vec<CrtTable>,
+    /// The tables searched for and not found, with what was tried.
+    pub not_found: Vec<CrtSearch>,
+    /// The kinds not looked for by this build (task K3b looks only for the
+    /// TLS callbacks; K3c looks for the rest).
+    pub not_searched: Vec<CrtTableKind>,
+}
+
+/// One CRT table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CrtTable {
+    /// Which.
+    pub kind: CrtTableKind,
+    /// The RVA of its start bracket (`__x?_a`).
+    pub start: u32,
+    /// The RVA of its end bracket (`__x?_z`): what `_initterm(a, z)` stops at.
+    pub end: u32,
+    /// The slots between the brackets.
+    pub entries: Vec<CrtEntry>,
+    /// How sure.
+    pub tier: Tier,
+    /// Why.
+    pub proofs: Vec<ProofStep>,
+}
+
+/// One slot of a CRT table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CrtEntry {
+    /// The slot's RVA.
+    pub slot: u32,
+    /// The function it names, as an RVA; `None` for a null slot.
+    pub target: Option<u32>,
+    /// The globals it constructs (task K3e).
+    pub constructs: Vec<GlobalConstruction>,
+    /// The functions it registers with `atexit` (task K3e), as RVAs.
+    pub registers: Vec<u32>,
+}
+
+/// A table searched for and not found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CrtSearch {
+    /// Which.
+    pub kind: CrtTableKind,
+    /// Each method tried, and why it failed.
+    pub reasons: Vec<String>,
+}
+
+/// A global an initializer constructs (task K3e).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GlobalConstruction {
+    /// The global's RVA.
+    pub global: u32,
+    /// Its class.
+    pub class: ClassRef,
+    /// Exact, or at least.
+    pub exactness: ClassExactness,
+    /// How sure.
+    pub tier: Tier,
+    /// Why.
+    pub proofs: Vec<ProofStep>,
+}
+
+/// One `atexit` registration (tasks K3e, K3g).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AtexitRegistration {
+    /// The registered function's RVA.
+    pub function: u32,
+    /// Where the registration was seen.
+    pub source: AtexitSource,
+    /// The global it destroys, when known.
+    pub destroys: Option<u32>,
+    /// How sure.
+    pub tier: Tier,
+    /// Why.
+    pub proofs: Vec<ProofStep>,
+}
+
+/// Where an `atexit` registration was seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AtexitSource {
+    /// A call in an initializer, at that initializer's RVA.
+    #[non_exhaustive]
+    Static {
+        /// The initializer.
+        initializer: u32,
+    },
+    /// A dump's onexit table, at that slot's RVA.
+    #[non_exhaustive]
+    DumpTable {
+        /// The slot.
+        slot: u32,
+    },
+}

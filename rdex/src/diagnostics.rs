@@ -212,6 +212,12 @@
 //! | `PE0241` | `debug-payload-above-ceiling` | Refused | [`PeDebugError::PayloadAboveCeiling`](crate::pe_debug::PeDebugError) — a payload is larger than [`MAX_DEBUG_PAYLOAD_SIZE`](crate::limits::MAX_DEBUG_PAYLOAD_SIZE), refused before it is allocated (task FACTS20) |
 //! | `PE0242` | `debug-rva-above-base` | Refused | [`PeDebugError::RvaAboveBase`](crate::pe_debug::PeDebugError) — an entry or a payload of a module in memory lies above the top of the address space (`base + rva` overflows) (task FACTS20) |
 //! | `PE0243` | `debug-directory-unreadable` | Refused | [`PeDebugError::Unreadable`](crate::pe_debug::PeDebugError) — an entry or a payload the memory does not hold: pages a dump did not capture (task FACTS20) |
+//! | `PE0244` | `data-map-source-refused` | Degraded | an input reader of the data map refused (type recovery, the pointer-table scan, the imports, the debug directory, the TLS directory, the load config): the map is built from the rest, the message quotes the refusal, and the map's status is partial (task K3b) |
+//! | `PE0245` | `pogo-absent` | Note | the image carries no POGO debug record, so no group bounds come from the linker (task K3b) |
+//! | `PE0246` | `pogo-range-invalid` | Degraded | a POGO group lies outside every section, crosses a section's end, or overlaps another group: the group is ignored (task K3b) |
+//! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
+//! | `PE0259` | `data-map-ceiling` | Degraded | a data-map ceiling ([`MAX_DATA_CLAIMS_PER_IMAGE`](crate::limits::MAX_DATA_CLAIMS_PER_IMAGE), [`MAX_DATA_ITEMS_PER_IMAGE`](crate::limits::MAX_DATA_ITEMS_PER_IMAGE)) was reached: the message names the limit and the count reached, what lies past it is not in the map, and the map's status is partial (task K3b) |
+//! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1002,6 +1008,25 @@ pub const DEBUG_PAYLOAD_ABOVE_CEILING: &str = "PE0241";
 pub const DEBUG_RVA_ABOVE_BASE: &str = "PE0242";
 /// `PE0243`. An entry or a payload the memory does not hold.
 pub const DEBUG_DIRECTORY_UNREADABLE: &str = "PE0243";
+
+// Task K3b (plan `2026-10-09-k3-data-map.md`): the data map. K3 holds
+// `PE0244`..`PE0261`, with `PE0262`..`PE0269` reserved for its fix rounds;
+// each task issues the codes its row names, so the gaps below are K3c..K3g's.
+
+/// `PE0244`. An input reader of the data map refused; the map is built from
+/// the rest.
+pub const DATA_MAP_SOURCE_REFUSED: &str = "PE0244";
+/// `PE0245`. A note: the image carries no POGO record.
+pub const POGO_ABSENT: &str = "PE0245";
+/// `PE0246`. A POGO range outside its section or overlapping another: ignored.
+pub const POGO_RANGE_INVALID: &str = "PE0246";
+/// `PE0257`. Two incompatible claims at the same tier overlap: the item is
+/// contested.
+pub const DATA_CLAIMS_CONTESTED: &str = "PE0257";
+/// `PE0259`. A data-map ceiling was reached: the map is partial.
+pub const DATA_MAP_CEILING: &str = "PE0259";
+/// `PE0260`. A note: no relocation proves a pointer on this image.
+pub const RELOCATIONS_STRIPPED: &str = "PE0260";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1894,6 +1919,36 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "debug-directory-unreadable",
         severities: &[Severity::Refused],
     },
+    CodeEntry {
+        code: DATA_MAP_SOURCE_REFUSED,
+        name: "data-map-source-refused",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: POGO_ABSENT,
+        name: "pogo-absent",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: POGO_RANGE_INVALID,
+        name: "pogo-range-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DATA_CLAIMS_CONTESTED,
+        name: "data-claims-contested",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DATA_MAP_CEILING,
+        name: "data-map-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: RELOCATIONS_STRIPPED,
+        name: "relocations-stripped",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -2018,9 +2073,22 @@ mod tests {
         assert_eq!(known_code("PE0243"), Some("PE0243"));
         assert_eq!(
             known_code("PE0244"),
-            None,
-            "FACTS20 issued PE0236..PE0243, one per PeDebugError variant, nothing past it"
+            Some("PE0244"),
+            "FACTS20 issued PE0236..PE0243, one per PeDebugError variant; K3 continues at PE0244"
         );
+        for issued in ["PE0244", "PE0245", "PE0246", "PE0257", "PE0259", "PE0260"] {
+            assert_eq!(known_code(issued), Some(issued), "K3b issued {issued}");
+        }
+        for later in [
+            "PE0247", "PE0248", "PE0249", "PE0250", "PE0251", "PE0252", "PE0253", "PE0254",
+            "PE0255", "PE0256", "PE0258", "PE0261", "PE0262",
+        ] {
+            assert_eq!(
+                known_code(later),
+                None,
+                "{later} is K3c..K3g's (or a fix round's), not issued by K3b"
+            );
+        }
         assert_eq!(
             known_code("PE0219"),
             None,
