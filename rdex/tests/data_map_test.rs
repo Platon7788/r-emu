@@ -202,8 +202,8 @@ fn every_witness_md_map_with_certificates_keeps_the_tables_it_has_without_them()
         let bytes = std::fs::read(&bin).expect("readable");
         let image = PeImage::load(&bytes).expect("a PE");
         let parsed = ParsedImage::new(&image);
-        let on = data_map(&parsed, &DataMapInputs::new(), &DataMapOptions::new())
-            .expect("no cancel");
+        let on =
+            data_map(&parsed, &DataMapInputs::new(), &DataMapOptions::new()).expect("no cancel");
         let off = data_map(
             &parsed,
             &DataMapInputs::new(),
