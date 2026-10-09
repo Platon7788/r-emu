@@ -792,6 +792,11 @@ fn pogo(groups: &[(u32, u32, &str)]) -> Vec<u8> {
 /// `__xl_a` at 0x2040; the index at 0x2060), and, when `groups` is given, a
 /// debug directory at 0x2100 whose POGO payload at 0x2200 records them.
 fn tls_image(groups: Option<&[(u32, u32, &str)]>, tls_size: u32) -> PeImage {
+    PeImage::load(&tls_file(groups, tls_size)).expect("the test image loads")
+}
+
+/// [`tls_image`]'s file bytes.
+fn tls_file(groups: Option<&[(u32, u32, &str)]>, tls_size: u32) -> Vec<u8> {
     let mut rdata = Vec::new();
     put(&mut rdata, 0x10, &(BASE + 0x2060).to_le_bytes()); // AddressOfIndex
     put(&mut rdata, 0x18, &(BASE + 0x2048).to_le_bytes()); // AddressOfCallBacks
@@ -809,7 +814,7 @@ fn tls_image(groups: Option<&[(u32, u32, &str)]>, tls_size: u32) -> PeImage {
         directories.push((6, 0x2100, 28));
     }
     rdata.resize(0x300, 0);
-    test_image::build(
+    test_image::build_file(
         true,
         &[
             (".text", 0x1000, CODE, vec![0xC3; 0x20]),
@@ -1355,45 +1360,58 @@ fn reached(map: &DataMap, limit: &str) -> Option<(u64, u64)> {
     }
 }
 
-#[test]
-fn hostile_zero_fill_string_runs_and_repeated_references_stay_inside_the_ceilings() {
-    // One address accessed 5,000 times, 2,000 accesses spread over a 256 MiB
-    // `.bss`, and a 64 KiB run of string-looking bytes referenced at every
-    // one of its bytes.
-    const RUN: u32 = 0x1_0000;
-    const RDATA_AT: u32 = 0x10_0000;
-    const DATA_AT: u32 = 0x12_0000;
-    const BSS_AT: u32 = 0x20_0000;
-    const BSS_SIZE: u32 = 0x1000_0000;
+/// Where [`hostile_zero_fill_file`] lays its pieces.
+const HOSTILE_RDATA_AT: u32 = 0x10_0000;
+const HOSTILE_DATA_AT: u32 = 0x12_0000;
+const HOSTILE_BSS_AT: u32 = 0x20_0000;
+const HOSTILE_BSS_SIZE: u32 = 0x1000_0000;
+
+/// One address accessed `hot` times, `spread` accesses spread over a
+/// 256 MiB `.bss` 64 KiB apart, and a `run`-byte run of string-looking
+/// bytes referenced at every one of its bytes.
+fn hostile_zero_fill_file(hot: u32, spread: u32, run: u32) -> Vec<u8> {
     let mut code = Code::new();
-    for _ in 0..5000 {
-        code.mov_eax(DATA_AT);
+    for _ in 0..hot {
+        code.mov_eax(HOSTILE_DATA_AT);
     }
-    for i in 0..2000u32 {
-        code.mov_eax(BSS_AT + i * 0x1_0000);
+    for i in 0..spread {
+        code.mov_eax(HOSTILE_BSS_AT + i * 0x1_0000);
     }
-    for i in 0..RUN {
-        code.lea_rcx(RDATA_AT + i);
+    for i in 0..run {
+        code.lea_rcx(HOSTILE_RDATA_AT + i);
     }
     let code = code.done();
-    assert!(code.len() < (RDATA_AT - 0x1000) as usize);
+    assert!(code.len() < (HOSTILE_RDATA_AT - 0x1000) as usize);
     let mut file = test_image::build_file(
         true,
         &[
             (".text", 0x1000, CODE, code),
-            (".rdata", RDATA_AT, RDATA, vec![b'A'; RUN as usize]),
-            (".data", DATA_AT, DATA, vec![0; 0x10]),
-            (".bss", BSS_AT, 0xC000_0080, vec![0]),
+            (".rdata", HOSTILE_RDATA_AT, RDATA, vec![b'A'; run as usize]),
+            (".data", HOSTILE_DATA_AT, DATA, vec![0; 0x10]),
+            (".bss", HOSTILE_BSS_AT, 0xC000_0080, vec![0]),
         ],
         &[],
         0x1000,
     );
     // The `.bss` holds no file bytes and is 256 MiB of zero fill.
     let header = test_image::SECTION_TABLE + 3 * 40;
-    file[header + 8..header + 12].copy_from_slice(&BSS_SIZE.to_le_bytes());
+    file[header + 8..header + 12].copy_from_slice(&HOSTILE_BSS_SIZE.to_le_bytes());
     file[header + 16..header + 24].copy_from_slice(&[0; 8]);
     let size_of_image = test_image::OPTIONAL_HEADER + 56;
-    file[size_of_image..size_of_image + 4].copy_from_slice(&(BSS_AT + BSS_SIZE).to_le_bytes());
+    file[size_of_image..size_of_image + 4]
+        .copy_from_slice(&(HOSTILE_BSS_AT + HOSTILE_BSS_SIZE).to_le_bytes());
+    file
+}
+
+#[test]
+fn hostile_zero_fill_string_runs_and_repeated_references_stay_inside_the_ceilings() {
+    // One address accessed 5,000 times, 2,000 accesses spread over a 256 MiB
+    // `.bss`, and a 64 KiB run of string-looking bytes referenced at every
+    // one of its bytes.
+    const DATA_AT: u32 = HOSTILE_DATA_AT;
+    const BSS_AT: u32 = HOSTILE_BSS_AT;
+    const BSS_SIZE: u32 = HOSTILE_BSS_SIZE;
+    let file = hostile_zero_fill_file(5000, 2000, 0x1_0000);
     let image = PeImage::load(&file).expect("the hostile image loads");
     let ceilings = Ceilings {
         references: 3000,
@@ -1505,3 +1523,36 @@ mod globals;
 
 // Task K3g: the dump door.
 mod dump;
+
+// Task K3h: the work meter sees every read and decode.
+mod meter;
+
+/// Task K3h: the `data_map` fuzz target's seeds from this module's images.
+pub(super) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let mut outside = XL.to_vec();
+    outside.push((0x9000, 8, ".outside"));
+    outside.push((0x2100, 0x40, ".big"));
+    outside.push((0x2120, 8, ".inside$big"));
+    vec![
+        ("tls-no-pogo", tls_file(None, 40)),
+        ("tls-pogo-agrees", tls_file(Some(XL), 40)),
+        (
+            "tls-pogo-outside-and-overlapping",
+            tls_file(Some(&outside), 40),
+        ),
+        ("tls-directory-too-small", tls_file(Some(XL), 8)),
+        // The K3f security review's image, at a size the fuzzer keeps
+        // (`-max_len=65536`), and whole.
+        (
+            "hostile-zero-fill-strings-small",
+            hostile_zero_fill_file(400, 200, 0x1800),
+        ),
+        (
+            "hostile-zero-fill-strings",
+            hostile_zero_fill_file(5000, 2000, 0x1_0000),
+        ),
+    ]
+}
+
+// Task K3h: the data_map fuzz target's seeds, from the images above.
+mod seeds;

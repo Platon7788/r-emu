@@ -10,6 +10,7 @@
 
 pub mod alloc;
 pub mod clr;
+pub mod data_map;
 pub mod image;
 
 #[path = "../pe_fixture/mod.rs"]

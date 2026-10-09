@@ -848,3 +848,62 @@ fn hostile_globals_times_destructor_stores_is_charged_to_the_work_budget() {
         }
     )));
 }
+
+/// Task K3h: the `data_map` fuzz target's seeds from this module's images:
+/// the code of its hostile initializers, which the fuzzer can wire to a CRT
+/// table.
+pub(super) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let mut chain = Asm::new();
+    F::at(0x1000).lea(1, false, G).jmp(0x2000).put(&mut chain);
+    for i in 0..400u32 {
+        let at = 0x2000 + 0x20 * i;
+        F::at(at)
+            .lea(0, false, VT_BASE)
+            .store_this(0)
+            .jmp(at + 0x20)
+            .put(&mut chain);
+    }
+    F::at(0x2000 + 0x20 * 400).ret().put(&mut chain);
+    let mut many = Asm::new();
+    for i in 0..600u32 {
+        F::at(0x2000 + 0x20 * i)
+            .lea(0, false, VT_DERIVED)
+            .store_rax(G)
+            .ret()
+            .put(&mut many);
+    }
+    let mut arrays = Asm::new();
+    let mut f = F::at(0x8000);
+    for i in 0..120u32 {
+        f = f
+            .lea(1, false, G + 0x30 * i)
+            .edx(0x10)
+            .r8d(3)
+            .lea(1, true, 0x6000)
+            .call(0x6100);
+    }
+    f.lea(1, false, 0x7000).jmp(WRAP).put(&mut arrays);
+    F::at(0x6000)
+        .lea(0, false, VT_BASE)
+        .store_this(0)
+        .ret()
+        .put(&mut arrays);
+    arrays.at(0x6100, &iterator());
+    let mut d = F::at(0x7000);
+    for _ in 0..120 {
+        d = d.lea(0, false, VT_BASE).store_rax(G);
+    }
+    d.ret().put(&mut arrays);
+    F::at(WRAP).ret().put(&mut arrays);
+    vec![
+        ("hostile-globals-deep-constructor-chain", image_file(chain)),
+        (
+            "hostile-globals-many-initializers-one-global",
+            image_file(many),
+        ),
+        (
+            "hostile-globals-arrays-times-destructor-stores",
+            image_file(arrays),
+        ),
+    ]
+}

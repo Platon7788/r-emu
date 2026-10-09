@@ -402,7 +402,10 @@ impl<'a> Sandbox<'a> {
         let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
             return Ok(None);
         };
-        let Some(mut bytes) = image.image().get(start..end).map(|b| b.into_owned()) else {
+        let Some(mut bytes) = crate::work_meter::image(image)
+            .get(start..end)
+            .map(|b| b.into_owned())
+        else {
             return Ok(None);
         };
         bytes.resize(total as usize, 0);
@@ -695,7 +698,7 @@ impl Hooks<'_, '_, '_, '_> {
             .zip(usize::try_from(end).ok())
             .map(|(rva, end)| rva..end);
         let mut bytes = range
-            .and_then(|range| image.image().get(range))
+            .and_then(|range| crate::work_meter::image(image).get(range))
             .map(|b| b.into_owned())
             .unwrap_or_default();
         bytes.resize(PAGE as usize, 0);
@@ -743,6 +746,7 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
         _size: usize,
     ) -> remu64::Result<HookAction> {
         self.steps += 1;
+        crate::work_meter::emulated(1);
         if self.stride.tick() {
             self.end(engine, Ending::Cancelled);
             return Ok(HookAction::Stop);

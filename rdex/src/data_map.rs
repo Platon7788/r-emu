@@ -112,6 +112,17 @@
 //! [`CancelProbe`]: the probe is asked by every reader the map runs, every
 //! 1024 claims and items, and once per section; a cancelled build returns
 //! [`Cancelled`], never a map built in part.
+//!
+//! # The work meter (task K3h)
+//!
+//! Every byte a data-map reader takes from an image or a dump, every
+//! instruction decoded for the map and every instruction a certificate
+//! executes is counted by `crate::work_meter`, a counter no budget reads
+//! (`#[doc(hidden)]`, a test seam). The `data_map` fuzz target holds what
+//! it counts to a bound linear in the image plus the budgets above, so a
+//! reader whose work no budget charges is a finding; the unit test
+//! `every_image_read_and_decode_in_the_data_map_is_metered` refuses a read
+//! or a decode that goes around the meter.
 
 use std::borrow::Cow;
 use std::fmt;

@@ -128,6 +128,11 @@ pub mod parsed_image;
 // one refusal.
 pub mod cancel;
 
+// The data map's independent work meter (task K3h): a test seam for the
+// `data_map` fuzz oracle, not a supported item.
+#[doc(hidden)]
+pub mod work_meter;
+
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
     TYPICAL_IMAGE_BASE_32,

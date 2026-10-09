@@ -297,7 +297,8 @@ pub(super) fn gather(
             continue;
         }
         scanned += window as u64;
-        let Some(bytes) = image.image().get(rva as usize..rva as usize + window) else {
+        let Some(bytes) = crate::work_meter::image(image).get(rva as usize..rva as usize + window)
+        else {
             continue;
         };
         let narrow = read_narrow(&bytes, cap);

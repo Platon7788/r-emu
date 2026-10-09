@@ -549,3 +549,53 @@ fn hostile_a_sum_over_image_values_that_overflows_is_a_coded_refusal() {
     assert_eq!(crt::va_of(&image, u32::MAX), None);
     assert_eq!(crt::va_of(&image, 0x2000), Some(TOP + 0x2000));
 }
+
+/// Task K3h: the `data_map` fuzz target's seeds from this module's images.
+pub(super) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    let entry = BASE + u64::from(ENTRY);
+    let shifted: &[(u32, u32, &str)] = &[(0x2108, 8, ".CRT$XCA"), (0x2118, 8, ".CRT$XCZ")];
+    let mut top = crt_image_file(Some(XC), 1, (XC_A, XC_Z), TOP + u64::from(ENTRY), true);
+    let at = test_image::OPTIONAL_HEADER + 24;
+    top[at..at + 8].copy_from_slice(&TOP.to_le_bytes());
+    vec![
+        (
+            "crt-three-sources-agree",
+            crt_image_file(Some(XC), 1, (XC_A, XC_Z), entry, false),
+        ),
+        (
+            "crt-consumer-alone",
+            crt_image_file(None, 1, (XC_A, XC_Z), entry, false),
+        ),
+        (
+            "crt-pogo-alone",
+            crt_image_file(Some(XC), 0, (0, 0), entry, false),
+        ),
+        (
+            "crt-pogo-shifted-one-slot",
+            crt_image_file(Some(shifted), 1, (XC_A, XC_Z), entry, false),
+        ),
+        (
+            "crt-consumer-arguments-swapped",
+            crt_image_file(Some(XC), 1, (XC_Z, XC_A), entry, false),
+        ),
+        (
+            "crt-bracket-not-null",
+            crt_image_file(None, 1, (0x2108, XC_Z), entry, false),
+        ),
+        (
+            "crt-slot-not-a-function",
+            crt_image_file(Some(XC), 1, (XC_A, XC_Z), BASE + 0x2180, false),
+        ),
+        (
+            "crt-consumer-calls-past-the-ceiling",
+            crt_image_file(
+                Some(XC),
+                crate::limits::MAX_CRT_CONSUMER_CALLS + 1,
+                (XC_A, XC_Z),
+                entry,
+                true,
+            ),
+        ),
+        ("hostile-crt-near-the-top", top),
+    ]
+}

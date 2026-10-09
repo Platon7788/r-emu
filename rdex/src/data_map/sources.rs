@@ -443,9 +443,11 @@ pub(super) fn gather(
                         continue;
                     }
                     let Some(value) = (if size == 8 {
-                        image.image().read_u64(rva as usize)
+                        crate::work_meter::image(image).read_u64(rva as usize)
                     } else {
-                        image.image().read_u32(rva as usize).map(u64::from)
+                        crate::work_meter::image(image)
+                            .read_u32(rva as usize)
+                            .map(u64::from)
                     }) else {
                         continue;
                     };

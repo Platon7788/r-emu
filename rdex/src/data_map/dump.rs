@@ -372,6 +372,7 @@ impl DumpSource for LoaderSource<'_, '_, '_> {
 
     fn read_dump(&self, va: u64, buf: &mut [u8]) -> bool {
         use remu64::memory::MemoryTrait;
+        crate::work_meter::read(buf.len());
         self.memory.dump().read(va, buf).is_ok()
     }
 
@@ -383,7 +384,7 @@ impl DumpSource for LoaderSource<'_, '_, '_> {
         let Some(end) = start.checked_add(buf.len()) else {
             return false;
         };
-        match file.image().get(start..end) {
+        match crate::work_meter::image(file).get(start..end) {
             Some(bytes) => {
                 buf.copy_from_slice(&bytes);
                 true
