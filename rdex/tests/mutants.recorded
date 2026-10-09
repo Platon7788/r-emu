@@ -278,8 +278,8 @@ reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check
 # (37 caught, 7 rustc rejections) and 19 of `minidump_modules.rs` (17 caught
 # — the 2 re-measured voids among them — and 2 rustc rejections). Added below.
 file: rdex/src/minidump_modules/module_set.rs
-measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs; plus 44 in fix round M-FINAL2 over 92a68228; plus the S1-S8 diff (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/s1-s8.diff, worktree k2int over d145e078, output D:/w8t/k2mut/s1s8); its survivors closed by hand injection over 63ddd957 plus the closing tests, 2026-10-08
-counts: generated=514 caught=405 missed=56 unviable=52 timeout=1 unmeasured=0
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs; plus 44 in fix round M-FINAL2 over 92a68228; plus the S1-S8 diff (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/s1-s8.diff, worktree k2int over d145e078, output D:/w8t/k2mut/s1s8); its survivors closed by hand injection over 63ddd957 plus the closing tests, 2026-10-08; plus 11 in the extent-witness lines of 04c4b559 (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 10 caught, 1 unviable (rustc E0277: no Default for ModuleExtent), 0 missed
+counts: generated=525 caught=415 missed=56 unviable=53 timeout=1 unmeasured=0
 note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
 survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
 reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
@@ -409,8 +409,8 @@ reason: NOT A GAP. `0x20 ^ PAGE_EXECUTE_ANY` is still non-zero, so the fixture's
 # `the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings`
 # went red both times; the file was restored byte for byte and touched.
 file: rdex/src/minidump_modules.rs
-measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b; plus 19 in fix round M-FINAL2 over 92a68228, three runs; plus the S1-S8 diff (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/s1-s8.diff, worktree k2int over d145e078, output D:/w8t/k2mut/s1s8); its survivors closed by hand injection over 63ddd957 plus the closing tests, 2026-10-08
-counts: generated=134 caught=112 missed=5 unviable=17 timeout=0 unmeasured=0
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b; plus 19 in fix round M-FINAL2 over 92a68228, three runs; plus the S1-S8 diff (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/s1-s8.diff, worktree k2int over d145e078, output D:/w8t/k2mut/s1s8); its survivors closed by hand injection over 63ddd957 plus the closing tests, 2026-10-08; plus 17 in the reserved-row and claim lines of 4da3ad38 and 04c4b559 (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 15 caught, 1 unviable (rustc E0277: no Default for HiddenModule), 1 missed and closed below
+counts: generated=151 caught=127 missed=6 unviable=18 timeout=0 unmeasured=0
 survivor: rdex/src/minidump_modules.rs:1773:9: replace MinidumpLoader<'_>::hidden_under -> Result<(Vec<HiddenModule>, Diagnostics)> with Ok((vec![], Default::default()))
 reason: CLOSED by both_doors_judge_allocation_bases_with_the_other_worlds_ldr_images (objects/tests/dump_wiring.rs): the hidden door's diagnostics must carry PE0231 and PE0232 from a hand-laid WOW64 dump; an empty answer fails it; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
 survivor: rdex/src/minidump_modules.rs:2311:25: replace && with || in memory_info_evidence
@@ -421,6 +421,8 @@ survivor: rdex/src/minidump_modules.rs:2311:45: replace < with <= in memory_info
 reason: NOT A GAP. The fixture address is strictly below the run end, so < and <= agree.
 survivor: rdex/src/minidump_modules.rs:2311:68: replace + with * in memory_info_evidence
 reason: NOT A GAP. run.base * span is larger than run.base + span for this fixture, and the header is below both.
+survivor: rdex/src/minidump_modules.rs:2367:34: replace || with && in image_allocations
+reason: CLOSED by an_image_allocation_reaches_its_reserved_rows: the fixture gains a committed row of another type, which is no image allocation; under `&&` it is kept as (0x400000, 0x1000); injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
 # ---------------------------------------------------------------------------
 # Task K2 mutation sweep (2026-10-06/07, worktree wk2): the object census
 # (rdex/src/objects/{mod,prepare,dataflow}.rs) and rdex/src/wow64_context.rs.
@@ -455,10 +457,10 @@ reason: NOT A GAP. run.base * span is larger than run.base + span for this fixtu
 # the argument. Each says which mutation survives; none is claimed harmless.
 
 file: rdex/src/objects/mod.rs
-measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 651 mutants: caught 391, missed 127, unviable 83, link-void 43, timeout 7
-counts: generated=660 caught=542 missed=22 unviable=84 timeout=12 unmeasured=0
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 651 mutants: caught 391, missed 127, unviable 83, link-void 43, timeout 7; plus 14 in the lines 185b56fe changed (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 11 caught, 2 unviable (rustc E0277: no Default for Census, LifeAnalysis), 1 missed and closed below
+counts: generated=674 caught=553 missed=23 unviable=86 timeout=12 unmeasured=0
 survivor: rdex/src/objects/mod.rs:2946:55: replace && with || in LifeAnalysis::new_under
-reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in LifeAnalysis::new_under`.
+reason: CLOSED by only_a_store_ceiling_cuts_every_lifecycle: the stores-short predicate, the same mutant the k2r-ab1 run found at 2991:55 (closed there, below); injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
 survivor: rdex/src/objects/mod.rs:2486:23: replace += with *= in Analysis<'_>::identify
 reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace += with *= in Analysis<'_>::identify`.
 survivor: rdex/src/objects/mod.rs:3972:35: replace - with + in free_slots
@@ -501,6 +503,8 @@ survivor: rdex/src/objects/mod.rs:3010:25: replace || with && in LifeAnalysis::n
 reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in LifeAnalysis::new_under`.
 survivor: rdex/src/objects/mod.rs:3010:41: replace || with && in LifeAnalysis::new_under
 reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:2991:55: replace && with || in LifeAnalysis::new_under
+reason: CLOSED by only_a_store_ceiling_cuts_every_lifecycle: a refusal of another code (PE0191 on "vptr stores") and the deleting-destructor search's own ceiling each leave the parked constructor deciding (in_construction); under `||` either reads as stores short and the object is unknown; injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
 
 file: rdex/src/objects/prepare.rs
 measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 442 mutants: caught 253, missed 142, unviable 16, link-void 25, timeout 6
@@ -615,8 +619,8 @@ survivor: rdex/src/objects/dataflow.rs:629:44: replace || with && in Walk::this_
 reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in Walk::this_offset`.
 
 file: rdex/src/objects/dump.rs
-measured: 2026-10-06, worktree k2int, cargo-mutants 27 over commit bacc6f9 plus the closing tests through c2855b9; output D:/w8t/k2mut/dump-s10 (262), dump-s10b (Reservations), dump-s10f (unread_scanned and section_rows, each copy built its own target on D:), dump-s10g (the unknown-stretch page arithmetic); plus 13 in the S8/S9 lines changed by the K2 review round (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, worktree k2int over af92a69b, output D:/w8t/k2mut/k2r, 2026-10-09): 10 caught, 3 unviable (rustc E0277: no Default for ThreadWorlds, Reservations, StackBaseVerdict), 0 missed
-counts: generated=275 caught=219 missed=39 unviable=17 timeout=0 unmeasured=0
+measured: 2026-10-06, worktree k2int, cargo-mutants 27 over commit bacc6f9 plus the closing tests through c2855b9; output D:/w8t/k2mut/dump-s10 (262), dump-s10b (Reservations), dump-s10f (unread_scanned and section_rows, each copy built its own target on D:), dump-s10g (the unknown-stretch page arithmetic); plus 13 in the S8/S9 lines changed by the K2 review round (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, worktree k2int over af92a69b, output D:/w8t/k2mut/k2r, 2026-10-09): 10 caught, 3 unviable (rustc E0277: no Default for ThreadWorlds, Reservations, StackBaseVerdict), 0 missed; plus 17 in the lines 185b56fe changed (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 14 caught, 3 unviable (rustc E0277: no Default for Census, Selected), 0 missed
+counts: generated=292 caught=233 missed=39 unviable=20 timeout=0 unmeasured=0
 survivor: rdex/src/objects/dump.rs:376:63: replace + with * in evidence_of
 reason: NOT A GAP. Both products ask read_up_to for more bytes than the parser uses (the COFF magic and the two directories sit inside the smaller sum). The read already stops at the captured end, so the evidence does not change.
 survivor: rdex/src/objects/dump.rs:376:56: replace + with * in evidence_of
