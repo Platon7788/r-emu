@@ -519,3 +519,10 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + limits::MAX_DATA_DUMP_COMPARE_BYTES
 + limits::MAX_DATA_ITEM_VALUE_BYTES
 + limits::MAX_ONEXIT_ENTRIES
+# Task R30.2 (VectRE request R30.2): the debug directory's readers answer
+# a payload they cannot read as that entry's DebugPayload::NotRead { size,
+# refusal } (PE0239..PE0243 about DebugRange::Payload), and a payload only
+# in the file as DebugPayload::FileOnly { size, file_offset }; a fault of
+# the directory or of an entry's own bytes still refuses the whole
+# directory. Two variants of the non_exhaustive DebugPayload and the
+# method PeSymbolizer::debug_directory_refusal, none an item of its own
