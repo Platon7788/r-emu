@@ -834,7 +834,7 @@ fn data_tables(rows: &[Row]) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## The data map (tasks K3a, K3b)\n\nThe claims are rdex::data_map's (task K3b: artifact sources only), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size, `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
+        "\n## The data map (tasks K3a, K3b, K3f)\n\nThe claims are rdex::data_map's (task K3b: artifact sources; task K3f: the code's access widths, the referenced strings, the relocated pointers), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size against the width the code accesses an item at (task K3f: a summary of the accesses, which a vector or x87 load makes wider than the type and a byte test narrower), `data-string` the referenced `??_C@` literals (the unreferenced ones are counted apart, below), `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
     );
     let _ = writeln!(
         out,
@@ -878,6 +878,29 @@ fn data_tables(rows: &[Row]) -> String {
             let shown: Vec<String> = cells.into_iter().map(|c| cell(metric, c)).collect();
             let _ = writeln!(out, "| {name} | {} |", shown.join(" | "));
         }
+    }
+    out.push_str(&string_scope_table(&with_data));
+    out
+}
+
+/// Task K3f: the string literals outside the string metric's scope — the
+/// ones the image does not reference, which `data-string` does not count —
+/// beside the ones it does, per group.
+fn string_scope_table(rows: &[&Row]) -> String {
+    let mut out = format!(
+        "\n### {}\n\nThe `??_C@` literals no instruction names and no relocated word points at (computed by the eval from each binary: a straight decode of the code sections and the relocations): the data map omits an unreferenced string (VectRE sign-off item 3), so these are outside the scope of `data-string`, whose truth is the referenced literals only.\n\n| group | outside the scope | in the scope |\n|---|---|---|\n",
+        eval::STRING_OUTSIDE_SCOPE
+    );
+    for (name, members) in data_groups(rows) {
+        let mut outside = 0;
+        let mut inside = 0;
+        for r in &members {
+            outside += count(&r.scores, eval::STRING_OUTSIDE_SCOPE, "scope").truth;
+            inside += eval::DATA_TIERS
+                .first()
+                .map_or(0, |tier| count(&r.scores, "data-string", tier).truth);
+        }
+        let _ = writeln!(out, "| {name} | {outside} | {inside} |");
     }
     out
 }

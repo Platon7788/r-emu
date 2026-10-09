@@ -46,6 +46,13 @@
 //! the base type (the element's for an array); `own` says whether the
 //! witness's own object file contributed the bytes.
 //!
+//! The `string` metric's scope (task K3f): a literal counts toward recall
+//! only when the image references it — an instruction names its RVA or a
+//! relocated word points at it, computed here from the binary
+//! ([`image_references`]), not hand-listed. The rest are counted in
+//! [`STRING_OUTSIDE_SCOPE`]: the data map omits an unreferenced string
+//! (VectRE sign-off item 3).
+//!
 //! A site's `targets` are groups separated by `,`, one per target function,
 //! each the function's RVA and its thunks' separated by `/`: a slot may hold
 //! any of them. The site is contained when every group has a member in the
@@ -88,7 +95,7 @@ use std::fmt::Write as _;
 
 use rdex::data_map::{
     CrtTableKind, DataMap, DataMapInputs, DataMapOptions, GlobalType, HeaderGlobal, ItemKind,
-    data_map,
+    Width, data_map,
 };
 use rdex::demangle::msvc_signature::MsvcSymbol;
 use rdex::function_map::{FunctionMap, NameSource};
@@ -824,14 +831,19 @@ pub fn answers(image: &PeImage) -> Answers {
         inputs = inputs.types(types);
     }
     match data_map(&parsed, &inputs, &DataMapOptions::new()) {
-        Ok(map) => out.data = data_answers(&map),
+        Ok(map) => {
+            out.data = data_answers(&map);
+            // Task K3f: the widths, and the string truth's scope.
+            out.data.widths = data_widths(&map);
+        }
         Err(e) => out.notes.push(format!("data_map: {e}")),
     }
+    out.data.string_reach = Some(image_references(image));
     out
 }
 
 /// The truth's item kind for a data-map item, or `None` for a kind the
-/// truth does not score (unknown bytes, strings until K3f).
+/// truth does not score (unknown bytes).
 pub fn truth_kind(kind: &ItemKind) -> Option<&'static str> {
     Some(match kind {
         ItemKind::VTable { .. } => "vtable",
@@ -856,6 +868,7 @@ pub fn truth_kind(kind: &ItemKind) -> Option<&'static str> {
         } => "global-class-array",
         ItemKind::Global { .. } => "global",
         ItemKind::Structure(_) => "structure",
+        ItemKind::String { .. } => "string",
         _ => return None,
     })
 }
@@ -1177,6 +1190,10 @@ pub struct DataAnswers {
     pub crt: BTreeSet<(String, char, u32, u32)>,
     /// (tier, registered function rva) of each `atexit` entry.
     pub atexit: BTreeSet<(String, u32)>,
+    /// The RVAs the image references (task K3f, [`image_references`]): a
+    /// string literal is in the string metric's scope when its RVA is one.
+    /// `None`: no image was read, and every literal is in scope.
+    pub string_reach: Option<BTreeSet<u32>>,
 }
 
 /// The data metric (task K3a; the "oracle and its floors" of the K3 design):
@@ -1187,7 +1204,17 @@ pub struct DataAnswers {
 /// something, so a claim of a kind the truth lacks still shows.
 pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
     let mut s = Scores::new();
-    let items = truth.data.items(&truth.vtables);
+    let (items, outside) = string_scope(truth.data.items(&truth.vtables), answers);
+    if outside > 0 {
+        s.insert(
+            (STRING_OUTSIDE_SCOPE.to_string(), "scope".to_string()),
+            Count {
+                truth: outside,
+                claims: 0,
+                matched: 0,
+            },
+        );
+    }
     let empty = BTreeSet::new();
     let mut put = |metric: &str, tier: &str, count: Count| {
         if count.truth > 0 || count.claims > 0 {
@@ -1286,6 +1313,117 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
         put("atexit-entries", tier, Count::of(&truth_atexit, &claims));
     }
     s
+}
+
+// ── Task K3f: the string scope and the widths ──────────────────────────────
+
+/// The bucket of string literals outside the string metric's scope: the
+/// literals the image does not reference (no instruction names one, no
+/// relocated word points at one), most of them a static CRT's.
+pub const STRING_OUTSIDE_SCOPE: &str = "data-string-outside-the-scope";
+
+/// `items` with the string truth cut to the literals the image references
+/// (`answers.string_reach`), and how many it left outside the scope. A
+/// literal no code and no pointer reaches is not one the data map is asked
+/// to find (VectRE sign-off item 3: unreferenced strings are omitted).
+pub fn string_scope(
+    mut items: BTreeMap<&'static str, BTreeSet<u32>>,
+    answers: &DataAnswers,
+) -> (BTreeMap<&'static str, BTreeSet<u32>>, usize) {
+    let Some(reach) = &answers.string_reach else {
+        return (items, 0);
+    };
+    let mut outside = 0;
+    if let Some(strings) = items.get_mut("string") {
+        let before = strings.len();
+        strings.retain(|rva| reach.contains(rva));
+        outside = before - strings.len();
+    }
+    (items, outside)
+}
+
+/// The RVAs `image` references, computed from the binary by the eval
+/// itself rather than by the reader it judges: every address a straight
+/// decode of each executable section names through a RIP-relative or an
+/// absolute memory operand or an immediate, and every relocated word's
+/// value, where it lies inside the image.
+pub fn image_references(image: &PeImage) -> BTreeSet<u32> {
+    use iced_x86::{Decoder, DecoderOptions, OpKind, Register};
+    use rdex::pe_relocations::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks};
+    let base = image.base();
+    let size = image.size_of_image();
+    let rva = |va: u64| {
+        va.checked_sub(base)
+            .filter(|r| *r < size)
+            .and_then(|r| u32::try_from(r).ok())
+    };
+    let mut out = BTreeSet::new();
+    let bitness = if image.is_64_bit() { 64 } else { 32 };
+    for section in image.sections() {
+        if section.characteristics & 0x2000_0000 == 0 {
+            continue;
+        }
+        let len = section.raw_size.min(section.mapped_size) as usize;
+        let start = section.rva as usize;
+        let Some(bytes) = image.image().get(start..start + len) else {
+            continue;
+        };
+        let mut decoder =
+            Decoder::with_ip(bitness, &bytes, base + start as u64, DecoderOptions::NONE);
+        for instruction in &mut decoder {
+            if instruction.is_invalid() {
+                continue;
+            }
+            if instruction.is_ip_rel_memory_operand() {
+                out.extend(rva(instruction.ip_rel_memory_address()));
+            } else if instruction.memory_base() == Register::None
+                && instruction.memory_displ_size() >= 4
+            {
+                out.extend(rva(instruction.memory_displacement64()));
+            }
+            for i in 0..instruction.op_count() {
+                let value = match instruction.op_kind(i) {
+                    OpKind::Immediate64 => instruction.immediate64(),
+                    OpKind::Immediate32to64 => instruction.immediate32to64() as u64,
+                    OpKind::Immediate32 => u64::from(instruction.immediate32()),
+                    _ => continue,
+                };
+                out.extend(rva(value));
+            }
+        }
+    }
+    // The table itself: a load at the preferred base applies none.
+    let blocks = relocation_blocks(image).map(|(b, _)| b).unwrap_or_default();
+    for block in &blocks {
+        for &(kind, offset) in &block.entries {
+            let at = block.page_rva.wrapping_add(u32::from(offset)) as usize;
+            let value = match kind {
+                IMAGE_REL_BASED_DIR64 => image.image().read_u64(at),
+                IMAGE_REL_BASED_HIGHLOW => image.image().read_u32(at).map(u64::from),
+                _ => None,
+            };
+            out.extend(value.and_then(rva));
+        }
+    }
+    out
+}
+
+/// The width the data map claims from the code's accesses (task K3f), at
+/// each accessed item and each of its accessed offsets, at its tier: the
+/// summary width. A relocated pointer's width is the pointer's, not a
+/// width measured from the code, and is not claimed here.
+pub fn data_widths(map: &DataMap) -> BTreeSet<(String, u32, u64)> {
+    let mut out = BTreeSet::new();
+    for item in map.walk() {
+        if let ItemKind::Unknown {
+            width: Width::Accessed { bytes, .. },
+            ..
+        } = &item.kind
+        {
+            out.insert((item.tier.name().to_string(), item.start, u64::from(*bytes)));
+        }
+    }
+    out
 }
 
 /// Whether the truth's `base` records make `class` derive from `base`,
