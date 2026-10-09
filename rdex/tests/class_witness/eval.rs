@@ -95,7 +95,7 @@ use std::fmt::Write as _;
 
 use rdex::data_map::{
     CrtTableKind, DataMap, DataMapInputs, DataMapOptions, GlobalType, HeaderGlobal, ItemKind,
-    Width, data_map,
+    StringEncoding, Width, data_map,
 };
 use rdex::demangle::msvc_signature::MsvcSymbol;
 use rdex::function_map::{FunctionMap, NameSource};
@@ -230,6 +230,29 @@ pub struct TruthDatum {
     pub own: Option<bool>,
     /// The element count of an array (`count=`), `None` for a scalar.
     pub count: Option<u64>,
+    /// The PDB's type text (`type=`), empty where the record has none.
+    pub ty: String,
+}
+
+impl TruthDatum {
+    /// The string encoding of a character array (task K3h): `narrow` for
+    /// an array of `char`, `wide` for an array of `wchar_t`, by the
+    /// element's type text with its qualifiers taken off and its element
+    /// width; `None` for anything else (`unsigned char`, `char16_t`, a
+    /// scalar).
+    pub fn text_encoding(&self) -> Option<&'static str> {
+        self.count?;
+        let element = self.ty.split('[').next()?;
+        let bare: Vec<&str> = element
+            .split_whitespace()
+            .filter(|w| !matches!(*w, "const" | "volatile"))
+            .collect();
+        match (bare.as_slice(), self.width) {
+            (["char"], Some(1)) => Some("narrow"),
+            (["wchar_t"], Some(2)) => Some("wide"),
+            _ => None,
+        }
+    }
 }
 
 /// The data records of a truth file (task K3a).
@@ -404,6 +427,7 @@ fn parse_data(data: &mut DataTruth, fields: &[&str]) -> Result<(), String> {
                 _ => None,
             },
             count: named(fields, "count").and_then(|c| c.parse().ok()),
+            ty: named(fields, "type").unwrap_or("").to_string(),
         }),
         "pubdata" => {
             data.pubdata
@@ -914,6 +938,17 @@ pub fn truth_kind(kind: &ItemKind) -> Option<&'static str> {
 /// at its tier, and the CRT tables found.
 pub fn data_answers(map: &DataMap) -> DataAnswers {
     let mut out = DataAnswers::default();
+    for item in map.walk() {
+        if let ItemKind::String { encoding, .. } = &item.kind {
+            let encoding = match encoding {
+                StringEncoding::Narrow => "narrow",
+                StringEncoding::Utf16 => "wide",
+                _ => continue,
+            };
+            out.string_encodings
+                .insert((item.tier.name().to_string(), item.start), encoding);
+        }
+    }
     for item in map.items() {
         if let Some(kind) = truth_kind(&item.kind) {
             // A vtable is the truth's at its address point: past the RTTI
@@ -1298,6 +1333,9 @@ pub struct DataAnswers {
     pub classes: BTreeSet<(String, u32, String)>,
     /// (tier, rva, width in bytes) of each item a width is claimed for.
     pub widths: BTreeSet<(String, u32, u64)>,
+    /// (tier, start rva) -> `narrow` or `wide`, the encoding of each string
+    /// claimed, at any level (task K3h).
+    pub string_encodings: BTreeMap<(String, u32), &'static str>,
     /// (tier, table letter, `__x?_a`, `__x?_z`) of each CRT table found.
     pub crt: BTreeSet<(String, char, u32, u32)>,
     /// (tier, registered function rva) of each `atexit` entry.
@@ -1553,15 +1591,53 @@ pub fn judge_items(truth: &Truth, answers: &DataAnswers) -> BTreeMap<(String, St
         if scoped.get(kind.as_str()).unwrap_or(&empty).contains(start) {
             row.found.insert(*start);
         }
-        row.record(judge(truth, &all, kind, *start, end), *start, end);
+        let verdict = if text_claim(truth, answers, tier, kind, *start, end) {
+            Judgment::Right
+        } else {
+            judge(truth, &all, kind, *start, end)
+        };
+        row.record(verdict, *start, end);
     }
     for (tier, kind, start, end) in &answers.children {
         let row = out
             .entry((format!("{kind}-child"), tier.clone()))
             .or_default();
-        row.record(judge(truth, &all, kind, *start, *end), *start, *end);
+        let verdict = if text_claim(truth, answers, tier, kind, *start, *end) {
+            Judgment::Right
+        } else {
+            judge(truth, &all, kind, *start, *end)
+        };
+        row.record(verdict, *start, *end);
     }
     out
+}
+
+/// Whether a string claim at `[start, end)` lies inside a character array
+/// of the truth whose element type its encoding matches (task K3h): a
+/// `char[N]` or `wchar_t[N]` global holding terminated text is a `String`
+/// in the map, the bytes the PDB types as an array of characters, so the
+/// claim is right there although the truth's item at its start is a
+/// `global`. A narrow string in a `wchar_t` array, or one running past the
+/// array's end, is judged as any other claim.
+pub fn text_claim(
+    truth: &Truth,
+    answers: &DataAnswers,
+    tier: &str,
+    kind: &str,
+    start: u32,
+    end: u32,
+) -> bool {
+    if kind != "string" {
+        return false;
+    }
+    let Some(encoding) = answers.string_encodings.get(&(tier.to_string(), start)) else {
+        return false;
+    };
+    truth.data.gdata.iter().any(|d| {
+        d.text_encoding() == Some(*encoding)
+            && d.rva <= start
+            && u64::from(end) <= u64::from(d.rva) + d.size
+    })
 }
 
 /// Every width claim judged (task K3e-R1), by (`width` or `width-child`,

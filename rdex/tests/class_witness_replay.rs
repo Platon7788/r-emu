@@ -694,6 +694,43 @@ fn a_claim_is_wrong_only_where_the_truth_covers_and_contradicts_it() {
     );
 }
 
+/// Task K3h: a `char[N]` or `wchar_t[N]` global holding terminated text is
+/// a `String` in the map. A string claim inside such an array, within its
+/// bounds and in the encoding of its element type, is right; one in the
+/// other encoding, one running past the array, and one in an array of
+/// another element type (`unsigned char`) stay wrong.
+#[test]
+fn a_string_in_a_character_array_of_its_encoding_is_right() {
+    use eval::{DataAnswers, score_data};
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x64\tptr=8\n",
+        "gdata\t00002000\tg_text\tscope=global\tsection=.rdata\tsize=16\tkind=global\tclass=-\tcount=16\twidth=1\town=1\ttype=const char[16]\n",
+        "gdata\t00002100\tg_wide\tscope=global\tsection=.rdata\tsize=16\tkind=global\tclass=-\tcount=8\twidth=2\town=1\ttype=const wchar_t[8]\n",
+        "gdata\t00002200\tg_bytes\tscope=global\tsection=.rdata\tsize=16\tkind=global\tclass=-\tcount=16\twidth=1\town=1\ttype=unsigned char[16]\n",
+        "gdata\t00002300\tg_more\tscope=global\tsection=.rdata\tsize=16\tkind=global\tclass=-\tcount=16\twidth=1\town=1\ttype=char[16]\n",
+    ))
+    .expect("the truth parses");
+    let tier = || "inferred".to_string();
+    let mut answers = DataAnswers::default();
+    for (start, end, encoding) in [
+        (0x2000, 0x2010, "narrow"),
+        (0x2100, 0x2110, "wide"),
+        (0x2104, 0x210c, "narrow"),
+        (0x2200, 0x2210, "narrow"),
+        (0x2300, 0x2318, "narrow"),
+    ] {
+        let key = (tier(), "string".to_string(), start);
+        answers.item_ends.insert(key.clone(), end);
+        answers.items.insert(key);
+        answers.string_encodings.insert((tier(), start), encoding);
+    }
+    let scores = score_data(&truth, &answers);
+    let string = scores[&("data-string".to_string(), tier())];
+    // g_text and g_wide right; the narrow text in the wide array, the
+    // bytes and the overlong claim wrong.
+    assert_eq!((string.claims, string.matched), (5, 2), "{scores:?}");
+}
+
 /// Task K3e-R1: the unjudged claims are held to `UNJUDGED_CAPS`, so a map
 /// that grows claims where the PDB says nothing goes red rather than
 /// looking no worse. The caps name real rows, once each; the measured
