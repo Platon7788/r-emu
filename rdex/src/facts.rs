@@ -264,7 +264,12 @@
 //!   with a [`DebugRange`]; [`read_pe_debug_directory_typed`] and
 //!   [`read_pe_debug_directory_from_memory_typed`] answer it, and the two
 //!   `anyhow` doors' errors downcast to it. Both enums are
-//!   `#[non_exhaustive]`.
+//!   `#[non_exhaustive]`. And the census answers an address:
+//!   `Census::object_at(addr)`, a binary search over a sorted index built
+//!   with the census, names the innermost [`ReportedObject`] whose extent
+//!   `[start, end)` holds it; a [`ReportedObject`] gains `end` and
+//!   `extent`, an [`ObjectExtent`] (its heap block's end, or one past its
+//!   last vptr word).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -497,6 +502,8 @@ pub use crate::objects::{
     TypesReason, VftableHead, VptrStore, census, census_of_dump, function_spans, heads_of, prepare,
     write_facts,
 };
+// What an object's extent rests on, the range `Census::object_at` answers in (FACTS20)
+pub use crate::objects::ObjectExtent;
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

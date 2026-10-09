@@ -766,6 +766,8 @@ fn the_typed_words_project_into_the_corpus_format_unchanged() {
                     LifecycleReason::NoSeed,
                 ]),
             }),
+            end: 0x1238,
+            extent: ObjectExtent::Vptrs,
         }],
         words: vec![(8, 0x20, 0x30)],
         refusals: Vec::new(),
@@ -774,6 +776,7 @@ fn the_typed_words_project_into_the_corpus_format_unchanged() {
         seed_steps: 0,
         types_open: vec![TypesReason::ModulesCut, TypesReason::CodeUnread],
         stack_bases: BTreeMap::from([("stack_base_single_source".to_string(), 3)]),
+        index: ObjectIndex::default(),
     };
     let mut out = String::new();
     write_facts(&mut out, &census);
@@ -845,6 +848,7 @@ fn write_facts_names_each_refusal_by_its_code() {
         seed_steps: 0,
         types_open: Vec::new(),
         stack_bases: BTreeMap::new(),
+        index: ObjectIndex::default(),
     };
     let mut out = String::new();
     write_facts(&mut out, &census);
@@ -3642,6 +3646,9 @@ mod mutants;
 
 #[cfg(test)]
 mod dump_wiring;
+
+#[cfg(test)]
+mod object_at;
 
 /// The census's records over a module set (the integration of task MODSRC):
 /// the stream's modules first, in the stream's order and with the stream's

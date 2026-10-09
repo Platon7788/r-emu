@@ -435,7 +435,7 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + minidump_modules::SetModule
 + minidump_modules::TypedRun
 
-version 20 additive 2026-10-09 (task FACTS20, VectRE request R30: the debug directory of an image or of a mapped module, R30.1; its refusal typed and coded, R30-CODES)
+version 20 additive 2026-10-09 (task FACTS20, VectRE request R30: the debug directory of an image or of a mapped module, R30.1; its refusal typed and coded, R30-CODES; Census::object_at and each object's extent)
 baseline: 22516bdf70147b664149036092bf545eca5d102b
 # The debug directory: the PDB key and the other entries (R30.1)
 + pe_debug::DebugEntry
@@ -448,3 +448,5 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + pe_debug::PeDebugError
 + pe_debug::read_pe_debug_directory_from_memory_typed
 + pe_debug::read_pe_debug_directory_typed
+# What an object's extent rests on: the range Census::object_at answers in
++ objects::ObjectExtent
