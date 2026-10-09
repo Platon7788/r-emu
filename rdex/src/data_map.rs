@@ -49,7 +49,20 @@
 //! characters with a terminator is an `Inferred` [`ItemKind::String`]. The
 //! rules are in `data_map/references.rs`.
 //!
-//! **Not yet:** emulation certificates (K3d), the class of a global from its
+//! # Sources (task K3d: the emulation certificate)
+//!
+//! A static CRT's `_initterm` and `_initterm_e` have no import name, and its
+//! `__dyn_tls_init` is a TLS callback that takes no table argument. Each
+//! candidate is run in remu64, in a sandbox with every import stubbed and
+//! fixed step and page budgets, on sentinel tables it must walk in order
+//! (`data_map/certificate.rs`). A certified function makes the calls that
+//! pass it a table's bounds a consumer source, so the table can reach
+//! `Proven` by the same three-source rule; the local `atexit` wrapper is
+//! identified the same way. A candidate that fails is a `PE0250`, and one
+//! whose run reached a budget also leaves the map partial.
+//! [`DataMapOptions::emulation_certificates`]`(false)` turns all of it off.
+//!
+//! **Not yet:** the class of a global from its
 //! initializer (K3e), and a dump's values (K3g). The doors' signatures are
 //! final; the dump and memory doors build the artifact map of the image they
 //! read.
@@ -98,6 +111,7 @@ pub use crate::limits::{
 };
 
 mod arbiter;
+mod certificate;
 mod crt;
 mod references;
 mod sources;
@@ -339,8 +353,10 @@ impl fmt::Debug for DataMapInputs<'_> {
 }
 
 /// How a data map is built: a cancel probe, and whether emulation
-/// certificates may be run (on by default; task K3d is the first to run
-/// one, so in task K3b the switch changes nothing).
+/// certificates may be run (on by default; task K3d). Off, the map is the
+/// one the artifact and code sources give alone: no function is run, no
+/// `crt.emulation-certificate` proof or `PE0250` appears, and
+/// [`CrtTables::wrappers`] is empty.
 #[derive(Clone)]
 pub struct DataMapOptions {
     cancel: Option<HeldProbe>,
@@ -521,7 +537,9 @@ pub enum DataMapStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PartialReason {
-    /// A ceiling was reached (`PE0259`).
+    /// A ceiling was reached (`PE0259`), or an emulation certificate's run
+    /// reached its budget (`PE0250`, task K3d: `MAX_CERTIFICATE_STEPS` or
+    /// `MAX_CERTIFICATE_PAGES`).
     #[non_exhaustive]
     Ceiling {
         /// The constant's name (`MAX_DATA_ITEMS_PER_IMAGE`).
@@ -1004,6 +1022,48 @@ pub struct CrtTables {
     /// The kinds not looked for by this build: none since task K3c, which
     /// looks for every kind (a kind no source reaches is in `not_found`).
     pub not_searched: Vec<CrtTableKind>,
+    /// The image's own CRT functions an emulation certificate identified
+    /// (task K3d): a static CRT's `_initterm` and `_initterm_e`, the
+    /// `__dyn_tls_init` TLS callback, the local `atexit` wrapper. Empty when
+    /// [`DataMapOptions::emulation_certificates`] is off.
+    pub wrappers: Vec<CrtWrapper>,
+}
+
+/// A function of the image an emulation certificate identified as a CRT
+/// function (task K3d, design D2's T2): run in a sandbox on sentinels, it
+/// did what that CRT function does. A behavioural witness on the inputs it
+/// was run on, so `Inferred`; its proof is a `crt.emulation-certificate`
+/// step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CrtWrapper {
+    /// The function's RVA.
+    pub function: u32,
+    /// What it behaves as.
+    pub role: CrtWrapperRole,
+    /// How sure.
+    pub tier: Tier,
+    /// Why.
+    pub proofs: Vec<ProofStep>,
+}
+
+/// What a certified CRT function behaves as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CrtWrapperRole {
+    /// `_initterm(first, last)`: calls every non-null slot of
+    /// `[first, last)` in order, whatever each returns.
+    Initterm,
+    /// `_initterm_e(first, last)`: the same walk, stopping on a non-zero
+    /// return, which it returns.
+    InittermE,
+    /// `__dyn_tls_init`: a TLS callback that, on a thread attach, calls
+    /// every slot of the `__xd` table in order.
+    DynTlsInit,
+    /// The `atexit` wrapper: hands the function it is given to a CRT
+    /// `atexit`-family import (`_crt_atexit`, `_register_onexit_function`,
+    /// …). Which table it registers in is task K3e's and K3g's.
+    Atexit,
 }
 
 /// One CRT table.

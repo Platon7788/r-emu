@@ -296,7 +296,12 @@
 //!   its access count), the referenced strings, the relocated pointers read
 //!   from the relocation table itself, the ceilings
 //!   [`MAX_DATA_REFERENCED_ADDRESSES`], [`MAX_DATA_STRING_BYTES`] and
-//!   [`MAX_DATA_STRING_SCAN_BYTES`], and `PE0258`.
+//!   [`MAX_DATA_STRING_SCAN_BYTES`], and `PE0258`. Task K3d adds the
+//!   emulation certificate: a static CRT's `_initterm` and `_initterm_e`,
+//!   its `__dyn_tls_init` and its `atexit` wrapper, run in a sandbox and
+//!   listed in [`CrtTables::wrappers`] as [`CrtWrapper`]s with their
+//!   [`CrtWrapperRole`]; the `crt.emulation-certificate` proof step;
+//!   `PE0250`; and the switch [`DataMapOptions::emulation_certificates`].
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -545,6 +550,8 @@ pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
 pub use crate::limits::{
     MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
 };
+// Task K3d: the CRT functions an emulation certificate identified
+pub use crate::data_map::{CrtWrapper, CrtWrapperRole};
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

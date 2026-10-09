@@ -431,6 +431,26 @@ pub enum ProofStep {
         /// The end bracket's RVA.
         end: u32,
     },
+    /// remu64 ran the local function at `function` in the certificate
+    /// sandbox and it behaves as `role` (`_initterm`, `_initterm_e`,
+    /// `__dyn_tls_init`, `atexit`) on the sentinels it was handed, in
+    /// `steps` instructions (task K3d, design D2's T2). For a table: the call
+    /// at `site` passes the constant arguments `table`, or (for
+    /// `__dyn_tls_init`, a TLS callback, `site` is `None`) the callback walks
+    /// the slots between the brackets `table` and nothing past them.
+    #[non_exhaustive]
+    CrtEmulationCertificate {
+        /// The certified function's VA.
+        function: u64,
+        /// What it behaves as.
+        role: String,
+        /// The calling instruction, for a call that passes the table.
+        site: Option<u64>,
+        /// The table's brackets, as RVAs, when the certificate is a table's.
+        table: Option<(u32, u32)>,
+        /// The instructions the certificate's runs executed.
+        steps: u64,
+    },
 }
 
 impl ProofStep {
@@ -468,6 +488,7 @@ impl ProofStep {
             ProofStep::AccessWidth { .. } => "data.access-width",
             ProofStep::CrtConsumer { .. } => "crt.consumer-import",
             ProofStep::CrtBracket { .. } => "crt.bracket",
+            ProofStep::CrtEmulationCertificate { .. } => "crt.emulation-certificate",
         }
     }
 }
@@ -638,6 +659,29 @@ impl fmt::Display for ProofStep {
                 f,
                 "the words at RVA {start:#x} and RVA {end:#x} are null brackets in one section, a whole number of words apart"
             ),
+            ProofStep::CrtEmulationCertificate {
+                function,
+                role,
+                site,
+                table,
+                steps,
+            } => {
+                write!(
+                    f,
+                    "the function at {function:#x}, run in the emulation sandbox on sentinels, behaves as `{role}` ({steps} instructions)"
+                )?;
+                match (site, table) {
+                    (Some(site), Some((a, z))) => write!(
+                        f,
+                        ", and the call at {site:#x} passes it the constant arguments RVA {a:#x} and RVA {z:#x}"
+                    ),
+                    (None, Some((a, z))) => write!(
+                        f,
+                        ", calling each slot between the brackets at RVA {a:#x} and RVA {z:#x} in order and nothing past them"
+                    ),
+                    _ => Ok(()),
+                }
+            }
         }
     }
 }
@@ -816,6 +860,16 @@ mod tests {
                 },
                 "crt.bracket",
             ),
+            (
+                ProofStep::CrtEmulationCertificate {
+                    function: 0x1000,
+                    role: "_initterm".into(),
+                    site: Some(0x1100),
+                    table: Some((0x3000, 0x3010)),
+                    steps: 40,
+                },
+                "crt.emulation-certificate",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -832,8 +886,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 30, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 29, "29 distinct ids");
+        assert_eq!(pinned.len(), 31, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 30, "30 distinct ids");
     }
 
     #[test]

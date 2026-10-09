@@ -494,3 +494,6 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + limits::MAX_DATA_REFERENCED_ADDRESSES
 + limits::MAX_DATA_STRING_BYTES
 + limits::MAX_DATA_STRING_SCAN_BYTES
+# The CRT functions an emulation certificate identified, PE0250 (task K3d)
++ data_map::CrtWrapper
++ data_map::CrtWrapperRole

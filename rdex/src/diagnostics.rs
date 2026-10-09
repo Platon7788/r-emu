@@ -218,6 +218,7 @@
 //! | `PE0247` | `crt-table-not-found` | Note | a CRT table kind (`__xi`, `__xc`, `__xp`, `__xt`, `__xd`, `__xl`) was searched for and not found: the message names every method tried (the POGO groups, the `_initterm`/`_initterm_e` import calls, the bracket bytes, the TLS directory) and why each failed; "not found" is never "absent" (task K3c) |
 //! | `PE0248` | `crt-table-bounds-disagree` | Degraded | the POGO groups, the consumer call's constant arguments and the bracket bytes (null sentinels at both ends) disagree on a CRT table's bounds: every source's bounds are listed, and a table whose bounds two sources give differently is refused, never picked (task K3c) |
 //! | `PE0249` | `crt-entry-not-function` | Degraded | a non-null slot of a found CRT table is not a function entry by evidence (the function map, a run of function entries the pointer-table scan found, or, for a table two sources agree on, a target in an executable section, which the CRT calls): the entry is kept, unconstructed (task K3c) |
+//! | `PE0250` | `crt-wrapper-uncertified` | Degraded / Note | a candidate CRT function — a local function called with a table's two constant bounds (`_initterm`, `_initterm_e`), a TLS callback (`__dyn_tls_init`), a function an initializer hands a function to (`atexit`) — was run in the emulation sandbox and is not certified: the message says what it did instead (the sentinels it called, the import it reached, the memory it touched outside the sandbox), or which budget it reached and the count, and a budget reached leaves the map partial; as a `Note`, an `atexit` candidate that is simply not one (task K3d) |
 //! | `PE0256` | `tls-callbacks-disagree` | Degraded | the TLS directory's callback array and the `.CRT$XLA`/`.CRT$XLZ` groups or their null brackets disagree: the `__xl` table is not found, and the directory's own array stays the TLS callbacks (task K3c) |
 //! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
 //! | `PE0258` | `string-unterminated` | Degraded | a run of valid characters at an address the code or a relocation references does not end within [`MAX_DATA_STRING_BYTES`](crate::limits::MAX_DATA_STRING_BYTES) or before its section's bytes end: it is not a string of the data map, and the message names where it was read and how far (task K3f) |
@@ -1034,6 +1035,10 @@ pub const CRT_TABLE_BOUNDS_DISAGREE: &str = "PE0248";
 /// `PE0249`. A non-null CRT table slot that is not a function entry by
 /// evidence: the entry is kept, unconstructed.
 pub const CRT_ENTRY_NOT_FUNCTION: &str = "PE0249";
+/// `PE0250`. A candidate CRT function's emulation certificate failed: it
+/// did not do what the CRT function does, it touched memory outside the
+/// sandbox, or it ran out of budget.
+pub const CRT_WRAPPER_UNCERTIFIED: &str = "PE0250";
 /// `PE0256`. The TLS directory's callback array and the `__xl` groups or
 /// their brackets disagree.
 pub const TLS_CALLBACKS_DISAGREE: &str = "PE0256";
@@ -1970,6 +1975,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         severities: &[Severity::Degraded],
     },
     CodeEntry {
+        code: CRT_WRAPPER_UNCERTIFIED,
+        name: "crt-wrapper-uncertified",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
+    CodeEntry {
         code: TLS_CALLBACKS_DISAGREE,
         name: "tls-callbacks-disagree",
         severities: &[Severity::Degraded],
@@ -2128,13 +2138,14 @@ mod tests {
             assert_eq!(known_code(issued), Some(issued), "K3c issued {issued}");
         }
         assert_eq!(known_code("PE0258"), Some("PE0258"), "K3f issued PE0258");
+        assert_eq!(known_code("PE0250"), Some("PE0250"), "K3d issued PE0250");
         for later in [
-            "PE0250", "PE0251", "PE0252", "PE0253", "PE0254", "PE0255", "PE0261", "PE0262",
+            "PE0251", "PE0252", "PE0253", "PE0254", "PE0255", "PE0261", "PE0262",
         ] {
             assert_eq!(
                 known_code(later),
                 None,
-                "{later} is K3d, K3e or K3g's (or a fix round's), not issued by K3b, K3c or K3f"
+                "{later} is K3e or K3g's (or a fix round's), not issued by K3b, K3c, K3d or K3f"
             );
         }
         assert_eq!(

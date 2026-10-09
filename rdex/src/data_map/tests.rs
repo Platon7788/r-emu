@@ -1238,3 +1238,6 @@ fn the_safeseh_handler_table_is_a_proven_pointer_table_of_handler_rvas() {
 
 // Task K3c: the CRT tables, one test per code.
 mod crt;
+
+// Task K3d: the emulation certificates.
+mod certificate;
