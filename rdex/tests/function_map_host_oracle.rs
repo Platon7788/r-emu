@@ -2552,11 +2552,14 @@ mod rust_fixture;
 
 /// `VectRE`'s release binary (Rust, its full PDB beside it). With
 /// `RDEX_VECTRE_EXE` set the leg is **required** (the path must exist and
-/// its tail must match in full); unset, `VectRE/target/release/vectre.exe`
-/// in the first ancestor of this crate that has one is measured when it is
-/// there and the leg is a printed skip when it is not — another
-/// repository's build output never makes this gate red by being absent.
-/// The strict non-MSVC leg is the Rust fixture built from this repository.
+/// its tail must hold); unset, `VectRE/target/release/vectre.exe` in the
+/// first ancestor of this crate that has one is measured when it is there
+/// and the leg is a printed skip when it is not — another repository's
+/// build output never makes this gate red by being absent. Whatever build
+/// is found is a moving artifact: its tail floor is enforced only when its
+/// PDB GUID/age is one of [`VECTRE_TAIL_FLOORS`], the builds it was
+/// measured on. The strict non-MSVC leg is the Rust fixture built from this
+/// repository.
 #[allow(dead_code)]
 fn vectre_exe() -> Option<std::path::PathBuf> {
     if let Ok(path) = std::env::var("RDEX_VECTRE_EXE") {
@@ -2592,13 +2595,69 @@ const FIXTURE_COVERAGE_FLOORS: &[(&str, usize)] = &[
 
 /// The functions of `vectre.exe` its audit found only as data pointers,
 /// matched by name in its PDB: the `type_name<vect_db::decomp_query::*>`
-/// monomorphs and the `io::error` `DEFAULT` closure's `call_once` shim —
-/// eight in the 15:15 and 18:27 builds. Fewer is red (a partial match hides
-/// a regression as easily as a rename does).
+/// monomorphs and the `io::error` `DEFAULT` closure's `call_once` shim.
 ///
-/// measured: 8 on 2026-09-22 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+/// The floor is a property of **one build**, not of `VectRE`: a rebuild
+/// can inline, merge or drop a monomorph, so each row pins the build it was
+/// measured on by the `RSDS` GUID (text form) and age of `vectre.exe`'s
+/// debug directory. On a listed build fewer matches is red (a partial match
+/// hides a regression as easily as a rename does); on any other build the
+/// floor is printed as not enforced and only the build-independent rules
+/// hold — every match a start or a candidate, and at least one match.
+///
+/// Eight was measured on 2026-09-22 on the 15:15 and 18:27 builds, whose
+/// GUIDs were not recorded, so those builds have no row.
 #[allow(dead_code)]
-const VECTRE_TAIL_FLOOR: usize = 8;
+const VECTRE_TAIL_FLOORS: &[(&str, u32, usize)] = &[
+    // The 09:45 release build of VectRE 63becf7c.
+    // measured: 2026-10-09 by cargo test -p rdex --test function_map_host_oracle -- --nocapture
+    ("109A2DD1-5029-44FA-964A-DB6B5C0011EB", 1, 5),
+];
+
+/// The `RSDS` GUID and age of `image`'s debug directory, the GUID in the
+/// text form a symbol-server path uses.
+#[allow(dead_code)]
+fn pdb_key(image: &rdex::PeImage) -> Option<(String, u32)> {
+    rdex::read_pe_debug_directory(image)
+        .ok()?
+        .into_iter()
+        .find_map(|entry| match entry.payload {
+            rdex::pe_debug::DebugPayload::CodeView(info) => {
+                let g = info.guid;
+                let text = format!(
+                    "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                    u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+                    u16::from_le_bytes([g[4], g[5]]),
+                    u16::from_le_bytes([g[6], g[7]]),
+                    g[8],
+                    g[9],
+                    g[10],
+                    g[11],
+                    g[12],
+                    g[13],
+                    g[14],
+                    g[15]
+                );
+                Some((text, info.age))
+            }
+            _ => None,
+        })
+}
+
+/// The tail floor of the `vectre.exe` build `image` is: `Ok(floor)` when
+/// [`VECTRE_TAIL_FLOORS`] lists its GUID/age, `Err(why)` naming the build
+/// when it does not.
+#[allow(dead_code)]
+fn vectre_tail_floor(image: &rdex::PeImage) -> Result<usize, String> {
+    let Some((guid, age)) = pdb_key(image) else {
+        return Err("not enforced: the build has no RSDS record".to_string());
+    };
+    VECTRE_TAIL_FLOORS
+        .iter()
+        .find(|(g, a, _)| g.eq_ignore_ascii_case(&guid) && *a == age)
+        .map(|&(_, _, floor)| floor)
+        .ok_or_else(|| format!("not enforced: build {guid}/{age} is not a measured one"))
+}
 
 /// The map measured on images no MSVC compiler built, each against its
 /// **full** PDB (every function of a module with debug records a procedure
@@ -2711,10 +2770,12 @@ fn images_beyond_msvc_are_measured_against_their_full_pdbs() {
         for e in m.missed_reader_bug.iter().take(20) {
             eprintln!("  READER BUG {e}");
         }
-        let tail: Option<(Vec<&str>, usize)> = if label.starts_with("rdex_rust_fixture") {
+        let tail: Option<(Vec<&str>, Result<usize, String>)> = if label
+            .starts_with("rdex_rust_fixture")
+        {
             Some((
                 rust_fixture::TAIL_PATTERNS.to_vec(),
-                rust_fixture::TAIL_PATTERNS.len(),
+                Ok(rust_fixture::TAIL_PATTERNS.len()),
             ))
         } else if label == "vectre.exe" {
             Some((
@@ -2722,14 +2783,14 @@ fn images_beyond_msvc_are_measured_against_their_full_pdbs() {
                     "core::any::type_name<vect_db::decomp_query::",
                     "core::ops::function::FnOnce::call_once<core::io::error::impl$7::DEFAULT::closure_env$1,",
                 ],
-                VECTRE_TAIL_FLOOR,
+                vectre_tail_floor(image),
             ))
         } else {
             None
         };
         if let Some((patterns, floor)) = tail {
             red.extend(data_pointer_tail(
-                label, image, &map, &pdb, &patterns, floor,
+                label, image, &map, &pdb, &patterns, &floor,
             ));
         }
         // The site rules' cost is measured by the **pre-rules** reading, not
@@ -2791,7 +2852,7 @@ fn data_pointer_tail(
     map: &rdex::FunctionMap,
     pdb: &oracle::Pdb,
     patterns: &[&str],
-    floor: usize,
+    floor: &Result<usize, String>,
 ) -> Vec<String> {
     let tail: Vec<(u32, &str)> = pdb
         .procs
@@ -2822,13 +2883,20 @@ fn data_pointer_tail(
             )),
         }
     }
+    let floor_line = match floor {
+        Ok(floor) => format!("floor {floor}"),
+        Err(why) => format!("floor {why}"),
+    };
     eprintln!(
-        "  {label} tail: {} matched (floor {floor}), {found} a start or a candidate",
+        "  {label} tail: {} matched ({floor_line}), {found} a start or a candidate",
         tail.len()
     );
+    // On a build the floor was not measured on, one match is still owed:
+    // zero means the names are gone, and an empty tail proves nothing.
+    let floor = *floor.as_ref().unwrap_or(&1);
     if tail.len() < floor {
         red.push(format!(
-            "{label}: {} functions match the tail's names, below its floor {floor} — the names are gone from this build or only part of them match: update the patterns or retire the leg",
+            "{label}: {} functions match the tail's names, below its floor {floor} ({floor_line}) — the names are gone from this build or only part of them match: update the patterns or retire the leg",
             tail.len()
         ));
     }
