@@ -183,3 +183,80 @@ fn an_edited_object_list_never_answers_an_object_that_does_not_hold_the_address(
     assert_eq!(census.object_at(0x1000), None);
     assert_eq!(census.object_at(0x2000), None);
 }
+
+// The FACTS20 mutation sweep's survivors in the index and the lookup: each
+// test below names the mutant it was written against.
+
+/// An object whose extent is empty (`start == end`, which only a hand-made
+/// object can have) is in no segment: it neither answers at its start nor
+/// hides the object around it. Against `<` with `<=` in `ObjectIndex::of`,
+/// under which it opened at its start and, closed before it opened, never
+/// left the active set, naming itself from there to the container's end.
+#[test]
+fn an_empty_extent_is_in_no_segment_and_hides_nothing() {
+    let census = census_of(vec![object(8, 0x1000, 0x2000), object(8, 0x1800, 0x1800)]);
+    assert_eq!(census.index.segments, vec![(0x1000, 0x2000, 0)]);
+    let at = |addr: u64| census.object_at(addr).map(|o| o.start);
+    assert_eq!(at(0x17ff), Some(0x1000));
+    assert_eq!(at(0x1800), Some(0x1000));
+    assert_eq!(at(0x1fff), Some(0x1000));
+}
+
+/// Adjacent segments name different objects: where a boundary inside an
+/// object changes nothing (an earlier-starting object ends inside a later
+/// one), the two pieces are one segment. Against the merge guard
+/// `last.1 == at && last.2 == index` replaced with `false`, and its
+/// `last.1 == at` with `!=`, under which every boundary cut a segment.
+#[test]
+fn a_boundary_that_changes_no_answer_cuts_no_segment() {
+    let census = census_of(vec![object(8, 0x1000, 0x1100), object(8, 0x1080, 0x1200)]);
+    assert_eq!(
+        census.index.segments,
+        vec![(0x1000, 0x1080, 0), (0x1080, 0x1200, 1)],
+        "0x1100, where the first ends inside the second, is not a cut"
+    );
+    let census = census_of(vec![
+        object(8, 0x2000, 0x2010),
+        object(8, 0x2008, 0x2020),
+        object(8, 0x1000, 0x1100),
+        object(8, 0x0800, 0x1050),
+    ]);
+    assert!(
+        census
+            .index
+            .segments
+            .windows(2)
+            .all(|w| !(w[0].1 == w[1].0 && w[0].2 == w[1].2)),
+        "{:?}",
+        census.index.segments
+    );
+}
+
+/// A segment is `[from, to)`: the index names nothing at a segment's end
+/// when a gap follows it. Against `<` with `<=` in `ObjectIndex::at`, which
+/// `object_at`'s own check hides for an unedited census (the object named
+/// ends there too) and an edited one shows.
+#[test]
+fn a_segment_does_not_hold_its_end() {
+    let census = census_of(vec![object(8, 0x1000, 0x1010), object(8, 0x2000, 0x2010)]);
+    assert_eq!(census.index.at(0x100f), Some(0));
+    assert_eq!(census.index.at(0x1010), None);
+    assert_eq!(census.index.at(0x2010), None);
+    // An extent widened after indexing still answers only inside the
+    // segment the index was built with.
+    let mut census = census;
+    census.objects[0].end = 0x1800;
+    assert_eq!(census.object_at(0x1010), None);
+}
+
+/// `object_at` answers only an object that holds the address, also when
+/// the list was edited after indexing: an extent shrunk to `0x1008` is a
+/// miss at `0x1008`, its new end, and still a hit below it. Against `<`
+/// with `<=` in `Census::object_at`.
+#[test]
+fn an_extent_shrunk_after_indexing_is_a_miss_at_its_new_end() {
+    let mut census = census_of(vec![object(8, 0x1000, 0x1010)]);
+    census.objects[0].end = 0x1008;
+    assert_eq!(census.object_at(0x1007).map(|o| o.start), Some(0x1000));
+    assert_eq!(census.object_at(0x1008), None);
+}

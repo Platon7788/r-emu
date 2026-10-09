@@ -334,6 +334,33 @@ fn an_undeclared_debug_slot_is_no_directory_whatever_its_bytes_say() {
     );
 }
 
+/// A declared slot with either half zero is no directory: `VirtualAddress`
+/// 0 beside a non-zero `Size` is not read as six entries at RVA 0 (the
+/// headers), and a `Size` of 0 beside the real RVA is no entries. Each half
+/// alone decides (FACTS20 mutation sweep: `||` with `&&` in
+/// `mapped_debug_slot` survived without the first case).
+#[test]
+fn a_debug_slot_with_either_half_zero_is_no_directory() {
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let slot = base + Fixture::x64().directory_entry_offset(DIRECTORY_DEBUG) as u64;
+    for (rva, size) in [(0u32, 6 * 28u32), (RDATA_RVA, 0)] {
+        let mut memory = mapped_writable(&image);
+        memory.write(slot, &rva.to_le_bytes()).unwrap();
+        memory.write(slot + 4, &size.to_le_bytes()).unwrap();
+        assert_eq!(
+            mapped_data_directory(&memory, base, DIRECTORY_DEBUG).unwrap(),
+            Some((rva, size))
+        );
+        assert_eq!(
+            read_pe_debug_directory_from_memory_typed(&memory, base),
+            Ok(Vec::new()),
+            "slot ({rva:#x}, {size:#x})"
+        );
+    }
+}
+
 // ===========================================================================
 // The symbolizer's PDB key survives an unrelated entry the public reader
 // refuses the directory over (task-7 review, M1)
@@ -647,4 +674,63 @@ fn pe0243_a_payload_on_a_page_the_memory_does_not_hold() {
         "{error:?}"
     );
     assert_eq!(error.code(), "PE0243");
+}
+
+// ===========================================================================
+// The three ceilings at their exact value (FACTS20 mutation sweep: `>` with
+// `>=` survived at each, because every test stood one past the bound)
+// ===========================================================================
+
+/// Exactly [`MAX_DEBUG_ENTRIES`] entries are read; one more is `PE0238`
+/// (`pe0238_more_entries_than_the_ceiling`).
+#[test]
+fn exactly_the_entry_ceiling_is_read() {
+    let specs: Vec<DebugSpec<'_>> = (0..MAX_DEBUG_ENTRIES as u32)
+        .map(|index| (14u32, index, 0u32, None))
+        .collect();
+    let blob = build_debug_blob(RDATA_RVA, &specs);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    assert_eq!(
+        read_pe_debug_directory_typed(&image).map(|entries| entries.len()),
+        Ok(MAX_DEBUG_ENTRIES)
+    );
+}
+
+/// A payload of exactly [`MAX_DEBUG_PAYLOAD_SIZE`] bytes is under the
+/// ceiling: in this `0x5000`-byte image it is refused for running past
+/// `SizeOfImage` (`PE0240`), not for its size (`PE0241`).
+#[test]
+fn a_payload_of_exactly_the_ceiling_is_judged_by_the_image_not_the_ceiling() {
+    let (memory, base) = six_entries_with_entry_0(MAX_DEBUG_PAYLOAD_SIZE, 0x2600);
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::OutsideImage { range: DebugRange::Payload { index: 0, kind: 2 }, rva: 0x2600, size, .. } if size == MAX_DEBUG_PAYLOAD_SIZE),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0240");
+}
+
+/// A payload ending exactly at `SizeOfImage` is inside the image and is
+/// read; one byte longer is `PE0240`.
+#[test]
+fn a_payload_ending_exactly_at_size_of_image_is_read() {
+    let (memory, base) = six_entries_with_entry_0(0x10, SIZE_OF_IMAGE - 0x10);
+    let entries = read_pe_debug_directory_from_memory_typed(&memory, base).unwrap();
+    assert_eq!(
+        (entries.len(), entries[0].rva, entries[0].size),
+        (6, SIZE_OF_IMAGE - 0x10, 0x10)
+    );
+
+    let (memory, base) = six_entries_with_entry_0(0x11, SIZE_OF_IMAGE - 0x10);
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::OutsideImage { size: 0x11, size_of_image, .. } if size_of_image == SIZE_OF_IMAGE),
+        "{error:?}"
+    );
 }
