@@ -615,8 +615,8 @@ survivor: rdex/src/objects/dataflow.rs:629:44: replace || with && in Walk::this_
 reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in Walk::this_offset`.
 
 file: rdex/src/objects/dump.rs
-measured: 2026-10-06, worktree k2int, cargo-mutants 27 over commit bacc6f9 plus the closing tests through c2855b9; output D:/w8t/k2mut/dump-s10 (262), dump-s10b (Reservations), dump-s10f (unread_scanned and section_rows, each copy built its own target on D:), dump-s10g (the unknown-stretch page arithmetic)
-counts: generated=262 caught=209 missed=39 unviable=14 timeout=0 unmeasured=0
+measured: 2026-10-06, worktree k2int, cargo-mutants 27 over commit bacc6f9 plus the closing tests through c2855b9; output D:/w8t/k2mut/dump-s10 (262), dump-s10b (Reservations), dump-s10f (unread_scanned and section_rows, each copy built its own target on D:), dump-s10g (the unknown-stretch page arithmetic); plus 13 in the S8/S9 lines changed by the K2 review round (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, worktree k2int over af92a69b, output D:/w8t/k2mut/k2r, 2026-10-09): 10 caught, 3 unviable (rustc E0277: no Default for ThreadWorlds, Reservations, StackBaseVerdict), 0 missed
+counts: generated=275 caught=219 missed=39 unviable=17 timeout=0 unmeasured=0
 survivor: rdex/src/objects/dump.rs:376:63: replace + with * in evidence_of
 reason: NOT A GAP. Both products ask read_up_to for more bytes than the parser uses (the COFF magic and the two directories sit inside the smaller sum). The read already stops at the captured end, so the evidence does not change.
 survivor: rdex/src/objects/dump.rs:376:56: replace + with * in evidence_of
@@ -699,3 +699,6 @@ reason: NOT A GAP. read_up_to asks for exactly 0x18 bytes, so a present PE heade
 file: rdex/src/wow64_context.rs
 measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 30 mutants: caught 22, missed 0, unviable 5, link-void 3, timeout 0
 counts: generated=30 caught=25 missed=0 unviable=5 timeout=0 unmeasured=0
+file: rdex/src/minidump_loader.rs
+measured: 2026-10-09, worktree k2int over af92a69b, cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, output D:/w8t/k2mut/k2r: the S8 lines (one memory view per contexts_of_width call, 29b02fa6) and the review round's view counter. The S1-S8 diff run (D:/w8t/k2mut/s1s8, over d145e078) had 5 of these mutants, 1 missed (contexts_of_width -> vec![]) and 4 unviable, and was not recorded here; that one is caught in this run by the_contexts_of_a_width_build_one_memory_view_per_call
+counts: generated=6 caught=1 missed=0 unviable=5 timeout=0 unmeasured=0
