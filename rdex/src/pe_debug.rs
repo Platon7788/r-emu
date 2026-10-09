@@ -18,6 +18,8 @@
 //! | `IMAGE_DEBUG_TYPE_REPRO` | 16 | [`DebugPayload::Repro`] — the reproducible-build hash the payload's leading length names |
 //! | `IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS` | 20 | [`DebugPayload::ExDllCharacteristics`] — `IMAGE_DLLCHARACTERISTICS_EX_*` bits (CET compat, …) |
 //! | anything else, or a payload of the wrong shape | | [`DebugPayload::Other`], the bytes as they are |
+//! | any, with `AddressOfRawData == 0` and a non-zero `SizeOfData` | | [`DebugPayload::FileOnly`] — the payload is only in the file, not read |
+//! | any, whose payload the reader could not read | | [`DebugPayload::NotRead`] — the refusal, typed and coded, for that entry alone |
 //!
 //! Consumer: VectRE (`rdex-requests-2026-09-18` item 6) matches a sidecar PDB
 //! to an image by GUID and age rather than by file name, and prints the
@@ -29,17 +31,41 @@
 //! `ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG)` on the four
 //! reference DLLs.
 //!
-//! # Ceilings, named
+//! # Ceilings, named, and the two levels a refusal is at
 //!
 //! Every number here came out of a file or a guest's memory. The directory
 //! is a whole number of 28-byte entries or it is refused; at most
 //! [`MAX_DEBUG_ENTRIES`] of them (a linker emits under ten); a payload is at
 //! most [`MAX_DEBUG_PAYLOAD_SIZE`] bytes (an `RSDS` record is a path; a POGO
-//! table is a few hundred bytes) and must lie inside the image; a payload
-//! whose `AddressOfRawData` is zero — one the file holds but the loader does
-//! not map — is returned as an empty [`DebugPayload::Other`] with its
-//! `file_offset` beside it, which is where it is. Each refusal names the
-//! number and the entry.
+//! table is a few hundred bytes) and must lie inside the image. Each refusal
+//! names the number and the entry.
+//!
+//! Since task R30.2 (VectRE request R30.2) a refusal is at one of two
+//! levels:
+//!
+//! * **The directory** — headers that are not a PE's (`PE0236`), a size
+//!   that is not whole entries (`PE0237`), more entries than the ceiling
+//!   (`PE0238`), the directory's own range overflowing (`PE0239`) or past
+//!   `SizeOfImage` (`PE0240`), and one entry's own 28 bytes above the top
+//!   of the address space (`PE0242`) or unreadable (`PE0243`): the reader
+//!   cannot say which entries there are, and the answer is the refusal,
+//!   never a shorter list.
+//! * **One payload** — `PE0239`..`PE0243` about the range one entry's
+//!   `AddressOfRawData` and `SizeOfData` name ([`DebugRange::Payload`]):
+//!   the entry is still reported, its header fields as they are, and its
+//!   payload is [`DebugPayload::NotRead`] carrying that same
+//!   [`PeDebugError`] and code. An intact `RSDS` beside an 80 KiB `FPO`
+//!   table or an uncaptured `POGO` page is answered.
+//!
+//! A payload whose `AddressOfRawData` is zero and whose `SizeOfData` is not
+//! — one the file holds at `PointerToRawData` but the loader does not map,
+//! where old linkers put an `NB10` record — is [`DebugPayload::FileOnly`]:
+//! neither door reads it. The memory door cannot (the bytes are not in the
+//! address space), and the file door does not either, because a
+//! [`PeImage`] keeps only the mapped image (task FUZZ-F1's sparse image of
+//! the sections' raw data), not the file it was loaded from, so the bytes
+//! are not there to read. An entry with `SizeOfData` zero is an empty
+//! [`DebugPayload::Other`], as before.
 
 use core::fmt;
 
@@ -95,11 +121,9 @@ pub struct PdbInfo {
 
 /// What one debug directory entry's payload decodes to, by its `Type`.
 ///
-/// `#[non_exhaustive]`: hardening wave 6 adds `NotRead { size, reason }` —
-/// an entry whose payload the reader could not read (over the cap, past the
-/// image, on a page a dump did not capture) reported by name beside the
-/// entries it could — so a `match` in a consumer carries a wildcard arm
-/// from the start and that addition is not a breaking change.
+/// `#[non_exhaustive]`, so a `match` in a consumer carries a wildcard arm;
+/// task R30.2 added [`NotRead`](Self::NotRead) and
+/// [`FileOnly`](Self::FileOnly) that way, without a break.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DebugPayload {
@@ -121,9 +145,32 @@ pub enum DebugPayload {
     /// Any other type, or a payload of one of the types above whose shape is
     /// not what that type promises (a CodeView record that is not `RSDS`, a
     /// `VC_FEATURE` that is not twenty bytes): the raw bytes, at most
-    /// [`MAX_DEBUG_PAYLOAD_SIZE`] of them. Empty when the entry names no
-    /// mapped payload (`AddressOfRawData == 0`).
+    /// [`MAX_DEBUG_PAYLOAD_SIZE`] of them. Empty when the entry declares no
+    /// payload (`SizeOfData == 0`).
     Other(Vec<u8>),
+    /// The payload the entry names could not be read (task R30.2): above
+    /// [`MAX_DEBUG_PAYLOAD_SIZE`] (`PE0241`), overflowing (`PE0239`), past
+    /// `SizeOfImage` (`PE0240`), above the top of the address space
+    /// (`PE0242`) or on pages the memory does not hold (`PE0243`). The other
+    /// entries are read as if this one were not there.
+    NotRead {
+        /// The entry's `SizeOfData`, as declared.
+        size: u32,
+        /// Why, with its [`DebugRange::Payload`] and its code: the refusal
+        /// the whole directory was refused with before R30.2.
+        refusal: PeDebugError,
+    },
+    /// `AddressOfRawData == 0` with a non-zero `SizeOfData` (task R30.2):
+    /// the payload is only in the file, at `PointerToRawData`, and the
+    /// loader does not map it; old linkers put `NB10`/CodeView records
+    /// there. Not read by either door: guest memory does not hold these
+    /// bytes, and a [`PeImage`] keeps the mapped image, not the file.
+    FileOnly {
+        /// The entry's `SizeOfData`.
+        size: u32,
+        /// The entry's `PointerToRawData`: where the payload is in the file.
+        file_offset: u32,
+    },
 }
 
 /// One `IMAGE_DEBUG_DIRECTORY` entry, with its payload decoded.
@@ -178,10 +225,13 @@ impl fmt::Display for DebugRange {
     }
 }
 
-/// Why a debug directory was refused — one variant per refusal the two
-/// readers make, each with its own diagnostics code ([`PeDebugError::code`],
-/// `PE0236`..`PE0243`; task FACTS20, VectRE request R30). The readers are
-/// all-or-nothing: a refusal is the whole answer, never a shorter list.
+/// Why a debug directory, or one entry's payload, was refused — one variant
+/// per refusal the two readers make, each with its own diagnostics code
+/// ([`PeDebugError::code`], `PE0236`..`PE0243`; task FACTS20, VectRE request
+/// R30). A refusal of the directory is the whole answer, never a shorter
+/// list; a refusal of one payload ([`DebugRange::Payload`]) is that entry's
+/// [`DebugPayload::NotRead`] since task R30.2 (the module doc says which is
+/// which).
 ///
 /// `Display` is the sentence the `anyhow` door printed before, substring for
 /// substring (the conversion route of [`crate::diagnostics`]): the `anyhow`
@@ -407,10 +457,11 @@ type ReadAt<'a> = dyn Fn(u32, &mut [u8]) -> std::result::Result<(), ReadFault> +
 ///
 /// An image with no debug directory is an empty `Vec`. A directory that is
 /// present but not a whole number of entries, declares more than
-/// [`MAX_DEBUG_ENTRIES`], runs past the image, or names a payload larger
-/// than [`MAX_DEBUG_PAYLOAD_SIZE`] or outside the image, is an error naming
-/// the entry and the number — never a shorter list. The error downcasts to
-/// [`PeDebugError`]; [`read_pe_debug_directory_typed`] answers it typed.
+/// [`MAX_DEBUG_ENTRIES`] or runs past the image is an error naming the
+/// number — never a shorter list. A payload larger than
+/// [`MAX_DEBUG_PAYLOAD_SIZE`] or outside the image is that entry's
+/// [`DebugPayload::NotRead`], beside every other entry. The error downcasts
+/// to [`PeDebugError`]; [`read_pe_debug_directory_typed`] answers it typed.
 pub fn read_pe_debug_directory(image: &PeImage) -> Result<Vec<DebugEntry>> {
     read_pe_debug_directory_typed(image).map_err(anyhow::Error::from)
 }
@@ -441,7 +492,6 @@ pub fn read_pe_debug_directory_typed(
         directory_rva,
         directory_size,
         size_of_image,
-        None,
     )
 }
 
@@ -453,8 +503,9 @@ pub fn read_pe_debug_directory_typed(
 /// a module declaring no debug directory is an empty `Vec`; and every
 /// payload is bounded to the image's `SizeOfImage` and to
 /// [`MAX_DEBUG_PAYLOAD_SIZE`] before it is allocated. A payload the memory
-/// does not hold — pages a dump did not capture — is an error naming the
-/// range, never a shorter list. The error downcasts to [`PeDebugError`];
+/// does not hold — pages a dump did not capture — is that entry's
+/// [`DebugPayload::NotRead`]; an entry's own 28 bytes the memory does not
+/// hold refuse the directory. The error downcasts to [`PeDebugError`];
 /// [`read_pe_debug_directory_from_memory_typed`] answers it typed.
 pub fn read_pe_debug_directory_from_memory(
     memory: &dyn MemoryTrait,
@@ -478,7 +529,6 @@ pub fn read_pe_debug_directory_from_memory_typed(
         directory_rva,
         directory_size,
         size_of_image,
-        None,
     )
 }
 
@@ -521,57 +571,18 @@ fn memory_reader(
     }
 }
 
-/// The `RSDS` record of the module mapped at `base`, and nothing else: the
-/// debug directory is walked, but only `IMAGE_DEBUG_TYPE_CODEVIEW` payloads
-/// are read and decoded. What `PeSymbolizer::get_pdb_info` calls.
-///
-/// Crate-private on purpose. The public readers are all-or-nothing — one
-/// entry whose payload is over [`MAX_DEBUG_PAYLOAD_SIZE`], outside the image
-/// or on a page a dump did not capture refuses the whole directory by name,
-/// which is item 24's contract ("a full result or a named refusal"). The
-/// symbolizer wants one record and must not be denied it by an unrelated
-/// 80 KiB `FPO` table or an uncaptured `POGO` page (task-7 review, M1), so it
-/// asks through this filter, which never touches the other payloads. A
-/// consumer that wants the same leniency for the PDB key alone uses
-/// `PeSymbolizer::get_pdb_info`; wave 6 adds a `DebugPayload::NotRead { size,
-/// reason }` variant so the public reader can say which entry it could not
-/// read instead of refusing.
-pub(crate) fn read_codeview_from_memory(
-    memory: &dyn MemoryTrait,
-    base: u64,
-) -> Result<Option<PdbInfo>> {
-    let Some((directory_rva, directory_size, size_of_image)) = mapped_debug_slot(memory, base)?
-    else {
-        return Ok(None);
-    };
-    let entries = read_directory(
-        &memory_reader(memory, base),
-        &format!("the module mapped at {base:#x}"),
-        directory_rva,
-        directory_size,
-        size_of_image,
-        Some(IMAGE_DEBUG_TYPE_CODEVIEW),
-    )?;
-    Ok(entries.into_iter().find_map(|entry| match entry.payload {
-        DebugPayload::CodeView(info) => Some(info),
-        _ => None,
-    }))
-}
-
 /// The walk both readers share, over a `read(rva, buffer)` that is either a
 /// slice copy or a guest-memory read. `size_of_image` bounds every range
-/// before it is read; `who` names the image in every refusal. With
-/// `only_kind` set, the payload of an entry of any other type is neither
-/// bounded nor read — the entry comes back with an empty
-/// [`DebugPayload::Other`] — so a refusal can only be about the kind asked
-/// for (see [`read_codeview_from_memory`]).
+/// before it is read; `who` names the image in every refusal. A refusal of
+/// the directory or of an entry's own bytes is the `Err`; a refusal of one
+/// payload is that entry's [`DebugPayload::NotRead`] (see the module doc).
+/// One pass over at most [`MAX_DEBUG_ENTRIES`] entries.
 fn read_directory(
     read: &ReadAt<'_>,
     who: &str,
     directory_rva: u32,
     directory_size: u32,
     size_of_image: u32,
-    only_kind: Option<u32>,
 ) -> std::result::Result<Vec<DebugEntry>, PeDebugError> {
     let entry_size = u32::try_from(DEBUG_DIRECTORY_ENTRY_SIZE).expect("28 fits");
     if !directory_size.is_multiple_of(entry_size) {
@@ -615,7 +626,16 @@ fn read_directory(
 
     let mut entries = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let entry_rva = directory_rva + index * entry_size;
+        // Inside the directory, which `check_inside` bounded below 2^32.
+        let entry_rva = index
+            .checked_mul(entry_size)
+            .and_then(|offset| directory_rva.checked_add(offset))
+            .ok_or_else(|| PeDebugError::OverflowsRva {
+                image: who.to_string(),
+                range: DebugRange::Directory,
+                rva: directory_rva,
+                size: directory_size,
+            })?;
         let mut raw = [0u8; DEBUG_DIRECTORY_ENTRY_SIZE];
         read(entry_rva, &mut raw)
             .map_err(|f| fault(DebugRange::Entry { index }, entry_rva, raw.len(), f))?;
@@ -627,30 +647,21 @@ fn read_directory(
         let rva = field(20);
         let file_offset = field(24);
 
-        let skipped = only_kind.is_some_and(|wanted| wanted != kind);
-        let bytes = if rva == 0 || size == 0 || skipped {
-            Vec::new()
+        let payload = if size == 0 {
+            DebugPayload::Other(Vec::new())
+        } else if rva == 0 {
+            DebugPayload::FileOnly { size, file_offset }
         } else {
-            if size > MAX_DEBUG_PAYLOAD_SIZE {
-                return Err(PeDebugError::PayloadAboveCeiling {
-                    image: who.to_string(),
-                    index,
-                    kind,
-                    rva,
-                    size,
-                    cap: MAX_DEBUG_PAYLOAD_SIZE,
-                });
+            let at = PayloadAt {
+                index,
+                kind,
+                rva,
+                size,
+            };
+            match read_payload(read, who, at, size_of_image, &fault) {
+                Ok(bytes) => decode_payload(kind, bytes),
+                Err(refusal) => DebugPayload::NotRead { size, refusal },
             }
-            let range = DebugRange::Payload { index, kind };
-            check_inside(who, range, rva, size, size_of_image)?;
-            let mut bytes = vec![0u8; size as usize];
-            read(rva, &mut bytes).map_err(|f| fault(range, rva, bytes.len(), f))?;
-            bytes
-        };
-        let payload = if rva == 0 || skipped {
-            DebugPayload::Other(bytes)
-        } else {
-            decode_payload(kind, bytes)
         };
         entries.push(DebugEntry {
             kind,
@@ -662,6 +673,49 @@ fn read_directory(
         });
     }
     Ok(entries)
+}
+
+/// Which payload [`read_payload`] reads: entry `index`'s, of type `kind`,
+/// `size` bytes at `rva`, both non-zero.
+#[derive(Clone, Copy)]
+struct PayloadAt {
+    index: u32,
+    kind: u32,
+    rva: u32,
+    size: u32,
+}
+
+/// The bytes of one entry's payload, or the refusal of that payload alone:
+/// the ceiling first, so nothing is allocated for a size above it, then the
+/// image, then the read.
+fn read_payload(
+    read: &ReadAt<'_>,
+    who: &str,
+    at: PayloadAt,
+    size_of_image: u32,
+    fault: &dyn Fn(DebugRange, u32, usize, ReadFault) -> PeDebugError,
+) -> std::result::Result<Vec<u8>, PeDebugError> {
+    let PayloadAt {
+        index,
+        kind,
+        rva,
+        size,
+    } = at;
+    if size > MAX_DEBUG_PAYLOAD_SIZE {
+        return Err(PeDebugError::PayloadAboveCeiling {
+            image: who.to_string(),
+            index,
+            kind,
+            rva,
+            size,
+            cap: MAX_DEBUG_PAYLOAD_SIZE,
+        });
+    }
+    let range = DebugRange::Payload { index, kind };
+    check_inside(who, range, rva, size, size_of_image)?;
+    let mut bytes = vec![0u8; size as usize];
+    read(rva, &mut bytes).map_err(|f| fault(range, rva, bytes.len(), f))?;
+    Ok(bytes)
 }
 
 /// `rva + size` must not overflow and must end inside `size_of_image`.

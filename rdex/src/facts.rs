@@ -321,6 +321,18 @@
 //!   `PE0254`, `PE0255`, `PE0261`, and the ceilings
 //!   [`MAX_DATA_DUMP_COMPARE_BYTES`], [`MAX_DATA_ITEM_VALUE_BYTES`],
 //!   [`MAX_DATA_CENSUS_JOIN_OBJECTS`] and [`MAX_ONEXIT_ENTRIES`].
+//!   Task R30.2 (VectRE request R30.2, no item of its own) splits the
+//!   debug directory's refusals by level: a fault of the directory or of
+//!   an entry's own 28 bytes (`PE0236`..`PE0238`, and `PE0239`, `PE0240`,
+//!   `PE0242`, `PE0243` about [`DebugRange::Directory`] or
+//!   [`DebugRange::Entry`]) still refuses the whole directory, while a
+//!   payload's (`PE0239`..`PE0243` about [`DebugRange::Payload`]) is that
+//!   entry's [`DebugPayload::NotRead`], carrying the same [`PeDebugError`],
+//!   beside every other entry with its header fields; a payload only in
+//!   the file (`AddressOfRawData` zero, `SizeOfData` not) is
+//!   [`DebugPayload::FileOnly`], read by neither door. `PeSymbolizer`
+//!   reads the public reader and names the refusal that denies it the
+//!   `RSDS` record (`PeSymbolizer::debug_directory_refusal`).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
