@@ -165,6 +165,12 @@ fn every_truth_file_reads_and_names_its_sites() {
         let text = std::fs::read_to_string(&path).expect("readable");
         let truth = Truth::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert!(!truth.vtables.is_empty(), "{}: no vftable", path.display());
+        read += 1;
+        // Task K3a's globals witness marks no call site; its data truth is
+        // held by the next test.
+        if truth.program() == "globals" {
+            continue;
+        }
         assert!(!truth.sites.is_empty(), "{}: no site", path.display());
         for site in &truth.sites {
             assert_eq!(
@@ -181,9 +187,103 @@ fn every_truth_file_reads_and_names_its_sites() {
                 site.id
             );
         }
-        read += 1;
     }
-    assert_eq!(read, 16, "one truth file per configuration of the matrix");
+    assert_eq!(read, 32, "one truth file per configuration of the matrix");
+}
+
+/// Task K3a: every globals truth carries the data records of each kind the
+/// witness was written to hold, and the data metric scores it RED — every
+/// in-scope figure has truth and no claim, because rdex builds no data map
+/// yet. When K3b's map lands, this test is where its first claims show:
+/// the assertion on `claims` is the one to replace with the floors.
+#[test]
+fn the_globals_data_truth_is_whole_and_scores_red_with_no_map() {
+    let dir = witness_dir();
+    let mut read = 0;
+    for entry in std::fs::read_dir(dir.join("truth")).expect("truth/") {
+        let path = entry.expect("an entry").path();
+        let text = std::fs::read_to_string(&path).expect("readable");
+        let truth = Truth::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if truth.program() != "globals" {
+            assert!(
+                !truth.data.present,
+                "{}: data records outside the globals witness",
+                path.display()
+            );
+            continue;
+        }
+        read += 1;
+        let data = &truth.data;
+        assert!(data.present, "{}: no data record", path.display());
+        let own_named = |name: &str| {
+            data.gdata
+                .iter()
+                .any(|d| d.name == name && d.own == Some(true))
+        };
+        for name in [
+            "gw::g_inline",
+            "gw::g_out_of_line",
+            "gw::g_multi",
+            "gw::g_vderived",
+            "gw::g_base_array",
+            "gw::g_plain",
+            "gw::g_counter_int",
+            "gw::g_counter_short",
+            "gw::g_counter_char",
+            "gw::g_fn_table",
+            "gw::g_fn_table_rw",
+            "gw::g_decoy_bracket",
+            "gw::g_constinit_poly",
+            "gw::t_dynamic",
+        ] {
+            assert!(own_named(name), "{}: no `{name}`", path.display());
+        }
+        // The CRT tables the witness fills, and both its TLS callbacks.
+        for group in ['c', 'i', 'l', 'd', 'p', 't'] {
+            assert!(
+                data.crt.contains_key(&group),
+                "{}: no `__x{group}` table",
+                path.display()
+            );
+        }
+        assert!(data.tls.len() >= 2, "{}: {:?}", path.display(), data.tls);
+        // Six destructors and the explicit registration.
+        let destructors = data.atexits.iter().filter(|a| a.2 == "destructor").count();
+        let explicit = data.atexits.iter().filter(|a| a.2 == "explicit").count();
+        assert_eq!((destructors, explicit), (6, 1), "{}", path.display());
+        assert!(
+            data.inits.iter().all(|(_, global)| global.is_some()),
+            "{}: an initializer whose global is at no address",
+            path.display()
+        );
+        let scores = eval::score_data(&truth, &eval::DataAnswers::default());
+        for kind in [
+            "global",
+            "global-class",
+            "global-class-array",
+            "pointer-table",
+            "pointer",
+            "import-slot",
+            "crt-table",
+            "tls-callbacks",
+            "vtable",
+            "structure",
+        ] {
+            let c = scores
+                .get(&(format!("data-{kind}"), "proven".to_string()))
+                .unwrap_or_else(|| panic!("{}: no `data-{kind}` row", path.display()));
+            assert!(c.truth > 0, "{}: data-{kind}", path.display());
+        }
+        for ((metric, tier), c) in &scores {
+            assert_eq!(
+                (c.claims, c.matched),
+                (0, 0),
+                "{}: {metric} {tier} has claims with no data map",
+                path.display()
+            );
+        }
+    }
+    assert_eq!(read, 16, "x64, x86 x /GR, /GR- x /Od, /O2 x /MD, /MT");
 }
 
 /// Task P4's second input mode, VectRE's `site_types.csv`, read from a file

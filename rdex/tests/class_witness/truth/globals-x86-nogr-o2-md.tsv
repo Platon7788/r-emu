@@ -1,0 +1,340 @@
+# The class-recovery truth of globals-x86-nogr-o2-md (task CLASS-EVAL), read from globals.pdb by examples/class_eval.rs --extract; format in tests/class_witness/eval.rs.
+binary	globals-x86-nogr-o2-md	machine=x86	ptr=4
+atexit	00001410	-	source=explicit	global=-	name=gw_on_exit
+atexit	00002740	000041f0	source=destructor	global=gw::g_base_array	name=gw::`dynamic atexit destructor for 'g_base_array''
+atexit	00002760	0000403c	source=destructor	global=gw::g_inline	name=gw::`dynamic atexit destructor for 'g_inline''
+atexit	00002780	00004044	source=destructor	global=gw::g_multi	name=gw::`dynamic atexit destructor for 'g_multi''
+atexit	000027a0	000041e4	source=destructor	global=gw::g_out_of_line	name=gw::`dynamic atexit destructor for 'g_out_of_line''
+atexit	000027b0	00004208	source=destructor	global=gw::g_plain	name=gw::`dynamic atexit destructor for 'g_plain''
+atexit	000027d0	00004058	source=destructor	global=gw::g_vderived	name=gw::`dynamic atexit destructor for 'g_vderived''
+base	Multi@gw@@	Left@gw@@	virtual=0	offset=0
+base	Multi@gw@@	Right@gw@@	virtual=0	offset=8
+base	OutOfLine@gw@@	Base@gw@@	virtual=0	offset=0
+base	VDerived@gw@@	VBase@gw@@	virtual=1	vbptr=0	vbindex=1
+class	Base@gw@@	name=gw::Base	size=8
+class	Left@gw@@	name=gw::Left	size=8
+class	Literal@gw@@	name=gw::Literal	size=8
+class	Multi@gw@@	name=gw::Multi	size=20
+class	OutOfLine@gw@@	name=gw::OutOfLine	size=12
+class	Right@gw@@	name=gw::Right	size=8
+class	VBase@gw@@	name=gw::VBase	size=8
+class	VDerived@gw@@	name=gw::VDerived	size=20
+crt	c	a=000030bc	z=000030e0	slots=8	section=.rdata
+crt	d	a=000030e4	z=000030ec	slots=1	section=.rdata
+crt	i	a=000030f0	z=00003100	slots=3	section=.rdata
+crt	l	a=00003104	z=00003110	slots=2	section=.rdata
+crt	p	a=00003114	z=00003118	slots=0	section=.rdata
+crt	t	a=0000311c	z=00003120	slots=0	section=.rdata
+crtentry	c	000030c0	target=00001d10	name=pre_cpp_initialization
+crtentry	c	000030c4	target=00001030	name=gw::`dynamic initializer for 'g_inline''
+crtentry	c	000030c8	target=000010b0	name=gw::`dynamic initializer for 'g_out_of_line''
+crtentry	c	000030cc	target=00001050	name=gw::`dynamic initializer for 'g_multi''
+crtentry	c	000030d0	target=00001120	name=gw::`dynamic initializer for 'g_vderived''
+crtentry	c	000030d4	target=00001000	name=gw::`dynamic initializer for 'g_base_array''
+crtentry	c	000030d8	target=000010d0	name=gw::`dynamic initializer for 'g_plain''
+crtentry	c	000030dc	target=00001100	name=gw::`dynamic initializer for 'g_registered''
+crtentry	d	000030e8	target=00001170	name=gw::`dynamic initializer for 't_dynamic''
+crtentry	i	000030f4	target=00001c50	name=pre_c_initialization
+crtentry	i	000030f8	target=00001d00	name=post_pgo_initialization
+crtentry	i	000030fc	target=00001200	name=gw_c_initializer
+crtentry	l	00003108	target=00001210	name=gw_tls_callback
+crtentry	l	0000310c	target=00001b30	name=__dyn_tls_init
+field	Base@gw@@	b	offset=4	width=4	type=int
+field	Left@gw@@	lv	offset=4	width=4	type=int
+field	Literal@gw@@	x	offset=4	width=4	type=int
+field	Multi@gw@@	m	offset=16	width=4	type=int
+field	OutOfLine@gw@@	o	offset=8	width=4	type=int
+field	Right@gw@@	rv	offset=4	width=4	type=int
+field	VBase@gw@@	vb	offset=4	width=4	type=int
+field	VDerived@gw@@	vd	offset=4	width=4	type=int
+gdata	000030b4	__guard_check_icall_fptr	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void*
+gdata	000030b8	__castguard_check_failure_os_handled_fptr	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void (void*)*
+gdata	000030bc	__xc_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
+gdata	000030c0	pre_cpp_initializer	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=void ()*
+gdata	000030c4	gw::g_inline$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030c8	gw::g_out_of_line$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030cc	gw::g_multi$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030d0	gw::g_vderived$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030d4	gw::g_base_array$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030d8	gw::g_plain$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030dc	gw::g_registered$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030e0	__xc_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
+gdata	000030e4	__xd_a	scope=local	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void ()*
+gdata	000030e8	gw::t_dynamic$initializer$	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void ()*
+gdata	000030ec	__xd_z	scope=local	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void ()*
+gdata	000030f0	__xi_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=int ()*[1]
+gdata	000030f4	pre_c_initializer	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=int ()*
+gdata	000030f8	post_pgo_initializer	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=int ()*
+gdata	000030fc	gw_xiu_entry	scope=global	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=int ()* const
+gdata	00003100	__xi_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=int ()*[1]
+gdata	00003104	__xl_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)*
+gdata	00003108	gw_tls_entry	scope=global	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=1	type=void (void*,unsigned long,void*)* const
+gdata	0000310c	__xl_c	scope=local	section=.rdata	size=4	kind=crt-entry	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)*
+gdata	00003110	__xl_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)*
+gdata	00003114	__xp_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
+gdata	00003118	__xp_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
+gdata	0000311c	__xt_a	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
+gdata	00003120	__xt_z	scope=global	section=.rdata	size=4	kind=crt-bracket	class=-	count=1	width=4	own=0	type=void ()*[1]
+gdata	00003128	gw::g_const_table	scope=local	section=.rdata	size=24	kind=global	class=-	count=6	width=4	own=1	type=const int[6]
+gdata	00003140	gw::g_name_array	scope=local	section=.rdata	size=34	kind=global	class=-	count=34	width=1	own=1	type=const char[34]
+gdata	00003164	gw::g_fn_table	scope=local	section=.rdata	size=12	kind=pointer-table	class=-	count=3	width=4	own=1	type=int (int)* const[3]
+gdata	00003170	gw::g_decoy_bracket	scope=local	section=.rdata	size=16	kind=pointer-table	class=-	count=4	width=4	own=1	type=void ()* const[4]
+gdata	00003180	gw::Literal::`vftable'	scope=global	section=.rdata	size=4	kind=vtable	class=-	count=1	width=4	own=1	type=void ()* const[1]
+gdata	00003184	gw::Base::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	0000318c	gw::OutOfLine::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	00003194	gw::Left::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	00003194	gw::Right::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	00003194	gw::VBase::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	0000319c	gw::Multi::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	000031a4	gw::Multi::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	000031ac	gw::VDerived::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=2	width=4	own=1	type=void ()* const[2]
+gdata	0000320c	__dyn_tls_init_callback	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)* const
+gdata	00003210	_load_config_used	scope=global	section=.rdata	size=192	kind=structure	class=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY32@@	count=-	width=-	own=0	type=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY32
+gdata	00003340	_tls_used	scope=global	section=.rdata	size=24	kind=structure	class=_IMAGE_TLS_DIRECTORY32@@	count=-	width=-	own=0	type=_IMAGE_TLS_DIRECTORY32
+gdata	00003358	__safe_se_handler_table	scope=global	section=.rdata	size=0	kind=pointer-table	class=-	count=0	width=4	own=0	type=void*[0]
+gdata	00003364	__volatile_metadata	scope=global	section=.rdata	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void*
+gdata	000037c4	__rtc_iaa	scope=global	section=.rdata	size=4	kind=pointer-table	class=-	count=1	width=4	own=0	type=void ()* const[1]
+gdata	000037c8	__rtc_izz	scope=global	section=.rdata	size=4	kind=pointer-table	class=-	count=1	width=4	own=0	type=void ()* const[1]
+gdata	000037cc	__rtc_taa	scope=global	section=.rdata	size=4	kind=pointer-table	class=-	count=1	width=4	own=0	type=void ()* const[1]
+gdata	000037d0	__rtc_tzz	scope=global	section=.rdata	size=4	kind=pointer-table	class=-	count=1	width=4	own=0	type=void ()* const[1]
+gdata	000037d4	_tls_start	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
+gdata	000037d8	gw::t_dynamic	scope=tls	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	000037dc	__tls_guard	scope=tls	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	000037dd	_tls_end	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
+gdata	00004000	gw::g_seed	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=volatile int
+gdata	00004004	gw::g_counter_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	00004008	gw::g_counter_short	scope=global	section=.data	size=2	kind=global	class=-	count=-	width=2	own=1	type=short
+gdata	0000400a	gw::g_counter_char	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=1	type=char
+gdata	0000400c	gw::g_exported_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	00004010	gw::g_exported_doubles	scope=global	section=.data	size=24	kind=global	class=-	count=3	width=8	own=1	type=double[3]
+gdata	00004028	gw::g_fn_table_rw	scope=global	section=.data	size=8	kind=pointer-table	class=-	count=2	width=4	own=1	type=int (int)*[2]
+gdata	00004030	gw::g_pointer_to_counter	scope=global	section=.data	size=4	kind=pointer	class=-	count=-	width=4	own=1	type=int*
+gdata	00004034	gw::g_constinit_poly	scope=global	section=.data	size=8	kind=global-class	class=Literal@gw@@	count=-	width=-	own=1	type=gw::Literal
+gdata	0000403c	gw::g_inline	scope=global	section=.data	size=8	kind=global-class	class=Base@gw@@	count=-	width=-	own=1	type=gw::Base
+gdata	00004044	gw::g_multi	scope=global	section=.data	size=20	kind=global-class	class=Multi@gw@@	count=-	width=-	own=1	type=gw::Multi
+gdata	00004058	gw::g_vderived	scope=global	section=.data	size=20	kind=global-class	class=VDerived@gw@@	count=-	width=-	own=1	type=gw::VDerived
+gdata	0000406c	__scrt_native_dllmain_reason	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00004080	__security_cookie	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	000040c0	__security_cookie_complement	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	000040c8	__isa_enabled	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000040d0	__isa_inverted	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	000040d8	__scrt_default_matherr	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	000040dc	__scrt_ucrt_dll_is_in_use	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=const int
+gdata	000040e0	gw::g_bss_block	scope=global	section=.data	size=256	kind=global	class=-	count=64	width=4	own=1	type=int[64]
+gdata	000041e0	gw::g_registered	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
+gdata	000041e4	gw::g_out_of_line	scope=global	section=.data	size=12	kind=global-class	class=OutOfLine@gw@@	count=-	width=-	own=1	type=gw::OutOfLine
+gdata	000041f0	gw::g_base_array	scope=global	section=.data	size=24	kind=global-class-array	class=Base@gw@@	count=3	width=-	own=1	type=gw::Base[3]
+gdata	00004208	gw::g_plain	scope=global	section=.data	size=8	kind=global-class	class=Plain@gw@@	count=-	width=-	own=1	type=gw::Plain
+gdata	00004210	g_sink	scope=local	section=.data	size=4	kind=pointer	class=-	count=-	width=4	own=1	type=const volatile void*
+gdata	00004214	__scrt_current_native_startup_state	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=__scrt_native_startup_state
+gdata	00004218	__scrt_native_startup_lock	scope=global	section=.data	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void*
+gdata	0000421c	is_initialized_as_dll	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	0000421d	module_local_atexit_table_initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
+gdata	00004220	module_local_atexit_table	scope=local	section=.data	size=12	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
+gdata	0000422c	module_local_at_quick_exit_table	scope=local	section=.data	size=12	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
+gdata	00004238	_tls_index	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
+gdata	0000423c	__isa_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00004240	__favor	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00004244	__avx10_version	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
+gdata	00004248	__scrt_debugger_hook_flag	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
+gdata	00004250	__type_info_root_node	scope=global	section=.data	size=8	kind=global-class	class=__type_info_node@@	count=-	width=-	own=0	type=__type_info_node
+gdata	00004258	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00004260	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
+gdata	00004268	__dyn_tls_dtor_callback	scope=global	section=.data	size=4	kind=pointer	class=-	count=-	width=4	own=0	type=void (void*,unsigned long,void*)* const
+imp	00003000	__imp__IsProcessorFeaturePresent@4
+imp	00003004	__imp__SetUnhandledExceptionFilter@4
+imp	00003008	__imp__GetModuleHandleW@4
+imp	0000300c	__imp__QueryPerformanceCounter@4
+imp	00003010	__imp__GetCurrentProcessId@0
+imp	00003014	__imp__GetCurrentThreadId@0
+imp	00003018	__imp__GetSystemTimeAsFileTime@4
+imp	0000301c	__imp__InitializeSListHead@4
+imp	00003024	__imp____current_exception
+imp	00003028	__imp____current_exception_context
+imp	0000302c	__imp____std_terminate
+imp	00003030	__imp____CxxFrameHandler3
+imp	00003034	__imp___except_handler4_common
+imp	0000303c	__imp___set_new_mode
+imp	00003040	__imp__free
+imp	00003048	__imp___configthreadlocale
+imp	00003050	__imp____setusermatherr
+imp	00003058	__imp___configure_narrow_argv
+imp	0000305c	__imp___cexit
+imp	00003060	__imp___seh_filter_exe
+imp	00003064	__imp___set_app_type
+imp	00003068	__imp___get_initial_narrow_environment
+imp	0000306c	__imp___register_onexit_function
+imp	00003070	__imp___initterm_e
+imp	00003074	__imp__exit
+imp	00003078	__imp___exit
+imp	0000307c	__imp___crt_atexit
+imp	00003080	__imp____p___argc
+imp	00003084	__imp____p___argv
+imp	00003088	__imp___c_exit
+imp	0000308c	__imp___register_thread_local_exe_atexit_callback
+imp	00003090	__imp___initialize_onexit_table
+imp	00003094	__imp___initterm
+imp	00003098	__imp__terminate
+imp	0000309c	__imp___controlfp_s
+imp	000030a0	__imp___initialize_narrow_environment
+imp	000030a8	__imp____p__commode
+imp	000030ac	__imp___set_fmode
+init	00001000	000041f0	global=gw::g_base_array	name=gw::`dynamic initializer for 'g_base_array''
+init	00001030	0000403c	global=gw::g_inline	name=gw::`dynamic initializer for 'g_inline''
+init	00001050	00004044	global=gw::g_multi	name=gw::`dynamic initializer for 'g_multi''
+init	000010b0	000041e4	global=gw::g_out_of_line	name=gw::`dynamic initializer for 'g_out_of_line''
+init	000010d0	00004208	global=gw::g_plain	name=gw::`dynamic initializer for 'g_plain''
+init	00001100	000041e0	global=gw::g_registered	name=gw::`dynamic initializer for 'g_registered''
+init	00001120	00004058	global=gw::g_vderived	name=gw::`dynamic initializer for 'g_vderived''
+init	00001170	000037d8	global=gw::t_dynamic	name=gw::`dynamic initializer for 't_dynamic''
+pubdata	00003020	KERNEL32_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	00003038	VCRUNTIME140_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	00003044	api-ms-win-crt-heap-l1-1-0_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	0000304c	api-ms-win-crt-locale-l1-1-0_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	00003054	api-ms-win-crt-math-l1-1-0_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	000030a4	api-ms-win-crt-runtime-l1-1-0_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	000030b0	api-ms-win-crt-stdio-l1-1-0_NULL_THUNK_DATA	section=.rdata	kind=public	own=0
+pubdata	000030b4	___guard_check_icall_fptr	section=.rdata	kind=public	own=0
+pubdata	000030b8	___castguard_check_failure_os_handled_fptr	section=.rdata	kind=public	own=0
+pubdata	000030bc	___xc_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	000030e0	___xc_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	000030f0	___xi_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	000030fc	_gw_xiu_entry	section=.rdata	kind=crt-entry	own=1
+pubdata	00003100	___xi_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	00003104	___xl_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	00003108	_gw_tls_entry	section=.rdata	kind=crt-entry	own=1
+pubdata	00003110	___xl_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	00003114	___xp_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	00003118	___xp_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	0000311c	___xt_a	section=.rdata	kind=crt-bracket	own=0
+pubdata	00003120	___xt_z	section=.rdata	kind=crt-bracket	own=0
+pubdata	00003180	??_7Literal@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	00003184	??_7Base@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0000318c	??_7OutOfLine@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	00003194	??_7Left@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	00003194	??_7Right@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	00003194	??_7VBase@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	0000319c	??_7Multi@gw@@6BLeft@1@@	section=.rdata	kind=vtable	own=1
+pubdata	000031a4	??_7Multi@gw@@6BRight@1@@	section=.rdata	kind=vtable	own=1
+pubdata	000031ac	??_7VDerived@gw@@6B@	section=.rdata	kind=vtable	own=1
+pubdata	000031b4	??_8VDerived@gw@@7B@	section=.rdata	kind=public	own=1
+pubdata	0000320c	___dyn_tls_init_callback	section=.rdata	kind=public	own=0
+pubdata	00003210	__load_config_used	section=.rdata	kind=structure	own=0
+pubdata	00003340	__tls_used	section=.rdata	kind=structure	own=0
+pubdata	00003358	___safe_se_handler_table	section=.rdata	kind=public	own=0
+pubdata	00003364	___volatile_metadata	section=.rdata	kind=public	own=0
+pubdata	000037c4	___rtc_iaa	section=.rdata	kind=public	own=0
+pubdata	000037c8	___rtc_izz	section=.rdata	kind=public	own=0
+pubdata	000037cc	___rtc_taa	section=.rdata	kind=public	own=0
+pubdata	000037d0	___rtc_tzz	section=.rdata	kind=public	own=0
+pubdata	000037d4	__tls_start	section=.rdata	kind=public	own=0
+pubdata	000037d8	?t_dynamic@gw@@3HA	section=.rdata	kind=global	own=1
+pubdata	000037dc	___tls_guard	section=.rdata	kind=public	own=0
+pubdata	000037dd	__tls_end	section=.rdata	kind=public	own=0
+pubdata	00003950	__IMPORT_DESCRIPTOR_KERNEL32	section=.rdata	kind=public	own=0
+pubdata	00003964	__IMPORT_DESCRIPTOR_VCRUNTIME140	section=.rdata	kind=public	own=0
+pubdata	00003978	__IMPORT_DESCRIPTOR_api-ms-win-crt-runtime-l1-1-0	section=.rdata	kind=public	own=0
+pubdata	0000398c	__IMPORT_DESCRIPTOR_api-ms-win-crt-math-l1-1-0	section=.rdata	kind=public	own=0
+pubdata	000039a0	__IMPORT_DESCRIPTOR_api-ms-win-crt-stdio-l1-1-0	section=.rdata	kind=public	own=0
+pubdata	000039b4	__IMPORT_DESCRIPTOR_api-ms-win-crt-locale-l1-1-0	section=.rdata	kind=public	own=0
+pubdata	000039c8	__IMPORT_DESCRIPTOR_api-ms-win-crt-heap-l1-1-0	section=.rdata	kind=public	own=0
+pubdata	000039dc	__NULL_IMPORT_DESCRIPTOR	section=.rdata	kind=public	own=0
+pubdata	00004000	?g_seed@gw@@3HC	section=.data	kind=global	own=1
+pubdata	00004004	?g_counter_int@gw@@3HA	section=.data	kind=global	own=1
+pubdata	00004008	?g_counter_short@gw@@3FA	section=.data	kind=global	own=1
+pubdata	0000400a	?g_counter_char@gw@@3DA	section=.data	kind=global	own=1
+pubdata	0000400c	?g_exported_int@gw@@3HA	section=.data	kind=global	own=1
+pubdata	00004010	?g_exported_doubles@gw@@3PANA	section=.data	kind=global	own=1
+pubdata	00004028	?g_fn_table_rw@gw@@3PAP6AHH@ZA	section=.data	kind=global	own=1
+pubdata	00004030	?g_pointer_to_counter@gw@@3PAHA	section=.data	kind=global	own=1
+pubdata	00004034	?g_constinit_poly@gw@@3ULiteral@1@A	section=.data	kind=global	own=1
+pubdata	0000403c	?g_inline@gw@@3UBase@1@A	section=.data	kind=global	own=1
+pubdata	00004044	?g_multi@gw@@3UMulti@1@A	section=.data	kind=global	own=1
+pubdata	00004058	?g_vderived@gw@@3UVDerived@1@A	section=.data	kind=global	own=1
+pubdata	0000406c	___scrt_native_dllmain_reason	section=.data	kind=public	own=0
+pubdata	00004080	___security_cookie	section=.data	kind=public	own=0
+pubdata	000040c0	___security_cookie_complement	section=.data	kind=public	own=0
+pubdata	000040c8	___isa_enabled	section=.data	kind=public	own=0
+pubdata	000040d0	___isa_inverted	section=.data	kind=public	own=0
+pubdata	000040d8	___scrt_default_matherr	section=.data	kind=public	own=0
+pubdata	000040dc	___scrt_ucrt_dll_is_in_use	section=.data	kind=public	own=0
+pubdata	000040e0	?g_bss_block@gw@@3PAHA	section=.data	kind=global	own=1
+pubdata	000041e0	?g_registered@gw@@3HA	section=.data	kind=global	own=1
+pubdata	000041e4	?g_out_of_line@gw@@3UOutOfLine@1@A	section=.data	kind=global	own=1
+pubdata	000041f0	?g_base_array@gw@@3PAUBase@1@A	section=.data	kind=global	own=1
+pubdata	00004208	?g_plain@gw@@3UPlain@1@A	section=.data	kind=global	own=1
+pubdata	00004214	___scrt_current_native_startup_state	section=.data	kind=public	own=0
+pubdata	00004218	___scrt_native_startup_lock	section=.data	kind=public	own=0
+pubdata	00004238	__tls_index	section=.data	kind=public	own=0
+pubdata	0000423c	___isa_available	section=.data	kind=public	own=0
+pubdata	00004240	___favor	section=.data	kind=public	own=0
+pubdata	00004244	___avx10_version	section=.data	kind=public	own=0
+pubdata	00004248	___scrt_debugger_hook_flag	section=.data	kind=public	own=0
+pubdata	00004250	?__type_info_root_node@@3U__type_info_node@@A	section=.data	kind=global	own=0
+pubdata	00004258	?_OptionsStorage@?1??__local_stdio_printf_options@@9@4_KA	section=.data	kind=public	own=0
+pubdata	00004260	?_OptionsStorage@?1??__local_stdio_scanf_options@@9@4_KA	section=.data	kind=public	own=0
+pubdata	00004268	___dyn_tls_dtor_callback	section=.data	kind=public	own=0
+string	000031bc	??_C@_0BD@DENBEBLF@the?5narrow?5literal@	encoding=narrow	bytes=19
+string	000031d0	??_C@_1CC@HPEAMCBP@?$AAt?$AAh?$AAe?$AA?5?$AAw?$AAi?$AAd?$AAe?$AA?5?$AAl?$AAi?$AAt?$AAe?$AAr?$AAa?$AAl@	encoding=wide	bytes=34
+string	000031f4	??_C@_0BI@JKEEPMLE@a?5second?5narrow?5literal@	encoding=narrow	bytes=24
+tls	00001210	slot=00003108	name=gw_tls_callback
+tls	00001b30	slot=0000310c	name=__dyn_tls_init
+vfptr	Base@gw@@	offset=0	shape=2
+vfptr	Left@gw@@	offset=0	shape=2
+vfptr	Literal@gw@@	offset=0	shape=1
+vfptr	Right@gw@@	offset=0	shape=2
+vfptr	VBase@gw@@	offset=0	shape=2
+vmethod	Base@gw@@	__vecDelDtor	slot=0	vfptr=Base@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Base@gw@@	f	slot=1	vfptr=Base@gw@@	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Base@gw@@	~Base	slot=0	vfptr=Base@gw@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Left@gw@@	__vecDelDtor	slot=0	vfptr=Left@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Left@gw@@	left	slot=1	vfptr=Left@gw@@	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Left@gw@@	~Left	slot=0	vfptr=Left@gw@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	Literal@gw@@	lit	slot=0	vfptr=Literal@gw@@	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Multi@gw@@	__vecDelDtor	slot=0	vfptr=Multi@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Multi@gw@@	left	slot=1	vfptr=Left@gw@@	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Multi@gw@@	right	slot=1	vfptr=Right@gw@@	intro=0	pure=0	proto=int __thiscall ()
+vmethod	Multi@gw@@	~Multi	slot=0	vfptr=Left@gw@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	OutOfLine@gw@@	__vecDelDtor	slot=0	vfptr=OutOfLine@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	OutOfLine@gw@@	f	slot=1	vfptr=Base@gw@@	intro=0	pure=0	proto=int __thiscall ()
+vmethod	OutOfLine@gw@@	~OutOfLine	slot=0	vfptr=Base@gw@@	intro=0	pure=0	proto=void __thiscall ()
+vmethod	Right@gw@@	__vecDelDtor	slot=0	vfptr=Right@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	Right@gw@@	right	slot=1	vfptr=Right@gw@@	intro=1	pure=0	proto=int __thiscall ()
+vmethod	Right@gw@@	~Right	slot=0	vfptr=Right@gw@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	VBase@gw@@	__vecDelDtor	slot=0	vfptr=VBase@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	VBase@gw@@	v	slot=1	vfptr=VBase@gw@@	intro=1	pure=0	proto=int __thiscall ()
+vmethod	VBase@gw@@	~VBase	slot=0	vfptr=VBase@gw@@	intro=1	pure=0	proto=void __thiscall ()
+vmethod	VDerived@gw@@	__vecDelDtor	slot=0	vfptr=VDerived@gw@@	intro=1	pure=0	proto=void* __thiscall (unsigned int)
+vmethod	VDerived@gw@@	v	slot=1	vfptr=VBase@gw@@	intro=0	pure=0	proto=int __thiscall ()
+vmethod	VDerived@gw@@	~VDerived	slot=0	vfptr=VBase@gw@@	intro=0	pure=0	proto=void __thiscall ()
+vtable	00003180	??_7Literal@gw@@6B@	class=Literal@gw@@	rtti=0	slots=1	shape=1	image=1	symbol=public
+vtable	00003180	gw::Literal::`vftable'	class=Literal@gw@@	rtti=0	slots=1	shape=1	image=1	symbol=data
+vtable	00003184	??_7Base@gw@@6B@	class=Base@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	00003184	gw::Base::`vftable'	class=Base@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0000318c	??_7OutOfLine@gw@@6B@	class=OutOfLine@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0000318c	gw::OutOfLine::`vftable'	class=OutOfLine@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	00003194	??_7Left@gw@@6B@	class=Left@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	00003194	??_7Right@gw@@6B@	class=Right@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	00003194	??_7VBase@gw@@6B@	class=VBase@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	00003194	gw::Left::`vftable'	class=Left@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	00003194	gw::Right::`vftable'	class=Right@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	00003194	gw::VBase::`vftable'	class=VBase@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	0000319c	??_7Multi@gw@@6BLeft@1@@	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	0000319c	gw::Multi::`vftable'	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	000031a4	??_7Multi@gw@@6BRight@1@@	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=public
+vtable	000031a4	gw::Multi::`vftable'	class=Multi@gw@@	rtti=0	slots=2	shape=2	image=2	symbol=data
+vtable	000031ac	??_7VDerived@gw@@6B@	class=VDerived@gw@@	rtti=0	slots=2	shape=-	image=2	symbol=public
+vtable	000031ac	gw::VDerived::`vftable'	class=VDerived@gw@@	rtti=0	slots=2	shape=-	image=2	symbol=data
+slot	00003180	0	000011f0	target=gw::Base::f
+slot	00003184	0	000012c0	target=gw::Base::`scalar deleting destructor'
+slot	00003184	1	000011f0	target=gw::Base::f
+slot	0000318c	0	00001350	target=gw::OutOfLine::`scalar deleting destructor'
+slot	0000318c	1	000013a0	target=gw::OutOfLine::f
+slot	00003194	0	000012f0	target=gw::Left::`scalar deleting destructor'
+slot	00003194	1	000011f0	target=gw::Base::f
+slot	0000319c	0	00001320	target=gw::Multi::`scalar deleting destructor'
+slot	0000319c	1	000013b0	target=gw::Multi::left
+slot	000031a4	0	000012af	target=[thunk][thunk]:gw::Multi::`vector deleting destructor'
+slot	000031a4	1	000013c0	target=gw::Multi::right
+slot	000031ac	0	000012b7	target=[thunk]gw::VDerived::`vector deleting destructor'
+slot	000031ac	1	000013ef	target=[thunk]gw::VDerived::v

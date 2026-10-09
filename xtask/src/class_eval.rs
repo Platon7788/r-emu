@@ -6,13 +6,19 @@
 //!   `exports.cpp` (a DLL that exports whole classes by name, as Unreal
 //!   Engine 2 modules do) — with cl.exe for each of {x86, x64} x {/GR, /GR-}
 //!   x {/Od, /O2}, with /Zi and /DEBUG:FULL, into
-//!   `target/class-witness/<config>/`. It has `rdex`'s `class_eval` example
+//!   `target/class-witness/<config>/`; and `globals.cpp` (an executable with
+//!   global objects, CRT tables, `atexit` and a TLS callback, task K3a) in
+//!   each of those configurations with /MD and with /MT. It has `rdex`'s
+//!   `class_eval` example
 //!   read each PDB into `rdex/tests/class_witness/truth/<config>.tsv`, copies
 //!   the [`PINNED`] binaries to `rdex/tests/class_witness/bin/<config>.bin`,
 //!   and writes `rdex/tests/class_witness/manifest.tsv` (the compiler and
 //!   linker versions, the flags, each binary's size and SHA-256, which are
 //!   pinned). The PDBs and the unpinned binaries stay under `target/`, which
-//!   git ignores. Off-line and Windows-only: it needs Visual Studio. The gate
+//!   git ignores. `--program <stem>` rebuilds one program's configurations
+//!   and keeps every other committed binary, truth file and manifest line as
+//!   it is (a rebuild changes the binaries' digests, see `Config::cl_flags`).
+//!   Off-line and Windows-only: it needs Visual Studio. The gate
 //!   replays the pinned binaries against their committed truth
 //!   (`rdex/tests/class_witness_replay.rs`) and needs no compiler.
 //! * `class-eval` is a launcher for the `class_eval` example, like
@@ -59,23 +65,41 @@ pub(crate) const PINNED: &[&str] = &[
     "witness-x64-nogr-o2",
 ];
 
-/// One of the two witness programs.
+/// One of the witness programs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Program {
-    /// `witness` or `exports`: the source's stem and the output's.
+    /// `witness`, `exports` or `globals`: the source's stem and the output's.
     stem: &'static str,
     /// Built with `/LD`.
     dll: bool,
+    /// The CRT flags it is built with. A program built with more than one
+    /// carries the CRT in its configuration names (`-md`, `-mt`).
+    crts: &'static [&'static str],
+    /// cl.exe flags of this program only.
+    extra: &'static [&'static str],
 }
 
 const PROGRAMS: &[Program] = &[
     Program {
         stem: "witness",
         dll: false,
+        crts: &["/MD"],
+        extra: &[],
     },
     Program {
         stem: "exports",
         dll: true,
+        crts: &["/MD"],
+        extra: &[],
+    },
+    // Task K3a: the global objects. `/MT` as well, because a static CRT has
+    // no `_initterm` import to anchor its tables on (the K3 design's T2);
+    // C++20 for `constinit`, the decoy object initialised at compile time.
+    Program {
+        stem: "globals",
+        dll: false,
+        crts: &["/MD", "/MT"],
+        extra: &["/std:c++20"],
     },
 ];
 
@@ -89,6 +113,8 @@ struct Config {
     gr: &'static str,
     /// `/Od` or `/O2`.
     opt: &'static str,
+    /// `/MD` or `/MT`.
+    crt: &'static str,
 }
 
 impl Config {
@@ -97,7 +123,12 @@ impl Config {
     fn name(&self) -> String {
         let gr = if self.gr == "/GR" { "gr" } else { "nogr" };
         let opt = if self.opt == "/O2" { "o2" } else { "od" };
-        format!("{}-{}-{gr}-{opt}", self.program.stem, self.arch)
+        let crt = if self.program.crts.len() > 1 {
+            format!("-{}", self.crt.trim_start_matches('/').to_ascii_lowercase())
+        } else {
+            String::new()
+        };
+        format!("{}-{}-{gr}-{opt}{crt}", self.program.stem, self.arch)
     }
 
     /// The output's file name.
@@ -115,7 +146,8 @@ impl Config {
     }
 
     /// cl.exe's flags. `/MD` keeps the CRT's own classes out of the image
-    /// (the static CRT would add dozens). `/Brepro` is asked for but does not
+    /// (the static CRT would add dozens); `globals` is built with `/MT` as
+    /// well. `/Brepro` is asked for but does not
     /// make the image a function of the input (measured 2026-09-29, cl
     /// 19.51): two builds differ in 69 bytes, the `TimeDateStamp`s and the
     /// `RSDS` GUID, and in nothing the truth reads. So a rebuild changes the
@@ -123,8 +155,9 @@ impl Config {
     /// `git diff` over `truth/` shows.
     fn cl_flags(&self) -> Vec<&'static str> {
         let mut flags = vec![
-            "/nologo", "/EHsc", "/MD", "/Zi", "/Brepro", self.gr, self.opt,
+            "/nologo", "/EHsc", self.crt, "/Zi", "/Brepro", self.gr, self.opt,
         ];
+        flags.extend(self.program.extra);
         if self.program.dll {
             flags.push("/LD");
         }
@@ -152,19 +185,23 @@ impl Config {
     }
 }
 
-/// The sixteen configurations, in the order the manifest lists them.
+/// The thirty-two configurations, in the order the manifest lists them:
+/// eight of `witness`, eight of `exports`, sixteen of `globals`.
 fn matrix() -> Vec<Config> {
     let mut out = Vec::new();
     for &program in PROGRAMS {
         for arch in ["x64", "x86"] {
             for gr in ["/GR", "/GR-"] {
                 for opt in ["/Od", "/O2"] {
-                    out.push(Config {
-                        program,
-                        arch,
-                        gr,
-                        opt,
-                    });
+                    for &crt in program.crts {
+                        out.push(Config {
+                            program,
+                            arch,
+                            gr,
+                            opt,
+                            crt,
+                        });
+                    }
                 }
             }
         }
@@ -272,11 +309,21 @@ fn banner(tool: &Path, env: &BTreeMap<String, String>) -> String {
 }
 
 pub(crate) fn run_class_witness(args: &[String]) -> ExitCode {
-    if !args.is_empty() {
-        eprintln!("xtask: `class-witness` takes no arguments, got {args:?}");
-        return ExitCode::from(2);
-    }
-    match build_witness() {
+    let only = match args {
+        [] => None,
+        [flag, stem] if flag == "--program" && PROGRAMS.iter().any(|p| p.stem == stem) => {
+            Some(stem.as_str())
+        }
+        _ => {
+            let stems: Vec<&str> = PROGRAMS.iter().map(|p| p.stem).collect();
+            eprintln!(
+                "xtask: `class-witness` takes no arguments or `--program <{}>`, got {args:?}",
+                stems.join("|")
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match build_witness(only) {
         Ok(summary) => {
             println!("{summary}");
             ExitCode::SUCCESS
@@ -288,7 +335,18 @@ pub(crate) fn run_class_witness(args: &[String]) -> ExitCode {
     }
 }
 
-fn build_witness() -> Result<String, String> {
+/// The committed manifest's binary lines, by configuration name: what a
+/// `--program` run keeps for the programs it does not rebuild.
+fn committed_lines(witness: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(witness.join("manifest.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("binary\t"))
+        .filter_map(|l| Some((l.split('\t').nth(1)?.to_string(), format!("{l}\n"))))
+        .collect()
+}
+
+fn build_witness(only: Option<&str>) -> Result<String, String> {
     let root = workspace_root();
     let witness = root.join(WITNESS_DIR);
     let vcvarsall = vcvarsall()?;
@@ -305,6 +363,7 @@ fn build_witness() -> Result<String, String> {
     let truth_dir = staging.join("truth");
     std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&truth_dir).map_err(|e| e.to_string())?;
+    let committed = committed_lines(&witness);
     let mut envs: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     let mut manifest = String::from(
         "# The class witness's manifest (task CLASS-EVAL): written by `cargo xtask class-witness`. Each binary line names a configuration, the flags it was built with, the tools that built it, its size and SHA-256, and whether it is pinned (committed as bin/<config>.bin and replayed by tests/class_witness_replay.rs, which checks the digest before it trusts truth/<config>.tsv). An unpinned binary is rebuilt by the command; its truth is committed all the same.\n",
@@ -312,12 +371,39 @@ fn build_witness() -> Result<String, String> {
     let mut built = 0usize;
     let mut pinned_bytes = 0usize;
     for config in matrix() {
+        let name = config.name();
+        if only.is_some_and(|stem| stem != config.program.stem) {
+            // Kept as committed: its line, its truth and its pinned binary.
+            let line = committed.get(&name).ok_or_else(|| {
+                format!("{name}: not in the committed manifest; run without `--program` once")
+            })?;
+            // A line written before the CRT was a field gains it (`/MD`, the
+            // only CRT those builds had).
+            if line.contains("\tcrt=") {
+                manifest.push_str(line);
+            } else {
+                manifest.push_str(&line.replacen(
+                    "\tpinned=",
+                    &format!("\tcrt={}\tpinned=", config.crt),
+                    1,
+                ));
+            }
+            let truth = witness.join("truth").join(format!("{name}.tsv"));
+            std::fs::copy(&truth, truth_dir.join(format!("{name}.tsv")))
+                .map_err(|e| format!("{}: {e}", truth.display()))?;
+            if PINNED.contains(&name.as_str()) {
+                let bin = witness.join("bin").join(format!("{name}.bin"));
+                std::fs::copy(&bin, bin_dir.join(format!("{name}.bin")))
+                    .map_err(|e| format!("{}: {e}", bin.display()))?;
+                pinned_bytes += std::fs::metadata(&bin).map_or(0, |m| m.len() as usize);
+            }
+            continue;
+        }
         let arg = config.vcvars_arg();
         if !envs.contains_key(arg) {
             envs.insert(arg, vcvars_env(&vcvarsall, arg, &scratch)?);
         }
         let env = &envs[arg];
-        let name = config.name();
         let source = witness
             .join("src")
             .join(format!("{}.cpp", config.program.stem));
@@ -379,11 +465,12 @@ fn build_witness() -> Result<String, String> {
             return Err(format!("{name}: the truth extraction failed"));
         }
         manifest.push_str(&format!(
-            "binary\t{name}\tprogram={}\tarch={}\tgr={}\topt={}\tpinned={}\tsize={}\tsha256={}\tcl={}\tlink={}\tcflags={}\tlflags={}\n",
+            "binary\t{name}\tprogram={}\tarch={}\tgr={}\topt={}\tcrt={}\tpinned={}\tsize={}\tsha256={}\tcl={}\tlink={}\tcflags={}\tlflags={}\n",
             config.program.stem,
             config.arch,
             config.gr,
             config.opt,
+            config.crt,
             u8::from(pinned),
             bytes.len(),
             sha256_hex(&bytes),
@@ -398,7 +485,8 @@ fn build_witness() -> Result<String, String> {
     std::fs::write(&path, manifest).map_err(|e| format!("{}: {e}", path.display()))?;
     swap_in(&staging, &witness, &scratch)?;
     Ok(format!(
-        "{built} configurations built, {} pinned ({pinned_bytes} bytes) in {WITNESS_DIR}/bin; truth in {WITNESS_DIR}/truth, manifest {WITNESS_DIR}/manifest.tsv; PDBs and unpinned binaries under target/class-witness/",
+        "{built} configurations built ({} kept as committed), {} pinned ({pinned_bytes} bytes) in {WITNESS_DIR}/bin; truth in {WITNESS_DIR}/truth, manifest {WITNESS_DIR}/manifest.tsv; PDBs and unpinned binaries under target/class-witness/",
+        matrix().len() - built,
         PINNED.len()
     ))
 }
@@ -466,11 +554,14 @@ mod tests {
     use crate::gate::steps::GATE;
 
     #[test]
-    fn the_matrix_is_both_programs_arches_rtti_settings_and_opt_levels() {
+    fn the_matrix_is_every_program_arch_rtti_setting_opt_level_and_crt() {
         let names: Vec<String> = matrix().iter().map(Config::name).collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 32);
         assert_eq!(names[0], "witness-x64-gr-od");
         assert_eq!(names[15], "exports-x86-nogr-o2");
+        assert_eq!(names[16], "globals-x64-gr-od-md");
+        assert_eq!(names[17], "globals-x64-gr-od-mt");
+        assert_eq!(names[31], "globals-x86-nogr-o2-mt");
         for c in matrix() {
             assert!(c.cl_flags().contains(&"/Zi"));
             assert!(c.link_flags().iter().any(|f| f == "/DEBUG:FULL"));
@@ -478,7 +569,14 @@ mod tests {
             let icf = c.link_flags().iter().any(|f| f == "/OPT:REF,ICF");
             assert_eq!(icf, c.opt == "/O2", "{}: ICF at /O2 only", c.name());
             assert_eq!(c.cl_flags().contains(&"/LD"), c.program.dll);
+            assert!(c.cl_flags().contains(&c.crt));
         }
+        // Task K3a: the globals witness is built with the static CRT too.
+        let static_crt = matrix()
+            .iter()
+            .filter(|c| c.program.stem == "globals" && c.crt == "/MT")
+            .count();
+        assert_eq!(static_crt, 8);
         for pinned in PINNED {
             assert!(names.iter().any(|n| n == pinned), "{pinned} is not built");
         }

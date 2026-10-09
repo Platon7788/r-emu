@@ -1,0 +1,629 @@
+//! The data truth of one image (task K3a, plan K3 of
+//! `docs/superpowers/plans/2026-10-09-k3-data-map.md`): what the K3 data map
+//! is measured against, read from the PDB's symbol and type records. The
+//! records are documented in `tests/class_witness/eval.rs`; this file only
+//! writes them.
+//!
+//! * `gdata`: every `S_GDATA32`, `S_LDATA32`, `S_GTHREAD32` and
+//!   `S_LTHREAD32`, with its section, its type's size and text, its item kind
+//!   (the K3 facade's `ItemKind`, read off the type), its class for a class
+//!   or a class array, the width of its base type, and whether the witness's
+//!   own object file contributed it (`own`, from the DBI section
+//!   contributions; `-` when no source file was named).
+//! * `pubdata`: every `S_PUB32` outside executable sections that is not a
+//!   string literal or an import slot (those have their own records).
+//! * `crt` and `crtentry`: the `__x?_a`/`__x?_z` brackets of each CRT table
+//!   and every slot between them, read from the image.
+//! * `tls`: each non-null entry of the `__xl` table, the TLS callbacks.
+//! * `init` and `atexit`: each `` `dynamic initializer for '…'' `` and
+//!   `` `dynamic atexit destructor for '…'' `` procedure with the global it
+//!   serves (by the global's name in the procedure's name), and each
+//!   function a witness line marks `// @atexit <name>`.
+//! * `string`: each `??_C@` literal, its encoding and byte count from the
+//!   mangled name.
+//! * `imp`: each `__imp_` slot.
+
+use super::{Symbols, Types};
+use pdb::FallibleIterator;
+use rdex::pe_image::PeImage;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// `IMAGE_SCN_MEM_EXECUTE`.
+const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+/// The most slots read between one CRT table's brackets: a ceiling on a
+/// hostile PDB, far above any real table (measured 2026-10-09: the largest
+/// in the sixteen globals witness builds is `__xc`, 8 slots; the /MT
+/// builds' `__xi` has 7).
+const MAX_CRT_SLOTS: u32 = 4096;
+/// How many modifier records are peeled off a data symbol's type.
+const MAX_PEEL: u32 = 8;
+
+/// One data symbol, before it is written.
+struct DataSymbol {
+    rva: u32,
+    name: String,
+    scope: &'static str,
+    type_index: pdb::TypeIndex,
+}
+
+/// What a data symbol's type makes it, in the K3 facade's item kinds.
+struct Shape {
+    kind: &'static str,
+    class: Option<String>,
+    count: Option<u64>,
+    /// The size of the base type: the element's for an array.
+    width: Option<u64>,
+    /// The type's text where `Types::name` does not give it: an array's,
+    /// with its element count.
+    text: Option<String>,
+}
+
+/// The CRT bracket a name is (`__xc_a` -> (`c`, `a`)), with the x86 C
+/// decoration's extra leading underscore allowed.
+fn crt_bracket(name: &str) -> Option<(char, char)> {
+    let rest = name
+        .strip_prefix("___x")
+        .or_else(|| name.strip_prefix("__x"))?;
+    let mut chars = rest.chars();
+    let group = chars.next()?;
+    let (Some('_'), Some(end), None) = (chars.next(), chars.next(), chars.next()) else {
+        return None;
+    };
+    (group.is_ascii_lowercase() && (end == 'a' || end == 'z')).then_some((group, end))
+}
+
+/// A header-stated structure the CRT names: the TLS directory and the load
+/// configuration.
+fn is_structure(name: &str) -> bool {
+    matches!(
+        name.trim_start_matches('_'),
+        "tls_used" | "load_config_used"
+    )
+}
+
+/// The item kind of a name alone, when the name settles it.
+fn kind_of_name(name: &str) -> Option<&'static str> {
+    if crt_bracket(name).is_some() {
+        Some("crt-bracket")
+    } else if is_structure(name) {
+        Some("structure")
+    } else if name.starts_with("??_7") || name.contains("`vftable'") {
+        Some("vtable")
+    } else if name.starts_with("??_R") || name.contains("`RTTI ") {
+        Some("rtti")
+    } else {
+        None
+    }
+}
+
+fn shape_of(types: &Types<'_>, index: pdb::TypeIndex) -> Shape {
+    let mut at = index;
+    for _ in 0..MAX_PEEL {
+        match types.data(at) {
+            Some(pdb::TypeData::Modifier(m)) => at = m.underlying_type,
+            _ => break,
+        }
+    }
+    let is_pointer = |i: pdb::TypeIndex| {
+        let mut i = i;
+        for _ in 0..MAX_PEEL {
+            match types.data(i) {
+                Some(pdb::TypeData::Modifier(m)) => i = m.underlying_type,
+                Some(pdb::TypeData::Pointer(_)) => return true,
+                Some(pdb::TypeData::Primitive(p)) => return p.indirection.is_some(),
+                _ => return false,
+            }
+        }
+        false
+    };
+    let class_key = |i: pdb::TypeIndex| {
+        let mut i = i;
+        for _ in 0..MAX_PEEL {
+            match types.data(i) {
+                Some(pdb::TypeData::Modifier(m)) => i = m.underlying_type,
+                Some(pdb::TypeData::Class(_) | pdb::TypeData::Union(_)) => return types.key_of(i),
+                _ => return None,
+            }
+        }
+        None
+    };
+    match types.data(at) {
+        Some(pdb::TypeData::Class(_) | pdb::TypeData::Union(_)) => Shape {
+            kind: "global-class",
+            class: types.key_of(at),
+            count: None,
+            width: None,
+            text: None,
+        },
+        Some(pdb::TypeData::Array(a)) => {
+            let element = types.size(a.element_type, 0);
+            // The record states the array's size in bytes; the text
+            // states the element count (`Types::name` keeps the bytes, as
+            // the class truth's `field` records were written with them).
+            let total = u64::from(a.dimensions.last().copied().unwrap_or(0));
+            let count = (element > 0).then(|| total / element);
+            let text = count.map(|n| format!("{}[{n}]", types.name(a.element_type, 0)));
+            let (kind, class, width) = if let Some(key) = class_key(a.element_type) {
+                ("global-class-array", Some(key), None)
+            } else if is_pointer(a.element_type) {
+                ("pointer-table", None, Some(element))
+            } else {
+                ("global", None, Some(element))
+            };
+            Shape {
+                kind,
+                class,
+                count,
+                width,
+                text,
+            }
+        }
+        _ => Shape {
+            kind: if is_pointer(at) { "pointer" } else { "global" },
+            class: None,
+            count: None,
+            width: Some(types.size(at, 0)),
+            text: None,
+        },
+    }
+}
+
+/// The section holding `rva`, by name.
+fn section_of(image: &PeImage, rva: u32) -> String {
+    image
+        .sections()
+        .iter()
+        .find(|s| rva >= s.rva && rva - s.rva < s.mapped_size.max(s.virtual_size))
+        .map_or_else(|| "-".to_string(), |s| s.name.clone())
+}
+
+fn is_executable(image: &PeImage, rva: u32) -> bool {
+    image
+        .sections()
+        .iter()
+        .find(|s| rva >= s.rva && rva - s.rva < s.mapped_size.max(s.virtual_size))
+        .is_some_and(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+}
+
+/// `??_C@_0BA@…`: the encoding (`_0` narrow, `_1` wide) and the byte count,
+/// NUL included, in MSVC's number encoding (a digit `d` is `d + 1`; letters
+/// `A`..`P` are hex digits ended by `@`).
+fn string_literal(name: &str) -> (&'static str, Option<u64>) {
+    let Some(rest) = name.strip_prefix("??_C@_") else {
+        return ("?", None);
+    };
+    let mut chars = rest.chars();
+    let encoding = match chars.next() {
+        Some('0') => "narrow",
+        Some('1') => "wide",
+        _ => return ("?", None),
+    };
+    let tail: String = chars.collect();
+    let mut digits = tail.chars();
+    let bytes = match digits.next() {
+        Some(d @ '0'..='9') => Some(u64::from(d as u8 - b'0') + 1),
+        Some(first @ 'A'..='P') => {
+            let mut value = u64::from(first as u8 - b'A');
+            let mut ended = false;
+            for c in digits {
+                match c {
+                    '@' => {
+                        ended = true;
+                        break;
+                    }
+                    'A'..='P' => value = value * 16 + u64::from(c as u8 - b'A'),
+                    _ => break,
+                }
+            }
+            ended.then_some(value)
+        }
+        _ => None,
+    };
+    (encoding, bytes)
+}
+
+/// The global a `` ns::`dynamic initializer for 'g'' `` procedure serves,
+/// qualified as the data symbols name it: the PDB quotes the bare name and
+/// puts the global's scope in front of the backquote (measured 2026-10-09,
+/// cl 19.51: `` gw::`dynamic initializer for 'g_inline'' `` for
+/// `gw::g_inline`).
+fn quoted_global(name: &str, marker: &str) -> Option<String> {
+    let (scope, rest) = name.split_once(marker)?;
+    let end = rest.rfind("''")?;
+    let bare = &rest[..end];
+    let scope = scope.trim_end_matches('`').trim_end_matches("::");
+    Some(if scope.is_empty() {
+        bare.to_string()
+    } else {
+        format!("{scope}::{bare}")
+    })
+}
+
+/// The data symbols, the section contributions' owner of each RVA range,
+/// and the witness's own module indices.
+struct PdbData {
+    symbols: Vec<DataSymbol>,
+    /// (start, end, module index), sorted by start.
+    contributions: Vec<(u32, u32, usize)>,
+    own_modules: BTreeSet<usize>,
+}
+
+fn read_pdb_data(
+    pdb: &mut pdb::PDB<'_, std::fs::File>,
+    image: &PeImage,
+    own_stem: Option<&str>,
+) -> Result<PdbData, String> {
+    let map = pdb.address_map().map_err(|e| e.to_string())?;
+    let tls_template = image
+        .tls_directory()
+        .ok()
+        .flatten()
+        .and_then(|d| d.raw_data_start.checked_sub(image.base()))
+        .and_then(|r| u32::try_from(r).ok());
+    let mut symbols = Vec::new();
+    let mut push = |symbol: pdb::SymbolData<'_>| match symbol {
+        pdb::SymbolData::Data(d) => {
+            if let Some(rva) = d.offset.to_rva(&map) {
+                symbols.push(DataSymbol {
+                    rva: rva.0,
+                    name: d.name.to_string().into_owned(),
+                    scope: if d.global { "global" } else { "local" },
+                    type_index: d.type_index,
+                });
+            }
+        }
+        pdb::SymbolData::ThreadStorage(t) => {
+            // A thread-local's offset counts from the TLS template's start,
+            // not from the section the record names (measured 2026-10-09 on
+            // the x64 /O2 /MD globals witness: `.tls` merged into `.rdata`,
+            // the template at 0x3f98, `t_dynamic` at offset 4, which the
+            // section mapping put at 0x3004 and its public at 0x3f9c).
+            if let Some(start) = tls_template {
+                symbols.push(DataSymbol {
+                    rva: start.saturating_add(t.offset.offset),
+                    name: t.name.to_string().into_owned(),
+                    scope: "tls",
+                    type_index: t.type_index,
+                });
+            }
+        }
+        _ => {}
+    };
+    let globals = pdb.global_symbols().map_err(|e| e.to_string())?;
+    let mut iter = globals.iter();
+    while let Ok(Some(symbol)) = iter.next() {
+        if let Ok(data) = symbol.parse() {
+            push(data);
+        }
+    }
+    let dbi = pdb.debug_information().map_err(|e| e.to_string())?;
+    let mut own_modules = BTreeSet::new();
+    let mut module_list = Vec::new();
+    let mut modules = dbi.modules().map_err(|e| e.to_string())?;
+    while let Ok(Some(module)) = modules.next() {
+        module_list.push(module);
+    }
+    for (index, module) in module_list.iter().enumerate() {
+        let object = module.object_file_name().to_ascii_lowercase();
+        let file = object.rsplit(['\\', '/']).next().unwrap_or("");
+        if own_stem.is_some_and(|stem| file == format!("{stem}.obj")) {
+            own_modules.insert(index);
+        }
+        let Ok(Some(info)) = pdb.module_info(module) else {
+            continue;
+        };
+        if let Ok(mut module_symbols) = info.symbols() {
+            while let Ok(Some(symbol)) = module_symbols.next() {
+                if let Ok(data) = symbol.parse() {
+                    push(data);
+                }
+            }
+        }
+    }
+    let mut contributions = Vec::new();
+    let mut iter = dbi.section_contributions().map_err(|e| e.to_string())?;
+    while let Ok(Some(c)) = iter.next() {
+        if let Some(rva) = c.offset.to_rva(&map) {
+            contributions.push((rva.0, rva.0.saturating_add(c.size), c.module));
+        }
+    }
+    contributions.sort_unstable();
+    // One record per (address, name): a symbol in the globals stream and in
+    // its module's stream is one symbol.
+    let mut seen = BTreeSet::new();
+    symbols.retain(|s| seen.insert((s.rva, s.name.clone())));
+    Ok(PdbData {
+        symbols,
+        contributions,
+        own_modules,
+    })
+}
+
+/// The data truth records of one image, and notes on what was measured on
+/// the way.
+pub(crate) fn data_lines(
+    pdb: &mut pdb::PDB<'_, std::fs::File>,
+    image: &PeImage,
+    types: &Types<'_>,
+    symbols: &Symbols,
+    source: Option<(&str, &str)>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let ptr: u32 = if image.is_64_bit() { 8 } else { 4 };
+    let own_stem = source.map(|(stem, _)| stem);
+    let data = read_pdb_data(pdb, image, own_stem)?;
+    let own = |rva: u32| -> &'static str {
+        if own_stem.is_none() {
+            return "-";
+        }
+        let at = data
+            .contributions
+            .partition_point(|(start, _, _)| *start <= rva);
+        let hit = at
+            .checked_sub(1)
+            .map(|i| data.contributions[i])
+            .filter(|(_, end, _)| rva < *end);
+        match hit {
+            Some((_, _, module)) if data.own_modules.contains(&module) => "1",
+            _ => "0",
+        }
+    };
+    let read = |at: u32| -> Option<u64> {
+        if ptr == 8 {
+            image.image().read_u64(at as usize)
+        } else {
+            image.image().read_u32(at as usize).map(u64::from)
+        }
+    };
+    let name_at = |rva: u32| -> String {
+        if let Some(n) = symbols.procedures.get(&rva).and_then(|v| v.first()) {
+            return n.clone();
+        }
+        symbols
+            .publics
+            .get(&rva)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_else(|| "-".to_string())
+    };
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+
+    // The brackets, named by a data symbol or else by a public.
+    let mut brackets: BTreeMap<char, (Option<u32>, Option<u32>)> = BTreeMap::new();
+    let publics = symbols
+        .publics
+        .iter()
+        .flat_map(|(rva, names)| names.iter().map(move |n| (*rva, n.as_str())));
+    for (rva, name) in data
+        .symbols
+        .iter()
+        .map(|s| (s.rva, s.name.as_str()))
+        .chain(publics)
+    {
+        if let Some((group, end)) = crt_bracket(name) {
+            let entry = brackets.entry(group).or_default();
+            let slot = if end == 'a' {
+                &mut entry.0
+            } else {
+                &mut entry.1
+            };
+            slot.get_or_insert(rva);
+        }
+    }
+    // A datum strictly between a table's brackets is one of its slots
+    // (`g$initializer$`, a `__declspec(allocate(".CRT$XIU"))` entry): judged
+    // as part of its table, like the brackets.
+    let in_table = |rva: u32| {
+        brackets
+            .values()
+            .any(|(a, z)| matches!((a, z), (Some(a), Some(z)) if *a < rva && rva < *z))
+    };
+
+    // gdata.
+    let mut by_name: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for s in &data.symbols {
+        by_name.entry(s.name.as_str()).or_default().insert(s.rva);
+        let shape = shape_of(types, s.type_index);
+        let kind = kind_of_name(&s.name).unwrap_or(if in_table(s.rva) {
+            "crt-entry"
+        } else {
+            shape.kind
+        });
+        let dash = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
+        let type_text = shape
+            .text
+            .clone()
+            .unwrap_or_else(|| types.name(s.type_index, 0));
+        out.push(format!(
+            "gdata\t{:08x}\t{}\tscope={}\tsection={}\tsize={}\tkind={kind}\tclass={}\tcount={}\twidth={}\town={}\ttype={}",
+            s.rva,
+            s.name,
+            s.scope,
+            section_of(image, s.rva),
+            types.size(s.type_index, 0),
+            shape.class.as_deref().unwrap_or("-"),
+            dash(shape.count),
+            dash(shape.width),
+            own(s.rva),
+            type_text,
+        ));
+    }
+
+    // The publics: data publics, string literals, import slots.
+    let (mut strings, mut imports) = (0usize, 0usize);
+    for (&rva, names) in &symbols.publics {
+        for name in names {
+            if name.starts_with("__imp_") {
+                imports += 1;
+                out.push(format!("imp\t{rva:08x}\t{name}"));
+                continue;
+            }
+            if is_executable(image, rva) {
+                continue;
+            }
+            if name.starts_with("??_C@") {
+                strings += 1;
+                let (encoding, bytes) = string_literal(name);
+                out.push(format!(
+                    "string\t{rva:08x}\t{name}\tencoding={encoding}\tbytes={}",
+                    bytes.map_or_else(|| "?".to_string(), |b| b.to_string())
+                ));
+                continue;
+            }
+            let kind = kind_of_name(name).unwrap_or_else(|| {
+                if in_table(rva) {
+                    "crt-entry"
+                } else if name.starts_with('?') && name.contains("@@3") {
+                    // `?name@scope@@3<type>`: a mangled C++ datum states its
+                    // type.
+                    "global"
+                } else {
+                    "public"
+                }
+            });
+            out.push(format!(
+                "pubdata\t{rva:08x}\t{name}\tsection={}\tkind={kind}\town={}",
+                section_of(image, rva),
+                own(rva)
+            ));
+        }
+    }
+
+    // The CRT tables: each bracket pair, and every slot between.
+    let mut tls_callbacks = BTreeSet::new();
+    for (group, (a, z)) in &brackets {
+        let (Some(a), Some(z)) = (*a, *z) else {
+            notes.push(format!("crt `__x{group}`: only one bracket is named"));
+            continue;
+        };
+        if z < a || (z - a) % ptr != 0 {
+            notes.push(format!(
+                "crt `__x{group}`: brackets {a:08x}..{z:08x} are not a whole number of slots apart"
+            ));
+            continue;
+        }
+        let slots = ((z - a) / ptr).saturating_sub(1).min(MAX_CRT_SLOTS);
+        out.push(format!(
+            "crt\t{group}\ta={a:08x}\tz={z:08x}\tslots={slots}\tsection={}",
+            section_of(image, a)
+        ));
+        for i in 1..=slots {
+            let slot = a + i * ptr;
+            let target = read(slot)
+                .filter(|w| *w != 0)
+                .and_then(|w| w.checked_sub(image.base()))
+                .and_then(|r| u32::try_from(r).ok());
+            let (target_text, name) = match target {
+                Some(t) => (format!("{t:08x}"), name_at(t)),
+                None => ("-".to_string(), "-".to_string()),
+            };
+            out.push(format!(
+                "crtentry\t{group}\t{slot:08x}\ttarget={target_text}\tname={name}"
+            ));
+            if *group == 'l'
+                && let Some(t) = target
+            {
+                tls_callbacks.insert(t);
+                out.push(format!("tls\t{t:08x}\tslot={slot:08x}\tname={name}"));
+            }
+        }
+    }
+    // The TLS directory's own array, beside the `__xl` table: the two are
+    // one list in a linked image, and a difference is noted, not hidden.
+    if let Ok(directory) = image.tls_callbacks() {
+        let listed: BTreeSet<u32> = directory
+            .iter()
+            .filter_map(|va| va.checked_sub(image.base()))
+            .filter_map(|r| u32::try_from(r).ok())
+            .collect();
+        if listed != tls_callbacks {
+            notes.push(format!(
+                "the TLS directory lists {} callbacks, the `__xl` table {}",
+                listed.len(),
+                tls_callbacks.len()
+            ));
+        }
+    }
+
+    // The dynamic initializers and the atexit destructors.
+    let global_at = |global: &str| -> String {
+        match by_name.get(global).map(|s| s.iter().collect::<Vec<_>>()) {
+            Some(v) if v.len() == 1 => format!("{:08x}", v[0]),
+            _ => "-".to_string(),
+        }
+    };
+    for (&rva, names) in &symbols.procedures {
+        for name in names {
+            for (record, marker) in [
+                ("init", "dynamic initializer for '"),
+                ("atexit", "dynamic atexit destructor for '"),
+            ] {
+                let Some(global) = quoted_global(name, marker) else {
+                    continue;
+                };
+                let source = if record == "atexit" {
+                    "\tsource=destructor"
+                } else {
+                    ""
+                };
+                out.push(format!(
+                    "{record}\t{rva:08x}\t{}{source}\tglobal={global}\tname={name}",
+                    global_at(&global)
+                ));
+            }
+        }
+    }
+    if let Some((_, text)) = source {
+        for line in text.lines() {
+            let Some((code, marker)) = line.split_once("// @atexit ") else {
+                continue;
+            };
+            if code.trim().is_empty() || code.trim().starts_with("//") {
+                continue;
+            }
+            let wanted = marker.trim();
+            let hits: Vec<u32> = symbols
+                .procedures
+                .iter()
+                .filter(|(_, names)| names.iter().any(|n| n == wanted))
+                .map(|(rva, _)| *rva)
+                .collect();
+            match hits[..] {
+                [rva] => out.push(format!(
+                    "atexit\t{rva:08x}\t-\tsource=explicit\tglobal=-\tname={wanted}"
+                )),
+                _ => notes.push(format!(
+                    "`// @atexit {wanted}`: {} procedures of that name",
+                    hits.len()
+                )),
+            }
+        }
+    }
+    notes.push(format!(
+        "data truth: {} data symbols, {strings} string literals, {imports} import slots, {} CRT tables",
+        data.symbols.len(),
+        brackets.len()
+    ));
+    Ok((out, notes))
+}
+
+/// The POGO groups the image's debug directory names, for the extraction's
+/// notes: K3's design leaves "are they there" unchecked on the witness.
+pub(crate) fn pogo_note(image: &PeImage) -> String {
+    let entries = rdex::pe_debug::read_pe_debug_directory(image).unwrap_or_default();
+    let groups: Vec<String> = entries
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            rdex::pe_debug::DebugPayload::Pogo(groups) => Some(groups),
+            _ => None,
+        })
+        .flatten()
+        .map(|(_, _, name)| name)
+        .filter(|n| n.starts_with(".CRT$"))
+        .collect();
+    if groups.is_empty() {
+        "POGO: no entry, or no `.CRT$` group in it".to_string()
+    } else {
+        format!("POGO `.CRT$` groups: {}", groups.join(" "))
+    }
+}

@@ -8,6 +8,13 @@
 //! reader). Off-line, not a gate step; the gate replays the committed
 //! witness (`tests/class_witness_replay.rs`).
 //!
+//! Task K3a adds the data truth (`class_eval_parts/data_truth.rs`: data
+//! symbols, data publics, the CRT tables, `atexit`, TLS callbacks, string
+//! literals, import slots) and the data metric: precision and recall per
+//! item kind and per proof tier, printed for every image whose truth
+//! carries the data records. rdex has no data map yet, so every data figure
+//! is 0 (RED) until task K3b.
+//!
 //! # Modes
 //!
 //! * `--extract <image> --pdb <pdb> [--source <cpp>] [--label <name>] --out <truth.tsv>`: the
@@ -30,6 +37,8 @@
 //! * `--write-replay <file>` (with `--witness`): the gate's pinned figures.
 //! * `--record <file>`: write the dated record of what was measured.
 
+#[path = "class_eval_parts/data_truth.rs"]
+mod data_truth;
 #[path = "../tests/class_witness/eval.rs"]
 #[allow(dead_code)]
 mod eval;
@@ -249,8 +258,14 @@ struct Row {
     arch: String,
     gr: String,
     opt: String,
+    /// `/MD`, `/MT`, or `-` for the real corpus.
+    crt: String,
     pinned: bool,
     scores: Scores,
+    /// Whether the truth carries the data records (task K3a).
+    has_data: bool,
+    /// The data map's claims per tier (task K3a).
+    data_tiers: BTreeMap<String, usize>,
     rtti_vt: (usize, usize),
     rtti_classes: (usize, usize),
     guard: String,
@@ -296,6 +311,7 @@ struct Labels<'a> {
     program: &'a str,
     gr: &'a str,
     opt: &'a str,
+    crt: &'a str,
     pinned: bool,
 }
 
@@ -316,8 +332,11 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
         arch: arch_of(image).to_string(),
         gr: labels.gr.to_string(),
         opt: labels.opt.to_string(),
+        crt: labels.crt.to_string(),
         pinned: labels.pinned,
         scores: score(truth, &answers, types),
+        has_data: truth.data.present,
+        data_tiers: eval::data_tier_distribution(&answers.data),
         rtti_vt,
         rtti_classes,
         guard: guard_of(image),
@@ -393,6 +412,7 @@ fn witness_rows(dir: &Path, vectre: Option<&Path>) -> Result<Vec<Row>, String> {
             program: &program,
             gr: &get("gr"),
             opt: &get("opt"),
+            crt: &get("crt"),
             pinned,
         };
         let mut row = measure(&labels, &image, &truth, Some(&types));
@@ -455,6 +475,7 @@ fn corpus_rows(list: &Path) -> Result<Vec<Row>, String> {
             program: "-",
             gr: "-",
             opt: "-",
+            crt: "-",
             pinned: false,
         };
         let mut row = measure(&labels, &image, &truth, None);
@@ -620,6 +641,10 @@ fn groups(rows: &[Row]) -> Vec<(String, Vec<&Row>)> {
                 .entry(format!("{corpus} {}", r.opt))
                 .or_default()
                 .push(r);
+            keyed
+                .entry(format!("{corpus} {}", r.crt))
+                .or_default()
+                .push(r);
         }
         out.extend(keyed);
         out.push((format!("{corpus}, all"), members));
@@ -722,8 +747,13 @@ fn ghidra_rows(dir: &Path, witness: &Path) -> Result<Vec<Row>, String> {
             arch: get("arch"),
             gr: get("gr"),
             opt: get("opt"),
+            crt: get("crt"),
             pinned: false,
             scores: score(&truth, &answers, Some(&types)),
+            // Ghidra's data items are not read back: the data tables leave
+            // it out rather than score it as finding none.
+            has_data: false,
+            data_tiers: BTreeMap::new(),
             rtti_vt,
             rtti_classes,
             guard: "-".to_string(),
@@ -788,6 +818,87 @@ fn tables(rows: &[Row]) -> String {
             let _ = writeln!(out, "| {name} | {shown} |");
         }
     }
+    out.push_str(&data_tables(rows));
+    out
+}
+
+/// The data metric (task K3a): one table per item kind and per figure, a
+/// column per tier, over the images whose truth carries the data records.
+/// With no data map in rdex yet, every claim count is 0 and every recall is
+/// 0.00: the tables print that, they do not drop it.
+fn data_tables(rows: &[Row]) -> String {
+    let with_data: Vec<&Row> = rows.iter().filter(|r| r.has_data).collect();
+    let mut out = String::new();
+    if with_data.is_empty() {
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "\n## The data map (task K3a)\n\nrdex builds no data map yet (task K3b), so every claim count below is 0 and every recall 0.00: the RED state K3 starts from, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size, `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
+    );
+    let _ = writeln!(
+        out,
+        "\n### tier distribution (claims over every kind)\n\n| image | {} |\n|---|{}",
+        eval::DATA_TIERS.join(" | "),
+        "---|".repeat(eval::DATA_TIERS.len())
+    );
+    for r in &with_data {
+        let cells: Vec<String> = eval::DATA_TIERS
+            .iter()
+            .map(|t| r.data_tiers.get(*t).copied().unwrap_or(0).to_string())
+            .collect();
+        let _ = writeln!(out, "| {} | {} |", r.label, cells.join(" | "));
+    }
+    let metrics: Vec<String> = eval::DATA_KINDS
+        .iter()
+        .map(|k| format!("data-{k}"))
+        .chain(eval::DATA_FIGURES.iter().map(|f| (*f).to_string()))
+        .collect();
+    for metric in &metrics {
+        let _ = writeln!(
+            out,
+            "\n### {metric}\n\n| group | {} |\n|---|{}",
+            eval::DATA_TIERS.join(" | "),
+            "---|".repeat(eval::DATA_TIERS.len())
+        );
+        for (name, members) in data_groups(&with_data) {
+            let cells: Vec<Count> = eval::DATA_TIERS
+                .iter()
+                .map(|tier| {
+                    let mut total = Count::default();
+                    for r in &members {
+                        total.add(count(&r.scores, metric, tier));
+                    }
+                    total
+                })
+                .collect();
+            if cells.iter().all(|c| c.truth == 0 && c.claims == 0) {
+                continue;
+            }
+            let shown: Vec<String> = cells.into_iter().map(|c| cell(metric, c)).collect();
+            let _ = writeln!(out, "| {name} | {} |", shown.join(" | "));
+        }
+    }
+    out
+}
+
+/// The data metric's groups: each image, then the images by arch, opt
+/// level and CRT, and all of them.
+fn data_groups<'a>(rows: &[&'a Row]) -> Vec<(String, Vec<&'a Row>)> {
+    let mut out: Vec<(String, Vec<&'a Row>)> =
+        rows.iter().map(|r| (r.label.clone(), vec![*r])).collect();
+    let mut keyed: BTreeMap<String, Vec<&'a Row>> = BTreeMap::new();
+    for r in rows {
+        for key in [
+            format!("arch={}", r.arch),
+            format!("{} {}", r.opt, r.crt),
+            r.crt.clone(),
+        ] {
+            keyed.entry(key).or_default().push(r);
+        }
+    }
+    out.extend(keyed);
+    out.push(("all".to_string(), rows.to_vec()));
     out
 }
 
@@ -1844,6 +1955,20 @@ fn extract_truth(
             ));
         }
     }
+
+    // Task K3a: the data truth. The witness's own object file is the
+    // source's stem (`globals.cpp` -> `globals.obj`).
+    let stem = source
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().to_ascii_lowercase());
+    let own = match (&stem, &source_text) {
+        (Some(stem), Some(text)) => Some((stem.as_str(), text.as_str())),
+        _ => None,
+    };
+    let (data, data_notes) = data_truth::data_lines(&mut pdb, &image, &types, &symbols, own)?;
+    lines.extend(data);
+    notes.extend(data_notes);
+    notes.push(data_truth::pogo_note(&image));
 
     let mut text = format!(
         "# The class-recovery truth of {label} (task CLASS-EVAL), read from {} by examples/class_eval.rs --extract; format in tests/class_witness/eval.rs.\nbinary\t{label}\tmachine={}\tptr={ptr}\n",
