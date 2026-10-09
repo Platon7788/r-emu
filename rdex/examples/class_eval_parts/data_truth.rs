@@ -151,16 +151,47 @@ fn shape_of(types: &Types<'_>, index: pdb::TypeIndex) -> Shape {
             text: None,
         },
         Some(pdb::TypeData::Array(a)) => {
-            let element = types.size(a.element_type, 0);
-            // The record states the array's size in bytes; the text
-            // states the element count (`Types::name` keeps the bytes, as
-            // the class truth's `field` records were written with them).
+            // A multi-dimensional array is an array of arrays (task K3h:
+            // `const char* const strings[4][4]` was read as 4 elements of
+            // 32 bytes, so its pointers were judged against a 32-byte
+            // element): the element is the innermost type that is not an
+            // array, and the count is over it. `sizes` holds each level's
+            // size in bytes, outermost first.
             let total = u64::from(a.dimensions.last().copied().unwrap_or(0));
+            let mut sizes = vec![total];
+            let mut element_type = a.element_type;
+            for _ in 0..MAX_PEEL {
+                // A modifier is peeled only off an inner array: on the
+                // element itself it is part of the element's text.
+                let inner = match types.data(element_type) {
+                    Some(pdb::TypeData::Modifier(m)) => match types.data(m.underlying_type) {
+                        Some(pdb::TypeData::Array(inner)) => inner,
+                        _ => break,
+                    },
+                    Some(pdb::TypeData::Array(inner)) => inner,
+                    _ => break,
+                };
+                sizes.push(u64::from(inner.dimensions.last().copied().unwrap_or(0)));
+                element_type = inner.element_type;
+            }
+            let element = types.size(element_type, 0);
+            // The record states the array's size in bytes; the text
+            // states the element count of each dimension (`Types::name`
+            // keeps the bytes, as the class truth's `field` records were
+            // written with them).
             let count = (element > 0).then(|| total / element);
-            let text = count.map(|n| format!("{}[{n}]", types.name(a.element_type, 0)));
-            let (kind, class, width) = if let Some(key) = class_key(a.element_type) {
+            sizes.push(element);
+            let dims: Option<Vec<u64>> = sizes
+                .windows(2)
+                .map(|w| (w[1] > 0).then(|| w[0] / w[1]))
+                .collect();
+            let text = dims.map(|dims| {
+                let dims: String = dims.iter().map(|d| format!("[{d}]")).collect();
+                format!("{}{dims}", types.name(element_type, 0))
+            });
+            let (kind, class, width) = if let Some(key) = class_key(element_type) {
                 ("global-class-array", Some(key), None)
-            } else if is_pointer(a.element_type) {
+            } else if is_pointer(element_type) {
                 ("pointer-table", None, Some(element))
             } else {
                 ("global", None, Some(element))

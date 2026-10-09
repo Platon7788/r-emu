@@ -172,7 +172,7 @@ fn main() -> ExitCode {
         }
         if let Some(path) = &replay {
             let mut text = String::from(
-                "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n",
+                "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n# Task K3h: a binary with a data truth (the pinned globals build) has its data metrics held by floors, one `<label>\\tfloor\\t<metric>\\t<tier>` line per row a floor binds: `precision=100` (no wrong claim: every item kind at both levels on the proven and inferred tiers, whatever was measured), `precision>=m/c` and `recall>=f/t` (at least the measured value), `claims<=n` (an unjudged or out-of-reach row at most its measured claims; such a row with no line is held to 0). Every other line is held exactly.\n",
             );
             for row in rows.iter().filter(|r| r.corpus == "witness" && r.pinned) {
                 // The replay pins the query in its upper-bound mode only (task
@@ -185,7 +185,13 @@ fn main() -> ExitCode {
                     })
                     .map(|(k, v)| (k.clone(), *v))
                     .collect();
-                text.push_str(&eval::render(&row.label, &pinned));
+                if row.has_data {
+                    // Task K3h: a data truth's metrics are held by floors.
+                    text.push_str(&eval::render(&row.label, &eval::exact_scores(&pinned)));
+                    text.push_str(&eval::floor_lines(&row.label, &pinned));
+                } else {
+                    text.push_str(&eval::render(&row.label, &pinned));
+                }
             }
             if let Err(e) = std::fs::write(path, text) {
                 eprintln!("{}: {e}", path.display());
@@ -272,9 +278,9 @@ struct Row {
     has_data: bool,
     /// The data map's claims per tier (task K3a).
     data_tiers: BTreeMap<String, usize>,
-    /// The first unjudged claims (no truth record covers them) per (kind or
-    /// kind-child, tier) (task K3e-R1): the report's examples.
-    unjudged: BTreeMap<(String, String), Vec<u32>>,
+    /// The first unjudged claims per (kind or kind-child, tier, reason)
+    /// (task K3e-R1; task K3h the reason): the report's examples.
+    unjudged: BTreeMap<(String, String, eval::Unjudged), Vec<u32>>,
     rtti_vt: (usize, usize),
     rtti_classes: (usize, usize),
     guard: String,
@@ -341,14 +347,10 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
     if truth.data.present {
         let mut judged = eval::judge_items(truth, &answers.data);
         judged.extend(eval::judge_widths(truth, &answers.data));
-        for (key, row) in judged {
-            if !row.unjudged.is_empty() {
-                let first: Vec<u32> = row
-                    .unjudged
-                    .into_iter()
-                    .take(eval::UNJUDGED_EXAMPLES)
-                    .collect();
-                unjudged.insert(key, first);
+        for ((kind, tier), row) in judged {
+            for (why, starts) in row.unjudged {
+                let first: Vec<u32> = starts.into_iter().take(eval::UNJUDGED_EXAMPLES).collect();
+                unjudged.insert((kind.clone(), tier.clone(), why), first);
             }
         }
     }
@@ -918,17 +920,20 @@ fn data_tables(rows: &[Row]) -> String {
 }
 
 /// The unjudged claims over the witness images that carry a data truth,
-/// by (kind or kind-child, tier) (task K3e-R1).
-fn unjudged_totals(rows: &[Row]) -> BTreeMap<(String, String), usize> {
+/// by (kind or kind-child, tier, reason) (task K3e-R1; task K3h the
+/// reason).
+fn unjudged_totals(rows: &[Row]) -> BTreeMap<(String, String, eval::Unjudged), usize> {
     let mut totals = BTreeMap::new();
     for r in rows.iter().filter(|r| r.corpus == "witness" && r.has_data) {
         for level in eval::unjudged_rows() {
-            for tier in eval::DATA_TIERS {
-                let n = count(&r.scores, &eval::unjudged_metric(&level), tier).claims;
-                if n > 0 {
-                    *totals
-                        .entry((level.clone(), (*tier).to_string()))
-                        .or_default() += n;
+            for why in eval::Unjudged::ALL {
+                for tier in eval::DATA_TIERS {
+                    let n = count(&r.scores, &eval::unjudged_metric(&level, why), tier).claims;
+                    if n > 0 {
+                        *totals
+                            .entry((level.clone(), (*tier).to_string(), why))
+                            .or_default() += n;
+                    }
                 }
             }
         }
@@ -936,63 +941,61 @@ fn unjudged_totals(rows: &[Row]) -> BTreeMap<(String, String), usize> {
     totals
 }
 
-/// The claims no truth record covers (task K3e-R1): per kind and level,
-/// the claims per tier over every image with a data truth, the cap that
-/// holds each (`UNJUDGED_CAPS`), and the first addresses of each.
+/// The claims the truth leaves unjudged (task K3e-R1; task K3h the
+/// reason): per kind, level and reason, the claims per tier over every
+/// image with a data truth, the cap that holds each (`UNJUDGED_CAPS`), and
+/// the first addresses of each.
 fn unjudged_table(rows: &[&Row]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "\n### unjudged (claims at addresses no truth record covers, left out of precision)\n\nA claim is wrong only where a truth record (`gdata`, `pubdata`, `crt`, `string`, `imp`, `vtable`) covers its address and contradicts it; where none covers it, the PDB says nothing there and the claim is counted here, neither right nor wrong (task K3e-R1). Each cell: the claims, then the cap `UNJUDGED_CAPS` holds the sum over the witness's images to; growth past a cap makes this command fail. `width` is the accessed width of an unknown item.\n\n| kind | {} | examples (image: RVAs) |\n|---|{}---|",
+        "\n### unjudged (claims the truth neither confirms nor contradicts, left out of precision)\n\nA claim is wrong only where a truth record (`gdata`, `pubdata`, `crt`, `string`, `imp`, `vtable`) covers its address and contradicts it. Two reasons leave a claim unjudged, each counted apart: `no truth record covers it` (task K3e-R1: the PDB says nothing there), and `layout unknown` (task K3h: a record covers it, but the truth gives the type of the item holding it no field layout, so nothing it states confirms or contradicts what lies at that place; until K3h such a claim counted right by non-contradiction alone). Each cell: the claims, then the cap `UNJUDGED_CAPS` holds the sum over the witness's images to; growth past a cap makes this command fail. `width` is the accessed width of an unknown item.\n\n| kind | reason | {} | examples (image: RVAs) |\n|---|---|{}---|",
         eval::DATA_TIERS.join(" | "),
         "---|".repeat(eval::DATA_TIERS.len())
     );
     for level in eval::unjudged_rows() {
-        let metric = eval::unjudged_metric(&level);
-        let cells: Vec<usize> = eval::DATA_TIERS
-            .iter()
-            .map(|tier| {
-                rows.iter()
-                    .map(|r| count(&r.scores, &metric, tier).claims)
-                    .sum()
-            })
-            .collect();
-        if cells.iter().all(|n| *n == 0) {
-            continue;
-        }
-        let shown: Vec<String> = eval::DATA_TIERS
-            .iter()
-            .zip(&cells)
-            .map(|(tier, n)| {
-                let cap = eval::UNJUDGED_CAPS
-                    .iter()
-                    .find(|(k, t, _)| *k == level && t == tier)
-                    .map_or(0, |(_, _, cap)| *cap);
-                format!("{n} (cap {cap})")
-            })
-            .collect();
-        let mut examples = Vec::new();
-        for r in rows {
-            let addresses: Vec<String> = eval::DATA_TIERS
+        for why in eval::Unjudged::ALL {
+            let metric = eval::unjudged_metric(&level, why);
+            let cells: Vec<usize> = eval::DATA_TIERS
                 .iter()
-                .filter_map(|tier| r.unjudged.get(&(level.clone(), (*tier).to_string())))
-                .flatten()
-                .take(3)
-                .map(|rva| format!("{rva:#x}"))
+                .map(|tier| {
+                    rows.iter()
+                        .map(|r| count(&r.scores, &metric, tier).claims)
+                        .sum()
+                })
                 .collect();
-            if !addresses.is_empty() {
-                examples.push(format!("{}: {}", r.label, addresses.join(" ")));
+            if cells.iter().all(|n| *n == 0) {
+                continue;
             }
-            if examples.len() == 2 {
-                break;
+            let shown: Vec<String> = eval::DATA_TIERS
+                .iter()
+                .zip(&cells)
+                .map(|(tier, n)| format!("{n} (cap {})", eval::unjudged_cap(&level, tier, why)))
+                .collect();
+            let mut examples = Vec::new();
+            for r in rows {
+                let addresses: Vec<String> = eval::DATA_TIERS
+                    .iter()
+                    .filter_map(|tier| r.unjudged.get(&(level.clone(), (*tier).to_string(), why)))
+                    .flatten()
+                    .take(3)
+                    .map(|rva| format!("{rva:#x}"))
+                    .collect();
+                if !addresses.is_empty() {
+                    examples.push(format!("{}: {}", r.label, addresses.join(" ")));
+                }
+                if examples.len() == 2 {
+                    break;
+                }
             }
+            let _ = writeln!(
+                out,
+                "| {level} | {} | {} | {} |",
+                why.reason(),
+                shown.join(" | "),
+                examples.join("; ")
+            );
         }
-        let _ = writeln!(
-            out,
-            "| {level} | {} | {} |",
-            shown.join(" | "),
-            examples.join("; ")
-        );
     }
     out
 }
