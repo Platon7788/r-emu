@@ -224,6 +224,8 @@ pub struct TruthDatum {
     pub class: Option<String>,
     pub width: Option<u64>,
     pub own: Option<bool>,
+    /// The element count of an array (`count=`), `None` for a scalar.
+    pub count: Option<u64>,
 }
 
 /// The data records of a truth file (task K3a).
@@ -272,11 +274,31 @@ pub const DATA_TIERS: &[&str] = &["proven", "inferred", "candidate"];
 pub const DATA_FIGURES: &[&str] = &[
     "data-class-exact",
     "data-class-atleast",
+    "data-s1-class",
     "data-width",
+    "data-width-child",
     "crt-bounds",
     "tls-bounds",
     "atexit-entries",
 ];
+
+/// The rows of one item kind, by level (task K3e, the controller's nesting
+/// ruling): `data-<kind>` the top-level items, judged by their start against
+/// the truth's items of the kind; `data-<kind>-child` the children, each
+/// right where the truth has an item of the kind at its start or where it
+/// lies inside a truth item (at a field's offset, where the PDB gives the
+/// field layout) — precision only; `data-<kind>-recall` the truth's items of
+/// the kind found at any level by their start — recall only.
+pub const DATA_LEVELS: &[&str] = &["", "-child", "-recall"];
+
+/// Every data metric's name, in the order the report prints them.
+pub fn data_metric_names() -> Vec<String> {
+    DATA_KINDS
+        .iter()
+        .flat_map(|k| DATA_LEVELS.iter().map(move |l| format!("data-{k}{l}")))
+        .chain(DATA_FIGURES.iter().map(|f| (*f).to_string()))
+        .collect()
+}
 
 impl DataTruth {
     /// The truth's items: start RVAs per item kind. A table's brackets are
@@ -371,6 +393,7 @@ fn parse_data(data: &mut DataTruth, fields: &[&str]) -> Result<(), String> {
                 Some("0") => Some(false),
                 _ => None,
             },
+            count: named(fields, "count").and_then(|c| c.parse().ok()),
         }),
         "pubdata" => {
             data.pubdata
@@ -831,14 +854,11 @@ pub fn answers(image: &PeImage) -> Answers {
         inputs = inputs.types(types);
     }
     match data_map(&parsed, &inputs, &DataMapOptions::new()) {
-        Ok(map) => {
-            out.data = data_answers(&map);
-            // Task K3f: the widths, and the string truth's scope.
-            out.data.widths = data_widths(&map);
-        }
+        Ok(map) => out.data = data_answers(&map),
         Err(e) => out.notes.push(format!("data_map: {e}")),
     }
     out.data.string_reach = Some(image_references(image));
+    out.data.access = Some(image_access_widths(image));
     out
 }
 
@@ -877,12 +897,63 @@ pub fn truth_kind(kind: &ItemKind) -> Option<&'static str> {
 /// at its tier, and the CRT tables found.
 pub fn data_answers(map: &DataMap) -> DataAnswers {
     let mut out = DataAnswers::default();
-    for item in map.walk() {
+    for item in map.items() {
         if let Some(kind) = truth_kind(&item.kind) {
             out.items
                 .insert((item.tier.name().to_string(), kind.to_string(), item.start));
             note_reach(&mut out, item, kind);
         }
+        if let ItemKind::Unknown {
+            width: Width::Accessed { bytes, .. },
+            ..
+        } = &item.kind
+        {
+            out.widths
+                .insert((item.tier.name().to_string(), item.start, u64::from(*bytes)));
+        }
+        let mut stack: Vec<&rdex::data_map::DataItem> = item.children.iter().collect();
+        while let Some(child) = stack.pop() {
+            let tier = child.tier.name().to_string();
+            if let Some(kind) = truth_kind(&child.kind) {
+                out.children
+                    .insert((tier.clone(), kind.to_string(), child.start, child.end));
+            }
+            if let ItemKind::Unknown {
+                width: Width::Accessed { bytes, .. },
+                ..
+            } = &child.kind
+            {
+                out.child_widths
+                    .insert((tier, child.start, child.end, u64::from(*bytes)));
+            }
+            stack.extend(child.children.iter());
+        }
+    }
+    for item in map.walk() {
+        let ItemKind::Global {
+            ty: GlobalType::Class { class, .. } | GlobalType::ClassArray { class, .. },
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        let key = match &class.key {
+            Some(ClassKey::RttiName(raw)) => class_key_of_unique(raw),
+            _ => squeeze(&class.name),
+        };
+        let tier = item.tier.name().to_string();
+        out.classes.insert((tier.clone(), item.start, key));
+        if item
+            .proofs
+            .iter()
+            .any(|p| matches!(p.rule_id(), "init.final-store" | "init.constructor-summary"))
+        {
+            out.s1.insert((tier, item.start));
+        }
+    }
+    for registration in map.atexit() {
+        out.atexit
+            .insert((registration.tier.name().to_string(), registration.function));
     }
     for table in &map.crt_tables().found {
         if let Some(letter) = table.kind.letter() {
@@ -1202,6 +1273,20 @@ pub struct DataAnswers {
     /// (container's tier, start rva, child's item kind) for each child that
     /// starts where its header-directory container does.
     pub nested: BTreeSet<(String, u32, String)>,
+    /// (tier, item kind, start rva, end rva) of every item below the top
+    /// level (task K3e): judged by containment, not by start.
+    pub children: BTreeSet<(String, String, u32, u32)>,
+    /// (tier, start rva, end rva, width) of each accessed item below the top
+    /// level (task K3e).
+    pub child_widths: BTreeSet<(String, u32, u32, u64)>,
+    /// (tier, rva) of each global whose class S1 named (a final-store or a
+    /// constructor-summary proof; task K3e, design D3's falsifier).
+    pub s1: BTreeSet<(String, u32)>,
+    /// The eval's own measure of the width the code accesses each address
+    /// at (task K3e, [`image_access_widths`]): width is judged as the access
+    /// width, not the declared type's. `None`: no image was read, and a
+    /// width is judged against the truth's base type.
+    pub access: Option<BTreeMap<u32, u64>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,6 +1529,24 @@ pub fn data_differences(truth: &Truth, answers: &DataAnswers) -> Vec<String> {
             "data: {tier} {kind} at {start:#x}: the truth states {there:?}"
         ));
     }
+    // Task K3e: the children no truth item holds where its type allows.
+    for (tier, kind, start, end) in &answers.children {
+        if items.get(kind.as_str()).is_some_and(|s| s.contains(start))
+            || contained(truth, *start, *end, kind)
+        {
+            continue;
+        }
+        let holders: Vec<String> = truth
+            .data
+            .gdata
+            .iter()
+            .filter(|d| d.rva <= *start && u64::from(*end) <= u64::from(d.rva) + d.size)
+            .map(|d| format!("{} ({} at {:#x}, {} bytes)", d.name, d.kind, d.rva, d.size))
+            .collect();
+        out.push(format!(
+            "data: {tier} {kind} child at {start:#x}..{end:#x}: inside {holders:?}"
+        ));
+    }
     out
 }
 
@@ -1503,6 +1606,32 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
             }
             let truth_set = items.get(kind).unwrap_or(&empty);
             put(&format!("data-{kind}"), tier, Count::of(truth_set, &claims));
+            // Task K3e: the children, judged by containment; the recall
+            // over every level.
+            let mut child = Count::default();
+            let mut found: BTreeSet<u32> = claims.intersection(truth_set).copied().collect();
+            for (t, k, start, end) in &answers.children {
+                if t != tier || k != kind {
+                    continue;
+                }
+                child.claims += 1;
+                if truth_set.contains(start) {
+                    child.matched += 1;
+                    found.insert(*start);
+                } else if contained(truth, *start, *end, kind) {
+                    child.matched += 1;
+                }
+            }
+            put(&format!("data-{kind}-child"), tier, child);
+            put(
+                &format!("data-{kind}-recall"),
+                tier,
+                Count {
+                    truth: truth_set.len(),
+                    claims: 0,
+                    matched: found.len(),
+                },
+            );
         }
 
         // The class of each global of a class type, and of each element of
@@ -1521,6 +1650,22 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
             .map(|(_, rva, class)| (*rva, class.clone()))
             .collect();
         put("data-class-exact", tier, Count::of(&truth_classes, &claims));
+        // Task K3e, design D3's falsifier: the polymorphic globals a dynamic
+        // initializer constructs, and the ones S1 names (by a final store
+        // or a constructor summary), right when the class is the truth's.
+        let polymorphic = truth.vtable_classes();
+        let dynamic: BTreeSet<u32> = truth.data.inits.iter().filter_map(|(_, g)| *g).collect();
+        let s1_truth: BTreeSet<(u32, String)> = truth_classes
+            .iter()
+            .filter(|(rva, class)| dynamic.contains(rva) && polymorphic.contains(class.as_str()))
+            .cloned()
+            .collect();
+        let s1_claims: BTreeSet<(u32, String)> = claims
+            .iter()
+            .filter(|(rva, _)| answers.s1.contains(&(tier.to_string(), *rva)))
+            .cloned()
+            .collect();
+        put("data-s1-class", tier, Count::of(&s1_truth, &s1_claims));
         let at_least = claims
             .iter()
             .filter(|(rva, claimed)| {
@@ -1548,13 +1693,54 @@ pub fn score_data(truth: &Truth, answers: &DataAnswers) -> Scores {
             .filter(|d| matches!(d.kind.as_str(), "global" | "pointer" | "pointer-table"))
             .filter_map(|d| Some((d.rva, d.width.filter(|w| *w > 0)?)))
             .collect();
-        let claims: BTreeSet<(u32, u64)> = answers
-            .widths
-            .iter()
-            .filter(|(t, _, _)| t == tier)
-            .map(|(_, rva, w)| (*rva, *w))
-            .collect();
-        put("data-width", tier, Count::of(&truth_widths, &claims));
+        // Task K3e: width is the access width, not the declared type's. With
+        // the eval's own measure, a top-level width is right at a truth
+        // item's start when the code's accesses there summarise to it, and
+        // the truth is the items the code accesses; without it (a unit
+        // test), the declared base type's size.
+        match &answers.access {
+            Some(access) => {
+                let starts: BTreeSet<u32> = truth_widths.iter().map(|(rva, _)| *rva).collect();
+                let mut count = Count {
+                    truth: starts.iter().filter(|rva| access.contains_key(rva)).count(),
+                    ..Count::default()
+                };
+                for (t, rva, w) in &answers.widths {
+                    if t != tier {
+                        continue;
+                    }
+                    count.claims += 1;
+                    if starts.contains(rva) && access.get(rva) == Some(w) {
+                        count.matched += 1;
+                    }
+                }
+                put("data-width", tier, count);
+            }
+            None => {
+                let claims: BTreeSet<(u32, u64)> = answers
+                    .widths
+                    .iter()
+                    .filter(|(t, _, _)| t == tier)
+                    .map(|(_, rva, w)| (*rva, *w))
+                    .collect();
+                put("data-width", tier, Count::of(&truth_widths, &claims));
+            }
+        }
+        let mut child = Count::default();
+        for (t, start, end, w) in &answers.child_widths {
+            if t != tier {
+                continue;
+            }
+            child.claims += 1;
+            let width_ok = answers
+                .access
+                .as_ref()
+                .is_none_or(|access| access.get(start) == Some(w));
+            if width_ok && contained(truth, *start, *end, "unknown") {
+                child.matched += 1;
+            }
+        }
+        put("data-width-child", tier, child);
 
         // The CRT tables and the TLS callbacks, on their bounds.
         for (metric, tls) in [("crt-bounds", false), ("tls-bounds", true)] {
@@ -1680,22 +1866,152 @@ pub fn image_references(image: &PeImage) -> BTreeSet<u32> {
     out
 }
 
-/// The width the data map claims from the code's accesses (task K3f), at
-/// each accessed item and each of its accessed offsets, at its tier: the
-/// summary width. A relocated pointer's width is the pointer's, not a
-/// width measured from the code, and is not claimed here.
-pub fn data_widths(map: &DataMap) -> BTreeSet<(String, u32, u64)> {
-    let mut out = BTreeSet::new();
-    for item in map.walk() {
-        if let ItemKind::Unknown {
-            width: Width::Accessed { bytes, .. },
-            ..
-        } = &item.kind
-        {
-            out.insert((item.tier.name().to_string(), item.start, u64::from(*bytes)));
+/// The width the code accesses each address of `image` at, measured by the
+/// eval itself rather than by the reader it judges (task K3e): a straight
+/// decode of every executable section, each memory operand at a fixed
+/// address (RIP-relative, or absolute with no base and no index) that is
+/// not a `lea` tallied at its size; the summary is the width accessed most
+/// often, the wider on a tie.
+pub fn image_access_widths(image: &PeImage) -> BTreeMap<u32, u64> {
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+    let base = image.base();
+    let size = image.size_of_image();
+    let rva = |va: u64| {
+        va.checked_sub(base)
+            .filter(|r| *r < size)
+            .and_then(|r| u32::try_from(r).ok())
+    };
+    let mut tally: BTreeMap<u32, BTreeMap<u64, u64>> = BTreeMap::new();
+    let bitness = if image.is_64_bit() { 64 } else { 32 };
+    for section in image.sections() {
+        if section.characteristics & 0x2000_0000 == 0 {
+            continue;
+        }
+        let len = section.raw_size.min(section.mapped_size) as usize;
+        let start = section.rva as usize;
+        let Some(bytes) = image.image().get(start..start + len) else {
+            continue;
+        };
+        let mut decoder =
+            Decoder::with_ip(bitness, &bytes, base + start as u64, DecoderOptions::NONE);
+        for instruction in &mut decoder {
+            if instruction.is_invalid() || instruction.mnemonic() == Mnemonic::Lea {
+                continue;
+            }
+            let address = if instruction.is_ip_rel_memory_operand() {
+                instruction.ip_rel_memory_address()
+            } else if instruction.memory_base() == Register::None
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displ_size() >= 4
+            {
+                instruction.memory_displacement64()
+            } else {
+                continue;
+            };
+            let width = instruction.memory_size().size() as u64;
+            if width == 0 {
+                continue;
+            }
+            if let Some(at) = rva(address) {
+                *tally.entry(at).or_default().entry(width).or_default() += 1;
+            }
         }
     }
-    out
+    tally
+        .into_iter()
+        .filter_map(|(at, widths)| {
+            widths
+                .into_iter()
+                .max_by_key(|(width, count)| (*count, *width))
+                .map(|(width, _)| (at, width))
+        })
+        .collect()
+}
+
+/// The layout the truth gives a class: `(offset, width)` of its vfptr, its
+/// own fields and its non-virtual bases' (recursively, at their offsets);
+/// `None` where the truth does not give it whole (no `class` record, or a
+/// virtual base, whose offset is not fixed).
+fn layout(truth: &Truth, class: &str, ptr: u64, depth: usize) -> Option<Vec<(u64, u64)>> {
+    if depth > 16 || !truth.classes.contains_key(class) {
+        return None;
+    }
+    if truth.bases.keys().any(|(d, _, v)| d == class && *v) {
+        return None;
+    }
+    let mut out = Vec::new();
+    if truth.vfptrs.contains_key(class) {
+        out.push((0, ptr));
+    }
+    for (c, offset, width) in &truth.fields {
+        if c == class {
+            out.push((*offset, *width));
+        }
+    }
+    for ((derived, base, virtual_), offset) in &truth.bases {
+        if derived != class || *virtual_ {
+            continue;
+        }
+        let offset = u64::try_from((*offset)?).ok()?;
+        for (o, w) in layout(truth, base, ptr, depth + 1)? {
+            out.push((offset + o, w));
+        }
+    }
+    Some(out)
+}
+
+/// Whether a child item of `kind` at `[start, end)` lies inside an item of
+/// the truth, at a place its type allows (task K3e): inside a class global
+/// or a class array whose class the truth lays out, at a field's offset (a
+/// pointer at a pointer-wide one); inside an array or a pointer table, at
+/// an element's start (a pointer in pointer-wide elements); inside a
+/// scalar, at its start; inside a CRT table, at a slot; inside anything
+/// else the truth types no further, anywhere.
+pub fn contained(truth: &Truth, start: u32, end: u32, kind: &str) -> bool {
+    let ptr: u64 = if truth.machine == "x64" { 8 } else { 4 };
+    let pointer = kind == "pointer";
+    let inside = |at: u32, size: u64| {
+        u64::from(at) <= u64::from(start) && u64::from(end) <= u64::from(at) + size
+    };
+    for d in &truth.data.gdata {
+        if d.size == 0 || !inside(d.rva, d.size) {
+            continue;
+        }
+        let offset = u64::from(start - d.rva);
+        let fits = match (d.kind.as_str(), &d.class) {
+            ("global-class" | "global-class-array", Some(class)) => {
+                let element = match (d.kind.as_str(), d.count) {
+                    ("global-class-array", Some(count)) if count > 0 => d.size / count,
+                    _ => d.size,
+                };
+                match layout(truth, class, ptr, 0) {
+                    Some(fields) if element > 0 => {
+                        let at = offset % element;
+                        fields
+                            .iter()
+                            .any(|(o, w)| *o == at && (!pointer || *w == ptr))
+                    }
+                    _ => true,
+                }
+            }
+            _ => match d.width.filter(|w| *w > 0) {
+                Some(width) if d.count.is_some() || d.kind == "pointer-table" => {
+                    offset % width == 0 && (!pointer || width == ptr)
+                }
+                Some(width) => offset == 0 && (!pointer || width == ptr),
+                None => true,
+            },
+        };
+        if fits {
+            return true;
+        }
+    }
+    for (a, z) in truth.data.crt.values() {
+        if inside(*a, u64::from(z.saturating_sub(*a)) + ptr) && u64::from(start - a) % ptr == 0 {
+            return true;
+        }
+    }
+    truth.data.imports.contains(&start)
 }
 
 /// Whether the truth's `base` records make `class` derive from `base`,

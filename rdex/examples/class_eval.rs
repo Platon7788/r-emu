@@ -837,7 +837,7 @@ fn data_tables(rows: &[Row]) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## The data map (tasks K3a, K3b, K3f)\n\nThe claims are rdex::data_map's (task K3b: artifact sources; task K3f: the code's access widths, the referenced strings, the relocated pointers), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size against the width the code accesses an item at (task K3f: a summary of the accesses, which a vector or x87 load makes wider than the type and a byte test narrower), `data-string` the referenced `??_C@` literals (the unreferenced ones are counted apart, below), `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
+        "\n## The data map (tasks K3a, K3b, K3f)\n\nThe claims are rdex::data_map's (task K3b: artifact sources; task K3f: the code's access widths, the referenced strings, the relocated pointers), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size against the width the code accesses an item at (task K3f: a summary of the accesses, which a vector or x87 load makes wider than the type and a byte test narrower), `data-string` the referenced `??_C@` literals (the unreferenced ones are counted apart, below), `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function.\n\nTask K3e scores the map by level. `data-<kind>` is the top-level items, judged by their start against the truth's items of the kind. `data-<kind>-child` is the items nested inside another (a relocated word or an accessed field inside a class global, a class array, a CRT table or a pointer table; an import slot inside the import address table), each right where the truth has an item of the kind at its start or where it lies inside a truth item at a place the item's type allows (a field's offset where the PDB lays the class out, a pointer at a pointer-wide one; an element's start in an array) — precision only. `data-<kind>-recall` is the truth's items of the kind found at any level by their start — recall only. `data-width` and `data-width-child` judge the width as the access width: right where the eval's own decode of the code summarises the accesses at that address to it (and the place is right as above); the truth of `data-width` is the typed globals the code accesses. `data-s1-class` is design D3's falsifier: its truth the polymorphic globals a dynamic initializer constructs, its claims the classes S1 names (a final vptr store or a constructor summary); its recall is S1's naming rate, and 100 less it the refusal rate."
     );
     let _ = writeln!(
         out,
@@ -852,11 +852,7 @@ fn data_tables(rows: &[Row]) -> String {
             .collect();
         let _ = writeln!(out, "| {} | {} |", r.label, cells.join(" | "));
     }
-    let metrics: Vec<String> = eval::DATA_KINDS
-        .iter()
-        .map(|k| format!("data-{k}"))
-        .chain(eval::DATA_FIGURES.iter().map(|f| (*f).to_string()))
-        .collect();
+    let metrics: Vec<String> = eval::data_metric_names();
     for metric in &metrics {
         let _ = writeln!(
             out,
