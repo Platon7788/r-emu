@@ -251,6 +251,14 @@
 //!   and `PE0234`, and the lenient doors return `PE0225`, `PE0226`, `PE0230`,
 //!   `PE0232` and `PE0234` among their diagnostics. [`census_of_dump`] takes
 //!   its modules from the set, with the set's diagnostics among its refusals.
+//! * **Since version 20 (VectRE request R30, task FACTS20):** the debug
+//!   directory of an image or of a module mapped in a dump —
+//!   [`read_pe_debug_directory`] and [`read_pe_debug_directory_from_memory`],
+//!   every [`DebugEntry`] with its [`DebugPayload`] decoded by type, the
+//!   `RSDS` record among them as a [`PdbInfo`] (the GUID and age a sidecar
+//!   PDB is matched by) (R30.1). [`DebugPayload`] is `#[non_exhaustive]`;
+//!   [`DebugEntry`] and [`PdbInfo`] stay plain structs of public fields, as
+//!   they were before they entered the facade.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -304,8 +312,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 19);`.
-pub const FACTS_VERSION: u32 = 19;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 20);`.
+pub const FACTS_VERSION: u32 = 20;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -348,6 +356,11 @@ pub use crate::pe_imports_rebuild::{
     find_iat_candidates_typed, rebuild_delay_imports_from_memory,
     rebuild_delay_imports_from_memory_typed, rebuild_imports_from_memory,
     rebuild_imports_from_memory_typed, rebuild_imports_from_memory_with_diagnostics,
+};
+
+// ── Debug directory: the PDB key and the other entries (R30.1) ─────────────
+pub use crate::pe_debug::{
+    DebugEntry, DebugPayload, PdbInfo, read_pe_debug_directory, read_pe_debug_directory_from_memory,
 };
 
 // ── Exception directory: `.pdata`, chains, handler names ───────────────────
