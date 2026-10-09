@@ -18,6 +18,11 @@ use rdex::{
     DebugEntry, DebugPayload, MAX_DEBUG_ENTRIES, MAX_DEBUG_PAYLOAD_SIZE, PdbInfo, PeImage,
     mapped_data_directory, read_pe_debug_directory, read_pe_debug_directory_from_memory,
 };
+// The coded refusal, through the facade (R30-CODES).
+use rdex::facts::{
+    DebugRange, PeDebugError, read_pe_debug_directory_from_memory_typed,
+    read_pe_debug_directory_typed,
+};
 use remu64::Permission;
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
 
@@ -329,6 +334,33 @@ fn an_undeclared_debug_slot_is_no_directory_whatever_its_bytes_say() {
     );
 }
 
+/// A declared slot with either half zero is no directory: `VirtualAddress`
+/// 0 beside a non-zero `Size` is not read as six entries at RVA 0 (the
+/// headers), and a `Size` of 0 beside the real RVA is no entries. Each half
+/// alone decides (FACTS20 mutation sweep: `||` with `&&` in
+/// `mapped_debug_slot` survived without the first case).
+#[test]
+fn a_debug_slot_with_either_half_zero_is_no_directory() {
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let slot = base + Fixture::x64().directory_entry_offset(DIRECTORY_DEBUG) as u64;
+    for (rva, size) in [(0u32, 6 * 28u32), (RDATA_RVA, 0)] {
+        let mut memory = mapped_writable(&image);
+        memory.write(slot, &rva.to_le_bytes()).unwrap();
+        memory.write(slot + 4, &size.to_le_bytes()).unwrap();
+        assert_eq!(
+            mapped_data_directory(&memory, base, DIRECTORY_DEBUG).unwrap(),
+            Some((rva, size))
+        );
+        assert_eq!(
+            read_pe_debug_directory_from_memory_typed(&memory, base),
+            Ok(Vec::new()),
+            "slot ({rva:#x}, {size:#x})"
+        );
+    }
+}
+
 // ===========================================================================
 // The symbolizer's PDB key survives an unrelated entry the public reader
 // refuses the directory over (task-7 review, M1)
@@ -458,5 +490,247 @@ fn the_symbolizer_answers_the_pdb_key_when_a_later_payloads_page_is_absent() {
         pdb_key_of(&memory, &image).map(|info| info.age),
         Some(4),
         "the RSDS page is captured; the POGO page is not, and the symbolizer must not need it"
+    );
+}
+
+// ===========================================================================
+// R30-CODES: one coded refusal per `PeDebugError` variant, each triggered
+// from bytes, through the facade
+// ===========================================================================
+
+/// The memory reader's refusal of `memory` at `base`, typed.
+fn refused_in_memory(memory: &OwnedMemory, base: u64) -> PeDebugError {
+    read_pe_debug_directory_from_memory_typed(memory, base)
+        .expect_err("the fixture is built to be refused")
+}
+
+#[test]
+fn pe0236_headers_that_are_not_a_pe_are_refused_as_headers() {
+    let base = 0x7000_0000u64;
+    let mut memory = OwnedMemory::new();
+    memory.map(base, 0x1000, Permission::READ).unwrap();
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::Headers { base: b, ref reason } if b == base && reason.contains("MZ")),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0236");
+    // The `anyhow` door's error is the same value.
+    let error = read_pe_debug_directory_from_memory(&memory, base).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<PeDebugError>().map(PeDebugError::code),
+        Some("PE0236")
+    );
+}
+
+#[test]
+fn pe0237_a_directory_that_is_not_whole_entries() {
+    let (rsds, ..) = six_entries();
+    let blob = build_debug_blob(RDATA_RVA, &[(2, 1, 2, Some(&rsds))]);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .section(Section::rdata(blob.bytes.clone()))
+        .directory(DIRECTORY_DEBUG, blob.rva, blob.directory_size + 1)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let error = read_pe_debug_directory_typed(&image).unwrap_err();
+    assert_eq!(
+        error,
+        PeDebugError::NotWholeEntries {
+            image: "this image".into(),
+            rva: blob.rva,
+            size: blob.directory_size + 1,
+        }
+    );
+    assert_eq!(error.code(), "PE0237");
+    let refusal = error.to_refusal();
+    assert_eq!(
+        (refusal.code, refusal.severity),
+        ("PE0237", rdex::facts::Severity::Refused)
+    );
+}
+
+#[test]
+fn pe0238_more_entries_than_the_ceiling() {
+    let specs: Vec<DebugSpec<'_>> = (0..=MAX_DEBUG_ENTRIES as u32)
+        .map(|index| (14u32, index, 0u32, None))
+        .collect();
+    let blob = build_debug_blob(RDATA_RVA, &specs);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let error = read_pe_debug_directory_typed(&image).unwrap_err();
+    assert!(
+        matches!(error, PeDebugError::TooManyEntries { count, cap, .. } if count as usize == MAX_DEBUG_ENTRIES + 1 && cap == MAX_DEBUG_ENTRIES),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0238");
+}
+
+/// Entry 0 (the `RSDS` one, type 2) with its `SizeOfData` and
+/// `AddressOfRawData` rewritten, in a mapped copy of the six-entry fixture.
+fn six_entries_with_entry_0(size: u32, rva: u32) -> (OwnedMemory, u64) {
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let mut memory = mapped_writable(&image);
+    let entry = base + u64::from(RDATA_RVA);
+    memory.write(entry + 16, &size.to_le_bytes()).unwrap();
+    memory.write(entry + 20, &rva.to_le_bytes()).unwrap();
+    (memory, base)
+}
+
+#[test]
+fn pe0239_a_payload_whose_rva_plus_size_overflows() {
+    let (memory, base) = six_entries_with_entry_0(0x200, 0xffff_ff00);
+    let error = refused_in_memory(&memory, base);
+    assert_eq!(
+        error,
+        PeDebugError::OverflowsRva {
+            image: format!("the module mapped at {base:#x}"),
+            range: DebugRange::Payload { index: 0, kind: 2 },
+            rva: 0xffff_ff00,
+            size: 0x200,
+        }
+    );
+    assert_eq!(error.code(), "PE0239");
+    assert!(
+        error.to_string().contains("overflow a 32-bit RVA"),
+        "{error}"
+    );
+}
+
+#[test]
+fn pe0240_a_payload_past_size_of_image() {
+    let (memory, base) = six_entries_with_entry_0(0x3000, 0x2600);
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::OutsideImage { range: DebugRange::Payload { index: 0, kind: 2 }, rva: 0x2600, size: 0x3000, size_of_image, .. } if size_of_image == SIZE_OF_IMAGE),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0240");
+}
+
+#[test]
+fn pe0241_a_payload_above_the_ceiling() {
+    let (memory, base) = six_entries_with_entry_0(MAX_DEBUG_PAYLOAD_SIZE + 1, 0x2600);
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::PayloadAboveCeiling { index: 0, kind: 2, size, cap, .. } if size == MAX_DEBUG_PAYLOAD_SIZE + 1 && cap == MAX_DEBUG_PAYLOAD_SIZE),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0241");
+}
+
+/// The header page alone, mapped two pages below the top of the address
+/// space: the directory's RVA (`RDATA_RVA`, `0x2000`) is inside
+/// `SizeOfImage`, and `base + 0x2000` is 2^64.
+#[test]
+fn pe0242_an_entry_above_the_top_of_the_address_space() {
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = 0xffff_ffff_ffff_e000u64;
+    let mut memory = OwnedMemory::new();
+    memory
+        .map(base, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    memory
+        .write(base, &image.image().to_flat()[..0x1000])
+        .unwrap();
+    let error = refused_in_memory(&memory, base);
+    assert_eq!(
+        error,
+        PeDebugError::RvaAboveBase {
+            image: format!("the module mapped at {base:#x}"),
+            range: DebugRange::Entry { index: 0 },
+            base,
+            rva: RDATA_RVA,
+        }
+    );
+    assert_eq!(error.code(), "PE0242");
+}
+
+#[test]
+fn pe0243_a_payload_on_a_page_the_memory_does_not_hold() {
+    let (mut memory, base) = six_entries_with_entry_0(0x10, 0x4800);
+    memory.unmap(base + 0x4000, 0x1000).unwrap();
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(
+            error,
+            PeDebugError::Unreadable {
+                range: DebugRange::Payload { index: 0, kind: 2 },
+                rva: 0x4800,
+                size: 0x10,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0243");
+}
+
+// ===========================================================================
+// The three ceilings at their exact value (FACTS20 mutation sweep: `>` with
+// `>=` survived at each, because every test stood one past the bound)
+// ===========================================================================
+
+/// Exactly [`MAX_DEBUG_ENTRIES`] entries are read; one more is `PE0238`
+/// (`pe0238_more_entries_than_the_ceiling`).
+#[test]
+fn exactly_the_entry_ceiling_is_read() {
+    let specs: Vec<DebugSpec<'_>> = (0..MAX_DEBUG_ENTRIES as u32)
+        .map(|index| (14u32, index, 0u32, None))
+        .collect();
+    let blob = build_debug_blob(RDATA_RVA, &specs);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    assert_eq!(
+        read_pe_debug_directory_typed(&image).map(|entries| entries.len()),
+        Ok(MAX_DEBUG_ENTRIES)
+    );
+}
+
+/// A payload of exactly [`MAX_DEBUG_PAYLOAD_SIZE`] bytes is under the
+/// ceiling: in this `0x5000`-byte image it is refused for running past
+/// `SizeOfImage` (`PE0240`), not for its size (`PE0241`).
+#[test]
+fn a_payload_of_exactly_the_ceiling_is_judged_by_the_image_not_the_ceiling() {
+    let (memory, base) = six_entries_with_entry_0(MAX_DEBUG_PAYLOAD_SIZE, 0x2600);
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::OutsideImage { range: DebugRange::Payload { index: 0, kind: 2 }, rva: 0x2600, size, .. } if size == MAX_DEBUG_PAYLOAD_SIZE),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0240");
+}
+
+/// A payload ending exactly at `SizeOfImage` is inside the image and is
+/// read; one byte longer is `PE0240`.
+#[test]
+fn a_payload_ending_exactly_at_size_of_image_is_read() {
+    let (memory, base) = six_entries_with_entry_0(0x10, SIZE_OF_IMAGE - 0x10);
+    let entries = read_pe_debug_directory_from_memory_typed(&memory, base).unwrap();
+    assert_eq!(
+        (entries.len(), entries[0].rva, entries[0].size),
+        (6, SIZE_OF_IMAGE - 0x10, 0x10)
+    );
+
+    let (memory, base) = six_entries_with_entry_0(0x11, SIZE_OF_IMAGE - 0x10);
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(error, PeDebugError::OutsideImage { size: 0x11, size_of_image, .. } if size_of_image == SIZE_OF_IMAGE),
+        "{error:?}"
     );
 }

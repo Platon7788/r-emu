@@ -204,6 +204,14 @@
 //! | `PE0233` | `module-set-names-disagree` | Note | the sources that name an image of the set — the module list, either world's `Ldr` entries, the export directory — disagree about its file name: the first by authority is its name, the others are kept in `SetModule::other_names` (task MODSRC fix round M-FINAL) |
 //! | `PE0234` | `memory-info-rows-disagree` | Degraded | the memory-info list gives more than one row at a base and they disagree about the region: both doors read them as one — `MEM_IMAGE` if either is, never `MEM_MAPPED` unless both are, committed, and executable in `Protect` or `AllocationProtect` where either says so, the larger size — and name it once per dump; `hidden_modules` refuses on it (task MODSRC fix round M-FINAL) |
 //! | `PE0235` | `module-set-loader-world-unread` | Note | the other world's `PEB.Ldr` (a WOW64 process's other width) was not read because the dump does not prove its PEB: the images only that world's loader names are not in the set by it (task MODSRC fix round M-FINAL) |
+//! | `PE0236` | `debug-directory-headers-unreadable` | Refused | [`PeDebugError::Headers`](crate::pe_debug::PeDebugError) — the headers of a module in memory are not a PE's, or its debug directory slot cannot be read (task FACTS20, VectRE R30) |
+//! | `PE0237` | `debug-directory-not-whole-entries` | Refused | [`PeDebugError::NotWholeEntries`](crate::pe_debug::PeDebugError) — the debug directory's size is not a multiple of the 28-byte `IMAGE_DEBUG_DIRECTORY` (task FACTS20) |
+//! | `PE0238` | `debug-directory-too-many-entries` | Refused | [`PeDebugError::TooManyEntries`](crate::pe_debug::PeDebugError) — the debug directory declares more than [`MAX_DEBUG_ENTRIES`](crate::limits::MAX_DEBUG_ENTRIES) entries (task FACTS20) |
+//! | `PE0239` | `debug-range-overflows-rva` | Refused | [`PeDebugError::OverflowsRva`](crate::pe_debug::PeDebugError) — the debug directory's or a payload's `rva + size` overflows a 32-bit RVA (task FACTS20) |
+//! | `PE0240` | `debug-range-past-image` | Refused | [`PeDebugError::OutsideImage`](crate::pe_debug::PeDebugError) — the debug directory or a payload ends past `SizeOfImage` (task FACTS20) |
+//! | `PE0241` | `debug-payload-above-ceiling` | Refused | [`PeDebugError::PayloadAboveCeiling`](crate::pe_debug::PeDebugError) — a payload is larger than [`MAX_DEBUG_PAYLOAD_SIZE`](crate::limits::MAX_DEBUG_PAYLOAD_SIZE), refused before it is allocated (task FACTS20) |
+//! | `PE0242` | `debug-rva-above-base` | Refused | [`PeDebugError::RvaAboveBase`](crate::pe_debug::PeDebugError) — an entry or a payload of a module in memory lies above the top of the address space (`base + rva` overflows) (task FACTS20) |
+//! | `PE0243` | `debug-directory-unreadable` | Refused | [`PeDebugError::Unreadable`](crate::pe_debug::PeDebugError) — an entry or a payload the memory does not hold: pages a dump did not capture (task FACTS20) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -973,6 +981,27 @@ pub const MODULE_SET_NAMES_DISAGREE: &str = "PE0233";
 pub const MEMORY_INFO_ROWS_DISAGREE: &str = "PE0234";
 /// `PE0235`. A note: the other world's loader lists were not read.
 pub const MODULE_SET_LOADER_WORLD_UNREAD: &str = "PE0235";
+
+// Task FACTS20 (VectRE request R30): the refusals of the debug-directory
+// readers, one code per `pe_debug::PeDebugError` variant, from the next free
+// number after MODSRC's block.
+
+/// `PE0236`. A module's headers or its debug slot could not be read.
+pub const DEBUG_DIRECTORY_HEADERS_UNREADABLE: &str = "PE0236";
+/// `PE0237`. The directory is not a whole number of 28-byte entries.
+pub const DEBUG_DIRECTORY_NOT_WHOLE_ENTRIES: &str = "PE0237";
+/// `PE0238`. The directory declares more entries than the ceiling.
+pub const DEBUG_DIRECTORY_TOO_MANY_ENTRIES: &str = "PE0238";
+/// `PE0239`. The directory's or a payload's `rva + size` overflows.
+pub const DEBUG_RANGE_OVERFLOWS_RVA: &str = "PE0239";
+/// `PE0240`. The directory or a payload ends past `SizeOfImage`.
+pub const DEBUG_RANGE_PAST_IMAGE: &str = "PE0240";
+/// `PE0241`. A payload is larger than the ceiling.
+pub const DEBUG_PAYLOAD_ABOVE_CEILING: &str = "PE0241";
+/// `PE0242`. `base + rva` overflows a 64-bit address.
+pub const DEBUG_RVA_ABOVE_BASE: &str = "PE0242";
+/// `PE0243`. An entry or a payload the memory does not hold.
+pub const DEBUG_DIRECTORY_UNREADABLE: &str = "PE0243";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1825,6 +1854,46 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "module-set-loader-world-unread",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: DEBUG_DIRECTORY_HEADERS_UNREADABLE,
+        name: "debug-directory-headers-unreadable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_DIRECTORY_NOT_WHOLE_ENTRIES,
+        name: "debug-directory-not-whole-entries",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_DIRECTORY_TOO_MANY_ENTRIES,
+        name: "debug-directory-too-many-entries",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_RANGE_OVERFLOWS_RVA,
+        name: "debug-range-overflows-rva",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_RANGE_PAST_IMAGE,
+        name: "debug-range-past-image",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_PAYLOAD_ABOVE_CEILING,
+        name: "debug-payload-above-ceiling",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_RVA_ABOVE_BASE,
+        name: "debug-rva-above-base",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DEBUG_DIRECTORY_UNREADABLE,
+        name: "debug-directory-unreadable",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1943,8 +2012,14 @@ mod tests {
         assert_eq!(known_code("PE0235"), Some("PE0235"));
         assert_eq!(
             known_code("PE0236"),
+            Some("PE0236"),
+            "MODSRC issued PE0220..PE0235 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review, PE0233..PE0235 in round M-FINAL); FACTS20 continues at PE0236"
+        );
+        assert_eq!(known_code("PE0243"), Some("PE0243"));
+        assert_eq!(
+            known_code("PE0244"),
             None,
-            "MODSRC issued PE0220..PE0235 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review, PE0233..PE0235 in round M-FINAL), nothing past it"
+            "FACTS20 issued PE0236..PE0243, one per PeDebugError variant, nothing past it"
         );
         assert_eq!(
             known_code("PE0219"),

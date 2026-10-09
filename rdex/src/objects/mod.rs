@@ -909,7 +909,38 @@ display_by_name!(
     ClassExactness,
     ObjectProof,
     CensusStatus,
+    ObjectExtent,
 );
+
+/// What an object's [`ReportedObject::end`] rests on (task FACTS20). The
+/// census does not recover a class's size, so an extent is either the heap
+/// block the object owns or the part of it its own vptrs prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ObjectExtent {
+    /// The object starts at a heap block's user start and is the block's
+    /// object (location `heap`, live or stale): it ends where the block's
+    /// user bytes the heap walk measured end. An upper bound — the block may
+    /// hold padding past the class's last member — and no other object owns
+    /// those bytes.
+    Block,
+    /// Every other object (a member, an array element, a pool slot, a global,
+    /// a stack object, or a heap object whose block's size was not measured):
+    /// it ends one past its last vptr word. A lower bound — the members after
+    /// that word are not known to the census.
+    Vptrs,
+}
+
+impl ObjectExtent {
+    /// `block` or `vptrs`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Vptrs => "vptrs",
+        }
+    }
+}
 
 /// One reported object.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -935,6 +966,13 @@ pub struct ReportedObject {
     /// fix round G5, ruling R2); `None` for a freed object's remains, which
     /// no thread is constructing or destroying.
     pub lifecycle: Option<Lifecycle>,
+    /// One past the last byte the census attributes to the object, above
+    /// `start` (saturating at the top of the address space); what it rests
+    /// on is [`extent`](Self::extent) (task FACTS20). [`Census::object_at`]
+    /// answers inside `[start, end)`.
+    pub end: u64,
+    /// Whether `end` is the object's heap block's or its last vptr's.
+    pub extent: ObjectExtent,
 }
 
 /// What a thread may be doing to an object (task K2 fix round G5).
@@ -1000,7 +1038,8 @@ pub struct Census {
     pub candidates: u64,
     /// Of those, words no proof made an object.
     pub unverified: u64,
-    /// The objects, ascending by start.
+    /// The objects, ascending by `(start, width)`: an address holds at most
+    /// one object of each width, so the order is total.
     pub objects: Vec<ReportedObject>,
     /// `(width, address, value)` of every candidate word.
     pub words: Vec<(u8, u64, u64)>,
@@ -1032,6 +1071,136 @@ pub struct Census {
     /// (fix round G5b). Filled by [`census_of_dump`]; empty from
     /// [`census`].
     pub stack_bases: BTreeMap<String, u64>,
+    /// `objects` as disjoint address segments, built when the census is:
+    /// what [`Census::object_at`] searches.
+    index: ObjectIndex,
+}
+
+impl Census {
+    /// The object whose extent `[start, end)` holds `addr`, in `O(log n)`
+    /// (task FACTS20): a binary search over the disjoint segments the
+    /// objects' extents cut the address space into, built once when the
+    /// census is.
+    ///
+    /// **Overlapping objects.** Extents overlap: a member inside its owner's
+    /// block, an element inside its array's block, a slot inside its pool's.
+    /// Of the objects holding `addr`, the answer is the **innermost** — the
+    /// one with the greatest `start` — and among objects at that same start,
+    /// the first in [`objects`](Self::objects) order (the narrower width).
+    /// So an address inside a member's vptr words names the member, and an
+    /// address in the owner's block past every member's extent names the
+    /// owner. Where an extent ends is [`ObjectExtent`]'s to say: a
+    /// [`ObjectExtent::Vptrs`] object answers only for the bytes its vptrs
+    /// prove, so an address past its last vptr is a miss (or its container).
+    ///
+    /// The segments are built from `objects` as the census made them. A
+    /// caller that edits `objects` afterwards gets, at worst, a miss or an
+    /// object that is not the innermost: the object answered always holds
+    /// `addr`.
+    #[must_use]
+    pub fn object_at(&self, addr: u64) -> Option<&ReportedObject> {
+        let object = self.objects.get(self.index.at(addr)?)?;
+        (object.start <= addr && addr < object.end).then_some(object)
+    }
+
+    /// `self` with its search index built from its `objects`.
+    fn indexed(mut self) -> Self {
+        self.index = ObjectIndex::of(&self.objects);
+        self
+    }
+}
+
+/// The census's objects as disjoint address segments `[from, to)`, each
+/// naming the object [`Census::object_at`] answers inside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ObjectIndex {
+    /// `(from, to, object)`, ascending and disjoint; `object` indexes
+    /// `Census::objects`. Adjacent segments name different objects.
+    segments: Vec<(u64, u64, usize)>,
+}
+
+impl ObjectIndex {
+    /// A sweep over every start and end: at each boundary the objects open
+    /// there join the active set and the ones ending there leave it, and the
+    /// segment up to the next boundary names the active object with the
+    /// greatest start (ties: the lowest index). `O(n log n)`.
+    fn of(objects: &[ReportedObject]) -> Self {
+        let mut opens: Vec<(u64, usize)> = Vec::new();
+        let mut closes: Vec<(u64, usize)> = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            if object.start < object.end {
+                opens.push((object.start, index));
+                closes.push((object.end, index));
+            }
+        }
+        opens.sort_unstable();
+        closes.sort_unstable();
+        let mut points: Vec<u64> = opens.iter().chain(&closes).map(|&(at, _)| at).collect();
+        points.sort_unstable();
+        points.dedup();
+        // `(start, Reverse(index))`: the greatest is the innermost object,
+        // the lowest index among those at one start.
+        let mut active: BTreeSet<(u64, std::cmp::Reverse<usize>)> = BTreeSet::new();
+        let (mut next_open, mut next_close) = (0, 0);
+        let mut segments: Vec<(u64, u64, usize)> = Vec::new();
+        for (k, &at) in points.iter().enumerate() {
+            while let Some(&(end, index)) = closes.get(next_close)
+                && end == at
+            {
+                active.remove(&(objects[index].start, std::cmp::Reverse(index)));
+                next_close += 1;
+            }
+            while let Some(&(start, index)) = opens.get(next_open)
+                && start == at
+            {
+                active.insert((start, std::cmp::Reverse(index)));
+                next_open += 1;
+            }
+            let (Some(&(_, std::cmp::Reverse(index))), Some(&to)) =
+                (active.last(), points.get(k + 1))
+            else {
+                continue;
+            };
+            match segments.last_mut() {
+                Some(last) if last.1 == at && last.2 == index => last.1 = to,
+                _ => segments.push((at, to, index)),
+            }
+        }
+        ObjectIndex { segments }
+    }
+
+    /// The index of the object named at `addr`, if a segment holds it.
+    fn at(&self, addr: u64) -> Option<usize> {
+        let after = self.segments.partition_point(|&(from, _, _)| from <= addr);
+        let &(_, to, index) = self.segments.get(after.checked_sub(1)?)?;
+        (addr < to).then_some(index)
+    }
+}
+
+/// Where an object ends and what that rests on (task FACTS20): the block's
+/// user end for the object at a heap block's user start whose size the heap
+/// walk measured (when every vptr lies inside it), else one past its last
+/// vptr word.
+fn extent_of(d: &Draft) -> (u64, ObjectExtent) {
+    let width = u64::from(d.width);
+    let vptrs_end = d
+        .vptr_at
+        .iter()
+        .chain(std::iter::once(&d.start))
+        .map(|&at| at.saturating_add(width))
+        .max()
+        .unwrap_or(d.start.saturating_add(width))
+        .max(d.start.saturating_add(1));
+    if d.location == ObjectLocation::Heap
+        && d.user == Some(d.start)
+        && let Some(size) = d.user_size
+    {
+        let block_end = d.start.saturating_add(size);
+        if block_end >= vptrs_end {
+            return (block_end, ObjectExtent::Block);
+        }
+    }
+    (vptrs_end, ObjectExtent::Vptrs)
 }
 
 /// Why the census's type recovery is not proven complete for a dump — the
@@ -1113,6 +1282,7 @@ pub fn census(input: &CensusInput<'_>) -> Census {
         seed_steps: 0,
         types_open: Vec::new(),
         stack_bases: BTreeMap::new(),
+        index: ObjectIndex::default(),
     })
 }
 
@@ -1627,6 +1797,7 @@ pub(crate) fn census_under(
         // The tier speaks for identity alone (fix round G5, ruling R2); a
         // lifecycle state is candidate-grade in its own type (ruling L1).
         let tier = tier_of(d, &proofs, state, exactness);
+        let (end, extent) = extent_of(d);
         objects.push(ReportedObject {
             width: d.width,
             start: d.start,
@@ -1641,6 +1812,8 @@ pub(crate) fn census_under(
             exactness,
             proofs,
             lifecycle,
+            end,
+            extent,
         });
         used += d.head_vas.len() as u64;
     }
@@ -1726,7 +1899,9 @@ pub(crate) fn census_under(
         seed_steps: prepared.seed_steps,
         types_open,
         stack_bases: BTreeMap::new(),
-    })
+        index: ObjectIndex::default(),
+    }
+    .indexed())
 }
 
 /// `corpus_facts` names a word's width the way the heap lines do: 64 or 32,

@@ -457,8 +457,18 @@ reason: CLOSED by an_image_allocation_reaches_its_reserved_rows: the fixture gai
 # the argument. Each says which mutation survives; none is claimed harmless.
 
 file: rdex/src/objects/mod.rs
-measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 651 mutants: caught 391, missed 127, unviable 83, link-void 43, timeout 7; plus 14 in the lines 185b56fe changed (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 11 caught, 2 unviable (rustc E0277: no Default for Census, LifeAnalysis), 1 missed and closed below
-counts: generated=674 caught=553 missed=23 unviable=86 timeout=12 unmeasured=0
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 651 mutants: caught 391, missed 127, unviable 83, link-void 43, timeout 7; plus 14 in the lines 185b56fe changed (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 11 caught, 2 unviable (rustc E0277: no Default for Census, LifeAnalysis), 1 missed and closed below; plus 45 in the lines task FACTS20 added (ObjectExtent::name, Census::object_at, Census::indexed, ObjectIndex::of and ::at, extent_of, and the census constructors that build the index; cargo-mutants 27.1.0 -p rdex --in-diff D:/w8t/f20mut/f20.diff (git diff 0f6148d4 d9f6346d over objects/mod.rs, pe_debug.rs, diagnostics.rs) --gitignore=true -j 3 --timeout 600 --build-timeout 1500 -C --lib -C --test=pe_debug_test -C --test=census_send_sync_test --cargo-test-arg=--no-fail-fast, every ORACLE_STRICT_ENV variable set, worktree agent-a20e5edde6e0c19f4 over d9f6346d, output D:/w8t/f20mut/runB, 2026-10-09): 28 caught, 10 unviable (rustc: E0277 no Default for ReportedObject, Census, ObjectExtent; `||` in a let chain four times), 2 timeout (`+= with *=` on the sweep's two cursors, next_close and next_open: 0 * 1 is 0, the cursor never advances and the sweep loops), 5 missed and closed below
+counts: generated=719 caught=581 missed=28 unviable=96 timeout=14 unmeasured=0
+survivor: rdex/src/objects/mod.rs:1103:39: replace < with <= in Census::object_at
+reason: CLOSED by an_extent_shrunk_after_indexing_is_a_miss_at_its_new_end (objects/tests/object_at.rs): an unedited census never reaches the check at an object's end (its segment ends there too), so the test shrinks an extent after indexing and asks at the new end; under `<=` the object answers an address it does not hold; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/objects/mod.rs:1131:29: replace < with <= in ObjectIndex::of
+reason: CLOSED by an_empty_extent_is_in_no_segment_and_hides_nothing: a hand-made object with start == end inside a container; under `<=` it opens and, closed before it opens at the same point, stays active, taking the container's segment from its start; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/objects/mod.rs:1165:31: replace match guard last.1 == at && last.2 == index with false in ObjectIndex::of
+reason: CLOSED by a_boundary_that_changes_no_answer_cuts_no_segment: the segments asserted exactly, and adjacent segments asserted to name different objects (the doc's invariant); without the merge an end inside a later object cuts a segment that names the same object; object_at answers the same either way, so only the index shows it; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/objects/mod.rs:1165:38: replace == with != in ObjectIndex::of
+reason: CLOSED by a_boundary_that_changes_no_answer_cuts_no_segment: `last.1 != at` never merges adjacent segments (a segment after a gap cannot name the object before it), the same defect as the guard replaced with false; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/objects/mod.rs:1176:15: replace < with <= in ObjectIndex::at
+reason: CLOSED by a_segment_does_not_hold_its_end: ObjectIndex::at is asked directly at a segment's end before a gap, and an extent widened after indexing is asked there through object_at; for an unedited census object_at's own check hides it (the object named ends at the segment's end); injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
 survivor: rdex/src/objects/mod.rs:2946:55: replace && with || in LifeAnalysis::new_under
 reason: CLOSED by only_a_store_ceiling_cuts_every_lifecycle: the stores-short predicate, the same mutant the k2r-ab1 run found at 2991:55 (closed there, below); injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
 survivor: rdex/src/objects/mod.rs:2486:23: replace += with *= in Analysis<'_>::identify
@@ -706,3 +716,42 @@ counts: generated=30 caught=25 missed=0 unviable=5 timeout=0 unmeasured=0
 file: rdex/src/minidump_loader.rs
 measured: 2026-10-09, worktree k2int over af92a69b, cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, output D:/w8t/k2mut/k2r: the S8 lines (one memory view per contexts_of_width call, 29b02fa6) and the review round's view counter. The S1-S8 diff run (D:/w8t/k2mut/s1s8, over d145e078) had 5 of these mutants, 1 missed (contexts_of_width -> vec![]) and 4 unviable, and was not recorded here; that one is caught in this run by the_contexts_of_a_width_build_one_memory_view_per_call
 counts: generated=6 caught=1 missed=0 unviable=5 timeout=0 unmeasured=0
+# ---------------------------------------------------------------------------
+# Task FACTS20 mutation sweep (2026-10-09): the code branch facts20 added on
+# top of main 0f6148d4 — Census::object_at and its index in objects/mod.rs
+# (its block above), PeDebugError and the typed readers in pe_debug.rs
+# (below), and diagnostics.rs's PE0236..PE0243 rows.
+#
+#   cargo mutants -p rdex --in-diff D:/w8t/f20mut/f20.diff --gitignore=true
+#                 -j 3 --timeout 600 --build-timeout 1500
+#                 -C --lib -C --test=pe_debug_test -C --test=census_send_sync_test
+#                 --cargo-test-arg=--no-fail-fast --output D:/w8t/f20mut/runB
+#
+# The diff is `git diff 0f6148d4 d9f6346d -- rdex/src/objects/mod.rs
+# rdex/src/pe_debug.rs rdex/src/diagnostics.rs`. cargo-mutants 27.1.0, every
+# variable of xtask's ORACLE_STRICT_ENV set, CARGO_TARGET_DIR unset so each of
+# the three jobs built in its own copy; 86 mutants in 40 minutes: 57 caught,
+# 9 missed, 18 unviable, 2 timeout, no LNK1104 void (the -C target selection
+# keeps the build to three test binaries). diagnostics.rs gave no mutant: its
+# FACTS20 lines are constants, registry rows and a cfg(test) assertion, and
+# cargo-mutants mutates none of those, so it has no block (a block of zero
+# has no ratio). The registry rows are held by diagnostics' own tests and
+# pe_debug_test's pe0236..pe0243 code assertions. A first attempt (runA)
+# passed the test targets after `--`, which reach the test phase only, so
+# every mutant built all of rdex's test binaries; it was stopped after two
+# verdicts and its output is not counted here.
+#
+# Every survivor was closed by a test, and each closing test was red with
+# the mutation injected by hand over d9f6346d (the file restored after).
+
+file: rdex/src/pe_debug.rs
+measured: 2026-10-09, the FACTS20 lines only (PeDebugError's code, to_refusal and Display, DebugRange's Display, the typed readers and their anyhow doors, mapped_debug_slot, memory_reader, read_directory, check_inside), worktree agent-a20e5edde6e0c19f4 over d9f6346d, output D:/w8t/f20mut/runB: 41 mutants, 29 caught, 8 unviable (rustc: E0277 no Default for DebugEntry five times, PdbInfo, Refusal; `<` read as generic arguments once), 4 missed and closed below
+counts: generated=41 caught=29 missed=4 unviable=8 timeout=0 unmeasured=0
+survivor: rdex/src/pe_debug.rs:501:17: replace || with && in mapped_debug_slot
+reason: CLOSED by pe_debug_test::a_debug_slot_with_either_half_zero_is_no_directory: a declared slot with VirtualAddress 0 and a non-zero Size; under `&&` six "entries" are read out of the headers at RVA 0; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/pe_debug.rs:585:23: replace > with >= in read_directory
+reason: CLOSED by pe_debug_test::exactly_the_entry_ceiling_is_read: exactly MAX_DEBUG_ENTRIES (64) entries are read; the existing test stood at 65; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/pe_debug.rs:634:21: replace > with >= in read_directory
+reason: CLOSED by pe_debug_test::a_payload_of_exactly_the_ceiling_is_judged_by_the_image_not_the_ceiling: a payload of exactly MAX_DEBUG_PAYLOAD_SIZE is PE0240 (past SizeOfImage), not PE0241; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
+survivor: rdex/src/pe_debug.rs:683:12: replace > with >= in check_inside
+reason: CLOSED by pe_debug_test::a_payload_ending_exactly_at_size_of_image_is_read: a payload ending exactly at SizeOfImage is read, one byte longer is PE0240; injected by hand on 2026-10-09 in worktree agent-a20e5edde6e0c19f4 over d9f6346d, the test red, the file restored and the test green.
