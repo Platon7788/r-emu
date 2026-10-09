@@ -407,12 +407,14 @@ fn the_string_scope_keeps_the_referenced_literals_and_counts_the_rest_apart() {
     assert!(!all_in.contains_key(&(eval::STRING_OUTSIDE_SCOPE.to_string(), "scope".to_string())));
 }
 
-/// Task K3c, part 1: a claim leaves precision for the "outside the truth's
-/// reach" bucket only on a positive rule and the truth's silence (or its
-/// own spelling) at the claim's start, and never because it went unmatched.
+/// Task K3c, part 1, as task K3e-R1 left it: a claim leaves precision for
+/// the "outside the truth's reach" bucket only on a positive rule **and**
+/// the truth's own spelling at its start, never because it went unmatched;
+/// a claim no truth record covers is unjudged by coverage alone, and the
+/// rule for a switch table that coverage made redundant is gone.
 #[test]
 fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
-    use eval::{DataAnswers, Reach, reach_metric, score_data};
+    use eval::{DataAnswers, Reach, reach_metric, score_data, unjudged_metric};
     let truth = Truth::parse(concat!(
         "binary\tt\tmachine=x64\tptr=8\n",
         "gdata\t00001000\t\tscope=local\tsection=.text\tsize=0\tkind=global\tclass=-\tcount=-\twidth=0\town=0\ttype=...\n",
@@ -420,44 +422,44 @@ fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
         "gdata\t00005000\t__security_cookie\tscope=global\tsection=.data\tsize=64\tkind=global-class\tclass=<unnamed-tag>@@\tcount=-\twidth=-\town=0\ttype=<unnamed-tag>\n",
         "gdata\t00005100\tg_other\tscope=global\tsection=.data\tsize=8\tkind=global\tclass=-\tcount=-\twidth=8\town=1\ttype=int\n",
         "imp\t00003000\t__imp_Sleep\n",
+        "pubdata\t00007000\t__IMPORT_DESCRIPTOR_KERNEL32\tsection=.rdata\tkind=public\town=0\n",
     ))
     .expect("the truth parses");
     let p = |kind: &str, start: u32| ("proven".to_string(), kind.to_string(), start);
     let mut answers = DataAnswers::default();
     for (kind, start) in [
-        // A jump table at the compiler's nameless label, and one where the
-        // truth states a typed global: the second is judged, and wrong.
+        // A switch table at the compiler's nameless size-0 label: no record
+        // covers a byte of it, so it is unjudged with no rule. One where the
+        // truth states a typed global: judged, and wrong.
         ("pointer-table", 0x1000),
         ("pointer-table", 0x2000),
         // The IAT container and its first slot at the same start; a debug
-        // payload no record names.
+        // payload no record names; an import descriptor a public names.
         ("structure", 0x3000),
         ("import-slot", 0x3000),
         ("structure", 0x4000),
+        ("structure", 0x7000),
         // The cookie the PDB spells as an aggregate; a header global where
         // the truth types a scalar of its own.
         ("global", 0x5000),
         ("global", 0x5100),
-        // A claim no rule covers: unmatched, judged, wrong.
+        // Claims no rule covers: one where no record is (unjudged), one
+        // inside the int array, one byte long (wrong: not an element).
         ("structure", 0x6000),
+        ("structure", 0x2008),
     ] {
         answers.items.insert(p(kind, start));
     }
-    answers
-        .reach
-        .insert(p("pointer-table", 0x1000), Reach::JumpTable);
-    answers
-        .reach
-        .insert(p("pointer-table", 0x2000), Reach::JumpTable);
-    answers
-        .reach
-        .insert(p("structure", 0x3000), Reach::HeaderDirectory);
+    for (kind, start) in [
+        ("structure", 0x3000),
+        ("structure", 0x4000),
+        ("structure", 0x7000),
+    ] {
+        answers.reach.insert(p(kind, start), Reach::HeaderDirectory);
+    }
     answers
         .nested
         .insert(("proven".to_string(), 0x3000, "import-slot".to_string()));
-    answers
-        .reach
-        .insert(p("structure", 0x4000), Reach::HeaderDirectory);
     answers
         .reach
         .insert(p("global", 0x5000), Reach::SecurityCookie);
@@ -471,22 +473,25 @@ fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
             .map(|c| (c.claims, c.matched))
     };
     assert_eq!(
-        row(&reach_metric("pointer-table", Reach::JumpTable)),
-        Some((1, 0))
+        row(&reach_metric("structure", Reach::HeaderDirectory)),
+        Some((1, 0)),
+        "only the container whose start the truth gives its child's kind"
     );
+    assert_eq!(row(&unjudged_metric("pointer-table")), Some((1, 0)));
     assert_eq!(
         row("data-pointer-table"),
         Some((1, 0)),
         "the typed global's start is judged"
     );
     assert_eq!(
-        row(&reach_metric("structure", Reach::HeaderDirectory)),
-        Some((2, 0))
+        row(&unjudged_metric("structure")),
+        Some((2, 0)),
+        "the debug payload and the claim no rule covers, where no record is"
     );
     assert_eq!(
         row("data-structure"),
-        Some((1, 0)),
-        "no rule, no bucket: judged and wrong"
+        Some((2, 1)),
+        "the descriptor a public names is right; the byte inside the array is wrong"
     );
     assert_eq!(row("data-import-slot"), Some((1, 1)));
     assert_eq!(
@@ -500,15 +505,17 @@ fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
     );
 }
 
-/// Task K3e: the map is scored by level. A top-level item is judged by its
-/// start against the truth's items of its kind; a child by containment in
-/// a truth item at a place its type allows (a field's offset where the PDB
-/// lays the class out, a pointer only at a pointer-wide one; an element's
+/// Task K3e, as task K3e-R1 left it: the map is scored by level. A
+/// top-level item is judged by its start against the truth's items of its
+/// kind, a child where the truth covers it by containment in a truth item
+/// at a place its type allows (a field's offset where the PDB lays the
+/// class out, a pointer only at a field of a pointer type; an element's
 /// start in an array); widths are judged as the access width the eval
-/// measures, not the declared type. No bucket excuses an unmatched claim.
+/// measures, not the declared type. A claim no record covers is unjudged;
+/// no bucket excuses an unmatched claim.
 #[test]
 fn the_data_map_is_scored_by_level_and_children_by_containment() {
-    use eval::{DataAnswers, score_data};
+    use eval::{DataAnswers, score_data, unjudged_metric};
     use std::collections::BTreeMap;
     let truth = Truth::parse(concat!(
         "binary\tt\tmachine=x64\tptr=8\n",
@@ -532,7 +539,7 @@ fn the_data_map_is_scored_by_level_and_children_by_containment() {
     answers
         .items
         .insert((proven(), "pointer".to_string(), 0x5200));
-    // A top-level pointer inside a truth item, not at an item's start: wrong.
+    // A top-level pointer inside the int array, not at a pointer: wrong.
     answers
         .items
         .insert((proven(), "pointer".to_string(), 0x5108));
@@ -542,7 +549,7 @@ fn the_data_map_is_scored_by_level_and_children_by_containment() {
         ("pointer", 0x5010, 0x5018),
         // A pointer where the int field lies: wrong.
         ("pointer", 0x5008, 0x5010),
-        // In no truth item: wrong.
+        // In no truth item, and covered by no record: unjudged.
         ("pointer", 0x5300, 0x5308),
     ] {
         answers
@@ -578,7 +585,11 @@ fn the_data_map_is_scored_by_level_and_children_by_containment() {
             .map(|c| (c.truth, c.claims, c.matched))
     };
     assert_eq!(row("data-pointer", "proven"), Some((1, 2, 1)));
-    assert_eq!(row("data-pointer-child", "proven"), Some((0, 4, 2)));
+    assert_eq!(row("data-pointer-child", "proven"), Some((0, 3, 2)));
+    assert_eq!(
+        row(&unjudged_metric("pointer-child"), "proven"),
+        Some((0, 1, 0))
+    );
     assert_eq!(row("data-pointer-recall", "proven"), Some((1, 0, 1)));
     assert_eq!(row("data-global-class", "inferred"), Some((1, 1, 1)));
     assert_eq!(row("data-width-child", "proven"), Some((0, 3, 2)));
@@ -591,4 +602,111 @@ fn the_data_map_is_scored_by_level_and_children_by_containment() {
             .all(|(metric, _)| !metric.starts_with("reach ")),
         "no bucket: {scores:?}"
     );
+}
+
+/// Task K3e-R1, the judgment rule: a claim is wrong only where a truth
+/// record covers its address and contradicts it; one no record covers is
+/// unjudged and left out of precision; a covered claim that contradicts
+/// nothing is right, and recall still counts only the truth's items found.
+#[test]
+fn a_claim_is_wrong_only_where_the_truth_covers_and_contradicts_it() {
+    use eval::{DataAnswers, Judgment, judge, score_data, unjudged_metric};
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x64\tptr=8\n",
+        "gdata\t00002000\tg_fns\tscope=global\tsection=.rdata\tsize=24\tkind=pointer-table\tclass=-\tcount=3\twidth=8\town=1\ttype=void ()* const[3]\n",
+        "gdata\t00002100\tg_text\tscope=global\tsection=.rdata\tsize=16\tkind=global\tclass=-\tcount=16\twidth=1\town=1\ttype=const char[16]\n",
+        "gdata\t00002200\tg_wide\tscope=global\tsection=.rdata\tsize=8\tkind=global\tclass=-\tcount=-\twidth=8\town=1\ttype=__int64\n",
+        "string\t00002300\t??_C@_07A@abcdefg@\tencoding=narrow\tbytes=8\n",
+        "pubdata\t00002400\t__xmm@0000\tsection=.rdata\tkind=public\town=0\n",
+    ))
+    .expect("the truth parses");
+    let items = truth.data.items(&truth.vtables);
+    let j = |kind: &str, start: u32, end: u32| judge(&truth, &items, kind, start, end);
+    // Every slot of an array of pointers is a pointer, the first included.
+    assert_eq!(j("pointer", 0x2000, 0x2008), Judgment::Right);
+    assert_eq!(j("pointer", 0x2008, 0x2010), Judgment::Right);
+    // The table itself, at its start: the truth's item of the kind.
+    assert_eq!(j("pointer-table", 0x2000, 0x2018), Judgment::Right);
+    // A pointer inside a char array, or in an integer of a pointer's width:
+    // the PDB's type there is no pointer.
+    assert_eq!(j("pointer", 0x2108, 0x2110), Judgment::Wrong);
+    assert_eq!(j("pointer", 0x2200, 0x2208), Judgment::Wrong);
+    // A string where the truth states a char array: another kind.
+    assert_eq!(j("string", 0x2100, 0x2110), Judgment::Wrong);
+    // A pointer inside a literal's bytes: the literal covers it.
+    assert_eq!(j("pointer", 0x2300, 0x2308), Judgment::Wrong);
+    assert_eq!(j("string", 0x2300, 0x2308), Judgment::Right);
+    // A public that states no type: covered, nothing contradicts.
+    assert_eq!(j("pointer", 0x2400, 0x2408), Judgment::Right);
+    // The byte after the literal, and the second byte of the public: no
+    // record covers them.
+    assert_eq!(j("pointer", 0x2308, 0x2310), Judgment::Unjudged);
+    assert_eq!(j("pointer", 0x2401, 0x2409), Judgment::Unjudged);
+
+    let mut answers = DataAnswers::default();
+    for (start, end) in [
+        (0x2000, 0x2008),
+        (0x2008, 0x2010),
+        (0x2200, 0x2208),
+        (0x2400, 0x2408),
+        (0x9000, 0x9008),
+    ] {
+        let key = ("proven".to_string(), "pointer".to_string(), start);
+        answers.item_ends.insert(key.clone(), end);
+        answers.items.insert(key);
+    }
+    let scores = score_data(&truth, &answers);
+    let pointer = scores[&("data-pointer".to_string(), "proven".to_string())];
+    // Four judged, three right; no pointer is the truth's item of the kind,
+    // so nothing is found.
+    assert_eq!(
+        (
+            pointer.truth,
+            pointer.claims,
+            pointer.matched,
+            pointer.found()
+        ),
+        (0, 4, 3, 0)
+    );
+    assert_eq!(
+        scores[&(unjudged_metric("pointer"), "proven".to_string())].claims,
+        1
+    );
+}
+
+/// Task K3e-R1: the unjudged claims are held to `UNJUDGED_CAPS`, so a map
+/// that grows claims where the PDB says nothing goes red rather than
+/// looking no worse. The caps name real rows, once each; the measured
+/// totals pass; one more claim in a row, or a claim in a row with no cap,
+/// is red and named.
+#[test]
+fn the_unjudged_claims_are_held_to_their_caps() {
+    use eval::{DATA_TIERS, UNJUDGED_CAPS, unjudged_over_caps, unjudged_rows};
+    use std::collections::{BTreeMap, BTreeSet};
+    let rows = unjudged_rows();
+    let mut seen = BTreeSet::new();
+    for (kind, tier, _) in UNJUDGED_CAPS {
+        assert!(
+            rows.iter().any(|r| r == kind) && DATA_TIERS.contains(tier),
+            "UNJUDGED_CAPS names no row: {kind} {tier}"
+        );
+        assert!(seen.insert((kind, tier)), "{kind} {tier} is capped twice");
+    }
+    let mut totals: BTreeMap<(String, String), usize> = UNJUDGED_CAPS
+        .iter()
+        .map(|(k, t, cap)| (((*k).to_string(), (*t).to_string()), *cap))
+        .collect();
+    assert!(unjudged_over_caps(&totals).is_empty());
+    let (key, _) = totals.iter().next().expect("a cap");
+    let key = key.clone();
+    *totals.get_mut(&key).expect("the key") += 1;
+    let red = unjudged_over_caps(&totals);
+    assert_eq!(red.len(), 1, "{red:?}");
+    assert!(
+        red[0].contains(&key.0) && red[0].contains(&key.1),
+        "{red:?}"
+    );
+    let mut uncapped = BTreeMap::new();
+    uncapped.insert(("rtti".to_string(), "proven".to_string()), 1);
+    assert_eq!(unjudged_over_caps(&uncapped).len(), 1);
 }
