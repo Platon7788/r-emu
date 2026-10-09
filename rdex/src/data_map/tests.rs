@@ -1,7 +1,7 @@
 //! The data map's unit tests (task K3b): the arbiter's rules on claims made
 //! by hand, and one test per code on images laid by hand.
 
-use super::arbiter::{Arbiter, Claim, Word};
+use super::arbiter::{Arbiter, Arbitration, Claim, Word};
 use super::sources::Layout;
 use super::*;
 use crate::cancel::Checkpoint;
@@ -295,6 +295,154 @@ fn relocated_words_are_absorbed_by_what_holds_them_and_are_pointers_elsewhere() 
         }
     );
     assert!(diagnostics.is_empty());
+}
+
+/// The tree after the meta words are attached (task K3e-R1), under `ceilings`.
+fn arbitrate_with_metas(
+    claims: Vec<Claim>,
+    words: Vec<Word>,
+    metas: Vec<super::arbiter::Meta>,
+    ceilings: &Ceilings,
+) -> (Vec<DataItem>, Arbitration) {
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(ceilings, 0);
+    arbiter.place_all(claims, &checkpoint).expect("no probe");
+    arbiter.absorb_words(words, &checkpoint).expect("no probe");
+    arbiter
+        .attach_meta_words(metas, &checkpoint)
+        .expect("no probe");
+    let layout = Layout {
+        sections: Vec::new(),
+        origin: ValueOrigin::File,
+    };
+    arbiter.finish(&layout, &[], &checkpoint).expect("no probe")
+}
+
+fn meta(vftable: u32, col: u64) -> super::arbiter::Meta {
+    super::arbiter::Meta {
+        vftable,
+        col,
+        width: 8,
+    }
+}
+
+/// Task K3e-R1: a vftable's RTTI meta word is its vtable's first child,
+/// whether a relocation made it a pointer or no claim held it, and the
+/// vtable item starts there: the tree stays sorted and disjoint, the child
+/// lies inside its parent, `item_at` on the address point finds the
+/// vtable, and `address_point` gives it back.
+#[test]
+fn a_vftables_meta_word_is_its_vtables_first_child() {
+    let claims = vec![
+        c(0x108, 0x118, vtable(), Tier::Proven),
+        c(0x208, 0x210, vtable(), Tier::Proven),
+    ];
+    // The first meta word is relocated; the second is no claim's.
+    let words = vec![Word {
+        start: 0x100,
+        width: 8,
+        target: PointerTarget::Data(0x400),
+    }];
+    let (items, arbitration) = arbitrate_with_metas(
+        claims,
+        words,
+        vec![meta(0x108, 0x400), meta(0x208, 0x480)],
+        &Ceilings::default(),
+    );
+    assert_eq!(
+        spans(&items),
+        vec![(0x100, 0x118, "vtable"), (0x200, 0x210, "vtable")]
+    );
+    for (item, col, relocated) in [(&items[0], 0x400, true), (&items[1], 0x480, false)] {
+        assert_eq!(item.address_point(), Some(item.start + 8));
+        let [word] = item.children.as_slice() else {
+            panic!("one child: {:?}", item.children);
+        };
+        assert_eq!((word.start, word.end), (item.start, item.start + 8));
+        assert_eq!(
+            word.kind,
+            ItemKind::Pointer {
+                target: PointerTarget::Data(u32::try_from(col).expect("an rva"))
+            }
+        );
+        assert!(word.proofs.contains(&ProofStep::RttiObject { va: col }));
+        assert_eq!(
+            word.proofs.contains(&ProofStep::Relocation {
+                at: u64::from(item.start)
+            }),
+            relocated
+        );
+    }
+    let map = DataMap {
+        base: 0,
+        items,
+        crt_tables: CrtTables::default(),
+        atexit: Vec::new(),
+        diagnostics: arbitration.diagnostics,
+        status: DataMapStatus::Complete,
+    };
+    let trail = map.item_at(0x108);
+    assert_eq!(trail.len(), 1, "the address point is the vtable's own byte");
+    assert_eq!(trail[0].address_point(), Some(0x108));
+    assert_eq!(map.item_at(0x100).len(), 2, "the meta word is the child");
+}
+
+/// Task K3e-R1: a meta word another item holds stays where it is, and no
+/// word is attached past the nesting ceiling or the step budget (charged
+/// before each word, the words past it counted unplaced).
+#[test]
+fn a_meta_word_another_item_holds_or_past_a_ceiling_is_left_alone() {
+    let rtti = ItemKind::Rtti(RttiObject::CompleteObjectLocator);
+    let claims = vec![
+        c(0x0F0, 0x108, rtti, Tier::Proven),
+        c(0x108, 0x118, vtable(), Tier::Proven),
+    ];
+    let (items, _) = arbitrate_with_metas(
+        claims,
+        Vec::new(),
+        vec![meta(0x108, 0x400)],
+        &Ceilings::default(),
+    );
+    assert_eq!(
+        spans(&items),
+        vec![(0x0F0, 0x108, "rtti"), (0x108, 0x118, "vtable")]
+    );
+    assert_eq!(items[1].address_point(), Some(0x108));
+    assert!(items[1].children.is_empty());
+
+    let flat = Ceilings {
+        depth: 1,
+        ..Ceilings::default()
+    };
+    let (items, _) = arbitrate_with_metas(
+        vec![c(0x108, 0x118, vtable(), Tier::Proven)],
+        Vec::new(),
+        vec![meta(0x108, 0x400)],
+        &flat,
+    );
+    assert_eq!(spans(&items), vec![(0x108, 0x118, "vtable")]);
+
+    // One claim and two metas under a budget the claim spends: no word is
+    // attached, and the budget is reported.
+    let tight = Ceilings {
+        steps: 1,
+        ..Ceilings::default()
+    };
+    let (items, arbitration) = arbitrate_with_metas(
+        vec![c(0x108, 0x118, vtable(), Tier::Proven)],
+        Vec::new(),
+        vec![meta(0x108, 0x400), meta(0x208, 0x480)],
+        &tight,
+    );
+    assert!(items.iter().all(|i| i.children.is_empty()), "{items:?}");
+    assert!(
+        arbitration
+            .partial
+            .iter()
+            .any(|p| matches!(p, PartialReason::Ceiling { limit, .. } if *limit == "MAX_DATA_ARBITER_STEPS")),
+        "{:?}",
+        arbitration.partial
+    );
 }
 
 /// Task K3e, the controller's nesting ruling: a relocated word inside a

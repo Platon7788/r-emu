@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use object::pe;
 
-use super::arbiter::{Claim, Word};
+use super::arbiter::{Claim, Meta, Word};
 use super::{
     Ceilings, ClassRef, CrtTableKind, CrtTables, DataMapInputs, DataMapOptions, HeaderGlobal,
     HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason, PointerTableShape,
@@ -46,6 +46,9 @@ pub(super) struct Gathered {
     pub(super) groups: Vec<super::references::AccessGroup>,
     /// The static `atexit` registrations (task K3e).
     pub(super) atexit: Vec<super::AtexitRegistration>,
+    /// Each RTTI vftable's meta word (task K3e-R1), for the arbiter to make
+    /// the vtable's first child.
+    pub(super) metas: Vec<Meta>,
 }
 
 /// A `PE0244`: `source` refused, and the map is built from the rest.
@@ -221,6 +224,7 @@ pub(super) fn gather(
         None
     };
 
+    let mut metas = Vec::new();
     let mut sink = Sink {
         claims: Vec::new(),
         cap: ceilings.claims,
@@ -298,7 +302,7 @@ pub(super) fn gather(
 
     // --- Type recovery: RTTI vtables and objects, vtables without RTTI.
     if let Some(types) = types {
-        type_claims(&mut sink, image, types, caller_types, width)?;
+        type_claims(&mut sink, &mut metas, image, types, caller_types, width)?;
     }
 
     // --- The pointer-table scan.
@@ -576,6 +580,7 @@ pub(super) fn gather(
         partial,
         groups: found.groups,
         atexit,
+        metas,
     })
 }
 
@@ -815,9 +820,11 @@ fn class_ref(types: &TypeInfo, id: crate::rtti::ClassId, caller_types: bool) -> 
     })
 }
 
-/// Type recovery's claims.
+/// Type recovery's claims, and (task K3e-R1) the meta word of each vftable
+/// whose RTTI header names its complete object locator.
 fn type_claims(
     sink: &mut Sink<'_, '_>,
+    metas: &mut Vec<Meta>,
     image: &PeImage,
     types: &TypeInfo,
     caller_types: bool,
@@ -846,6 +853,11 @@ fn type_claims(
         let mut proofs = Vec::new();
         if let crate::rtti::VTableHeader::Msvc(header) = &vtable.header {
             proofs.push(ProofStep::RttiObject { va: header.col_va });
+            metas.push(Meta {
+                vftable: start,
+                col: header.col_va,
+                width: u8::try_from(width).unwrap_or(8),
+            });
         }
         proofs.push(ProofStep::VtableSubobject {
             vtable: vtable.id,

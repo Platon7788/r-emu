@@ -57,6 +57,17 @@
 //! [`MAX_CRT_SHAPE_WORDS_PER_IMAGE`] words over the image. Each ceiling
 //! reached is a `PE0259` naming the count and a partial map. The probe is
 //! asked every 256 KiB decoded and every 1024 slots or words.
+//!
+//! # Arithmetic (task K3e-R1)
+//!
+//! Every sum over the image's values is checked: `base + rva` (an import
+//! slot, a decode's first byte, the `__xd` bounds, an initializer), a
+//! slot past a bracket, a relocated operand's offset. The loader holds
+//! `base + SizeOfImage` inside the address space, so none overflows on an
+//! image it accepted; one that would is a coded refusal, never a panic: a
+//! table whose bounds do not fit is a `PE0248`, a TLS array a `PE0256`, a
+//! certificate's address a `PE0250` note, and a consumer-search address a
+//! `PE0244` with a partial map.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -72,7 +83,8 @@ use super::{
 use crate::cancel::{Cancelled, Checkpoint, PER_DECODED_KIB, PER_ITEM, Stride};
 use crate::diagnostics::{
     CRT_ENTRY_NOT_FUNCTION, CRT_TABLE_BOUNDS_DISAGREE, CRT_TABLE_NOT_FOUND,
-    CRT_WRAPPER_UNCERTIFIED, DATA_MAP_CEILING, Refusal, TLS_CALLBACKS_DISAGREE,
+    CRT_WRAPPER_UNCERTIFIED, DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, Refusal,
+    TLS_CALLBACKS_DISAGREE,
 };
 use crate::evidence::{ProofStep, Tier};
 use crate::function_map::FunctionMap;
@@ -184,6 +196,27 @@ const KINDS: [(CrtTableKind, char); 5] = [
     (CrtTableKind::Terminators, 'T'),
     (CrtTableKind::TlsDynamicInit, 'D'),
 ];
+
+/// `base + rva` as a VA of `image`, or `None` past the top of the address
+/// space (task K3e-R1: checked, never wrapped).
+pub(super) fn va_of(image: &PeImage, rva: u32) -> Option<u64> {
+    image.base().checked_add(u64::from(rva))
+}
+
+/// A `PE0244` for an address of the consumer search that does not fit
+/// above the image's base (task K3e-R1), and the partial map it leaves.
+fn unaddressable(found: &mut Found, what: String) {
+    found.diagnostics.push(Refusal::degraded(
+        "CRT consumer search",
+        format!(
+            "the CRT table search does not read {what}: its address lies past the top of the address space above the base, and the search goes on without it"
+        ),
+        DATA_MAP_SOURCE_REFUSED,
+    ));
+    found.partial.push(PartialReason::SourceRefused {
+        source: "CRT consumer search",
+    });
+}
 
 /// `va` as an RVA of `image`, when it lies inside it.
 fn rva_in(image: &PeImage, va: u64) -> Option<u32> {
@@ -564,12 +597,12 @@ fn word(image: &PeImage, rva: u32, width: u32) -> Option<u64> {
 /// What makes a slot's target a function entry by evidence: a function the
 /// map starts there, or a slot of a run the pointer-table scan proved a
 /// run of function entries.
-struct FunctionEvidence {
+pub(super) struct FunctionEvidence {
     slices: HashSet<u64>,
 }
 
 impl FunctionEvidence {
-    fn of(inputs: &Inputs<'_>) -> FunctionEvidence {
+    pub(super) fn of(inputs: &Inputs<'_>) -> FunctionEvidence {
         let slices = inputs
             .tables
             .iter()
@@ -589,7 +622,7 @@ impl FunctionEvidence {
 /// Record the table `kind` at `[a, z]`: its entries, a `PE0249` for the
 /// slots that are not function entries, and its claim.
 #[allow(clippy::too_many_arguments)]
-fn table(
+pub(super) fn table(
     found: &mut Found,
     inputs: &Inputs<'_>,
     evidence: &FunctionEvidence,
@@ -600,6 +633,18 @@ fn table(
     checkpoint: &Checkpoint<'_>,
 ) -> Result<(), Cancelled> {
     let width = inputs.width;
+    // The first slot past `__x?_a`, and the end past `__x?_z`: both must be
+    // RVAs (task K3e-R1).
+    let (Some(first), Some(end)) = (a.checked_add(width), z.checked_add(width)) else {
+        disagree(
+            found,
+            kind,
+            vec![format!(
+                "the bounds {a:#x}..{z:#x} and their {width}-byte brackets do not fit in a 32-bit RVA: the table is refused"
+            )],
+        );
+        return Ok(());
+    };
     let slots = (z.saturating_sub(a) / width).saturating_sub(1);
     if slots > MAX_CRT_TABLE_SLOTS {
         found.diagnostics.push(Refusal::degraded(
@@ -643,7 +688,7 @@ fn table(
     let mut stride = checkpoint.stride(PER_ITEM);
     let mut entries = Vec::new();
     let mut strays = Vec::new();
-    let mut slot = a + width;
+    let mut slot = first;
     while slot < z {
         if stride.tick() {
             return Err(Cancelled);
@@ -669,7 +714,11 @@ fn table(
             constructs: Vec::new(),
             registers: Vec::new(),
         });
-        slot += width;
+        // `slot < z` and `z + width` fits, so this does; checked all the same.
+        let Some(next) = slot.checked_add(width) else {
+            break;
+        };
+        slot = next;
     }
     if !strays.is_empty() {
         let listed: Vec<String> = strays
@@ -696,7 +745,7 @@ fn table(
     }
     found.claims.push(Claim {
         start: a,
-        end: z + width,
+        end,
         extent: ItemExtent::Stated,
         kind: ItemKind::CrtTable(kind),
         name: None,
@@ -846,17 +895,36 @@ fn tls(found: &mut Found, inputs: &Inputs<'_>) {
         });
         return;
     }
-    let entries = tls
+    // Each slot, and the end past `__xl_z`, as checked RVAs (task K3e-R1):
+    // the array's terminator was checked above, so these fit.
+    let entries: Option<Vec<CrtEntry>> = tls
         .callbacks
         .iter()
         .zip(0u32..)
-        .map(|(&target, i)| CrtEntry {
-            slot: array + i * width,
-            target: rva_in(image, target),
-            constructs: Vec::new(),
-            registers: Vec::new(),
+        .map(|(&target, i)| {
+            Some(CrtEntry {
+                slot: i.checked_mul(width).and_then(|o| array.checked_add(o))?,
+                target: rva_in(image, target),
+                constructs: Vec::new(),
+                registers: Vec::new(),
+            })
         })
         .collect();
+    let (Some(entries), Some(end)) = (entries, z.checked_add(width)) else {
+        let why = format!(
+            "the TLS callback array at {array:#x} or the `__xl` bracket at {z:#x} does not fit in a 32-bit RVA"
+        );
+        found.diagnostics.push(Refusal::degraded(
+            "TLS callbacks",
+            format!("{why}: the `__xl` table is not found, and the TLS directory's own array stays the TLS callbacks"),
+            TLS_CALLBACKS_DISAGREE,
+        ));
+        found.tables.not_found.push(CrtSearch {
+            kind: CrtTableKind::TlsCallbacks,
+            reasons: vec![why],
+        });
+        return;
+    };
     let proofs = vec![
         ProofStep::PogoGroup {
             name: ".CRT$XLA".to_string(),
@@ -876,7 +944,7 @@ fn tls(found: &mut Found, inputs: &Inputs<'_>) {
     ];
     found.claims.push(Claim {
         start: *a,
-        end: z + width,
+        end,
         extent: ItemExtent::Stated,
         kind: ItemKind::CrtTable(CrtTableKind::TlsCallbacks),
         name: None,
@@ -998,7 +1066,15 @@ fn consumer_calls(
             _ => continue,
         };
         if is_crt_library(&import.library) {
-            slots.insert(image.base() + u64::from(import.iat_rva), which);
+            match va_of(image, import.iat_rva) {
+                Some(slot) => {
+                    slots.insert(slot, which);
+                }
+                None => unaddressable(
+                    found,
+                    format!("the `{which}` import slot at RVA {:#x}", import.iat_rva),
+                ),
+            }
         }
     }
     let no_import = if inputs.imports.is_none() {
@@ -1068,23 +1144,25 @@ fn consumer_calls(
             continue;
         }
         let len = u64::from(end - start);
-        if decoded + len > MAX_CODE_SCAN_BYTES_PER_IMAGE {
+        let Some(total) = decoded
+            .checked_add(len)
+            .filter(|t| *t <= MAX_CODE_SCAN_BYTES_PER_IMAGE)
+        else {
             capped = true;
             break;
-        }
-        decoded += len;
+        };
+        decoded = total;
         if stride.tick_by(u32::try_from(len / 1024).unwrap_or(u32::MAX).max(1)) {
             return Err(Cancelled);
         }
         let Some(bytes) = image.image().get(start as usize..end as usize) else {
             continue;
         };
-        let mut decoder = Decoder::with_ip(
-            bitness,
-            &bytes,
-            image.base() + u64::from(start),
-            DecoderOptions::NONE,
-        );
+        let Some(ip) = va_of(image, start) else {
+            unaddressable(found, format!("the code at RVA {start:#x}..{end:#x}"));
+            continue;
+        };
+        let mut decoder = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE);
         let mut args = Args::default();
         let mut instruction = Instruction::default();
         while decoder.can_decode() {
@@ -1238,7 +1316,7 @@ fn consumer_calls(
 
 /// The words the table-shape check may still read in one image
 /// ([`MAX_CRT_SHAPE_WORDS_PER_IMAGE`]), and the probe it asks.
-struct ShapeBudget<'c, 'p> {
+pub(super) struct ShapeBudget<'c, 'p> {
     /// Words read so far, never past the budget.
     read: u64,
     /// Whether a check wanted a word past the budget.
@@ -1247,7 +1325,7 @@ struct ShapeBudget<'c, 'p> {
 }
 
 impl<'c, 'p> ShapeBudget<'c, 'p> {
-    fn new(checkpoint: &'c Checkpoint<'p>) -> Self {
+    pub(super) fn new(checkpoint: &'c Checkpoint<'p>) -> Self {
         ShapeBudget {
             read: 0,
             exhausted: false,
@@ -1282,7 +1360,7 @@ impl<'c, 'p> ShapeBudget<'c, 'p> {
 /// word between them null or an address in an executable section. Each
 /// word read, the brackets included, is charged to `budget`; a check the
 /// budget cuts short answers `false`.
-fn table_shaped(
+pub(super) fn table_shaped(
     image: &PeImage,
     first: u32,
     last: u32,
@@ -1295,7 +1373,9 @@ fn table_shaped(
     if !budget.charge(2)? || bracket(image, first, last, width).is_err() {
         return Ok(false);
     }
-    let mut slot = first + width;
+    let Some(mut slot) = first.checked_add(width) else {
+        return Ok(false);
+    };
     while slot < last {
         if !budget.charge(1)? {
             return Ok(false);
@@ -1309,7 +1389,10 @@ fn table_shaped(
             }
             None => return Ok(false),
         }
-        slot += width;
+        let Some(next) = slot.checked_add(width) else {
+            return Ok(false);
+        };
+        slot = next;
     }
     Ok(true)
 }
@@ -1341,7 +1424,7 @@ impl Want {
 
 /// The certificates of one image: the sandbox (built on the first
 /// candidate), the verdicts so far, and the budget of functions run.
-struct Certifier<'i, 'a> {
+pub(super) struct Certifier<'i, 'a> {
     inputs: &'i Inputs<'a>,
     sandbox: Option<Result<Sandbox<'a>, Verdict>>,
     verdicts: HashMap<(u64, Want), Verdict>,
@@ -1351,7 +1434,7 @@ struct Certifier<'i, 'a> {
 }
 
 impl<'i, 'a> Certifier<'i, 'a> {
-    fn new(inputs: &'i Inputs<'a>) -> Self {
+    pub(super) fn new(inputs: &'i Inputs<'a>) -> Self {
         Certifier {
             inputs,
             sandbox: None,
@@ -1554,7 +1637,7 @@ impl<'i, 'a> Certifier<'i, 'a> {
     /// The TLS callback certified as `__dyn_tls_init` on the `__xd` table at
     /// the RVAs `[a, z]`, with its certificate's instructions; `None` (and a
     /// `PE0250` per callback) when no callback is.
-    fn dyn_tls_init(
+    pub(super) fn dyn_tls_init(
         &mut self,
         found: &mut Found,
         (a, z): (u32, u32),
@@ -1565,8 +1648,19 @@ impl<'i, 'a> Certifier<'i, 'a> {
             Ok(Some(tls)) => tls.callbacks,
             _ => Vec::new(),
         };
-        let base = image.base();
-        let want = Want::DynTlsInit(base + u64::from(a), base + u64::from(z));
+        // The table's bounds as VAs, checked (task K3e-R1).
+        let (Some(first), Some(last)) = (va_of(image, a), va_of(image, z)) else {
+            found.diagnostics.push(Refusal::note(
+                format!("CRT table __xd at {a:#x}"),
+                format!(
+                    "the `__xd` table {a:#x}..{z:#x} lies past the top of the address space above the base {:#x}: no TLS callback is run on it, and the table stays Candidate",
+                    image.base()
+                ),
+                CRT_WRAPPER_UNCERTIFIED,
+            ));
+            return Ok(None);
+        };
+        let want = Want::DynTlsInit(first, last);
         let mut failed = Vec::new();
         for callback in callbacks {
             let Some(verdict) = self.certify(want, callback, checkpoint)? else {
@@ -1590,7 +1684,11 @@ impl<'i, 'a> Certifier<'i, 'a> {
     /// Certify the functions the initializers of the found `__xc` and
     /// `__xi` tables hand a function to, as `atexit` wrappers. Nothing runs
     /// when the image imports no CRT `atexit`-family function.
-    fn atexit(&mut self, found: &mut Found, checkpoint: &Checkpoint<'_>) -> Result<(), Cancelled> {
+    pub(super) fn atexit(
+        &mut self,
+        found: &mut Found,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<(), Cancelled> {
         let atexit_import = match &self.sandbox {
             Some(Ok(sandbox)) => certificate::imports_atexit(sandbox),
             Some(Err(_)) => false,
@@ -1609,15 +1707,30 @@ impl<'i, 'a> Certifier<'i, 'a> {
         if !atexit_import {
             return Ok(());
         }
-        let initializers: Vec<u64> = found
+        let image = self.inputs.image;
+        let targets: Vec<u32> = found
             .tables
             .found
             .iter()
             .filter(|t| matches!(t.kind, CrtTableKind::CxxInit | CrtTableKind::CInit))
             .filter(|t| matches!(t.tier, Tier::Proven | Tier::Inferred))
             .flat_map(|t| t.entries.iter().filter_map(|e| e.target))
-            .map(|rva| self.inputs.image.base() + u64::from(rva))
             .collect();
+        // Each initializer as a VA, checked (task K3e-R1).
+        let mut initializers: Vec<u64> = Vec::new();
+        for rva in targets {
+            match va_of(image, rva) {
+                Some(va) => initializers.push(va),
+                None => found.diagnostics.push(Refusal::note(
+                    format!("CRT initializer at {rva:#x}"),
+                    format!(
+                        "the initializer at RVA {rva:#x} lies past the top of the address space above the base {:#x}: it is not read for an `atexit` wrapper",
+                        image.base()
+                    ),
+                    CRT_WRAPPER_UNCERTIFIED,
+                )),
+            }
+        }
         let mut candidates: Vec<(u64, u64)> = Vec::new();
         for initializer in initializers {
             checkpoint.check()?;
@@ -1682,10 +1795,9 @@ fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
     };
     let functions = inputs.functions.functions();
     let after = functions.partition_point(|f| f.start <= start);
-    let end = functions
-        .get(after)
-        .map_or(start + INITIALIZER_BYTES, |f| f.start)
-        .min(start.saturating_add(INITIALIZER_BYTES));
+    // Capped at the top of the RVA space; the image's bytes bound it further.
+    let window = start.saturating_add(INITIALIZER_BYTES);
+    let end = functions.get(after).map_or(window, |f| f.start).min(window);
     let Some(bytes) = image.image().get(start as usize..end as usize) else {
         return Vec::new();
     };
@@ -1769,7 +1881,7 @@ fn step(
             .ip()
             .checked_sub(image.base())
             .and_then(|rva| u32::try_from(rva).ok())
-            .map(|rva| rva + offsets.immediate_offset() as u32);
+            .and_then(|rva| rva.checked_add(u32::try_from(offsets.immediate_offset()).ok()?));
         offsets.has_immediate() && at.is_some_and(|at| relocated.binary_search(&at).is_ok())
     };
     let vouched_displacement = |instruction: &Instruction| {
@@ -1781,7 +1893,7 @@ fn step(
             .ip()
             .checked_sub(image.base())
             .and_then(|rva| u32::try_from(rva).ok())
-            .map(|rva| rva + offsets.displacement_offset() as u32);
+            .and_then(|rva| rva.checked_add(u32::try_from(offsets.displacement_offset()).ok()?));
         offsets.has_displacement() && at.is_some_and(|at| relocated.binary_search(&at).is_ok())
     };
     match mnemonic {

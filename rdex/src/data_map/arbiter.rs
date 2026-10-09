@@ -71,6 +71,20 @@ pub(super) struct Word {
     pub(super) target: PointerTarget,
 }
 
+/// A vftable's RTTI meta word (task K3e-R1): the pointer-sized word just
+/// before the address point, which holds the address of the vftable's
+/// complete object locator.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Meta {
+    /// The vftable's address point, as an RVA.
+    pub(super) vftable: u32,
+    /// The complete object locator's VA, which the type recovery read from
+    /// the word and proved an RTTI object.
+    pub(super) col: u64,
+    /// The word's width in bytes.
+    pub(super) width: u8,
+}
+
 /// The order of confidence: `Proven`, then a run's `Observed`, then
 /// `Inferred`, then `Candidate`.
 fn rank(tier: &Tier) -> u8 {
@@ -457,6 +471,41 @@ impl Arbiter {
                 continue;
             }
             absorb(&mut self.top, word, u32::MAX, 0, &mut self.ctx);
+        }
+        Ok(())
+    }
+
+    /// Make each vftable's RTTI meta word part of its vtable (task K3e-R1):
+    /// the top-level vtable item at the address point grows to start at the
+    /// word, and the word is its first child, a pointer whose proof is the
+    /// complete object locator it holds (with the relocation that covers
+    /// it, where one does). So `items()` stays a disjoint partition, the
+    /// child lies inside its parent, and `item_at` on the address point
+    /// still finds the vtable. A word another item holds (anything but the
+    /// bare pointer a relocation made of it) is left where it is. A step is
+    /// charged before each word, and the words past the budget are not
+    /// attached.
+    pub(super) fn attach_meta_words(
+        &mut self,
+        mut metas: Vec<Meta>,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<(), Cancelled> {
+        metas.sort_by_key(|m| m.vftable);
+        let mut stride = checkpoint.stride(PER_ITEM);
+        let mut next_poll = self.ctx.steps.saturating_add(POLL_STEPS);
+        for meta in metas {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            if self.ctx.steps >= next_poll {
+                next_poll = self.ctx.steps.saturating_add(POLL_STEPS);
+                checkpoint.check()?;
+            }
+            if self.ctx.exhausted || !self.ctx.step(1) {
+                self.ctx.unplaced += 1;
+                continue;
+            }
+            attach_meta(&mut self.top, meta, &mut self.ctx);
         }
         Ok(())
     }
@@ -1056,6 +1105,71 @@ fn conflict(level: &mut BTreeMap<u32, Node>, claim: Claim, keys: Vec<u32>, ctx: 
     let height = contest.height;
     level.insert(start, contest);
     height
+}
+
+/// Attach one meta word to the top-level vtable at its address point (see
+/// [`Arbiter::attach_meta_words`]).
+fn attach_meta(top: &mut BTreeMap<u32, Node>, meta: Meta, ctx: &mut Ctx) {
+    let Some(at) = meta.vftable.checked_sub(u32::from(meta.width)) else {
+        return;
+    };
+    let Some(vtable) = top.get(&meta.vftable) else {
+        return;
+    };
+    if !matches!(vtable.item.kind, ItemKind::VTable { .. })
+        || !vtable.kids.is_empty()
+        || 1 >= ctx.ceilings.depth
+    {
+        return;
+    }
+    // The word is free, or it is the bare pointer its relocation made.
+    let keys = overlapping(top, at, meta.vftable, ctx);
+    let word = match keys[..] {
+        [] => None,
+        [key] => {
+            let node = &top[&key];
+            let bare = node.item.start == at
+                && node.item.end == meta.vftable
+                && node.kids.is_empty()
+                && matches!(node.item.kind, ItemKind::Pointer { .. });
+            if !bare {
+                return;
+            }
+            Some(key)
+        }
+        _ => return,
+    };
+    let mut child = match word {
+        Some(key) => top.remove(&key).expect("an overlapping key"),
+        None => {
+            if !ctx.room() {
+                return;
+            }
+            let target = match meta
+                .col
+                .checked_sub(ctx.base)
+                .and_then(|rva| u32::try_from(rva).ok())
+            {
+                Some(rva) => PointerTarget::Data(rva),
+                None => PointerTarget::Outside(meta.col),
+            };
+            ctx.node(Claim {
+                start: at,
+                end: meta.vftable,
+                extent: ItemExtent::Stated,
+                kind: ItemKind::Pointer { target },
+                name: None,
+                tier: Tier::Proven,
+                proofs: Vec::new(),
+            })
+        }
+    };
+    ctx.prove(&mut child.item, ProofStep::RttiObject { va: meta.col });
+    let mut node = top.remove(&meta.vftable).expect("the vtable's key");
+    node.item.start = at;
+    node.kids.insert(at, child);
+    node.height = node.height.max(1);
+    top.insert(at, node);
 }
 
 /// Absorb a relocated word into the innermost item of `level` that holds

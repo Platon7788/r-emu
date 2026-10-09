@@ -1,6 +1,7 @@
 # The class-recovery truth of globals-x86-gr-od-mt (task CLASS-EVAL), read from globals.pdb by examples/class_eval.rs --extract; format in tests/class_witness/eval.rs.
 binary	globals-x86-gr-od-mt	machine=x86	ptr=4
 atexit	00001270	-	source=explicit	global=-	name=gw_on_exit
+atexit	000032b0	-	source=crt	global=-	name=_RTC_Terminate	site=0000254c	initializer=pre_c_initialization
 atexit	0005a030	00066c38	source=destructor	global=gw::g_base_array	name=gw::`dynamic atexit destructor for 'g_base_array''
 atexit	0005a050	00066c50	source=destructor	global=gw::g_inline	name=gw::`dynamic atexit destructor for 'g_inline''
 atexit	0005a060	00066c74	source=destructor	global=gw::g_multi	name=gw::`dynamic atexit destructor for 'g_multi''

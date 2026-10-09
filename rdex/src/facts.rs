@@ -302,6 +302,16 @@
 //!   listed in [`CrtTables::wrappers`] as [`CrtWrapper`]s with their
 //!   [`CrtWrapperRole`]; the `crt.emulation-certificate` proof step;
 //!   `PE0250`; and the switch [`DataMapOptions::emulation_certificates`].
+//!   Task K3e adds a global's class from its initializer's final vptr store
+//!   ([`GlobalType::Class`], [`GlobalType::ClassArray`] through the
+//!   certified vector constructor iterator,
+//!   [`CrtWrapperRole::VectorConstructorIterator`]), the static `atexit`
+//!   registrations, `PE0251`..`PE0253`, and the ceilings
+//!   [`MAX_DATA_INITIALIZERS`], [`MAX_INITIALIZER_BYTES`],
+//!   [`MAX_INITIALIZER_FLOW_STEPS`], [`MAX_DATA_GLOBALS_WORK`],
+//!   [`MAX_GLOBAL_EXTENT_BYTES`] and [`MAX_VECTOR_ITERATOR_CERTIFICATES`].
+//!   Task K3e-R1: a vtable item starts at its RTTI meta word, its first
+//!   child, and [`DataItem::address_point`] gives the address point.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -552,6 +562,12 @@ pub use crate::limits::{
 };
 // Task K3d: the CRT functions an emulation certificate identified
 pub use crate::data_map::{CrtWrapper, CrtWrapperRole};
+// Task K3e: the ceilings of the initializer search (a global's class, class
+// arrays, the static `atexit` registrations), PE0251..PE0253 and PE0259
+pub use crate::limits::{
+    MAX_DATA_GLOBALS_WORK, MAX_DATA_INITIALIZERS, MAX_GLOBAL_EXTENT_BYTES, MAX_INITIALIZER_BYTES,
+    MAX_INITIALIZER_FLOW_STEPS, MAX_VECTOR_ITERATOR_CERTIFICATES,
+};
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

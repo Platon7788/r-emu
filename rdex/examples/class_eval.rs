@@ -207,6 +207,12 @@ fn main() -> ExitCode {
     if !rows.is_empty() {
         report.push_str(&tables(&rows));
     }
+    // Task K3e-R1: the claims no truth record covers are held to their caps.
+    let over = eval::unjudged_over_caps(&unjudged_totals(&rows));
+    for line in &over {
+        eprintln!("class_eval: {line}");
+    }
+    failed |= !over.is_empty();
     let only: Vec<String> = only
         .map(|o| o.to_string_lossy().split(',').map(str::to_string).collect())
         .unwrap_or_default();
@@ -266,6 +272,9 @@ struct Row {
     has_data: bool,
     /// The data map's claims per tier (task K3a).
     data_tiers: BTreeMap<String, usize>,
+    /// The first unjudged claims (no truth record covers them) per (kind or
+    /// kind-child, tier) (task K3e-R1): the report's examples.
+    unjudged: BTreeMap<(String, String), Vec<u32>>,
     rtti_vt: (usize, usize),
     rtti_classes: (usize, usize),
     guard: String,
@@ -328,6 +337,21 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
     }
     let seconds = start.elapsed().as_secs_f64();
     let (rtti_vt, rtti_classes) = eval::rtti_coverage(truth);
+    let mut unjudged = BTreeMap::new();
+    if truth.data.present {
+        let mut judged = eval::judge_items(truth, &answers.data);
+        judged.extend(eval::judge_widths(truth, &answers.data));
+        for (key, row) in judged {
+            if !row.unjudged.is_empty() {
+                let first: Vec<u32> = row
+                    .unjudged
+                    .into_iter()
+                    .take(eval::UNJUDGED_EXAMPLES)
+                    .collect();
+                unjudged.insert(key, first);
+            }
+        }
+    }
     Row {
         label: labels.label.to_string(),
         corpus: labels.corpus.to_string(),
@@ -340,6 +364,7 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
         scores: score(truth, &answers, types),
         has_data: truth.data.present,
         data_tiers: eval::data_tier_distribution(&answers.data),
+        unjudged,
         rtti_vt,
         rtti_classes,
         guard: guard_of(image),
@@ -585,8 +610,15 @@ fn cell(metric: &str, c: Count) -> String {
             )
         };
     }
+    // Task K3e-R1: a data claim the truth covers without contradiction is
+    // right without being one of the truth's items; recall counts those
+    // found.
+    let found = match c.recalled {
+        Some(found) if found != c.matched => format!(" (found {found})"),
+        _ => String::new(),
+    };
     format!(
-        "{}/{}/{} P {} R {}",
+        "{}/{}/{} P {} R {}{found}",
         c.matched,
         c.claims,
         c.truth,
@@ -757,6 +789,7 @@ fn ghidra_rows(dir: &Path, witness: &Path) -> Result<Vec<Row>, String> {
             // it out rather than score it as finding none.
             has_data: false,
             data_tiers: BTreeMap::new(),
+            unjudged: BTreeMap::new(),
             rtti_vt,
             rtti_classes,
             guard: "-".to_string(),
@@ -837,7 +870,7 @@ fn data_tables(rows: &[Row]) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## The data map (tasks K3a, K3b, K3f)\n\nThe claims are rdex::data_map's (task K3b: artifact sources; task K3f: the code's access widths, the referenced strings, the relocated pointers), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size against the width the code accesses an item at (task K3f: a summary of the accesses, which a vector or x87 load makes wider than the type and a byte test narrower), `data-string` the referenced `??_C@` literals (the unreferenced ones are counted apart, below), `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function.\n\nTask K3e scores the map by level. `data-<kind>` is the top-level items, judged by their start against the truth's items of the kind. `data-<kind>-child` is the items nested inside another (a relocated word or an accessed field inside a class global, a class array, a CRT table or a pointer table; an import slot inside the import address table), each right where the truth has an item of the kind at its start or where it lies inside a truth item at a place the item's type allows (a field's offset where the PDB lays the class out, a pointer at a pointer-wide one; an element's start in an array) — precision only. `data-<kind>-recall` is the truth's items of the kind found at any level by their start — recall only. `data-width` and `data-width-child` judge the width as the access width: right where the eval's own decode of the code summarises the accesses at that address to it (and the place is right as above); the truth of `data-width` is the typed globals the code accesses. `data-s1-class` is design D3's falsifier: its truth the polymorphic globals a dynamic initializer constructs, its claims the classes S1 names (a final vptr store or a constructor summary); its recall is S1's naming rate, and 100 less it the refusal rate."
+        "\n## The data map (tasks K3a, K3b, K3f)\n\nThe claims are rdex::data_map's (task K3b: artifact sources; task K3f: the code's access widths, the referenced strings, the relocated pointers), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size against the width the code accesses an item at (task K3f: a summary of the accesses, which a vector or x87 load makes wider than the type and a byte test narrower), `data-string` the referenced `??_C@` literals (the unreferenced ones are counted apart, below), `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function.\n\nTask K3e scores the map by level. `data-<kind>` is the top-level items, judged by their start against the truth's items of the kind. `data-<kind>-child` is the items nested inside another (a relocated word or an accessed field inside a class global, a class array, a CRT table or a pointer table; an import slot inside the import address table), each right where the truth has an item of the kind at its start or where it lies inside a truth item at a place the item's type allows (a field's offset where the PDB lays the class out, a pointer at a pointer-wide one; an element's start in an array) — precision only. `data-<kind>-recall` is the truth's items of the kind found at any level by their start — recall only. `data-width` and `data-width-child` judge the width as the access width: right where the eval's own decode of the code summarises the accesses at that address to it (and the place is right as above); the truth of `data-width` is the typed globals the code accesses. `data-s1-class` is design D3's falsifier: its truth the polymorphic globals a dynamic initializer constructs, its claims the classes S1 names (a final vptr store or a constructor summary); its recall is S1's naming rate, and 100 less it the refusal rate.\n\nTask K3e-R1 judges every claim, at both levels and for the widths, by coverage. A claim where the truth has an item of its kind at its start is right. A claim at an address no truth record covers (`gdata` over its size, `pubdata` at its address, a CRT table over its brackets, a string literal over its bytes, an import slot, a vftable over its slots) is unjudged: it is counted in the unjudged table below and left out of precision. A covered claim is wrong where another kind starts there or the type of the item holding it puts no such item there (a pointer only in a field, an element or a scalar of a pointer type), and right otherwise. A cell's `(found n)` is the truth's items of the kind the claims found, which recall counts, where that differs from the right claims."
     );
     let _ = writeln!(
         out,
@@ -880,6 +913,87 @@ fn data_tables(rows: &[Row]) -> String {
     }
     out.push_str(&string_scope_table(&with_data));
     out.push_str(&reach_table(&with_data));
+    out.push_str(&unjudged_table(&with_data));
+    out
+}
+
+/// The unjudged claims over the witness images that carry a data truth,
+/// by (kind or kind-child, tier) (task K3e-R1).
+fn unjudged_totals(rows: &[Row]) -> BTreeMap<(String, String), usize> {
+    let mut totals = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.corpus == "witness" && r.has_data) {
+        for level in eval::unjudged_rows() {
+            for tier in eval::DATA_TIERS {
+                let n = count(&r.scores, &eval::unjudged_metric(&level), tier).claims;
+                if n > 0 {
+                    *totals
+                        .entry((level.clone(), (*tier).to_string()))
+                        .or_default() += n;
+                }
+            }
+        }
+    }
+    totals
+}
+
+/// The claims no truth record covers (task K3e-R1): per kind and level,
+/// the claims per tier over every image with a data truth, the cap that
+/// holds each (`UNJUDGED_CAPS`), and the first addresses of each.
+fn unjudged_table(rows: &[&Row]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n### unjudged (claims at addresses no truth record covers, left out of precision)\n\nA claim is wrong only where a truth record (`gdata`, `pubdata`, `crt`, `string`, `imp`, `vtable`) covers its address and contradicts it; where none covers it, the PDB says nothing there and the claim is counted here, neither right nor wrong (task K3e-R1). Each cell: the claims, then the cap `UNJUDGED_CAPS` holds the sum over the witness's images to; growth past a cap makes this command fail. `width` is the accessed width of an unknown item.\n\n| kind | {} | examples (image: RVAs) |\n|---|{}---|",
+        eval::DATA_TIERS.join(" | "),
+        "---|".repeat(eval::DATA_TIERS.len())
+    );
+    for level in eval::unjudged_rows() {
+        let metric = eval::unjudged_metric(&level);
+        let cells: Vec<usize> = eval::DATA_TIERS
+            .iter()
+            .map(|tier| {
+                rows.iter()
+                    .map(|r| count(&r.scores, &metric, tier).claims)
+                    .sum()
+            })
+            .collect();
+        if cells.iter().all(|n| *n == 0) {
+            continue;
+        }
+        let shown: Vec<String> = eval::DATA_TIERS
+            .iter()
+            .zip(&cells)
+            .map(|(tier, n)| {
+                let cap = eval::UNJUDGED_CAPS
+                    .iter()
+                    .find(|(k, t, _)| *k == level && t == tier)
+                    .map_or(0, |(_, _, cap)| *cap);
+                format!("{n} (cap {cap})")
+            })
+            .collect();
+        let mut examples = Vec::new();
+        for r in rows {
+            let addresses: Vec<String> = eval::DATA_TIERS
+                .iter()
+                .filter_map(|tier| r.unjudged.get(&(level.clone(), (*tier).to_string())))
+                .flatten()
+                .take(3)
+                .map(|rva| format!("{rva:#x}"))
+                .collect();
+            if !addresses.is_empty() {
+                examples.push(format!("{}: {}", r.label, addresses.join(" ")));
+            }
+            if examples.len() == 2 {
+                break;
+            }
+        }
+        let _ = writeln!(
+            out,
+            "| {level} | {} | {} |",
+            shown.join(" | "),
+            examples.join("; ")
+        );
+    }
     out
 }
 
@@ -1377,6 +1491,9 @@ struct Symbols {
     starts: BTreeSet<u32>,
     /// rva -> procedure names.
     procedures: BTreeMap<u32, Vec<String>>,
+    /// rva -> the code length its procedure record states (the longest,
+    /// where several records start there; task K3e-R1).
+    procedure_lengths: BTreeMap<u32, u32>,
     /// (rva, name) of each thunk.
     thunks: Vec<(u32, String)>,
     /// rva -> data symbol names (`S_GDATA32`, `S_LDATA32`): a vftable of
@@ -1434,6 +1551,8 @@ fn read_symbols(
                                 .entry(rva.0)
                                 .or_default()
                                 .push(p.name.to_string().into_owned());
+                            let length = out.procedure_lengths.entry(rva.0).or_default();
+                            *length = (*length).max(p.len);
                             out.starts.insert(rva.0);
                         }
                     }

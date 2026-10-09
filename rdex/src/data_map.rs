@@ -28,7 +28,10 @@
 //! that item's **child** pointer, and so is a field the code accesses inside
 //! one (task K3e, the controller's nesting ruling); one inside any other
 //! item is that item's (a vtable's slot) and is not an item of its own; one
-//! nothing claims is a top-level pointer. Bytes of a data section no claim
+//! nothing claims is a top-level pointer. A vftable's RTTI meta word, the
+//! word before its address point that holds its complete object locator,
+//! is its vtable's first child, and the vtable item starts there (task
+//! K3e-R1; [`DataItem::address_point`]). Bytes of a data section no claim
 //! covers are [`ItemKind::Unknown`] with their [`Width`]: a fact, not a
 //! guess.
 //!
@@ -248,6 +251,7 @@ pub(crate) fn build(
     let mut arbiter = arbiter::Arbiter::new(ceilings, image.base());
     arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
     arbiter.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
+    arbiter.attach_meta_words(std::mem::take(&mut gathered.metas), checkpoint)?;
     let groups = std::mem::take(&mut gathered.groups);
     let (items, mut arbitration) =
         arbiter.finish(&sources::Layout::of(image, origin), &groups, checkpoint)?;
@@ -604,6 +608,29 @@ pub struct DataItem {
 }
 
 impl DataItem {
+    /// A vtable's address point, the RVA of its first slot and the value a
+    /// vptr holds (task K3e-R1): past the RTTI meta word that is its first
+    /// child, where it has one, else its start. `None` for any other kind.
+    #[must_use]
+    pub fn address_point(&self) -> Option<u32> {
+        if !matches!(self.kind, ItemKind::VTable { .. }) {
+            return None;
+        }
+        Some(match self.children.first() {
+            Some(meta)
+                if meta.start == self.start
+                    && matches!(meta.kind, ItemKind::Pointer { .. })
+                    && meta
+                        .proofs
+                        .iter()
+                        .any(|p| matches!(p, ProofStep::RttiObject { .. })) =>
+            {
+                meta.end
+            }
+            _ => self.start,
+        })
+    }
+
     /// The C type of the item as text, where its kind states one: `Foo`,
     /// `Foo[4]`, `char[12]`, `void*`.
     #[must_use]
@@ -676,7 +703,12 @@ pub struct ContestedClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ItemKind {
-    /// A vtable, from its address point to its last slot.
+    /// A vtable, from its address point to its last slot; where its RTTI
+    /// header names a complete object locator, from the meta word before
+    /// the address point (task K3e-R1). The meta word, the pointer to the
+    /// locator, is then the item's first child, a [`ItemKind::Pointer`]
+    /// whose proof is the locator; [`DataItem::address_point`] gives where
+    /// the slots start, which is what a vptr holds.
     #[non_exhaustive]
     VTable {
         /// The class its header names, when one does.
