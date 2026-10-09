@@ -12,8 +12,8 @@
 //! symbols, data publics, the CRT tables, `atexit`, TLS callbacks, string
 //! literals, import slots) and the data metric: precision and recall per
 //! item kind and per proof tier, printed for every image whose truth
-//! carries the data records. rdex has no data map yet, so every data figure
-//! is 0 (RED) until task K3b.
+//! carries the data records. Since task K3b the claims are `rdex::data_map`'s
+//! (artifact sources only), each item at every level at its tier.
 //!
 //! # Modes
 //!
@@ -824,7 +824,7 @@ fn tables(rows: &[Row]) -> String {
 
 /// The data metric (task K3a): one table per item kind and per figure, a
 /// column per tier, over the images whose truth carries the data records.
-/// With no data map in rdex yet, every claim count is 0 and every recall is
+/// A kind no source gives has every claim count 0 and every recall
 /// 0.00: the tables print that, they do not drop it.
 fn data_tables(rows: &[Row]) -> String {
     let with_data: Vec<&Row> = rows.iter().filter(|r| r.has_data).collect();
@@ -834,7 +834,7 @@ fn data_tables(rows: &[Row]) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## The data map (task K3a)\n\nrdex builds no data map yet (task K3b), so every claim count below is 0 and every recall 0.00: the RED state K3 starts from, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size, `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
+        "\n## The data map (tasks K3a, K3b)\n\nThe claims are rdex::data_map's (task K3b: artifact sources only), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size, `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
     );
     let _ = writeln!(
         out,

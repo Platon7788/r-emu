@@ -1,0 +1,1216 @@
+//! The artifact sources of the data map (task K3b): each reader's facts as
+//! claims, and the relocated words the arbiter absorbs last.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use object::pe;
+
+use super::arbiter::{Claim, Word};
+use super::{
+    Ceilings, ClassRef, CrtSearch, CrtTable, CrtTableKind, CrtTables, DataMapInputs,
+    DataMapOptions, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason,
+    PointerTableShape, PointerTarget, RttiObject, ValueOrigin, Width,
+};
+use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
+use crate::demangle::msvc_signature::{Builtin, MsvcSymbol, MsvcType};
+use crate::diagnostics::{
+    DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, Diagnostics, POGO_ABSENT, POGO_RANGE_INVALID,
+    RELOCATIONS_STRIPPED, Refusal,
+};
+use crate::evidence::{ProofStep, Tier};
+use crate::function_map::{DataKind, FunctionMap, FunctionMapOptions, NameSource};
+use crate::parsed_image::ParsedImage;
+use crate::pe_debug::{DebugPayload, read_pe_debug_directory_typed};
+use crate::pe_image::{PeImage, RelocationKind};
+use crate::pe_imports::{ImportName, PeImport};
+use crate::pe_load_config::read_pe_load_config;
+use crate::pointer_tables::{
+    JumpEntryKind, JumpTableKind, PointerTableOptions, PointerTablesError, PtrTable, TableShape,
+    pointer_tables_from_parsed_with,
+};
+use crate::rtti::{PeRttiError, RecoverOptions, RttiKind, TypeInfo, recover_types_with};
+use crate::virtual_calls::ClassKey;
+
+/// `IMAGE_DEBUG_TYPE_POGO`.
+const DEBUG_TYPE_POGO: u32 = 13;
+
+/// What the sources gathered.
+pub(super) struct Gathered {
+    pub(super) claims: Vec<Claim>,
+    pub(super) words: Vec<Word>,
+    pub(super) crt_tables: CrtTables,
+    pub(super) diagnostics: Diagnostics,
+    pub(super) partial: Vec<PartialReason>,
+}
+
+/// A `PE0244`: `source` refused, and the map is built from the rest.
+pub(super) fn source_refused(source: &str, why: &str) -> Refusal {
+    Refusal::degraded(
+        source.to_string(),
+        format!("the data map is built without {source}, which refused: {why}"),
+        DATA_MAP_SOURCE_REFUSED,
+    )
+}
+
+/// The claims gathered so far, under the claim ceiling and the probe.
+struct Sink<'c, 'p> {
+    claims: Vec<Claim>,
+    cap: usize,
+    offered: u64,
+    dropped: u64,
+    stride: crate::cancel::Stride<'c, 'p>,
+}
+
+impl Sink<'_, '_> {
+    /// Keep `claim` unless the ceiling is reached; `Err` on a cancel.
+    fn push(&mut self, claim: Claim) -> Result<(), Cancelled> {
+        if self.stride.tick() {
+            return Err(Cancelled);
+        }
+        if claim.end <= claim.start {
+            return Ok(());
+        }
+        self.offered += 1;
+        if self.claims.len() < self.cap {
+            self.claims.push(claim);
+        } else {
+            self.dropped += 1;
+        }
+        Ok(())
+    }
+}
+
+/// One claim, with every field named.
+#[allow(clippy::too_many_arguments)]
+fn claim(
+    start: u32,
+    end: u32,
+    extent: ItemExtent,
+    kind: ItemKind,
+    name: Option<ItemName>,
+    tier: Tier,
+    proofs: Vec<ProofStep>,
+) -> Claim {
+    Claim {
+        start,
+        end,
+        extent,
+        kind,
+        name,
+        tier,
+        proofs,
+    }
+}
+
+fn named(text: &str, source: NameSource) -> Option<ItemName> {
+    Some(ItemName {
+        text: text.to_string(),
+        source,
+    })
+}
+
+fn header(directory: usize, field: &str) -> ProofStep {
+    ProofStep::HeaderStated {
+        directory: u8::try_from(directory).unwrap_or(u8::MAX),
+        field: field.to_string(),
+    }
+}
+
+/// `va` as an RVA of `image`, when it lies inside it.
+fn rva_in(image: &PeImage, va: u64) -> Option<u32> {
+    let rva = va.checked_sub(image.base())?;
+    (rva < image.size_of_image())
+        .then(|| u32::try_from(rva).ok())
+        .flatten()
+}
+
+/// Every source's claims for `parsed`.
+pub(super) fn gather(
+    parsed: &ParsedImage<'_>,
+    inputs: &DataMapInputs<'_>,
+    options: &DataMapOptions,
+    ceilings: &Ceilings,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Gathered, Cancelled> {
+    let image = parsed.image();
+    let width: u32 = if image.is_64_bit() { 8 } else { 4 };
+    let mut diagnostics = Diagnostics::new();
+    let mut partial = Vec::new();
+    let mut refused = |diagnostics: &mut Diagnostics, source: &'static str, why: String| {
+        diagnostics.push(source_refused(source, &why));
+        partial.push(PartialReason::SourceRefused { source });
+    };
+
+    // --- Type recovery: handed in, or recovered under the same probe.
+    let owned_types = match inputs.types {
+        Some(_) => None,
+        None => {
+            let mut recover = RecoverOptions::new();
+            if let Some(probe) = options.probe() {
+                recover = recover.with_cancel(probe.clone());
+            }
+            match recover_types_with(image, None, &recover) {
+                Ok(types) => Some(types),
+                Err(PeRttiError::Cancelled) => return Err(Cancelled),
+                Err(error) => {
+                    refused(&mut diagnostics, "type recovery", error.to_string());
+                    None
+                }
+            }
+        }
+    };
+    checkpoint.check()?;
+    let types = inputs.types.or(owned_types.as_ref());
+    let caller_types = inputs.types.is_some();
+
+    // --- The function map.
+    let owned_functions = match inputs.functions {
+        Some(_) => None,
+        None => {
+            let mut maps = FunctionMapOptions::new();
+            if let Some(probe) = options.probe() {
+                maps = maps.with_cancel(probe.clone());
+            }
+            Some(FunctionMap::of_parsed_with(parsed, types, &maps)?)
+        }
+    };
+    checkpoint.check()?;
+    let functions = inputs
+        .functions
+        .or(owned_functions.as_ref())
+        .ok_or(Cancelled)?;
+
+    // --- The pointer tables.
+    let owned_tables = match inputs.pointer_tables {
+        Some(_) => None,
+        None => {
+            let mut scan = PointerTableOptions::new();
+            if let Some(probe) = options.probe() {
+                scan = scan.with_cancel(probe.clone());
+            }
+            let pdata = parsed.exception_directory().unwrap_or(&[]);
+            match pointer_tables_from_parsed_with(parsed, types, pdata, None, &scan) {
+                Ok((tables, _)) => Some(tables),
+                Err(PointerTablesError::Cancelled) => return Err(Cancelled),
+                Err(error) => {
+                    refused(
+                        &mut diagnostics,
+                        "the pointer-table scan",
+                        error.to_string(),
+                    );
+                    Some(Vec::new())
+                }
+            }
+        }
+    };
+    checkpoint.check()?;
+    let tables: &[PtrTable] = inputs
+        .pointer_tables
+        .or(owned_tables.as_deref())
+        .unwrap_or(&[]);
+    // A table's class ids index the `TypeInfo` it was scanned over: ours, or
+    // the caller's when the caller handed both in.
+    let table_types = if inputs.pointer_tables.is_none() || caller_types {
+        types
+    } else {
+        None
+    };
+
+    let mut sink = Sink {
+        claims: Vec::new(),
+        cap: ceilings.claims,
+        offered: 0,
+        dropped: 0,
+        stride: checkpoint.stride(PER_ITEM),
+    };
+
+    // --- Imports: one claim per slot, the IAT directory as their parent.
+    let mut import_slots: BTreeSet<u32> = BTreeSet::new();
+    match parsed.imports_with_notes() {
+        Ok((imports, _)) => {
+            import_claims(&mut sink, imports, false, width, &mut import_slots)?;
+        }
+        Err(error) => refused(&mut diagnostics, "imports", error.to_string()),
+    }
+    match parsed.delay_imports() {
+        Ok(imports) => import_claims(&mut sink, imports, true, width, &mut import_slots)?,
+        Err(error) => refused(&mut diagnostics, "delay imports", error.to_string()),
+    }
+    for (directory, kind) in [
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_IMPORT,
+            HeaderStructure::ImportDirectory,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_IAT,
+            HeaderStructure::ImportAddressTable,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+            HeaderStructure::DelayImportDirectory,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_RESOURCE,
+            HeaderStructure::ResourceDirectory,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION,
+            HeaderStructure::ExceptionDirectory,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_BASERELOC,
+            HeaderStructure::BaseRelocations,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_DEBUG,
+            HeaderStructure::DebugDirectory,
+        ),
+        (
+            pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR,
+            HeaderStructure::ClrHeader,
+        ),
+    ] {
+        if let Some((rva, size)) = image.data_directory(directory)
+            && u64::from(rva) + u64::from(size) <= image.size_of_image()
+            && rva >= image.size_of_headers()
+        {
+            sink.push(claim(
+                rva,
+                rva + size,
+                ItemExtent::Stated,
+                ItemKind::Structure(kind),
+                None,
+                Tier::Proven,
+                vec![header(directory, "")],
+            ))?;
+        }
+    }
+
+    // --- The function map's data symbols the other sources do not give.
+    for symbol in functions.data() {
+        function_map_claim(&mut sink, symbol, width)?;
+    }
+
+    // --- Type recovery: RTTI vtables and objects, vtables without RTTI.
+    if let Some(types) = types {
+        type_claims(&mut sink, image, types, caller_types, width)?;
+    }
+
+    // --- The pointer-table scan.
+    for table in tables {
+        if let Some(c) = table_claim(image, table, table_types, caller_types, width) {
+            sink.push(c)?;
+        }
+    }
+
+    // --- The globals the headers name.
+    header_globals(&mut sink, image, width, &mut |source, why| {
+        refused(&mut diagnostics, source, why)
+    })?;
+
+    // --- The debug directory: its payloads, and the POGO groups.
+    let groups = match read_pe_debug_directory_typed(image) {
+        Ok(entries) => {
+            let mut groups = None;
+            for entry in &entries {
+                if entry.rva != 0
+                    && entry.size != 0
+                    && u64::from(entry.rva) + u64::from(entry.size) <= image.size_of_image()
+                {
+                    sink.push(claim(
+                        entry.rva,
+                        entry.rva + entry.size,
+                        ItemExtent::Stated,
+                        ItemKind::Structure(HeaderStructure::DebugPayload { kind: entry.kind }),
+                        None,
+                        Tier::Proven,
+                        vec![header(pe::IMAGE_DIRECTORY_ENTRY_DEBUG, "AddressOfRawData")],
+                    ))?;
+                }
+                if let (DEBUG_TYPE_POGO, DebugPayload::Pogo(ranges)) = (entry.kind, &entry.payload)
+                {
+                    groups
+                        .get_or_insert_with(Vec::new)
+                        .extend(ranges.iter().cloned());
+                }
+            }
+            groups
+        }
+        Err(error) => {
+            refused(&mut diagnostics, "the debug directory", error.to_string());
+            Some(Vec::new())
+        }
+    };
+    let groups = match groups {
+        None => {
+            diagnostics.push(Refusal::note(
+                "debug directory",
+                "the image carries no POGO record: no group bounds come from the linker",
+                POGO_ABSENT,
+            ));
+            Vec::new()
+        }
+        Some(groups) => valid_groups(image, groups, &mut diagnostics),
+    };
+
+    // --- The TLS callbacks: the TLS directory's array, tied to the
+    // `.CRT$XLA`/`.CRT$XLZ` groups where the linker recorded them.
+    let mut crt_tables = CrtTables {
+        not_searched: vec![
+            CrtTableKind::CInit,
+            CrtTableKind::CxxInit,
+            CrtTableKind::PreTerminators,
+            CrtTableKind::Terminators,
+            CrtTableKind::TlsDynamicInit,
+        ],
+        ..CrtTables::default()
+    };
+    match tls_table(image, &groups, width) {
+        Ok(table) => {
+            let end = table.end + width;
+            // The directory's array is the table's body: the table holds it.
+            sink.claims.retain(|c| {
+                !(matches!(
+                    c.kind,
+                    ItemKind::PointerTable {
+                        shape: PointerTableShape::TlsCallbacks,
+                        ..
+                    }
+                ) && table.start <= c.start
+                    && c.end <= end)
+            });
+            sink.push(claim(
+                table.start,
+                end,
+                ItemExtent::Stated,
+                ItemKind::CrtTable(CrtTableKind::TlsCallbacks),
+                None,
+                Tier::Proven,
+                table.proofs.clone(),
+            ))?;
+            crt_tables.found.push(table);
+        }
+        Err(why) => crt_tables.not_found.push(CrtSearch {
+            kind: CrtTableKind::TlsCallbacks,
+            reasons: vec![why],
+        }),
+    }
+
+    // --- Relocated words, absorbed last.
+    let mut words = Vec::new();
+    if image.is_relocatable() {
+        let mut stride = checkpoint.stride(PER_ITEM);
+        for site in image.relocations() {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            let size: u8 = match site.kind {
+                RelocationKind::Dir64 => 8,
+                RelocationKind::HighLow => 4,
+                _ => continue,
+            };
+            let Some(value) = (if size == 8 {
+                image.image().read_u64(site.rva as usize)
+            } else {
+                image.image().read_u32(site.rva as usize).map(u64::from)
+            }) else {
+                continue;
+            };
+            sink.offered += 1;
+            if sink.claims.len() + words.len() >= ceilings.claims {
+                sink.dropped += 1;
+                continue;
+            }
+            let target = pointer_target(image, functions, &import_slots, value);
+            words.push(Word {
+                start: site.rva,
+                width: size,
+                target,
+            });
+        }
+    } else {
+        diagnostics.push(Refusal::note(
+            "relocations",
+            if image.relocations_are_stripped() {
+                "the image's relocations are stripped: no word is proven a pointer by a base relocation"
+            } else {
+                "the image has no base relocation directory: no word is proven a pointer by a base relocation"
+            },
+            RELOCATIONS_STRIPPED,
+        ));
+    }
+    if sink.dropped > 0 {
+        diagnostics.push(Refusal::degraded(
+            "data map claims",
+            format!(
+                "the data map gathers at most {} claims (MAX_DATA_CLAIMS_PER_IMAGE) and reached {}: the {} past the ceiling are not in the map",
+                ceilings.claims,
+                sink.offered,
+                sink.dropped
+            ),
+            DATA_MAP_CEILING,
+        ));
+        partial.push(PartialReason::Ceiling {
+            limit: "MAX_DATA_CLAIMS_PER_IMAGE",
+            cap: ceilings.claims as u64,
+            reached: sink.offered,
+        });
+    }
+    let claims = sink.claims;
+    if let Some(types) = owned_types {
+        checkpoint.release(types);
+    }
+    if let Some(map) = owned_functions {
+        checkpoint.release(map);
+    }
+    if let Some(tables) = owned_tables {
+        checkpoint.release(tables);
+    }
+    Ok(Gathered {
+        claims,
+        words,
+        crt_tables,
+        diagnostics,
+        partial,
+    })
+}
+
+/// One slot claim per import.
+fn import_claims(
+    sink: &mut Sink<'_, '_>,
+    imports: &[PeImport],
+    delay: bool,
+    width: u32,
+    slots: &mut BTreeSet<u32>,
+) -> Result<(), Cancelled> {
+    let directory = if delay {
+        pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT
+    } else {
+        pe::IMAGE_DIRECTORY_ENTRY_IMPORT
+    };
+    for import in imports {
+        slots.insert(import.iat_rva);
+        let name = match &import.name {
+            ImportName::Named(name) => format!("__imp_{name}"),
+            ImportName::Ordinal(ordinal) => format!("__imp_{}#{ordinal}", import.library),
+        };
+        sink.push(claim(
+            import.iat_rva,
+            import.iat_rva.saturating_add(width),
+            ItemExtent::Stated,
+            ItemKind::ImportSlot {
+                dll: import.library.clone(),
+                import: import.name.clone(),
+                delay,
+            },
+            named(&name, NameSource::ImportDirectory),
+            Tier::Proven,
+            vec![header(directory, "FirstThunk")],
+        ))?;
+    }
+    Ok(())
+}
+
+/// A function-map data symbol the other sources do not already give: the
+/// header structures, the Guard tables, the TLS callback array, the exports.
+fn function_map_claim(
+    sink: &mut Sink<'_, '_>,
+    symbol: &crate::function_map::DataSymbol,
+    width: u32,
+) -> Result<(), Cancelled> {
+    let start = symbol.start;
+    let stated = symbol.extent.clone();
+    let name = named(&symbol.name, symbol.source);
+    let (kind, directory, field) = match symbol.kind {
+        // RTTI's own objects come from type recovery, IAT slots from the
+        // import directory: both richer than the symbol.
+        DataKind::VTable | DataKind::Rtti | DataKind::TypeDescriptor
+            if symbol.source == NameSource::Rtti =>
+        {
+            return Ok(());
+        }
+        DataKind::IatSlot => return Ok(()),
+        DataKind::GuardTable => (
+            ItemKind::Structure(HeaderStructure::GuardTable),
+            pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+            "GuardTable",
+        ),
+        DataKind::TlsDirectory => (
+            ItemKind::Structure(HeaderStructure::TlsDirectory),
+            pe::IMAGE_DIRECTORY_ENTRY_TLS,
+            "",
+        ),
+        DataKind::TlsCallbackArray => {
+            let slots = stated
+                .as_ref()
+                .map_or(0, |r| ((r.end - r.start) / width).saturating_sub(1));
+            (
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::TlsCallbacks,
+                    slots,
+                },
+                pe::IMAGE_DIRECTORY_ENTRY_TLS,
+                "AddressOfCallBacks",
+            )
+        }
+        DataKind::LoadConfig => (
+            ItemKind::Structure(HeaderStructure::LoadConfig),
+            pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+            "",
+        ),
+        DataKind::ExportDirectory => (
+            ItemKind::Structure(HeaderStructure::ExportDirectory),
+            pe::IMAGE_DIRECTORY_ENTRY_EXPORT,
+            "",
+        ),
+        DataKind::ExportedData | DataKind::VTable | DataKind::Rtti | DataKind::TypeDescriptor => {
+            let (kind, size) = exported_kind(&symbol.name, width);
+            let (end, extent) = match (&stated, size) {
+                (Some(r), _) => (r.end, ItemExtent::Stated),
+                (None, Some(size)) => (start.saturating_add(size), ItemExtent::Stated),
+                (None, None) => (start.saturating_add(1), ItemExtent::AtLeast),
+            };
+            return sink.push(claim(
+                start,
+                end,
+                extent,
+                kind,
+                name,
+                Tier::Proven,
+                vec![ProofStep::ExportName {
+                    name: symbol.name.clone(),
+                }],
+            ));
+        }
+    };
+    let Some(range) = stated else {
+        return Ok(());
+    };
+    sink.push(claim(
+        range.start,
+        range.end,
+        ItemExtent::Stated,
+        kind,
+        name,
+        Tier::Proven,
+        vec![header(directory, field)],
+    ))
+}
+
+/// What an exported name states about the data it names, and its size when
+/// the name's type states one.
+fn exported_kind(name: &str, width: u32) -> (ItemKind, Option<u32>) {
+    let rtti = |object| (ItemKind::Rtti(object), None);
+    if let Some(rest) = name.strip_prefix("??_R") {
+        match rest.as_bytes().first() {
+            Some(b'0') => return rtti(RttiObject::TypeDescriptor),
+            Some(b'1') => return rtti(RttiObject::BaseClassDescriptor),
+            Some(b'2') => return rtti(RttiObject::BaseClassArray),
+            Some(b'3') => return rtti(RttiObject::ClassHierarchyDescriptor),
+            Some(b'4') => return rtti(RttiObject::CompleteObjectLocator),
+            _ => {}
+        }
+    }
+    if name.starts_with("??_7") {
+        let class = crate::demangle::msvc(name).ok().and_then(|text| {
+            text.strip_prefix("const ")
+                .and_then(|t| t.split("::`vftable'").next())
+                .map(|display| ClassRef {
+                    name: display.to_string(),
+                    id: None,
+                    key: None,
+                })
+        });
+        return (ItemKind::VTable { class }, None);
+    }
+    if name.starts_with('?')
+        && let Ok(answer) = crate::demangle::msvc_structured(name)
+        && let Ok(MsvcSymbol::Variable(variable)) = &answer.structure
+    {
+        let size = match &variable.ty {
+            MsvcType::Builtin { kind, .. } => builtin_size(*kind, width),
+            _ => None,
+        };
+        return (
+            ItemKind::Global {
+                ty: super::GlobalType::FromMangledName {
+                    type_text: variable.ty.to_string(),
+                },
+            },
+            size,
+        );
+    }
+    (
+        ItemKind::Unknown {
+            width: Width::NotAccessed,
+        },
+        None,
+    )
+}
+
+/// The size of a builtin scalar, where the type alone states it.
+fn builtin_size(kind: Builtin, _width: u32) -> Option<u32> {
+    Some(match kind {
+        Builtin::Bool
+        | Builtin::Char
+        | Builtin::SignedChar
+        | Builtin::UnsignedChar
+        | Builtin::Char8 => 1,
+        Builtin::Short | Builtin::UnsignedShort | Builtin::Char16 | Builtin::WcharT => 2,
+        Builtin::Int
+        | Builtin::UnsignedInt
+        | Builtin::Long
+        | Builtin::UnsignedLong
+        | Builtin::Char32
+        | Builtin::Float => 4,
+        Builtin::Int64 | Builtin::UnsignedInt64 | Builtin::Double | Builtin::LongDouble => 8,
+        _ => return None,
+    })
+}
+
+/// A class's display name without the `class `/`struct `/`union ` keyword
+/// the canonical demangled form keeps: `ns::Foo`, as an exported `??_7`
+/// spells it.
+pub(super) fn display_name(name: &str) -> &str {
+    ["class ", "struct ", "union "]
+        .iter()
+        .find_map(|k| name.strip_prefix(k))
+        .unwrap_or(name)
+}
+
+/// A class of `types` as the map names it.
+fn class_ref(types: &TypeInfo, id: crate::rtti::ClassId, caller_types: bool) -> Option<ClassRef> {
+    let class = types.try_class(id)?;
+    Some(ClassRef {
+        name: display_name(&class.name).to_string(),
+        id: caller_types.then_some(id),
+        key: Some(ClassKey::RttiName(class.raw_name.clone())),
+    })
+}
+
+/// Type recovery's claims.
+fn type_claims(
+    sink: &mut Sink<'_, '_>,
+    image: &PeImage,
+    types: &TypeInfo,
+    caller_types: bool,
+    width: u32,
+) -> Result<(), Cancelled> {
+    for vtable in &types.vtables {
+        let Some(start) = rva_in(image, vtable.va) else {
+            continue;
+        };
+        let slots = u32::try_from(vtable.slots.len()).unwrap_or(u32::MAX);
+        let Some(end) = slots
+            .checked_mul(width)
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end > start)
+        else {
+            continue;
+        };
+        let class = vtable
+            .class
+            .and_then(|id| class_ref(types, id, caller_types));
+        let name = vtable
+            .symbol
+            .as_deref()
+            .filter(|_| vtable.symbol_va == vtable.va)
+            .and_then(|s| named(s, NameSource::Rtti));
+        let mut proofs = Vec::new();
+        if let crate::rtti::VTableHeader::Msvc(header) = &vtable.header {
+            proofs.push(ProofStep::RttiObject { va: header.col_va });
+        }
+        proofs.push(ProofStep::VtableSubobject {
+            vtable: vtable.id,
+            subobject_offset: vtable.subobject_offset,
+        });
+        sink.push(claim(
+            start,
+            end,
+            ItemExtent::Stated,
+            ItemKind::VTable { class },
+            name,
+            Tier::Proven,
+            proofs,
+        ))?;
+    }
+    let mut owned: BTreeSet<u64> = BTreeSet::new();
+    for class in &types.classes {
+        for object in &class.rtti_objects {
+            owned.insert(object.va);
+            let Some(start) = rva_in(image, object.va) else {
+                continue;
+            };
+            let kind = match object.kind {
+                RttiKind::TypeDescriptor => RttiObject::TypeDescriptor,
+                RttiKind::ClassHierarchyDescriptor => RttiObject::ClassHierarchyDescriptor,
+                RttiKind::BaseClassArray => RttiObject::BaseClassArray,
+                RttiKind::BaseClassDescriptor => RttiObject::BaseClassDescriptor,
+                RttiKind::CompleteObjectLocator => RttiObject::CompleteObjectLocator,
+                RttiKind::TypeName => RttiObject::TypeName,
+                RttiKind::VTableGroup => RttiObject::VTableGroup,
+                RttiKind::ConstructionVTable => RttiObject::ConstructionVTable,
+                RttiKind::Vtt => RttiObject::Vtt,
+            };
+            sink.push(claim(
+                start,
+                start.saturating_add(object.len),
+                ItemExtent::Stated,
+                ItemKind::Rtti(kind),
+                named(&object.symbol, NameSource::Rtti),
+                Tier::Proven,
+                vec![ProofStep::RttiObject { va: object.va }],
+            ))?;
+        }
+    }
+    for descriptor in &types.type_descriptors {
+        if owned.contains(&descriptor.va) {
+            continue;
+        }
+        let Some(start) = rva_in(image, descriptor.va) else {
+            continue;
+        };
+        // MSVC's `TypeDescriptor` is `pVFTable`, `spare`, then `name[]` with
+        // its NUL; an Itanium `type_info`'s length its descriptor does not say.
+        let (end, extent) = match descriptor.abi {
+            crate::rtti::Abi::Msvc => match u32::try_from(descriptor.raw_name.len())
+                .ok()
+                .and_then(|n| n.checked_add(1)?.checked_add(2 * width)?.checked_add(start))
+            {
+                Some(end) => (end, ItemExtent::Stated),
+                None => continue,
+            },
+            _ => (start.saturating_add(width), ItemExtent::AtLeast),
+        };
+        sink.push(claim(
+            start,
+            end,
+            extent,
+            ItemKind::Rtti(RttiObject::TypeDescriptor),
+            named(&descriptor.symbol, NameSource::Rtti),
+            Tier::Proven,
+            vec![ProofStep::RttiObject { va: descriptor.va }],
+        ))?;
+    }
+    for vtable in &types.rttiless {
+        let Some(start) = rva_in(image, vtable.va) else {
+            continue;
+        };
+        let slots = u32::try_from(vtable.slots.len()).unwrap_or(u32::MAX);
+        let Some(end) = slots
+            .checked_mul(width)
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end > start)
+        else {
+            continue;
+        };
+        // One class named: that class. None, or a table folding shares: no
+        // class, the proofs say which.
+        let class = match vtable.classes.as_slice() {
+            [one] => Some(ClassRef {
+                name: display_name(one).to_string(),
+                id: None,
+                key: None,
+            }),
+            _ => None,
+        };
+        let name = vtable
+            .symbols
+            .first()
+            .and_then(|s| named(s, NameSource::ExportTable));
+        sink.push(claim(
+            start,
+            end,
+            ItemExtent::Stated,
+            ItemKind::VTable { class },
+            name,
+            vtable.tier.clone(),
+            vtable.proof.clone(),
+        ))?;
+    }
+    Ok(())
+}
+
+/// A pointer table's claim, at the tier its shape earns.
+fn table_claim(
+    image: &PeImage,
+    table: &PtrTable,
+    types: Option<&TypeInfo>,
+    caller_types: bool,
+    width: u32,
+) -> Option<Claim> {
+    let start = rva_in(image, table.va)?;
+    let slots = u32::try_from(table.slots.len()).ok()?;
+    let scan = ProofStep::PointerTableScan { va: table.va };
+    let (kind, tier, proofs, entry) = match &table.shape {
+        TableShape::MsvcVTable { class, .. } | TableShape::ItaniumVTable { class, .. } => {
+            let class = class.and_then(|id| class_ref(types?, id, caller_types));
+            (
+                ItemKind::VTable { class },
+                Tier::Candidate,
+                vec![scan],
+                width,
+            )
+        }
+        TableShape::ComVTable { .. } => (
+            ItemKind::VTable { class: None },
+            Tier::Candidate,
+            vec![scan],
+            width,
+        ),
+        TableShape::RustVTable { .. } => (
+            ItemKind::PointerTable {
+                shape: PointerTableShape::RustVTable,
+                slots,
+            },
+            Tier::Candidate,
+            vec![scan],
+            width,
+        ),
+        TableShape::JumpTable { kind, sites, .. } => {
+            let entry = match kind {
+                JumpTableKind::RvaFromImageBase
+                | JumpTableKind::RelativeToTable
+                | JumpTableKind::Absolute32 => 4,
+                JumpTableKind::Absolute64 => 8,
+                JumpTableKind::ByteIndexed { entries, .. } => match entries {
+                    JumpEntryKind::Absolute64 => 8,
+                    _ => 4,
+                },
+            };
+            let proofs = sites
+                .iter()
+                .map(|site| ProofStep::JumpTableDispatch {
+                    table: table.va,
+                    site: site.index.dispatch_site,
+                })
+                .collect();
+            (
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::JumpTable,
+                    slots,
+                },
+                Tier::Proven,
+                proofs,
+                entry,
+            )
+        }
+        TableShape::FnSlice { origin, .. } => {
+            if origin.as_deref() == Some("tls-callbacks") {
+                // The TLS directory's own array: the function map's symbol
+                // (or the CRT table) states it.
+                return None;
+            }
+            (
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::FnSlice,
+                    slots,
+                },
+                Tier::Inferred,
+                vec![scan],
+                width,
+            )
+        }
+        TableShape::Vtt { .. } => (
+            ItemKind::PointerTable {
+                shape: PointerTableShape::Vtt,
+                slots,
+            },
+            Tier::Inferred,
+            vec![scan],
+            width,
+        ),
+        TableShape::Unknown { .. } => (
+            ItemKind::PointerTable {
+                shape: PointerTableShape::Unknown,
+                slots,
+            },
+            Tier::Candidate,
+            vec![scan],
+            width,
+        ),
+    };
+    let end = slots
+        .checked_mul(entry)
+        .and_then(|len| start.checked_add(len))
+        .filter(|&end| end > start)?;
+    Some(claim(
+        start,
+        end,
+        ItemExtent::Stated,
+        kind,
+        None,
+        tier,
+        proofs,
+    ))
+}
+
+/// The globals the headers name: the security cookie, the CFG check slot,
+/// the TLS index.
+fn header_globals(
+    sink: &mut Sink<'_, '_>,
+    image: &PeImage,
+    width: u32,
+    refused: &mut dyn FnMut(&'static str, String),
+) -> Result<(), Cancelled> {
+    let global = |sink: &mut Sink<'_, '_>,
+                  va: u64,
+                  size: u32,
+                  which: HeaderGlobal,
+                  directory: usize,
+                  field: &str|
+     -> Result<(), Cancelled> {
+        if va == 0 {
+            return Ok(());
+        }
+        let Some(start) = rva_in(image, va) else {
+            return Ok(());
+        };
+        sink.push(claim(
+            start,
+            start.saturating_add(size),
+            ItemExtent::Stated,
+            ItemKind::Global {
+                ty: super::GlobalType::Header(which),
+            },
+            None,
+            Tier::Proven,
+            vec![header(directory, field)],
+        ))
+    };
+    match read_pe_load_config(image) {
+        Ok(Some(config)) => {
+            if let Some(va) = config.security_cookie_va {
+                global(
+                    sink,
+                    va,
+                    width,
+                    HeaderGlobal::SecurityCookie,
+                    pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+                    "SecurityCookie",
+                )?;
+            }
+            if let Some(va) = config.guard_cf_check_function_pointer_va {
+                global(
+                    sink,
+                    va,
+                    width,
+                    HeaderGlobal::GuardCheckIcall,
+                    pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG,
+                    "GuardCFCheckFunctionPointer",
+                )?;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => refused("the load config", format!("{error:#}")),
+    }
+    match image.tls_directory() {
+        Ok(Some(tls)) => global(
+            sink,
+            tls.index_address,
+            4,
+            HeaderGlobal::TlsIndex,
+            pe::IMAGE_DIRECTORY_ENTRY_TLS,
+            "AddressOfIndex",
+        )?,
+        Ok(None) => {}
+        Err(error) => refused("the TLS directory", format!("{error:#}")),
+    }
+    Ok(())
+}
+
+/// The POGO groups that lie inside one section each and overlap no other;
+/// a `PE0246` for each one that does not.
+fn valid_groups(
+    image: &PeImage,
+    mut groups: Vec<(u32, u32, String)>,
+    diagnostics: &mut Diagnostics,
+) -> Vec<(u32, u32, String)> {
+    groups.sort();
+    let sections = image.sections();
+    let mut invalid: BTreeMap<usize, String> = BTreeMap::new();
+    // The group reaching furthest so far: a later group starting before its
+    // end overlaps it.
+    let mut furthest: Option<(usize, u64)> = None;
+    for (i, (rva, size, name)) in groups.iter().enumerate() {
+        let end = u64::from(*rva) + u64::from(*size);
+        let inside = sections
+            .iter()
+            .any(|s| *rva >= s.rva && end <= u64::from(s.end_rva()));
+        if !inside {
+            invalid.insert(
+                i,
+                format!(
+                    "the POGO group `{name}` at RVA {rva:#x}, {size:#x} bytes, does not lie inside one section"
+                ),
+            );
+        }
+        if let Some((j, reach)) = furthest
+            && u64::from(*rva) < reach
+            && *size != 0
+        {
+            let (other_rva, other_size, other) = &groups[j];
+            let why = format!(
+                "the POGO group `{name}` at RVA {rva:#x}, {size:#x} bytes, overlaps `{other}` at RVA {other_rva:#x}, {other_size:#x} bytes"
+            );
+            invalid.entry(j).or_insert_with(|| why.clone());
+            invalid.entry(i).or_insert(why);
+        }
+        if furthest.is_none_or(|(_, reach)| end > reach) {
+            furthest = Some((i, end));
+        }
+    }
+    for why in invalid.values() {
+        diagnostics.push(Refusal::degraded(
+            "POGO",
+            format!("{why}: the group is ignored"),
+            POGO_RANGE_INVALID,
+        ));
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !invalid.contains_key(i))
+        .map(|(_, g)| g)
+        .collect()
+}
+
+/// The `__xl` table: the TLS directory's callback array starts one word
+/// past the `.CRT$XLA` group, which is one word long, and ends at the null
+/// word the `.CRT$XLZ` group holds. The linker's record and the loader's
+/// directory agree, so the bounds are proven. Anything else is why the
+/// table was not found; a disagreement is not this task's to judge (K3c
+/// ties the rest and names one, `PE0256`).
+fn tls_table(
+    image: &PeImage,
+    groups: &[(u32, u32, String)],
+    width: u32,
+) -> Result<CrtTable, String> {
+    let tls = match image.tls_directory() {
+        Ok(Some(tls)) => tls,
+        Ok(None) => return Err("the image has no TLS directory".to_string()),
+        Err(error) => return Err(format!("the TLS directory was refused: {error:#}")),
+    };
+    if tls.callbacks_address == 0 {
+        return Err("the TLS directory names no callback array".to_string());
+    }
+    let array = rva_in(image, tls.callbacks_address)
+        .ok_or("the TLS callback array lies outside the image")?;
+    let group = |name: &str| groups.iter().find(|(_, _, n)| n == name);
+    let (Some((a, a_size, _)), Some((z, z_size, _))) = (group(".CRT$XLA"), group(".CRT$XLZ"))
+    else {
+        return Err(
+            "no valid POGO group `.CRT$XLA` and `.CRT$XLZ`: the brackets are not recorded"
+                .to_string(),
+        );
+    };
+    let terminator = u32::try_from(tls.callbacks.len())
+        .ok()
+        .and_then(|n| n.checked_mul(width))
+        .and_then(|len| array.checked_add(len));
+    if *a_size != width
+        || a.checked_add(width) != Some(array)
+        || Some(*z) != terminator
+        || *z_size != width
+    {
+        return Err(format!(
+            "the POGO brackets `.CRT$XLA` at {a:#x} ({a_size:#x} bytes) and `.CRT$XLZ` at {z:#x} ({z_size:#x} bytes) do not bracket the TLS directory's array at {array:#x} of {} callbacks",
+            tls.callbacks.len()
+        ));
+    }
+    let entries = tls
+        .callbacks
+        .iter()
+        .zip(0u32..)
+        .map(|(&target, i)| super::CrtEntry {
+            slot: array + i * width,
+            target: rva_in(image, target),
+            constructs: Vec::new(),
+            registers: Vec::new(),
+        })
+        .collect();
+    Ok(CrtTable {
+        kind: CrtTableKind::TlsCallbacks,
+        start: *a,
+        end: *z,
+        entries,
+        tier: Tier::Proven,
+        proofs: vec![
+            ProofStep::PogoGroup {
+                name: ".CRT$XLA".to_string(),
+                rva: *a,
+                size: *a_size,
+            },
+            ProofStep::PogoGroup {
+                name: ".CRT$XLZ".to_string(),
+                rva: *z,
+                size: *z_size,
+            },
+            header(pe::IMAGE_DIRECTORY_ENTRY_TLS, "AddressOfCallBacks"),
+        ],
+    })
+}
+
+/// What a relocated word's value points at.
+fn pointer_target(
+    image: &PeImage,
+    functions: &FunctionMap,
+    import_slots: &BTreeSet<u32>,
+    value: u64,
+) -> PointerTarget {
+    let Some(rva) = rva_in(image, value) else {
+        return PointerTarget::Outside(value);
+    };
+    if import_slots.contains(&rva) {
+        PointerTarget::ImportSlot(rva)
+    } else if functions.function_starting_at(rva).is_some() {
+        PointerTarget::FunctionEntry(rva)
+    } else if image.is_code_rva(rva) {
+        PointerTarget::Code(rva)
+    } else {
+        PointerTarget::Data(rva)
+    }
+}
+
+/// The sections of an image as the gap fill reads them.
+pub(super) struct Layout {
+    /// `(start, file_end, end, executable)` per section, by start.
+    pub(super) sections: Vec<(u32, u32, u32, bool)>,
+    /// The value of an item whose bytes the file (or the memory) holds.
+    pub(super) origin: ValueOrigin,
+}
+
+impl Layout {
+    pub(super) fn of(image: &PeImage, origin: ValueOrigin) -> Layout {
+        let mut sections: Vec<(u32, u32, u32, bool)> = image
+            .sections()
+            .iter()
+            .filter(|s| s.mapped_size != 0)
+            .map(|s| {
+                let declared = if s.virtual_size == 0 {
+                    s.raw_size
+                } else {
+                    s.virtual_size
+                };
+                let file = s.raw_size.min(declared).min(s.mapped_size);
+                let executable = s.characteristics & pe::IMAGE_SCN_MEM_EXECUTE.0 != 0
+                    || s.characteristics & pe::IMAGE_SCN_CNT_CODE.0 != 0;
+                (s.rva, s.rva + file, s.end_rva(), executable)
+            })
+            .collect();
+        sections.sort_unstable();
+        Layout { sections, origin }
+    }
+
+    /// The value of the bytes at `rva`.
+    pub(super) fn value_at(&self, rva: u32) -> ValueOrigin {
+        if self.origin != ValueOrigin::File {
+            return self.origin;
+        }
+        let after = self.sections.partition_point(|s| s.0 <= rva);
+        match after.checked_sub(1).and_then(|i| self.sections.get(i)) {
+            Some(&(_, file_end, end, _)) if rva >= file_end && rva < end => ValueOrigin::ZeroFill,
+            _ => ValueOrigin::File,
+        }
+    }
+}
