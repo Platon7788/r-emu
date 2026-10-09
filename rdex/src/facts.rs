@@ -198,6 +198,59 @@
 //!   [`ProvenPeb`], [`TebRefusal`] and [`ProcessEnvironmentBlocks`] are
 //!   `#[non_exhaustive]`; [`TebWidth`] stays exhaustive, because Windows has
 //!   exactly two x86 worlds.
+//! * **Since version 19 (task K2):** the object census of a dump.
+//!   [`census_of_dump`] is the door: a [`crate::MinidumpLoader`] and its
+//!   heap walk in, under [`CensusOptions`] (a cancel probe), a [`Census`]
+//!   out — [`ReportedObject`]s with state, tier, location and proofs, and
+//!   the refusals `PE0190`..`PE0197`. [`census`] is the same rule over
+//!   inputs a caller gathered ([`CensusInput`]: captured ranges, the heap
+//!   walk, the [`Prepared`] catalog, each thread's [`ThreadRoots`] per
+//!   world, and the memory code is read from). [`prepare`] builds the
+//!   catalog from each module's [`ImageTypes`] ([`TypeInfo`] and its
+//!   [`FunctionSpan`]s, [`function_spans`] of a [`FunctionMap`]);
+//!   [`heads_of`] is its heads from one [`TypeInfo`]; [`VftableHead`],
+//!   [`VptrStore`] and [`ImageSpan`] are its parts; [`write_facts`] is the
+//!   `census` / `cobject` / `vword` / `crefusal` lines.
+//!   [`MAX_CANDIDATE_WORDS`] is the ceiling. A [`ReportedObject`]'s words are
+//!   typed: [`ObjectState`], [`ObjectTier`], [`ObjectLocation`],
+//!   [`ClassExactness`] and [`ObjectProof`], with [`CensusStatus`] on the
+//!   [`Census`]; each has a `name()`, and [`write_facts`] is their string
+//!   projection, so the corpus format is unchanged (stage GREEN part 2).
+//!   [`ObjectTier`] is the method's three tiers and not
+//!   [`Tier`](crate::evidence::Tier): that one carries an
+//!   [`ObservedEvidence`](crate::evidence::ObservedEvidence) inside `Observed`
+//!   and has an `Inferred` tier the census never uses, while a census
+//!   object's `observed` names no witness. [`ThreadRoots`]`::no_context` holds
+//!   the [`Wow64ContextRefusal`] itself. Every struct and every enum is
+//!   `#[non_exhaustive]`. No program-owned object table is read.
+//!   Also in version 19 (task WOW64-CTX, folded in before it is published):
+//!   a thread's register file at a width, what
+//!   [`MinidumpLoader::thread_context_of_width`](crate::MinidumpLoader::thread_context_of_width)
+//!   answers — [`ContextOfWidth`] (the [`ThreadContext`] and its
+//!   [`ContextSource`]: the dump's own record, the WOW64 CPU area named by a
+//!   proven TEB64's `TlsSlots[1]`, or a compatibility-mode frame's low
+//!   halves) or a [`Wow64ContextRefusal`] whose `code()` is one of
+//!   `PE0200`..`PE0212`. All three are `#[non_exhaustive]`. The census asks
+//!   it for each world's stack pointer, and a world it refuses carries the
+//!   refusal itself as [`ThreadRoots`]`::no_context`, whose sentence leads the
+//!   `PE0191` message.
+//!   Also in version 19 (task MODSRC, folded in before it is published): the
+//!   authoritative module set of a dump, what
+//!   [`MinidumpLoader::module_set`](crate::MinidumpLoader::module_set) and
+//!   `module_set_with` answer — a [`ModuleSet`] of [`SetModule`]s, each with
+//!   its [`ModuleProvenance`] (the module list, `PEB.Ldr`, a `MEM_IMAGE`
+//!   allocation, the header sweep, or a header inside another image's claim,
+//!   with its [`HeaderLayout`]), its [`ModuleExtent`] (and [`TypedRun`]), its
+//!   [`ModuleName`] and where it came from ([`ModuleNameSource`]), and how
+//!   much of it the dump holds ([`ModuleCapture`]), plus the set's diagnostics
+//!   `PE0220`..`PE0235`; the two limits on the names it reads,
+//!   [`MAX_MODULE_SET_NAME`] and [`MAX_MODULE_SET_NAMES_PER_BASE`]. Every
+//!   struct and enum is `#[non_exhaustive]`. `hidden_modules` and its two
+//!   lenient doors keep their signatures and share the set's judgement of a
+//!   header: the strict door now also refuses on `PE0226`, `PE0230`, `PE0231`
+//!   and `PE0234`, and the lenient doors return `PE0225`, `PE0226`, `PE0230`,
+//!   `PE0232` and `PE0234` among their diagnostics. [`census_of_dump`] takes
+//!   its modules from the set, with the set's diagnostics among its refusals.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -251,8 +304,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 18);`.
-pub const FACTS_VERSION: u32 = 18;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 19);`.
+pub const FACTS_VERSION: u32 = 19;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -410,4 +463,23 @@ pub use crate::dump_heap::{
 pub use crate::teb_worlds::{
     ProcessEnvironmentBlocks, ProvenPeb, ProvenTeb, TebProof, TebRefusal, TebWidth,
     WOW64_TEB_DISTANCE,
+};
+
+// ── Live C++ objects in a dump (task K2). No program-owned object table. ───
+pub use crate::objects::{
+    Census, CensusInput, CensusOptions, CensusStatus, ClassExactness, FunctionSpan, ImageSpan,
+    ImageTypes, Lifecycle, LifecycleBasis, LifecycleReason, LifecycleState, MAX_CANDIDATE_WORDS,
+    ObjectLocation, ObjectProof, ObjectState, ObjectTier, Prepared, ReportedObject, ThreadRoots,
+    TypesReason, VftableHead, VptrStore, census, census_of_dump, function_spans, heads_of, prepare,
+    write_facts,
+};
+
+// ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
+pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};
+
+// ── The authoritative module set of a dump, each image with its evidence (MODSRC) ─
+pub use crate::limits::{MAX_MODULE_SET_NAME, MAX_MODULE_SET_NAMES_PER_BASE};
+pub use crate::minidump_modules::{
+    HeaderLayout, HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource,
+    ModuleProvenance, ModuleSet, SetModule, TypedRun,
 };

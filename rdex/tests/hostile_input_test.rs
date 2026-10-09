@@ -274,6 +274,35 @@ fn a_memory_info_list_past_the_ceiling_is_refused_by_name() {
     );
 }
 
+/// The module set holds a memory-info list to the same ceiling as the hidden
+/// door: exactly [`MAX_MEMORY_INFO_ROWS`] rows are walked, one more is not,
+/// and the `PE0222` says why by the ceiling's name.
+#[test]
+fn the_module_set_walks_a_memory_info_list_up_to_the_ceiling_and_no_further() {
+    let past_the_ceiling = |set: &rdex::ModuleSet| {
+        set.diagnostics
+            .by_code("PE0222")
+            .iter()
+            .any(|entry| entry.message.contains("MAX_MEMORY_INFO_ROWS"))
+    };
+    for (count, refused) in [
+        (MAX_MEMORY_INFO_ROWS, false),
+        (MAX_MEMORY_INFO_ROWS + 1, true),
+    ] {
+        let rows: Vec<InfoRow> = (0..count as u64)
+            .map(|index| free_row(0x1_0000 + index * 0x1000))
+            .collect();
+        let file = DumpFile::write(&format!("set-rows-{count}"), &build_dump(&[], &rows));
+        let set = file.load().module_set().expect("the set is not refused");
+        assert_eq!(
+            past_the_ceiling(&set),
+            refused,
+            "{count} rows: {}",
+            set.diagnostics
+        );
+    }
+}
+
 /// More uncovered `MEM_IMAGE` allocations than [`MAX_HIDDEN_MODULES`] —
 /// each row its own allocation, no module list to cover any — is refused
 /// by name on both doors rather than returned as a list the ceiling was
@@ -315,6 +344,154 @@ fn more_hidden_images_than_the_ceiling_are_refused_by_name() {
     );
 }
 
+// ===========================================================================
+// The object census reads the module set (the integration of task MODSRC)
+// ===========================================================================
+
+/// The census over a fixture dump, with no heaps.
+fn census_of(loader: &MinidumpLoader<'_>) -> rdex::objects::Census {
+    let heaps = rdex::dump_heap::DumpHeaps::from_parts(Vec::new(), Vec::new());
+    rdex::objects::census_of_dump(loader, &heaps, &rdex::objects::CensusOptions::new())
+        .expect("no probe, so no cancel")
+}
+
+/// The first page of a mapped x64 image at `base`: `SizeOfImage` `0x3000`,
+/// `SizeOfHeaders` `0x400` and the first section at `0x1000`, so the gap
+/// between them is zero (the mapped layout); a `.text` at `0x1000` and a
+/// writable `.data` at `0x2000`, neither of which the dump captures. No export
+/// and no debug directory, so no source names it.
+fn mapped_image_header(base: u64) -> Vec<u8> {
+    let mut page = vec![0u8; 0x1000];
+    page[..2].copy_from_slice(b"MZ");
+    page[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe = 0x80;
+    page[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    let coff = pe + 4;
+    page[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes());
+    page[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+    page[coff + 16..coff + 18].copy_from_slice(&0xf0u16.to_le_bytes());
+    page[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes());
+    let opt = coff + 20;
+    page[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    page[opt + 24..opt + 32].copy_from_slice(&base.to_le_bytes());
+    page[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    page[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    page[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+    page[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+    page[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let sections = opt + 0xf0;
+    for (index, (name, va, characteristics)) in [
+        (b".text\0\0\0", 0x1000u32, 0x6000_0020u32),
+        (b".data\0\0\0", 0x2000, 0xc000_0040),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = sections + index * 40;
+        page[at..at + 8].copy_from_slice(name);
+        page[at + 8..at + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        page[at + 12..at + 16].copy_from_slice(&va.to_le_bytes());
+        page[at + 16..at + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        page[at + 20..at + 24].copy_from_slice(&(0x400 + index as u32 * 0x200).to_le_bytes());
+        page[at + 36..at + 40].copy_from_slice(&characteristics.to_le_bytes());
+    }
+    page
+}
+
+/// An image the dump's module list does not hold — a `MEM_IMAGE` allocation
+/// with a mapped header, the manual-map shape — is a module of the census: it
+/// is ranked, analysed and said about. Before the census read the module set it
+/// iterated `list_modules`, which is empty here, so the image was never
+/// analysed, its code was no frame boundary, and nothing said so. Its `.data`
+/// is neither in the dump nor in any file, so its analysis ends in a `PE0190`
+/// whose subject is the image's label — its base, because no source names it —
+/// and the set's own `PE0220` saying it is unnamed is among the census's
+/// refusals.
+#[test]
+fn an_image_only_the_module_set_shows_is_analysed_by_the_census() {
+    let base = 0x7ff6_0000_0000u64;
+    let file = DumpFile::write(
+        "census-set-only-image",
+        &build_dump(
+            &[(base, mapped_image_header(base))],
+            &[image_row(base, 0x3000)],
+        ),
+    );
+    let loader = file.load();
+    assert!(loader.list_modules().is_empty(), "the stream holds nothing");
+    let set = loader.module_set().expect("the set is built");
+    assert_eq!(
+        set.modules
+            .iter()
+            .map(|m| (m.base, m.size))
+            .collect::<Vec<_>>(),
+        [(base, 0x3000)],
+        "{set:?}"
+    );
+
+    let census = census_of(&loader);
+    let label = format!("{base:#x}");
+    let codes: Vec<(&str, &str)> = census
+        .refusals
+        .iter()
+        .map(|r| (r.code, r.subject.as_str()))
+        .collect();
+    assert!(
+        census
+            .refusals
+            .iter()
+            .any(|r| r.code == "PE0190" && r.subject == label),
+        "the image is analysed under its label: {codes:?}"
+    );
+    assert!(
+        census
+            .refusals
+            .iter()
+            .any(|r| r.code == "PE0220" && r.message.contains(&label[2..])),
+        "the set's PE0220 is among the census's refusals: {codes:?}"
+    );
+    assert!(
+        !census.refusals.iter().any(|r| r.subject == "module set"),
+        "the set was built, so no fallback is named: {codes:?}"
+    );
+}
+
+/// A dump built to exhaust the module set's reader — one `MEM_IMAGE`
+/// allocation past [`MAX_HIDDEN_MODULES`] — gets no set, and the census falls
+/// back to the module list by name: a `PE0194` with subject `module set`
+/// carrying the ceiling, and `modules_cut` among the reasons its types are not
+/// proven whole. It never falls back in silence.
+#[test]
+fn the_census_names_its_fallback_when_the_module_set_is_refused() {
+    let rows: Vec<InfoRow> = (0..MAX_HIDDEN_MODULES as u64 + 1)
+        .map(|index| image_row(0x1_0000 + index * 0x2000, 0x1000))
+        .collect();
+    let file = DumpFile::write("census-set-refused", &build_dump(&[], &rows));
+    let loader = file.load();
+    assert!(loader.module_set().is_err(), "the set is refused");
+
+    let census = census_of(&loader);
+    let fallback: Vec<_> = census
+        .refusals
+        .iter()
+        .filter(|r| r.subject == "module set")
+        .collect();
+    assert_eq!(fallback.len(), 1, "{:?}", census.refusals);
+    assert_eq!(fallback[0].code, "PE0194");
+    assert!(
+        fallback[0].message.contains("MAX_HIDDEN_MODULES")
+            && fallback[0].message.contains("module list alone"),
+        "{}",
+        fallback[0].message
+    );
+    assert!(
+        census
+            .types_open
+            .contains(&rdex::objects::TypesReason::ModulesCut),
+        "{:?}",
+        census.types_open
+    );
+}
 // ===========================================================================
 // G6-1, G6-2, G6-3: the demanglers, at each entry point's ceiling
 // ===========================================================================

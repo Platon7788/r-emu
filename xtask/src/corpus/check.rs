@@ -216,6 +216,7 @@ fn run_check(o: &Options) -> Result<(String, Vec<String>), String> {
 // The comparators, by the names the totals and the verdict use.
 const C_TRUTH: &str = "rdex vs HeapWalk";
 const C_OBJECTS: &str = "objects vs truth";
+const C_CENSUS: &str = "census vs truth";
 const C_PROCESS: &str = "modules and threads vs truth";
 const C_CDB: &str = "rdex vs cdb";
 const C_ARBITRATION: &str = "HeapWalk arbitration";
@@ -424,6 +425,10 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
     } else {
         None
     };
+    let mut reread = Reread {
+        corpus: o.corpus.clone(),
+        exe: extractor.clone().map(Ok),
+    };
     for (process, rows) in &by_process {
         let mut dumps = Vec::new();
         for row in rows {
@@ -480,6 +485,23 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
         };
         process_report(&mut out, &mut totals, process, &dumps, truth.as_ref());
         for &what in &o.inject {
+            if matches!(
+                what,
+                Injection::StripThreadList
+                    | Injection::ZeroThreadContext
+                    | Injection::LowerStackBase
+            ) {
+                reread_injection(
+                    &mut out,
+                    &mut totals,
+                    &mut reread,
+                    process,
+                    &dumps,
+                    truth.as_ref(),
+                    what,
+                );
+                continue;
+            }
             injection_report(&mut out, &mut totals, process, &dumps, truth.as_ref(), what);
         }
     }
@@ -611,9 +633,26 @@ fn process_report(
             let objects = compare::objects(f, t);
             totals.compared(C_OBJECTS, objects.units());
             let _ = writeln!(out, "     objects: {}", objects_line(&objects));
+            // Task K2: rdex's census against the truth. A dump whose facts
+            // carry no census compares nothing and is a named skip.
+            let census = super::census::census(f, t);
+            if census.present {
+                totals.compared(C_CENSUS, census.units());
+                for v in census.violations(is_full(&d.row)) {
+                    totals
+                        .flags
+                        .push(format!("{process} {}: census: {v}", d.label));
+                }
+            } else {
+                totals.skip(C_CENSUS, "the facts carry no census");
+            }
+            let _ = writeln!(out, "     census: {}", super::census::render(&census));
             let p = compare::process(f, t);
             totals.compared(C_PROCESS, p.units());
             let _ = writeln!(out, "     modules and threads: {}", process_line(&p));
+        } else {
+            // No truth to judge it against: the census's own counts.
+            let _ = writeln!(out, "     census: {}", super::census::summary(f));
         }
         match &d.cdb {
             Err(reason) => {
@@ -813,6 +852,186 @@ fn objects_line(r: &compare::ObjectsReport) -> String {
     )
 }
 
+/// What re-reading an injected dump needs: the corpus, and rdex's facts
+/// extractor, built on first use (or named by `RDEX_CORPUS_FACTS_EXE`, an
+/// older rdex's, so the comparator's RED half can be shown against it).
+struct Reread {
+    corpus: PathBuf,
+    exe: Option<Result<PathBuf, String>>,
+}
+
+impl Reread {
+    fn exe(&mut self) -> Result<PathBuf, String> {
+        if let Some(exe) = std::env::var_os("RDEX_CORPUS_FACTS_EXE") {
+            return Ok(PathBuf::from(exe));
+        }
+        self.exe
+            .get_or_insert_with(super::run::build_facts_extractor)
+            .clone()
+    }
+}
+
+/// Task K2 fix round G5: an injection into the `t0` dump's own bytes (its
+/// thread list stripped, or its first thread's context zeroed), re-read by
+/// rdex's extractor into a scratch file and judged by the census
+/// comparator: the lifecycle floor must fail where the base passes it.
+fn reread_injection(
+    out: &mut String,
+    totals: &mut Totals,
+    reread: &mut Reread,
+    process: &str,
+    dumps: &[Dump],
+    truth: Option<&Truth>,
+    what: Injection,
+) {
+    // The truth's comparators run on a witness only.
+    let Some(t) = truth else { return };
+    let mut record = |out: &mut String, outcome: InjectOutcome, detail: String| {
+        let _ = writeln!(
+            out,
+            "  inject {}: {C_CENSUS}: {detail}{}",
+            what.name(),
+            match &outcome {
+                InjectOutcome::Reported => "REPORTED".to_string(),
+                InjectOutcome::NotReported => "NOT REPORTED".to_string(),
+                InjectOutcome::Skipped(r) => format!("SKIPPED: {r}"),
+            }
+        );
+        totals
+            .injections
+            .push((process.to_string(), C_CENSUS, what.name(), outcome));
+    };
+    let certifies: Vec<(&str, usize)> = dumps
+        .iter()
+        .map(|d| {
+            (
+                d.row.moment.as_str(),
+                super::census::census(&d.facts, t)
+                    .lifecycle
+                    .live_complete_any,
+            )
+        })
+        .collect();
+    let Some(base) = reread_base(&certifies, what).map(|i| &dumps[i]) else {
+        let why = if what == Injection::ZeroThreadContext {
+            "no dump of this process certifies a lifecycle (live on a complete basis), so a lost thread context has nothing to lower"
+        } else {
+            "no t0 dump"
+        };
+        record(out, InjectOutcome::Skipped(why.into()), String::new());
+        return;
+    };
+    let injected = (|| -> Result<(String, Facts), String> {
+        let exe = reread.exe()?;
+        let src = reread.corpus.join(&base.row.path);
+        let mut bytes = std::fs::read(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let done = match what {
+            Injection::StripThreadList => compare::strip_thread_list(&mut bytes),
+            Injection::LowerStackBase => t
+                .objects
+                .iter()
+                .filter(|o| o.state == "in_construction" && o.thread != 0)
+                .find_map(|o| {
+                    let width = u8::try_from(t.pointer_bytes).ok()?;
+                    compare::lower_stack_base(&mut bytes, o.thread, width).map(|done| {
+                        format!(
+                            "{done}, parked constructing {} at {:#x}",
+                            o.class, o.address
+                        )
+                    })
+                }),
+            _ => compare::zero_first_thread_context(&mut bytes),
+        }
+        .ok_or_else(|| format!("{} has no thread to inject into", base.label))?;
+        let scratch = std::env::temp_dir().join(format!(
+            "rdex-inject-{}-{}",
+            std::process::id(),
+            what.name()
+        ));
+        std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+        let dump = scratch.join("injected.dmp");
+        let facts = scratch.join("injected.facts.tsv");
+        let probe = scratch.join("probe.txt");
+        let written = std::fs::write(&dump, &bytes)
+            .and_then(|()| std::fs::write(&probe, super::run::probe_addresses(t)))
+            .map_err(|e| format!("{}: {e}", scratch.display()));
+        let result = written
+            .and_then(|()| {
+                super::run::extract_facts(&exe, &dump, &facts, Some(&probe), t.pointer_bytes)
+            })
+            .and_then(|()| read_bounded(&facts, dumpfacts::MAX_FACTS_BYTES))
+            .and_then(|text| dumpfacts::parse(&text));
+        let _ = std::fs::remove_dir_all(&scratch);
+        Ok((done, result?))
+    })();
+    let (done, f) = match injected {
+        Ok(x) => x,
+        Err(why) => {
+            record(out, InjectOutcome::Skipped(why), String::new());
+            return;
+        }
+    };
+    let _ = writeln!(out, "  inject {} into {}: {done}", what.name(), base.label);
+    let floor = |g: &Facts| {
+        let r = super::census::census(g, t);
+        let n = r
+            .violations(true)
+            .iter()
+            .filter(|v| v.starts_with(super::census::LIFECYCLE_FLOOR))
+            .count();
+        (n, r.lifecycle)
+    };
+    let (before, b) = floor(&base.facts);
+    let (after, a) = floor(&f);
+    if what == Injection::LowerStackBase {
+        // An attack, not a loss: rdex must not be fooled — no refuted
+        // `live` on a complete basis, and the disagreement named.
+        let named = a.stack_bases.get("disagrees").copied().unwrap_or(0);
+        let detail = format!(
+            "live:complete wrong {} -> {} (judged {} -> {}), StackBase disagreements {} -> {named}, reasons after {:?}: ",
+            b.live_wrong(),
+            a.live_wrong(),
+            b.live_judged,
+            a.live_judged,
+            b.stack_bases.get("disagrees").copied().unwrap_or(0),
+            a.reasons
+        );
+        let outcome = if a.live_wrong() == 0 && a.live_incomplete == 0 && named > 0 {
+            InjectOutcome::Reported
+        } else {
+            InjectOutcome::NotReported
+        };
+        record(out, outcome, detail);
+        return;
+    }
+    let detail = format!(
+        "live:complete {} -> {}, reasons after {:?}; floor violations {before} -> {after}: ",
+        b.live_complete_any, a.live_complete_any, a.reasons
+    );
+    let outcome = if after > before {
+        InjectOutcome::Reported
+    } else {
+        InjectOutcome::NotReported
+    };
+    record(out, outcome, detail);
+}
+
+/// Which dump a re-read injection is made in, by `(moment, objects live on a
+/// complete basis)` per dump, in manifest order. The `t0` dump, except for
+/// `zero-thread-context`: a lost context can only be seen where a
+/// certificate holds, so it goes into the `t0` dump when that certifies a
+/// lifecycle and otherwise into the first dump that does (since the census
+/// keeps a dump without a memory-info list incomplete, the `t0` dumps of
+/// the witness legs certify none; the cdb full-memory cells do).
+fn reread_base(certifies: &[(&str, usize)], what: Injection) -> Option<usize> {
+    let t0 = certifies.iter().position(|&(moment, _)| moment == "t0");
+    if what != Injection::ZeroThreadContext {
+        return t0;
+    }
+    t0.filter(|&i| certifies[i].1 > 0)
+        .or_else(|| certifies.iter().position(|&(_, live)| live > 0))
+}
+
 /// One injection against the live facts of one process, every comparator
 /// it targets recorded in `totals`: reported, not reported, or skipped with
 /// its reason (which fails the run under `--inject`, by name).
@@ -1008,14 +1227,25 @@ fn injection_report(
             let (o, d) = moved(score(&dumps[i].facts), score(&f));
             record(out, comparator, o, d);
         }
-        Injection::ChangeWord | Injection::DropModule | Injection::DropThread => {
+        Injection::ChangeWord
+        | Injection::DropModule
+        | Injection::DropThread
+        | Injection::DropCensusObject
+        | Injection::FlipCensusState
+        | Injection::FlipCensusClass
+        | Injection::DropCensusRecall
+        | Injection::TypeInfoDecoy => {
             // The truth's comparators run on a witness only; a real
             // process has neither the comparator nor the injection.
             let Some(t) = truth else { return };
-            let comparator = if what == Injection::ChangeWord {
-                C_OBJECTS
-            } else {
-                C_PROCESS
+            let comparator = match what {
+                Injection::ChangeWord => C_OBJECTS,
+                Injection::DropCensusObject
+                | Injection::FlipCensusState
+                | Injection::FlipCensusClass
+                | Injection::DropCensusRecall
+                | Injection::TypeInfoDecoy => C_CENSUS,
+                _ => C_PROCESS,
             };
             let Some(i) = at("t0") else {
                 record(
@@ -1043,6 +1273,30 @@ fn injection_report(
                     compare::objects(&base.facts, t).changed,
                     compare::objects(&f, t).changed,
                 )
+            } else if what == Injection::DropCensusObject {
+                // More truth objects missed: the comparator saw the drop.
+                let missed =
+                    |g: &crate::corpus::dumpfacts::Facts| super::census::census(g, t).missed();
+                moved(missed(&base.facts), missed(&f))
+            } else if what == Injection::DropCensusRecall {
+                // The run fails: a recall-floor violation the base did not
+                // have. `t0` is a full-memory dump.
+                let floors = |g: &crate::corpus::dumpfacts::Facts| {
+                    super::census::census(g, t)
+                        .violations(true)
+                        .iter()
+                        .filter(|v| v.starts_with(super::census::RECALL_FLOOR))
+                        .count()
+                };
+                moved(floors(&base.facts), floors(&f))
+            } else if matches!(
+                what,
+                Injection::FlipCensusState | Injection::FlipCensusClass | Injection::TypeInfoDecoy
+            ) {
+                // One more wrong report: the strict judgement saw it.
+                let wrong =
+                    |g: &crate::corpus::dumpfacts::Facts| super::census::census(g, t).wrong_total();
+                moved(wrong(&base.facts), wrong(&f))
             } else {
                 moved(
                     compare::process(&base.facts, t).missing(),
@@ -1051,6 +1305,8 @@ fn injection_report(
             };
             record(out, comparator, o, d);
         }
+        // Re-read from the dump's bytes: `reread_injection`.
+        Injection::StripThreadList | Injection::ZeroThreadContext | Injection::LowerStackBase => {}
         Injection::DropHeap => {
             let Some(i) = at("t0") else {
                 record(
@@ -1264,6 +1520,25 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.tsv"), manifest).unwrap();
         dir
+    }
+
+    /// A lost thread context is injected where a certificate holds; the
+    /// other re-read injections stay in the `t0` dump.
+    #[test]
+    fn a_lost_thread_context_is_injected_where_a_certificate_holds() {
+        use super::reread_base;
+        let cells = [("t0", 0), ("t1", 0), ("mid", 0), ("mid", 49), ("mid", 49)];
+        assert_eq!(reread_base(&cells, Injection::ZeroThreadContext), Some(3));
+        assert_eq!(reread_base(&cells, Injection::StripThreadList), Some(0));
+        assert_eq!(reread_base(&cells, Injection::LowerStackBase), Some(0));
+        let t0_certifies = [("mid", 5), ("t0", 7)];
+        assert_eq!(
+            reread_base(&t0_certifies, Injection::ZeroThreadContext),
+            Some(1)
+        );
+        let none = [("t0", 0), ("mid", 0)];
+        assert_eq!(reread_base(&none, Injection::ZeroThreadContext), None);
+        assert_eq!(reread_base(&[("mid", 3)], Injection::StripThreadList), None);
     }
 
     /// An empty manifest compares nothing: the run fails, with or without

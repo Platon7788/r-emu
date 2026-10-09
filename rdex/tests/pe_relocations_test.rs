@@ -357,7 +357,7 @@ fn parse_mutation_record(text: &str) -> Vec<RecordedFile> {
     files
 }
 
-/// `rdex/tests/mutants.recorded` names both parser files, every count adds
+/// `rdex/tests/mutants.recorded` names every file it measures, every count adds
 /// up, every survivor carries a reason that is one of the three the engine
 /// record allows, and the suite as committed — caught plus the survivors
 /// the record says were closed, against the ones still open — is at or
@@ -373,8 +373,19 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(
         paths,
-        ["rdex/src/pe_relocations.rs", "rdex/src/pe_exports.rs"],
-        "the record covers the two loader-parity parsers, in this order"
+        [
+            "rdex/src/pe_relocations.rs",
+            "rdex/src/pe_exports.rs",
+            "rdex/src/minidump_modules/module_set.rs",
+            "rdex/src/minidump_modules.rs",
+            "rdex/src/objects/mod.rs",
+            "rdex/src/objects/prepare.rs",
+            "rdex/src/objects/dataflow.rs",
+            "rdex/src/objects/dump.rs",
+            "rdex/src/wow64_context.rs",
+            "rdex/src/minidump_loader.rs",
+        ],
+        "the record covers the two loader-parity parsers, task MODSRC's module set and hidden-module door, then the object census, its dump wiring, and the WOW64 context (task K2 mutation sweep), then the loader's contexts at a width (the K2 review round), in this order"
     );
     for file in &files {
         assert!(file.measured, "{}: no measured: line", file.path);

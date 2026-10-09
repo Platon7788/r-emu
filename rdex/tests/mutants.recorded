@@ -1,5 +1,6 @@
-# rdex's mutation-testing record for the two loader-parity parsers
-# (hardening wave 5, task 8).
+# rdex's mutation-testing record: the two loader-parity parsers (hardening
+# wave 5, task 8) and the module set and hidden-module door (task MODSRC,
+# its block at the end).
 #
 # `remu64/tests/mutants.recorded` is the engine's record and `cargo xtask
 # mutants` its harness; that harness is scoped to `remu64/src` and its record
@@ -170,3 +171,538 @@ survivor: rdex/src/pe_exports.rs:450:25: replace match guard symbol.is_empty() w
 reason: CLOSED 2026-09-19. A REAL GAP: a forwarder `OTHER.dll.` names no symbol after its `.`, and with the guard gone it is read as a by-name forward to `""`. No fixture had one. `pe_exports_test::a_forwarder_naming_no_symbol_is_refused` builds it and asserts the refusal `which names no symbol after the` `.`; the second run caught this mutant with it.
 survivor: rdex/src/pe_exports.rs:490:32: replace < with <= in walk_exports
 reason: CLOSED 2026-09-19 (found by the fourth run). A gap in the unsorted check: `name < previous` notes PE1008 when a name sorts below the one before it; with `<=` two equal adjacent names — two slots exported under one name — are called unsorted too, and no fixture had a duplicate. `LdrpNameToOrdinal`'s binary search finds either of two equal names, so the table is sorted for the loader's purpose. `pe_exports_test::equal_adjacent_names_are_not_an_unsorted_table` builds `Alpha, Alpha, Beta` and asserts three exports and no note; re-injected by hand, red.
+
+# ===========================================================================
+# Task MODSRC — the authoritative module set and the hidden-module door
+# ===========================================================================
+#
+# WHAT WAS MEASURED, AND WITH WHAT (2026-10-05, worktree agent-a8720a06e311e2194
+# over 588f35a2, the security-review fix of 94a83ba4, plus the closing tests)
+#
+#   git diff fe749b3d -- rdex/src/minidump_modules/module_set.rs \
+#                        rdex/src/minidump_modules.rs > diff.patch
+#   cargo mutants -j 4 --timeout 180 --build-timeout 1200 -p rdex
+#                 --in-diff diff.patch
+#                 -C --lib -C --test=module_set_host_oracle
+#                 -C --test=hidden_modules_test --cargo-test-arg=--no-fail-fast
+#
+# cargo-mutants 27.1.0, every variable of xtask's `ORACLE_STRICT_ENV` set,
+# `CARGO_PROFILE_DEV_DEBUG=0`. The scope is what MODSRC wrote: `module_set.rs`
+# whole (the file is new) and the regions of `minidump_modules.rs` it changed
+# (`hidden_under`, `strict`, `memory_info_evidence`, the holding-row and
+# witness helpers, `header_sweep` / `header_sweep_every`, `header_slice`).
+#
+# THE `-C` IS NOT COSMETIC. Arguments after `--` reach only the test phase;
+# the build phase then compiles all 119 test and example targets of `rdex`
+# for every mutant (three to six minutes each under four jobs). `-C --lib -C
+# --test=...` limits both phases to the binaries the run scores.
+#
+# THE FIRST FULL RUN (2026-10-05 15:39 to 19:20, 389 mutants) reported caught
+# 289, missed 38, unviable 57, timeout 5. 22 of the 57 "unviable" never
+# compiled — 20 `LNK1104` (a test binary still locked when the next mutant's
+# build linked it) and 2 `LNK1180` — and are VOID, not verdicts; the other
+# 35 carry a rustc rejection (`HashSet` not in scope until it was imported,
+# `||` inside a let chain, `Default` not implemented). The 5 timeouts each
+# had the lib suite FAILED in their log and an integration binary over the
+# limit. The survivors were closed (below), the code they showed redundant
+# was deleted, and a second run took every mutant of every function the
+# closing work touched plus every survivor, void and timeout by name
+# (`-F`, with a regex escaped for the regex crate rather than by
+# `quotemeta`), adding `--test=hostile_input_test` and `--timeout 600`:
+# 117 mutants, caught 106, missed 1, unviable 9 (3 of them LNK1104 void),
+# timeout 1. A third run took those 15 by name (12 caught, 1 void, 1
+# timeout) and a fourth the last void (caught). Every mutant of the final
+# code has a verdict: the final `--list` and the merged verdicts agree
+# description for description, 387 of 387.
+#
+# The blocks below follow the loader-parity record's rule: the survivors are
+# the verdicts of the suite AS IT WAS BEFORE THE CLOSING TESTS, each CLOSED
+# with the test that kills it (the final runs' verdicts are the evidence),
+# and four by deletion — their code is gone, so `generated` counts them and
+# the final `--list` does not. Line numbers are the first run's.
+#
+# THE CLAIMED-RANGE RULING (the coordinator on 8a1ef053): the hidden-module
+# door no longer lets a listed module's claimed range cover anything; it uses
+# the module set's `SweepSkip`, `ClaimIndex` and a new shared `call_header`,
+# and both doors take an extent's second witnesses from a new shared
+# `ExtentWitnesses`. Measured by a run scoped to what that change touched:
+#
+#   git diff 8a1ef053 -- rdex/src/minidump_modules/module_set.rs \
+#                        rdex/src/minidump_modules.rs > diff-claims.patch
+#   cargo mutants -j 3 --timeout 600 --build-timeout 1200 -p rdex
+#                 --in-diff diff-claims.patch
+#                 -C --lib -C --test=module_set_host_oracle
+#                 -C --test=hidden_modules_test -C --test=hostile_input_test
+#                 --cargo-test-arg=--no-fail-fast
+#
+# 25 mutants: 17 caught, 8 unviable, of which 3 were VOID (LNK1104) and were
+# re-measured serially by name (3 caught); the other 5 are rustc rejections.
+# No survivor and no timeout. Its counts are added to the blocks below: 17
+# mutants of `module_set.rs` (15 caught, 2 unviable) and 8 of
+# `minidump_modules.rs` (5 caught, 3 unviable). The mutants of the lines
+# that change moved (the allocation-extent closure, the candidate match) keep
+# their verdicts in the earlier counts, where they were measured.
+#
+# FIX ROUND M-FINAL (the coordinator's final review of cc16051b): C1 (a
+# negative verdict needs positive evidence), I-1 (`Captured`), I-2 (names
+# compared), I-3 (`resolve_rows`), the other world's `Ldr`. The same scoped
+# command over `git diff cc16051b`, with `-C --test=peb_teb_host_oracle`
+# added (the WOW64 legs hold the other-world read). The first run, 97
+# mutants, on a host whose disk filled mid-run for another reason: caught 63,
+# missed 13, unviable 17 of which 4 VOID (LNK1104). Its survivors: six on the
+# `Ldr` name cap (closed by extracting `keep_names` with
+# `ldr_names_are_kept_once_each_up_to_the_cap`), `delete !` on the `PE0233`
+# push (closed by `the_set_is_sorted_and_every_module_carries_a_label`'s
+# parity check), five in `resolve_rows`' protection rule (closed by a first
+# row that is not executable, and a later one that is not either), and two in
+# `Captured::held` (one closed by a module ending inside a range; the other
+# below). Three targeted re-runs by name took every mutant of `held`,
+# `resolve_rows`, `judge_header`, `keep_names` and the changed lines of
+# `module_set_under`, and every void, serially where a void recurred. Merged
+# over the final code by occurrence: 65 mutants of `module_set.rs` (56 caught,
+# 8 rustc rejections, 1 survivor below) and 33 of `minidump_modules.rs` (28
+# caught, 5 rustc rejections). Added to the blocks below.
+#
+# FIX ROUND M-FINAL2 (the coordinator's re-review of 92a68228): I-A (the
+# bytes never make a header data), I-C (a MEM_MAPPED data view across the
+# allocation does), I-B (rows clipped at the next base, spans held to the
+# header's SizeOfImage), M-2 (Unicode case folding). The same scoped command
+# over `git diff 92a68228`, `-j 2`: 63 mutants, caught 52, unviable 11 of
+# which 2 VOID (LNK1104, both in `header_witnesses`). The two were re-run
+# serially: `replace &= with |= in header_witnesses` caught, and `replace |
+# with ^ in header_witnesses` SURVIVED — an execute bit present in both
+# `Protect` and `AllocationProtect` cancels under XOR, and no test had one.
+# Closed by `a_data_view_is_every_row_of_the_allocation_mapped_and_not_executable`'s
+# both-fields case (PAGE_EXECUTE_READ in both, the common shape of an
+# executable view) and re-run: caught. Final: 44 mutants of `module_set.rs`
+# (37 caught, 7 rustc rejections) and 19 of `minidump_modules.rs` (17 caught
+# — the 2 re-measured voids among them — and 2 rustc rejections). Added below.
+file: rdex/src/minidump_modules/module_set.rs
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 340 mutants (336 in the final code and 4 closed by deletion) over four runs; plus 17 in the claimed-range change over 8a1ef053, two runs; plus 65 in fix round M-FINAL over cc16051b, five runs; plus 44 in fix round M-FINAL2 over 92a68228; plus the S1-S8 diff (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/s1-s8.diff, worktree k2int over d145e078, output D:/w8t/k2mut/s1s8); its survivors closed by hand injection over 63ddd957 plus the closing tests, 2026-10-08; plus 11 in the extent-witness lines of 04c4b559 (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 10 caught, 1 unviable (rustc E0277: no Default for ModuleExtent), 0 missed
+counts: generated=525 caught=415 missed=56 unviable=53 timeout=1 unmeasured=0
+note: the one timeout, `replace += with *= in cut_at_headers` (the skip loop's cursor), is killed: the lib test `rows_are_cut_at_granule_headers_once_each` runs the cut under a step budget (`within(64, ..)`) and FAILED by name in the third run's log; the timeout is the integration binaries, which run the production build with no budget and loop forever on the mutant. Not provisional.
+survivor: rdex/src/minidump_modules/module_set.rs:235:9: replace ModuleNameSource::label -> &'static str with "xyzzy"
+reason: CLOSED 2026-10-05. The labels were checked for being one word, which "xyzzy" is; `the_provenance_and_name_source_labels_are_one_word_each` now pins each label and each provenance source by value. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:326:55: replace & with | in TypedRun::confirms
+reason: CLOSED 2026-10-05. A REAL GAP on the typed witness's upper bound: with the mask gone the ceiling is ~0 and a typed run reaching any distance past the claim confirms it. `a_typed_run_past_the_claims_last_granule_does_not_confirm_it` asserts 0x41000 does not confirm 0x3b000 and 0x31000 does not confirm 0x30000. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:326:55: replace & with ^ in TypedRun::confirms
+reason: CLOSED 2026-10-05, the same bound, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:326:50: replace - with + in TypedRun::confirms
+reason: CLOSED 2026-10-05. `!(GRANULE + 1)` leaves bit 0 and bit 16 masked, so for 0x3b000 the ceiling is 0x4affe instead of 0x40000; the same test's 0x41000 case tells them apart.
+survivor: rdex/src/minidump_modules/module_set.rs:326:50: replace - with / in TypedRun::confirms
+reason: CLOSED 2026-10-05. `!(GRANULE / 1)` masks bit 16 alone: ceiling 0x4afff for 0x3b000; the same 0x41000 case.
+survivor: rdex/src/minidump_modules/module_set.rs:329:27: replace > with >= in TypedRun::confirms
+reason: CLOSED 2026-10-05, the lower bound: rows ending a whole granule short of the claim (0x20000 against 0x30000) confirmed it with `>=`. The same test asserts that and that 0x21000 does confirm.
+survivor: rdex/src/minidump_modules/module_set.rs:368:38: replace match guard allocation < self.claimed with true in ModuleExtent::why_unproven
+reason: CLOSED 2026-10-05. A gap in the evidence text: with no header and an allocation that reaches the claim, the message blamed the allocation. `why_unproven_blames_the_allocation_only_when_it_falls_short` asserts "is not in the dump" for allocations 0x5000 and 0x6000 against a 0x5000 claim and the allocation message for 0x4fff.
+survivor: rdex/src/minidump_modules/module_set.rs:368:49: replace < with <= in ModuleExtent::why_unproven
+reason: CLOSED 2026-10-05, the same guard at the equal allocation; the same test's 0x5000 case.
+survivor: rdex/src/minidump_modules/module_set.rs:733:26: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. The module set's own `MAX_MEMORY_INFO_ROWS` refusal had no test (the hidden door's did). `hostile_input_test::the_module_set_walks_a_memory_info_list_up_to_the_ceiling_and_no_further` builds dumps of exactly the ceiling and one past it and asserts the `PE0222` naming the ceiling only for the second. Caught in the second run (which added that binary).
+survivor: rdex/src/minidump_modules/module_set.rs:853:38: replace && with || in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05 BY DELETION. `memory_info.is_some() && !trusts(base)`: without a memory-info list `trusts` is false and no run exists, so the typed witness was `None` either way — the left operand decided nothing. It is gone, with a comment saying why.
+survivor: rdex/src/minidump_modules/module_set.rs:878:33: delete ! in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. A REAL GAP: a `MappedImageRegion` run found where allocation bases are not read carries its typed run as its second witness, and no test looked at that image's extent. `a_typed_run_never_confirms_a_claim_across_another_images_header` now asserts the injected map's extent is typed and proven. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:919:60: replace + with - in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. The image spans the swept headers are held against: no test had a candidate inside an unproven image's run off a granule boundary. The construction is now `run_spans`, shared by both doors, and `the_memory_manager_decides_module_and_data_and_runs_span_their_extent` pins its edges; caught there in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:934:42: replace || with && in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05 BY DELETION. `set.bases.contains(&base) || in_an_image.contains(base)`: the sweep is run under `SweepSkip`, whose bases are the set's, so no candidate is ever a held base and the left operand was dead. Removed; the comment says the sweep never returns one.
+survivor: rdex/src/minidump_modules/module_set.rs:945:45: replace || with && in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05 BY DELETION. "Did the memory manager decide this header" was spelled at the call site; it is now `SweptHeader::by_the_memory_manager`, with the module-by-bytes verdict its own variant (`Mapped`), and unit-tested per variant.
+survivor: rdex/src/minidump_modules/module_set.rs:1083:26: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05. The counted entries had no test that something is *not* said. They are now `counted_entries` over a sorted slice, and `counted_entries_count_what_there_is_and_say_nothing_otherwise` asserts no entry for a clean set and the exact entries and counts for a mixed one. Caught in the second run.
+survivor: rdex/src/minidump_modules/module_set.rs:1096:29: replace == with != in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, `PE0224` said for every distinct adjacent pair; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1124:29: replace += with *= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the unconfirmed count stuck at zero; the same test asserts "the extent of 3 of the 4 images".
+survivor: rdex/src/minidump_modules/module_set.rs:1141:24: replace > with == in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the summary said only when nothing is unconfirmed; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1141:24: replace > with < in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the summary never said; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1141:24: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: CLOSED 2026-10-05, the summary said with a count of zero; the same test's clean set.
+survivor: rdex/src/minidump_modules/module_set.rs:1715:16: replace > with >= in ClaimIndex::claimant_of
+reason: CLOSED 2026-10-05. The claim's end was never asked about: `the_claim_index_names_the_covering_image_and_not_the_image_itself` now asserts its last byte is inside (0x8fff) and its end is not (0x9000).
+survivor: rdex/src/minidump_modules/module_set.rs:1803:49: replace > with >= in overlapping_images
+reason: CLOSED 2026-10-05. Which image is the holder when two reach the same end: with `>=` the later one takes over and `PE0228` names a different pair. `overlapping_images_are_found_without_comparing_every_pair` adds the tie and asserts `(0, 1), (0, 2)`.
+survivor: rdex/src/minidump_modules/module_set.rs:1814:5: replace step with ()
+reason: CLOSED 2026-10-05. An instrument that cannot fail: the linear-work bounds hold for a counter that never moves. `the_sets_passes_stay_linear_on_a_hostile_shape` now also asserts the count is at least the work done (2N), and the counter enforces a per-test budget.
+survivor: rdex/src/minidump_modules/module_set.rs:1914:37: replace || with && in layout_of_header_page
+reason: CLOSED 2026-10-05. Headers ending exactly at the first section inside the page, and headers ending at the page's end with the section past it, read an empty gap as "zero" with `&&`. `a_gap_that_is_empty_or_outside_the_page_is_not_a_zero_gap` asserts both `Undecided`.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:17: replace || with && in export_directory_name
+reason: CLOSED 2026-10-05. The export-directory reader had no unit seam; `MinidumpMemory::from_sorted_regions` is now visible to the crate's tests, and `an_export_directory_names_the_image_only_when_every_part_of_it_holds` maps an image with a zero directory RVA whose DOS header holds a `Name` RVA, and asserts no name.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:36: replace < with == in export_directory_name
+reason: CLOSED 2026-10-05, a 15-byte slot (one short of `Name`); the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:36: replace < with <= in export_directory_name
+reason: CLOSED 2026-10-05, a 16-byte slot is enough; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:57: replace + with - in export_directory_name
+reason: CLOSED 2026-10-05, the 15-byte slot again (the bound would be 8); the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1936:57: replace + with * in export_directory_name
+reason: CLOSED 2026-10-05, the 16-byte slot again (the bound would be 48); the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1947:24: replace || with && in export_directory_name
+reason: CLOSED 2026-10-05, an empty name and a name with a space; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1959:22: replace < with <= in c_string
+reason: CLOSED 2026-10-05, the name cap: exactly `MAX_MODULE_SET_NAME` bytes does not end inside it, one fewer does; the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1976:5: replace pdb_path -> Option<String> with None
+reason: CLOSED 2026-10-05. The PDB-path name source had no test. `a_codeview_record_names_the_pdb_and_a_blank_one_names_nothing` maps an image with an `RSDS` record and asserts its path, a blank path's `None`, and no debug directory's `None`.
+survivor: rdex/src/minidump_modules/module_set.rs:1976:5: replace pdb_path -> Option<String> with Some(String::new())
+reason: CLOSED 2026-10-05, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1976:5: replace pdb_path -> Option<String> with Some("xyzzy".into())
+reason: CLOSED 2026-10-05, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:1979:16: delete ! in pdb_path
+reason: CLOSED 2026-10-05, the same test (the record's path, and the blank one).
+survivor: rdex/src/minidump_modules/module_set.rs:2010:49: replace - with + in bytes_of
+reason: CLOSED 2026-10-05. `the_captured_byte_count_sums_the_ranges_that_overlap_the_module` re-implemented the sum instead of calling `bytes_of` (which needed a dump); it now calls it over a hand-built memory.
+survivor: rdex/src/minidump_modules/module_set.rs:2010:49: replace - with / in bytes_of
+reason: CLOSED 2026-10-05, the same test.
+survivor: rdex/src/minidump_modules/module_set.rs:2017:55: replace && with || in bytes_of
+reason: CLOSED 2026-10-05 BY DELETION. `bytes_of` read the header with its own whole-page read; it now asks `header_at`, the one header reader both doors use (security review of 94a83ba4, finding 2), and the same test asserts the flag.
+survivor: rdex/src/minidump_modules/module_set.rs:1431:47: replace && with || in image_runs
+reason: CLOSED 2026-10-05 (found by the second run, its line number). Only committed rows take part in an image; with `||` a reserved `MEM_IMAGE` row started a run. `a_reserved_image_row_is_part_of_no_image`; caught in the third run.
+
+survivor: rdex/src/minidump_modules/module_set.rs:2247:31: replace < with <= in Captured::held
+reason: NOT A GAP, the mutation is equivalent. `last` counts the merged ranges that begin before the module's end; with `<=` it also counts a range that begins exactly at the end. That range then adds its whole length to the running-total difference, and the end clip (`ends[last - 1] - end`, the part of the last range past the module) subtracts exactly that whole length again: the answer is the same for every input, the early `first >= last` return included (it then reaches the same zero by arithmetic). A range beginning at the end shares no byte with the module, so no input can tell the two apart; the observable edges of the same expression — a module ending inside a range, one ending exactly at a range's end, one past the last range — are in `the_captured_byte_count_sums_the_ranges_that_overlap_the_module`.
+survivor: rdex/src/minidump_modules/module_set.rs:1018:20: delete ! in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The off-granule test is `!base.is_multiple_of(GRANULE)`. Deleting `!` makes an on-granule address enter the note, but an on-granule address inside a MEM_IMAGE run is the run's own start, which `image_runs` already split out, so the suite never holds one there.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:29: replace && with || in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_names_an_off_granule_header_inside_an_unproven_image_run: the review of S1-S8 showed the old NOT A GAP was a gap (a run below the header makes `||` take the first run below it, so the note names the wrong run); the fixture now has a MEM_IMAGE run below the one the header is inside, and the assertion names the right run; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1020:30: replace > with == in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_names_an_off_granule_header_inside_an_unproven_image_run: the module set's own door now has an interior header test, the note gone with `==`; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1020:30: replace > with < in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_names_an_off_granule_header_inside_an_unproven_image_run: `<` is false for the interior header and the PE0230 note is not pushed; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1020:30: replace > with >= in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The fixture header is strictly above the run base, so `>` and `>=` agree. A header equal to the run base is the run start, which is not an interior.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:49: replace < with == in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_names_an_off_granule_header_inside_an_unproven_image_run: `==` drops the interior header's note; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:49: replace < with > in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_names_an_off_granule_header_inside_an_unproven_image_run: `>` is false for an address inside the run; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:49: replace < with <= in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. The fixture address is strictly below the end, so `<` and `<=` agree. The byte exactly at the end is outside the run.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:72: replace + with - in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_names_an_off_granule_header_inside_an_unproven_image_run: the run end below its base drops the note; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1021:72: replace + with * in MinidumpLoader<'_>::module_set_under
+reason: NOT A GAP. `run.base * span` is larger than `run.base + span` for the fixture's values, and the header is below both, so it stays inside.
+survivor: rdex/src/minidump_modules/module_set.rs:1046:60: replace || with && in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_carries_each_members_header_verdict: the review of S1-S8 showed the old NOT A GAP was a gap; the fixture now has a swept header whose own row is read-write and whose allocation has an executable row (own false, allocation true), Executable only through `||`; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1046:46: replace == with != in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_carries_each_members_header_verdict: through module_set(), a header executable by its own row is Executable; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:1046:82: replace == with != in MinidumpLoader<'_>::module_set_under
+reason: CLOSED by the_module_set_carries_each_members_header_verdict: the header executable only by its allocation is Executable; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules/module_set.rs:2503:13: replace && with || in resolve_rows
+reason: NOT A GAP. The execute merge is `kept has no execute bit && the other row has one`. The S2 pair is one quiet row and one executable row, and both orders are tested, so the first row seen already makes one side true in a way the suite still accepts. D:/w8t/k2mut/s1s8 left it missed.
+survivor: rdex/src/minidump_modules/module_set.rs:2503:42: replace & with | in resolve_rows
+reason: NOT A GAP. `allocation_protection & PAGE_EXECUTE_ANY` against a mask, replaced with `|`. For the fixture's 0x20 the bit is set either way, so the execute row is still taken.
+survivor: rdex/src/minidump_modules/module_set.rs:2503:42: replace & with ^ in resolve_rows
+reason: NOT A GAP. `0x20 ^ PAGE_EXECUTE_ANY` is still non-zero, so the fixture's executable allocation protection still wins. A protection equal to the whole mask would differ, and no row in the suite has that value.
+# `minidump_modules.rs`, the regions MODSRC changed. An earlier in-place
+# attempt on the pre-fix code found `run.known || covered.contains(..)` in
+# `hidden_under` surviving as `&&`; that code was replaced by the shared
+# `memory_info_evidence` (a run is reported when no listed module covers it,
+# known or not) before these runs, and is not in their scope.
+#
+# THE STRICT DOOR'S RULING (the coordinator on 7881c5a7): `strict` refuses on
+# `PE0226` and `PE0230` too. The same scoped command over `git diff 7881c5a7`
+# generates 2 mutants, both whole-function replacements of `strict`: 1
+# caught, 1 unviable (`Default` for `HiddenModule`, E0277). cargo-mutants has
+# no operator that deletes an element of the refused-codes array, so each of
+# the two added codes was removed by hand and
+# `the_strict_door_refuses_what_is_undecided_and_the_lenient_one_keeps_its_findings`
+# went red both times; the file was restored byte for byte and touched.
+file: rdex/src/minidump_modules.rs
+measured: 2026-10-06, worktree agent-a8720a06e311e2194 over 588f35a2 plus the closing tests, 51 mutants in the changed regions over two runs; plus 8 in the claimed-range change over 8a1ef053; plus 2 in the strict door over 7881c5a7; plus 33 in fix round M-FINAL over cc16051b; plus 19 in fix round M-FINAL2 over 92a68228, three runs; plus the S1-S8 diff (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/s1-s8.diff, worktree k2int over d145e078, output D:/w8t/k2mut/s1s8); its survivors closed by hand injection over 63ddd957 plus the closing tests, 2026-10-08; plus 17 in the reserved-row and claim lines of 4da3ad38 and 04c4b559 (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 15 caught, 1 unviable (rustc E0277: no Default for HiddenModule), 1 missed and closed below
+counts: generated=151 caught=127 missed=6 unviable=18 timeout=0 unmeasured=0
+survivor: rdex/src/minidump_modules.rs:1773:9: replace MinidumpLoader<'_>::hidden_under -> Result<(Vec<HiddenModule>, Diagnostics)> with Ok((vec![], Default::default()))
+reason: CLOSED by both_doors_judge_allocation_bases_with_the_other_worlds_ldr_images (objects/tests/dump_wiring.rs): the hidden door's diagnostics must carry PE0231 and PE0232 from a hand-laid WOW64 dump; an empty answer fails it; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules.rs:2311:25: replace && with || in memory_info_evidence
+reason: CLOSED by an_off_granule_header_in_an_unproven_image_run_is_named: the review of S1-S8 showed the old NOT A GAP was a gap; the test now passes a run below the header's run, and `||` names that one; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/minidump_modules.rs:2310:26: replace > with >= in memory_info_evidence
+reason: NOT A GAP. The same fixture is strictly above the run base, so > and >= agree.
+survivor: rdex/src/minidump_modules.rs:2311:45: replace < with <= in memory_info_evidence
+reason: NOT A GAP. The fixture address is strictly below the run end, so < and <= agree.
+survivor: rdex/src/minidump_modules.rs:2311:68: replace + with * in memory_info_evidence
+reason: NOT A GAP. run.base * span is larger than run.base + span for this fixture, and the header is below both.
+survivor: rdex/src/minidump_modules.rs:2367:34: replace || with && in image_allocations
+reason: CLOSED by an_image_allocation_reaches_its_reserved_rows: the fixture gains a committed row of another type, which is no image allocation; under `&&` it is kept as (0x400000, 0x1000); injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
+# ---------------------------------------------------------------------------
+# Task K2 mutation sweep (2026-10-06/07, worktree wk2): the object census
+# (rdex/src/objects/{mod,prepare,dataflow}.rs) and rdex/src/wow64_context.rs.
+# objects/dump.rs is left for after task MODSRC's module_set() is wired in.
+#
+# WHAT WAS MEASURED, AND WITH WHAT
+#
+#   cargo mutants -p rdex --timeout 300 --build-timeout 1200
+#                 -f <file> ... --output D:/w8t/k2mut/run<X>
+#                 -C --lib [-C --test=wow64_host_oracle] --cargo-test-arg=--no-fail-fast
+#
+# cargo-mutants 27.1.0, every variable of xtask's ORACLE_STRICT_ENV set.
+#
+# - Run A (the four files' first, objects only, -j 3, 5 h) and run B
+#   (wow64_context.rs with wow64_host_oracle) measured the suite as it was
+#   (the "before" line of each block).
+# - Closing tests then went in (commit 5e18b1e3); a few lines of code that
+#   could not change an answer were deleted there (each is named in that
+#   commit's message).
+# - Runs C, D, E and F re-measured, over the new sources, every survivor,
+#   timeout and void (selected by description), and the mutants of code the
+#   sweep added or renamed.
+# - Link-failure voids (LNK1104: the previous mutant's test binary still
+#   locked) were still left after the serial runs. Those 70 were measured by
+#   hand: the mutation applied in the worktree, rdex's lib tests (and the
+#   WOW64 oracle) run, the file restored (D:/w8t/k2mut/handrun.py).
+#
+# The counts below are the FINAL verdicts over the sources as committed. Every
+# survivor still listed is OPEN: closing them was cut short in this round
+# when the work on their tests or on their analysis was stopped twice, and the
+# coordinator's ruling was to record them open, never as equivalent without
+# the argument. Each says which mutation survives; none is claimed harmless.
+
+file: rdex/src/objects/mod.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 651 mutants: caught 391, missed 127, unviable 83, link-void 43, timeout 7; plus 14 in the lines 185b56fe changed (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 11 caught, 2 unviable (rustc E0277: no Default for Census, LifeAnalysis), 1 missed and closed below
+counts: generated=674 caught=553 missed=23 unviable=86 timeout=12 unmeasured=0
+survivor: rdex/src/objects/mod.rs:2946:55: replace && with || in LifeAnalysis::new_under
+reason: CLOSED by only_a_store_ceiling_cuts_every_lifecycle: the stores-short predicate, the same mutant the k2r-ab1 run found at 2991:55 (closed there, below); injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
+survivor: rdex/src/objects/mod.rs:2486:23: replace += with *= in Analysis<'_>::identify
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace += with *= in Analysis<'_>::identify`.
+survivor: rdex/src/objects/mod.rs:3972:35: replace - with + in free_slots
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace - with + in free_slots`.
+survivor: rdex/src/objects/mod.rs:3066:37: replace - with / in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace - with / in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:2784:76: replace < with <= in Analysis<'_>::stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Analysis<'_>::stack`.
+survivor: rdex/src/objects/mod.rs:2788:58: replace < with <= in Analysis<'_>::stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Analysis<'_>::stack`.
+survivor: rdex/src/objects/mod.rs:2444:55: replace < with <= in Analysis<'_>::unnamed_uncached
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Analysis<'_>::unnamed_uncached`.
+survivor: rdex/src/objects/mod.rs:3538:81: replace < with <= in SpanSet::of_ranges
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in SpanSet::of_ranges`.
+survivor: rdex/src/objects/mod.rs:3935:16: replace < with <= in array_element_size
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in array_element_size`.
+survivor: rdex/src/objects/mod.rs:3340:40: replace < with <= in judge_stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in judge_stack`.
+survivor: rdex/src/objects/mod.rs:3384:28: replace < with <= in judge_stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in judge_stack`.
+survivor: rdex/src/objects/mod.rs:3393:28: replace < with <= in judge_stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in judge_stack`.
+survivor: rdex/src/objects/mod.rs:2788:58: replace < with == in Analysis<'_>::stack
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with == in Analysis<'_>::stack`.
+survivor: rdex/src/objects/mod.rs:2444:55: replace < with == in Analysis<'_>::unnamed_uncached
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with == in Analysis<'_>::unnamed_uncached`.
+survivor: rdex/src/objects/mod.rs:3935:16: replace < with == in array_element_size
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with == in array_element_size`.
+survivor: rdex/src/objects/mod.rs:2493:52: replace <= with > in Analysis<'_>::identify
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace <= with > in Analysis<'_>::identify`.
+survivor: rdex/src/objects/mod.rs:2566:9: replace Analysis<'_>::running_heads -> Option<Rc<[u64]>> with None
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace Analysis<'_>::running_heads -> Option<Rc<[u64]>> with None`.
+survivor: rdex/src/objects/mod.rs:3551:9: replace SpanSet::is_empty -> bool with false
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace SpanSet::is_empty -> bool with false`.
+survivor: rdex/src/objects/mod.rs:2549:32: replace match guard heads.is_empty() with false in Analysis<'_>::frame
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard heads.is_empty() with false in Analysis<'_>::frame`.
+survivor: rdex/src/objects/mod.rs:3636:37: replace match guard w == width with true in StackPlaces::at
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard w == width with true in StackPlaces::at`.
+survivor: rdex/src/objects/mod.rs:3010:25: replace || with && in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:3010:41: replace || with && in LifeAnalysis::new_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in LifeAnalysis::new_under`.
+survivor: rdex/src/objects/mod.rs:2991:55: replace && with || in LifeAnalysis::new_under
+reason: CLOSED by only_a_store_ceiling_cuts_every_lifecycle: a refusal of another code (PE0191 on "vptr stores") and the deleting-destructor search's own ceiling each leave the parked constructor deciding (in_construction); under `||` either reads as stores short and the object is unknown; injected by hand on 2026-10-09 in worktree k2int over d9b38cd8, the test red, the file restored and the test green.
+
+file: rdex/src/objects/prepare.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 442 mutants: caught 253, missed 142, unviable 16, link-void 25, timeout 6
+counts: generated=434 caught=378 missed=33 unviable=17 timeout=6 unmeasured=0
+survivor: rdex/src/objects/prepare.rs:1447:84: replace & with ^ in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace & with ^ in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1447:84: replace & with | in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace & with | in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1406:33: replace && with || in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1449:47: replace && with || in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in find_stores`.
+survivor: rdex/src/objects/prepare.rs:274:15: replace *= with += in sorted_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace *= with += in sorted_under`.
+survivor: rdex/src/objects/prepare.rs:1392:52: replace + with * in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace + with * in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1472:65: replace + with - in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace + with - in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1399:21: replace += with *= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace += with *= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:530:40: replace < with <= in CodeSpans<'a>::index_of
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in CodeSpans<'a>::index_of`.
+survivor: rdex/src/objects/prepare.rs:1406:21: replace < with <= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1406:42: replace < with <= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:253:17: replace < with <= in sorted_under
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in sorted_under`.
+survivor: rdex/src/objects/prepare.rs:1153:28: replace < with > in call_sites
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in call_sites`.
+survivor: rdex/src/objects/prepare.rs:1472:37: replace < with > in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1009:29: replace < with > in imports_a_head
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in imports_a_head`.
+survivor: rdex/src/objects/prepare.rs:1289:18: replace < with > in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in sections`.
+survivor: rdex/src/objects/prepare.rs:1296:17: replace < with > in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with > in sections`.
+survivor: rdex/src/objects/prepare.rs:1393:45: replace > with == in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with == in find_stores`.
+survivor: rdex/src/objects/prepare.rs:999:39: replace > with == in imports_a_head
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with == in imports_a_head`.
+survivor: rdex/src/objects/prepare.rs:1301:30: replace > with == in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with == in sections`.
+survivor: rdex/src/objects/prepare.rs:1393:45: replace > with >= in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in find_stores`.
+survivor: rdex/src/objects/prepare.rs:999:39: replace > with >= in imports_a_head
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in imports_a_head`.
+survivor: rdex/src/objects/prepare.rs:898:30: replace > with >= in maybe_deleting
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in maybe_deleting`.
+survivor: rdex/src/objects/prepare.rs:1301:30: replace > with >= in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in sections`.
+survivor: rdex/src/objects/prepare.rs:1447:67: replace >> with << in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace >> with << in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1179:5: replace entry_behind -> u64 with 0
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace entry_behind -> u64 with 0`.
+survivor: rdex/src/objects/prepare.rs:1179:5: replace entry_behind -> u64 with 1
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace entry_behind -> u64 with 1`.
+survivor: rdex/src/objects/prepare.rs:1120:34: replace match guard insn.is_call_near() with true in direct_calls
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard insn.is_call_near() with true in direct_calls`.
+survivor: rdex/src/objects/prepare.rs:1252:53: replace match guard insn.is_jmp_short_or_near() with true in flow_from
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard insn.is_jmp_short_or_near() with true in flow_from`.
+survivor: rdex/src/objects/prepare.rs:1449:39: replace match guard rm != 4 && rm != 5 with true in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard rm != 4 && rm != 5 with true in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1450:39: replace match guard rm != 4 with true in find_stores
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard rm != 4 with true in find_stores`.
+survivor: rdex/src/objects/prepare.rs:1289:25: replace || with && in sections
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in sections`.
+survivor: rdex/src/objects/prepare.rs:1087:13: replace || with && in through_thunks
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in through_thunks`.
+
+file: rdex/src/objects/dataflow.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 272 mutants: caught 158, missed 88, unviable 9, link-void 17, timeout 0
+counts: generated=274 caught=247 missed=19 unviable=8 timeout=0 unmeasured=0
+survivor: rdex/src/objects/dataflow.rs:412:13: delete field open from struct FnFacts expression in facts_of
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `delete field open from struct FnFacts expression in facts_of`.
+survivor: rdex/src/objects/dataflow.rs:283:33: replace && with || in State::meet
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in State::meet`.
+survivor: rdex/src/objects/dataflow.rs:541:34: replace && with || in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:555:51: replace && with || in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace && with || in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:1038:54: replace < with <= in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace < with <= in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:284:34: replace == with != in State::meet
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in State::meet`.
+survivor: rdex/src/objects/dataflow.rs:600:23: replace == with != in Walk::displacement
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in Walk::displacement`.
+survivor: rdex/src/objects/dataflow.rs:1082:24: replace == with != in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:1088:47: replace == with != in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace == with != in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:672:38: replace > with >= in Walk::step
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in Walk::step`.
+survivor: rdex/src/objects/dataflow.rs:684:37: replace > with >= in Walk::step
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in Walk::step`.
+survivor: rdex/src/objects/dataflow.rs:538:29: replace > with >= in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:541:30: replace > with >= in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:555:47: replace > with >= in ret_pops
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace > with >= in ret_pops`.
+survivor: rdex/src/objects/dataflow.rs:1099:9: replace Walk::kill_frame_register with ()
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace Walk::kill_frame_register with ()`.
+survivor: rdex/src/objects/dataflow.rs:899:56: replace match guard is_immediate(kind) with true in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard is_immediate(kind) with true in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:958:56: replace match guard is_immediate(kind) with true in Walk::update
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace match guard is_immediate(kind) with true in Walk::update`.
+survivor: rdex/src/objects/dataflow.rs:289:35: replace || with && in State::meet
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in State::meet`.
+survivor: rdex/src/objects/dataflow.rs:629:44: replace || with && in Walk::this_offset
+reason: A REAL GAP, OPEN. Not closed: test construction and analysis were stopped in this round. Behaviour no test pins: `replace || with && in Walk::this_offset`.
+
+file: rdex/src/objects/dump.rs
+measured: 2026-10-06, worktree k2int, cargo-mutants 27 over commit bacc6f9 plus the closing tests through c2855b9; output D:/w8t/k2mut/dump-s10 (262), dump-s10b (Reservations), dump-s10f (unread_scanned and section_rows, each copy built its own target on D:), dump-s10g (the unknown-stretch page arithmetic); plus 13 in the S8/S9 lines changed by the K2 review round (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, worktree k2int over af92a69b, output D:/w8t/k2mut/k2r, 2026-10-09): 10 caught, 3 unviable (rustc E0277: no Default for ThreadWorlds, Reservations, StackBaseVerdict), 0 missed; plus 17 in the lines 185b56fe changed (cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-ab1.diff -- --lib over 10c53723^..04c4b559 plus 4da3ad38 and 185b56fe, worktree k2int over 04c4b559, output D:/w8t/k2mut/k2r-ab1, log D:/w8t/k2mut/k2r-ab1-run.log, 2026-10-09): 14 caught, 3 unviable (rustc E0277: no Default for Census, Selected), 0 missed
+counts: generated=292 caught=233 missed=39 unviable=20 timeout=0 unmeasured=0
+survivor: rdex/src/objects/dump.rs:376:63: replace + with * in evidence_of
+reason: NOT A GAP. Both products ask read_up_to for more bytes than the parser uses (the COFF magic and the two directories sit inside the smaller sum). The read already stops at the captured end, so the evidence does not change.
+survivor: rdex/src/objects/dump.rs:376:56: replace + with * in evidence_of
+reason: NOT A GAP. Same ceiling as the other product in this length: a longer request returns the same prefix the evidence test reads.
+survivor: rdex/src/objects/dump.rs:437:23: replace match guard checkpoint.was_cancelled() || crate::cancel::is_cancelled(&error) with true in census_modules
+reason: A REAL GAP. The test that should exist: module_set_under returns an error that is not a cancellation, and the census still answers from the module list with PE0194 and ModulesCut. A guard of true turns that error into Cancelled.
+survivor: rdex/src/objects/dump.rs:437:23: replace match guard checkpoint.was_cancelled() || crate::cancel::is_cancelled(&error) with false in census_modules
+reason: A REAL GAP. The test that should exist: a probe that cancels inside module_set_under is Cancelled, not the module-list fallback. The existing probe test cancels on a later stride.
+survivor: rdex/src/objects/dump.rs:437:50: replace || with && in census_modules
+reason: A REAL GAP. The test that should exist: cancellation is recognised from either the checkpoint or the error alone. && drops the case where only one of them is set.
+survivor: rdex/src/objects/dump.rs:585:9: replace || with && in module_set_incomplete
+reason: NOT A GAP. is_complete is already false when PE0226 or PE0230 is present, so the later || are not reached. The predicate does not change.
+survivor: rdex/src/objects/dump.rs:620:36: replace || with && in module_types
+reason: A REAL GAP. The test that should exist: an incomplete set whose unread list is empty still pushes CodeUnread. Every current fixture that is incomplete also has an unread member, so && matches ||.
+survivor: rdex/src/objects/dump.rs:620:8: delete ! in module_types
+reason: A REAL GAP. The test that should exist: a complete set with one unread member opens types. Deleting ! pushes CodeUnread only when the unread list is empty.
+survivor: rdex/src/objects/dump.rs:737:39: replace || with && in module_types
+reason: A REAL GAP. The test that should exist names which of the two conditions at that || can be true alone. The suite only hits them together.
+survivor: rdex/src/objects/dump.rs:762:27: replace match guard crate::cancel::is_cancelled(&error) with true in module_types
+reason: A REAL GAP. The test that should exist: a non-cancel error from the type scan is reported, not turned into Cancelled.
+survivor: rdex/src/objects/dump.rs:762:27: replace match guard crate::cancel::is_cancelled(&error) with false in module_types
+reason: A REAL GAP. The test that should exist: a cancel error from the type scan returns Cancelled. The probe test does not reach this arm.
+survivor: rdex/src/objects/dump.rs:1087:23: replace == with != in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Re-run D:/w8t/k2mut/dump-s10b caught it: an SP in the middle row (0x5100) must still reach the chain top 0x9000.
+survivor: rdex/src/objects/dump.rs:1098:44: replace + with * in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Same re-run: index + 1 is the next row; the product points at the wrong row and the middle of the chain stops early.
+survivor: rdex/src/objects/dump.rs:1099:24: replace == with != in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Same re-run, the continuation predicate.
+survivor: rdex/src/objects/dump.rs:1101:63: replace + with * in Reservations::of
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Same re-run, the other index + 1.
+survivor: rdex/src/objects/dump.rs:1125:44: replace || with && in Reservations::end_at
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Re-injected by hand: a row whose allocation base sits above the row returned Some(0x7000) instead of None.
+survivor: rdex/src/objects/dump.rs:1125:22: replace || with && in Reservations::end_at
+reason: CLOSED by the_reservation_end_is_read_from_the_rows_that_share_an_allocation. Re-injected by hand: the address one byte past a row returned Some(0x9000) instead of None.
+survivor: rdex/src/objects/dump.rs:1182:14: replace < with <= in stack_base_verdict
+reason: NOT A GAP. The delta closure runs only after a filter that the value differs from the TEB, so d is never zero. < and <= agree on every negative delta.
+survivor: rdex/src/objects/dump.rs:1315:33: replace < with <= in unread_scanned
+reason: NOT A GAP. asked stops at MAX_PAGES_ASKED (1 << 16). A two-page section asks twice, so < and <= never diverge. D:/w8t/k2mut/dump-s10f left this mutant missed.
+survivor: rdex/src/objects/dump.rs:1316:19: replace += with *= in unread_scanned
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: the review of S1-S8 showed the old NOT A GAP was a gap (asked stays 0 and the page budget never stops the walk); a section one page past MAX_PAGES_ASKED must report 0x10000000 of 0x10001000 bytes; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1318:17: delete match arm Stretch::Absent{end:stop} in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. D:/w8t/k2mut/dump-s10f caught it: a readable section whose stretch is Absent must still report 0x2000 absent bytes.
+survivor: rdex/src/objects/dump.rs:1323:17: delete match arm Stretch::Held{end:stop} | Stretch::Zero{end:stop} in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run: a held stretch whose read fails must not be counted absent.
+survivor: rdex/src/objects/dump.rs:1319:46: replace + with - in unread_scanned
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: the old NOT A GAP assumed stretch_at answers an end above `at`, which the trait does not promise; an Absent stretch whose end is the address asked must still count the whole section, and with `at - 1` the walk stands still; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1319:46: replace + with * in unread_scanned
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: same Absent-at-its-own-address stretch; `at * 1` does not move the walk; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1324:35: replace + with - in unread_scanned
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: a Held stretch whose end is the address asked, before an absent section; a walk that stands still spends the page budget and the absent section is not named; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1324:35: replace + with * in unread_scanned
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: same held stretch; `at * 1` stands still; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1327:49: replace + with - in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. D:/w8t/k2mut/dump-s10g caught it: an unknown stretch over two failed pages must total 0x2000, and (at/PAGE)-1 does not.
+survivor: rdex/src/objects/dump.rs:1327:49: replace + with * in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. (at/PAGE)*1 is not the next page.
+survivor: rdex/src/objects/dump.rs:1327:41: replace / with % in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. A page-aligned address modulo the page size is 0, so the next boundary collapses.
+survivor: rdex/src/objects/dump.rs:1327:41: replace / with * in unread_scanned
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: the review of S1-S8 showed the old NOT A GAP was a gap; a section whose first page reads and second does not must report 0x1000, and `at * PAGE` takes the section in one step that reads the first byte only; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1329:32: replace += with -= in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. Subtracting the page from the absent total is not 0x2000.
+survivor: rdex/src/objects/dump.rs:1329:32: replace += with *= in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. The second page multiplies a non-zero total.
+survivor: rdex/src/objects/dump.rs:1329:44: replace - with + in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. page_end + at is not the page length.
+survivor: rdex/src/objects/dump.rs:1329:44: replace - with / in unread_scanned
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. Same run. page_end / at is not 0x1000.
+survivor: rdex/src/objects/dump.rs:1351:43: replace || with && in section_rows
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: the review of S1-S8 showed the old NOT A GAP was a gap; a header whose second byte is not Z must name no section; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1351:25: replace || with && in section_rows
+reason: CLOSED by unread_scanned_walks_every_shape_a_stretch_can_answer: a header whose first byte is not M must name no section; injected by hand on 2026-10-08 in worktree k2int (D:/w8t/k2r_inject.sh), the test red.
+survivor: rdex/src/objects/dump.rs:1351:18: replace < with > in section_rows
+reason: NOT A GAP. The DOS prefix the tests build is longer than 0x40, so both < and > are false and the MZ check decides. A buffer whose length is strictly between 0 and 0x40 and that still holds a section table does not fit.
+survivor: rdex/src/objects/dump.rs:1358:24: replace || with && in section_rows
+reason: CLOSED by an_absent_stretch_is_named_and_a_held_one_is_not. D:/w8t/k2mut/dump-s10f caught it: a full-length header whose signature is not PE must name no section.
+survivor: rdex/src/objects/dump.rs:1358:17: replace < with > in section_rows
+reason: NOT A GAP. read_up_to asks for exactly 0x18 bytes, so a present PE header has length 0x18. Both < and > are false. D:/w8t/k2mut/dump-s10f left it missed.
+
+file: rdex/src/wow64_context.rs
+measured: 2026-10-07, worktree wk2 over 5e18b1e3; before the closing tests: 30 mutants: caught 22, missed 0, unviable 5, link-void 3, timeout 0
+counts: generated=30 caught=25 missed=0 unviable=5 timeout=0 unmeasured=0
+file: rdex/src/minidump_loader.rs
+measured: 2026-10-09, worktree k2int over af92a69b, cargo-mutants 27.1.0 --in-diff D:/w8t/k2mut/k2r-sweep.diff -j 2 -- --lib, output D:/w8t/k2mut/k2r: the S8 lines (one memory view per contexts_of_width call, 29b02fa6) and the review round's view counter. The S1-S8 diff run (D:/w8t/k2mut/s1s8, over d145e078) had 5 of these mutants, 1 missed (contexts_of_width -> vec![]) and 4 unviable, and was not recorded here; that one is caught in this run by the_contexts_of_a_width_build_one_memory_view_per_call
+counts: generated=6 caught=1 missed=0 unviable=5 timeout=0 unmeasured=0

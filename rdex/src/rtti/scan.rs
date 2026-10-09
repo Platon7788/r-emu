@@ -1305,6 +1305,19 @@ impl Module<'_> {
     pub(crate) fn bury(self, checkpoint: &Checkpoint<'_>) {
         bury_sections(checkpoint, self.sections);
     }
+
+    /// A finished call's module: the same bytes, freed on the reaper rather
+    /// than between two asks of the probe
+    /// ([`Checkpoint::release`](crate::cancel::Checkpoint)). Task K2 stage
+    /// GREEN part 2: the tail of one module's recovery was the census's
+    /// largest stretch, and freeing the copies is part of it.
+    pub(crate) fn release(self, checkpoint: &Checkpoint<'_>) {
+        let mut buried: Buried = (Vec::new(), Vec::new());
+        for section in self.sections {
+            section.bytes.into_owned_segments(&mut buried);
+        }
+        checkpoint.release(buried);
+    }
 }
 
 /// The bytes a cancelled read of a module had copied, handed to the
@@ -2176,6 +2189,9 @@ pub(crate) fn recover(
             checkpoint,
         )?
     };
+    if checkpoint.poll() {
+        return Err(PeRttiError::Cancelled);
+    }
     if !options.skip_code_scan && !options.skip_rttiless {
         sink.note(
             diagnostics::RTTI_SCAN_SUMMARY,
@@ -2202,6 +2218,9 @@ pub(crate) fn recover(
                 "the vtables without RTTI reached MAX_RTTI_VTABLES ({MAX_RTTI_VTABLES}): the heads past it were not walked"
             ),
         );
+    }
+    if checkpoint.poll() {
+        return Err(PeRttiError::Cancelled);
     }
     let info = TypeInfo {
         image_base: module.base,

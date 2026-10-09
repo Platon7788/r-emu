@@ -167,6 +167,43 @@
 //! | `PE0178` | `teb-no-such-world` | Refused | [`TebRefusal::NoSuchWorld`](crate::teb_worlds::TebRefusal) — the dump's TEBs show the process has no world of that width (task PEB-TEB64 fix round 1) |
 //! | `PE0179` | `teb-listed-widths-disagree` | Refused | [`TebRefusal::ListedWidthsDisagree`](crate::teb_worlds::TebRefusal) — the thread list holds proven TEBs of both widths, so an uncaptured one's width is not decided (task PEB-TEB64 fix round 1) |
 //! | `PE0180` | `teb-unverified` | Note | a TEB used at [`TebProof::Unverified`](crate::teb_worlds::TebProof) — the thread list's address taken by the standard writers' convention because no listed TEB of any thread is captured — recorded at every use ([`ProvenTeb::unverified_note`](crate::teb_worlds::ProvenTeb::unverified_note)) (task PEB-TEB64 fix round 1) |
+//! | `PE0190` | `census-types-not-recovered` | Refused | a module whose types the object census could not recover, from the dump or from its file: no object of its classes is reported ([`census_of_dump`](crate::objects::census_of_dump), task K2) |
+//! | `PE0191` | `census-stack-unbounded` | Refused | a thread's stack the object census does not read as a bounded live range — since stage GREEN part 2 that includes a world it **drops** (a TEB of that world that does not prove, a `StackBase`/`StackLimit` the dump does not hold, a `StackLimit` at or above `StackBase`, an architecture whose stacks the census does not read: subject `thread <id> <N>-bit stack` or `every thread's stack`), and a world the dump holds no vftable of is passed over in silence instead; and otherwise a world whose stack pointer the dump does not hold — the 32-bit world of a 64-bit writer's WOW64 thread is read from its WOW64 CPU area when the dump proves it, so this is the rest: a context refused (the message leads with the `PE0200`..`PE0212` code and sentence), or a stack pointer outside the stack: read whole, it reaches nothing and no construction or destruction is judged from it ([`census`](crate::objects::census), task K2; the WOW64 context, task WOW64-CTX) |
+//! | `PE0192` | `census-functions-not-recovered` | Refused | a module with types whose function map could not be built: the census has no list of its functions, so a frame in its code is named only by the flow of an entry it can reach another way — a destructor its walk found, or the target of a direct call before another return address on the stack — and a frame it cannot name judges nothing ([`census_of_dump`](crate::objects::census_of_dump), task K2; the wording corrected in stage GREEN part 2, which measured that the flow path still judges) |
+//! | `PE0193` | `census-capped` | Refused | the object census stopped at [`MAX_CANDIDATE_WORDS`](crate::objects::MAX_CANDIDATE_WORDS) vptr-like words; the objects past them are not reported (task K2) |
+//! | `PE0194` | `census-analysis-capped` | Refused | the object census reached one of its ceilings — [`MAX_CENSUS_MODULES`](crate::limits::MAX_CENSUS_MODULES) modules or [`MAX_CENSUS_IMAGE_BYTES`](crate::limits::MAX_CENSUS_IMAGE_BYTES) bytes of mapped image analysed (the records it holds the least evidence of types for are the ones cut, and their code counts as never read), a vftable head of a width that is neither 4 nor 8, a thread world of such a width, [`MAX_VPTR_STORES`](crate::objects::MAX_VPTR_STORES) store matches, [`MAX_FLOW_STEPS`](crate::objects::MAX_FLOW_STEPS) flow steps (in preparation or in the census), [`MAX_CODE_ADDRESSES`](crate::objects::MAX_CODE_ADDRESSES) return-address candidates, or the destructor walk's bound — named in the subject; and, subject `module set`, the dump's module set refused (a ceiling of [`module_set`](crate::MinidumpLoader::module_set)), so only the module list is analysed (the integration of task MODSRC); the work past it is not done, and every object whose construction or destruction would rest on it is `object.lifecycle.unknown` (task K2) |
+//! | `PE0195` | `census-code-not-captured` | Refused | an executable section of a module the object census could not read whole — neither the dump nor the module's file supplies some of its bytes: the vptr stores in the unread bytes are not known, so a thread frame whose return address lies in that section decides nothing and every object it would have judged is `object.lifecycle.unknown` (task K2 stage GREEN part 2) |
+//! | `PE0196` | `census-object-suppressed` | Refused | vptr words the object census found and did not report as objects, by the two rules that cannot tell a copy from an instance: a zero tail where a real instance of the class has a non-zero one (a decoy), and a lone object on a stack whose pointer the dump does not hold. Counted and listed by address, so a reader of the facts sees what was withheld (task K2 stage GREEN part 2) |
+//! | `PE0197` | `census-lifecycle-undecided` | Refused | objects a thread holds whose construction or destruction the object census could not decide, each `object.lifecycle.unknown`: one per thread world (subject `thread <id> <N>-bit lifecycle`, or `every thread lifecycle` for a ceiling that is no thread's), naming why — a frame in code the census did not read, a call its flow does not reach or reaches with an unknown state, a store not on every path, a register it cannot prove is `this`, a class no destructor walk covers, a ceiling — and listing the objects by start. It excuses no empty census (task K2 fix round G3) |
+//! | `PE0200` | `context-recorded-unreadable` | Refused | [`Wow64ContextRefusal::RecordedUnreadable`](crate::wow64_context::Wow64ContextRefusal) — the dump's own record of a thread's context at the presented width could not be read (task WOW64-CTX) |
+//! | `PE0201` | `context-no-such-thread` | Refused | [`Wow64ContextRefusal::NoSuchThread`](crate::wow64_context::Wow64ContextRefusal) — the thread list has no thread of that id (task WOW64-CTX) |
+//! | `PE0202` | `context-unsupported-architecture` | Refused | [`Wow64ContextRefusal::UnsupportedArchitecture`](crate::wow64_context::Wow64ContextRefusal) — an ARM64 dump has no x86 register file (task WOW64-CTX) |
+//! | `PE0203` | `context-not-recorded` | Refused | [`Wow64ContextRefusal::NotRecorded`](crate::wow64_context::Wow64ContextRefusal) — the dump presents the 32-bit world and the 64-bit context was asked for: no writer of that width records one (task WOW64-CTX) |
+//! | `PE0204` | `context-teb64-not-proven` | Refused | [`Wow64ContextRefusal::Teb64NotProven`](crate::wow64_context::Wow64ContextRefusal) — the thread's TEB64 is not proven by its self-pointer, so its WOW64 CPU area slot is not read (task WOW64-CTX) |
+//! | `PE0205` | `context-not-shown-wow64` | Refused | [`Wow64ContextRefusal::NotShownWow64`](crate::wow64_context::Wow64ContextRefusal) — the thread's TEB32 sibling is not proven, so `TlsSlots[1]` is not shown to name a CPU area (task WOW64-CTX) |
+//! | `PE0206` | `context-unknown-code-segment` | Refused | [`Wow64ContextRefusal::UnknownCodeSegment`](crate::wow64_context::Wow64ContextRefusal) — the recorded 64-bit context's CS is neither `0x33` (state in the CPU area) nor `0x23` (the frame is the 32-bit state) (task WOW64-CTX) |
+//! | `PE0207` | `context-cpu-slot-not-captured` | Refused | [`Wow64ContextRefusal::SlotNotCaptured`](crate::wow64_context::Wow64ContextRefusal) — the TEB64's `TlsSlots[1]` (`WOW64_TLS_CPURESERVED`) is not in the dump (task WOW64-CTX) |
+//! | `PE0208` | `context-cpu-slot-zero` | Refused | [`Wow64ContextRefusal::SlotZero`](crate::wow64_context::Wow64ContextRefusal) — the TEB64's `TlsSlots[1]` is zero: no CPU area (task WOW64-CTX) |
+//! | `PE0209` | `context-cpu-area-not-captured` | Refused | [`Wow64ContextRefusal::AreaNotCaptured`](crate::wow64_context::Wow64ContextRefusal) — some byte of the CPU area's header or x86 `CONTEXT` is not in the dump (task WOW64-CTX) |
+//! | `PE0210` | `context-cpu-area-not-i386` | Refused | [`Wow64ContextRefusal::AreaNotI386`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's `Machine` is not `IMAGE_FILE_MACHINE_I386` (task WOW64-CTX) |
+//! | `PE0211` | `context-cpu-area-flags-unknown` | Refused | [`Wow64ContextRefusal::AreaFlagsUnknown`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's `Flags` carry a bit outside the measured `0x3` (task WOW64-CTX) |
+//! | `PE0212` | `context-cpu-area-context-incomplete` | Refused | [`Wow64ContextRefusal::AreaContextFlagsIncomplete`](crate::wow64_context::Wow64ContextRefusal) — the CPU area's context lacks one of `CONTEXT_i386`, `CONTROL`, `INTEGER`, `EXTENDED_REGISTERS` (task WOW64-CTX) |
+//! | `PE0220` | `module-set-unnamed` | Degraded | an image of [`ModuleSet`](crate::minidump_modules::ModuleSet) that no source names — the module list does not hold it, no `Ldr` entry was read for it, its export directory names no DLL and its debug directory carries no PDB path; reported by address, never as named (task MODSRC) |
+//! | `PE0221` | `module-set-loader-lists-unreadable` | Degraded | `PEB.Ldr` could not be read, so no image is in the set by its loader entry and no name in it comes from `FullDllName` or `BaseDllName` (task MODSRC) |
+//! | `PE0222` | `module-set-no-memory-info` | Degraded | the dump carries no usable `MemoryInfoListStream`, so no image is in the set by its `MEM_IMAGE` region and a swept header's region type is not known (task MODSRC) |
+//! | `PE0223` | `module-set-without-bytes` | Degraded | images of the set the dump holds no byte of, counted in one entry: nothing is read out of them, so an analysis over them is empty rather than negative (task MODSRC) |
+//! | `PE0224` | `module-set-duplicate-base` | Note | two images of the set at one base — the shape a WoW64 dump read as the x86-64 process it describes has, where the process image is listed twice (task MODSRC) |
+//! | `PE0225` | `module-set-not-a-mapped-image` | Note | a page-aligned `MZ`/`PE` header no source covers that is **not** a module of the process: the memory manager maps no image there, or its bytes lie in file layout (task MODSRC) |
+//! | `PE0226` | `module-set-layout-undecided` | Degraded | a page-aligned `MZ`/`PE` header no source covers that nothing decides: no executable evidence, and no memory-manager evidence that it is a data view (no memory-info row holds it, or its allocation's rows cannot be read because the writer does not record `AllocationBase`). Its [`HeaderLayout`](crate::minidump_modules::HeaderLayout) is only a hint — whether it is a module is not known (task MODSRC; k2int S1, S4) |
+//! | `PE0227` | `module-set-extent-not-proven` | Degraded | an image whose extent rests on its claim alone — the header at its base does not declare it, or the `MEM_IMAGE` allocation does not reach that far ([`ModuleExtent`](crate::minidump_modules::ModuleExtent)); its claimed range suppresses no evidence of another image inside it (task MODSRC fix round 1) |
+//! | `PE0228` | `module-set-images-overlap` | Degraded | two images of the set claim overlapping ranges, both reported with both extents and whether each is proven — the shape an over-claiming or tampered module entry has (task MODSRC fix round 1) |
+//! | `PE0229` | `module-set-ceiling` | Refused | the set reached `MAX_HIDDEN_MODULES` images and stopped before adding one, naming its base: a dump built to exhaust the reader (task MODSRC fix round 1) |
+//! | `PE0230` | `module-set-inside-a-claimed-range` | Degraded | a page-aligned `MZ`/`PE` header inside another image's **claimed** range on a dump whose memory-info list cannot say whether an image is mapped there: a module of the process and PE-like data inside that image are not told apart from these bytes, so it is a member of the set ([`ModuleProvenance::InsideClaimedRange`](crate::minidump_modules::ModuleProvenance)) and reported as undecided rather than treated as known (task MODSRC fix round 2); `hidden_modules` names the same fact, for a header or a `MEM_IMAGE` region inside a listed module's unproven claim, and reports neither as hidden nor as covered |
+//! | `PE0231` | `module-set-allocation-bases-unrecorded` | Degraded | the memory-info list's `AllocationBase` is not what the memory manager said for some image — rows inside an image whose header the dump holds name another base (one writer records each region's own `BaseAddress`) — or nothing could check it: for those images it is not read as evidence (nowhere, when most images do not record it), images are grouped by headers and contiguous `MEM_IMAGE` rows, and an extent's second witness is its typed run; judged per image, named once per dump (task MODSRC fix round 3; per image since its security review). `hidden_modules` refuses on it, because its header sweep reads `AllocationBase` |
+//! | `PE0232` | `module-set-allocation-bases-inconsistent` | Degraded | the memory-info list records allocation bases for most images whose headers the dump holds and not for some, listing them: a writer either records the field or does not, so this is a sign of edited rows rather than a writer's habit; those images are judged without it (task MODSRC, security review of `81442119`) |
+//! | `PE0233` | `module-set-names-disagree` | Note | the sources that name an image of the set — the module list, either world's `Ldr` entries, the export directory — disagree about its file name: the first by authority is its name, the others are kept in `SetModule::other_names` (task MODSRC fix round M-FINAL) |
+//! | `PE0234` | `memory-info-rows-disagree` | Degraded | the memory-info list gives more than one row at a base and they disagree about the region: both doors read them as one — `MEM_IMAGE` if either is, never `MEM_MAPPED` unless both are, committed, and executable in `Protect` or `AllocationProtect` where either says so, the larger size — and name it once per dump; `hidden_modules` refuses on it (task MODSRC fix round M-FINAL) |
+//! | `PE0235` | `module-set-loader-world-unread` | Note | the other world's `PEB.Ldr` (a WOW64 process's other width) was not read because the dump does not prove its PEB: the images only that world's loader names are not in the set by it (task MODSRC fix round M-FINAL) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -844,6 +881,98 @@ pub const TEB_NO_SUCH_WORLD: &str = "PE0178";
 pub const TEB_LISTED_WIDTHS_DISAGREE: &str = "PE0179";
 /// `PE0180`. A note, not a refusal: a TEB used at its lowest tier.
 pub const TEB_UNVERIFIED: &str = "PE0180";
+/// `PE0190` — see the module doc's table (task K2).
+pub const CENSUS_TYPES_NOT_RECOVERED: &str = "PE0190";
+/// `PE0191`.
+pub const CENSUS_STACK_UNBOUNDED: &str = "PE0191";
+/// `PE0192`.
+pub const CENSUS_FUNCTIONS_NOT_RECOVERED: &str = "PE0192";
+/// `PE0193`.
+pub const CENSUS_CAPPED: &str = "PE0193";
+/// `PE0194`.
+pub const CENSUS_ANALYSIS_CAPPED: &str = "PE0194";
+/// `PE0195`.
+pub const CENSUS_CODE_NOT_CAPTURED: &str = "PE0195";
+/// `PE0196`.
+pub const CENSUS_OBJECT_SUPPRESSED: &str = "PE0196";
+/// `PE0197` (task K2 fix round G3).
+pub const CENSUS_LIFECYCLE_UNDECIDED: &str = "PE0197";
+
+// Task WOW64-CTX: the refusals of a thread's context of a width, one code
+// per `wow64_context::Wow64ContextRefusal` variant, in the block from PE0200.
+/// `PE0200`.
+pub const CONTEXT_RECORDED_UNREADABLE: &str = "PE0200";
+/// `PE0201`.
+pub const CONTEXT_NO_SUCH_THREAD: &str = "PE0201";
+/// `PE0202`.
+pub const CONTEXT_UNSUPPORTED_ARCHITECTURE: &str = "PE0202";
+/// `PE0203`.
+pub const CONTEXT_NOT_RECORDED: &str = "PE0203";
+/// `PE0204`.
+pub const CONTEXT_TEB64_NOT_PROVEN: &str = "PE0204";
+/// `PE0205`.
+pub const CONTEXT_NOT_SHOWN_WOW64: &str = "PE0205";
+/// `PE0206`.
+pub const CONTEXT_UNKNOWN_CODE_SEGMENT: &str = "PE0206";
+/// `PE0207`.
+pub const CONTEXT_CPU_SLOT_NOT_CAPTURED: &str = "PE0207";
+/// `PE0208`.
+pub const CONTEXT_CPU_SLOT_ZERO: &str = "PE0208";
+/// `PE0209`.
+pub const CONTEXT_CPU_AREA_NOT_CAPTURED: &str = "PE0209";
+/// `PE0210`.
+pub const CONTEXT_CPU_AREA_NOT_I386: &str = "PE0210";
+/// `PE0211`.
+pub const CONTEXT_CPU_AREA_FLAGS_UNKNOWN: &str = "PE0211";
+/// `PE0212`.
+pub const CONTEXT_CPU_AREA_CONTEXT_INCOMPLETE: &str = "PE0212";
+
+// Task MODSRC's block, `PE0220`..`PE0226` — the authoritative module set
+// (`minidump_modules::module_set`). It starts at `PE0220` rather than at the
+// next free number because wave B's `PE0190`..`PE0194` and `PE0200`..`PE0212`
+// were issued in parallel on another branch: codes are never renumbered, so
+// each strand takes a block of its own.
+
+/// `PE0220`. An image of the set no source names.
+pub const MODULE_SET_UNNAMED: &str = "PE0220";
+/// `PE0221`. `PEB.Ldr` was not readable, so that source was not consulted.
+pub const MODULE_SET_LOADER_LISTS_UNREADABLE: &str = "PE0221";
+/// `PE0222`. No usable memory-info list, so the `MEM_IMAGE` source was not
+/// consulted and a swept header's region type is not known.
+pub const MODULE_SET_NO_MEMORY_INFO: &str = "PE0222";
+/// `PE0223`. Images of the set the dump holds no byte of, counted once.
+pub const MODULE_SET_WITHOUT_BYTES: &str = "PE0223";
+/// `PE0224`. A note: two images of the set at one base.
+pub const MODULE_SET_DUPLICATE_BASE: &str = "PE0224";
+/// `PE0225`. A note: a page-aligned PE header that is not a module.
+pub const MODULE_SET_NOT_A_MAPPED_IMAGE: &str = "PE0225";
+/// `PE0226`. A page-aligned PE header that nothing decides: no executable
+/// evidence, and no memory-manager evidence that it is a data view. Either no
+/// memory-info row holds it, or the rows of its allocation cannot be read
+/// because the writer does not record `AllocationBase`. Its layout is only a
+/// hint.
+pub const MODULE_SET_LAYOUT_UNDECIDED: &str = "PE0226";
+/// `PE0227`. An image whose extent rests on its claim alone.
+pub const MODULE_SET_EXTENT_NOT_PROVEN: &str = "PE0227";
+/// `PE0228`. Two images of the set claim overlapping ranges.
+pub const MODULE_SET_IMAGES_OVERLAP: &str = "PE0228";
+/// `PE0229`. The set reached its ceiling and stopped, naming the base it did not
+/// add.
+pub const MODULE_SET_CEILING: &str = "PE0229";
+/// `PE0230`. A header inside another image's claimed range that this dump cannot
+/// decide: in the set, and named as undecided.
+pub const MODULE_SET_INSIDE_CLAIMED_RANGE: &str = "PE0230";
+/// `PE0231`. The dump's `AllocationBase` is not evidence: named once per dump.
+pub const MODULE_SET_ALLOCATION_BASES_UNRECORDED: &str = "PE0231";
+/// `PE0232`. Most images record `AllocationBase` and some do not: the dump is
+/// inconsistent with itself, named once with the images listed.
+pub const MODULE_SET_ALLOCATION_BASES_INCONSISTENT: &str = "PE0232";
+/// `PE0233`. A note: the sources disagree about an image's name.
+pub const MODULE_SET_NAMES_DISAGREE: &str = "PE0233";
+/// `PE0234`. Memory-info rows at one base disagree about the region.
+pub const MEMORY_INFO_ROWS_DISAGREE: &str = "PE0234";
+/// `PE0235`. A note: the other world's loader lists were not read.
+pub const MODULE_SET_LOADER_WORLD_UNREAD: &str = "PE0235";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1511,6 +1640,191 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "teb-unverified",
         severities: &[Severity::Note],
     },
+    CodeEntry {
+        code: CENSUS_TYPES_NOT_RECOVERED,
+        name: "census-types-not-recovered",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_STACK_UNBOUNDED,
+        name: "census-stack-unbounded",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_FUNCTIONS_NOT_RECOVERED,
+        name: "census-functions-not-recovered",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_CAPPED,
+        name: "census-capped",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_ANALYSIS_CAPPED,
+        name: "census-analysis-capped",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_CODE_NOT_CAPTURED,
+        name: "census-code-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_OBJECT_SUPPRESSED,
+        name: "census-object-suppressed",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CENSUS_LIFECYCLE_UNDECIDED,
+        name: "census-lifecycle-undecided",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_RECORDED_UNREADABLE,
+        name: "context-recorded-unreadable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_NO_SUCH_THREAD,
+        name: "context-no-such-thread",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_UNSUPPORTED_ARCHITECTURE,
+        name: "context-unsupported-architecture",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_NOT_RECORDED,
+        name: "context-not-recorded",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_TEB64_NOT_PROVEN,
+        name: "context-teb64-not-proven",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_NOT_SHOWN_WOW64,
+        name: "context-not-shown-wow64",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_UNKNOWN_CODE_SEGMENT,
+        name: "context-unknown-code-segment",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_SLOT_NOT_CAPTURED,
+        name: "context-cpu-slot-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_SLOT_ZERO,
+        name: "context-cpu-slot-zero",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_NOT_CAPTURED,
+        name: "context-cpu-area-not-captured",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_NOT_I386,
+        name: "context-cpu-area-not-i386",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_FLAGS_UNKNOWN,
+        name: "context-cpu-area-flags-unknown",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CONTEXT_CPU_AREA_CONTEXT_INCOMPLETE,
+        name: "context-cpu-area-context-incomplete",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MODULE_SET_UNNAMED,
+        name: "module-set-unnamed",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_LOADER_LISTS_UNREADABLE,
+        name: "module-set-loader-lists-unreadable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_NO_MEMORY_INFO,
+        name: "module-set-no-memory-info",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_WITHOUT_BYTES,
+        name: "module-set-without-bytes",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_DUPLICATE_BASE,
+        name: "module-set-duplicate-base",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MODULE_SET_NOT_A_MAPPED_IMAGE,
+        name: "module-set-not-a-mapped-image",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MODULE_SET_LAYOUT_UNDECIDED,
+        name: "module-set-layout-undecided",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_EXTENT_NOT_PROVEN,
+        name: "module-set-extent-not-proven",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_IMAGES_OVERLAP,
+        name: "module-set-images-overlap",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_CEILING,
+        name: "module-set-ceiling",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MODULE_SET_INSIDE_CLAIMED_RANGE,
+        name: "module-set-inside-a-claimed-range",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_ALLOCATION_BASES_UNRECORDED,
+        name: "module-set-allocation-bases-unrecorded",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_ALLOCATION_BASES_INCONSISTENT,
+        name: "module-set-allocation-bases-inconsistent",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_NAMES_DISAGREE,
+        name: "module-set-names-disagree",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: MEMORY_INFO_ROWS_DISAGREE,
+        name: "memory-info-rows-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: MODULE_SET_LOADER_WORLD_UNREAD,
+        name: "module-set-loader-world-unread",
+        severities: &[Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1606,6 +1920,36 @@ mod tests {
             known_code("PE0181"),
             None,
             "PEB-TEB64 issued PE0170..PE0180 (PE0180 in its fix round 1), nothing past it"
+        );
+        assert_eq!(known_code("PE0190"), Some("PE0190"));
+        assert_eq!(known_code("PE0193"), Some("PE0193"));
+        assert_eq!(known_code("PE0194"), Some("PE0194"));
+        assert_eq!(known_code("PE0195"), Some("PE0195"));
+        assert_eq!(known_code("PE0196"), Some("PE0196"));
+        assert_eq!(known_code("PE0197"), Some("PE0197"));
+        assert_eq!(
+            known_code("PE0198"),
+            None,
+            "K2 issued PE0190..PE0197 (PE0194 in its resource-bound round, PE0195 and PE0196 in stage GREEN part 2, PE0197 in fix round G3), nothing past it"
+        );
+        assert_eq!(known_code("PE0200"), Some("PE0200"));
+        assert_eq!(known_code("PE0212"), Some("PE0212"));
+        assert_eq!(
+            known_code("PE0213"),
+            None,
+            "WOW64-CTX issued PE0200..PE0212, nothing past it"
+        );
+        assert_eq!(known_code("PE0220"), Some("PE0220"));
+        assert_eq!(known_code("PE0235"), Some("PE0235"));
+        assert_eq!(
+            known_code("PE0236"),
+            None,
+            "MODSRC issued PE0220..PE0235 (PE0227..PE0229 in its fix round 1, PE0230 in round 2, PE0231 in round 3, PE0232 after its security review, PE0233..PE0235 in round M-FINAL), nothing past it"
+        );
+        assert_eq!(
+            known_code("PE0219"),
+            None,
+            "MODSRC's block starts at PE0220; PE0190..PE0197 (K2) and PE0200..PE0212 (WOW64-CTX) belong to other strands and PE0213..PE0219 are unissued"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

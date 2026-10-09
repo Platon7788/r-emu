@@ -384,3 +384,53 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + teb_worlds::TebRefusal
 + teb_worlds::TebWidth
 + teb_worlds::WOW64_TEB_DISTANCE
+
+version 19 additive 2026-10-03 (task K2: the object census of a dump, drafted for VectRE's sign-off; no engine registry; task WOW64-CTX folded in before publication: a thread's context at a width, the 32-bit one of a WOW64 thread; task MODSRC folded in before publication: the authoritative module set of a dump, MinidumpLoader::module_set, and the census reads it)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# rdex::objects
++ objects::Census
++ objects::CensusInput
++ objects::CensusOptions
++ objects::CensusStatus
++ objects::ClassExactness
++ objects::FunctionSpan
++ objects::ImageSpan
++ objects::ImageTypes
++ objects::Lifecycle
++ objects::LifecycleBasis
++ objects::LifecycleReason
++ objects::LifecycleState
++ objects::MAX_CANDIDATE_WORDS
++ objects::ObjectLocation
++ objects::ObjectProof
++ objects::ObjectState
++ objects::ObjectTier
++ objects::Prepared
++ objects::ReportedObject
++ objects::ThreadRoots
++ objects::TypesReason
++ objects::VftableHead
++ objects::VptrStore
++ objects::census
++ objects::census_of_dump
++ objects::function_spans
++ objects::heads_of
++ objects::prepare
++ objects::write_facts
+# The answer of MinidumpLoader::thread_context_of_width (task WOW64-CTX)
++ wow64_context::ContextOfWidth
++ wow64_context::ContextSource
++ wow64_context::Wow64ContextRefusal
+# The answer of MinidumpLoader::module_set / module_set_with (task MODSRC)
++ limits::MAX_MODULE_SET_NAME
++ limits::MAX_MODULE_SET_NAMES_PER_BASE
++ minidump_modules::HeaderLayout
++ minidump_modules::HeaderVerdict
++ minidump_modules::ModuleCapture
++ minidump_modules::ModuleExtent
++ minidump_modules::ModuleName
++ minidump_modules::ModuleNameSource
++ minidump_modules::ModuleProvenance
++ minidump_modules::ModuleSet
++ minidump_modules::SetModule
++ minidump_modules::TypedRun

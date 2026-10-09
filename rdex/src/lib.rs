@@ -71,6 +71,7 @@ pub mod unwind;
 pub mod vm_context;
 pub mod win32_call;
 pub mod winapi;
+pub mod wow64_context;
 pub mod zero_fill;
 // Wave 6 task 4: provenance and identity (kept together, after the
 // alphabetical list, so the hunk is one).
@@ -102,6 +103,8 @@ pub mod rtti;
 // only RTTI), and the virtual-call query.
 pub mod evidence;
 pub mod virtual_calls;
+// Task K2: live C++ objects in a dump. The census, not an engine registry.
+pub mod objects;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;
@@ -285,7 +288,9 @@ pub use call_stack::{
 };
 pub use minidump_modules::{
     CrashSummary, DiskImageOptions, DiskImageOutcome, DiskImageRefusal, DumpWithDiskImages,
-    HiddenEvidence, HiddenModule, IdentityCheck, RecordedPathShape,
+    HeaderLayout, HeaderVerdict, HiddenEvidence, HiddenModule, IdentityCheck, ModuleCapture,
+    ModuleExtent, ModuleName, ModuleNameSource, ModuleProvenance, ModuleSet, RecordedPathShape,
+    SetModule, TypedRun,
 };
 pub use minidump_streams::{
     MiscInfo, parse_comment_stream_a, parse_comment_stream_w, parse_misc_info,

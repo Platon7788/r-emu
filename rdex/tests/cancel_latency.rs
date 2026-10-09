@@ -354,6 +354,89 @@ struct Asks {
     last_thread: Option<std::thread::ThreadId>,
     last_process: Option<u64>,
     largest_cpu: Option<Duration>,
+    /// Under `RDEX_LATENCY_WHERE=1` (task K2 fix round G5b): the stack of
+    /// the last ask, kept unresolved, and — for the largest gap — the rdex
+    /// frames of the ask that began it and of the one that ended it, with
+    /// their ask numbers: *where* the uncancellable stretch is, which a
+    /// loaded host cannot move.
+    prev_stack: Option<Arc<std::backtrace::Backtrace>>,
+    /// Resolved after the run (a symbol lookup inside it is itself a gap).
+    largest_where: Option<Located>,
+    /// Under `RDEX_LATENCY_WHERE_MIN=<ms>` as well: every gap at least that
+    /// long, with both ends (at most 32), so a stretch split by new asks can
+    /// be followed.
+    long_gaps: Vec<(Duration, Located)>,
+}
+
+/// A gap's ask number and the stacks at its two ends.
+type Located = (
+    usize,
+    Option<Arc<std::backtrace::Backtrace>>,
+    Arc<std::backtrace::Backtrace>,
+);
+
+impl Asks {
+    /// Every recorded long gap, resolved now that the run is over.
+    fn long_gaps(&self) -> Vec<String> {
+        self.long_gaps
+            .iter()
+            .map(|(gap, (count, began, ended))| {
+                let began = began
+                    .as_deref()
+                    .map_or_else(|| "(the call's start)".to_string(), rdex_frames);
+                format!(
+                    "{:.2} ms from ask {count} at [{began}] to [{}]",
+                    gap.as_secs_f64() * 1e3,
+                    rdex_frames(ended)
+                )
+            })
+            .collect()
+    }
+
+    /// Where the largest gap ran, resolved now that the run is over.
+    fn largest_where(&self) -> Option<String> {
+        let (count, began, ended) = self.largest_where.as_ref()?;
+        let began = began
+            .as_deref()
+            .map_or_else(|| "(the call's start)".to_string(), rdex_frames);
+        Some(format!(
+            "from ask {count} at [{began}] to ask {} at [{}]",
+            count + 1,
+            rdex_frames(ended)
+        ))
+    }
+}
+
+/// The rdex frames of `stack`, innermost first, the probe's own left out.
+fn rdex_frames(stack: &std::backtrace::Backtrace) -> String {
+    let text = stack.to_string();
+    let mut frames: Vec<String> = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        let Some((_, name)) = line.split_once(": ") else {
+            continue;
+        };
+        // The innermost rdex frame's source line: which ask it was.
+        if frames.is_empty()
+            && name.starts_with("rdex::")
+            && !name.starts_with("rdex::cancel")
+            && let Some(at) = lines.peek().and_then(|l| l.trim().strip_prefix("at "))
+        {
+            let at = at.rsplit(['/', '\\']).next().unwrap_or(at);
+            frames.push(at.to_string());
+        }
+        if name.starts_with("rdex::") && !name.starts_with("rdex::cancel") {
+            let short = name.rsplit_once("::h").map_or(name, |(n, _)| n);
+            if frames.last().is_none_or(|f| f != short) {
+                frames.push(short.to_string());
+            }
+        }
+        if frames.len() == 4 {
+            break;
+        }
+    }
+    frames.join(" < ")
 }
 
 /// The wall-clock ceiling no gap and no cancel may pass, host or not (fix
@@ -427,20 +510,39 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         last_thread: None,
         last_process: None,
         largest_cpu: None,
+        prev_stack: None,
+        largest_where: None,
+        long_gaps: Vec::new(),
     }));
+    let long_min = std::env::var("RDEX_LATENCY_WHERE_MIN")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis);
+    let locate = std::env::var_os("RDEX_LATENCY_WHERE").is_some_and(|v| v == "1");
     // Calibrated before the run, so the calibration's wait is not inside it.
     let _ = cycle_rate();
     let seen = asks.clone();
     let recording: CancelProbe = Arc::new(move || {
         let cpu = thread_cycles();
         let process = process_cycles();
+        let stack = locate.then(|| Arc::new(std::backtrace::Backtrace::force_capture()));
         let mut asks = seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = asks.start.elapsed();
         let gap = now.saturating_sub(asks.last);
         let this = std::thread::current().id();
+        if let (Some(min), Some(end)) = (long_min, &stack)
+            && gap >= min
+            && asks.long_gaps.len() < 32
+        {
+            let entry = (gap, (asks.count, asks.prev_stack.clone(), end.clone()));
+            asks.long_gaps.push(entry);
+        }
         if gap > asks.largest {
+            if let Some(end) = &stack {
+                asks.largest_where = Some((asks.count, asks.prev_stack.clone(), end.clone()));
+            }
             asks.largest = gap;
             asks.largest_ends = now;
             asks.largest_cpu = match (cpu, asks.threads_cpu.get(&this)) {
@@ -486,6 +588,9 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         asks.last_thread = Some(this);
         asks.last_process = process;
         asks.count += 1;
+        if stack.is_some() {
+            asks.prev_stack = stack;
+        }
         false
     });
     {
@@ -604,6 +709,12 @@ fn stops_within_the_bound(door: &Door) {
     // and made the doors that ran next measure the disk.)
     let cold = if door.dump {
         let (asks, total) = recorded_run(door);
+        if let Some(at) = asks.largest_where() {
+            eprintln!(
+                "LATENCY WHERE {name} (cold): the largest gap ({:.2} ms) runs {at}",
+                ms(asks.largest)
+            );
+        }
         within(&asks, total, "cold");
         Some((asks, total))
     } else {
@@ -613,6 +724,15 @@ fn stops_within_the_bound(door: &Door) {
         None
     };
     let (asks, total) = recorded_run(door);
+    if let Some(at) = asks.largest_where() {
+        eprintln!(
+            "LATENCY WHERE {name}: the largest gap ({:.2} ms) runs {at}",
+            ms(asks.largest)
+        );
+    }
+    for gap in asks.long_gaps() {
+        eprintln!("LATENCY GAP {name}: {gap}");
+    }
     within(&asks, total, "warm");
     let mut latencies: Vec<(Duration, Option<Duration>)> = Vec::new();
     let mut after_completion = 0usize;
@@ -627,12 +747,23 @@ fn stops_within_the_bound(door: &Door) {
         type Mark = (Option<(std::thread::ThreadId, u64)>, Option<u64>, bool);
         let before_true: Arc<Mutex<Mark>> = Arc::new(Mutex::new((None, None, false)));
         let mark = before_true.clone();
+        // Under `RDEX_LATENCY_WHERE=1` (fix round G5b): the stack of the
+        // ask that first answered `true`, resolved after the call.
+        let locate = std::env::var_os("RDEX_LATENCY_WHERE").is_some_and(|v| v == "1");
+        let first_true: Arc<Mutex<Option<std::backtrace::Backtrace>>> = Arc::new(Mutex::new(None));
+        let first = first_true.clone();
         let timed: CancelProbe = Arc::new(move || {
             let cancel = started.elapsed() >= at;
             let mut mark = mark
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cancel {
+                if locate && !mark.2 {
+                    *first
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(std::backtrace::Backtrace::force_capture());
+                }
                 mark.2 = true;
             } else if !mark.2 {
                 mark.0 = thread_cycles().map(|cycles| (std::thread::current().id(), cycles));
@@ -682,6 +813,19 @@ fn stops_within_the_bound(door: &Door) {
                         BOUND.as_millis(),
                         CEILING.as_millis()
                     ),
+                }
+                if let Some(stack) = first_true
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    eprintln!(
+                        "LATENCY WHERE {name}: a cancel at {:.1} ms returned {:.2} ms later ({}); its first true was asked at [{}]",
+                        ms(at),
+                        ms(latency),
+                        cpu_part(part),
+                        rdex_frames(stack)
+                    );
                 }
                 latencies.push((latency, part));
             }
@@ -1763,6 +1907,24 @@ fn hidden_modules() -> Vec<Door> {
     }]
 }
 
+/// Task MODSRC: the authoritative module set, whose expensive half is the same
+/// header sweep `hidden_modules` pays for.
+fn module_set() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let plain = dumped.clone();
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "MinidumpLoader::module_set_with",
+            "a full dump",
+            move || from_anyhow(plain.loader.module_set(), digest),
+            move |probe| from_anyhow(dumped.loader.module_set_with(&read_options(probe)), digest),
+        )
+    }]
+}
+
 /// Task K1: every heap of the dump, walked from its own metadata.
 fn dump_heaps() -> Vec<Door> {
     let Some(dumped) = dumped() else {
@@ -1790,6 +1952,48 @@ fn dump_heaps() -> Vec<Door> {
                         &dumped.loader,
                         &rdex::dump_heap::HeapWalkOptions::from(&read_options(probe)),
                     ),
+                    |_| true,
+                    digest,
+                )
+            },
+        )
+    }]
+}
+
+/// Task K2: the object census of the dump, over heaps walked once before
+/// any timed call (the heap walk is its own door, [`dump_heaps`]).
+fn census_of_dump() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let heaps = Arc::new(
+        rdex::dump_heap::walk_dump_heaps(&dumped.loader, &rdex::dump_heap::HeapWalkOptions::new())
+            .expect("a walk without a probe is never cancelled"),
+    );
+    let census_options = |probe: Option<CancelProbe>| match probe {
+        Some(probe) => rdex::objects::CensusOptions::new().with_cancel(probe),
+        None => rdex::objects::CensusOptions::new(),
+    };
+    let (plain, plain_heaps) = (dumped.clone(), heaps.clone());
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "objects::census_of_dump",
+            "a full dump",
+            move || {
+                from_typed(
+                    rdex::objects::census_of_dump(
+                        &plain.loader,
+                        &plain_heaps,
+                        &rdex::objects::CensusOptions::new(),
+                    ),
+                    |_| true,
+                    digest,
+                )
+            },
+            move |probe| {
+                from_typed(
+                    rdex::objects::census_of_dump(&dumped.loader, &heaps, &census_options(probe)),
                     |_| true,
                     digest,
                 )
@@ -1922,9 +2126,19 @@ door_tests!(
     hidden_modules_stops_within_100_ms
 );
 door_tests!(
+    module_set,
+    module_set_is_unchanged_and_never_partial,
+    module_set_stops_within_100_ms
+);
+door_tests!(
     dump_heaps,
     dump_heaps_is_unchanged_and_never_partial,
     dump_heaps_stops_within_100_ms
+);
+door_tests!(
+    census_of_dump,
+    census_of_dump_is_unchanged_and_never_partial,
+    census_of_dump_stops_within_100_ms
 );
 door_tests!(
     virtual_calls_resolve_all,
@@ -2305,6 +2519,8 @@ fn where_the_largest_gaps_are() {
         pointer_tables_from_memory,
         iat_candidates,
         hidden_modules,
+        census_of_dump,
+        module_set,
     ];
     for door in families
         .into_iter()
@@ -2475,6 +2691,9 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/function_map/discovery.rs",
     "src/function_map/fingerprint.rs",
     "src/minidump_modules.rs",
+    // Task MODSRC: the module set's own checkpoints, in a submodule of
+    // `minidump_modules` rather than in it.
+    "src/minidump_modules/module_set.rs",
     "src/pe_anomalies.rs",
     "src/pe_identity.rs",
     "src/pe_image.rs",

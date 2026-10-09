@@ -1474,6 +1474,227 @@ pub const MAX_LFH_KEY_CANDIDATES: u64 = 1 << 16;
 /// Enforced by `dump_heap/discover.rs`.
 pub const MAX_HEAP_IMAGE_SECTIONS: u64 = 96;
 
+// ── The object census (task K2) ─────────────────────────────────────────
+
+/// The most modules one object census analyses: 1,024. A dump's module list
+/// is the dump's own, and the heavy per-module work (RTTI recovery and the
+/// function map) is bounded *per module* by [`MAX_IMAGE_SIZE`] and its
+/// neighbours — so without a ceiling across modules the total is
+/// `records × per-module ceiling`, and a hostile dump declaring thousands of
+/// records pointing at one large image multiplies it without limit (the
+/// security review of 73f70865; the per-module caps being intact is why it
+/// hid). The corpus's largest cells list **125** modules (`notepad`, every
+/// writer, 2026-10-05), so this sits 8× above what is measured.
+///
+/// It is a termination guarantee and nothing else: it does not depend on any
+/// classification of the input. What decides *which* modules are analysed is
+/// the order — `objects/dump.rs` ranks the records by the evidence the dump
+/// itself holds that types are there (a PE that parses at the declared base,
+/// with an exception or export directory; then one that parses; then a base
+/// the dump holds bytes at; then one it holds nothing at), deduplicated by
+/// base, so this cuts the tail rather than the head and a hostile prefix of
+/// empty records cannot starve the module that has the RTTI.
+///
+/// Enforced by `objects/dump.rs` (`module_types`, `analysis_order`).
+pub const MAX_CENSUS_MODULES: usize = 1 << 10;
+
+/// The most bytes of mapped image one object census analyses, summed over the
+/// modules it analyses: 4 GiB. The companion of [`MAX_CENSUS_MODULES`]: 1,024
+/// records of 1 GiB each (the per-module [`MAX_IMAGE_SIZE`]) would be a
+/// terabyte, and the module count alone does not bound the work. The corpus's
+/// largest cells declare **354.2 MiB** of `SizeOfImage` over their 125 modules
+/// (`notepad`, 2026-10-05), so this sits 11× above what is measured.
+///
+/// Enforced by `objects/dump.rs` (`analysis_order`).
+pub const MAX_CENSUS_IMAGE_BYTES: u64 = 1 << 32;
+
+/// The most candidate words one object census keeps: 2,000,000. Past it
+/// the scan stops, the status is `refused:cap` and a `PE0193` says so,
+/// rather than growing with a hostile dump. The corpus's largest census
+/// (`notepad`) keeps 25,231.
+///
+/// Enforced by `objects/mod.rs` (`census_under`).
+pub const MAX_CANDIDATE_WORDS: u64 = 2_000_000;
+
+/// The most stores of a vftable head the census's preparation keeps
+/// ([`Prepared::stores`](crate::objects::Prepared::stores)): 1,048,576. A
+/// real image has a few per class with a vftable (its constructors' and its
+/// destructor's); the corpus's largest process has 10,602 (2026-10-03). A section a hostile
+/// image fills with one of the three patterns matches at every byte, and
+/// every match is a flow to follow. Past it the scan stops with a
+/// `PE0194`, and no construction or destruction is judged.
+///
+/// Enforced by `objects/prepare.rs` (`find_stores`).
+pub const MAX_VPTR_STORES: usize = 1 << 20;
+
+/// The most bytes of code the census's store scan reads, over every
+/// section of every module: 2 GiB. A section listed under many modules, or
+/// many overlapping sections of one, is read once each, and this bounds
+/// them together; the scan reads a MiB at a time, so it is time, not
+/// memory, that this caps. The corpus's processes hold tens of MiB of code.
+/// Past it the scan stops with a `PE0194`, and no construction or
+/// destruction is judged.
+///
+/// Enforced by `objects/prepare.rs` (`find_stores`).
+pub const MAX_STORE_SCAN_BYTES: u64 = 1 << 31;
+
+/// The code-analysis steps one phase of the object census spends:
+/// 16,777,216. Preparation (the destructor walk, each store's destructor)
+/// has this many, and the census (the frames of the threads' stacks)
+/// another. A step is an instruction decoded, or an entry or a store
+/// examined; a flow begun costs 64. Each flow is decoded once and kept at
+/// two bytes an instruction, so the steps bound the memory as well: 32 MiB
+/// of flows at most, about a second of decoding. The corpus's largest
+/// phase spent 167,239 in preparation and 41,439 in the census
+/// (2026-10-03): a hundred times under. Past it the phase stops
+/// with a `PE0194`, and what rested on it is `object.lifecycle.unknown`.
+///
+/// Enforced by `objects/prepare.rs` (`Budget`, `flow_from`) and
+/// `objects/mod.rs` (`Lifecycle::new`).
+pub const MAX_FLOW_STEPS: u64 = 1 << 24;
+
+/// The most distinct code words the object census asks whether a call
+/// precedes, over every stack: 262,144. Each is decoded once and kept. A
+/// stack holds a few hundred return addresses (the corpus's largest census
+/// asked about 148, 2026-10-03); a hostile one a code
+/// pointer in every word. Past it the frames are not analysed (`PE0194`),
+/// and an object their threads hold is `object.lifecycle.unknown`.
+///
+/// Enforced by `objects/mod.rs` (`Analysis::sites`).
+pub const MAX_CODE_ADDRESSES: usize = 1 << 18;
+
+/// The most entries tried for one return address, nearest first: 32.
+///
+/// Enforced by `objects/mod.rs` (`Analysis::identify`).
+pub(crate) const MAX_ENTRY_TRIES: usize = 32;
+
+/// The most words the object census reads from one thread's stack in one
+/// world: 262,144, a 1 MiB 32-bit stack whole, 2 MiB of a 64-bit one. A
+/// stack read in part is a `PE0194`, and then no construction or
+/// destruction is judged.
+///
+/// Enforced by `objects/mod.rs` (`read_stacks`).
+pub(crate) const MAX_STACK_WORDS: u64 = 1 << 18;
+
+/// The most words the object census reads from every stack together:
+/// 8,388,608 (128 MiB of `(slot, value)` pairs). A thread list can name
+/// many threads with one stack, and [`MAX_STACK_WORDS`] bounds each alone.
+/// The corpus's largest census read 24,771 (2026-10-03). Past it a stack
+/// is read in part (`PE0194`), and no construction or destruction is
+/// judged.
+///
+/// Enforced by `objects/mod.rs` (`read_stacks`).
+pub(crate) const MAX_TOTAL_STACK_WORDS: u64 = 1 << 23;
+
+/// The most stack slots one function's data flow tracks while it reads what
+/// that function stores through its incoming `this` (task K2, ruling R1):
+/// 64. A function that spills to more than that forgets its oldest slot
+/// instead of growing, and a forgotten spill is a store the flow cannot
+/// prove: the object's lifecycle is then `unknown`, never guessed.
+///
+/// Enforced by `objects/dataflow.rs` (`State::set_slot`).
+pub(crate) const MAX_TRACKED_SLOTS: usize = 64;
+
+/// The most `(stack slot, head)` frame entries the object census keeps over
+/// every stack: 4,194,304. Each return-address word of a stack keeps one
+/// entry per held head its function stores, so a hostile stack of one
+/// return address repeated, into a function that stores many heads, grew
+/// them as `words × heads` (task K2 fix round G4, M-7b). Past it the frames
+/// are not analysed (`PE0194`) and an object their threads hold is
+/// `object.lifecycle.unknown`.
+///
+/// Enforced by `objects/mod.rs` (`Analysis::stack`).
+pub(crate) const MAX_FRAME_ENTRIES: u64 = 1 << 22;
+
+/// The code-analysis steps the object census's search for deleting
+/// destructors may spend, apart from the rest of the preparation: 16,777,216
+/// (task K2 fix round G4, M-4: every vftable slot is tried, and on the
+/// shared budget a large module's search could reach the ceiling that cuts
+/// every lifecycle short). Past it the classes not reached have no seed, and
+/// each of their objects' lifecycles is unknown by itself (`PE0194`, subject
+/// `deleting-destructor search`).
+///
+/// Enforced by `objects/prepare.rs` (`destructors`).
+pub(crate) const MAX_SEED_STEPS: u64 = 1 << 24;
+
+/// The import address table slots the object census reads, over every
+/// module with no vftable of its own, to find one that imports a vftable it
+/// knows: 1,048,576 (task K2 fix round G5 — a `__declspec(dllimport)`
+/// class's constructor inlined in such a module stores the imported head).
+/// Past it every module not yet read counts as importing one: its code is
+/// unread, a frame in it an uncertain boundary, an instruction pointer in
+/// it an incomplete lifecycle certificate (`ip_not_read`).
+///
+/// Enforced by `objects/prepare.rs` (`imports_a_head`).
+pub(crate) const MAX_IMPORT_SLOTS: u64 = 1 << 20;
+
+/// The most words the object census's pool test reads from heap blocks'
+/// headers, over the census: 4,194,304. Only captured words are read; heap
+/// blocks a hostile walk lets overlap would read them again for each. The
+/// pools past it are not reported (`PE0194`): a free slot cannot be told
+/// from a live one without its header.
+///
+/// Enforced by `objects/mod.rs` (`header_slots`).
+pub(crate) const MAX_HEADER_WORDS: u64 = 1 << 22;
+
+/// The most words the object census reads from the modules' writable data
+/// to say an object is reached from a global: 67,108,864 positions, each
+/// read as a 64-bit and a 32-bit word, over the captured bytes only. **It is
+/// the only bound there is** — over every writable section together, which a
+/// hostile module list can repeat — and each hop over a range the dump does
+/// not hold spends one of it, so a sparse section's walk is not free either
+/// (task K2 stage GREEN part 2, A5). There was a share of
+/// [`MAX_STACK_WORDS`] positions a section as well; it is gone, because a
+/// real `.data` reached it on every corpus cell and the `PE0194` saying so
+/// would have excused two of the comparator's violation checks on every
+/// dump. Past this one, a `PE0194` says the `object.reach.global` proofs are
+/// not all given: a proof left out lowers a tier, it never names a state.
+///
+/// Enforced by `objects/mod.rs` (`pointers_in`).
+pub(crate) const MAX_GLOBAL_WORDS: u64 = 1 << 26;
+
+/// The most functions the object census's destructor walk visits, over
+/// every module: 65,536. Past it the walk stops with a `PE0194`, and no
+/// construction or destruction is judged.
+///
+/// Enforced by `objects/prepare.rs` (`destructors`).
+pub(crate) const MAX_DESTRUCTOR_FUNCTIONS: usize = 1 << 16;
+
+/// The most pages of one module the object census asks whether the dump
+/// holds, to name a scanned section it lacks: 65,536.
+///
+/// Enforced by `objects/dump.rs` (`unread_scanned`).
+pub(crate) const MAX_PAGES_ASKED: u64 = 1 << 16;
+
+// ── The module set (task MODSRC) ────────────────────────────────────────
+
+/// The most bytes of an `IMAGE_EXPORT_DIRECTORY.Name` string the module set
+/// reads when it asks an unnamed image what it calls itself: 256.
+///
+/// A DLL name is a file name — `MAX_PATH` is 260 and the longest in `System32`
+/// on this host is under 50 — and the string is read out of guest memory, where
+/// an image built to exhaust the reader can declare a `Name` RVA pointing at a
+/// megabyte with no NUL. A string this reader does not finish inside the cap is
+/// no name, and the image is reported by address with a `PE0220` (task MODSRC).
+///
+/// **Not** [`MAX_EXPORT_NAME_LENGTH`] (4096), which is the cap on an exported
+/// *symbol's* name in `pe_exports.rs`: this one is the cap on the directory's
+/// single `Name` field, a file name rather than a C++ mangling, so it is far
+/// tighter.
+///
+/// Enforced by `minidump_modules/module_set.rs`.
+pub const MAX_MODULE_SET_NAME: usize = 256;
+
+/// The most `Ldr` names the module set keeps for one base when it compares the
+/// sources' names (`PE0233`, task MODSRC fix round M-FINAL): an entry is in
+/// three lists and two worlds, with a full and a base name each — twelve
+/// spellings, of which a real process has two distinct ones — and a hostile
+/// list is free to repeat one base a million times. Names past the cap are not
+/// compared; the ones kept still are.
+///
+/// Enforced by `minidump_modules/module_set.rs`.
+pub const MAX_MODULE_SET_NAMES_PER_BASE: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1692,6 +1913,9 @@ mod tests {
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",
             "MAX_ECHO",
+            // Task MODSRC (the authoritative module set).
+            "MAX_MODULE_SET_NAME",
+            "MAX_MODULE_SET_NAMES_PER_BASE",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),

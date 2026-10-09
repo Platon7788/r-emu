@@ -935,6 +935,11 @@ pub(crate) fn inject_truth(what: Injection, facts: &mut Facts, truth: &Truth) ->
             facts.threads.remove(&id);
             Some("dropped one of the truth's threads".to_string())
         }
+        Injection::DropCensusObject => super::census::drop_matched_object(facts, truth),
+        Injection::FlipCensusState => super::census::flip_matched_state(facts, truth),
+        Injection::FlipCensusClass => super::census::flip_matched_class(facts, truth),
+        Injection::DropCensusRecall => super::census::drop_matched_object(facts, truth),
+        Injection::TypeInfoDecoy => super::census::plant_type_info_decoy(facts, truth),
         _ => None,
     }
 }
@@ -960,10 +965,39 @@ pub(crate) enum Injection {
     DropHeap,
     /// One stack word the full-memory writers agree on zeroed in another.
     ZeroStackWord,
+    /// Task K2: one census object that matched a truth object dropped.
+    DropCensusObject,
+    /// Task K2, stage RED: one census object judged right given a state
+    /// the truth does not give it.
+    FlipCensusState,
+    /// Task K2, stage RED: one census object judged right given another
+    /// class of the witness's, named exact.
+    FlipCensusClass,
+    /// Task K2 fix round G3: one census object that matched a truth object
+    /// dropped from a full-memory dump, which must **fail the run** (the
+    /// per-location recall floor), not only move a count.
+    DropCensusRecall,
+    /// Task K2 fix round G4 (I-4): a `type_info` report planted on the heap,
+    /// which the narrowed rule must judge (and find wrong).
+    TypeInfoDecoy,
+    /// Task K2 fix round G5: the `t0` dump with its thread list's directory
+    /// entry made unused, re-read by rdex. No object may then be `live` on
+    /// a complete basis: the lifecycle floor must fail.
+    StripThreadList,
+    /// Fix round G5: the `t0` dump with its first thread's context zeroed,
+    /// re-read by rdex. That thread's world is incomplete, and the floor
+    /// must fail.
+    ZeroThreadContext,
+    /// Fix round G5b: the `t0` dump with the TEB `StackBase` of a thread
+    /// the truth parks in a constructor lowered to just above its stack
+    /// pointer, hiding the constructor's frame. rdex must not be fooled: no
+    /// `live` on a complete basis the truth refutes, and the disagreement
+    /// named.
+    LowerStackBase,
 }
 
 impl Injection {
-    pub(crate) const ALL: [Injection; 11] = [
+    pub(crate) const ALL: [Injection; 19] = [
         Injection::DropBlock,
         Injection::FlipState,
         Injection::ZeroPage,
@@ -975,6 +1009,14 @@ impl Injection {
         Injection::DropThread,
         Injection::DropHeap,
         Injection::ZeroStackWord,
+        Injection::DropCensusObject,
+        Injection::FlipCensusState,
+        Injection::FlipCensusClass,
+        Injection::DropCensusRecall,
+        Injection::TypeInfoDecoy,
+        Injection::StripThreadList,
+        Injection::ZeroThreadContext,
+        Injection::LowerStackBase,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -990,6 +1032,14 @@ impl Injection {
             Injection::DropThread => "drop-thread",
             Injection::DropHeap => "drop-heap",
             Injection::ZeroStackWord => "zero-stack-word",
+            Injection::DropCensusObject => "drop-census-object",
+            Injection::FlipCensusState => "flip-census-state",
+            Injection::FlipCensusClass => "flip-census-class",
+            Injection::DropCensusRecall => "drop-census-recall",
+            Injection::TypeInfoDecoy => "type-info-decoy",
+            Injection::StripThreadList => "strip-thread-list",
+            Injection::ZeroThreadContext => "zero-thread-context",
+            Injection::LowerStackBase => "lower-stack-base",
         }
     }
 
@@ -1103,14 +1153,307 @@ pub(crate) fn inject_where(
             facts.swords.insert(address, 0);
             Some("zeroed one stack word".to_string())
         }
-        Injection::ChangeWord | Injection::DropModule | Injection::DropThread => None,
+        Injection::ChangeWord
+        | Injection::DropModule
+        | Injection::DropThread
+        | Injection::DropCensusObject
+        | Injection::FlipCensusState
+        | Injection::FlipCensusClass
+        | Injection::DropCensusRecall
+        | Injection::TypeInfoDecoy
+        | Injection::StripThreadList
+        | Injection::ZeroThreadContext
+        | Injection::LowerStackBase => None,
     }
+}
+
+/// The minidump stream type of the thread list.
+const THREAD_LIST_STREAM: u32 = 3;
+/// `ExceptionStream`.
+const EXCEPTION_STREAM: u32 = 6;
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// The directory entries `(index, type, size, rva)` of a minidump's bytes.
+fn stream_directory(dump: &[u8]) -> Option<Vec<(usize, u32, u32, u32)>> {
+    if dump.get(..4)? != b"MDMP" {
+        return None;
+    }
+    let count = usize::try_from(u32_at(dump, 8)?).ok()?;
+    let rva = usize::try_from(u32_at(dump, 12)?).ok()?;
+    (0..count.min(1024))
+        .map(|k| {
+            let at = rva.checked_add(k.checked_mul(12)?)?;
+            Some((
+                k,
+                u32_at(dump, at)?,
+                u32_at(dump, at + 4)?,
+                u32_at(dump, at + 8)?,
+            ))
+        })
+        .collect()
+}
+
+/// Task K2 fix round G5, the `strip-thread-list` injection: the thread
+/// list's directory entry made unused (type 0), so a reader finds no
+/// thread list. `None` when the bytes are no minidump or hold none.
+pub(crate) fn strip_thread_list(dump: &mut [u8]) -> Option<String> {
+    let rva = usize::try_from(u32_at(dump, 12)?).ok()?;
+    let (k, ..) = stream_directory(dump)?
+        .into_iter()
+        .find(|&(_, t, _, _)| t == THREAD_LIST_STREAM)?;
+    let at = rva + k * 12;
+    dump.get_mut(at..at + 4)?
+        .copy_from_slice(&0u32.to_le_bytes());
+    Some(format!("made directory entry {k} (the thread list) unused"))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(
+        bytes.get(at..at.checked_add(8)?)?.try_into().ok()?,
+    ))
+}
+
+/// The file offset of the dump's captured byte at `va`: from the memory
+/// list (type 5) or the full-memory list (type 9).
+fn file_offset_of(dump: &[u8], va: u64) -> Option<usize> {
+    for (_, kind, _, rva) in stream_directory(dump)? {
+        let at = usize::try_from(rva).ok()?;
+        match kind {
+            5 => {
+                let n = usize::try_from(u32_at(dump, at)?).ok()?;
+                for k in 0..n.min(1 << 20) {
+                    let d = at + 4 + k * 16;
+                    let (start, size, data) = (
+                        u64_at(dump, d)?,
+                        u64::from(u32_at(dump, d + 8)?),
+                        u32_at(dump, d + 12)?,
+                    );
+                    if start <= va && va < start.saturating_add(size) {
+                        return usize::try_from(u64::from(data) + (va - start)).ok();
+                    }
+                }
+            }
+            9 => {
+                let n = u64_at(dump, at)?;
+                let mut data = u64_at(dump, at + 8)?;
+                for k in 0..usize::try_from(n.min(1 << 20)).ok()? {
+                    let d = at + 16 + k * 16;
+                    let (start, size) = (u64_at(dump, d)?, u64_at(dump, d + 8)?);
+                    if start <= va && va < start.saturating_add(size) {
+                        return usize::try_from(data + (va - start)).ok();
+                    }
+                    data = data.checked_add(size)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Fix round G5b, the `lower-stack-base` injection: the TEB `StackBase`
+/// of thread `thread` set to its stack pointer plus 0x10, hiding every frame
+/// above. `width` is the dump's pointer width (8: an x64 `CONTEXT`, `Rsp`
+/// at 0x98, `StackBase` at TEB+8; 4: an x86 `CONTEXT`, `Esp` at 0xc4,
+/// `StackBase` at TEB+4). `None` when the bytes do not hold the thread, its
+/// context or its TEB.
+pub(crate) fn lower_stack_base(dump: &mut [u8], thread: u32, width: u8) -> Option<String> {
+    let (_, _, _, rva) = stream_directory(dump)?
+        .into_iter()
+        .find(|&(_, t, _, _)| t == THREAD_LIST_STREAM)?;
+    let list = usize::try_from(rva).ok()?;
+    let n = usize::try_from(u32_at(dump, list)?).ok()?;
+    let entry = (0..n.min(1 << 16))
+        .map(|k| list + 4 + k * 48)
+        .find(|&e| u32_at(dump, e) == Some(thread))?;
+    let teb = u64_at(dump, entry + 16)?;
+    let context = usize::try_from(u32_at(dump, entry + 44)?).ok()?;
+    let (sp, base_at) = match width {
+        8 => (u64_at(dump, context + 0x98)?, teb.checked_add(8)?),
+        4 => (
+            u64::from(u32_at(dump, context + 0xc4)?),
+            teb.checked_add(4)?,
+        ),
+        _ => return None,
+    };
+    let lowered = sp.checked_add(0x10)?;
+    let at = file_offset_of(dump, base_at)?;
+    let was = match width {
+        8 => u64_at(dump, at)?,
+        _ => u64::from(u32_at(dump, at)?),
+    };
+    if lowered >= was {
+        return None;
+    }
+    match width {
+        8 => dump
+            .get_mut(at..at + 8)?
+            .copy_from_slice(&lowered.to_le_bytes()),
+        _ => dump
+            .get_mut(at..at + 4)?
+            .copy_from_slice(&u32::try_from(lowered).ok()?.to_le_bytes()),
+    }
+    Some(format!(
+        "lowered thread {thread}'s TEB StackBase from {was:#x} to {lowered:#x} (its stack pointer {sp:#x} + 0x10)"
+    ))
+}
+
+/// Fix round G5, the `zero-thread-context` injection: every byte of the
+/// context of the first listed thread the exception stream does not name
+/// zeroed. rdex reads the named thread's registers from the exception
+/// stream's own copy, so zeroing its thread-list copy would change nothing
+/// it reads (every cdb full-memory witness cell names its first listed
+/// thread there). `None` when the bytes are no minidump, hold no such
+/// thread, or the context lies outside them.
+pub(crate) fn zero_first_thread_context(dump: &mut [u8]) -> Option<String> {
+    let directory = stream_directory(dump)?;
+    let named = directory
+        .iter()
+        .find(|&&(_, t, _, _)| t == EXCEPTION_STREAM)
+        .and_then(|&(_, _, _, rva)| u32_at(dump, usize::try_from(rva).ok()?));
+    let (_, _, size, rva) = directory
+        .into_iter()
+        .find(|&(_, t, _, _)| t == THREAD_LIST_STREAM)?;
+    let list = usize::try_from(rva).ok()?;
+    let count = usize::try_from(u32_at(dump, list)?).ok()?;
+    // MINIDUMP_THREAD is 48 bytes: ThreadId, …, ThreadContext { DataSize,
+    // Rva } at 40. Only the entries the stream's size holds are read.
+    let held = (usize::try_from(size).ok()?.saturating_sub(4)) / 48;
+    let thread = (0..count.min(held))
+        .map(|k| list + 4 + 48 * k)
+        .find(|&t| u32_at(dump, t).is_some_and(|id| Some(id) != named))?;
+    let id = u32_at(dump, thread)?;
+    let len = usize::try_from(u32_at(dump, thread + 40)?).ok()?;
+    let at = usize::try_from(u32_at(dump, thread + 44)?).ok()?;
+    if len == 0 {
+        return None;
+    }
+    dump.get_mut(at..at.checked_add(len)?)?.fill(0);
+    Some(format!("zeroed thread {id}'s context ({len} bytes)"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::corpus::cdb::CdbBlock;
+
+    /// A minidump of two streams (a memory list, then a thread list of one
+    /// thread whose context is 16 bytes of 0xaa).
+    fn tiny_dump() -> Vec<u8> {
+        let mut d = vec![0u8; 0x200];
+        d[..4].copy_from_slice(b"MDMP");
+        d[8..12].copy_from_slice(&2u32.to_le_bytes());
+        d[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        // entry 0: memory list; entry 1: thread list at 0x80, 52 bytes.
+        d[0x20..0x24].copy_from_slice(&5u32.to_le_bytes());
+        d[0x2c..0x30].copy_from_slice(&3u32.to_le_bytes());
+        d[0x30..0x34].copy_from_slice(&52u32.to_le_bytes());
+        d[0x34..0x38].copy_from_slice(&0x80u32.to_le_bytes());
+        d[0x80..0x84].copy_from_slice(&1u32.to_le_bytes());
+        d[0x84..0x88].copy_from_slice(&77u32.to_le_bytes());
+        d[0x84 + 40..0x84 + 44].copy_from_slice(&16u32.to_le_bytes());
+        d[0x84 + 44..0x84 + 48].copy_from_slice(&0x100u32.to_le_bytes());
+        d[0x100..0x110].fill(0xaa);
+        d
+    }
+
+    /// Fix round G5: the two dump-level injections patch what they name
+    /// and nothing else, and refuse bytes that are no minidump.
+    #[test]
+    fn the_thread_injections_patch_the_dump_bytes() {
+        let mut d = tiny_dump();
+        let before = d.clone();
+        assert!(strip_thread_list(&mut d).unwrap().contains("entry 1"));
+        assert_eq!(u32_at(&d, 0x2c), Some(0));
+        assert_eq!(d.iter().zip(&before).filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(strip_thread_list(&mut d), None, "no thread list left");
+        let mut d = tiny_dump();
+        assert!(
+            zero_first_thread_context(&mut d)
+                .unwrap()
+                .contains("thread 77")
+        );
+        assert!(d[0x100..0x110].iter().all(|&b| b == 0));
+        assert_eq!(d.iter().zip(&before).filter(|(a, b)| a != b).count(), 16);
+        let mut not = vec![0u8; 64];
+        assert_eq!(strip_thread_list(&mut not), None);
+        assert_eq!(zero_first_thread_context(&mut not), None);
+    }
+
+    /// A thread the exception stream names is read from that stream's copy
+    /// of its context, so zeroing its thread-list copy changes nothing rdex
+    /// reads (every certifying witness cell names its first listed thread
+    /// there): the injection zeroes the first thread the exception stream
+    /// does not name.
+    #[test]
+    fn a_lost_context_is_of_a_thread_the_exception_stream_does_not_name() {
+        let mut d = vec![0u8; 0x300];
+        d[..4].copy_from_slice(b"MDMP");
+        d[8..12].copy_from_slice(&2u32.to_le_bytes());
+        d[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        // entry 0: exception stream at 0x60 naming thread 77; entry 1: a
+        // thread list of two at 0x80 (4 + 2 * 48 bytes).
+        d[0x20..0x24].copy_from_slice(&6u32.to_le_bytes());
+        d[0x24..0x28].copy_from_slice(&0x20u32.to_le_bytes());
+        d[0x28..0x2c].copy_from_slice(&0x60u32.to_le_bytes());
+        d[0x60..0x64].copy_from_slice(&77u32.to_le_bytes());
+        d[0x2c..0x30].copy_from_slice(&3u32.to_le_bytes());
+        d[0x30..0x34].copy_from_slice(&100u32.to_le_bytes());
+        d[0x34..0x38].copy_from_slice(&0x80u32.to_le_bytes());
+        d[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        for (k, (id, at)) in [(77u32, 0x200u32), (78, 0x280)].into_iter().enumerate() {
+            let t = 0x84 + 48 * k;
+            d[t..t + 4].copy_from_slice(&id.to_le_bytes());
+            d[t + 40..t + 44].copy_from_slice(&16u32.to_le_bytes());
+            d[t + 44..t + 48].copy_from_slice(&at.to_le_bytes());
+            d[at as usize..at as usize + 16].fill(0xaa);
+        }
+        let said = zero_first_thread_context(&mut d).unwrap();
+        assert!(said.contains("thread 78"), "{said}");
+        assert!(d[0x280..0x290].iter().all(|&b| b == 0));
+        assert!(d[0x200..0x210].iter().all(|&b| b == 0xaa), "77's untouched");
+    }
+
+    /// Fix round G5b: `lower-stack-base` finds the thread, its stack
+    /// pointer and its TEB's captured bytes through a memory list, and
+    /// writes the lowered base there and nowhere else.
+    #[test]
+    fn the_lower_stack_base_injection_patches_the_teb() {
+        let mut d = tiny_dump();
+        // A third stream: a memory list (type 5) at 0x140 of one range, the
+        // TEB at 0x7000 (bytes at 0x180), StackBase 0x9000 at TEB+8.
+        d[8..12].copy_from_slice(&3u32.to_le_bytes());
+        d[0x38..0x3c].copy_from_slice(&5u32.to_le_bytes());
+        d[0x40..0x44].copy_from_slice(&0x140u32.to_le_bytes());
+        d[0x140..0x144].copy_from_slice(&1u32.to_le_bytes());
+        d[0x144..0x14c].copy_from_slice(&0x7000u64.to_le_bytes());
+        d[0x14c..0x150].copy_from_slice(&0x40u32.to_le_bytes());
+        d[0x150..0x154].copy_from_slice(&0x180u32.to_le_bytes());
+        d[0x188..0x190].copy_from_slice(&0x9000u64.to_le_bytes());
+        // Thread 77: TEB 0x7000, a 0x100-byte context at 0x0 .. moved to
+        // 0x1a0 so Rsp (at +0x98) is in the bytes: Rsp 0x8000.
+        d.resize(0x400, 0);
+        d[0x84 + 16..0x84 + 24].copy_from_slice(&0x7000u64.to_le_bytes());
+        d[0x84 + 40..0x84 + 44].copy_from_slice(&0x100u32.to_le_bytes());
+        d[0x84 + 44..0x84 + 48].copy_from_slice(&0x200u32.to_le_bytes());
+        d[0x298..0x2a0].copy_from_slice(&0x8000u64.to_le_bytes());
+        let before = d.clone();
+        let done = lower_stack_base(&mut d, 77, 8).unwrap();
+        assert!(done.contains("from 0x9000 to 0x8010"), "{done}");
+        assert_eq!(u64_at(&d, 0x188), Some(0x8010));
+        assert_eq!(d.iter().zip(&before).filter(|(a, b)| a != b).count(), 2);
+        assert_eq!(
+            lower_stack_base(&mut d.clone(), 78, 8),
+            None,
+            "no such thread"
+        );
+        assert_eq!(lower_stack_base(&mut d, 77, 8), None, "already at or below");
+    }
     use crate::corpus::dumpfacts::{HeapFact, ModuleFact, Page};
     use crate::corpus::truth::PROCESS_HEAP_ENTRY_BUSY;
 
@@ -1202,6 +1545,8 @@ mod tests {
             freed: vec![],
             globals: vec![],
             decoys: vec![],
+            foreign: vec![],
+            arrays: vec![],
             vftables: vec![],
             chains: BTreeMap::new(),
             modules: vec![],
@@ -1579,6 +1924,11 @@ mod tests {
                 value: 0x40_1000,
                 rva: 0x1000,
             }],
+            state: "live".into(),
+            reach: "referenced".into(),
+            container: 0,
+            index: -1,
+            thread: 0,
         });
         truth.modules.push(Module {
             path: "w.exe".into(),

@@ -33,7 +33,10 @@
 //! - `block\t<32|64>\t<heap>\t<address>\t<user|->\t<user size|->\t<block size>\t<state>\t<origin>`;
 //! - `refusal\t<32|64>\t<heap|->\t<code>`;
 //! - `word\t<address>\t<value|absent>`: the pointer-sized word at each
-//!   address of `--probe` (the object census's inputs, task K2's later);
+//!   address of `--probe`;
+//! - `census\t<ok|refused:cap>\t<candidates>\t<unverified>`, then `cobject`,
+//!   `vword` and `crefusal` lines: task K2, rdex's object census
+//!   ([`rdex::objects::census_of_dump`]);
 //! - `end\t<blocks>`: written last, so a cut file is told from a short one.
 //!
 //! The file is the comparators' input, not a report: it holds addresses
@@ -334,6 +337,10 @@ fn facts(path: &str, probe: Option<&str>, word_bytes: usize) -> Result<String, S
             );
         }
     }
+    let census =
+        rdex::objects::census_of_dump(&loader, &heaps, &rdex::objects::CensusOptions::new())
+            .map_err(|e| format!("{e:?}"))?;
+    rdex::objects::write_facts(&mut t, &census);
     let _ = writeln!(t, "end\t{blocks:x}");
     Ok(t)
 }

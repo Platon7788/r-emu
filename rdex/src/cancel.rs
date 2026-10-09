@@ -549,8 +549,16 @@ impl<T: Default + Send + 'static> std::ops::DerefMut for Heavy<'_, '_, T> {
 
 impl<T: Default + Send + 'static> Drop for Heavy<'_, '_, T> {
     fn drop(&mut self) {
+        let value = std::mem::take(&mut self.value);
         if self.checkpoint.was_cancelled() {
-            self.checkpoint.bury(std::mem::take(&mut self.value));
+            self.checkpoint.bury(value);
+        } else {
+            // A finished piece of work frees its heavy values on the reaper
+            // thread too when the call has a probe (task K2 fix round G5b:
+            // the function map's index maps, dropped at the end of its build
+            // on the building thread, were a 23 ms stretch without an ask,
+            // located by `cancel_latency` under RDEX_LATENCY_WHERE).
+            self.checkpoint.release(value);
         }
     }
 }

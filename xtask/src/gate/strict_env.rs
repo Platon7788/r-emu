@@ -326,6 +326,19 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // would skip and the gate would still be green. One variable for the
     // task's two files, as `RDEX_REQUIRE_APISET_ORACLE` is for its two.
     ("RDEX_REQUIRE_CALL_STACK_ORACLE", "1"),
+    // `rdex/tests/module_set_host_oracle.rs`'s gate — task MODSRC, the
+    // authoritative module set (`MinidumpLoader::module_set`). Its reference is
+    // this process's own loader through `K32EnumProcessModules` plus three
+    // allocations it makes before writing the dumps: a DLL's *mapped* image in
+    // executable memory (a manual map), the same DLL's *file* bytes in
+    // read-write memory, and those file bytes in executable memory — the case
+    // where the memory manager's answer and the layout test's disagree, which is
+    // what proves which one decides. Its own variable rather than
+    // `RDEX_REQUIRE_CALL_STACK_ORACLE`'s, which covers the hidden-module door:
+    // a host that can write a dump of itself but cannot reserve the three
+    // adjacent protections would otherwise skip this file in silence. Windows
+    // x86-64 only.
+    ("RDEX_REQUIRE_MODULE_SET_ORACLE", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the

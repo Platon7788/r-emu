@@ -1014,12 +1014,21 @@ struct Builder<'a, 'c, 'p> {
 
 impl Drop for Builder<'_, '_, '_> {
     fn drop(&mut self) {
+        let collected = (
+            std::mem::take(&mut self.starts),
+            std::mem::take(&mut self.data),
+            std::mem::take(&mut self.diagnostics),
+        );
         if self.checkpoint.was_cancelled() {
-            self.checkpoint.bury((
-                std::mem::take(&mut self.starts),
-                std::mem::take(&mut self.data),
-                std::mem::take(&mut self.diagnostics),
-            ));
+            self.checkpoint.bury(collected);
+        } else {
+            // A finished build frees its evidence lists too: on the reaper
+            // thread when the call has a probe (task K2 fix round G5b — freed
+            // here, on the building thread, they were the census's largest
+            // stretch without an ask: located by `cancel_latency` under
+            // RDEX_LATENCY_WHERE=1, from the fingerprint's last ask to the
+            // next, 33-57 ms on a shared host).
+            self.checkpoint.release(collected);
         }
     }
 }

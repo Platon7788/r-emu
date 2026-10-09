@@ -894,6 +894,25 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "resolve_all_with's answers: one per query in the caller's slice",
     ),
+    // --- objects/ (task K2): code read a page at a time ---
+    (
+        "objects/prepare.rs",
+        "len.min(PAGE as usize * 4)",
+        1,
+        "read_up_to's first reservation: at most four pages, whatever the caller asks",
+    ),
+    (
+        "objects/prepare.rs",
+        "start + n",
+        1,
+        "read_up_to grows by one page (n <= PAGE) per step and gives the page back when the memory does not hold it: the vector holds the bytes read and one page more",
+    ),
+    (
+        "objects/prepare.rs",
+        "bytes.len()",
+        1,
+        "flow_from's visited flags: one per byte read_up_to already returned, at most FLOW_WINDOW",
+    ),
 ];
 
 /// **No reader in `rdex/src/` reserves memory from a count the file

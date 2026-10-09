@@ -52,6 +52,17 @@ typedef struct {
     ULONG_PTR last;
 } Entry;
 
+/* Task K2: each entry's user address is kept xor-ed with this mask, so the
+ * walk's own static copy is not a pointer to every heap block (which would
+ * make every heap object referenced from the image's data in the dump). */
+#ifdef _WIN64
+#define ENTRY_MASK ((ULONG_PTR)0x3c3c3c3c3c3c3c3cull)
+#else
+#define ENTRY_MASK ((ULONG_PTR)0x3c3c3c3cul)
+#endif
+#define ENTRY_ENC(x) ((ULONG_PTR)(x) ^ ENTRY_MASK)
+#define ENTRY_DEC(x) ((ULONG_PTR)(x) ^ ENTRY_MASK)
+
 static Entry entries[MAX_ENTRIES];
 static Entry after[MAX_ENTRIES];
 static HANDLE heaps[MAX_HEAPS];
@@ -111,7 +122,7 @@ static int walk(Entry *out, DWORD heap_count) {
         while (n < MAX_ENTRIES && HeapWalk(heaps[h], &e)) {
             Entry *x = &out[n++];
             x->heap = (ULONG_PTR)heaps[h];
-            x->data = (ULONG_PTR)e.lpData;
+            x->data = ENTRY_ENC((ULONG_PTR)e.lpData);
             x->size = e.cbData;
             x->overhead = e.cbOverhead;
             x->region_index = e.iRegionIndex;
@@ -357,7 +368,7 @@ static void put_walk(const char *name, const Entry *xs, int n, int full) {
         puts_raw(i ? ",\n[" : "\n[");
         put_hex(x->heap);
         puts_raw(",");
-        put_hex(x->data);
+        put_hex(ENTRY_DEC(x->data));
         puts_raw(",");
         put_hex(x->size);
         puts_raw(",");
@@ -417,21 +428,29 @@ static int write_truth(const char *path) {
     for (int i = 0; i < witness_live_count; i++) {
         const WitnessObject *o = &witness_live[i];
         puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
-        put_hex(o->address);
+        put_hex(WITNESS_DEC(o->address));
         puts_raw(",\"class\":");
         put_string(o->cls);
         puts_raw(",\"storage\":");
         put_string(o->storage);
         puts_raw(",\"size\":");
         put_hex(o->size);
+        puts_raw(",\"state\":");
+        put_string(o->state);
+        puts_raw(",\"reach\":");
+        put_string(o->reach);
+        puts_raw(",\"container\":");
+        put_hex(o->container ? WITNESS_DEC(o->container) : 0);
+        n = sprintf_s(e, sizeof e, ",\"index\":%d,\"thread\":%lu", o->index, (unsigned long)o->thread);
+        put(e, n);
         puts_raw(",\"vfptrs\":[");
         for (int v = 0; v < o->vfptrs; v++) {
             puts_raw(v ? ",{\"offset\":" : "{\"offset\":");
             put_hex(o->vf_offset[v]);
             puts_raw(",\"value\":");
-            put_hex(o->vf_value[v]);
+            put_hex(WITNESS_DEC(o->vf_value[v]));
             puts_raw(",\"rva\":");
-            put_hex(o->vf_value[v] - (ULONG_PTR)GetModuleHandleA(NULL));
+            put_hex(WITNESS_DEC(o->vf_value[v]) - (ULONG_PTR)GetModuleHandleA(NULL));
             puts_raw("}");
         }
         puts_raw("]}");
@@ -442,7 +461,7 @@ static int write_truth(const char *path) {
     for (int i = 0; i < witness_freed_count; i++) {
         const WitnessFreed *f = &witness_freed[i];
         puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
-        put_hex(f->address);
+        put_hex(WITNESS_DEC(f->address));
         puts_raw(",\"class\":");
         put_string(f->cls);
         puts_raw(",\"storage\":");
@@ -459,7 +478,7 @@ static int write_truth(const char *path) {
         puts_raw(i ? ",\n{\"name\":" : "\n{\"name\":");
         put_string(g->name);
         puts_raw(",\"address\":");
-        put_hex(g->address);
+        put_hex(WITNESS_DEC(g->address));
         puts_raw(",\"size\":");
         put_hex(g->size);
         puts_raw(",\"class\":");
@@ -476,11 +495,37 @@ static int write_truth(const char *path) {
     for (int i = 0; i < witness_decoys_count; i++) {
         const WitnessDecoy *d = &witness_decoys[i];
         puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
-        put_hex(d->address);
+        put_hex(WITNESS_DEC(d->address));
         puts_raw(",\"value\":");
-        put_hex(d->value);
+        put_hex(WITNESS_DEC(d->value));
         puts_raw(",\"class\":");
         put_string(d->cls);
+        puts_raw("}");
+    }
+#endif
+    puts_raw("],\n\"foreign\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_foreign_count; i++) {
+        const WitnessForeign *f = &witness_foreign[i];
+        puts_raw(i ? ",\n{\"class\":" : "\n{\"class\":");
+        put_string(f->cls);
+        puts_raw(",\"value\":");
+        put_hex(WITNESS_DEC(f->value));
+        puts_raw("}");
+    }
+#endif
+    puts_raw("],\n\"arrays\":[");
+#ifdef RDEX_WITNESS_OBJECTS
+    for (int i = 0; i < witness_arrays_count; i++) {
+        const WitnessArray *a = &witness_arrays[i];
+        puts_raw(i ? ",\n{\"address\":" : "\n{\"address\":");
+        put_hex(WITNESS_DEC(a->address));
+        puts_raw(",\"class\":");
+        put_string(a->cls);
+        puts_raw(",\"count\":");
+        put_hex(a->count);
+        puts_raw(",\"stride\":");
+        put_hex(a->stride);
         puts_raw("}");
     }
 #endif
@@ -493,9 +538,9 @@ static int write_truth(const char *path) {
         puts_raw(",\"offset\":");
         put_hex(v->offset);
         puts_raw(",\"value\":");
-        put_hex(v->value);
+        put_hex(WITNESS_DEC(v->value));
         puts_raw(",\"rva\":");
-        put_hex(v->value - (ULONG_PTR)GetModuleHandleA(NULL));
+        put_hex(WITNESS_DEC(v->value) - (ULONG_PTR)GetModuleHandleA(NULL));
         puts_raw(",\"chain\":[");
         for (int c = 0; v->chain && c < WITNESS_MAX_CHAIN && v->chain[c]; c++) {
             if (c) puts_raw(",");
@@ -593,7 +638,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n; i++) {
         Entry *x = &entries[i];
         int len = sprintf_s(line, sizeof line, "entry\t%llx\t%llx\t%llx\t%llx\t%llx\t%llx\t%llx\t%llx\t%llx\t%llx\n",
-                            (unsigned long long)x->heap, (unsigned long long)x->data, (unsigned long long)x->size,
+                            (unsigned long long)x->heap, (unsigned long long)ENTRY_DEC(x->data), (unsigned long long)x->size,
                             (unsigned long long)x->overhead, (unsigned long long)x->region_index,
                             (unsigned long long)x->flags, (unsigned long long)x->committed,
                             (unsigned long long)x->uncommitted, (unsigned long long)x->first,
@@ -603,7 +648,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n_after; i++) {
         Entry *x = &after[i];
         int len = sprintf_s(line, sizeof line, "after\t%llx\t%llx\t%llx\t%llx\n", (unsigned long long)x->heap,
-                            (unsigned long long)x->data, (unsigned long long)x->size, (unsigned long long)x->flags);
+                            (unsigned long long)ENTRY_DEC(x->data), (unsigned long long)x->size, (unsigned long long)x->flags);
         WriteFile(out, line, len, &written, NULL);
     }
     for (int i = 0; i < crt_count; i++) {
