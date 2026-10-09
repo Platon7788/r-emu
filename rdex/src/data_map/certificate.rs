@@ -67,7 +67,7 @@ use remu64::{
 };
 
 use crate::cancel::{Cancelled, Checkpoint, Stride};
-use crate::limits::{MAX_CERTIFICATE_PAGES, MAX_CERTIFICATE_STEPS};
+use crate::limits::{MAX_CERTIFICATE_PAGES, MAX_CERTIFICATE_SENTINELS, MAX_CERTIFICATE_STEPS};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
 
@@ -89,8 +89,9 @@ const STACK_TOP: u64 = 0x2_0000;
 const TLS_BLOCK_AT: u64 = 0x2_0000;
 /// The import stubs: one byte each, never mapped.
 const IMPORTS_AT: u64 = 0x10_0000;
-/// How many sentinels a run may lay; the tripwires follow them.
-pub(super) const SENTINELS: usize = 192;
+/// How many sentinels a run may lay ([`MAX_CERTIFICATE_SENTINELS`]); the
+/// tripwires follow them.
+pub(super) const SENTINELS: usize = MAX_CERTIFICATE_SENTINELS;
 const STUB: u64 = 16;
 /// The offset of a sentinel's `ret`, after its five-byte `mov eax, imm32`.
 const SENTINEL_RET: u64 = 5;
@@ -1103,7 +1104,7 @@ pub(super) fn certify_dyn_tls_init(
     }
     if slots > SENTINELS {
         return Ok(Verdict::Refused(format!(
-            "the table holds {slots} slots, more than the sandbox's {SENTINELS} sentinels"
+            "the table holds {slots} slots, more than the sandbox's {SENTINELS} sentinels (MAX_CERTIFICATE_SENTINELS)"
         )));
     }
     let overrides: Result<Vec<(u64, Word)>, Arith> = (0..slots)

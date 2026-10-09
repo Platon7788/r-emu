@@ -1828,6 +1828,16 @@ pub const MAX_CERTIFICATE_STEPS: u64 = 4096;
 /// Enforced by `data_map/certificate.rs`.
 pub const MAX_CERTIFICATE_PAGES: usize = 512;
 
+/// The most sentinels one certificate run lays in its sandbox (task K3d;
+/// a constant of `data_map/certificate.rs` until task K3h moved it here):
+/// 192, the sandbox's one page of 16-byte stubs less the 64 tripwires that
+/// follow them. A `__dyn_tls_init` candidate is run on the `__xd` table's
+/// own slots, one sentinel each; a table of more slots is not run, and the
+/// candidate is refused with a `PE0250` naming the slots counted.
+///
+/// Enforced by `data_map/certificate.rs`.
+pub const MAX_CERTIFICATE_SENTINELS: usize = 192;
+
 /// The most distinct data addresses the data map keeps from the code (task
 /// K3f): 1 Mi. Each is an address an instruction names through a fixed
 /// operand, with its access widths, about 64 bytes held. A real image names
@@ -1875,9 +1885,12 @@ pub const MAX_DATA_INITIALIZERS: usize = 1 << 14;
 /// `atexit` destructor it registers, or the destructor that one calls. The
 /// witness's longest is under 0x100 bytes (the `/Od` virtual-base
 /// constructor). A function longer than that is decoded only that far,
-/// and what it would have said is open (`PE0251`).
+/// and what it would have said is open (`PE0251`). The CRT search's look
+/// for the function an initializer hands on (`data_map/crt.rs`) decodes at
+/// most this far too; until task K3h it kept its own copy of the figure.
 ///
-/// Enforced by `data_map/globals.rs` (through `rtti/code_scan.rs`).
+/// Enforced by `data_map/globals.rs` (through `rtti/code_scan.rs`) and
+/// `data_map/crt.rs`.
 pub const MAX_INITIALIZER_BYTES: u32 = 4096;
 
 /// The most instructions the data map decodes for the classes of the
@@ -2074,6 +2087,65 @@ mod tests {
         assert_eq!(declared_max_constant("/// bounded by MAX_X above"), None);
         assert_eq!(declared_max_constant("const MIN_X: u32 = 1;"), None);
         assert_eq!(declared_max_constant("publicconst MAX_X: u32 = 1;"), None);
+    }
+
+    /// Every ceiling the data map runs under, by the `Enforced by` line
+    /// of its documentation: `(name, enforced by a data_map reader)`.
+    fn data_map_ceilings() -> Vec<String> {
+        let text = include_str!("limits.rs");
+        let mut out = Vec::new();
+        let mut data_map = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(doc) = trimmed.strip_prefix("///") {
+                if doc.contains("Enforced by `data_map") {
+                    data_map = true;
+                }
+                continue;
+            }
+            if let Some(name) = declared_max_constant(line)
+                && data_map
+            {
+                out.push(name.to_string());
+            }
+            data_map = false;
+        }
+        out
+    }
+
+    /// VectRE's sign-off condition for the data map (2026-10-09): "limits
+    /// are constants in `rdex::limits`" — every one the map runs under is
+    /// re-exported by the facade, so a ceiling a `PE0259` names is one
+    /// VectRE can read (task K3h). A new ceiling whose documentation says
+    /// it is enforced by a `data_map` reader and that `facts.rs` does not
+    /// re-export is red here.
+    #[test]
+    fn every_data_map_ceiling_is_a_facade_constant() {
+        let ceilings = data_map_ceilings();
+        assert!(
+            ceilings.len() >= 28,
+            "only {} data-map ceilings were found by their `Enforced by` lines: the parse is not reading limits.rs",
+            ceilings.len()
+        );
+        let facts = include_str!("facts.rs");
+        let code: String = facts
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let missing: Vec<&String> = ceilings
+            .iter()
+            .filter(|name| {
+                !code
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| word == name.as_str())
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{} data-map ceiling(s) are not re-exported by rdex::facts: {missing:?}. Add each to a `pub use crate::limits::{{…}}` in rdex/src/facts.rs and to the open block of rdex/facts.recorded",
+            missing.len()
+        );
     }
 
     /// The registry is not empty and holds what the crate started with — a

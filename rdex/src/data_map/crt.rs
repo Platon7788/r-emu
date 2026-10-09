@@ -90,7 +90,7 @@ use crate::evidence::{ProofStep, Tier};
 use crate::function_map::FunctionMap;
 use crate::limits::{
     MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CRT_CERTIFICATES, MAX_CRT_CONSUMER_CALLS,
-    MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS,
+    MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS, MAX_INITIALIZER_BYTES,
 };
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
@@ -1876,13 +1876,10 @@ impl<'i, 'a> Certifier<'i, 'a> {
     }
 }
 
-/// The bytes of an initializer [`handed_a_function`] decodes at most.
-const INITIALIZER_BYTES: u32 = 4096;
-
 /// Each direct call or jump in the function at `entry` whose first
 /// argument is a constant address in the image's code: `(target, site)`.
 /// The decode runs from `entry` to the next function the map starts, at
-/// most [`INITIALIZER_BYTES`], and stops at a return.
+/// most [`MAX_INITIALIZER_BYTES`], and stops at a return.
 fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
     let image = inputs.image;
     let is_64 = image.is_64_bit();
@@ -1892,7 +1889,7 @@ fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
     let functions = inputs.functions.functions();
     let after = functions.partition_point(|f| f.start <= start);
     // Capped at the top of the RVA space; the image's bytes bound it further.
-    let window = start.saturating_add(INITIALIZER_BYTES);
+    let window = start.saturating_add(MAX_INITIALIZER_BYTES);
     let end = functions.get(after).map_or(window, |f| f.start).min(window);
     let Some(bytes) = image.image().get(start as usize..end as usize) else {
         return Vec::new();
