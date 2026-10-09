@@ -116,11 +116,11 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
-    fn compared(&mut self, comparator: &'static str, units: usize) {
+    pub(crate) fn compared(&mut self, comparator: &'static str, units: usize) {
         *self.compared.entry(comparator).or_default() += units;
     }
 
-    fn skip(&mut self, comparator: &'static str, reason: impl Into<String>) {
+    pub(crate) fn skip(&mut self, comparator: &'static str, reason: impl Into<String>) {
         *self
             .skipped
             .entry(comparator)
@@ -407,6 +407,10 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
     let rows = manifest::read(&o.corpus.join("manifest.tsv"))?;
     let mut by_process: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     let all_rows = rows.clone();
+    // Task K3g: the globals witness's dumps have their own comparator.
+    let (globals, rows): (Vec<Row>, Vec<Row>) = rows
+        .into_iter()
+        .partition(|r| r.process.starts_with("witness:globals-"));
     for r in rows {
         by_process.entry(r.process.clone()).or_default().push(r);
     }
@@ -505,6 +509,13 @@ fn check(o: &Options) -> Result<(String, Totals), String> {
             injection_report(&mut out, &mut totals, process, &dumps, truth.as_ref(), what);
         }
     }
+    super::globals::check(
+        &o.corpus,
+        &globals,
+        &mut out,
+        &mut totals,
+        !o.inject.is_empty(),
+    )?;
     spec_report(&mut out, &mut totals, &all_rows, !o.inject.is_empty())?;
     Ok((out, totals))
 }

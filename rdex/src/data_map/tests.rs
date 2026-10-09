@@ -1502,3 +1502,6 @@ mod certificate;
 
 // Task K3e: the classes of the globals and the static atexit registrations.
 mod globals;
+
+// Task K3g: the dump door.
+mod dump;

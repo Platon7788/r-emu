@@ -81,8 +81,18 @@
 //! [`DataMap::atexit`]. The rules, the codes (`PE0251`, `PE0252`, `PE0253`)
 //! and the ceilings are in `data_map/globals.rs`.
 //!
-//! **Not yet:** a dump's values (K3g). The doors' signatures are final; the
-//! dump and memory doors build the artifact map of the image they read.
+//! # The dump door (task K3g)
+//!
+//! [`data_map_of_dump_module`] builds the static map from the module's file
+//! where this machine has it, then reads the dump: each item's
+//! [`ValueOrigin`] and current bytes ([`DataItem::current`], with an
+//! [`ObjectEdge`] for a pointer into a census object), the census join that
+//! makes a class global [`Tier::Observed`] or contests it (`PE0252`), and a
+//! DLL's module-local onexit table, decoded with the CRT DLL's cookie
+//! (measured; `PE0254`, `PE0255`). Bytes no file stands in for and the dump
+//! left out are `PE0261`. The rules and the measurement are in
+//! `data_map/dump.rs`; the memory door reads values as
+//! [`ValueOrigin::Memory`].
 //!
 //! # Names
 //!
@@ -123,13 +133,15 @@ use crate::rtti::{ClassId, TypeInfo};
 use crate::virtual_calls::ClassKey;
 
 pub use crate::limits::{
-    MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_REFERENCED_ADDRESSES,
-    MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
+    MAX_DATA_CENSUS_JOIN_OBJECTS, MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_DUMP_COMPARE_BYTES,
+    MAX_DATA_ITEM_VALUE_BYTES, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_REFERENCED_ADDRESSES,
+    MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES, MAX_ONEXIT_ENTRIES,
 };
 
 mod arbiter;
 mod certificate;
 mod crt;
+mod dump;
 mod globals;
 mod references;
 mod sources;
@@ -164,23 +176,45 @@ pub fn data_map(
     checkpoint.settle(map)
 }
 
-/// The data map of one module of a dump: the module's image as the dump
-/// holds it, with its file's read-only sections where the dump left them out
-/// ([`MinidumpLoader::memory_with_disk_images`]).
+/// The data map of one module of a dump (task K3g): the static map of the
+/// module's image, then what the dump says of it.
 ///
-/// **Task K3b:** the artifact map of that image; `census` is not read yet,
-/// and every item's value is [`ValueOrigin::Memory`]. Task K3g joins the
-/// census (`Observed` classes) and tells a file value from a run-time one.
-/// The signature is final.
+/// * **The static map** is built from the module's **file** where this
+///   machine has the one the dump recorded
+///   ([`DumpWithDiskImages::disk_image`](crate::minidump_modules::DumpWithDiskImages::disk_image)),
+///   mapped at the module's base, so no run-time byte feeds a static claim;
+///   else from the image as the dump holds it (its values then
+///   [`ValueOrigin::Memory`] where captured).
+/// * **Each item's value** ([`DataItem::value`]): the dump's bytes against
+///   the file's — [`DumpEqualsFile`](ValueOrigin::DumpEqualsFile) or
+///   [`DumpDiffers`](ValueOrigin::DumpDiffers) — or, where the dump left
+///   them out, the file's (a read-only section) or
+///   [`NotCaptured`](ValueOrigin::NotCaptured) with a `PE0261`; and its
+///   current bytes ([`DataItem::current`]). A pointer-sized value that lies
+///   inside a census object carries the edge to it
+///   ([`DumpValue::points_into`], [`Census::object_at`]).
+/// * **The census join** (design D3's S2): a static class claim for a
+///   global, matched by every census object at the global's start in the
+///   module's data naming the same class, becomes
+///   [`Tier::Observed`]; a census object naming another class makes the
+///   item contested, both classes listed, with a `PE0252`, never a pick.
+/// * **The onexit table** of a DLL, located statically as the constant first
+///   argument of its `_register_onexit_function` calls, is read and decoded
+///   with the `__security_cookie` of the CRT DLL the import resolves into
+///   (measured on 2026-10-09: see `data_map/dump.rs`); every decoded entry
+///   must be a function entry of the module, else `PE0254` and no entry is
+///   reported. An EXE's table lives in the CRT DLL: `PE0255`.
+///
+/// `Err` only for a cancel.
 pub fn data_map_of_dump_module(
     loader: &MinidumpLoader<'_>,
     module: &SetModule,
     census: Option<&Census>,
     options: &DataMapOptions,
 ) -> Result<DataMap, Cancelled> {
-    let _ = census;
-    let memory = loader.memory_with_disk_images();
-    data_map_of_memory(&memory, module.base, &DataMapInputs::new(), options)
+    let checkpoint = options.checkpoint();
+    let map = dump::of_module(loader, module, census, options, &checkpoint);
+    checkpoint.settle(map)
 }
 
 /// The data map of an image mapped in `memory` at `base` (VectRE sign-off
@@ -246,7 +280,30 @@ pub(crate) fn build(
     origin: ValueOrigin,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<DataMap, Cancelled> {
+    build_with_hints(parsed, inputs, options, ceilings, origin, checkpoint).map(|(map, _)| map)
+}
+
+/// What the dump door reads of the static build past its map (task K3g).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DumpHints {
+    /// Each `_register_onexit_function` call with a constant table, and
+    /// whether it lies in the function certified as the `atexit` wrapper.
+    pub(crate) onexit: Vec<(crt::OnexitCall, bool)>,
+    /// The function map's entries, as RVAs, sorted.
+    pub(crate) function_starts: Vec<u32>,
+}
+
+/// [`build`], and what the dump door reads past the map.
+pub(crate) fn build_with_hints(
+    parsed: &ParsedImage<'_>,
+    inputs: &DataMapInputs<'_>,
+    options: &DataMapOptions,
+    ceilings: &Ceilings,
+    origin: ValueOrigin,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<(DataMap, DumpHints), Cancelled> {
     let mut gathered = sources::gather(parsed, inputs, options, ceilings, checkpoint)?;
+    let hints = std::mem::take(&mut gathered.hints);
     let image = parsed.image();
     let mut arbiter = arbiter::Arbiter::new(ceilings, image.base());
     arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
@@ -265,14 +322,17 @@ pub(crate) fn build(
     } else {
         DataMapStatus::Partial(gathered.partial)
     };
-    Ok(DataMap {
-        base: image.base(),
-        items,
-        crt_tables: gathered.crt_tables,
-        atexit: std::mem::take(&mut gathered.atexit),
-        diagnostics: gathered.diagnostics,
-        status,
-    })
+    Ok((
+        DataMap {
+            base: image.base(),
+            items,
+            crt_tables: gathered.crt_tables,
+            atexit: std::mem::take(&mut gathered.atexit),
+            diagnostics: gathered.diagnostics,
+            status,
+        },
+        hints,
+    ))
 }
 
 /// The ceilings one build runs under: the registry's in every door, small
@@ -383,6 +443,8 @@ impl fmt::Debug for DataMapInputs<'_> {
 pub struct DataMapOptions {
     cancel: Option<HeldProbe>,
     emulation_certificates: bool,
+    /// The dump's name and digest an `Observed` tier names (task K3g).
+    dump: Option<(String, String)>,
 }
 
 impl Default for DataMapOptions {
@@ -390,6 +452,7 @@ impl Default for DataMapOptions {
         DataMapOptions {
             cancel: None,
             emulation_certificates: true,
+            dump: None,
         }
     }
 }
@@ -428,6 +491,18 @@ impl DataMapOptions {
         self.emulation_certificates
     }
 
+    /// The dump's name and content digest, as the caller knows them (task
+    /// K3g): what an [`Observed`](Tier::Observed) tier from
+    /// [`data_map_of_dump_module`] names in its
+    /// [`ObservedEvidence::Dump`](crate::evidence::ObservedEvidence::Dump).
+    /// Unset, it names `minidump` with the digest `unspecified`: the loader
+    /// knows neither.
+    #[must_use]
+    pub fn dump_identity(mut self, name: impl Into<String>, digest: impl Into<String>) -> Self {
+        self.dump = Some((name.into(), digest.into()));
+        self
+    }
+
     fn checkpoint(&self) -> Checkpoint<'_> {
         Checkpoint::new(self.probe())
     }
@@ -438,6 +513,7 @@ impl fmt::Debug for DataMapOptions {
         f.debug_struct("DataMapOptions")
             .field("cancel", &crate::cancel::probe_label(self.probe()))
             .field("emulation_certificates", &self.emulation_certificates)
+            .field("dump", &self.dump)
             .finish()
     }
 }
@@ -605,6 +681,41 @@ pub struct DataItem {
     pub children: Vec<DataItem>,
     /// Where its bytes' value comes from.
     pub value: ValueOrigin,
+    /// Its current value, from a dump (task K3g, VectRE sign-off item 4):
+    /// `None` outside the dump door, and where the dump did not capture the
+    /// item whole.
+    pub current: Option<DumpValue>,
+}
+
+/// An item's current value in a dump (task K3g, VectRE sign-off item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DumpValue {
+    /// The item's first bytes as the dump holds them, at most
+    /// [`MAX_DATA_ITEM_VALUE_BYTES`].
+    pub bytes: Vec<u8>,
+    /// The item is longer than `bytes`: the rest is in the dump at
+    /// `start + bytes.len()`.
+    pub truncated: bool,
+    /// The item's value as one little-endian word, when the item is exactly
+    /// a pointer wide.
+    pub word: Option<u64>,
+    /// The census object `word` points into, when a census was given and
+    /// the item is a pointer ([`ItemKind::Pointer`], an import slot, a
+    /// pointer-wide header global, or an unknown item the code accesses at
+    /// exactly a pointer's width).
+    pub points_into: Option<ObjectEdge>,
+}
+
+/// An edge from a pointer value into a K2 object: the object
+/// [`Census::object_at`] answers for the value (VectRE sign-off item 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ObjectEdge {
+    /// The object's start ([`ReportedObject::start`](crate::objects::ReportedObject)).
+    pub start: u64,
+    /// Its world: the width (4 or 8) the census reports it at.
+    pub width: u8,
 }
 
 impl DataItem {
@@ -1045,15 +1156,21 @@ pub enum ValueOrigin {
     File,
     /// The section's zero fill.
     ZeroFill,
-    /// A dump's bytes, equal to the file's (task K3g).
+    /// A dump's bytes, equal to the file's (task K3g). Bytes of a section's
+    /// zero fill the dump holds as zeros are this too: their file value is
+    /// zero.
     DumpEqualsFile,
     /// A dump's bytes, different from the file's (task K3g).
     DumpDiffers,
-    /// The dump did not capture it (task K3g).
+    /// The dump did not capture some of its bytes, and no file stands in
+    /// for them: a writable section, or a module whose file this machine
+    /// does not have (task K3g, `PE0261`).
     NotCaptured,
-    /// The bytes of the memory the map was read from (the memory door, and
-    /// the dump door until task K3g tells file values from run-time ones; a
-    /// deviation from the signed-off facade's list).
+    /// The bytes of the memory the map was read from, not told apart from a
+    /// file's: the memory door; the dump door for a module whose file this
+    /// machine does not have, and for the items past
+    /// [`MAX_DATA_DUMP_COMPARE_BYTES`] (a deviation from the signed-off
+    /// facade's list).
     Memory,
 }
 
@@ -1206,10 +1323,14 @@ pub enum AtexitSource {
         /// The initializer.
         initializer: u32,
     },
-    /// A dump's onexit table, at that slot's RVA.
+    /// A DLL's module-local onexit table, read from a dump and decoded
+    /// (task K3g).
     #[non_exhaustive]
     DumpTable {
-        /// The slot.
+        /// The entry's index in the table's array. The array is the CRT's
+        /// heap block, outside the image, so it has no RVA.
         slot: u32,
+        /// The table's RVA (`module_local_atexit_table`).
+        table: u32,
     },
 }

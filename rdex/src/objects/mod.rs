@@ -1108,6 +1108,27 @@ impl Census {
         self.index = ObjectIndex::of(&self.objects);
         self
     }
+
+    /// A census of `objects` alone, indexed, for the crate's tests (task
+    /// K3g: the data map's census join reads one laid by hand).
+    #[cfg(test)]
+    pub(crate) fn of_objects(objects: Vec<ReportedObject>) -> Census {
+        Census {
+            status: CensusStatus::Ok,
+            candidates: 0,
+            unverified: 0,
+            objects,
+            words: Vec::new(),
+            refusals: Vec::new(),
+            undecided: Vec::new(),
+            type_descriptors: Vec::new(),
+            seed_steps: 0,
+            types_open: Vec::new(),
+            stack_bases: BTreeMap::new(),
+            index: ObjectIndex::default(),
+        }
+        .indexed()
+    }
 }
 
 /// The census's objects as disjoint address segments `[from, to)`, each

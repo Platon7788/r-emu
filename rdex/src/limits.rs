@@ -1928,6 +1928,49 @@ pub const MAX_GLOBAL_EXTENT_BYTES: u32 = 1 << 16;
 /// Enforced by `data_map/globals.rs`.
 pub const MAX_VECTOR_ITERATOR_CERTIFICATES: usize = 8;
 
+/// The most bytes of a module's data the dump door compares between the
+/// dump and the image file to tell each item's [`ValueOrigin`] (task K3g):
+/// 256 MiB. Every item at every level is read once, its children again, so a
+/// module costs its data sections times the nesting depth at most; the
+/// witness's modules cost under 64 KiB. Each 4 KiB read is charged before it
+/// is made; past the ceiling the items left keep
+/// [`ValueOrigin::Memory`](crate::data_map::ValueOrigin::Memory) (not told
+/// apart), a `PE0259` names the bytes compared, and the map is partial.
+///
+/// Enforced by `data_map/dump.rs`.
+///
+/// [`ValueOrigin`]: crate::data_map::ValueOrigin
+pub const MAX_DATA_DUMP_COMPARE_BYTES: u64 = 1 << 28;
+
+/// The most bytes of its current value one item carries from a dump (task
+/// K3g): 256. A word, a vtable head, a short string; the item's range says
+/// where the rest is, and [`DumpValue::truncated`](crate::data_map::DumpValue)
+/// says it was cut.
+///
+/// Enforced by `data_map/dump.rs`.
+pub const MAX_DATA_ITEM_VALUE_BYTES: usize = 256;
+
+/// The most census objects the dump door examines when it joins the census
+/// to the class globals of one module (task K3g): 64 Ki. A census holds at
+/// most one object of each width at a start, so a well-formed one costs a
+/// global at most two; a hostile census with many objects at one global is
+/// charged object by object before each is compared. Past it the globals
+/// left keep their static tier, a `PE0259` names the objects examined, and
+/// the map is partial.
+///
+/// Enforced by `data_map/dump.rs`.
+pub const MAX_DATA_CENSUS_JOIN_OBJECTS: u64 = 1 << 16;
+
+/// The most entries of one module-local onexit table the dump door decodes
+/// (task K3g, the K3 design's `MAX_ONEXIT_ENTRIES`): 64 Ki. The count is
+/// what the table's own decoded bounds declare, so it is never trusted for
+/// an allocation; each entry is charged before it is read. A table that
+/// declares more is decoded up to the ceiling, a `PE0259` names the count it
+/// declared, and the map is partial.
+///
+/// Enforced by `data_map/dump.rs`.
+pub const MAX_ONEXIT_ENTRIES: u64 = 1 << 16;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

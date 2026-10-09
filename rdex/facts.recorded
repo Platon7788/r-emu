@@ -508,3 +508,14 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + limits::MAX_DATA_GLOBALS_WORK
 + limits::MAX_GLOBAL_EXTENT_BYTES
 + limits::MAX_VECTOR_ITERATOR_CERTIFICATES
+# The dump door (task K3g): a dump item's current value and its edge into
+# the census, and the door's ceilings, PE0254, PE0255, PE0261 and PE0259;
+# K3g also gave DataItem the field `current`, DataMapOptions the method
+# dump_identity and AtexitSource::DumpTable the field `table`, none an item
+# of its own
++ data_map::DumpValue
++ data_map::ObjectEdge
++ limits::MAX_DATA_CENSUS_JOIN_OBJECTS
++ limits::MAX_DATA_DUMP_COMPARE_BYTES
++ limits::MAX_DATA_ITEM_VALUE_BYTES
++ limits::MAX_ONEXIT_ENTRIES

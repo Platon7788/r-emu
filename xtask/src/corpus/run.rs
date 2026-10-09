@@ -89,6 +89,8 @@ struct Options {
     real_label: Option<String>,
     /// Arguments for `--real-start`'s program (`--arg`, repeated).
     real_args: Vec<String>,
+    /// `--globals`: the globals witness's legs only (task K3g).
+    globals_only: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -102,6 +104,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         real_image: None,
         real_label: None,
         real_args: Vec::new(),
+        globals_only: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -122,11 +125,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--image" => o.real_image = Some(value()?),
             "--label" => o.real_label = Some(value()?),
             "--arg" => o.real_args.push(value()?),
+            "--globals" => o.globals_only = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
     if let Some(only) = &o.only
         && !WITNESSES.iter().any(|w| w.label == only)
+        && !super::globals::legs().iter().any(|l| l.label == *only)
     {
         return Err(format!("--only {only}: not a witness of the matrix"));
     }
@@ -181,10 +186,18 @@ fn dump_corpus(o: &Options) -> Result<String, String> {
         rows.extend(real_process(o, &builds, &facts_exe)?);
     } else {
         for w in WITNESSES {
-            if o.only.as_deref().is_some_and(|only| only != w.label) {
+            if o.globals_only || o.only.as_deref().is_some_and(|only| only != w.label) {
                 continue;
             }
             rows.extend(witness_run(o, &builds, *w, &facts_exe)?);
+        }
+        // Task K3g: the globals witness, dumped at `main`.
+        let heap_only = o
+            .only
+            .as_deref()
+            .is_some_and(|only| WITNESSES.iter().any(|w| w.label == only));
+        if !heap_only {
+            rows.extend(super::globals::run(&o.out, o.only.as_deref())?);
         }
     }
     let path = o.out.join("manifest.tsv");
@@ -340,7 +353,11 @@ impl WitnessBuilds {
 }
 
 /// Wait for `child` under `timeout`; past it, kill it (its own handle).
-fn wait_or_kill(child: &mut Child, timeout: Duration, what: &str) -> Result<i32, String> {
+pub(crate) fn wait_or_kill(
+    child: &mut Child,
+    timeout: Duration,
+    what: &str,
+) -> Result<i32, String> {
     let started = Instant::now();
     loop {
         match child.try_wait() {
@@ -668,6 +685,8 @@ pub(crate) fn matrix_cells() -> Vec<manifest::Cell> {
         let plan = schedule(own, bits, other, cdb_arches, false);
         cells.extend(plan_cells(&format!("witness:{}", w.label), w.arch, &plan));
     }
+    // Task K3g: the globals witness's legs, dumped at `main`.
+    cells.extend(super::globals::cells());
     for target in REAL_TARGETS {
         cells.extend(plan_cells(
             &format!("real:{target}"),
