@@ -144,8 +144,28 @@ fn admits(parent: &ItemKind, child: &ItemKind) -> bool {
             ItemKind::Structure(HeaderStructure::ImportAddressTable),
             ItemKind::ImportSlot { .. }
         ) | (ItemKind::Structure(_), ItemKind::Structure(_))
-            | (ItemKind::CrtTable(_), ItemKind::PointerTable { .. })
     )
+}
+
+/// Whether an item of kind `parent` at `tier` **subsumes** a claim of kind
+/// `child` inside it (task K3c): a CRT table found by at least two sources
+/// (`Inferred` or better) is the same run of function pointers a shape-only
+/// pointer-table claim saw, said more exactly. Whatever the claim's tier,
+/// the table keeps the bytes and the claim is kept on it as contested (no
+/// code: the two agree on the bytes, not on how much they know). A
+/// `Candidate` table (the bracket alone) subsumes nothing.
+fn subsumes(parent: &ItemKind, tier: &Tier, child: &ItemKind) -> bool {
+    matches!(parent, ItemKind::CrtTable(_))
+        && rank(tier) <= rank(&Tier::Inferred)
+        && matches!(
+            child,
+            ItemKind::PointerTable {
+                shape: PointerTableShape::FnSlice
+                    | PointerTableShape::Unknown
+                    | PointerTableShape::TlsCallbacks,
+                ..
+            }
+        )
 }
 
 /// The kind two claims of the same range agree on, or `None` when they
@@ -729,6 +749,13 @@ fn place_in(
             .next()
             .map_or(bound, |(k, _)| (*k).min(bound));
         let node = level.get_mut(&key).expect("an overlapping key");
+        // A CRT table holds the run a shape-only claim saw inside it.
+        if node.contains(claim.start, claim.end)
+            && subsumes(&node.item.kind, &node.item.tier, &claim.kind)
+        {
+            ctx.contest(&mut node.item, contested_of(claim, None));
+            return node.height;
+        }
         // The same item seen twice: one item, every proof.
         if !node.is_contest()
             && node.item.start == claim.start
@@ -792,6 +819,31 @@ fn place_in(
             node.height = node.height.max(below + 1);
             return node.height;
         }
+    }
+    // A CRT table placed after the runs it holds: it takes their bytes, and
+    // they are kept on it.
+    let takes = keys.iter().all(|k| {
+        let node = &level[k];
+        claim.start <= node.item.start
+            && node.item.end <= claim.end
+            && subsumes(&claim.kind, &claim.tier, &node.item.kind)
+    });
+    if takes {
+        if !ctx.room() {
+            return 0;
+        }
+        let mut node = ctx.node(claim);
+        ctx.step(keys.len());
+        for key in keys {
+            let old = level.remove(&key).expect("an overlapping key");
+            ctx.step(old.kids.len());
+            for (_, kid) in old.kids {
+                ctx.contest(&mut node.item, contested_item(kid.item, None));
+            }
+            ctx.contest(&mut node.item, contested_item(old.item, None));
+        }
+        level.insert(node.item.start, node);
+        return 0;
     }
     // A container of what it overlaps: it adopts them, unless that nests
     // them past the depth ceiling.

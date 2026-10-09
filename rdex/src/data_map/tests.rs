@@ -607,7 +607,14 @@ fn pe0245_and_pe0260_an_image_without_pogo_or_relocations_is_noted_and_whole() {
     );
     // Without the linker's brackets the TLS array is the directory's own.
     assert!(map.crt_tables().found.is_empty());
-    assert_eq!(map.crt_tables().not_found.len(), 1);
+    // Every kind was searched for (task K3c), and none is found.
+    assert_eq!(map.crt_tables().not_found.len(), 6);
+    assert!(
+        map.crt_tables()
+            .not_found
+            .iter()
+            .any(|s| s.kind == CrtTableKind::TlsCallbacks)
+    );
     let array = map.innermost_at(0x2048).expect("the array");
     assert_eq!(
         (array.start, array.end, array.kind.name()),
@@ -1174,3 +1181,6 @@ fn hostile_zero_fill_string_runs_and_repeated_references_stay_inside_the_ceiling
     );
     assert!(map.walk().count() < 20_000, "{}", map.walk().count());
 }
+
+// Task K3c: the CRT tables, one test per code.
+mod crt;

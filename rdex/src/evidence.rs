@@ -407,6 +407,30 @@ pub enum ProofStep {
         /// How many accesses were counted (saturating).
         accesses: u32,
     },
+    /// The CRT consumes the table (task K3c, design D2's T1): the call at
+    /// `site` reaches the import `import` (`_initterm` or `_initterm_e`)
+    /// with the constant arguments `first` and `last`, as RVAs.
+    #[non_exhaustive]
+    CrtConsumer {
+        /// The import's name.
+        import: String,
+        /// The calling instruction.
+        site: u64,
+        /// The first argument: the table's start bracket.
+        first: u32,
+        /// The second argument: its end bracket, where the walk stops.
+        last: u32,
+    },
+    /// The table's bracket bytes hold (task K3c): a null word at `start`
+    /// and at `end`, both in one section, `end - start` a whole number of
+    /// words.
+    #[non_exhaustive]
+    CrtBracket {
+        /// The start bracket's RVA.
+        start: u32,
+        /// The end bracket's RVA.
+        end: u32,
+    },
 }
 
 impl ProofStep {
@@ -442,6 +466,8 @@ impl ProofStep {
             ProofStep::PointerReference { .. } => "data.pointer-reference",
             ProofStep::StringTerminator { .. } => "data.string-terminator",
             ProofStep::AccessWidth { .. } => "data.access-width",
+            ProofStep::CrtConsumer { .. } => "crt.consumer-import",
+            ProofStep::CrtBracket { .. } => "crt.bracket",
         }
     }
 }
@@ -598,6 +624,19 @@ impl fmt::Display for ProofStep {
             } => write!(
                 f,
                 "the code accesses it {accesses} time(s), most often at {bytes} byte(s), first at {site:#x}"
+            ),
+            ProofStep::CrtConsumer {
+                import,
+                site,
+                first,
+                last,
+            } => write!(
+                f,
+                "the call at {site:#x} reaches the import `{import}` with the constant arguments RVA {first:#x} and RVA {last:#x}"
+            ),
+            ProofStep::CrtBracket { start, end } => write!(
+                f,
+                "the words at RVA {start:#x} and RVA {end:#x} are null brackets in one section, a whole number of words apart"
             ),
         }
     }
@@ -761,6 +800,22 @@ mod tests {
                 },
                 "data.access-width",
             ),
+            (
+                ProofStep::CrtConsumer {
+                    import: "_initterm".into(),
+                    site: 0x1000,
+                    first: 0x3000,
+                    last: 0x3010,
+                },
+                "crt.consumer-import",
+            ),
+            (
+                ProofStep::CrtBracket {
+                    start: 0x3000,
+                    end: 0x3010,
+                },
+                "crt.bracket",
+            ),
         ];
         let mut seen = std::collections::BTreeSet::new();
         for (step, id) in &pinned {
@@ -777,8 +832,8 @@ mod tests {
                 "{sentence:?}"
             );
         }
-        assert_eq!(pinned.len(), 28, "a new step is pinned here with its id");
-        assert_eq!(seen.len(), 27, "27 distinct ids");
+        assert_eq!(pinned.len(), 30, "a new step is pinned here with its id");
+        assert_eq!(seen.len(), 29, "29 distinct ids");
     }
 
     #[test]

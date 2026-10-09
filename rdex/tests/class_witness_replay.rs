@@ -406,3 +406,96 @@ fn the_string_scope_keeps_the_referenced_literals_and_counts_the_rest_apart() {
     );
     assert!(!all_in.contains_key(&(eval::STRING_OUTSIDE_SCOPE.to_string(), "scope".to_string())));
 }
+
+/// Task K3c, part 1: a claim leaves precision for the "outside the truth's
+/// reach" bucket only on a positive rule and the truth's silence (or its
+/// own spelling) at the claim's start, and never because it went unmatched.
+#[test]
+fn claims_outside_the_truths_reach_are_counted_apart_and_only_on_a_rule() {
+    use eval::{DataAnswers, Reach, reach_metric, score_data};
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x64\tptr=8\n",
+        "gdata\t00001000\t\tscope=local\tsection=.text\tsize=0\tkind=global\tclass=-\tcount=-\twidth=0\town=0\ttype=...\n",
+        "gdata\t00002000\tg_table\tscope=global\tsection=.rdata\tsize=16\tkind=global\tclass=-\tcount=2\twidth=8\town=1\ttype=int[4]\n",
+        "gdata\t00005000\t__security_cookie\tscope=global\tsection=.data\tsize=64\tkind=global-class\tclass=<unnamed-tag>@@\tcount=-\twidth=-\town=0\ttype=<unnamed-tag>\n",
+        "gdata\t00005100\tg_other\tscope=global\tsection=.data\tsize=8\tkind=global\tclass=-\tcount=-\twidth=8\town=1\ttype=int\n",
+        "imp\t00003000\t__imp_Sleep\n",
+    ))
+    .expect("the truth parses");
+    let p = |kind: &str, start: u32| ("proven".to_string(), kind.to_string(), start);
+    let mut answers = DataAnswers::default();
+    for (kind, start) in [
+        // A jump table at the compiler's nameless label, and one where the
+        // truth states a typed global: the second is judged, and wrong.
+        ("pointer-table", 0x1000),
+        ("pointer-table", 0x2000),
+        // The IAT container and its first slot at the same start; a debug
+        // payload no record names.
+        ("structure", 0x3000),
+        ("import-slot", 0x3000),
+        ("structure", 0x4000),
+        // The cookie the PDB spells as an aggregate; a header global where
+        // the truth types a scalar of its own.
+        ("global", 0x5000),
+        ("global", 0x5100),
+        // A claim no rule covers: unmatched, judged, wrong.
+        ("structure", 0x6000),
+    ] {
+        answers.items.insert(p(kind, start));
+    }
+    answers
+        .reach
+        .insert(p("pointer-table", 0x1000), Reach::JumpTable);
+    answers
+        .reach
+        .insert(p("pointer-table", 0x2000), Reach::JumpTable);
+    answers
+        .reach
+        .insert(p("structure", 0x3000), Reach::HeaderDirectory);
+    answers
+        .nested
+        .insert(("proven".to_string(), 0x3000, "import-slot".to_string()));
+    answers
+        .reach
+        .insert(p("structure", 0x4000), Reach::HeaderDirectory);
+    answers
+        .reach
+        .insert(p("global", 0x5000), Reach::SecurityCookie);
+    answers
+        .reach
+        .insert(p("global", 0x5100), Reach::SecurityCookie);
+    let scores = score_data(&truth, &answers);
+    let row = |metric: &str| {
+        scores
+            .get(&(metric.to_string(), "proven".to_string()))
+            .map(|c| (c.claims, c.matched))
+    };
+    assert_eq!(
+        row(&reach_metric("pointer-table", Reach::JumpTable)),
+        Some((1, 0))
+    );
+    assert_eq!(
+        row("data-pointer-table"),
+        Some((1, 0)),
+        "the typed global's start is judged"
+    );
+    assert_eq!(
+        row(&reach_metric("structure", Reach::HeaderDirectory)),
+        Some((2, 0))
+    );
+    assert_eq!(
+        row("data-structure"),
+        Some((1, 0)),
+        "no rule, no bucket: judged and wrong"
+    );
+    assert_eq!(row("data-import-slot"), Some((1, 1)));
+    assert_eq!(
+        row(&reach_metric("global", Reach::SecurityCookie)),
+        Some((1, 0))
+    );
+    assert_eq!(
+        row("data-global"),
+        Some((1, 1)),
+        "the scalar cookie is judged"
+    );
+}

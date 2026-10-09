@@ -120,6 +120,75 @@ fn every_witness_map_is_a_sorted_disjoint_tree_with_its_artifact_kinds() {
     }
 }
 
+/// Task K3c: on every pinned witness binary (all `/MD`), `__xi` and `__xc`
+/// are Proven by all three sources — the POGO groups, the `_initterm_e` and
+/// `_initterm` import calls, the null brackets — and `__xp`, `__xt`, which
+/// no call consumes, by the two others at Inferred; no source disagrees,
+/// and no run of function pointers the scan saw inside a table is an item
+/// of its own.
+#[test]
+fn every_witness_md_crt_table_is_proven_by_three_sources() {
+    use rdex::data_map::CrtTableKind;
+    use rdex::evidence::Tier;
+    for bin in witness_bins() {
+        let path = bin.display().to_string();
+        let bytes = std::fs::read(&bin).expect("readable");
+        let image = PeImage::load(&bytes).expect("a PE");
+        let map = data_map(
+            &ParsedImage::new(&image),
+            &DataMapInputs::new(),
+            &DataMapOptions::new(),
+        )
+        .expect("no cancel");
+        for code in ["PE0248", "PE0249", "PE0256"] {
+            assert!(
+                map.diagnostics().by_code(code).is_empty(),
+                "{path}: {}",
+                map.diagnostics()
+            );
+        }
+        let tables = &map.crt_tables().found;
+        let tier = |kind: CrtTableKind| {
+            tables.iter().find(|t| t.kind == kind).map(|t| {
+                (
+                    t.tier.clone(),
+                    t.proofs.iter().map(|p| p.rule_id()).collect::<Vec<_>>(),
+                )
+            })
+        };
+        for kind in [CrtTableKind::CInit, CrtTableKind::CxxInit] {
+            let (tier, rules) = tier(kind).unwrap_or_else(|| panic!("{path}: no {kind:?}"));
+            assert_eq!(tier, Tier::Proven, "{path}: {kind:?} {rules:?}");
+            for rule in ["data.pogo-group", "crt.consumer-import", "crt.bracket"] {
+                assert!(rules.contains(&rule), "{path}: {kind:?} lacks {rule}");
+            }
+        }
+        for kind in [CrtTableKind::PreTerminators, CrtTableKind::Terminators] {
+            let (tier, rules) = tier(kind).unwrap_or_else(|| panic!("{path}: no {kind:?}"));
+            assert_eq!(tier, Tier::Inferred, "{path}: {kind:?} {rules:?}");
+            assert!(!rules.contains(&"crt.consumer-import"));
+        }
+        for table in tables.iter().filter(|t| t.tier != Tier::Candidate) {
+            let item = map
+                .item_at(table.start)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{path}: no item at {:#x}", table.start));
+            assert_eq!(
+                (item.start, &item.kind),
+                (table.start, &ItemKind::CrtTable(table.kind)),
+                "{path}"
+            );
+            assert!(
+                item.children.is_empty(),
+                "{path}: {:?} holds {:?}",
+                table.kind,
+                item.children
+            );
+        }
+    }
+}
+
 #[test]
 fn the_memory_door_maps_the_image_the_file_door_maps() {
     let bin = witness_bins()

@@ -1764,6 +1764,25 @@ pub const MAX_DATA_DIAGNOSTICS_PER_IMAGE: usize = 4096;
 /// Enforced by `data_map/arbiter.rs`.
 pub const MAX_DATA_ARBITER_STEPS: u64 = 1 << 28;
 
+/// The most calls of the CRT's `_initterm` and `_initterm_e` imports the
+/// data map reads arguments from in one image (task K3c, design D2's T1):
+/// 64. A CRT startup makes two (one per table), a DLL's attach path the same
+/// two; past the ceiling the further calls are not read, a `PE0259` names
+/// the count reached, and the map is partial. The decode that finds them is
+/// bounded by [`MAX_CODE_SCAN_BYTES_PER_IMAGE`].
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_CONSUMER_CALLS: usize = 64;
+
+/// The most slots the data map reads in one CRT table (task K3c): 64 Ki. A
+/// real table holds one slot per initializer of the image, tens to a few
+/// thousand; a POGO record or a call argument can state any range, and a
+/// table past the ceiling is refused with a `PE0259` naming the count and a
+/// partial map, never read in part.
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_TABLE_SLOTS: u32 = 1 << 16;
+
 /// The most distinct data addresses the data map keeps from the code (task
 /// K3f): 1 Mi. Each is an address an instruction names through a fixed
 /// operand, with its access widths, about 64 bytes held. A real image names

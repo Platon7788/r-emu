@@ -290,10 +290,10 @@
 //!   ([`AtexitRegistration`], [`AtexitSource`]), the status
 //!   ([`DataMapStatus`], [`PartialReason`]), and the two ceilings
 //!   [`MAX_DATA_CLAIMS_PER_IMAGE`] and [`MAX_DATA_ITEMS_PER_IMAGE`]. Codes
-//!   `PE0244`..`PE0246`, `PE0257`, `PE0259` and `PE0260`. Every enum and
-//!   every struct with public fields is `#[non_exhaustive]`. Task K3f adds
-//!   the widths from the code's accesses ([`Width::Accessed`] with its
-//!   access count), the referenced strings, the relocated pointers read
+//!   `PE0244`..`PE0249`, `PE0256`, `PE0257`, `PE0259` and `PE0260`. Every
+//!   enum and every struct with public fields is `#[non_exhaustive]`. Task
+//!   K3f adds the widths from the code's accesses ([`Width::Accessed`] with
+//!   its access count), the referenced strings, the relocated pointers read
 //!   from the relocation table itself, the ceilings
 //!   [`MAX_DATA_REFERENCED_ADDRESSES`], [`MAX_DATA_STRING_BYTES`] and
 //!   [`MAX_DATA_STRING_SCAN_BYTES`], and `PE0258`.

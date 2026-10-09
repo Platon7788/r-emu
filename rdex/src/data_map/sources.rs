@@ -7,9 +7,9 @@ use object::pe;
 
 use super::arbiter::{Claim, Word};
 use super::{
-    Ceilings, ClassRef, CrtSearch, CrtTable, CrtTableKind, CrtTables, DataMapInputs,
-    DataMapOptions, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason,
-    PointerTableShape, PointerTarget, RttiObject, ValueOrigin, Width,
+    Ceilings, ClassRef, CrtTableKind, CrtTables, DataMapInputs, DataMapOptions, HeaderGlobal,
+    HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason, PointerTableShape,
+    PointerTarget, RttiObject, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::demangle::msvc_signature::{Builtin, MsvcSymbol, MsvcType};
@@ -344,6 +344,7 @@ pub(super) fn gather(
             Some(Vec::new())
         }
     };
+    let pogo_absent = groups.is_none();
     let groups = match groups {
         None => {
             diagnostics.push(Refusal::note(
@@ -356,102 +357,102 @@ pub(super) fn gather(
         Some(groups) => valid_groups(image, groups, &mut diagnostics),
     };
 
-    // --- The TLS callbacks: the TLS directory's array, tied to the
-    // `.CRT$XLA`/`.CRT$XLZ` groups where the linker recorded them.
-    let mut crt_tables = CrtTables {
-        not_searched: vec![
-            CrtTableKind::CInit,
-            CrtTableKind::CxxInit,
-            CrtTableKind::PreTerminators,
-            CrtTableKind::Terminators,
-            CrtTableKind::TlsDynamicInit,
-        ],
-        ..CrtTables::default()
+    // --- The relocation table's sites, read once (task K3f's reader): the
+    // CRT search's x86 argument check and the relocated words below.
+    let relocation_sites = if image.is_relocatable() {
+        Some(relocation_sites(image, checkpoint)?)
+    } else {
+        None
     };
-    match tls_table(image, &groups, width) {
-        Ok(table) => {
-            let end = table.end + width;
-            // The directory's array is the table's body: the table holds it.
-            sink.claims.retain(|c| {
-                !(matches!(
-                    c.kind,
-                    ItemKind::PointerTable {
-                        shape: PointerTableShape::TlsCallbacks,
-                        ..
-                    }
-                ) && table.start <= c.start
-                    && c.end <= end)
-            });
-            sink.push(claim(
-                table.start,
-                end,
-                ItemExtent::Stated,
-                ItemKind::CrtTable(CrtTableKind::TlsCallbacks),
-                None,
-                Tier::Proven,
-                table.proofs.clone(),
-            ))?;
-            crt_tables.found.push(table);
+    let highlow_sites: Vec<u32> = match &relocation_sites {
+        Some(Ok(sites)) if !image.is_64_bit() => {
+            let mut highlow: Vec<u32> = sites
+                .iter()
+                .filter(|&&(_, size)| size == 4)
+                .map(|&(rva, _)| rva)
+                .collect();
+            highlow.sort_unstable();
+            highlow
         }
-        Err(why) => crt_tables.not_found.push(CrtSearch {
-            kind: CrtTableKind::TlsCallbacks,
-            reasons: vec![why],
-        }),
+        _ => Vec::new(),
+    };
+
+    // --- The CRT tables (task K3c): the POGO groups, the consumer calls and
+    // the bracket bytes; the TLS callbacks tied to the TLS directory.
+    let crt = super::crt::find(
+        &super::crt::Inputs {
+            image,
+            functions,
+            imports: parsed.imports_with_notes().ok().map(|(imports, _)| imports),
+            groups: &groups,
+            pogo: !pogo_absent,
+            tables,
+            width,
+            relocated: &highlow_sites,
+        },
+        checkpoint,
+    )?;
+    diagnostics.entries.extend(crt.diagnostics);
+    // Added after the last source refusal below, which borrows `partial`.
+    let crt_partial = crt.partial;
+    let crt_tables = crt.tables;
+    for table in &crt_tables.found {
+        if table.kind != CrtTableKind::TlsCallbacks {
+            continue;
+        }
+        // The directory's array is the table's body: the table holds it.
+        let end = table.end + width;
+        sink.claims.retain(|c| {
+            !(matches!(
+                c.kind,
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::TlsCallbacks,
+                    ..
+                }
+            ) && table.start <= c.start
+                && c.end <= end)
+        });
+    }
+    for c in crt.claims {
+        sink.push(c)?;
     }
 
     // --- Relocated words, absorbed last.
     let mut words = Vec::new();
-    if image.is_relocatable() {
-        // The table itself, not `PeImage::relocations`: a load at the
-        // preferred base walks no table (`PE1003`), and the sites are the
-        // same wherever the image is mapped (task K3f).
-        match relocation_blocks(image) {
-            Ok((blocks, _)) => {
+    if let Some(sites) = &relocation_sites {
+        match sites {
+            Ok(sites) => {
                 let mut stride = checkpoint.stride(PER_ITEM);
-                for block in &blocks {
-                    for &(kind, offset) in &block.entries {
-                        if stride.tick() {
-                            return Err(Cancelled);
-                        }
-                        let size: u8 = match kind {
-                            IMAGE_REL_BASED_DIR64 => 8,
-                            IMAGE_REL_BASED_HIGHLOW => 4,
-                            _ => continue,
-                        };
-                        let Some(rva) = block.page_rva.checked_add(u32::from(offset)) else {
-                            continue;
-                        };
-                        // A site in code is an instruction's operand, read
-                        // by the code scan: the map's pointers are data.
-                        if image.is_code_rva(rva) {
-                            continue;
-                        }
-                        let Some(value) = (if size == 8 {
-                            image.image().read_u64(rva as usize)
-                        } else {
-                            image.image().read_u32(rva as usize).map(u64::from)
-                        }) else {
-                            continue;
-                        };
-                        sink.offered += 1;
-                        if sink.claims.len() + words.len() >= ceilings.claims {
-                            sink.dropped += 1;
-                            continue;
-                        }
-                        let target = pointer_target(image, functions, &import_slots, value);
-                        words.push(Word {
-                            start: rva,
-                            width: size,
-                            target,
-                        });
+                for &(rva, size) in sites {
+                    if stride.tick() {
+                        return Err(Cancelled);
                     }
+                    // A site in code is an instruction's operand, read by
+                    // the code scan: the map's pointers are data.
+                    if image.is_code_rva(rva) {
+                        continue;
+                    }
+                    let Some(value) = (if size == 8 {
+                        image.image().read_u64(rva as usize)
+                    } else {
+                        image.image().read_u32(rva as usize).map(u64::from)
+                    }) else {
+                        continue;
+                    };
+                    sink.offered += 1;
+                    if sink.claims.len() + words.len() >= ceilings.claims {
+                        sink.dropped += 1;
+                        continue;
+                    }
+                    let target = pointer_target(image, functions, &import_slots, value);
+                    words.push(Word {
+                        start: rva,
+                        width: size,
+                        target,
+                    });
                 }
             }
-            Err(error) => refused(
-                &mut diagnostics,
-                "the base relocations",
-                format!("{error:#}"),
-            ),
+            Err(error) => refused(&mut diagnostics, "the base relocations", error.clone()),
         }
     } else {
         diagnostics.push(Refusal::note(
@@ -464,6 +465,8 @@ pub(super) fn gather(
             RELOCATIONS_STRIPPED,
         ));
     }
+
+    partial.extend(crt_partial);
 
     // --- The code's access widths and the referenced strings (task K3f).
     let found = super::references::gather(
@@ -1116,80 +1119,40 @@ fn valid_groups(
         .collect()
 }
 
-/// The `__xl` table: the TLS directory's callback array starts one word
-/// past the `.CRT$XLA` group, which is one word long, and ends at the null
-/// word the `.CRT$XLZ` group holds. The linker's record and the loader's
-/// directory agree, so the bounds are proven. Anything else is why the
-/// table was not found; a disagreement is not this task's to judge (K3c
-/// ties the rest and names one, `PE0256`).
-fn tls_table(
+/// Every pointer-sized site of the image's relocation table, `(rva, bytes)`
+/// in table order: `DIR64` sites as 8, `HIGHLOW` sites as 4, every other
+/// entry kind skipped. The table itself, not `PeImage::relocations`: a load
+/// at the preferred base walks no table (`PE1003`), and the sites are the
+/// same wherever the image is mapped (task K3f). The one reader of the
+/// table for the data map: the relocated words and the CRT search's x86
+/// argument check both read these sites. The inner `Err` is the table
+/// reader's refusal, quoted.
+pub(super) fn relocation_sites(
     image: &PeImage,
-    groups: &[(u32, u32, String)],
-    width: u32,
-) -> Result<CrtTable, String> {
-    let tls = match image.tls_directory() {
-        Ok(Some(tls)) => tls,
-        Ok(None) => return Err("the image has no TLS directory".to_string()),
-        Err(error) => return Err(format!("the TLS directory was refused: {error:#}")),
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Result<Vec<(u32, u8)>, String>, Cancelled> {
+    let blocks = match relocation_blocks(image) {
+        Ok((blocks, _)) => blocks,
+        Err(error) => return Ok(Err(format!("{error:#}"))),
     };
-    if tls.callbacks_address == 0 {
-        return Err("the TLS directory names no callback array".to_string());
+    let mut sites = Vec::new();
+    let mut stride = checkpoint.stride(PER_ITEM);
+    for block in &blocks {
+        for &(kind, offset) in &block.entries {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            let size: u8 = match kind {
+                IMAGE_REL_BASED_DIR64 => 8,
+                IMAGE_REL_BASED_HIGHLOW => 4,
+                _ => continue,
+            };
+            if let Some(rva) = block.page_rva.checked_add(u32::from(offset)) {
+                sites.push((rva, size));
+            }
+        }
     }
-    let array = rva_in(image, tls.callbacks_address)
-        .ok_or("the TLS callback array lies outside the image")?;
-    let group = |name: &str| groups.iter().find(|(_, _, n)| n == name);
-    let (Some((a, a_size, _)), Some((z, z_size, _))) = (group(".CRT$XLA"), group(".CRT$XLZ"))
-    else {
-        return Err(
-            "no valid POGO group `.CRT$XLA` and `.CRT$XLZ`: the brackets are not recorded"
-                .to_string(),
-        );
-    };
-    let terminator = u32::try_from(tls.callbacks.len())
-        .ok()
-        .and_then(|n| n.checked_mul(width))
-        .and_then(|len| array.checked_add(len));
-    if *a_size != width
-        || a.checked_add(width) != Some(array)
-        || Some(*z) != terminator
-        || *z_size != width
-    {
-        return Err(format!(
-            "the POGO brackets `.CRT$XLA` at {a:#x} ({a_size:#x} bytes) and `.CRT$XLZ` at {z:#x} ({z_size:#x} bytes) do not bracket the TLS directory's array at {array:#x} of {} callbacks",
-            tls.callbacks.len()
-        ));
-    }
-    let entries = tls
-        .callbacks
-        .iter()
-        .zip(0u32..)
-        .map(|(&target, i)| super::CrtEntry {
-            slot: array + i * width,
-            target: rva_in(image, target),
-            constructs: Vec::new(),
-            registers: Vec::new(),
-        })
-        .collect();
-    Ok(CrtTable {
-        kind: CrtTableKind::TlsCallbacks,
-        start: *a,
-        end: *z,
-        entries,
-        tier: Tier::Proven,
-        proofs: vec![
-            ProofStep::PogoGroup {
-                name: ".CRT$XLA".to_string(),
-                rva: *a,
-                size: *a_size,
-            },
-            ProofStep::PogoGroup {
-                name: ".CRT$XLZ".to_string(),
-                rva: *z,
-                size: *z_size,
-            },
-            header(pe::IMAGE_DIRECTORY_ENTRY_TLS, "AddressOfCallBacks"),
-        ],
-    })
+    Ok(Ok(sites))
 }
 
 /// What a relocated word's value points at.
