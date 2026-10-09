@@ -60,7 +60,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::function_map::{FunctionMap, IndexedHit, NameSource, import_spelling};
-use crate::pe_debug::read_codeview_from_memory;
+use crate::pe_debug::{DebugPayload, PeDebugError, read_pe_debug_directory_from_memory_typed};
 use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports, read_pe_exports_from_memory};
 use crate::pe_image::PeImage;
 use crate::pe_imports::read_pe_imports;
@@ -181,6 +181,9 @@ pub struct PeSymbolizer {
     maps: HashMap<u64, ModuleMap>,
     /// Why a module's function map could not be built, by base.
     map_errors: HashMap<u64, String>,
+    /// Why a module's `RSDS` record could not be read, by base: the debug
+    /// directory's refusal, or its CodeView payload's (task R30.2).
+    debug_refusals: HashMap<u64, PeDebugError>,
 }
 
 type SymbolCache = HashMap<u64, SymbolInfo>;
@@ -274,6 +277,7 @@ impl PeSymbolizer {
             forwarders: HashMap::new(),
             maps: HashMap::new(),
             map_errors: HashMap::new(),
+            debug_refusals: HashMap::new(),
         }
     }
 
@@ -327,6 +331,20 @@ impl PeSymbolizer {
     /// it has one or has not been analysed.
     pub fn map_error(&self, base_address: u64) -> Option<&str> {
         self.map_errors.get(&base_address).map(String::as_str)
+    }
+
+    /// Why the module based at `base_address` has no [`PdbInfo`] although
+    /// it may carry one (task R30.2): the debug directory's refusal (a
+    /// directory-level [`PeDebugError`] — its headers, its size, its entry
+    /// count, its range, an entry's own bytes), or, when the directory was
+    /// read and no `CODEVIEW` entry decoded to an `RSDS` record, the
+    /// refusal of the first `CODEVIEW` payload that could not be read
+    /// ([`DebugPayload::NotRead`]). `None` when the module has a
+    /// [`PdbInfo`], when it plainly carries no `RSDS` record, and when it
+    /// has not been analysed. Until R30.2 such a refusal was read as "no
+    /// PDB" and said nowhere.
+    pub fn debug_directory_refusal(&self, base_address: u64) -> Option<&PeDebugError> {
+        self.debug_refusals.get(&base_address)
     }
 
     /// Look `address` up in what has **already** been analyzed, without
@@ -436,12 +454,39 @@ impl PeSymbolizer {
             }
         }
 
-        // The debug directory (data directory entry 6), through the one reader
-        // the crate has for it, asked for CodeView only: the first `RSDS` record
-        // is the PDB key, and an unrelated entry the public reader would refuse
-        // the directory over (a payload over the cap, a page the dump did not
-        // capture) is never read here.
-        let pdb_info = read_codeview_from_memory(memory, base_address).unwrap_or(None);
+        // The debug directory (data directory entry 6), through the public
+        // reader (task R30.2): the first `RSDS` record is the PDB key. An
+        // unrelated entry whose payload cannot be read (over the cap, a page
+        // the dump did not capture) is that entry's `NotRead` and denies
+        // nothing; a refusal that does deny the key is kept and named by
+        // `debug_directory_refusal`, never read as "no PDB".
+        let pdb_info = match read_pe_debug_directory_from_memory_typed(memory, base_address) {
+            Ok(entries) => {
+                let pdb_info = entries.iter().find_map(|entry| match &entry.payload {
+                    DebugPayload::CodeView(info) => Some(info.clone()),
+                    _ => None,
+                });
+                if pdb_info.is_none()
+                    && let Some(refusal) =
+                        entries
+                            .into_iter()
+                            .find_map(|entry| match (entry.kind, entry.payload) {
+                                (
+                                    crate::pe_debug::IMAGE_DEBUG_TYPE_CODEVIEW,
+                                    DebugPayload::NotRead { refusal, .. },
+                                ) => Some(refusal),
+                                _ => None,
+                            })
+                {
+                    self.debug_refusals.insert(base_address, refusal);
+                }
+                pdb_info
+            }
+            Err(refusal) => {
+                self.debug_refusals.insert(base_address, refusal);
+                None
+            }
+        };
 
         // Without the `pdb-symbols` feature this module still resolves from
         // its own tables; what is lost is reading a `.pdb` beside the binary.

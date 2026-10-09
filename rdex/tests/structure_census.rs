@@ -422,7 +422,6 @@ const PE_TABLE: [Row; 16] = [
         readers: &[
             reader("src/pe_debug.rs", "read_pe_debug_directory"),
             reader("src/pe_debug.rs", "read_pe_debug_directory_from_memory"),
-            reader("src/pe_debug.rs", "read_codeview_from_memory"),
         ],
         compared_by: &[oracle(
             "tests/pe_symbolizer_host_oracle.rs",
@@ -430,7 +429,7 @@ const PE_TABLE: [Row; 16] = [
         )],
         refusal: None,
         status: Status::Compared,
-        note: "read → compared 2026-09-18 (hardening wave 5, task 7): every IMAGE_DEBUG_DIRECTORY entry with its payload decoded by type (CodeView/RSDS, POGO, REPRO, VC_FEATURE, EX_DLLCHARACTERISTICS), entries capped at 64 and a payload at 64 KiB by name; the oracle compares every entry's fields with dbghelp's ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG) on the four symbolizer modules and the RSDS key (GUID, age, path) with SymGetModuleInfoW64's PdbSig70/PdbAge/CVData — the host loader is no reference for a PDB's contents, but it is one for which PDB the image names. PeSymbolizer's private RSDS reader is gone; get_pdb_info answers from this reader",
+        note: "read → compared 2026-09-18 (hardening wave 5, task 7): every IMAGE_DEBUG_DIRECTORY entry with its payload decoded by type (CodeView/RSDS, POGO, REPRO, VC_FEATURE, EX_DLLCHARACTERISTICS), entries capped at 64 and a payload at 64 KiB by name; the oracle compares every entry's fields with dbghelp's ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG) on the four symbolizer modules and the RSDS key (GUID, age, path) with SymGetModuleInfoW64's PdbSig70/PdbAge/CVData — the host loader is no reference for a PDB's contents, but it is one for which PDB the image names. PeSymbolizer's private RSDS reader is gone; get_pdb_info answers from this reader, and since task R30.2 (2026-10-10) its CodeView-only filter is gone too: a payload the reader cannot read is its entry's DebugPayload::NotRead, a payload only in the file DebugPayload::FileOnly",
     },
     ignored(7, "ARCHITECTURE", "reserved by the format, always zero"),
     ignored(8, "GLOBALPTR", "IA64 only; always zero on x86"),

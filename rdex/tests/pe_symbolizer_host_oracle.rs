@@ -1899,10 +1899,14 @@ mod oracle {
                     // other Windows builds) is `Other(empty)` by contract
                     // and is not a decoder gap; only a payload that was
                     // read and stayed raw is.
-                    DebugPayload::Other(_) if entry.rva == 0 || entry.size == 0 => "Empty",
+                    DebugPayload::Other(_) if entry.size == 0 => "Empty",
                     DebugPayload::Other(_) => "Other",
-                    // `DebugPayload` is `#[non_exhaustive]`: wave 6 adds
-                    // `NotRead`, and a shipped DLL must never produce it.
+                    // A payload only in the file (task R30.2): not read by
+                    // either door, and named as such.
+                    DebugPayload::FileOnly { .. } => "FileOnly",
+                    // `DebugPayload` is `#[non_exhaustive]`; `NotRead`
+                    // (task R30.2) is a payload this reader could not read,
+                    // and a shipped DLL's copy must never produce it.
                     other => panic!(
                         "{module} debug entry {index}: a payload variant this oracle does not know, {other:?}"
                     ),
@@ -1928,6 +1932,11 @@ mod oracle {
             assert_eq!(
                 ours, symbolizer_pdb,
                 "{module}: the CodeView record and the symbolizer's PdbInfo differ"
+            );
+            assert_eq!(
+                fixture.symbolizer.debug_directory_refusal(GUEST_BASE),
+                None,
+                "{module}: the symbolizer names a debug-directory refusal beside its PdbInfo"
             );
             assert!(
                 ours.filename.ends_with(".pdb"),
