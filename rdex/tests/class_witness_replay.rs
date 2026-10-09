@@ -251,6 +251,10 @@ fn the_globals_data_truth_is_whole_and_scores_red_with_no_map() {
         let destructors = data.atexits.iter().filter(|a| a.2 == "destructor").count();
         let explicit = data.atexits.iter().filter(|a| a.2 == "explicit").count();
         assert_eq!((destructors, explicit), (6, 1), "{}", path.display());
+        // Task K3e-R1: the CRT's own registration, derived from the PDB and
+        // the call site in `pre_c_initialization`: `atexit(_RTC_Terminate)`.
+        let crt = data.atexits.iter().filter(|a| a.2 == "crt").count();
+        assert_eq!(crt, 1, "{}: the CRT's own atexit rows", path.display());
         assert!(
             data.inits.iter().all(|(_, global)| global.is_some()),
             "{}: an initializer whose global is at no address",

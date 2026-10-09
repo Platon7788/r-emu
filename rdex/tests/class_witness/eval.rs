@@ -248,7 +248,10 @@ pub struct DataTruth {
     pub tls: BTreeSet<u32>,
     /// (initializer rva, global rva).
     pub inits: Vec<(u32, Option<u32>)>,
-    /// (registered function rva, global rva, source).
+    /// (registered function rva, global rva, source): `destructor` (a
+    /// `` `dynamic atexit destructor' ``), `explicit` (a `// @atexit` line of
+    /// the witness) or `crt` (the CRT's own initializers' registrations, read
+    /// from the PDB and the call site; task K3e-R1).
     pub atexits: Vec<(u32, Option<u32>, String)>,
     pub strings: BTreeSet<u32>,
     /// A literal's byte count (`bytes=`, its terminator included), where
@@ -1643,6 +1646,15 @@ pub fn data_differences(truth: &Truth, answers: &DataAnswers) -> Vec<String> {
                 .collect();
             out.push(format!(
                 "data: {tier} {kind} at {start:#x}..{end:#x}: the truth states {there:?}"
+            ));
+        }
+    }
+    // The `atexit` entries the truth does not register (task K3e-R1).
+    let registered: BTreeSet<u32> = truth.data.atexits.iter().map(|(f, _, _)| *f).collect();
+    for (tier, function) in &answers.atexit {
+        if !registered.contains(function) {
+            out.push(format!(
+                "data: {tier} atexit entry {function:#x}: the truth registers no such function"
             ));
         }
     }

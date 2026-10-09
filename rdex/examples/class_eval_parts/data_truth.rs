@@ -19,6 +19,9 @@
 //!   `` `dynamic atexit destructor for '…'' `` procedure with the global it
 //!   serves (by the global's name in the procedure's name), and each
 //!   function a witness line marks `// @atexit <name>`.
+//! * `atexit` with `source=crt` (task K3e-R1): each registration the CRT's
+//!   own initializers make, read from the PDB and the call site, never
+//!   listed by hand (see [`crt_atexit_lines`]).
 //! * `string`: each `??_C@` literal, its encoding and byte count from the
 //!   mangled name.
 //! * `imp`: each `__imp_` slot.
@@ -37,6 +40,18 @@ const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const MAX_CRT_SLOTS: u32 = 4096;
 /// How many modifier records are peeled off a data symbol's type.
 const MAX_PEEL: u32 = 8;
+/// The instructions the CRT `atexit` derivation decodes in all, over every
+/// CRT initializer: a ceiling on a hostile PDB's procedure lengths, far
+/// above the witness's (measured 2026-10-09: the CRT initializers of the
+/// sixteen globals builds hold a few hundred instructions in all).
+const MAX_CRT_ATEXIT_INSTRUCTIONS: u32 = 1 << 20;
+/// The bytes of one CRT initializer the derivation decodes at most.
+const MAX_CRT_INITIALIZER_BYTES: u32 = 64 * 1024;
+/// The CRT functions whose first argument is the function they register
+/// for the process's exit (the K3 design's `atexit` family, as the data map
+/// reads it: `_register_onexit_function` takes a table first and is not
+/// among them).
+const ATEXIT_FAMILY: &[&str] = &["atexit", "_onexit", "_crt_atexit", "__dllonexit"];
 
 /// One data symbol, before it is written.
 struct DataSymbol {
@@ -525,6 +540,8 @@ pub(crate) fn data_lines(
 
     // The CRT tables: each bracket pair, and every slot between.
     let mut tls_callbacks = BTreeSet::new();
+    // The initializers of `__xi` and `__xc`, in slot order (task K3e-R1).
+    let mut initializers: Vec<u32> = Vec::new();
     for (group, (a, z)) in &brackets {
         let (Some(a), Some(z)) = (*a, *z) else {
             notes.push(format!("crt `__x{group}`: only one bracket is named"));
@@ -559,6 +576,11 @@ pub(crate) fn data_lines(
             {
                 tls_callbacks.insert(t);
                 out.push(format!("tls\t{t:08x}\tslot={slot:08x}\tname={name}"));
+            }
+            if matches!(group, 'i' | 'c')
+                && let Some(t) = target
+            {
+                initializers.push(t);
             }
         }
     }
@@ -633,12 +655,229 @@ pub(crate) fn data_lines(
             }
         }
     }
+    // The CRT's own registrations: in the CRT's initializers (those no
+    // object of the witness contributed), each call of an `atexit`-family
+    // function with a function the PDB names as its argument.
+    let crt_initializers: Vec<u32> = initializers
+        .iter()
+        .copied()
+        .filter(|t| own(*t) == "0")
+        .collect();
+    let registered: BTreeSet<u32> = out
+        .iter()
+        .filter_map(|line| line.strip_prefix("atexit\t"))
+        .filter_map(|rest| u32::from_str_radix(rest.get(..8)?, 16).ok())
+        .collect();
+    let (crt_lines, crt_notes) = crt_atexit_lines(image, symbols, &crt_initializers, &registered);
+    out.extend(crt_lines);
+    notes.extend(crt_notes);
     notes.push(format!(
         "data truth: {} data symbols, {strings} string literals, {imports} import slots, {} CRT tables",
         data.symbols.len(),
         brackets.len()
     ));
     Ok((out, notes))
+}
+
+/// Whether `name` (a procedure, a thunk, a public or an import slot's
+/// `__imp_` public, with or without the x86 C decoration's underscore) is
+/// one of the [`ATEXIT_FAMILY`].
+fn atexit_family(name: &str) -> bool {
+    let bare = name.strip_prefix("__imp_").unwrap_or(name);
+    ATEXIT_FAMILY.contains(&bare)
+        || bare
+            .strip_prefix('_')
+            .is_some_and(|b| ATEXIT_FAMILY.contains(&b))
+}
+
+/// The names the PDB gives the code at `rva`: its procedures, thunks and
+/// publics.
+fn names_at(symbols: &Symbols, rva: u32) -> Vec<&str> {
+    symbols
+        .procedures
+        .get(&rva)
+        .into_iter()
+        .chain(symbols.publics.get(&rva))
+        .flatten()
+        .map(String::as_str)
+        .chain(
+            symbols
+                .thunks
+                .iter()
+                .filter(|(at, _)| *at == rva)
+                .map(|(_, n)| n.as_str()),
+        )
+        .collect()
+}
+
+/// The `atexit` registrations the CRT's own initializers make (task
+/// K3e-R1): one `atexit <function> - source=crt` row per function, derived,
+/// never listed by hand.
+///
+/// For each CRT initializer (a `__xi` or `__xc` entry no object of the
+/// witness contributed, e.g. `pre_c_initialization`), the code its PDB
+/// procedure record spans is decoded. A direct call or jump whose target
+/// the PDB names as an [`ATEXIT_FAMILY`] function (by its procedure, its
+/// thunk or its public; through a `jmp [slot]` stub or a `call [slot]`,
+/// by the slot's `__imp_` public) is a registration; its first argument is
+/// the constant the straight line before it loads (x64: `lea rcx, [rip+X]`
+/// or `mov ecx, X`; x86: the last `push X`), and the row is written when
+/// that argument is the start of a procedure the PDB names. A function
+/// already registered by another row (`registered`) is not repeated. The
+/// decode is held to [`MAX_CRT_ATEXIT_INSTRUCTIONS`] in all, charged before
+/// each instruction, and each initializer to [`MAX_CRT_INITIALIZER_BYTES`].
+fn crt_atexit_lines(
+    image: &PeImage,
+    symbols: &Symbols,
+    initializers: &[u32],
+    registered: &BTreeSet<u32>,
+) -> (Vec<String>, Vec<String>) {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
+    let base = image.base();
+    let is_64 = image.is_64_bit();
+    let bitness = if is_64 { 64 } else { 32 };
+    let rva_of = |va: u64| va.checked_sub(base).and_then(|r| u32::try_from(r).ok());
+    // The names of the code a direct transfer at `target` reaches: its own,
+    // or, through a `jmp [slot]` stub, the slot's.
+    let callee_names = |target: u32| -> Vec<&str> {
+        let mut names = names_at(symbols, target);
+        let stub = image
+            .image()
+            .get(target as usize..(target as usize).saturating_add(16))
+            .and_then(|bytes| {
+                let ip = base.checked_add(u64::from(target))?;
+                let jump = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE).decode();
+                (jump.mnemonic() == Mnemonic::Jmp && jump.op0_kind() == OpKind::Memory)
+                    .then(|| {
+                        if jump.is_ip_rel_memory_operand() {
+                            jump.ip_rel_memory_address()
+                        } else {
+                            jump.memory_displacement64()
+                        }
+                    })
+                    .and_then(rva_of)
+            });
+        if let Some(slot) = stub {
+            names.extend(names_at(symbols, slot));
+        }
+        names
+    };
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    let mut written: BTreeSet<u32> = registered.clone();
+    let mut budget = MAX_CRT_ATEXIT_INSTRUCTIONS;
+    let mut seen: BTreeSet<u32> = BTreeSet::new();
+    'initializers: for &start in initializers {
+        if !seen.insert(start) {
+            continue;
+        }
+        let Some(&length) = symbols.procedure_lengths.get(&start) else {
+            notes.push(format!(
+                "crt atexit: the initializer at {start:08x} has no procedure record; not read"
+            ));
+            continue;
+        };
+        let length = length.min(MAX_CRT_INITIALIZER_BYTES);
+        let (Some(end), Some(ip)) = (
+            start.checked_add(length),
+            base.checked_add(u64::from(start)),
+        ) else {
+            continue;
+        };
+        let Some(bytes) = image.image().get(start as usize..end as usize) else {
+            continue;
+        };
+        let initializer = names_at(symbols, start)
+            .first()
+            .map_or_else(|| "-".to_string(), |n| (*n).to_string());
+        let mut decoder = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE);
+        let mut rcx: Option<u64> = None;
+        let mut pushed: Vec<Option<u64>> = Vec::new();
+        while decoder.can_decode() {
+            // A unit of work is charged before it is done.
+            let Some(left) = budget.checked_sub(1) else {
+                notes.push(format!(
+                    "crt atexit: the decode reached MAX_CRT_ATEXIT_INSTRUCTIONS ({MAX_CRT_ATEXIT_INSTRUCTIONS}); the initializers past {start:08x} are not read"
+                ));
+                break 'initializers;
+            };
+            budget = left;
+            let insn = decoder.decode();
+            if insn.is_invalid() {
+                break;
+            }
+            match insn.flow_control() {
+                FlowControl::Call | FlowControl::UnconditionalBranch => {
+                    let names: Vec<&str> = match insn.op0_kind() {
+                        OpKind::NearBranch64 | OpKind::NearBranch32 => {
+                            rva_of(insn.near_branch_target()).map_or_else(Vec::new, callee_names)
+                        }
+                        OpKind::Memory => {
+                            let slot = if insn.is_ip_rel_memory_operand() {
+                                insn.ip_rel_memory_address()
+                            } else {
+                                insn.memory_displacement64()
+                            };
+                            rva_of(slot).map_or_else(Vec::new, |s| names_at(symbols, s))
+                        }
+                        _ => Vec::new(),
+                    };
+                    let argument = if is_64 {
+                        rcx
+                    } else {
+                        pushed.last().copied().flatten()
+                    };
+                    if names.iter().any(|n| atexit_family(n))
+                        && let Some(function) = argument.and_then(rva_of)
+                        && let Some(name) =
+                            symbols.procedures.get(&function).and_then(|v| v.first())
+                        && written.insert(function)
+                    {
+                        let site = rva_of(insn.ip()).unwrap_or(0);
+                        out.push(format!(
+                            "atexit\t{function:08x}\t-\tsource=crt\tglobal=-\tname={name}\tsite={site:08x}\tinitializer={initializer}"
+                        ));
+                    }
+                    rcx = None;
+                    pushed.clear();
+                }
+                FlowControl::Return => break,
+                _ if is_64 => {
+                    if insn.op_count() > 0
+                        && insn.op0_kind() == OpKind::Register
+                        && insn.op0_register().full_register() == Register::RCX
+                    {
+                        rcx = match (insn.mnemonic(), insn.op1_kind()) {
+                            (Mnemonic::Lea, OpKind::Memory) if insn.is_ip_rel_memory_operand() => {
+                                Some(insn.ip_rel_memory_address())
+                            }
+                            (
+                                Mnemonic::Mov,
+                                OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64,
+                            ) => Some(insn.immediate(1)),
+                            _ => None,
+                        };
+                    }
+                }
+                _ => match (insn.mnemonic(), insn.op0_kind()) {
+                    (Mnemonic::Push, OpKind::Immediate32 | OpKind::Immediate8to32) => {
+                        pushed.push(Some(u64::from(insn.immediate32())));
+                    }
+                    (Mnemonic::Push, _) => pushed.push(None),
+                    (Mnemonic::Pop, _) => {
+                        pushed.pop();
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+    notes.push(format!(
+        "crt atexit: {} CRT initializer(s) read, {} registration(s) of a function the PDB names",
+        seen.len(),
+        out.len()
+    ));
+    (out, notes)
 }
 
 /// The POGO groups the image's debug directory names, for the extraction's

@@ -1491,6 +1491,9 @@ struct Symbols {
     starts: BTreeSet<u32>,
     /// rva -> procedure names.
     procedures: BTreeMap<u32, Vec<String>>,
+    /// rva -> the code length its procedure record states (the longest,
+    /// where several records start there; task K3e-R1).
+    procedure_lengths: BTreeMap<u32, u32>,
     /// (rva, name) of each thunk.
     thunks: Vec<(u32, String)>,
     /// rva -> data symbol names (`S_GDATA32`, `S_LDATA32`): a vftable of
@@ -1548,6 +1551,8 @@ fn read_symbols(
                                 .entry(rva.0)
                                 .or_default()
                                 .push(p.name.to_string().into_owned());
+                            let length = out.procedure_lengths.entry(rva.0).or_default();
+                            *length = (*length).max(p.len);
                             out.starts.insert(rva.0);
                         }
                     }
