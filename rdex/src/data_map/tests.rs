@@ -1889,3 +1889,24 @@ mod seeds;
 
 // Task K3h-d: the tests the mutation sweep over the K3 lines asked for.
 mod sweep;
+
+// Task K3h-d: the sweep over data_map/references.rs.
+mod sweep_references;
+
+// Task K3h-d: the sweep over data_map/certificate.rs.
+mod sweep_certificate;
+
+// Task K3h-d: the sweep over data_map/sources.rs.
+mod sweep_sources;
+
+// Task K3h-d: the sweep over data_map/dump.rs.
+mod sweep_dump;
+
+// Task K3h-d: the sweep over data_map/crt.rs.
+mod sweep_crt;
+
+// Task K3h-d: the sweep over data_map/arbiter.rs.
+mod sweep_arbiter;
+
+// Task K3h-d: the sweep over data_map/globals.rs.
+mod sweep_globals;
