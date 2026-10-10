@@ -36,7 +36,11 @@
 //!
 //! A run of valid characters with no terminator within the cap or its
 //! section is a `PE0258`; past the cap it is a ceiling too (`PE0259`, a
-//! partial map).
+//! partial map), whose count reached is how far the longest such run goes.
+//!
+//! Each reading is charged to [`MAX_DATA_STRING_SCAN_BYTES`] by the bytes
+//! it looks at (task K3h-g): up to its terminator or the first unit no
+//! string holds, where the reading is already invalid.
 
 use std::collections::BTreeMap;
 
@@ -154,6 +158,105 @@ fn ceiling(
         cap,
         reached,
     });
+}
+
+/// The bytes the string reader looks at a time, charged before it looks.
+const SCAN_CHUNK: usize = 256;
+
+/// The string reader's spending against [`MAX_DATA_STRING_SCAN_BYTES`]
+/// (task K3h-g): every byte a reading looks at, up to its terminator.
+struct Scan {
+    spent: u64,
+    budget: u64,
+}
+
+impl Scan {
+    /// Charge `n` bytes before they are looked at: `false`, with nothing
+    /// charged, when they do not fit.
+    fn charge(&mut self, n: usize) -> bool {
+        match self.spent.checked_add(n as u64) {
+            Some(total) if total <= self.budget => {
+                self.spent = total;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// How many bytes of `bytes` a reading in units of `unit` (1 or 2)
+    /// looks at, and whether a zero unit ended it: up to and including its
+    /// first zero unit, else every whole unit. With `stops`, also up to the
+    /// first unit no string holds ([`narrow_never`], [`wide_never`]; for
+    /// UTF-16 with the unit after it, so that a high surrogate is not taken
+    /// for one cut at the end): the reading of what is looked at is then
+    /// [`Reading::Invalid`], as the reading of the whole would be. A chunk
+    /// is charged before it is looked at and what lies past the stop is
+    /// given back; `None` once the budget runs out.
+    fn run(&mut self, bytes: &[u8], unit: usize, stops: bool) -> Option<(usize, bool)> {
+        let whole = bytes.len() / unit * unit;
+        let mut at = 0;
+        while at < whole {
+            let n = (whole - at).min(SCAN_CHUNK);
+            if !self.charge(n) {
+                return None;
+            }
+            let chunk = &bytes[at..at + n];
+            let stop = if unit == 1 {
+                chunk
+                    .iter()
+                    .position(|b| *b == 0 || (stops && narrow_never(*b)))
+                    .map(|k| (k + 1, chunk[k] == 0))
+            } else {
+                chunk
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|u| *u == [0, 0] || (stops && wide_never(u)))
+                    .map(|k| {
+                        let ended = chunk[2 * k..2 * k + 2] == [0, 0];
+                        (if ended { 2 * k + 2 } else { 2 * k + 4 }, ended)
+                    })
+            };
+            if let Some((used, ended)) = stop {
+                // The unit after a stop may lie in the next chunk.
+                let used = used.min(whole - at);
+                if used > n {
+                    if !self.charge(used - n) {
+                        return None;
+                    }
+                } else {
+                    // What lies past the stop is given back.
+                    self.spent -= (n - used) as u64;
+                }
+                return Some((at + used, ended));
+            }
+            at += n;
+        }
+        Some((whole, false))
+    }
+
+    /// How far a run past the cap at `rva` goes before a zero unit of
+    /// `unit` bytes, read in 4 KiB pieces up to the section's file bytes'
+    /// `end`, each charged before it is looked at: `(bytes, true)` at its
+    /// terminator, `(bytes, false)` where the section or the budget ends.
+    fn reach(&mut self, image: &PeImage, rva: u32, end: u32, unit: usize) -> (u64, bool) {
+        const PIECE: u32 = 4096;
+        let mut at = rva;
+        while at < end {
+            let next = at.saturating_add(PIECE).min(end);
+            let Some(piece) = crate::work_meter::image(image).get(at as usize..next as usize)
+            else {
+                break;
+            };
+            match self.run(&piece, unit, false) {
+                Some((n, true)) => return (u64::from(at - rva) + (n - unit) as u64, true),
+                Some((_, false)) => {}
+                None => break,
+            }
+            at = next;
+        }
+        (u64::from(at - rva), false)
+    }
 }
 
 /// The widths and strings of `parsed`. `words` are the relocated words the
@@ -309,9 +412,15 @@ pub(super) fn gather(
     let relocated = super::arbiter::sorted_under(relocated, |r| *r, checkpoint)?;
 
     let mut strings: Vec<Claim> = Vec::new();
-    let mut scanned: u64 = 0;
+    let mut scan = Scan {
+        spent: 0,
+        budget: ceilings.string_scan,
+    };
     let mut unread: u64 = 0;
     let mut over_cap: u64 = 0;
+    // The longest run past the cap, in bytes to its terminator, and whether
+    // the terminator was reached (else the section's end or the budget).
+    let mut longest: Option<(u64, bool)> = None;
     let mut unterminated: Vec<String> = Vec::new();
     let mut unlisted: u64 = 0;
     let cap = ceilings.string_bytes;
@@ -327,18 +436,26 @@ pub(super) fn gather(
         }
         // Room for both readings and their terminators.
         let window = ((section.file_end - rva) as usize).min(cap + 2);
-        if scanned + window as u64 > ceilings.string_scan {
-            unread += 1;
-            continue;
-        }
-        scanned += window as u64;
         let Some(bytes) = crate::work_meter::image(image).get(rva as usize..rva as usize + window)
         else {
             continue;
         };
-        let narrow = read_narrow(&bytes, cap);
+        // Each reading is charged by the bytes it looks at, up to its
+        // terminator (task K3h-g: the whole window was charged, 4 KiB a
+        // reference however short its string, so the budget ran out after
+        // 16 Ki references on 178 corpus modules).
+        let Some((narrow_len, _)) = scan.run(&bytes[..window.min(cap + 1)], 1, true) else {
+            unread += 1;
+            continue;
+        };
+        let narrow = read_narrow(&bytes[..narrow_len], cap);
         let wide = if rva % 2 == 0 {
-            read_wide(&bytes, cap)
+            let Some((wide_len, _)) = scan.run(&bytes[..window.min(cap + 2) / 2 * 2], 2, true)
+            else {
+                unread += 1;
+                continue;
+            };
+            read_wide(&bytes[..wide_len], cap)
         } else {
             Reading::Invalid
         };
@@ -416,6 +533,13 @@ pub(super) fn gather(
                 let past_cap = read >= cap;
                 if past_cap {
                     over_cap += 1;
+                    // How far the run goes (task K3h-g: the PE0259 named the
+                    // cap as the count reached): to its terminator, the
+                    // section's end or the budget, whichever comes first.
+                    let reach = scan.reach(image, rva, section.file_end, unit as usize);
+                    if longest.is_none_or(|(n, _)| reach.0 > n) {
+                        longest = Some(reach);
+                    }
                 }
                 if unterminated.len() < LISTED_UNTERMINATED {
                     unterminated.push(format!(
@@ -458,14 +582,20 @@ pub(super) fn gather(
         ));
     }
     if over_cap > 0 {
+        let (reached, ended) = longest.unwrap_or((cap as u64, false));
         ceiling(
             diagnostics,
             partial,
             "MAX_DATA_STRING_BYTES",
             cap as u64,
-            cap as u64,
+            reached,
             &format!(
-                "{over_cap} referenced run(s) of characters reached it with no terminator (PE0258): they are not in the map as strings"
+                "{over_cap} referenced run(s) of characters reached it with no terminator (PE0258): they are not in the map as strings; the longest runs {reached} bytes {}",
+                if ended {
+                    "to its terminator"
+                } else {
+                    "and was not followed further (its section's bytes or MAX_DATA_STRING_SCAN_BYTES end there)"
+                }
             ),
         );
     }
@@ -475,7 +605,7 @@ pub(super) fn gather(
             partial,
             "MAX_DATA_STRING_SCAN_BYTES",
             ceilings.string_scan,
-            scanned,
+            scan.spent,
             &format!("the {unread} referenced address(es) past it are not read as strings"),
         );
     }
@@ -533,6 +663,29 @@ impl Reading {
 /// Whether `c` may stand in a string of the map.
 fn valid(c: char) -> bool {
     !c.is_control() || matches!(c, '\t' | '\n' | '\r')
+}
+
+/// Whether the non-zero byte `b` can stand in no narrow string: a control
+/// character other than tab, line feed and carriage return, or a byte no
+/// UTF-8 text holds (task K3h-g: the reader stops looking there).
+fn narrow_never(b: u8) -> bool {
+    b != 0
+        && ((b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+            || b == 0x7F
+            || b == 0xC0
+            || b == 0xC1
+            || b >= 0xF5)
+}
+
+/// Whether the non-zero code unit `u` (little-endian) can stand in no
+/// UTF-16 string of the map: above Latin-1 (a surrogate among them), or a
+/// control character other than tab, line feed and carriage return.
+fn wide_never(u: &[u8]) -> bool {
+    let (low, high) = (u[0], u[1]);
+    high != 0
+        || (low != 0
+            && ((low < 0x20 && !matches!(low, b'\t' | b'\n' | b'\r'))
+                || (0x7F..=0x9F).contains(&low)))
 }
 
 /// The narrow reading of `bytes`: at most `cap` characters' bytes, then a
@@ -610,6 +763,89 @@ fn read_wide(bytes: &[u8], cap: usize) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task K3h-g: a reading of what the scan looked at is the reading of
+    /// the whole window, so stopping early changes no answer, only the
+    /// cost. Over 200,000 windows drawn from bytes that make strings,
+    /// controls, surrogates, zero units and bad UTF-8 likely, both readings,
+    /// with caps across the chunk size.
+    #[test]
+    fn a_reading_of_what_the_scan_looked_at_is_the_reading_of_the_window() {
+        let alphabet: &[u8] = &[
+            0, 0, b'A', b'z', b' ', b'\t', 0x01, 0x1F, 0x7F, 0x80, 0x9F, 0xC0, 0xC3, 0xA9, 0xD8,
+            0xDC, 0xE2, 0xF5, 0xFF,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200_000 {
+            let cap = [4usize, 16, 255, 256, 300][(next() % 5) as usize];
+            let len = (next() % (cap as u64 + 8)) as usize;
+            let mut bytes: Vec<u8> = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            // Long runs of one valid character now and then.
+            if next() % 4 == 0 {
+                let run = (next() % (len as u64 + 1)) as usize;
+                bytes[..run].fill(b'A');
+            }
+            let window = bytes.len().min(cap + 2);
+            let bytes = &bytes[..window];
+            let mut scan = Scan {
+                spent: 0,
+                budget: u64::MAX,
+            };
+            let (n, _) = scan
+                .run(&bytes[..window.min(cap + 1)], 1, true)
+                .expect("budget");
+            assert_eq!(
+                read_narrow(&bytes[..n], cap),
+                read_narrow(bytes, cap),
+                "{bytes:?} cap {cap}"
+            );
+            let (w, _) = scan
+                .run(&bytes[..window.min(cap + 2) / 2 * 2], 2, true)
+                .expect("budget");
+            assert_eq!(
+                read_wide(&bytes[..w], cap),
+                read_wide(bytes, cap),
+                "{bytes:?} cap {cap}"
+            );
+        }
+    }
+
+    /// The budget is charged a chunk before it is looked at, what lies past
+    /// the stop is given back, and a chunk that does not fit is refused with
+    /// nothing charged.
+    #[test]
+    fn the_scan_charges_before_it_looks_and_gives_back_past_the_stop() {
+        let mut scan = Scan {
+            spent: 0,
+            budget: 300,
+        };
+        let mut bytes = vec![b'A'; 600];
+        bytes[10] = 0;
+        assert_eq!(scan.run(&bytes, 1, true), Some((11, true)));
+        assert_eq!(scan.spent, 11);
+        // 289 left: a chunk of 256 fits, the next does not.
+        bytes[10] = b'A';
+        assert_eq!(scan.run(&bytes, 1, true), None);
+        assert_eq!(
+            scan.spent, 267,
+            "the first chunk was looked at, the second refused"
+        );
+        // A wide stop on a unit above Latin-1 takes the unit after it.
+        let mut scan = Scan {
+            spent: 0,
+            budget: u64::MAX,
+        };
+        assert_eq!(scan.run(b"A\0\0\xD8B\0C\0", 2, true), Some((6, false)));
+        assert_eq!(scan.spent, 6);
+    }
 
     #[test]
     fn a_narrow_reading_ends_at_its_nul_and_refuses_controls() {

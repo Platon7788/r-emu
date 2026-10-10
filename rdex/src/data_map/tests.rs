@@ -1751,6 +1751,21 @@ fn pe0258_a_referenced_run_with_no_terminator_is_refused_and_the_cap_is_a_ceilin
     let ceiling = map.diagnostics().by_code(DATA_MAP_CEILING);
     assert_eq!(ceiling.len(), 1, "{}", map.diagnostics());
     assert!(ceiling[0].message.contains("MAX_DATA_STRING_BYTES"));
+    // Task K3h-g: the count reached is how far the run went, 0x300 bytes to
+    // its terminator, not the cap (it said 256 of 256).
+    assert_eq!(
+        reached(&map, "MAX_DATA_STRING_BYTES"),
+        Some((0x100, 0x300)),
+        "{}",
+        ceiling[0].message
+    );
+    assert!(
+        ceiling[0]
+            .message
+            .contains("the longest runs 768 bytes to its terminator"),
+        "{}",
+        ceiling[0].message
+    );
     match map.status() {
         DataMapStatus::Partial(reasons) => assert!(reasons.iter().any(|r| matches!(
             r,
