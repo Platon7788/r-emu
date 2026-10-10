@@ -192,15 +192,34 @@ impl Scan {
     /// [`Reading::Invalid`], as the reading of the whole would be. A chunk
     /// is charged before it is looked at and what lies past the stop is
     /// given back; `None` once the budget runs out.
+    #[cfg(test)]
     fn run(&mut self, bytes: &[u8], unit: usize, stops: bool) -> Option<(usize, bool)> {
-        let whole = bytes.len() / unit * unit;
+        self.run_from(bytes.len(), unit, stops, |at, n| {
+            bytes.get(at..at + n).map(std::borrow::Cow::Borrowed)
+        })
+    }
+
+    /// The run described above over the `len` bytes `get(offset, n)` answers: a
+    /// chunk is charged, then read, then looked at, so nothing past the
+    /// budget is read. A chunk `get` cannot answer ends the run there.
+    fn run_from<'b>(
+        &mut self,
+        len: usize,
+        unit: usize,
+        stops: bool,
+        get: impl Fn(usize, usize) -> Option<std::borrow::Cow<'b, [u8]>>,
+    ) -> Option<(usize, bool)> {
+        let whole = len / unit * unit;
         let mut at = 0;
         while at < whole {
             let n = (whole - at).min(SCAN_CHUNK);
             if !self.charge(n) {
                 return None;
             }
-            let chunk = &bytes[at..at + n];
+            let Some(chunk) = get(at, n) else {
+                self.spent -= n as u64;
+                return Some((at, false));
+            };
             let stop = if unit == 1 {
                 chunk
                     .iter()
@@ -236,26 +255,22 @@ impl Scan {
     }
 
     /// How far a run past the cap at `rva` goes before a zero unit of
-    /// `unit` bytes, read in 4 KiB pieces up to the section's file bytes'
-    /// `end`, each charged before it is looked at: `(bytes, true)` at its
-    /// terminator, `(bytes, false)` where the section or the budget ends.
+    /// `unit` bytes, up to the section's file bytes' `end`, each chunk
+    /// charged before it is read: `(bytes, true)` at its terminator,
+    /// `(bytes, false)` where the section or the budget ends.
     fn reach(&mut self, image: &PeImage, rva: u32, end: u32, unit: usize) -> (u64, bool) {
-        const PIECE: u32 = 4096;
-        let mut at = rva;
-        while at < end {
-            let next = at.saturating_add(PIECE).min(end);
-            let Some(piece) = crate::work_meter::image(image).get(at as usize..next as usize)
-            else {
-                break;
-            };
-            match self.run(&piece, unit, false) {
-                Some((n, true)) => return (u64::from(at - rva) + (n - unit) as u64, true),
-                Some((_, false)) => {}
-                None => break,
-            }
-            at = next;
+        let len = end.saturating_sub(rva) as usize;
+        let spent = self.spent;
+        let get = |offset: usize, n: usize| {
+            let start = rva as usize + offset;
+            crate::work_meter::image(image).get(start..start + n)
+        };
+        match self.run_from(len, unit, false, get) {
+            Some((n, true)) => ((n - unit) as u64, true),
+            Some((n, false)) => (n as u64, false),
+            // The budget ran out: the bytes it paid for were looked at.
+            None => (self.spent - spent, false),
         }
-        (u64::from(at - rva), false)
     }
 }
 
@@ -494,28 +509,39 @@ pub(super) fn gather(
         }
         // Room for both readings and their terminators.
         let window = ((section.file_end - rva) as usize).min(cap + 2);
-        let Some(bytes) = crate::work_meter::image(image).get(rva as usize..rva as usize + window)
-        else {
-            continue;
-        };
         // Each reading is charged by the bytes it looks at, up to its
-        // terminator (task K3h-g: the whole window was charged, 4 KiB a
-        // reference however short its string, so the budget ran out after
-        // 16 Ki references on 178 corpus modules).
-        let Some((narrow_len, _)) = scan.run(&bytes[..window.min(cap + 1)], 1, true) else {
+        // terminator, and reads them a chunk at a time after the charge
+        // (task K3h-g: the whole window was charged, 4 KiB a reference
+        // however short its string, so the budget ran out after 16 Ki
+        // references on 178 corpus modules).
+        let at = |offset: usize, n: usize| {
+            let start = rva as usize + offset;
+            crate::work_meter::image(image).get(start..start + n)
+        };
+        let Some((narrow_len, _)) = scan.run_from(window.min(cap + 1), 1, true, at) else {
             unread += 1;
             continue;
         };
-        let narrow = read_narrow(&bytes[..narrow_len], cap);
-        let wide = if rva % 2 == 0 {
-            let Some((wide_len, _)) = scan.run(&bytes[..window.min(cap + 2) / 2 * 2], 2, true)
+        let wide_len = if rva % 2 == 0 {
+            let Some((wide_len, _)) = scan.run_from(window.min(cap + 2) / 2 * 2, 2, true, at)
             else {
                 unread += 1;
                 continue;
             };
-            read_wide(&bytes[..wide_len], cap)
+            Some(wide_len)
         } else {
-            Reading::Invalid
+            None
+        };
+        // What both readings looked at, and a pointer's width for the
+        // pointer-shape check below.
+        let held = narrow_len.max(wide_len.unwrap_or(0)).max(window.min(8));
+        let Some(bytes) = at(0, held) else {
+            continue;
+        };
+        let narrow = read_narrow(&bytes[..narrow_len], cap);
+        let wide = match wide_len {
+            Some(wide_len) => read_wide(&bytes[..wide_len], cap),
+            None => Reading::Invalid,
         };
         let short = narrow.chars() <= 1;
         let (encoding, reading) = match (narrow, wide) {

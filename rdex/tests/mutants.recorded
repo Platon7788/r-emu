@@ -890,9 +890,9 @@ reason: CLOSED by data_map::tests::sweep_references::a_string_in_a_writable_sect
 survivor: rdex/src/data_map/references.rs:325:31: replace || with && in gather
 reason: CLOSED by data_map::tests::sweep_references::a_section_that_only_holds_code_or_is_only_executable_holds_no_strings; red with the mutation injected by hand.
 survivor: rdex/src/data_map/references.rs:329:66: replace + with * in gather
-reason: CLOSED by data_map::tests::sweep_references::the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget; red with the mutation injected by hand.
+reason: CLOSED by data_map::tests::sweep_references::the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget; red with the mutation injected by hand. (Task K3h-g rewrote the line: the window charge became `Scan::run`, measured in its own block below, and the test became the_string_scan_spends_what_each_reading_looks_at_and_reads_up_to_the_budget.)
 survivor: rdex/src/data_map/references.rs:330:36: replace > with >= in gather
-reason: CLOSED by data_map::tests::sweep_references::the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget; red with the mutation injected by hand.
+reason: CLOSED by data_map::tests::sweep_references::the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget; red with the mutation injected by hand. (Task K3h-g rewrote the line: the window charge became `Scan::charge`, measured in its own block below, and the test became the_string_scan_spends_what_each_reading_looks_at_and_reads_up_to_the_budget.)
 survivor: rdex/src/data_map/references.rs:351:49: replace match guard chars >= 2 with true in gather
 reason: CLOSED by data_map::tests::sweep_references::one_character_at_a_sections_end_is_no_unterminated_run; red with the mutation injected by hand.
 survivor: rdex/src/data_map/references.rs:352:49: replace match guard chars >= 2 && short with true in gather
