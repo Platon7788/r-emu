@@ -315,11 +315,31 @@ impl Ctx {
     /// Add `proof` to `item` unless it is there, under the per-item ceiling.
     fn prove(&mut self, item: &mut DataItem, proof: ProofStep) {
         self.step(item.proofs.len());
-        if item.proofs.contains(&proof) {
+        self.keep_proof(&mut item.proofs, &mut item.repeated_proofs, proof);
+    }
+
+    /// Keep `proof` in `proofs` unless it is there; past the per-rule
+    /// ceiling (task K3h-g) it is counted in `repeated` under its rule id,
+    /// and past the per-item one it is dropped and counted against the
+    /// image. The caller charges the steps.
+    fn keep_proof(
+        &mut self,
+        proofs: &mut Vec<ProofStep>,
+        repeated: &mut Vec<(&'static str, u64)>,
+        proof: ProofStep,
+    ) {
+        if proofs.contains(&proof) {
             return;
         }
-        if item.proofs.len() < self.ceilings.proofs_per_item {
-            item.proofs.push(proof);
+        let rule = proof.rule_id();
+        let same = proofs.iter().filter(|p| p.rule_id() == rule).count();
+        if same >= self.ceilings.proofs_per_rule {
+            match repeated.iter_mut().find(|(r, _)| *r == rule) {
+                Some((_, count)) => *count = count.saturating_add(1),
+                None => repeated.push((rule, 1)),
+            }
+        } else if proofs.len() < self.ceilings.proofs_per_item {
+            proofs.push(proof);
         } else {
             self.proofs.dropped += 1;
         }
@@ -337,10 +357,16 @@ impl Ctx {
 
     /// A node of `claim`, its proofs held to the ceiling.
     fn node(&mut self, mut claim: Claim) -> Node {
-        if claim.proofs.len() > self.ceilings.proofs_per_item {
-            self.proofs.dropped += (claim.proofs.len() - self.ceilings.proofs_per_item) as u64;
-            claim.proofs.truncate(self.ceilings.proofs_per_item);
+        let mut proofs = Vec::new();
+        let mut repeated = Vec::new();
+        // Not charged to the step budget, as the truncation this replaced
+        // was not (the step model the sweep tests pin): each proof costs at
+        // most two scans of the `MAX_DATA_PROOFS_PER_ITEM` kept, and the
+        // claim's proofs were each charged by the source that made them.
+        for proof in std::mem::take(&mut claim.proofs) {
+            self.keep_proof(&mut proofs, &mut repeated, proof);
         }
+        claim.proofs = proofs;
         Node {
             item: DataItem {
                 start: claim.start,
@@ -350,6 +376,7 @@ impl Ctx {
                 name: claim.name,
                 tier: claim.tier,
                 proofs: claim.proofs,
+                repeated_proofs: repeated,
                 contested: Vec::new(),
                 children: Vec::new(),
                 value: ValueOrigin::File,

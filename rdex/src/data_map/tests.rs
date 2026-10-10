@@ -630,10 +630,11 @@ fn hostile_claims_overlapping_nested_and_repeated_stay_inside_every_ceiling() {
             Tier::Proven,
         ));
     }
-    // One item claimed n times, each with a fresh proof.
+    // One item claimed n times, each with a fresh proof of one of nine
+    // rules: past eight a rule (task K3h-g), so the per-item ceiling.
     for i in 0..n {
         let mut same = c(0x2000_0000, 0x2000_0008, vtable(), Tier::Proven);
-        same.proofs = vec![ProofStep::RttiObject { va: u64::from(i) }];
+        same.proofs = vec![varied_proof(i)];
         claims.push(same);
     }
     // n small proven items, and n candidates spanning them all.
@@ -715,6 +716,94 @@ fn hostile_claims_overlapping_nested_and_repeated_stay_inside_every_ceiling() {
         arbitration.diagnostics.by_code(DATA_MAP_CEILING).len(),
         limits.len(),
         "one PE0259 per ceiling reached"
+    );
+}
+
+/// A fresh proof for `i` of one of nine rules, by `i % 9`.
+fn varied_proof(i: u32) -> ProofStep {
+    let x = u64::from(i);
+    match i % 9 {
+        0 => ProofStep::RttiObject { va: x },
+        1 => ProofStep::Relocation { at: x },
+        2 => ProofStep::PointerTableScan { va: x },
+        3 => ProofStep::CodeReference {
+            site: x,
+            address: 0,
+        },
+        4 => ProofStep::PointerReference { from: x, to: 0 },
+        5 => ProofStep::StringTerminator { at: x, unit: 1 },
+        6 => ProofStep::AccessWidth {
+            site: x,
+            bytes: 4,
+            accesses: 1,
+        },
+        7 => ProofStep::JumpTableDispatch { table: 0, site: x },
+        _ => ProofStep::CrtBracket { start: i, end: i },
+    }
+}
+
+/// Task K3h-g: one rule repeated is summarised, not a ceiling. The corpus
+/// record of task K3h-d found `MAX_DATA_PROOFS_PER_ITEM` reached on 528
+/// modules; every item measured there was a vtable carrying one
+/// `vptr.store` proof per function storing it. An item claimed a hundred
+/// times with a proof of one rule keeps `MAX_DATA_PROOFS_PER_RULE` of them,
+/// counts the other ninety-two under the rule id, and the map is complete;
+/// nine rules past eight each still reach the per-item ceiling, which stays
+/// the hostile-input bound.
+#[test]
+fn proofs_of_one_rule_past_eight_are_counted_and_reach_no_ceiling() {
+    let store = |i: u32| ProofStep::VptrStore {
+        at: 0x1000 + u64::from(i),
+        function: Some(0x1000 + u64::from(i)),
+        this_offset: Some(0),
+    };
+    // One claim carrying all its proofs, and one claim a proof: both paths
+    // into an item.
+    let mut one = c(0x100, 0x108, vtable(), Tier::Proven);
+    one.proofs = (0..100).map(store).collect();
+    let mut claims = vec![one];
+    for i in 0..100 {
+        let mut each = c(0x200, 0x208, vtable(), Tier::Proven);
+        each.proofs = vec![store(i)];
+        claims.push(each);
+    }
+    let (items, diagnostics) = arbitrate(claims, Vec::new(), 1 << 20);
+    assert!(
+        diagnostics.by_code(DATA_MAP_CEILING).is_empty(),
+        "{diagnostics}"
+    );
+    for start in [0x100, 0x200] {
+        let item = items.iter().find(|i| i.start == start).expect("the vtable");
+        let stores = item
+            .proofs
+            .iter()
+            .filter(|p| p.rule_id() == "vptr.store")
+            .count();
+        assert_eq!(stores, MAX_DATA_PROOFS_PER_RULE, "{:?}", item.proofs);
+        assert_eq!(
+            item.repeated_proofs,
+            vec![("vptr.store", 100 - MAX_DATA_PROOFS_PER_RULE as u64)],
+            "the rest counted under the rule"
+        );
+    }
+
+    // Nine rules, nine proofs each: 72 kept by the rule, past the 64 an
+    // item keeps.
+    let mut claims = Vec::new();
+    for i in 0..81 {
+        let mut each = c(0x300, 0x308, vtable(), Tier::Proven);
+        each.proofs = vec![varied_proof(i)];
+        claims.push(each);
+    }
+    let (items, diagnostics) = arbitrate(claims, Vec::new(), 1 << 20);
+    let item = items.iter().find(|i| i.start == 0x300).expect("the vtable");
+    assert_eq!(item.proofs.len(), MAX_DATA_PROOFS_PER_ITEM);
+    let ceiling = diagnostics.by_code(DATA_MAP_CEILING);
+    assert_eq!(ceiling.len(), 1, "{diagnostics}");
+    assert!(
+        ceiling[0].message.contains("MAX_DATA_PROOFS_PER_ITEM"),
+        "{}",
+        ceiling[0].message
     );
 }
 

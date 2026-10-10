@@ -150,9 +150,10 @@ pub use crate::limits::{
     MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM, MAX_DATA_DIAGNOSTICS_PER_IMAGE,
     MAX_DATA_DUMP_COMPARE_BYTES, MAX_DATA_GLOBALS_WORK, MAX_DATA_INITIALIZERS,
     MAX_DATA_ITEM_VALUE_BYTES, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_NESTING_DEPTH,
-    MAX_DATA_PROOFS_PER_ITEM, MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES,
-    MAX_DATA_STRING_SCAN_BYTES, MAX_GLOBAL_EXTENT_BYTES, MAX_INITIALIZER_BYTES,
-    MAX_INITIALIZER_FLOW_STEPS, MAX_ONEXIT_ENTRIES, MAX_VECTOR_ITERATOR_CERTIFICATES,
+    MAX_DATA_PROOFS_PER_ITEM, MAX_DATA_PROOFS_PER_RULE, MAX_DATA_REFERENCED_ADDRESSES,
+    MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES, MAX_GLOBAL_EXTENT_BYTES,
+    MAX_INITIALIZER_BYTES, MAX_INITIALIZER_FLOW_STEPS, MAX_ONEXIT_ENTRIES,
+    MAX_VECTOR_ITERATOR_CERTIFICATES,
 };
 
 mod arbiter;
@@ -382,6 +383,7 @@ pub(crate) struct Ceilings {
     pub(crate) contested_per_item: usize,
     pub(crate) contested: usize,
     pub(crate) proofs_per_item: usize,
+    pub(crate) proofs_per_rule: usize,
     pub(crate) diagnostics: usize,
     pub(crate) steps: u64,
     pub(crate) references: usize,
@@ -396,7 +398,8 @@ impl Default for Ceilings {
         use crate::limits::{
             MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
             MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_NESTING_DEPTH, MAX_DATA_PROOFS_PER_ITEM,
-            MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
+            MAX_DATA_PROOFS_PER_RULE, MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES,
+            MAX_DATA_STRING_SCAN_BYTES,
         };
         Ceilings {
             claims: MAX_DATA_CLAIMS_PER_IMAGE,
@@ -405,6 +408,7 @@ impl Default for Ceilings {
             contested_per_item: MAX_DATA_CONTESTED_PER_ITEM,
             contested: MAX_DATA_CONTESTED_PER_IMAGE,
             proofs_per_item: MAX_DATA_PROOFS_PER_ITEM,
+            proofs_per_rule: MAX_DATA_PROOFS_PER_RULE,
             diagnostics: MAX_DATA_DIAGNOSTICS_PER_IMAGE,
             steps: MAX_DATA_ARBITER_STEPS,
             references: MAX_DATA_REFERENCED_ADDRESSES,
@@ -710,8 +714,15 @@ pub struct DataItem {
     pub name: Option<ItemName>,
     /// How sure the kind is.
     pub tier: Tier,
-    /// Why, in the order the claims were merged.
+    /// Why, in the order the claims were merged: at most
+    /// [`MAX_DATA_PROOFS_PER_RULE`] of one rule.
     pub proofs: Vec<ProofStep>,
+    /// The proofs past the first [`MAX_DATA_PROOFS_PER_RULE`] of one rule,
+    /// counted per rule id ([`ProofStep::rule_id`]) in the order the rules
+    /// first repeated (task K3h-g): a vtable a hundred functions store keeps
+    /// eight `vptr.store` proofs and counts the other ninety-two here. Empty
+    /// for most items.
+    pub repeated_proofs: Vec<(&'static str, u64)>,
     /// The claims that lost to this item, and same-tier rivals (`PE0257`).
     pub contested: Vec<ContestedClaim>,
     /// The items inside it: sorted, disjoint, each inside this one.

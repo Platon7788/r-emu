@@ -343,6 +343,9 @@
 //!   [`MAX_CRT_SHAPE_WORDS_PER_IMAGE`], [`MAX_CRT_CERTIFICATES`]) and the
 //!   emulation certificate's ([`MAX_CERTIFICATE_STEPS`],
 //!   [`MAX_CERTIFICATE_PAGES`], [`MAX_CERTIFICATE_SENTINELS`]).
+//!   Task K3h-g adds [`MAX_DATA_PROOFS_PER_RULE`]: an item keeps at most
+//!   that many proofs of one rule and counts the rest per rule id
+//!   (`DataItem::repeated_proofs`).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -616,6 +619,10 @@ pub use crate::limits::{
     MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
     MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_NESTING_DEPTH, MAX_DATA_PROOFS_PER_ITEM,
 };
+
+// Task K3h-g: the proofs of one rule an item keeps; the rest are counted on
+// the item (`DataItem::repeated_proofs`)
+pub use crate::limits::MAX_DATA_PROOFS_PER_RULE;
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

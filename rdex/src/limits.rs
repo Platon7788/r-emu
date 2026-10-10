@@ -1746,6 +1746,21 @@ pub const MAX_DATA_CONTESTED_PER_IMAGE: usize = 1 << 20;
 /// Enforced by `data_map/arbiter.rs`.
 pub const MAX_DATA_PROOFS_PER_ITEM: usize = 64;
 
+/// The most proofs of one rule the data map keeps on one item (task
+/// K3h-g): 8. Past it a proof of that rule is counted on the item
+/// (`DataItem::repeated_proofs`, per rule id), not kept, and is no ceiling
+/// reached. Measured 2026-10-10 on the K3h-d corpus's system DLLs: every
+/// item that reached [`MAX_DATA_PROOFS_PER_ITEM`] was a vtable whose
+/// `vptr.store` proofs, one per function storing it (constructors,
+/// destructors, inlined copies), ran to 101 on `shell32.dll`, 144 on a GPU
+/// driver's user-mode DLL and over a thousand on `mshtml.dll`: one rule
+/// repeated, not 64 kinds of evidence. Eight keep every rule's first sites
+/// and leave [`MAX_DATA_PROOFS_PER_ITEM`] the hostile-input bound it was
+/// meant to be.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_PROOFS_PER_RULE: usize = 8;
+
 /// The most findings the data map's arbiter records (task K3b): 4096
 /// `PE0257`s. A compiler's own output has none; past the ceiling they are
 /// counted in a `PE0259`, not kept.
