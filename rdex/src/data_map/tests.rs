@@ -1238,6 +1238,43 @@ fn referenced_strings_narrow_and_wide_are_items_and_unreferenced_ones_are_not() 
     assert!(!codes(&map).contains(&STRING_UNTERMINATED));
 }
 
+/// Task K3h: `[reg*s + disp]` with an absolute `disp` is an array access
+/// based at `disp` (x86 `mov ecx, [edx*4 + g_const_table]`): which element
+/// it reads is not known, so it is no scalar access of its width at `disp`.
+/// A base-free, index-free absolute operand still is.
+#[test]
+fn an_indexed_absolute_operand_is_no_scalar_access_at_its_displacement() {
+    const X86_BASE: u32 = 0x1000_0000;
+    let mut code = vec![0x8B, 0x0C, 0x95]; // mov ecx, [edx*4 + disp32]
+    code.extend_from_slice(&(X86_BASE + 0x2010).to_le_bytes());
+    code.push(0xA1); // mov eax, [disp32]
+    code.extend_from_slice(&(X86_BASE + 0x2040).to_le_bytes());
+    code.push(0xC3);
+    let image = test_image::build(
+        false,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".data", 0x2000, DATA, vec![0x11; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let got: Vec<(u32, u32, ItemKind)> = map
+        .walk()
+        .filter(|i| {
+            matches!(
+                i.kind,
+                ItemKind::Unknown {
+                    width: Width::Accessed { .. }
+                }
+            )
+        })
+        .map(|i| (i.start, i.end, i.kind.clone()))
+        .collect();
+    assert_eq!(got, vec![(0x2040, 0x2044, accessed(4, false, 1))]);
+}
+
 /// Task K3h: only an address taken starts a string. A load through the
 /// address (`mov rax, [X]`, `call [X]`) is an access at a width: on a
 /// stripped image a pointer word's low bytes read as a short string, and

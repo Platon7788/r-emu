@@ -2531,7 +2531,7 @@ pub fn image_references(image: &PeImage) -> BTreeSet<u32> {
 /// `push` or a `mov` hands on, and any immediate a base relocation covers.
 /// A load, a store or a call through an address takes nothing.
 pub fn image_address_takings(image: &PeImage) -> BTreeSet<u32> {
-    use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+    use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
     use rdex::pe_relocations::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks};
     let base = image.base();
     let size = image.size_of_image();
@@ -2574,14 +2574,7 @@ pub fn image_address_takings(image: &PeImage) -> BTreeSet<u32> {
                 continue;
             }
             if instruction.mnemonic() == Mnemonic::Lea {
-                if instruction.is_ip_rel_memory_operand() {
-                    out.extend(rva(instruction.ip_rel_memory_address()));
-                } else if instruction.memory_base() == Register::None
-                    && instruction.memory_index() == Register::None
-                    && instruction.memory_displ_size() >= 4
-                {
-                    out.extend(rva(instruction.memory_displacement64()));
-                }
+                out.extend(fixed_memory_address(&instruction).and_then(rva));
                 continue;
             }
             let handed_on = matches!(instruction.mnemonic(), Mnemonic::Push | Mnemonic::Mov);
@@ -2608,14 +2601,35 @@ pub fn image_address_takings(image: &PeImage) -> BTreeSet<u32> {
     out
 }
 
+/// The fixed address an instruction's memory operand names, the one rule
+/// both of the eval's own measures ([`image_access_widths`],
+/// [`image_address_takings`]) use: a RIP-relative operand, or an absolute
+/// one with **no base and no index**. `[reg + disp]` and `[reg*s + disp]`
+/// name no fixed address even when `disp` is an address of the image: the
+/// latter is an array access based at `disp` (its width the element's, its
+/// scale a stride), which element unknown, never a scalar access at `disp`
+/// (task K3h; rdex's code scan holds the same rule).
+pub fn fixed_memory_address(instruction: &iced_x86::Instruction) -> Option<u64> {
+    use iced_x86::Register;
+    if instruction.is_ip_rel_memory_operand() {
+        Some(instruction.ip_rel_memory_address())
+    } else if instruction.memory_base() == Register::None
+        && instruction.memory_index() == Register::None
+        && instruction.memory_displ_size() >= 4
+    {
+        Some(instruction.memory_displacement64())
+    } else {
+        None
+    }
+}
+
 /// The width the code accesses each address of `image` at, measured by the
 /// eval itself rather than by the reader it judges (task K3e): a straight
 /// decode of every executable section, each memory operand at a fixed
-/// address (RIP-relative, or absolute with no base and no index) that is
-/// not a `lea` tallied at its size; the summary is the width accessed most
-/// often, the wider on a tie.
+/// address ([`fixed_memory_address`]) that is not a `lea` tallied at its
+/// size; the summary is the width accessed most often, the wider on a tie.
 pub fn image_access_widths(image: &PeImage) -> BTreeMap<u32, u64> {
-    use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic};
     let base = image.base();
     let size = image.size_of_image();
     let rva = |va: u64| {
@@ -2640,14 +2654,7 @@ pub fn image_access_widths(image: &PeImage) -> BTreeMap<u32, u64> {
             if instruction.is_invalid() || instruction.mnemonic() == Mnemonic::Lea {
                 continue;
             }
-            let address = if instruction.is_ip_rel_memory_operand() {
-                instruction.ip_rel_memory_address()
-            } else if instruction.memory_base() == Register::None
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displ_size() >= 4
-            {
-                instruction.memory_displacement64()
-            } else {
+            let Some(address) = fixed_memory_address(&instruction) else {
                 continue;
             };
             let width = instruction.memory_size().size() as u64;

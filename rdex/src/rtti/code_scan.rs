@@ -1332,9 +1332,11 @@ pub(crate) struct DataReferences {
 
 /// Decode every code section of `module` once and keep each data address
 /// an instruction names through a fixed operand — a RIP-relative or an
-/// absolute memory operand, or an immediate that is an address of the
-/// image — with how: taken (`lea`, an immediate) or read and written at a
-/// width (the memory operand's size). The relocation rule is
+/// absolute memory operand with no base and no index, or an immediate that
+/// is an address of the image — with how: taken (`lea`, an immediate) or
+/// read and written at a width (the memory operand's size). An indexed
+/// absolute operand (`[reg*s + disp]`) is an array access, not a scalar one
+/// at `disp`, and is not kept. The relocation rule is
 /// [`scan_code`]'s: an absolute operand counts at a relocated site, unless
 /// the table vouches for fewer than half of them.
 ///
@@ -1416,7 +1418,15 @@ pub(crate) fn scan_data_references(
                 absolute += u64::from(operands.absolute);
                 relocated += u64::from(operands.relocated);
                 let lea = instruction.mnemonic() == Mnemonic::Lea;
-                if let Some((address, vouched)) = operands.fixed {
+                // `[reg*s + disp]` with an absolute `disp` is an array access
+                // based at `disp`: the operand's width is the element's and
+                // the scale a stride, and which element is read is not
+                // known. It is never a scalar access of that width at
+                // `disp`, nor a taking of `disp` (task K3h); the map has no
+                // array notion, so the hint is dropped. (`[reg + disp]` has
+                // a base and is never a fixed operand.)
+                let indexed = instruction.memory_index() != Register::None;
+                if let Some((address, vouched)) = operands.fixed.filter(|_| !indexed) {
                     let width = u8::try_from(instruction.memory_size().size())
                         .ok()
                         .filter(|w| *w != 0);
