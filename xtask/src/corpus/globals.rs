@@ -40,7 +40,18 @@
 //!   `PE0254`.
 //!
 //! Under `--inject`, one right `Observed` claim of a full dump is turned
-//! into a wrong one in the parsed counts, and the rule must report it.
+//! into a wrong one in the parsed counts, and the rule must report it. And
+//! (task K3h) three defects are made in copies of the real inputs, every
+//! full-memory leg that can hold one, and the data map must report each by
+//! its code ([`INJECTIONS`], [`judge_injection`]): a class global's vptr
+//! word overwritten in the dump with another class's vtable (`PE0252`), the
+//! POGO record that opens a CRT table moved by one slot in the module's
+//! file (`PE0248` when the sources' bounds disagree, or `PE0246` when the
+//! moved record overlaps its neighbour and is ignored), and that table's
+//! opening bracket moved one slot (`PE0248`). A file injection that leaves
+//! the map holding the table at other bounds is not reported, whatever the
+//! codes say. A leg with nothing to inject into says so and is not
+//! counted; a kind no leg could hold is a skip, which fails the run.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -380,6 +391,71 @@ fn extract_truth(extractor: &Path, built: &Path, truth: &Path, label: &str) -> R
 // corpus-check
 // ===========================================================================
 
+/// The injections made in copies of the real inputs (task K3h): the name
+/// `globals_dump_eval --inject` takes, and the code that must report it.
+pub(crate) const INJECTIONS: [(&str, &str); 3] = [
+    ("vptr-word", "PE0252"),
+    ("pogo-range", "PE0248 or PE0246"),
+    ("crt-bracket", "PE0248"),
+];
+
+/// What one `globals_dump_eval --inject <kind>` printed: `None` when the
+/// leg had nothing to inject into (the reason), else whether the map
+/// reported it by its code, with the evidence.
+pub(crate) fn judge_injection(
+    kind: &str,
+    text: &str,
+) -> Result<Result<(bool, String), String>, String> {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("inject\t"))
+        .ok_or("no inject line")?;
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.get(1) != Some(&kind) {
+        return Err(format!(
+            "the inject line names {:?}, not {kind}",
+            fields.get(1)
+        ));
+    }
+    match fields.get(2) {
+        Some(&"skipped") => Ok(Err(fields.get(3).unwrap_or(&"").to_string())),
+        Some(&"made") => {
+            if kind == "vptr-word" {
+                let counts = parse(text)?;
+                Ok(Ok((
+                    counts.pe0252 > 0,
+                    format!("PE0252 {} (clean dumps hold 0)", counts.pe0252),
+                )))
+            } else {
+                let value = |key: &str| {
+                    fields
+                        .iter()
+                        .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+                        .ok_or_else(|| format!("no {key} in {line:?}"))
+                };
+                let number = |key: &str| -> Result<usize, String> {
+                    value(key)?
+                        .parse()
+                        .map_err(|_| format!("{key} in {line:?}"))
+                };
+                let (clean, injected) = (number("clean-pe0248")?, number("pe0248")?);
+                let (clean_46, injected_46) = (number("clean-pe0246")?, number("pe0246")?);
+                let picked = value("picked-other-bounds")? == "true";
+                let tier = value("tier")?;
+                let coded = injected > clean || (kind == "pogo-range" && injected_46 > clean_46);
+                Ok(Ok((
+                    coded && !picked,
+                    format!(
+                        "PE0248 {clean} -> {injected}, PE0246 {clean_46} -> {injected_46}, the table {tier}{}",
+                        if picked { ", other bounds picked" } else { "" }
+                    ),
+                )))
+            }
+        }
+        other => Err(format!("the inject line's status is {other:?}")),
+    }
+}
+
 /// One dump's counts, as `globals_dump_eval` prints them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -613,6 +689,101 @@ pub(crate) fn check(
         totals
             .injections
             .push(("globals".into(), C_GLOBALS, "flip-global-class", outcome));
+        inject_into_copies(&eval, corpus, rows, &legs, out, totals)?;
+    }
+    Ok(())
+}
+
+/// Task K3h: each of [`INJECTIONS`] made in a copy of every full-memory
+/// leg's dump or module file, judged by [`judge_injection`].
+fn inject_into_copies(
+    eval: &Path,
+    corpus: &Path,
+    rows: &[Row],
+    legs: &BTreeMap<String, Leg>,
+    out: &mut String,
+    totals: &mut Totals,
+) -> Result<(), String> {
+    for (kind, code) in INJECTIONS {
+        let mut made = 0usize;
+        let mut missed = Vec::new();
+        for row in rows.iter().filter(|r| r.flags.starts_with("full=")) {
+            let Some(leg) = legs.get(&row.process) else {
+                continue;
+            };
+            let label = row.process.trim_start_matches("witness:");
+            let module = if leg.dll {
+                "globals.dll"
+            } else {
+                "globals.exe"
+            };
+            let mut child = Command::new(eval)
+                .arg("--dump")
+                .arg(corpus.join(&row.path))
+                .arg("--truth")
+                .arg(corpus.join(&row.truth))
+                .arg("--module")
+                .arg(module)
+                .arg("--label")
+                .arg(label)
+                .arg("--inject")
+                .arg(kind)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("{}: {e}", eval.display()))?;
+            let mut text = String::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                use std::io::Read as _;
+                let _ = stdout.read_to_string(&mut text);
+            }
+            let exit = super::run::wait_or_kill(&mut child, EVAL_TIMEOUT, "globals_dump_eval")?;
+            if exit != 0 {
+                missed.push(format!(
+                    "{label}: globals_dump_eval --inject {kind} exited {exit}"
+                ));
+                continue;
+            }
+            match judge_injection(kind, &text) {
+                Err(e) => missed.push(format!("{label}: {e}")),
+                Ok(Err(why)) => {
+                    let _ = writeln!(
+                        out,
+                        "  inject {kind} into {label}: nothing to inject into: {why}"
+                    );
+                }
+                Ok(Ok((reported, evidence))) => {
+                    made += 1;
+                    let _ = writeln!(
+                        out,
+                        "  inject {kind} into {label}: {evidence}: {}",
+                        if reported { "REPORTED" } else { "NOT REPORTED" }
+                    );
+                    if !reported {
+                        missed.push(format!("{label}: {evidence}"));
+                    }
+                }
+            }
+        }
+        let outcome = if !missed.is_empty() {
+            InjectOutcome::NotReported
+        } else if made == 0 {
+            InjectOutcome::Skipped(format!("no full-memory leg could hold a {kind} injection"))
+        } else {
+            InjectOutcome::Reported
+        };
+        let _ = writeln!(
+            out,
+            "  inject {kind}: {C_GLOBALS}: made in {made} leg(s), each to be reported by {code}: {outcome:?}{}",
+            if missed.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", missed.join("; "))
+            }
+        );
+        totals
+            .injections
+            .push(("globals".into(), C_GLOBALS, kind, outcome));
     }
     Ok(())
 }
@@ -645,6 +816,57 @@ mod tests {
         assert_eq!((c.claims, c.observed, c.pe0255), (6, 6, 1));
         assert_eq!(c.values, "dump-differs:72,dump-equals-file:214");
         assert!(violations("x", true, &exe_leg(), &c).is_empty());
+    }
+
+    #[test]
+    fn an_injection_is_judged_by_its_code_and_a_leg_without_one_is_named() {
+        let made = format!(
+            "inject\tvptr-word\tmade\tx\n{}",
+            LINE.replace("pe0252=0", "pe0252=1")
+        );
+        assert_eq!(
+            judge_injection("vptr-word", &made).expect("parses"),
+            Ok((true, "PE0252 1 (clean dumps hold 0)".to_string()))
+        );
+        let silent = format!("inject\tvptr-word\tmade\tx\n{LINE}");
+        assert!(matches!(
+            judge_injection("vptr-word", &silent).expect("parses"),
+            Ok((false, _))
+        ));
+        let line = |kind: &str, c46: u32, c48: u32, picked: bool| {
+            format!(
+                "inject\t{kind}\tmade\tm\tclean-pe0246=0\tpe0246={c46}\tclean-pe0248=0\tpe0248={c48}\tpicked-other-bounds={picked}\ttier=proven->inferred\n"
+            )
+        };
+        let reported = |kind: &str, text: &str| {
+            matches!(judge_injection(kind, text).expect("parses"), Ok((true, _)))
+        };
+        assert!(reported("pogo-range", &line("pogo-range", 0, 1, false)));
+        assert!(
+            reported("pogo-range", &line("pogo-range", 2, 0, false)),
+            "PE0246"
+        );
+        assert!(
+            !reported("crt-bracket", &line("crt-bracket", 2, 0, false)),
+            "PE0246 is not a bracket's code"
+        );
+        assert!(
+            !reported("crt-bracket", &line("crt-bracket", 0, 1, true)),
+            "other bounds picked"
+        );
+        assert!(
+            !reported("crt-bracket", &line("crt-bracket", 0, 0, false)),
+            "silent"
+        );
+        let skipped = "inject\tvptr-word\tskipped\tno class global is Observed\n";
+        assert_eq!(
+            judge_injection("vptr-word", skipped).expect("parses"),
+            Err("no class global is Observed".to_string())
+        );
+        assert!(
+            judge_injection("pogo-range", skipped).is_err(),
+            "another kind's line"
+        );
     }
 
     #[test]
