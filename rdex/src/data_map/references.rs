@@ -160,7 +160,9 @@ pub(super) fn gather(
     let sections = sections_of(image);
 
     // --- The code's data references.
-    let refs = match Module::from_parsed_under(parsed, &RecoverOptions::new(), checkpoint) {
+    // Behind guards (task K3h): a Chromium image's references, dropped on
+    // the caller's thread, held a cancel's return past its bound.
+    let refs = checkpoint.heavy(match Module::from_parsed_under(parsed, &RecoverOptions::new(), checkpoint) {
         Ok(module) => {
             let refs = scan_data_references(&module, ceilings.references, checkpoint)?;
             drop(module);
@@ -203,7 +205,7 @@ pub(super) fn gather(
             });
             BTreeMap::new()
         }
-    };
+    });
     checkpoint.check()?;
     let rva_of = |va: u64| -> Option<u32> {
         let rva = va.checked_sub(base)?;
@@ -213,9 +215,9 @@ pub(super) fn gather(
     };
 
     // --- Access groups: overlapping accesses in data sections.
-    let mut groups: Vec<AccessGroup> = Vec::new();
+    let mut groups = checkpoint.heavy(Vec::<AccessGroup>::new());
     let mut stride = checkpoint.stride(PER_ITEM);
-    for (&va, reference) in &refs {
+    for (&va, reference) in refs.iter() {
         if stride.tick() {
             return Err(Cancelled);
         }
@@ -248,8 +250,8 @@ pub(super) fn gather(
 
     // --- String candidates: referenced by code or by a relocated word.
     // rva -> (the first code site, the first relocated word).
-    let mut candidates: BTreeMap<u32, (Option<u64>, Option<u32>)> = BTreeMap::new();
-    for (&va, reference) in &refs {
+    let mut candidates = checkpoint.heavy(BTreeMap::<u32, (Option<u64>, Option<u32>)>::new());
+    for (&va, reference) in refs.iter() {
         if stride.tick() {
             return Err(Cancelled);
         }
@@ -271,7 +273,7 @@ pub(super) fn gather(
             }
         }
     }
-    relocated.sort_unstable();
+    let relocated = super::arbiter::sorted_under(relocated, |r| *r, checkpoint)?;
 
     let mut strings: Vec<Claim> = Vec::new();
     let mut scanned: u64 = 0;
@@ -280,7 +282,7 @@ pub(super) fn gather(
     let mut unterminated: Vec<String> = Vec::new();
     let mut unlisted: u64 = 0;
     let cap = ceilings.string_bytes;
-    for (&rva, &(site, word)) in &candidates {
+    for (&rva, &(site, word)) in candidates.iter() {
         if stride.tick() {
             return Err(Cancelled);
         }
@@ -433,7 +435,10 @@ pub(super) fn gather(
             &format!("the {unread} referenced address(es) past it are not read as strings"),
         );
     }
-    Ok(Found { strings, groups })
+    Ok(Found {
+        strings,
+        groups: groups.into_inner(),
+    })
 }
 
 /// One reading of the bytes at a referenced address.

@@ -322,16 +322,28 @@ pub(crate) fn build_with_hints(
     origin: ValueOrigin,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<(DataMap, DumpHints), Cancelled> {
-    let mut gathered = sources::gather(parsed, inputs, options, ceilings, checkpoint)?;
+    // Behind a guard (task K3h): a cancel in the arbiter frees what was
+    // gathered off the caller's thread.
+    let mut gathered = checkpoint.heavy(Some(sources::gather(
+        parsed, inputs, options, ceilings, checkpoint,
+    )?));
+    let Some(gathered) = gathered.as_mut() else {
+        return Err(Cancelled);
+    };
     let hints = std::mem::take(&mut gathered.hints);
     let image = parsed.image();
-    let mut arbiter = arbiter::Arbiter::new(ceilings, image.base());
-    arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
-    arbiter.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
-    arbiter.attach_meta_words(std::mem::take(&mut gathered.metas), checkpoint)?;
+    // The tree behind a guard: a cancel frees it off the caller's thread.
+    let mut arbiter = checkpoint.heavy(Some(arbiter::Arbiter::new(ceilings, image.base())));
+    let placing = arbiter.as_mut().ok_or(Cancelled)?;
+    placing.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
+    placing.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
+    placing.attach_meta_words(std::mem::take(&mut gathered.metas), checkpoint)?;
     let groups = std::mem::take(&mut gathered.groups);
-    let (items, mut arbitration) =
-        arbiter.finish(&sources::Layout::of(image, origin), &groups, checkpoint)?;
+    let (items, mut arbitration) = arbiter.take().ok_or(Cancelled)?.finish(
+        &sources::Layout::of(image, origin),
+        &groups,
+        checkpoint,
+    )?;
     gathered
         .diagnostics
         .entries
@@ -340,15 +352,15 @@ pub(crate) fn build_with_hints(
     let status = if gathered.partial.is_empty() {
         DataMapStatus::Complete
     } else {
-        DataMapStatus::Partial(gathered.partial)
+        DataMapStatus::Partial(std::mem::take(&mut gathered.partial))
     };
     Ok((
         DataMap {
             base: image.base(),
             items,
-            crt_tables: gathered.crt_tables,
+            crt_tables: std::mem::take(&mut gathered.crt_tables),
             atexit: std::mem::take(&mut gathered.atexit),
-            diagnostics: gathered.diagnostics,
+            diagnostics: std::mem::take(&mut gathered.diagnostics),
             status,
         },
         hints,

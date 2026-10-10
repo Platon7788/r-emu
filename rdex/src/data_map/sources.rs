@@ -64,7 +64,8 @@ pub(super) fn source_refused(source: &str, why: &str) -> Refusal {
 
 /// The claims gathered so far, under the claim ceiling and the probe.
 struct Sink<'c, 'p> {
-    claims: Vec<Claim>,
+    /// Behind a guard (task K3h): a cancel frees them off the caller's thread.
+    claims: crate::cancel::Heavy<'c, 'p, Vec<Claim>>,
     cap: usize,
     offered: u64,
     dropped: u64,
@@ -151,8 +152,12 @@ pub(super) fn gather(
         partial.push(PartialReason::SourceRefused { source });
     };
 
-    // --- Type recovery: handed in, or recovered under the same probe.
-    let owned_types = match inputs.types {
+    // --- Type recovery: handed in, or recovered under the same probe. What
+    // rdex builds here is held behind a guard that frees it off the
+    // caller's thread (task K3h: a Chromium image's type recovery and
+    // function map, dropped on the caller's thread after a cancel, made the
+    // cancel return 170 ms late).
+    let owned_types = checkpoint.heavy(match inputs.types {
         Some(_) => None,
         None => {
             let mut recover = RecoverOptions::new();
@@ -168,13 +173,13 @@ pub(super) fn gather(
                 }
             }
         }
-    };
+    });
     checkpoint.check()?;
     let types = inputs.types.or(owned_types.as_ref());
     let caller_types = inputs.types.is_some();
 
     // --- The function map.
-    let owned_functions = match inputs.functions {
+    let owned_functions = checkpoint.heavy(match inputs.functions {
         Some(_) => None,
         None => {
             let mut maps = FunctionMapOptions::new();
@@ -183,7 +188,7 @@ pub(super) fn gather(
             }
             Some(FunctionMap::of_parsed_with(parsed, types, &maps)?)
         }
-    };
+    });
     checkpoint.check()?;
     let functions = inputs
         .functions
@@ -191,7 +196,7 @@ pub(super) fn gather(
         .ok_or(Cancelled)?;
 
     // --- The pointer tables.
-    let owned_tables = match inputs.pointer_tables {
+    let owned_tables = checkpoint.heavy(match inputs.pointer_tables {
         Some(_) => None,
         None => {
             let mut scan = PointerTableOptions::new();
@@ -212,7 +217,7 @@ pub(super) fn gather(
                 }
             }
         }
-    };
+    });
     checkpoint.check()?;
     let tables: &[PtrTable] = inputs
         .pointer_tables
@@ -228,7 +233,7 @@ pub(super) fn gather(
 
     let mut metas = Vec::new();
     let mut sink = Sink {
-        claims: Vec::new(),
+        claims: checkpoint.heavy(Vec::new()),
         cap: ceilings.claims,
         offered: 0,
         dropped: 0,
@@ -372,7 +377,8 @@ pub(super) fn gather(
     } else {
         None
     };
-    let highlow_sites: Vec<u32> = match &relocation_sites {
+    let relocation_sites = checkpoint.heavy(relocation_sites);
+    let highlow_sites: Vec<u32> = match &*relocation_sites {
         Some(Ok(sites)) if !image.is_64_bit() => {
             let mut highlow: Vec<u32> = sites
                 .iter()
@@ -428,8 +434,8 @@ pub(super) fn gather(
     }
 
     // --- Relocated words, absorbed last.
-    let mut words = Vec::new();
-    if let Some(sites) = &relocation_sites {
+    let mut words = checkpoint.heavy(Vec::new());
+    if let Some(sites) = &*relocation_sites {
         match sites {
             Ok(sites) => {
                 let mut stride = checkpoint.stride(PER_ITEM);
@@ -488,7 +494,7 @@ pub(super) fn gather(
             caller_types,
             tables: &crt_tables,
             imports: parsed.imports_with_notes().ok().map(|(imports, _)| imports),
-            words: &words,
+            words: &*words,
             relocated: &highlow_sites,
             certificates: options.runs_emulation_certificates(),
         },
@@ -513,8 +519,8 @@ pub(super) fn gather(
     // A candidate class global (a relocated vptr word alone) that another
     // claim holds is that claim's word (a type descriptor's `type_info`
     // vptr), not an object: it is dropped. The others are claimed as found.
-    let mut spans: Vec<(u32, u32)> = sink.claims.iter().map(|c| (c.start, c.end)).collect();
-    spans.sort_unstable();
+    let spans: Vec<(u32, u32)> = sink.claims.iter().map(|c| (c.start, c.end)).collect();
+    let spans = super::arbiter::sorted_under(spans, |s| *s, checkpoint)?;
     let mut reach = Vec::new();
     let mut furthest = 0u32;
     for (_, end) in &spans {
@@ -539,7 +545,7 @@ pub(super) fn gather(
     // --- The code's access widths and the referenced strings (task K3f).
     let found = super::references::gather(
         parsed,
-        &words,
+        &*words,
         ceilings,
         checkpoint,
         &mut diagnostics,
@@ -567,7 +573,7 @@ pub(super) fn gather(
             reached: sink.offered,
         });
     }
-    let claims = sink.claims;
+    let claims = sink.claims.into_inner();
     // What the dump door reads past the map (task K3g): the onexit tables
     // the code locates, each with whether the call lies in the certified
     // `atexit` wrapper, and the function entries a decoded entry must be.
@@ -606,18 +612,11 @@ pub(super) fn gather(
             (call, atexit)
         })
         .collect();
-    if let Some(types) = owned_types {
-        checkpoint.release(types);
-    }
-    if let Some(map) = owned_functions {
-        checkpoint.release(map);
-    }
-    if let Some(tables) = owned_tables {
-        checkpoint.release(tables);
-    }
+    // The guards free what rdex built, on the reaper when there is a probe.
+    drop((owned_types, owned_functions, owned_tables));
     Ok(Gathered {
         claims,
-        words,
+        words: words.into_inner(),
         crt_tables,
         diagnostics,
         partial,

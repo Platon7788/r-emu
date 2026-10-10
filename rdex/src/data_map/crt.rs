@@ -1191,7 +1191,11 @@ fn consumer_calls(
             break;
         };
         decoded = total;
-        if stride.tick_by(u32::try_from(len / 1024).unwrap_or(u32::MAX).max(1)) {
+        // One tick per run, and one per KiB the decode below crosses (task
+        // K3h: a run between two function starts can be megabytes of code,
+        // and charging it whole before decoding left a Chromium image's
+        // probe unasked for 138 ms).
+        if stride.tick() {
             return Err(Cancelled);
         }
         let Some(bytes) = crate::work_meter::image(image).get(start as usize..end as usize) else {
@@ -1204,7 +1208,14 @@ fn consumer_calls(
         let mut decoder = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE);
         let mut args = Args::default();
         let mut instruction = Instruction::default();
+        let mut ticked = 0usize;
         while decoder.can_decode() {
+            while decoder.position().saturating_sub(ticked) >= 1024 {
+                ticked += 1024;
+                if stride.tick() {
+                    return Err(Cancelled);
+                }
+            }
             crate::work_meter::decode_out(&mut decoder, &mut instruction);
             if instruction.is_invalid() {
                 args.reset();

@@ -423,13 +423,11 @@ impl Arbiter {
         mut claims: Vec<Claim>,
         checkpoint: &Checkpoint<'_>,
     ) -> Result<(), Cancelled> {
-        claims.sort_by(|a, b| {
-            (rank(&a.tier), a.start, std::cmp::Reverse(a.end)).cmp(&(
-                rank(&b.tier),
-                b.start,
-                std::cmp::Reverse(b.end),
-            ))
-        });
+        let claims = ordered_under(
+            std::mem::take(&mut claims),
+            |c| (rank(&c.tier), c.start, std::cmp::Reverse(c.end)),
+            checkpoint,
+        )?;
         let mut stride = checkpoint.stride(PER_ITEM);
         let mut next_poll = self.ctx.steps + POLL_STEPS;
         for claim in claims {
@@ -456,7 +454,7 @@ impl Arbiter {
         mut words: Vec<Word>,
         checkpoint: &Checkpoint<'_>,
     ) -> Result<(), Cancelled> {
-        words.sort_by_key(|w| w.start);
+        let words = ordered_under(std::mem::take(&mut words), |w| w.start, checkpoint)?;
         let mut stride = checkpoint.stride(PER_ITEM);
         let mut next_poll = self.ctx.steps + POLL_STEPS;
         for word in words {
@@ -491,7 +489,7 @@ impl Arbiter {
         mut metas: Vec<Meta>,
         checkpoint: &Checkpoint<'_>,
     ) -> Result<(), Cancelled> {
-        metas.sort_by_key(|m| m.vftable);
+        let metas = ordered_under(std::mem::take(&mut metas), |m| m.vftable, checkpoint)?;
         let mut stride = checkpoint.stride(PER_ITEM);
         let mut next_poll = self.ctx.steps.saturating_add(POLL_STEPS);
         for meta in metas {
@@ -556,6 +554,9 @@ impl Arbiter {
             node.height = node.height.max(below + 1);
         }
         let mut gaps = Vec::new();
+        // Asked per item walked and per gap made (task K3h: a Chromium
+        // image's data sections held the probe unasked for 78 ms here).
+        let mut walk = checkpoint.stride(PER_ITEM);
         for &(start, file_end, end, executable) in &layout.sections {
             checkpoint.check()?;
             if executable {
@@ -599,6 +600,9 @@ impl Arbiter {
                 }
             };
             for key in overlapping(&self.top, start, end, &mut self.ctx) {
+                if walk.tick() {
+                    return Err(Cancelled);
+                }
                 let node = &self.top[&key];
                 let node_start = node.item.start;
                 let node_end = node.item.end;
@@ -612,6 +616,9 @@ impl Arbiter {
             }
         }
         for gap in gaps {
+            if walk.tick() {
+                return Err(Cancelled);
+            }
             if !self.ctx.room() {
                 continue;
             }
@@ -1248,4 +1255,69 @@ fn absorb(level: &mut BTreeMap<u32, Node>, word: Word, bound: u32, depth: usize,
         depth,
         ctx,
     );
+}
+
+/// How many items [`sorted_under`] sorts, and merges, between two asks of
+/// the cancel probe.
+const SORT_CHUNK: usize = 1 << 14;
+
+/// `items` sorted by `key`, asking `checkpoint` every [`SORT_CHUNK`] items
+/// (task K3h, the census's `sorted_under` of task K2): a bottom-up merge
+/// sort, because `slice::sort` is one stretch the probe never sees, and a
+/// Chromium image's claims and relocated words are millions. Stable.
+pub(super) fn sorted_under<T: Copy, K: Ord>(
+    mut items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<T>, Cancelled> {
+    for part in items.chunks_mut(SORT_CHUNK) {
+        checkpoint.check()?;
+        part.sort_by_key(&key);
+    }
+    let mut buffer: Vec<T> = Vec::new();
+    let mut width = SORT_CHUNK;
+    while width < items.len() {
+        buffer.clear();
+        let mut at = 0;
+        while at < items.len() {
+            checkpoint.check()?;
+            let mid = at.saturating_add(width).min(items.len());
+            let end = at.saturating_add(width.saturating_mul(2)).min(items.len());
+            let (mut i, mut j) = (at, mid);
+            while i < mid || j < end {
+                if j >= end || (i < mid && key(&items[i]) <= key(&items[j])) {
+                    buffer.push(items[i]);
+                    i += 1;
+                } else {
+                    buffer.push(items[j]);
+                    j += 1;
+                }
+            }
+            at = end;
+        }
+        std::mem::swap(&mut items, &mut buffer);
+        width = width.saturating_mul(2);
+    }
+    Ok(items)
+}
+
+/// `items` in the order of `key`, through [`sorted_under`] on their indices.
+pub(super) fn ordered_under<T, K: Ord + Copy>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<T>, Cancelled> {
+    let mut keys = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        keys.push((key(item), index));
+    }
+    let keys = sorted_under(keys, |k| *k, checkpoint)?;
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    let mut out = Vec::new();
+    for (_, index) in keys {
+        if let Some(item) = slots.get_mut(index).and_then(Option::take) {
+            out.push(item);
+        }
+    }
+    Ok(out)
 }
