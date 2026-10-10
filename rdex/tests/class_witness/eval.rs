@@ -322,6 +322,9 @@ pub struct DataTruth {
     /// A literal's byte count (`bytes=`, its terminator included), where
     /// the mangled name states it: the bytes the record covers.
     pub string_bytes: BTreeMap<u32, u64>,
+    /// A literal's encoding (`encoding=`: `narrow` or `wide`), where the
+    /// record states it (task K3h: a tail-merged suffix is judged by it).
+    pub string_encodings: BTreeMap<u32, String>,
     pub imports: BTreeSet<u32>,
     /// Layout key -> the aggregate's layout (task K3h): every aggregate a
     /// data symbol's type reaches, CRT structures included.
@@ -523,6 +526,9 @@ fn parse_data(data: &mut DataTruth, fields: &[&str]) -> Result<(), String> {
             data.strings.insert(rva);
             if let Some(bytes) = named(fields, "bytes").and_then(|b| b.parse().ok()) {
                 data.string_bytes.insert(rva, bytes);
+            }
+            if let Some(encoding) = named(fields, "encoding") {
+                data.string_encodings.insert(rva, encoding.to_string());
             }
         }
         "imp" => {
@@ -968,6 +974,7 @@ pub fn answers(image: &PeImage) -> Answers {
         Err(e) => out.notes.push(format!("data_map: {e}")),
     }
     out.data.string_reach = Some(image_references(image));
+    out.data.string_takes = Some(image_address_takings(image));
     out.data.access = Some(image_access_widths(image));
     out
 }
@@ -1421,6 +1428,11 @@ pub struct DataAnswers {
     /// string literal is in the string metric's scope when its RVA is one.
     /// `None`: no image was read, and every literal is in scope.
     pub string_reach: Option<BTreeSet<u32>>,
+    /// The RVAs the image's code takes the address of (task K3h,
+    /// [`image_address_takings`]): a string claimed at a suffix of a literal
+    /// is right only where one of these starts it. `None`: no image was
+    /// read, and no suffix is right.
+    pub string_takes: Option<BTreeSet<u32>>,
     /// (tier, item kind, start rva) -> the positive rule the claim meets
     /// that can put it outside the PDB truth's reach ([`Reach`]). Whether
     /// it does is [`outside_the_truths_reach`]'s, against the truth.
@@ -1482,6 +1494,7 @@ pub fn variant_answers(
 ) -> Answers {
     let mut out = answers(variant);
     out.data.string_reach = Some(image_references(original));
+    out.data.string_takes = Some(image_address_takings(original));
     out.data.access = Some(image_access_widths(original));
     let back: BTreeMap<String, String> = renamed
         .iter()
@@ -1869,7 +1882,9 @@ pub fn judge_items(truth: &Truth, answers: &DataAnswers) -> BTreeMap<(String, St
         if scoped.get(kind.as_str()).unwrap_or(&empty).contains(start) {
             row.found.insert(*start);
         }
-        let verdict = if text_claim(truth, answers, tier, kind, *start, end) {
+        let verdict = if text_claim(truth, answers, tier, kind, *start, end)
+            || tail_merged(truth, answers, tier, kind, *start, end)
+        {
             Judgment::Right
         } else {
             judge(truth, &all, kind, *start, end)
@@ -1916,6 +1931,52 @@ pub fn text_claim(
             && d.rva <= start
             && u64::from(end) <= u64::from(d.rva) + d.size
     })
+}
+
+/// Whether a string claim at `[start, end)` is a tail-merged suffix of a
+/// literal of the truth (task K3h). MSVC stores identical string tails
+/// once: `"__ptr64" + 2` is the literal `"ptr64"` the undecorator hands on,
+/// and it has no `??_C@` record of its own. The claim is right when it
+/// starts inside a literal (past its first byte), ends at the literal's own
+/// terminator, its encoding is the literal's (a wide suffix at a whole code
+/// unit), and the code takes its start's address
+/// ([`DataAnswers::string_takes`]: a `lea`, a `push` or a `mov` of the
+/// immediate, a relocated immediate). A suffix nothing takes, or one that
+/// stops short of the terminator, is judged as any other claim.
+pub fn tail_merged(
+    truth: &Truth,
+    answers: &DataAnswers,
+    tier: &str,
+    kind: &str,
+    start: u32,
+    end: u32,
+) -> bool {
+    if kind != "string" {
+        return false;
+    }
+    let (Some(takes), Some(encoding)) = (
+        &answers.string_takes,
+        answers.string_encodings.get(&(tier.to_string(), start)),
+    ) else {
+        return false;
+    };
+    if !takes.contains(&start) {
+        return false;
+    }
+    let unit = if *encoding == "wide" { 2 } else { 1 };
+    truth
+        .data
+        .strings
+        .range(..start)
+        .next_back()
+        .is_some_and(|literal| {
+            let Some(bytes) = truth.data.string_bytes.get(literal) else {
+                return false;
+            };
+            truth.data.string_encodings.get(literal).map(String::as_str) == Some(*encoding)
+                && u64::from(end) == u64::from(*literal) + bytes
+                && (start - literal) % unit == 0
+        })
 }
 
 /// Every width claim judged (task K3e-R1), by (`width` or `width-child`,
@@ -2458,6 +2519,90 @@ pub fn image_references(image: &PeImage) -> BTreeSet<u32> {
                 _ => None,
             };
             out.extend(value.and_then(rva));
+        }
+    }
+    out
+}
+
+/// The RVAs `image`'s code takes the address of, computed from the binary by
+/// the eval itself (task K3h): a straight decode of each executable
+/// section, keeping the address a `lea` names through a fixed operand
+/// (RIP-relative, or absolute with no base and no index), the immediate a
+/// `push` or a `mov` hands on, and any immediate a base relocation covers.
+/// A load, a store or a call through an address takes nothing.
+pub fn image_address_takings(image: &PeImage) -> BTreeSet<u32> {
+    use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+    use rdex::pe_relocations::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks};
+    let base = image.base();
+    let size = image.size_of_image();
+    let rva = |va: u64| {
+        va.checked_sub(base)
+            .filter(|r| *r < size)
+            .and_then(|r| u32::try_from(r).ok())
+    };
+    let relocated: BTreeSet<u32> = relocation_blocks(image)
+        .map(|(b, _)| b)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|block| {
+            block
+                .entries
+                .iter()
+                .filter(|(kind, _)| {
+                    matches!(*kind, IMAGE_REL_BASED_DIR64 | IMAGE_REL_BASED_HIGHLOW)
+                })
+                .map(|(_, offset)| block.page_rva.wrapping_add(u32::from(*offset)))
+        })
+        .collect();
+    let mut out = BTreeSet::new();
+    let bitness = if image.is_64_bit() { 64 } else { 32 };
+    for section in image.sections() {
+        if section.characteristics & 0x2000_0000 == 0 {
+            continue;
+        }
+        let len = section.raw_size.min(section.mapped_size) as usize;
+        let start = section.rva as usize;
+        let Some(bytes) = image.image().get(start..start + len) else {
+            continue;
+        };
+        let mut decoder =
+            Decoder::with_ip(bitness, &bytes, base + start as u64, DecoderOptions::NONE);
+        let mut instruction = Instruction::default();
+        while decoder.can_decode() {
+            decoder.decode_out(&mut instruction);
+            if instruction.is_invalid() {
+                continue;
+            }
+            if instruction.mnemonic() == Mnemonic::Lea {
+                if instruction.is_ip_rel_memory_operand() {
+                    out.extend(rva(instruction.ip_rel_memory_address()));
+                } else if instruction.memory_base() == Register::None
+                    && instruction.memory_index() == Register::None
+                    && instruction.memory_displ_size() >= 4
+                {
+                    out.extend(rva(instruction.memory_displacement64()));
+                }
+                continue;
+            }
+            let handed_on = matches!(instruction.mnemonic(), Mnemonic::Push | Mnemonic::Mov);
+            let immediate_relocated = {
+                let offsets = decoder.get_constant_offsets(&instruction);
+                offsets.has_immediate()
+                    && rva(instruction.ip() + offsets.immediate_offset() as u64)
+                        .is_some_and(|at| relocated.contains(&at))
+            };
+            if !handed_on && !immediate_relocated {
+                continue;
+            }
+            for i in 0..instruction.op_count() {
+                let value = match instruction.op_kind(i) {
+                    OpKind::Immediate64 => instruction.immediate64(),
+                    OpKind::Immediate32to64 => instruction.immediate32to64() as u64,
+                    OpKind::Immediate32 => u64::from(instruction.immediate32()),
+                    _ => continue,
+                };
+                out.extend(rva(value));
+            }
         }
     }
     out
