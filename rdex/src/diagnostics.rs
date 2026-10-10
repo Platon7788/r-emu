@@ -230,6 +230,7 @@
 //! | `PE0259` | `data-map-ceiling` | Degraded | a data-map ceiling ([`MAX_DATA_CLAIMS_PER_IMAGE`](crate::limits::MAX_DATA_CLAIMS_PER_IMAGE), [`MAX_DATA_ITEMS_PER_IMAGE`](crate::limits::MAX_DATA_ITEMS_PER_IMAGE), the nesting depth, the contested claims per item and per image, the proofs per item, the findings, or the arbiter's step budget [`MAX_DATA_ARBITER_STEPS`](crate::limits::MAX_DATA_ARBITER_STEPS)) was reached: the message names the limit and the count reached, what lies past it is not in the map, and the map's status is partial (task K3b) |
 //! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
 //! | `PE0261` | `data-not-captured` | Degraded | a dump does not capture bytes of a module's data section that no file can stand in for (a writable section, or a module whose file is not on this machine): the items over them carry `ValueOrigin::NotCaptured` and no current value; the message names the section and the bytes missing (task K3g) |
+//! | `PE0262` | `dump-image-differs-from-file` | Degraded / Note | the dump door's module, as the process had it, disagrees with its file on disk, whose identity (`TimeDateStamp`, `SizeOfImage`, `RSDS`) the disk-image search accepted: as `Degraded`, the captured section table differs from the file's, or the captured headers are not a PE's and the file's headers lay the captured pages out, and the file is set aside and fills no page; as a `Note`, captured bytes of the headers or of a section the file stands in for differ from the file's, counted per section. The captured bytes win either way (task K3h-g) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1022,7 +1023,8 @@ pub const DEBUG_RVA_ABOVE_BASE: &str = "PE0242";
 pub const DEBUG_DIRECTORY_UNREADABLE: &str = "PE0243";
 
 // Task K3b (plan `2026-10-09-k3-data-map.md`): the data map. K3 holds
-// `PE0244`..`PE0261`, with `PE0262`..`PE0269` reserved for its fix rounds;
+// `PE0244`..`PE0262` (`PE0262` by task K3h-g), with `PE0263`..`PE0269`
+// reserved for its fix rounds;
 // each task issues the codes its row names, so the gaps below are K3c..K3g's.
 
 /// `PE0244`. An input reader of the data map refused; the map is built from
@@ -1077,6 +1079,10 @@ pub const RELOCATIONS_STRIPPED: &str = "PE0260";
 /// `PE0261`. A dump does not capture bytes of a data section no file can
 /// stand in for: their items carry `ValueOrigin::NotCaptured` (task K3g).
 pub const DATA_NOT_CAPTURED: &str = "PE0261";
+/// `PE0262`. The dump door's captured module disagrees with its file on
+/// disk: the captured bytes win, and the file is set aside when the section
+/// tables differ (task K3h-g).
+pub const DUMP_IMAGE_DIFFERS_FROM_FILE: &str = "PE0262";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2059,6 +2065,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "data-not-captured",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: DUMP_IMAGE_DIFFERS_FROM_FILE,
+        name: "dump-image-differs-from-file",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -2228,10 +2239,11 @@ mod tests {
         for issued in ["PE0254", "PE0255", "PE0261"] {
             assert_eq!(known_code(issued), Some(issued), "K3g issued {issued}");
         }
+        assert_eq!(known_code("PE0262"), Some("PE0262"), "K3h-g issued PE0262");
         assert_eq!(
-            known_code("PE0262"),
+            known_code("PE0263"),
             None,
-            "K3 issued PE0244..PE0261; PE0262..PE0269 are reserved for its fix rounds"
+            "K3 issued PE0244..PE0262; PE0263..PE0269 are reserved for its fix rounds"
         );
         assert_eq!(
             known_code("PE0219"),

@@ -1331,6 +1331,18 @@ impl<'l> DumpWithDiskImages<'l> {
         Ok(self.image_of(slot).map(|disk| &disk.image))
     }
 
+    /// The ranges, `[start, end)` as addresses and sorted, where the disk
+    /// image of the module at `base` stands in for what the dump did not
+    /// capture (its headers and the sections the process cannot write, less
+    /// the IAT), when a search already found one; `None` otherwise. Never
+    /// searches (task K3h-g: the dump door compares the captured bytes with
+    /// the file there).
+    pub(crate) fn served_ranges(&self, base: u64) -> Option<Vec<(u64, u64)>> {
+        let slot = self.slot_at(base)?;
+        let disk = slot.searched.get()?.image.as_deref()?;
+        Some(disk.served.iter().map(|&(s, e, _)| (s, e)).collect())
+    }
+
     fn image_of<'s>(&'s self, slot: &'s DiskSlot) -> Option<&'s DiskImage> {
         self.searched(slot).image.as_deref()
     }

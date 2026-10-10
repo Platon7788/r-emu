@@ -196,12 +196,17 @@ pub fn data_map(
 /// The data map of one module of a dump (task K3g): the static map of the
 /// module's image, then what the dump says of it.
 ///
-/// * **The static map** is built from the module's **file** where this
-///   machine has the one the dump recorded
-///   ([`DumpWithDiskImages::disk_image`](crate::minidump_modules::DumpWithDiskImages::disk_image)),
-///   mapped at the module's base, so no run-time byte feeds a static claim;
-///   else from the image as the dump holds it (its values then
-///   [`ValueOrigin::Memory`] where captured).
+/// * **The static map** is built from the module **as the process had it**
+///   (task K3h-g): its captured pages, the module's file (where this
+///   machine has the one the dump recorded,
+///   [`DumpWithDiskImages::disk_image`](crate::minidump_modules::DumpWithDiskImages::disk_image))
+///   filling only pages the dump did not capture, in the headers and the
+///   sections the process cannot write. The headers and the section table
+///   are the captured ones; a file whose section table differs is set aside
+///   (it fills nothing and no value is compared with it), captured headers
+///   that are not a PE's are laid out by the file's, and captured bytes that
+///   differ from the file's where it would stand in are counted per
+///   section; each is a `PE0262`, and the captured bytes win.
 /// * **Each item's value** ([`DataItem::value`]): the dump's bytes against
 ///   the file's — [`DumpEqualsFile`](ValueOrigin::DumpEqualsFile) or
 ///   [`DumpDiffers`](ValueOrigin::DumpDiffers) — or, where the dump left

@@ -1854,6 +1854,10 @@ mod globals;
 // Task K3g: the dump door.
 mod dump;
 
+// Task K3h-g: the dump door maps the captured image, not the file.
+#[cfg(windows)]
+mod dump_door;
+
 // Task K3h: the work meter sees every read and decode.
 mod meter;
 
