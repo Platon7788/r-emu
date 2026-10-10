@@ -32,10 +32,20 @@
 //! unjudged and out-of-reach row at most its measured claims. A fall below
 //! any floor is red; an improvement passes, and re-recording raises the
 //! floors to it.
+//!
+//! Task K3h, the stripped witness: the pinned `globals` build is also
+//! transformed here, at test time, into each variant of
+//! `class_witness/strip.rs` (no debug directory, no relocations, no RTTI
+//! names, all three; no binary more is committed), each scored against the
+//! build's own truth and held by its own floors (`<config>~<variant>`
+//! lines). Every removed source must produce its diagnostic.
 
 #[path = "class_witness/eval.rs"]
 #[allow(dead_code)]
 mod eval;
+#[path = "class_witness/strip.rs"]
+#[allow(dead_code)]
+mod strip;
 
 use eval::{SiteTypes, Truth, TypeMode, answers, render, score, score_resolve};
 use rdex::pe_image::PeImage;
@@ -111,16 +121,68 @@ fn replay() -> Vec<(String, bool, eval::Scores)> {
         // Task P4: the query itself, given the truth's own static types —
         // the upper bound of the facade's measurement.
         scores.extend(score_resolve(&truth, &answers, TypeMode::Truth(&types)));
+        // Task K3h: the stripped witness, derived from the pinned build
+        // here (no binary more is committed), each variant scored on the
+        // data metric against the build's own truth.
+        let variants: Vec<(String, eval::Scores)> = if truth.data.present {
+            stripped_variants(&bytes, &image)
+                .into_iter()
+                .map(|(variant, answers)| {
+                    (
+                        strip::variant_label(&config, variant),
+                        eval::score_data(&truth, &answers.data),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         out.push((config, truth.data.present, scores));
+        out.extend(variants.into_iter().map(|(label, s)| (label, true, s)));
     }
     out
 }
 
+/// Every stripped variant of `bytes` (the full build `image`) with the data
+/// map's answers on it, in the original's terms ([`eval::variant_answers`]).
+fn stripped_variants(bytes: &[u8], image: &PeImage) -> Vec<(strip::Variant, eval::Answers)> {
+    strip::VARIANTS
+        .into_iter()
+        .map(|variant| {
+            let stripped =
+                strip::strip(bytes, variant).unwrap_or_else(|e| panic!("{}: {e}", variant.key()));
+            let variant_image =
+                PeImage::load(&stripped.bytes).unwrap_or_else(|e| panic!("{}: {e}", variant.key()));
+            let answers = eval::variant_answers(image, &variant_image, &stripped.renamed);
+            (variant, answers)
+        })
+        .collect()
+}
+
+/// The pinned `globals` build: its label, bytes and truth.
+fn pinned_globals() -> (String, Vec<u8>, Truth) {
+    let dir = witness_dir();
+    let (config, _) = pinned()
+        .into_iter()
+        .find(|(c, _)| c.starts_with("globals-"))
+        .expect("a pinned globals build");
+    let bytes = std::fs::read(dir.join("bin").join(format!("{config}.bin"))).expect("bin");
+    let truth = Truth::parse(
+        &std::fs::read_to_string(dir.join("truth").join(format!("{config}.tsv"))).expect("truth"),
+    )
+    .expect("truth parses");
+    (config, bytes, truth)
+}
+
 /// The replay's text held exactly: each binary's rendered scores, without
-/// the data metrics of a binary with a data truth, which floors hold.
+/// the data metrics of a binary with a data truth, which floors hold. A
+/// stripped variant (`<config>~<variant>`) is held by floors only.
 fn exact_text(replayed: &[(String, bool, eval::Scores)]) -> String {
     let mut out = String::new();
     for (config, has_data, scores) in replayed {
+        if config.contains('~') {
+            continue;
+        }
         if *has_data {
             out.push_str(&render(config, &eval::exact_scores(scores)));
         } else {
@@ -155,6 +217,129 @@ fn floor_failures(replayed: &[(String, bool, eval::Scores)], expected: &[&str]) 
         }
     }
     red
+}
+
+/// Task K3h, the stripped witness: every source a variant removes produces
+/// its diagnostic on the pinned `globals` build — `PE0245` with no debug
+/// directory (no POGO), `PE0260` with the relocations stripped — and the
+/// full build issues neither, so it is the variant that caused it. Each
+/// transformation removed something real and moved no byte.
+#[test]
+fn every_removed_source_produces_its_diagnostic_on_the_pinned_globals_build() {
+    use rdex::diagnostics::{POGO_ABSENT, RELOCATIONS_STRIPPED};
+    let (config, bytes, _) = pinned_globals();
+    let image = PeImage::load(&bytes).expect("loads");
+    let full = answers(&image);
+    for code in [POGO_ABSENT, RELOCATIONS_STRIPPED] {
+        assert!(
+            !full.data.codes.contains(code),
+            "{config}: the full build issues {code}: {:?}",
+            full.data.codes
+        );
+    }
+    for (variant, answers) in stripped_variants(&bytes, &image) {
+        let expected = eval::expected_codes(variant.removes_debug(), variant.removes_relocations());
+        assert_eq!(
+            expected.is_empty(),
+            variant == strip::Variant::NoRttiNames,
+            "every variant but the names' removes a source with a code"
+        );
+        for code in expected {
+            assert!(
+                answers.data.codes.contains(code),
+                "{}: {code} is not issued: {:?}",
+                strip::variant_label(&config, variant),
+                answers.data.codes
+            );
+        }
+        let stripped = strip::strip(&bytes, variant).expect("strips");
+        assert_eq!(stripped.bytes.len(), bytes.len(), "nothing moves");
+        let stripped_image = PeImage::load(&stripped.bytes).expect("loads");
+        if variant.removes_debug() {
+            assert!(stripped.debug_entries > 0, "{variant:?}");
+            assert!(
+                rdex::pe_debug::read_pe_debug_directory(&stripped_image)
+                    .unwrap_or_default()
+                    .is_empty(),
+                "{variant:?}: a debug entry is left"
+            );
+        }
+        if variant.removes_relocations() {
+            assert!(stripped.relocation_bytes > 0, "{variant:?}");
+            assert!(stripped_image.relocations_are_stripped());
+            assert!(!stripped_image.is_relocatable());
+        } else {
+            assert!(stripped_image.is_relocatable(), "{variant:?}");
+        }
+    }
+}
+
+/// Task K3h: the transformations are deterministic (the same bytes in, the
+/// same bytes out), and a neutral descriptor name keeps the length, the
+/// `.?A` prefix with its kind and the `@@`, and is distinct per name.
+#[test]
+fn the_stripped_variants_are_deterministic_and_keep_every_byte_in_place() {
+    let (config, bytes, _) = pinned_globals();
+    for variant in strip::VARIANTS {
+        let once = strip::strip(&bytes, variant).expect("strips");
+        let twice = strip::strip(&bytes, variant).expect("strips");
+        assert_eq!(once, twice, "{variant:?}");
+        // The pinned build is /GR-: it holds no type descriptor, so its
+        // `nonames` variant is the build itself (the replay holds it all
+        // the same); the RTTI build below has descriptors to rename.
+        if variant == strip::Variant::NoRttiNames {
+            assert_eq!(once.descriptors, 0, "{config} is built /GR-");
+            assert_eq!(once.bytes, bytes);
+        } else {
+            assert_ne!(once.bytes, bytes, "{variant:?} changed nothing");
+        }
+    }
+    // The witness with RTTI: its descriptors renamed, one name each.
+    let dir = witness_dir();
+    let rtti = std::fs::read(dir.join("bin").join("witness-x86-gr-o2.bin")).expect("bin");
+    let renamed = strip::strip(&rtti, strip::Variant::NoRttiNames).expect("strips");
+    assert!(renamed.descriptors > 0 && !renamed.renamed.is_empty());
+    let mut neutral = std::collections::BTreeSet::new();
+    for (original, name) in &renamed.renamed {
+        assert_eq!(original.len(), name.len(), "{original} -> {name}");
+        assert_eq!(original[..4], name[..4], "{original} -> {name}");
+        assert!(name.ends_with("@@") && name.is_ascii(), "{name}");
+        assert!(neutral.insert(name.clone()), "{name} given twice");
+        assert!(
+            !renamed
+                .bytes
+                .windows(original.len())
+                .any(|w| w == original.as_bytes()),
+            "{original} is still in the image"
+        );
+    }
+    // The recovered classes are the same in number, under the new names.
+    let before = rdex::rtti::recover_types(&PeImage::load(&rtti).expect("loads"), None)
+        .expect("types")
+        .classes
+        .len();
+    let after = rdex::rtti::recover_types(&PeImage::load(&renamed.bytes).expect("loads"), None)
+        .expect("types")
+        .classes
+        .len();
+    assert_eq!(before, after);
+}
+
+/// Task K3h: every stripped variant of the pinned `globals` build is held
+/// by floors in `replay.expected`, as the build itself is.
+#[test]
+fn every_stripped_variant_of_the_pinned_globals_build_has_floors() {
+    let (config, _, _) = pinned_globals();
+    let expected = std::fs::read_to_string(witness_dir().join("replay.expected"))
+        .expect("class_witness/replay.expected");
+    for variant in strip::VARIANTS {
+        let label = strip::variant_label(&config, variant);
+        let prefix = format!("{label}\tfloor\t");
+        assert!(
+            expected.lines().any(|l| l.starts_with(&prefix)),
+            "replay.expected holds no floor for {label}"
+        );
+    }
 }
 
 #[test]
@@ -1019,4 +1204,62 @@ fn a_claim_where_the_layout_is_unknown_is_unjudged_for_that_reason() {
         row(&unjudged_metric("pointer-child", Unjudged::NoRecord)),
         Some((1, 0))
     );
+}
+
+/// Task K3h, item 1: a global whose truth names its layout is judged by
+/// the `layout`/`member` records, of any class or struct, nested
+/// aggregates and arrays of them included: a pointer at a pointer member
+/// of a nested struct, at an element of a pointer array inside it, and at
+/// an element of an array of structs is right; one at an integer member,
+/// in padding, or across an element is wrong; one past the members of a
+/// class with a virtual base, or inside an aggregate the truth names but
+/// does not lay out, is unjudged.
+#[test]
+fn a_claim_inside_an_aggregate_is_judged_by_its_nested_layout() {
+    use eval::{Judgment, Unjudged, judge};
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x64\tptr=8\n",
+        "layout\tInner@@\tsize=32\tvbases=0\tname=Inner\n",
+        "member\tInner@@\t0\trole=field\tsize=8\tptr=1\tclass=-\tcount=-\tname=p\n",
+        "member\tInner@@\t8\trole=field\tsize=4\tptr=0\tclass=-\tcount=-\tname=n\n",
+        "member\tInner@@\t16\trole=field\tsize=8\tptr=1\tclass=-\tcount=2\tname=fns\n",
+        "layout\tOuter@@\tsize=48\tvbases=0\tname=Outer\n",
+        "member\tOuter@@\t0\trole=field\tsize=8\tptr=0\tclass=-\tcount=-\tname=tag\n",
+        "member\tOuter@@\t8\trole=field\tsize=32\tptr=0\tclass=Inner@@\tcount=-\tname=in\n",
+        "member\tOuter@@\t40\trole=field\tsize=8\tptr=0\tclass=Opaque@@\tcount=-\tname=o\n",
+        "layout\tV@@\tsize=24\tvbases=1\tname=V\n",
+        "member\tV@@\t0\trole=vbptr\tsize=8\tptr=1\tclass=-\tcount=-\tname=-\n",
+        "member\tV@@\t8\trole=field\tsize=4\tptr=0\tclass=-\tcount=-\tname=v\n",
+        "gdata\t00002000\tg_outer\tscope=global\tsection=.data\tsize=48\tkind=global-class\tclass=Outer@@\tcount=-\twidth=-\town=1\tlayout=Outer@@\ttype=Outer\n",
+        "gdata\t00003000\tg_inners\tscope=global\tsection=.data\tsize=64\tkind=global-class-array\tclass=Inner@@\tcount=2\twidth=-\town=1\tlayout=Inner@@\ttype=Inner[2]\n",
+        "gdata\t00004000\tg_v\tscope=global\tsection=.data\tsize=24\tkind=global-class\tclass=V@@\tcount=-\twidth=-\town=1\tlayout=V@@\ttype=V\n",
+        "gdata\t00005000\t_tls_used\tscope=global\tsection=.rdata\tsize=48\tkind=structure\tclass=Outer@@\tcount=-\twidth=-\town=0\tlayout=Outer@@\ttype=Outer\n",
+    ))
+    .expect("the truth parses");
+    assert_eq!(truth.data.layouts.len(), 3);
+    let items = truth.data.items(&truth.vtables);
+    let j = |kind: &str, start: u32, len: u32| judge(&truth, &items, kind, start, start + len);
+    let unknown = Judgment::Unjudged(Unjudged::LayoutUnknown);
+    // g_outer: `in.p`, `in.fns[1]`; `tag` is an integer, `in.n` too, and
+    // 0x200c is padding after `in.n`.
+    assert_eq!(j("pointer", 0x2008, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x2020, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x2000, 8), Judgment::Wrong);
+    assert_eq!(j("pointer", 0x2010, 8), Judgment::Wrong);
+    assert_eq!(j("unknown", 0x2014, 4), Judgment::Wrong, "padding");
+    assert_eq!(j("unknown", 0x2010, 4), Judgment::Right, "in.n");
+    // The whole nested struct at its start, as one item of its extent.
+    assert_eq!(j("structure", 0x2008, 32), Judgment::Right);
+    // `o`'s aggregate is named and not laid out.
+    assert_eq!(j("pointer", 0x2028, 8), unknown);
+    // The array of structs: the second element's `fns[0]`; a pointer table
+    // starting mid-element and running across the next is wrong.
+    assert_eq!(j("pointer", 0x3030, 8), Judgment::Right);
+    assert_eq!(j("pointer-table", 0x3018, 16), Judgment::Wrong);
+    // V's vbptr is placed; past its members lies the virtual base.
+    assert_eq!(j("pointer", 0x4000, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x4010, 8), unknown);
+    // A header structure the CRT defines is laid out like any aggregate.
+    assert_eq!(j("pointer", 0x5008, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x5000, 8), Judgment::Wrong);
 }

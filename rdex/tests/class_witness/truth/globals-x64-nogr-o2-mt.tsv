@@ -61,244 +61,244 @@ field	VBase@gw@@	vb	offset=8	width=4	type=int
 field	VDerived@gw@@	vd	offset=8	width=4	type=int
 field	exception@std@@	_Data	offset=8	width=16	type=__std_exception_data
 field	type_info@@	_Data	offset=8	width=16	type=__std_type_info_data
-gdata	0000e76c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
-gdata	0000e7a8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
-gdata	0000e7e8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
-gdata	00011210		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
-gdata	00011224		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	type=...
-gdata	000114c0	_guard_dispatch_icall_nop	scope=global	section=.text	size=1	kind=global	class=-	count=-	width=1	own=0	type=const unsigned char
-gdata	000114e0	_guard_xfg_dispatch_icall_nop	scope=global	section=.text	size=1	kind=global	class=-	count=-	width=1	own=0	type=const unsigned char
-gdata	00013238	__guard_check_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	00013240	__guard_xfg_check_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	00013248	__guard_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	00013250	__guard_xfg_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	00013258	__guard_xfg_table_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	00013260	__castguard_check_failure_os_handled_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*)*
-gdata	00013268	__guard_memcpy_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void* (void*,const void*,unsigned __int64)*
-gdata	00013270	__xc_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
-gdata	00013278	pre_cpp_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()*
-gdata	00013280	gw::g_inline$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	00013288	gw::g_out_of_line$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	00013290	gw::g_multi$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	00013298	gw::g_vderived$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	000132a0	gw::g_base_array$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	000132a8	gw::g_plain$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	000132b0	gw::g_registered$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	000132b8	__xc_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
-gdata	000132c0	__xd_a	scope=local	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void ()*
-gdata	000132c8	gw::t_dynamic$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void ()*
-gdata	000132d0	__xd_z	scope=local	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void ()*
-gdata	000132d8	__xi_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=int ()*[1]
-gdata	000132e0	pre_c_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()*
-gdata	000132e8	post_pgo_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()*
-gdata	000132f0	__acrt_multibyte_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
-gdata	000132f8	__acrt_stdio_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
-gdata	00013300	__acrt_fmode_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
-gdata	00013308	__acrt_tran_fma3_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=int ()* const
-gdata	00013310	gw_xiu_entry	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=int ()* const
-gdata	00013318	__xi_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=int ()*[1]
-gdata	00013320	__xl_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
-gdata	00013328	gw_tls_entry	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	type=void (void*,unsigned long,void*)* const
-gdata	00013330	__xl_c	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
-gdata	00013338	__xl_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
-gdata	00013340	__xp_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
-gdata	00013348	__acrt_locale_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()* const
-gdata	00013350	__dcrt_console_output_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()* const
-gdata	00013358	__acrt_stdio_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	type=void ()* const
-gdata	00013360	__xp_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
-gdata	00013368	__xt_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
-gdata	00013370	__xt_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	type=void ()*[1]
-gdata	00013380	gw::g_const_table	scope=local	section=.rdata	size=24	kind=global	class=-	count=6	width=4	own=1	type=const int[6]
-gdata	00013398	gw::g_name_array	scope=local	section=.rdata	size=34	kind=global	class=-	count=34	width=1	own=1	type=const char[34]
-gdata	000133c0	gw::g_fn_table	scope=local	section=.rdata	size=24	kind=pointer-table	class=-	count=3	width=8	own=1	type=int (int)* const[3]
-gdata	000133d8	gw::g_decoy_bracket	scope=local	section=.rdata	size=32	kind=pointer-table	class=-	count=4	width=8	own=1	type=void ()* const[4]
-gdata	000133f8	gw::Literal::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=1	width=8	own=1	type=void ()* const[1]
-gdata	00013400	gw::Base::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013410	gw::OutOfLine::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013420	gw::Left::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013420	gw::Right::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013420	gw::VBase::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013430	gw::Multi::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013440	gw::Multi::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	00013450	gw::VDerived::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	type=void ()* const[2]
-gdata	000134d0	__dyn_tls_init_callback	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)* const
-gdata	000134d8	_pDestructExceptionObject	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (EHExceptionRecord*,unsigned char)* const
-gdata	000134e0	FH4::s_negLengthTab	scope=global	section=.rdata	size=16	kind=global	class=-	count=16	width=1	own=0	type=const char[16]
-gdata	000134f0	FH4::s_shiftTab	scope=global	section=.rdata	size=16	kind=global	class=-	count=16	width=1	own=0	type=const unsigned char[16]
-gdata	00013500	ExceptionTemplate	scope=local	section=.rdata	size=152	kind=global-class	class=_EXCEPTION_RECORD@@	count=-	width=-	own=0	type=_EXCEPTION_RECORD
-gdata	000135a0	ExceptionTemplate	scope=local	section=.rdata	size=152	kind=global-class	class=_EXCEPTION_RECORD@@	count=-	width=-	own=0	type=_EXCEPTION_RECORD
-gdata	00013640	std::exception::`vftable'	scope=global	section=.rdata	size=24	kind=vtable	class=-	count=3	width=8	own=0	type=void ()* const[3]
-gdata	00013670	std::bad_exception::`vftable'	scope=global	section=.rdata	size=24	kind=vtable	class=-	count=3	width=8	own=0	type=void ()* const[3]
-gdata	00013690	tokenTable	scope=local	section=.rdata	size=272	kind=global-class-array	class=StringLiteral@@	count=17	width=-	own=0	type=const StringLiteral[17]
-gdata	000137a0	nameTable	scope=local	section=.rdata	size=1328	kind=global-class-array	class=StringLiteral@@	count=83	width=-	own=0	type=const StringLiteral[83]
-gdata	00013cd0	rttiTable	scope=local	section=.rdata	size=80	kind=global-class-array	class=StringLiteral@@	count=5	width=-	own=0	type=const StringLiteral[5]
-gdata	00013d20	IndirectionName	scope=local	section=.rdata	size=96	kind=global-class-array	class=StringLiteral@@	count=6	width=-	own=0	type=const StringLiteral[6]
-gdata	00013d80	PrefixName	scope=local	section=.rdata	size=32	kind=global-class-array	class=StringLiteral@@	count=2	width=-	own=0	type=const StringLiteral[2]
-gdata	00014470	__acrt_exception_action_table	scope=global	section=.rdata	size=192	kind=global-class-array	class=__crt_signal_action_t@@	count=12	width=-	own=0	type=const __crt_signal_action_t[12]
-gdata	00014530	__acrt_signal_action_table_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
-gdata	00014538	__acrt_signal_action_first_fpe_index	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
-gdata	00014540	__acrt_signal_action_fpe_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=const unsigned __int64
-gdata	00014610	__acrt_initializers	scope=local	section=.rdata	size=256	kind=global-class-array	class=__acrt_initializer@@	count=16	width=-	own=0	type=const __acrt_initializer[16]
-gdata	00014710	errtable	scope=local	section=.rdata	size=360	kind=global-class-array	class=errentry@?A0x31fdb9ec@@	count=45	width=-	own=0	type=const `anonymous-namespace'::errentry[45]
-gdata	00014878	_mb_locale_names	scope=local	section=.rdata	size=32	kind=pointer-table	class=-	count=4	width=8	own=0	type=const wchar_t* const[4]
-gdata	00014900	module_names	scope=local	section=.rdata	size=184	kind=pointer-table	class=-	count=23	width=8	own=0	type=const wchar_t* const[23]
-gdata	00014f70	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	type=const `anonymous-namespace'::module_id[2]
-gdata	00015000	__lc_time_c	scope=global	section=.rdata	size=704	kind=global-class	class=__crt_lc_time_data@@	count=-	width=-	own=0	type=__crt_lc_time_data
-gdata	00015680	__newctype	scope=global	section=.rdata	size=768	kind=global	class=-	count=384	width=2	own=0	type=const unsigned short[384]
-gdata	00015980	__newclmap	scope=global	section=.rdata	size=384	kind=global	class=-	count=384	width=1	own=0	type=const unsigned char[384]
-gdata	00015b00	__newcumap	scope=global	section=.rdata	size=384	kind=global	class=-	count=384	width=1	own=0	type=const unsigned char[384]
-gdata	00015c90	LcidToLocaleNameTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LcidToLocaleName@?A0x881e4c05@@	count=228	width=-	own=0	type=const `anonymous-namespace'::LcidToLocaleName[228]
-gdata	000176f0	LocaleNameToIndexTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LocaleNameIndex@?A0x881e4c05@@	count=228	width=-	own=0	type=const `anonymous-namespace'::LocaleNameIndex[228]
-gdata	00019000	__mask_001	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	000190c0	__mask_100	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	000190d0	__real_1_over_512	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	00019160	__real_near_one_lt	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	00019170	__real_near_one_gt	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	00019180	__real_min_norm	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	0001aa88	type_info::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=0	type=void ()* const[2]
-gdata	0001aa90	_load_config_used	scope=global	section=.rdata	size=320	kind=structure	class=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	count=-	width=-	own=0	type=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64
-gdata	0001ae00	_tls_used	scope=global	section=.rdata	size=40	kind=structure	class=_IMAGE_TLS_DIRECTORY64@@	count=-	width=-	own=0	type=_IMAGE_TLS_DIRECTORY64
-gdata	0001af94	__volatile_metadata	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	0001b680	__rtc_iaa	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
-gdata	0001b688	__rtc_izz	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
-gdata	0001b690	__rtc_taa	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
-gdata	0001b698	__rtc_tzz	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	type=void ()* const[1]
-gdata	0001b6a0	_tls_start	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
-gdata	0001b6a4	gw::t_dynamic	scope=tls	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
-gdata	0001b6a8	__tls_guard	scope=tls	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
-gdata	0001b6a9	_tls_end	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=char
-gdata	0001b868	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001b870	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001ba40	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001bf70	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001bfb8	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001c1e0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001c2a0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001c490	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001ca30	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001caa0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001cab8	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001cac0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	type=unsigned char
-gdata	0001e000	gw::g_seed	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=volatile int
-gdata	0001e004	gw::g_counter_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
-gdata	0001e008	gw::g_counter_short	scope=global	section=.data	size=2	kind=global	class=-	count=-	width=2	own=1	type=short
-gdata	0001e00a	gw::g_counter_char	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=1	type=char
-gdata	0001e00c	gw::g_exported_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
-gdata	0001e010	gw::g_exported_doubles	scope=global	section=.data	size=24	kind=global	class=-	count=3	width=8	own=1	type=double[3]
-gdata	0001e028	gw::g_fn_table_rw	scope=global	section=.data	size=16	kind=pointer-table	class=-	count=2	width=8	own=1	type=int (int)*[2]
-gdata	0001e038	gw::g_pointer_to_counter	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=1	type=int*
-gdata	0001e040	gw::g_constinit_poly	scope=global	section=.data	size=16	kind=global-class	class=Literal@gw@@	count=-	width=-	own=1	type=gw::Literal
-gdata	0001e050	gw::g_inline	scope=global	section=.data	size=16	kind=global-class	class=Base@gw@@	count=-	width=-	own=1	type=gw::Base
-gdata	0001e060	gw::g_multi	scope=global	section=.data	size=40	kind=global-class	class=Multi@gw@@	count=-	width=-	own=1	type=gw::Multi
-gdata	0001e088	gw::g_vderived	scope=global	section=.data	size=40	kind=global-class	class=VDerived@gw@@	count=-	width=-	own=1	type=gw::VDerived
-gdata	0001e0b0	__scrt_native_dllmain_reason	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
-gdata	0001e0b8	__isa_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001e0bc	__isa_enabled	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001e0c0	__memset_fast_string_threshold	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=__int64
-gdata	0001e0c8	__memset_nt_threshold	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=__int64
-gdata	0001e0d0	__isa_inverted	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	0001e0d8	__scrt_default_matherr	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=const int
-gdata	0001e100	__security_cookie	scope=global	section=.data	size=64	kind=global-class	class=<unnamed-tag>@@	count=-	width=-	own=0	type=<unnamed-tag>
-gdata	0001e140	__security_cookie_complement	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	0001e150	__vcrt_flsindex	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
-gdata	0001e160	__abort_behavior	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
-gdata	0001e170	__acrt_flsindex	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
-gdata	0001e180	errno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001e184	doserrno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
-gdata	0001e190	__acrt_initial_multibyte_data	scope=global	section=.data	size=552	kind=global-class	class=__crt_multibyte_data@@	count=-	width=-	own=0	type=__crt_multibyte_data
-gdata	0001e3c0	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=257	width=1	own=0	type=unsigned char[1][257]
-gdata	0001e4d0	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	type=unsigned char[1][256]
-gdata	0001e5d0	__rgctypeflag	scope=local	section=.data	size=4	kind=global	class=-	count=4	width=1	own=0	type=char[4]
-gdata	0001e5e0	__rgcode_page_info	scope=local	section=.data	size=240	kind=global-class-array	class=code_page_info@@	count=5	width=-	own=0	type=code_page_info[5]
-gdata	0001e6d0	__acrt_initial_locale_data	scope=global	section=.data	size=344	kind=global-class	class=__crt_locale_data@@	count=-	width=-	own=0	type=__crt_locale_data
-gdata	0001e828	__acrt_initial_locale_pointers	scope=global	section=.data	size=16	kind=global-class	class=__crt_locale_pointers@@	count=-	width=-	own=0	type=__crt_locale_pointers
-gdata	0001e838	__acrt_wide_c_locale_string	scope=global	section=.data	size=4	kind=global	class=-	count=2	width=2	own=0	type=wchar_t[2]
-gdata	0001e840	_iob	scope=global	section=.data	size=264	kind=global-class-array	class=__crt_stdio_stream_data@@	count=3	width=-	own=0	type=__crt_stdio_stream_data[3]
-gdata	0001e950	__acrt_lconv_c	scope=global	section=.data	size=152	kind=global-class	class=lconv@@	count=-	width=-	own=0	type=lconv
-gdata	0001e9e8	__acrt_lconv_static_decimal	scope=global	section=.data	size=2	kind=global	class=-	count=2	width=1	own=0	type=char[2]
-gdata	0001e9ec	__acrt_lconv_static_W_decimal	scope=global	section=.data	size=4	kind=global	class=-	count=2	width=2	own=0	type=wchar_t[2]
-gdata	0001e9f0	__globallocalestatus	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001ea00	_lookuptrailbytes	scope=global	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	type=char[256]
-gdata	0001eb00	__dcrt_lowio_console_output_handle	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	0001eb10	_fltused	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001eb90	gw::g_bss_block	scope=global	section=.data	size=256	kind=global	class=-	count=64	width=4	own=1	type=int[64]
-gdata	0001ec90	gw::g_registered	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	type=int
-gdata	0001ec98	gw::g_out_of_line	scope=global	section=.data	size=24	kind=global-class	class=OutOfLine@gw@@	count=-	width=-	own=1	type=gw::OutOfLine
-gdata	0001ecb0	gw::g_base_array	scope=global	section=.data	size=48	kind=global-class-array	class=Base@gw@@	count=3	width=-	own=1	type=gw::Base[3]
-gdata	0001ece0	gw::g_plain	scope=global	section=.data	size=8	kind=global-class	class=Plain@gw@@	count=-	width=-	own=1	type=gw::Plain
-gdata	0001ece8	g_sink	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=1	type=const volatile void*
-gdata	0001ecf0	__scrt_current_native_startup_state	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=__scrt_native_startup_state
-gdata	0001ecf8	__scrt_native_startup_lock	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	0001ed00	is_initialized_as_dll	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
-gdata	0001ed01	module_local_atexit_table_initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
-gdata	0001ed08	module_local_atexit_table	scope=local	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
-gdata	0001ed20	module_local_at_quick_exit_table	scope=local	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
-gdata	0001ed38	_tls_index	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned long
-gdata	0001ed3c	__favor	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001ed40	__avx10_version	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
-gdata	0001ed44	__scrt_debugger_hook_flag	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001ed50	__type_info_root_node	scope=global	section=.data	size=16	kind=global-class	class=__type_info_node@@	count=-	width=-	own=0	type=__type_info_node
-gdata	0001ed60	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	0001ed68	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	type=unsigned __int64
-gdata	0001ed70	__WinRTOutOfMemoryExceptionCallback	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void* ()*
-gdata	0001ed80	__vcrt_startup_thread_ptd	scope=local	section=.data	size=128	kind=global-class	class=__vcrt_ptd@@	count=-	width=-	own=0	type=__vcrt_ptd
-gdata	0001ee00	__vcrt_lock_table	scope=local	section=.data	size=40	kind=global-class-array	class=_RTL_CRITICAL_SECTION@@	count=1	width=-	own=0	type=_RTL_CRITICAL_SECTION[1]
-gdata	0001ee28	__vcrt_locks_initialized	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
-gdata	0001ee30	__pPurecall	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void ()*
-gdata	0001ee38	c_termination_complete	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
-gdata	0001ee40	thread_local_exit_callback_func	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)*
-gdata	0001ee48	c_exit_complete	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
-gdata	0001ee50	program_name	scope=local	section=.data	size=261	kind=global	class=-	count=261	width=1	own=0	type=char[261]
-gdata	0001ef58	_environ_table	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAPEAD@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<char * *>
-gdata	0001ef60	_wenviron_table	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAPEA_W@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<wchar_t * *>
-gdata	0001ef68	__dcrt_initial_wide_environment	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t**
-gdata	0001ef70	__dcrt_initial_narrow_environment	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char**
-gdata	0001ef78	__acrt_atexit_table	scope=global	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
-gdata	0001ef90	__acrt_at_quick_exit_table	scope=global	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	type=_onexit_table_t
-gdata	0001efa8	__acrt_app_type	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=_crt_app_type
-gdata	0001efb0	user_matherr	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AHPEAU_exception@@@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<int (__cdecl*)(_exception *)>
-gdata	0001efb8	__argc	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001efc0	__argv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char**
-gdata	0001efc8	__wargv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t**
-gdata	0001efd0	_acmdln	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char*
-gdata	0001efd8	_wcmdln	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=wchar_t*
-gdata	0001efe0	_pgmptr	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=char*
-gdata	0001efe8	__acrt_locale_changed_data	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=long
-gdata	0001efec	__acrt_global_new_mode	scope=local	section=.data	size=4	kind=global-class	class=?$dual_state_global@J@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<long>
-gdata	0001eff0	_commode	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001eff4	__acrt_use_tls2_apis	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
-gdata	0001f000	__acrt_lock_table	scope=local	section=.data	size=600	kind=global-class-array	class=_RTL_CRITICAL_SECTION@@	count=15	width=-	own=0	type=_RTL_CRITICAL_SECTION[15]
-gdata	0001f258	__acrt_locks_initialized	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=unsigned int
-gdata	0001f260	__acrt_invalid_parameter_handler	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXPEB_W00I_K@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(wchar_t const *,wchar_t const *,wchar_t const *,unsigned int,unsigned __int64)>
-gdata	0001f268	_mbctype	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAE@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<unsigned char *>
-gdata	0001f270	_mbcasemap	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAE@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<unsigned char *>
-gdata	0001f278	__acrt_current_multibyte_data	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAU__crt_multibyte_data@@@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<__crt_multibyte_data *>
-gdata	0001f280	fSystemSet	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001f284	initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	type=bool
-gdata	0001f290	module_handles	scope=local	section=.data	size=184	kind=pointer-table	class=-	count=23	width=8	own=0	type=HINSTANCE__*[23]
-gdata	0001f348	__acrt_heap	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	0001f350	__pioinfo	scope=global	section=.data	size=1024	kind=pointer-table	class=-	count=128	width=8	own=0	type=__crt_lowio_handle_data*[128]
-gdata	0001f750	_nhandle	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001f758	__acrt_new_handler	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AH_K@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<int (__cdecl*)(unsigned __int64)>
-gdata	0001f760	ctrlc_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
-gdata	0001f768	ctrlbreak_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
-gdata	0001f770	abort_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
-gdata	0001f778	term_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
-gdata	0001f780	__acrt_current_locale_data	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAU__crt_locale_data@@@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<__crt_locale_data *>
-gdata	0001f788	_nstream	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001f790	__piob	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=__crt_stdio_stream_data**
-gdata	0001f798	__acrt_stdout_buffer	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	0001f7a0	__acrt_stderr_buffer	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void*
-gdata	0001f7a8	_fmode	scope=global	section=.data	size=4	kind=global-class	class=?$dual_state_global@H@__crt_state_management@@	count=-	width=-	own=0	type=__crt_state_management::dual_state_global<int>
-gdata	0001f7ac	__acrt_lconv_static_null	scope=global	section=.data	size=1	kind=global	class=-	count=1	width=1	own=0	type=char[1]
-gdata	0001f7b0	__acrt_lconv_static_W_null	scope=global	section=.data	size=2	kind=global	class=-	count=1	width=2	own=0	type=wchar_t[1]
-gdata	0001f7b8	internal_state	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
-gdata	0001f7c0	internal_pst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	type=_Mbstatet
-gdata	0001f7c8	__use_fma3_lib	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001f7cc	__fma3_is_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=int
-gdata	0001f7d0	__dyn_tls_dtor_callback	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	type=void (void*,unsigned long,void*)* const
-gdata	0001f7d8	__scrt_ucrt_dll_is_in_use	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	type=const int
-gdata	00022000	function_pointers	scope=local	section=.fptable	size=256	kind=pointer-table	class=-	count=32	width=8	own=0	type=void*[32]
+gdata	0000e76c		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	layout=-	type=...
+gdata	0000e7a8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	layout=-	type=...
+gdata	0000e7e8		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	layout=-	type=...
+gdata	00011210		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	layout=-	type=...
+gdata	00011224		scope=local	section=.text	size=0	kind=global	class=-	count=-	width=0	own=0	layout=-	type=...
+gdata	000114c0	_guard_dispatch_icall_nop	scope=global	section=.text	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=const unsigned char
+gdata	000114e0	_guard_xfg_dispatch_icall_nop	scope=global	section=.text	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=const unsigned char
+gdata	00013238	__guard_check_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	00013240	__guard_xfg_check_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	00013248	__guard_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	00013250	__guard_xfg_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	00013258	__guard_xfg_table_dispatch_icall_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	00013260	__castguard_check_failure_os_handled_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void (void*)*
+gdata	00013268	__guard_memcpy_fptr	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void* (void*,const void*,unsigned __int64)*
+gdata	00013270	__xc_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=void ()*[1]
+gdata	00013278	pre_cpp_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=void ()*
+gdata	00013280	gw::g_inline$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	00013288	gw::g_out_of_line$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	00013290	gw::g_multi$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	00013298	gw::g_vderived$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	000132a0	gw::g_base_array$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	000132a8	gw::g_plain$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	000132b0	gw::g_registered$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	000132b8	__xc_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=void ()*[1]
+gdata	000132c0	__xd_a	scope=local	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	layout=-	type=void ()*
+gdata	000132c8	gw::t_dynamic$initializer$	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void ()*
+gdata	000132d0	__xd_z	scope=local	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	layout=-	type=void ()*
+gdata	000132d8	__xi_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=int ()*[1]
+gdata	000132e0	pre_c_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=int ()*
+gdata	000132e8	post_pgo_initializer	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=int ()*
+gdata	000132f0	__acrt_multibyte_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=int ()* const
+gdata	000132f8	__acrt_stdio_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=int ()* const
+gdata	00013300	__acrt_fmode_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=int ()* const
+gdata	00013308	__acrt_tran_fma3_initializer	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=int ()* const
+gdata	00013310	gw_xiu_entry	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=int ()* const
+gdata	00013318	__xi_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=int ()*[1]
+gdata	00013320	__xl_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	layout=-	type=void (void*,unsigned long,void*)*
+gdata	00013328	gw_tls_entry	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=1	layout=-	type=void (void*,unsigned long,void*)* const
+gdata	00013330	__xl_c	scope=local	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=void (void*,unsigned long,void*)*
+gdata	00013338	__xl_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=-	width=8	own=0	layout=-	type=void (void*,unsigned long,void*)*
+gdata	00013340	__xp_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=void ()*[1]
+gdata	00013348	__acrt_locale_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=void ()* const
+gdata	00013350	__dcrt_console_output_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=void ()* const
+gdata	00013358	__acrt_stdio_terminator	scope=global	section=.rdata	size=8	kind=crt-entry	class=-	count=-	width=8	own=0	layout=-	type=void ()* const
+gdata	00013360	__xp_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=void ()*[1]
+gdata	00013368	__xt_a	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=void ()*[1]
+gdata	00013370	__xt_z	scope=global	section=.rdata	size=8	kind=crt-bracket	class=-	count=1	width=8	own=0	layout=-	type=void ()*[1]
+gdata	00013380	gw::g_const_table	scope=local	section=.rdata	size=24	kind=global	class=-	count=6	width=4	own=1	layout=-	type=const int[6]
+gdata	00013398	gw::g_name_array	scope=local	section=.rdata	size=34	kind=global	class=-	count=34	width=1	own=1	layout=-	type=const char[34]
+gdata	000133c0	gw::g_fn_table	scope=local	section=.rdata	size=24	kind=pointer-table	class=-	count=3	width=8	own=1	layout=-	type=int (int)* const[3]
+gdata	000133d8	gw::g_decoy_bracket	scope=local	section=.rdata	size=32	kind=pointer-table	class=-	count=4	width=8	own=1	layout=-	type=void ()* const[4]
+gdata	000133f8	gw::Literal::`vftable'	scope=global	section=.rdata	size=8	kind=vtable	class=-	count=1	width=8	own=1	layout=-	type=void ()* const[1]
+gdata	00013400	gw::Base::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013410	gw::OutOfLine::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013420	gw::Left::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013420	gw::Right::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013420	gw::VBase::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013430	gw::Multi::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013440	gw::Multi::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	00013450	gw::VDerived::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=1	layout=-	type=void ()* const[2]
+gdata	000134d0	__dyn_tls_init_callback	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void (void*,unsigned long,void*)* const
+gdata	000134d8	_pDestructExceptionObject	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void (EHExceptionRecord*,unsigned char)* const
+gdata	000134e0	FH4::s_negLengthTab	scope=global	section=.rdata	size=16	kind=global	class=-	count=16	width=1	own=0	layout=-	type=const char[16]
+gdata	000134f0	FH4::s_shiftTab	scope=global	section=.rdata	size=16	kind=global	class=-	count=16	width=1	own=0	layout=-	type=const unsigned char[16]
+gdata	00013500	ExceptionTemplate	scope=local	section=.rdata	size=152	kind=global-class	class=_EXCEPTION_RECORD@@	count=-	width=-	own=0	layout=_EXCEPTION_RECORD@@	type=_EXCEPTION_RECORD
+gdata	000135a0	ExceptionTemplate	scope=local	section=.rdata	size=152	kind=global-class	class=_EXCEPTION_RECORD@@	count=-	width=-	own=0	layout=_EXCEPTION_RECORD@@	type=_EXCEPTION_RECORD
+gdata	00013640	std::exception::`vftable'	scope=global	section=.rdata	size=24	kind=vtable	class=-	count=3	width=8	own=0	layout=-	type=void ()* const[3]
+gdata	00013670	std::bad_exception::`vftable'	scope=global	section=.rdata	size=24	kind=vtable	class=-	count=3	width=8	own=0	layout=-	type=void ()* const[3]
+gdata	00013690	tokenTable	scope=local	section=.rdata	size=272	kind=global-class-array	class=StringLiteral@@	count=17	width=-	own=0	layout=StringLiteral@@	type=const StringLiteral[17]
+gdata	000137a0	nameTable	scope=local	section=.rdata	size=1328	kind=global-class-array	class=StringLiteral@@	count=83	width=-	own=0	layout=StringLiteral@@	type=const StringLiteral[83]
+gdata	00013cd0	rttiTable	scope=local	section=.rdata	size=80	kind=global-class-array	class=StringLiteral@@	count=5	width=-	own=0	layout=StringLiteral@@	type=const StringLiteral[5]
+gdata	00013d20	IndirectionName	scope=local	section=.rdata	size=96	kind=global-class-array	class=StringLiteral@@	count=6	width=-	own=0	layout=StringLiteral@@	type=const StringLiteral[6]
+gdata	00013d80	PrefixName	scope=local	section=.rdata	size=32	kind=global-class-array	class=StringLiteral@@	count=2	width=-	own=0	layout=StringLiteral@@	type=const StringLiteral[2]
+gdata	00014470	__acrt_exception_action_table	scope=global	section=.rdata	size=192	kind=global-class-array	class=__crt_signal_action_t@@	count=12	width=-	own=0	layout=__crt_signal_action_t@@	type=const __crt_signal_action_t[12]
+gdata	00014530	__acrt_signal_action_table_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=const unsigned __int64
+gdata	00014538	__acrt_signal_action_first_fpe_index	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=const unsigned __int64
+gdata	00014540	__acrt_signal_action_fpe_count	scope=global	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=const unsigned __int64
+gdata	00014610	__acrt_initializers	scope=local	section=.rdata	size=256	kind=global-class-array	class=__acrt_initializer@@	count=16	width=-	own=0	layout=__acrt_initializer@@	type=const __acrt_initializer[16]
+gdata	00014710	errtable	scope=local	section=.rdata	size=360	kind=global-class-array	class=errentry@?A0x31fdb9ec@@	count=45	width=-	own=0	layout=errentry@?A0x31fdb9ec@@	type=const `anonymous-namespace'::errentry[45]
+gdata	00014878	_mb_locale_names	scope=local	section=.rdata	size=32	kind=pointer-table	class=-	count=4	width=8	own=0	layout=-	type=const wchar_t* const[4]
+gdata	00014900	module_names	scope=local	section=.rdata	size=184	kind=pointer-table	class=-	count=23	width=8	own=0	layout=-	type=const wchar_t* const[23]
+gdata	00014f70	candidate_modules	scope=local	section=.rdata	size=8	kind=global	class=-	count=2	width=4	own=0	layout=-	type=const `anonymous-namespace'::module_id[2]
+gdata	00015000	__lc_time_c	scope=global	section=.rdata	size=704	kind=global-class	class=__crt_lc_time_data@@	count=-	width=-	own=0	layout=__crt_lc_time_data@@	type=__crt_lc_time_data
+gdata	00015680	__newctype	scope=global	section=.rdata	size=768	kind=global	class=-	count=384	width=2	own=0	layout=-	type=const unsigned short[384]
+gdata	00015980	__newclmap	scope=global	section=.rdata	size=384	kind=global	class=-	count=384	width=1	own=0	layout=-	type=const unsigned char[384]
+gdata	00015b00	__newcumap	scope=global	section=.rdata	size=384	kind=global	class=-	count=384	width=1	own=0	layout=-	type=const unsigned char[384]
+gdata	00015c90	LcidToLocaleNameTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LcidToLocaleName@?A0x881e4c05@@	count=228	width=-	own=0	layout=LcidToLocaleName@?A0x881e4c05@@	type=const `anonymous-namespace'::LcidToLocaleName[228]
+gdata	000176f0	LocaleNameToIndexTable	scope=local	section=.rdata	size=3648	kind=global-class-array	class=LocaleNameIndex@?A0x881e4c05@@	count=228	width=-	own=0	layout=LocaleNameIndex@?A0x881e4c05@@	type=const `anonymous-namespace'::LocaleNameIndex[228]
+gdata	00019000	__mask_001	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	000190c0	__mask_100	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	000190d0	__real_1_over_512	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	00019160	__real_near_one_lt	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	00019170	__real_near_one_gt	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	00019180	__real_min_norm	scope=local	section=.rdata	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	0001aa88	type_info::`vftable'	scope=global	section=.rdata	size=16	kind=vtable	class=-	count=2	width=8	own=0	layout=-	type=void ()* const[2]
+gdata	0001aa90	_load_config_used	scope=global	section=.rdata	size=320	kind=structure	class=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	count=-	width=-	own=0	layout=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	type=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64
+gdata	0001ae00	_tls_used	scope=global	section=.rdata	size=40	kind=structure	class=_IMAGE_TLS_DIRECTORY64@@	count=-	width=-	own=0	layout=_IMAGE_TLS_DIRECTORY64@@	type=_IMAGE_TLS_DIRECTORY64
+gdata	0001af94	__volatile_metadata	scope=global	section=.rdata	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	0001b680	__rtc_iaa	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	layout=-	type=void ()* const[1]
+gdata	0001b688	__rtc_izz	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	layout=-	type=void ()* const[1]
+gdata	0001b690	__rtc_taa	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	layout=-	type=void ()* const[1]
+gdata	0001b698	__rtc_tzz	scope=global	section=.rdata	size=8	kind=pointer-table	class=-	count=1	width=8	own=0	layout=-	type=void ()* const[1]
+gdata	0001b6a0	_tls_start	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=char
+gdata	0001b6a4	gw::t_dynamic	scope=tls	section=.rdata	size=4	kind=global	class=-	count=-	width=4	own=1	layout=-	type=int
+gdata	0001b6a8	__tls_guard	scope=tls	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=bool
+gdata	0001b6a9	_tls_end	scope=global	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=char
+gdata	0001b868	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001b870	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001ba40	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001bf70	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001bfb8	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001c1e0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001c2a0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001c490	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001ca30	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001caa0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001cab8	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001cac0	$xdatasym	scope=local	section=.rdata	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=unsigned char
+gdata	0001e000	gw::g_seed	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	layout=-	type=volatile int
+gdata	0001e004	gw::g_counter_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	layout=-	type=int
+gdata	0001e008	gw::g_counter_short	scope=global	section=.data	size=2	kind=global	class=-	count=-	width=2	own=1	layout=-	type=short
+gdata	0001e00a	gw::g_counter_char	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=1	layout=-	type=char
+gdata	0001e00c	gw::g_exported_int	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	layout=-	type=int
+gdata	0001e010	gw::g_exported_doubles	scope=global	section=.data	size=24	kind=global	class=-	count=3	width=8	own=1	layout=-	type=double[3]
+gdata	0001e028	gw::g_fn_table_rw	scope=global	section=.data	size=16	kind=pointer-table	class=-	count=2	width=8	own=1	layout=-	type=int (int)*[2]
+gdata	0001e038	gw::g_pointer_to_counter	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=1	layout=-	type=int*
+gdata	0001e040	gw::g_constinit_poly	scope=global	section=.data	size=16	kind=global-class	class=Literal@gw@@	count=-	width=-	own=1	layout=Literal@gw@@	type=gw::Literal
+gdata	0001e050	gw::g_inline	scope=global	section=.data	size=16	kind=global-class	class=Base@gw@@	count=-	width=-	own=1	layout=Base@gw@@	type=gw::Base
+gdata	0001e060	gw::g_multi	scope=global	section=.data	size=40	kind=global-class	class=Multi@gw@@	count=-	width=-	own=1	layout=Multi@gw@@	type=gw::Multi
+gdata	0001e088	gw::g_vderived	scope=global	section=.data	size=40	kind=global-class	class=VDerived@gw@@	count=-	width=-	own=1	layout=VDerived@gw@@	type=gw::VDerived
+gdata	0001e0b0	__scrt_native_dllmain_reason	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned int
+gdata	0001e0b8	__isa_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001e0bc	__isa_enabled	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001e0c0	__memset_fast_string_threshold	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=__int64
+gdata	0001e0c8	__memset_nt_threshold	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=__int64
+gdata	0001e0d0	__isa_inverted	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	0001e0d8	__scrt_default_matherr	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=const int
+gdata	0001e100	__security_cookie	scope=global	section=.data	size=64	kind=global-class	class=<unnamed-tag>@@	count=-	width=-	own=0	layout=<unnamed-tag>@@	type=<unnamed-tag>
+gdata	0001e140	__security_cookie_complement	scope=global	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	0001e150	__vcrt_flsindex	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned long
+gdata	0001e160	__abort_behavior	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned int
+gdata	0001e170	__acrt_flsindex	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned long
+gdata	0001e180	errno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001e184	doserrno_no_memory	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned long
+gdata	0001e190	__acrt_initial_multibyte_data	scope=global	section=.data	size=552	kind=global-class	class=__crt_multibyte_data@@	count=-	width=-	own=0	layout=__crt_multibyte_data@@	type=__crt_multibyte_data
+gdata	0001e3c0	_mbctypes	scope=local	section=.data	size=257	kind=global	class=-	count=257	width=1	own=0	layout=-	type=unsigned char[1][257]
+gdata	0001e4d0	_mbcasemaps	scope=local	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	layout=-	type=unsigned char[1][256]
+gdata	0001e5d0	__rgctypeflag	scope=local	section=.data	size=4	kind=global	class=-	count=4	width=1	own=0	layout=-	type=char[4]
+gdata	0001e5e0	__rgcode_page_info	scope=local	section=.data	size=240	kind=global-class-array	class=code_page_info@@	count=5	width=-	own=0	layout=code_page_info@@	type=code_page_info[5]
+gdata	0001e6d0	__acrt_initial_locale_data	scope=global	section=.data	size=344	kind=global-class	class=__crt_locale_data@@	count=-	width=-	own=0	layout=__crt_locale_data@@	type=__crt_locale_data
+gdata	0001e828	__acrt_initial_locale_pointers	scope=global	section=.data	size=16	kind=global-class	class=__crt_locale_pointers@@	count=-	width=-	own=0	layout=__crt_locale_pointers@@	type=__crt_locale_pointers
+gdata	0001e838	__acrt_wide_c_locale_string	scope=global	section=.data	size=4	kind=global	class=-	count=2	width=2	own=0	layout=-	type=wchar_t[2]
+gdata	0001e840	_iob	scope=global	section=.data	size=264	kind=global-class-array	class=__crt_stdio_stream_data@@	count=3	width=-	own=0	layout=__crt_stdio_stream_data@@	type=__crt_stdio_stream_data[3]
+gdata	0001e950	__acrt_lconv_c	scope=global	section=.data	size=152	kind=global-class	class=lconv@@	count=-	width=-	own=0	layout=lconv@@	type=lconv
+gdata	0001e9e8	__acrt_lconv_static_decimal	scope=global	section=.data	size=2	kind=global	class=-	count=2	width=1	own=0	layout=-	type=char[2]
+gdata	0001e9ec	__acrt_lconv_static_W_decimal	scope=global	section=.data	size=4	kind=global	class=-	count=2	width=2	own=0	layout=-	type=wchar_t[2]
+gdata	0001e9f0	__globallocalestatus	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001ea00	_lookuptrailbytes	scope=global	section=.data	size=256	kind=global	class=-	count=256	width=1	own=0	layout=-	type=char[256]
+gdata	0001eb00	__dcrt_lowio_console_output_handle	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	0001eb10	_fltused	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001eb90	gw::g_bss_block	scope=global	section=.data	size=256	kind=global	class=-	count=64	width=4	own=1	layout=-	type=int[64]
+gdata	0001ec90	gw::g_registered	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=1	layout=-	type=int
+gdata	0001ec98	gw::g_out_of_line	scope=global	section=.data	size=24	kind=global-class	class=OutOfLine@gw@@	count=-	width=-	own=1	layout=OutOfLine@gw@@	type=gw::OutOfLine
+gdata	0001ecb0	gw::g_base_array	scope=global	section=.data	size=48	kind=global-class-array	class=Base@gw@@	count=3	width=-	own=1	layout=Base@gw@@	type=gw::Base[3]
+gdata	0001ece0	gw::g_plain	scope=global	section=.data	size=8	kind=global-class	class=Plain@gw@@	count=-	width=-	own=1	layout=Plain@gw@@	type=gw::Plain
+gdata	0001ece8	g_sink	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=1	layout=-	type=const volatile void*
+gdata	0001ecf0	__scrt_current_native_startup_state	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=__scrt_native_startup_state
+gdata	0001ecf8	__scrt_native_startup_lock	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	0001ed00	is_initialized_as_dll	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=bool
+gdata	0001ed01	module_local_atexit_table_initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=bool
+gdata	0001ed08	module_local_atexit_table	scope=local	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	layout=_onexit_table_t@@	type=_onexit_table_t
+gdata	0001ed20	module_local_at_quick_exit_table	scope=local	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	layout=_onexit_table_t@@	type=_onexit_table_t
+gdata	0001ed38	_tls_index	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned long
+gdata	0001ed3c	__favor	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001ed40	__avx10_version	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned int
+gdata	0001ed44	__scrt_debugger_hook_flag	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001ed50	__type_info_root_node	scope=global	section=.data	size=16	kind=global-class	class=__type_info_node@@	count=-	width=-	own=0	layout=__type_info_node@@	type=__type_info_node
+gdata	0001ed60	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	0001ed68	_OptionsStorage	scope=local	section=.data	size=8	kind=global	class=-	count=-	width=8	own=0	layout=-	type=unsigned __int64
+gdata	0001ed70	__WinRTOutOfMemoryExceptionCallback	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void* ()*
+gdata	0001ed80	__vcrt_startup_thread_ptd	scope=local	section=.data	size=128	kind=global-class	class=__vcrt_ptd@@	count=-	width=-	own=0	layout=__vcrt_ptd@@	type=__vcrt_ptd
+gdata	0001ee00	__vcrt_lock_table	scope=local	section=.data	size=40	kind=global-class-array	class=_RTL_CRITICAL_SECTION@@	count=1	width=-	own=0	layout=_RTL_CRITICAL_SECTION@@	type=_RTL_CRITICAL_SECTION[1]
+gdata	0001ee28	__vcrt_locks_initialized	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned int
+gdata	0001ee30	__pPurecall	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void ()*
+gdata	0001ee38	c_termination_complete	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=long
+gdata	0001ee40	thread_local_exit_callback_func	scope=local	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void (void*,unsigned long,void*)*
+gdata	0001ee48	c_exit_complete	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=bool
+gdata	0001ee50	program_name	scope=local	section=.data	size=261	kind=global	class=-	count=261	width=1	own=0	layout=-	type=char[261]
+gdata	0001ef58	_environ_table	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAPEAD@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@PEAPEAD@__crt_state_management@@	type=__crt_state_management::dual_state_global<char * *>
+gdata	0001ef60	_wenviron_table	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAPEA_W@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@PEAPEA_W@__crt_state_management@@	type=__crt_state_management::dual_state_global<wchar_t * *>
+gdata	0001ef68	__dcrt_initial_wide_environment	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=wchar_t**
+gdata	0001ef70	__dcrt_initial_narrow_environment	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=char**
+gdata	0001ef78	__acrt_atexit_table	scope=global	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	layout=_onexit_table_t@@	type=_onexit_table_t
+gdata	0001ef90	__acrt_at_quick_exit_table	scope=global	section=.data	size=24	kind=global-class	class=_onexit_table_t@@	count=-	width=-	own=0	layout=_onexit_table_t@@	type=_onexit_table_t
+gdata	0001efa8	__acrt_app_type	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=_crt_app_type
+gdata	0001efb0	user_matherr	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AHPEAU_exception@@@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AHPEAU_exception@@@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<int (__cdecl*)(_exception *)>
+gdata	0001efb8	__argc	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001efc0	__argv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=char**
+gdata	0001efc8	__wargv	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=wchar_t**
+gdata	0001efd0	_acmdln	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=char*
+gdata	0001efd8	_wcmdln	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=wchar_t*
+gdata	0001efe0	_pgmptr	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=char*
+gdata	0001efe8	__acrt_locale_changed_data	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=long
+gdata	0001efec	__acrt_global_new_mode	scope=local	section=.data	size=4	kind=global-class	class=?$dual_state_global@J@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@J@__crt_state_management@@	type=__crt_state_management::dual_state_global<long>
+gdata	0001eff0	_commode	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001eff4	__acrt_use_tls2_apis	scope=global	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=bool
+gdata	0001f000	__acrt_lock_table	scope=local	section=.data	size=600	kind=global-class-array	class=_RTL_CRITICAL_SECTION@@	count=15	width=-	own=0	layout=_RTL_CRITICAL_SECTION@@	type=_RTL_CRITICAL_SECTION[15]
+gdata	0001f258	__acrt_locks_initialized	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=unsigned int
+gdata	0001f260	__acrt_invalid_parameter_handler	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXPEB_W00I_K@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AXPEB_W00I_K@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<void (__cdecl*)(wchar_t const *,wchar_t const *,wchar_t const *,unsigned int,unsigned __int64)>
+gdata	0001f268	_mbctype	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAE@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@PEAE@__crt_state_management@@	type=__crt_state_management::dual_state_global<unsigned char *>
+gdata	0001f270	_mbcasemap	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAE@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@PEAE@__crt_state_management@@	type=__crt_state_management::dual_state_global<unsigned char *>
+gdata	0001f278	__acrt_current_multibyte_data	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAU__crt_multibyte_data@@@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@PEAU__crt_multibyte_data@@@__crt_state_management@@	type=__crt_state_management::dual_state_global<__crt_multibyte_data *>
+gdata	0001f280	fSystemSet	scope=local	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001f284	initialized	scope=local	section=.data	size=1	kind=global	class=-	count=-	width=1	own=0	layout=-	type=bool
+gdata	0001f290	module_handles	scope=local	section=.data	size=184	kind=pointer-table	class=-	count=23	width=8	own=0	layout=-	type=HINSTANCE__*[23]
+gdata	0001f348	__acrt_heap	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	0001f350	__pioinfo	scope=global	section=.data	size=1024	kind=pointer-table	class=-	count=128	width=8	own=0	layout=-	type=__crt_lowio_handle_data*[128]
+gdata	0001f750	_nhandle	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001f758	__acrt_new_handler	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AH_K@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AH_K@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<int (__cdecl*)(unsigned __int64)>
+gdata	0001f760	ctrlc_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AXH@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	0001f768	ctrlbreak_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AXH@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	0001f770	abort_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AXH@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	0001f778	term_action	scope=local	section=.data	size=8	kind=global-class	class=?$dual_state_global@P6AXH@Z@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@P6AXH@Z@__crt_state_management@@	type=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+gdata	0001f780	__acrt_current_locale_data	scope=global	section=.data	size=8	kind=global-class	class=?$dual_state_global@PEAU__crt_locale_data@@@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@PEAU__crt_locale_data@@@__crt_state_management@@	type=__crt_state_management::dual_state_global<__crt_locale_data *>
+gdata	0001f788	_nstream	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001f790	__piob	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=__crt_stdio_stream_data**
+gdata	0001f798	__acrt_stdout_buffer	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	0001f7a0	__acrt_stderr_buffer	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void*
+gdata	0001f7a8	_fmode	scope=global	section=.data	size=4	kind=global-class	class=?$dual_state_global@H@__crt_state_management@@	count=-	width=-	own=0	layout=?$dual_state_global@H@__crt_state_management@@	type=__crt_state_management::dual_state_global<int>
+gdata	0001f7ac	__acrt_lconv_static_null	scope=global	section=.data	size=1	kind=global	class=-	count=1	width=1	own=0	layout=-	type=char[1]
+gdata	0001f7b0	__acrt_lconv_static_W_null	scope=global	section=.data	size=2	kind=global	class=-	count=1	width=2	own=0	layout=-	type=wchar_t[1]
+gdata	0001f7b8	internal_state	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	layout=_Mbstatet@@	type=_Mbstatet
+gdata	0001f7c0	internal_pst	scope=local	section=.data	size=8	kind=global-class	class=_Mbstatet@@	count=-	width=-	own=0	layout=_Mbstatet@@	type=_Mbstatet
+gdata	0001f7c8	__use_fma3_lib	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001f7cc	__fma3_is_available	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=int
+gdata	0001f7d0	__dyn_tls_dtor_callback	scope=global	section=.data	size=8	kind=pointer	class=-	count=-	width=8	own=0	layout=-	type=void (void*,unsigned long,void*)* const
+gdata	0001f7d8	__scrt_ucrt_dll_is_in_use	scope=global	section=.data	size=4	kind=global	class=-	count=-	width=4	own=0	layout=-	type=const int
+gdata	00022000	function_pointers	scope=local	section=.fptable	size=256	kind=pointer-table	class=-	count=32	width=8	own=0	layout=-	type=void*[32]
 imp	00013000	__imp_SetUnhandledExceptionFilter
 imp	00013008	__imp_GetStartupInfoW
 imp	00013010	__imp_GetModuleHandleW
@@ -377,6 +377,290 @@ init	000010f0	0001ece0	global=gw::g_plain	name=gw::`dynamic initializer for 'g_p
 init	00001120	0001ec90	global=gw::g_registered	name=gw::`dynamic initializer for 'g_registered''
 init	00001150	0001e088	global=gw::g_vderived	name=gw::`dynamic initializer for 'g_vderived''
 init	000011b0	0001b6a4	global=gw::t_dynamic	name=gw::`dynamic initializer for 't_dynamic''
+layout	<unnamed-tag>@@	size=64	vbases=0	name=<unnamed-tag>
+layout	<unnamed-type-HeaderX64>@_SLIST_HEADER@@	size=16	vbases=0	name=_SLIST_HEADER::<unnamed-type-HeaderX64>
+layout	?$dual_state_global@H@__crt_state_management@@	size=4	vbases=0	name=__crt_state_management::dual_state_global<int>
+layout	?$dual_state_global@J@__crt_state_management@@	size=4	vbases=0	name=__crt_state_management::dual_state_global<long>
+layout	?$dual_state_global@P6AHPEAU_exception@@@Z@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<int (__cdecl*)(_exception *)>
+layout	?$dual_state_global@P6AH_K@Z@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<int (__cdecl*)(unsigned __int64)>
+layout	?$dual_state_global@P6AXH@Z@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<void (__cdecl*)(int)>
+layout	?$dual_state_global@P6AXPEB_W00I_K@Z@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<void (__cdecl*)(wchar_t const *,wchar_t const *,wchar_t const *,unsigned int,unsigned __int64)>
+layout	?$dual_state_global@PEAE@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<unsigned char *>
+layout	?$dual_state_global@PEAPEAD@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<char * *>
+layout	?$dual_state_global@PEAPEA_W@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<wchar_t * *>
+layout	?$dual_state_global@PEAU__crt_locale_data@@@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<__crt_locale_data *>
+layout	?$dual_state_global@PEAU__crt_multibyte_data@@@__crt_state_management@@	size=8	vbases=0	name=__crt_state_management::dual_state_global<__crt_multibyte_data *>
+layout	Base@gw@@	size=16	vbases=0	name=gw::Base
+layout	LcidToLocaleName@?A0x881e4c05@@	size=16	vbases=0	name=`anonymous-namespace'::LcidToLocaleName
+layout	Left@gw@@	size=16	vbases=0	name=gw::Left
+layout	Literal@gw@@	size=16	vbases=0	name=gw::Literal
+layout	LocaleNameIndex@?A0x881e4c05@@	size=16	vbases=0	name=`anonymous-namespace'::LocaleNameIndex
+layout	Multi@gw@@	size=40	vbases=0	name=gw::Multi
+layout	OutOfLine@gw@@	size=24	vbases=0	name=gw::OutOfLine
+layout	Plain@gw@@	size=8	vbases=0	name=gw::Plain
+layout	Right@gw@@	size=16	vbases=0	name=gw::Right
+layout	StringLiteral@@	size=16	vbases=0	name=StringLiteral
+layout	VDerived@gw@@	size=40	vbases=1	name=gw::VDerived
+layout	_EXCEPTION_RECORD@@	size=152	vbases=0	name=_EXCEPTION_RECORD
+layout	_IMAGE_LOAD_CONFIG_CODE_INTEGRITY@@	size=12	vbases=0	name=_IMAGE_LOAD_CONFIG_CODE_INTEGRITY
+layout	_IMAGE_TLS_DIRECTORY64@@	size=40	vbases=0	name=_IMAGE_TLS_DIRECTORY64
+layout	_Mbstatet@@	size=8	vbases=0	name=_Mbstatet
+layout	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	size=320	vbases=0	name=_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64
+layout	_RTL_CRITICAL_SECTION@@	size=40	vbases=0	name=_RTL_CRITICAL_SECTION
+layout	_SLIST_HEADER@@	size=16	vbases=0	name=_SLIST_HEADER
+layout	__acrt_initializer@@	size=16	vbases=0	name=__acrt_initializer
+layout	__crt_lc_time_data@@	size=704	vbases=0	name=__crt_lc_time_data
+layout	__crt_locale_data@@	size=344	vbases=0	name=__crt_locale_data
+layout	__crt_locale_data_public@@	size=16	vbases=0	name=__crt_locale_data_public
+layout	__crt_locale_pointers@@	size=16	vbases=0	name=__crt_locale_pointers
+layout	__crt_locale_refcount@@	size=32	vbases=0	name=__crt_locale_refcount
+layout	__crt_multibyte_data@@	size=552	vbases=0	name=__crt_multibyte_data
+layout	__crt_signal_action_t@@	size=16	vbases=0	name=__crt_signal_action_t
+layout	__crt_stdio_stream_data@@	size=88	vbases=0	name=__crt_stdio_stream_data
+layout	__type_info_node@@	size=16	vbases=0	name=__type_info_node
+layout	__vcrt_ptd@@	size=128	vbases=0	name=__vcrt_ptd
+layout	_iobuf@@	size=8	vbases=0	name=_iobuf
+layout	_onexit_table_t@@	size=24	vbases=0	name=_onexit_table_t
+layout	code_page_info@@	size=48	vbases=0	name=code_page_info
+layout	errentry@?A0x31fdb9ec@@	size=8	vbases=0	name=`anonymous-namespace'::errentry
+layout	lconv@@	size=152	vbases=0	name=lconv
+member	<unnamed-tag>@@	0	role=field	size=8	ptr=0	class=-	count=-	name=value
+member	<unnamed-type-HeaderX64>@_SLIST_HEADER@@	0	role=field	size=8	ptr=0	class=-	count=-	name=Depth
+member	<unnamed-type-HeaderX64>@_SLIST_HEADER@@	0	role=field	size=8	ptr=0	class=-	count=-	name=Sequence
+member	<unnamed-type-HeaderX64>@_SLIST_HEADER@@	8	role=field	size=8	ptr=0	class=-	count=-	name=NextEntry
+member	<unnamed-type-HeaderX64>@_SLIST_HEADER@@	8	role=field	size=8	ptr=0	class=-	count=-	name=Reserved
+member	?$dual_state_global@H@__crt_state_management@@	0	role=field	size=4	ptr=0	class=-	count=1	name=_value
+member	?$dual_state_global@J@__crt_state_management@@	0	role=field	size=4	ptr=0	class=-	count=1	name=_value
+member	?$dual_state_global@P6AHPEAU_exception@@@Z@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@P6AH_K@Z@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@P6AXH@Z@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@P6AXPEB_W00I_K@Z@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@PEAE@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@PEAPEAD@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@PEAPEA_W@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@PEAU__crt_locale_data@@@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	?$dual_state_global@PEAU__crt_multibyte_data@@@__crt_state_management@@	0	role=field	size=8	ptr=1	class=-	count=1	name=_value
+member	Base@gw@@	0	role=vfptr	size=8	ptr=1	class=-	count=-	name=-
+member	Base@gw@@	8	role=field	size=4	ptr=0	class=-	count=-	name=b
+member	LcidToLocaleName@?A0x881e4c05@@	0	role=field	size=4	ptr=0	class=-	count=-	name=lcid
+member	LcidToLocaleName@?A0x881e4c05@@	8	role=field	size=8	ptr=1	class=-	count=-	name=localeName
+member	Left@gw@@	0	role=vfptr	size=8	ptr=1	class=-	count=-	name=-
+member	Left@gw@@	8	role=field	size=4	ptr=0	class=-	count=-	name=lv
+member	Literal@gw@@	0	role=vfptr	size=8	ptr=1	class=-	count=-	name=-
+member	Literal@gw@@	8	role=field	size=4	ptr=0	class=-	count=-	name=x
+member	LocaleNameIndex@?A0x881e4c05@@	0	role=field	size=8	ptr=1	class=-	count=-	name=name
+member	LocaleNameIndex@?A0x881e4c05@@	8	role=field	size=4	ptr=0	class=-	count=-	name=index
+member	Multi@gw@@	0	role=base	size=16	ptr=0	class=Left@gw@@	count=-	name=-
+member	Multi@gw@@	16	role=base	size=16	ptr=0	class=Right@gw@@	count=-	name=-
+member	Multi@gw@@	32	role=field	size=4	ptr=0	class=-	count=-	name=m
+member	OutOfLine@gw@@	0	role=base	size=16	ptr=0	class=Base@gw@@	count=-	name=-
+member	OutOfLine@gw@@	16	role=field	size=4	ptr=0	class=-	count=-	name=o
+member	Plain@gw@@	0	role=field	size=4	ptr=0	class=-	count=-	name=a
+member	Plain@gw@@	4	role=field	size=4	ptr=0	class=-	count=-	name=c
+member	Right@gw@@	0	role=vfptr	size=8	ptr=1	class=-	count=-	name=-
+member	Right@gw@@	8	role=field	size=4	ptr=0	class=-	count=-	name=rv
+member	StringLiteral@@	0	role=field	size=8	ptr=1	class=-	count=-	name=str
+member	StringLiteral@@	8	role=field	size=4	ptr=0	class=-	count=-	name=len
+member	VDerived@gw@@	0	role=vbptr	size=8	ptr=1	class=-	count=-	name=-
+member	VDerived@gw@@	8	role=field	size=4	ptr=0	class=-	count=-	name=vd
+member	_EXCEPTION_RECORD@@	0	role=field	size=4	ptr=0	class=-	count=-	name=ExceptionCode
+member	_EXCEPTION_RECORD@@	16	role=field	size=8	ptr=1	class=-	count=-	name=ExceptionAddress
+member	_EXCEPTION_RECORD@@	24	role=field	size=4	ptr=0	class=-	count=-	name=NumberParameters
+member	_EXCEPTION_RECORD@@	32	role=field	size=8	ptr=0	class=-	count=15	name=ExceptionInformation
+member	_EXCEPTION_RECORD@@	4	role=field	size=4	ptr=0	class=-	count=-	name=ExceptionFlags
+member	_EXCEPTION_RECORD@@	8	role=field	size=8	ptr=1	class=-	count=-	name=ExceptionRecord
+member	_IMAGE_LOAD_CONFIG_CODE_INTEGRITY@@	0	role=field	size=2	ptr=0	class=-	count=-	name=Flags
+member	_IMAGE_LOAD_CONFIG_CODE_INTEGRITY@@	2	role=field	size=2	ptr=0	class=-	count=-	name=Catalog
+member	_IMAGE_LOAD_CONFIG_CODE_INTEGRITY@@	4	role=field	size=4	ptr=0	class=-	count=-	name=CatalogOffset
+member	_IMAGE_LOAD_CONFIG_CODE_INTEGRITY@@	8	role=field	size=4	ptr=0	class=-	count=-	name=Reserved
+member	_IMAGE_TLS_DIRECTORY64@@	0	role=field	size=8	ptr=0	class=-	count=-	name=StartAddressOfRawData
+member	_IMAGE_TLS_DIRECTORY64@@	16	role=field	size=8	ptr=0	class=-	count=-	name=AddressOfIndex
+member	_IMAGE_TLS_DIRECTORY64@@	24	role=field	size=8	ptr=0	class=-	count=-	name=AddressOfCallBacks
+member	_IMAGE_TLS_DIRECTORY64@@	32	role=field	size=4	ptr=0	class=-	count=-	name=SizeOfZeroFill
+member	_IMAGE_TLS_DIRECTORY64@@	36	role=field	size=4	ptr=0	class=-	count=-	name=Alignment
+member	_IMAGE_TLS_DIRECTORY64@@	36	role=field	size=4	ptr=0	class=-	count=-	name=Characteristics
+member	_IMAGE_TLS_DIRECTORY64@@	36	role=field	size=4	ptr=0	class=-	count=-	name=Reserved0
+member	_IMAGE_TLS_DIRECTORY64@@	36	role=field	size=4	ptr=0	class=-	count=-	name=Reserved1
+member	_IMAGE_TLS_DIRECTORY64@@	8	role=field	size=8	ptr=0	class=-	count=-	name=EndAddressOfRawData
+member	_Mbstatet@@	0	role=field	size=4	ptr=0	class=-	count=-	name=_Wchar
+member	_Mbstatet@@	4	role=field	size=2	ptr=0	class=-	count=-	name=_Byte
+member	_Mbstatet@@	6	role=field	size=2	ptr=0	class=-	count=-	name=_State
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	0	role=field	size=4	ptr=0	class=-	count=-	name=Size
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	10	role=field	size=2	ptr=0	class=-	count=-	name=MinorVersion
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	104	role=field	size=8	ptr=0	class=-	count=-	name=SEHandlerCount
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	112	role=field	size=8	ptr=0	class=-	count=-	name=GuardCFCheckFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	12	role=field	size=4	ptr=0	class=-	count=-	name=GlobalFlagsClear
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	120	role=field	size=8	ptr=0	class=-	count=-	name=GuardCFDispatchFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	128	role=field	size=8	ptr=0	class=-	count=-	name=GuardCFFunctionTable
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	136	role=field	size=8	ptr=0	class=-	count=-	name=GuardCFFunctionCount
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	144	role=field	size=4	ptr=0	class=-	count=-	name=GuardFlags
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	148	role=field	size=12	ptr=0	class=_IMAGE_LOAD_CONFIG_CODE_INTEGRITY@@	count=-	name=CodeIntegrity
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	16	role=field	size=4	ptr=0	class=-	count=-	name=GlobalFlagsSet
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	160	role=field	size=8	ptr=0	class=-	count=-	name=GuardAddressTakenIatEntryTable
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	168	role=field	size=8	ptr=0	class=-	count=-	name=GuardAddressTakenIatEntryCount
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	176	role=field	size=8	ptr=0	class=-	count=-	name=GuardLongJumpTargetTable
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	184	role=field	size=8	ptr=0	class=-	count=-	name=GuardLongJumpTargetCount
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	192	role=field	size=8	ptr=0	class=-	count=-	name=DynamicValueRelocTable
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	20	role=field	size=4	ptr=0	class=-	count=-	name=CriticalSectionDefaultTimeout
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	200	role=field	size=8	ptr=0	class=-	count=-	name=CHPEMetadataPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	208	role=field	size=8	ptr=0	class=-	count=-	name=GuardRFFailureRoutine
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	216	role=field	size=8	ptr=0	class=-	count=-	name=GuardRFFailureRoutineFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	224	role=field	size=4	ptr=0	class=-	count=-	name=DynamicValueRelocTableOffset
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	228	role=field	size=2	ptr=0	class=-	count=-	name=DynamicValueRelocTableSection
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	230	role=field	size=2	ptr=0	class=-	count=-	name=Reserved2
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	232	role=field	size=8	ptr=0	class=-	count=-	name=GuardRFVerifyStackPointerFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	24	role=field	size=8	ptr=0	class=-	count=-	name=DeCommitFreeBlockThreshold
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	240	role=field	size=4	ptr=0	class=-	count=-	name=HotPatchTableOffset
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	244	role=field	size=4	ptr=0	class=-	count=-	name=Reserved3
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	248	role=field	size=8	ptr=0	class=-	count=-	name=EnclaveConfigurationPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	256	role=field	size=8	ptr=0	class=-	count=-	name=VolatileMetadataPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	264	role=field	size=8	ptr=0	class=-	count=-	name=GuardEHContinuationTable
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	272	role=field	size=8	ptr=0	class=-	count=-	name=GuardEHContinuationCount
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	280	role=field	size=8	ptr=0	class=-	count=-	name=GuardXFGCheckFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	288	role=field	size=8	ptr=0	class=-	count=-	name=GuardXFGDispatchFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	296	role=field	size=8	ptr=0	class=-	count=-	name=GuardXFGTableDispatchFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	304	role=field	size=8	ptr=0	class=-	count=-	name=CastGuardOsDeterminedFailureMode
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	312	role=field	size=8	ptr=0	class=-	count=-	name=GuardMemcpyFunctionPointer
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	32	role=field	size=8	ptr=0	class=-	count=-	name=DeCommitTotalFreeThreshold
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	4	role=field	size=4	ptr=0	class=-	count=-	name=TimeDateStamp
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	40	role=field	size=8	ptr=0	class=-	count=-	name=LockPrefixTable
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	48	role=field	size=8	ptr=0	class=-	count=-	name=MaximumAllocationSize
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	56	role=field	size=8	ptr=0	class=-	count=-	name=VirtualMemoryThreshold
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	64	role=field	size=8	ptr=0	class=-	count=-	name=ProcessAffinityMask
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	72	role=field	size=4	ptr=0	class=-	count=-	name=ProcessHeapFlags
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	76	role=field	size=2	ptr=0	class=-	count=-	name=CSDVersion
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	78	role=field	size=2	ptr=0	class=-	count=-	name=DependentLoadFlags
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	8	role=field	size=2	ptr=0	class=-	count=-	name=MajorVersion
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	80	role=field	size=8	ptr=0	class=-	count=-	name=EditList
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	88	role=field	size=8	ptr=0	class=-	count=-	name=SecurityCookie
+member	_RS5_IMAGE_LOAD_CONFIG_DIRECTORY64@@	96	role=field	size=8	ptr=0	class=-	count=-	name=SEHandlerTable
+member	_RTL_CRITICAL_SECTION@@	0	role=field	size=8	ptr=1	class=-	count=-	name=DebugInfo
+member	_RTL_CRITICAL_SECTION@@	12	role=field	size=4	ptr=0	class=-	count=-	name=RecursionCount
+member	_RTL_CRITICAL_SECTION@@	16	role=field	size=8	ptr=1	class=-	count=-	name=OwningThread
+member	_RTL_CRITICAL_SECTION@@	24	role=field	size=8	ptr=1	class=-	count=-	name=LockSemaphore
+member	_RTL_CRITICAL_SECTION@@	32	role=field	size=8	ptr=0	class=-	count=-	name=SpinCount
+member	_RTL_CRITICAL_SECTION@@	8	role=field	size=4	ptr=0	class=-	count=-	name=LockCount
+member	_SLIST_HEADER@@	0	role=field	size=16	ptr=0	class=<unnamed-type-HeaderX64>@_SLIST_HEADER@@	count=-	name=HeaderX64
+member	_SLIST_HEADER@@	0	role=field	size=8	ptr=0	class=-	count=-	name=Alignment
+member	_SLIST_HEADER@@	8	role=field	size=8	ptr=0	class=-	count=-	name=Region
+member	__acrt_initializer@@	0	role=field	size=8	ptr=1	class=-	count=-	name=_initialize
+member	__acrt_initializer@@	8	role=field	size=8	ptr=1	class=-	count=-	name=_uninitialize
+member	__crt_lc_time_data@@	0	role=field	size=8	ptr=1	class=-	count=7	name=wday_abbr
+member	__crt_lc_time_data@@	112	role=field	size=8	ptr=1	class=-	count=12	name=month_abbr
+member	__crt_lc_time_data@@	208	role=field	size=8	ptr=1	class=-	count=12	name=month
+member	__crt_lc_time_data@@	304	role=field	size=8	ptr=1	class=-	count=2	name=ampm
+member	__crt_lc_time_data@@	320	role=field	size=8	ptr=1	class=-	count=-	name=ww_sdatefmt
+member	__crt_lc_time_data@@	328	role=field	size=8	ptr=1	class=-	count=-	name=ww_ldatefmt
+member	__crt_lc_time_data@@	336	role=field	size=8	ptr=1	class=-	count=-	name=ww_timefmt
+member	__crt_lc_time_data@@	344	role=field	size=4	ptr=0	class=-	count=-	name=ww_caltype
+member	__crt_lc_time_data@@	348	role=field	size=4	ptr=0	class=-	count=-	name=refcount
+member	__crt_lc_time_data@@	352	role=field	size=8	ptr=1	class=-	count=7	name=_W_wday_abbr
+member	__crt_lc_time_data@@	408	role=field	size=8	ptr=1	class=-	count=7	name=_W_wday
+member	__crt_lc_time_data@@	464	role=field	size=8	ptr=1	class=-	count=12	name=_W_month_abbr
+member	__crt_lc_time_data@@	56	role=field	size=8	ptr=1	class=-	count=7	name=wday
+member	__crt_lc_time_data@@	560	role=field	size=8	ptr=1	class=-	count=12	name=_W_month
+member	__crt_lc_time_data@@	656	role=field	size=8	ptr=1	class=-	count=2	name=_W_ampm
+member	__crt_lc_time_data@@	672	role=field	size=8	ptr=1	class=-	count=-	name=_W_ww_sdatefmt
+member	__crt_lc_time_data@@	680	role=field	size=8	ptr=1	class=-	count=-	name=_W_ww_ldatefmt
+member	__crt_lc_time_data@@	688	role=field	size=8	ptr=1	class=-	count=-	name=_W_ww_timefmt
+member	__crt_lc_time_data@@	696	role=field	size=8	ptr=1	class=-	count=-	name=_W_ww_locale_name
+member	__crt_locale_data@@	0	role=field	size=16	ptr=0	class=__crt_locale_data_public@@	count=-	name=_public
+member	__crt_locale_data@@	16	role=field	size=4	ptr=0	class=-	count=-	name=refcount
+member	__crt_locale_data@@	20	role=field	size=4	ptr=0	class=-	count=-	name=lc_collate_cp
+member	__crt_locale_data@@	224	role=field	size=8	ptr=1	class=-	count=-	name=lconv_intl_refcount
+member	__crt_locale_data@@	232	role=field	size=8	ptr=1	class=-	count=-	name=lconv_num_refcount
+member	__crt_locale_data@@	24	role=field	size=4	ptr=0	class=-	count=-	name=lc_time_cp
+member	__crt_locale_data@@	240	role=field	size=8	ptr=1	class=-	count=-	name=lconv_mon_refcount
+member	__crt_locale_data@@	248	role=field	size=8	ptr=1	class=-	count=-	name=lconv
+member	__crt_locale_data@@	256	role=field	size=8	ptr=1	class=-	count=-	name=ctype1_refcount
+member	__crt_locale_data@@	264	role=field	size=8	ptr=1	class=-	count=-	name=ctype1
+member	__crt_locale_data@@	272	role=field	size=8	ptr=1	class=-	count=-	name=pclmap
+member	__crt_locale_data@@	28	role=field	size=4	ptr=0	class=-	count=-	name=lc_clike
+member	__crt_locale_data@@	280	role=field	size=8	ptr=1	class=-	count=-	name=pcumap
+member	__crt_locale_data@@	288	role=field	size=8	ptr=1	class=-	count=-	name=lc_time_curr
+member	__crt_locale_data@@	296	role=field	size=8	ptr=1	class=-	count=6	name=locale_name
+member	__crt_locale_data@@	32	role=field	size=32	ptr=0	class=__crt_locale_refcount@@	count=6	name=lc_category
+member	__crt_locale_data_public@@	0	role=field	size=8	ptr=1	class=-	count=-	name=_locale_pctype
+member	__crt_locale_data_public@@	12	role=field	size=4	ptr=0	class=-	count=-	name=_locale_lc_codepage
+member	__crt_locale_data_public@@	8	role=field	size=4	ptr=0	class=-	count=-	name=_locale_mb_cur_max
+member	__crt_locale_pointers@@	0	role=field	size=8	ptr=1	class=-	count=-	name=locinfo
+member	__crt_locale_pointers@@	8	role=field	size=8	ptr=1	class=-	count=-	name=mbcinfo
+member	__crt_locale_refcount@@	0	role=field	size=8	ptr=1	class=-	count=-	name=locale
+member	__crt_locale_refcount@@	16	role=field	size=8	ptr=1	class=-	count=-	name=refcount
+member	__crt_locale_refcount@@	24	role=field	size=8	ptr=1	class=-	count=-	name=wrefcount
+member	__crt_locale_refcount@@	8	role=field	size=8	ptr=1	class=-	count=-	name=wlocale
+member	__crt_multibyte_data@@	0	role=field	size=4	ptr=0	class=-	count=-	name=refcount
+member	__crt_multibyte_data@@	12	role=field	size=2	ptr=0	class=-	count=6	name=mbulinfo
+member	__crt_multibyte_data@@	24	role=field	size=1	ptr=0	class=-	count=257	name=mbctype
+member	__crt_multibyte_data@@	281	role=field	size=1	ptr=0	class=-	count=256	name=mbcasemap
+member	__crt_multibyte_data@@	4	role=field	size=4	ptr=0	class=-	count=-	name=mbcodepage
+member	__crt_multibyte_data@@	544	role=field	size=8	ptr=1	class=-	count=-	name=mblocalename
+member	__crt_multibyte_data@@	8	role=field	size=4	ptr=0	class=-	count=-	name=ismbcodepage
+member	__crt_signal_action_t@@	0	role=field	size=4	ptr=0	class=-	count=-	name=_exception_number
+member	__crt_signal_action_t@@	4	role=field	size=4	ptr=0	class=-	count=-	name=_signal_number
+member	__crt_signal_action_t@@	8	role=field	size=8	ptr=1	class=-	count=-	name=_action
+member	__crt_stdio_stream_data@@	0	role=field	size=8	ptr=0	class=_iobuf@@	count=-	name=_public_file
+member	__crt_stdio_stream_data@@	0	role=field	size=8	ptr=1	class=-	count=-	name=_ptr
+member	__crt_stdio_stream_data@@	16	role=field	size=4	ptr=0	class=-	count=-	name=_cnt
+member	__crt_stdio_stream_data@@	20	role=field	size=4	ptr=0	class=-	count=-	name=_flags
+member	__crt_stdio_stream_data@@	24	role=field	size=4	ptr=0	class=-	count=-	name=_file
+member	__crt_stdio_stream_data@@	28	role=field	size=4	ptr=0	class=-	count=-	name=_charbuf
+member	__crt_stdio_stream_data@@	32	role=field	size=4	ptr=0	class=-	count=-	name=_bufsiz
+member	__crt_stdio_stream_data@@	40	role=field	size=8	ptr=1	class=-	count=-	name=_tmpfname
+member	__crt_stdio_stream_data@@	48	role=field	size=40	ptr=0	class=_RTL_CRITICAL_SECTION@@	count=-	name=_lock
+member	__crt_stdio_stream_data@@	8	role=field	size=8	ptr=1	class=-	count=-	name=_base
+member	__type_info_node@@	0	role=field	size=16	ptr=0	class=_SLIST_HEADER@@	count=-	name=_Header
+member	__vcrt_ptd@@	0	role=field	size=4	ptr=0	class=-	count=-	name=_NLG_dwCode
+member	__vcrt_ptd@@	104	role=field	size=8	ptr=0	class=-	count=-	name=_ThrowImageBase
+member	__vcrt_ptd@@	112	role=field	size=8	ptr=1	class=-	count=-	name=_pForeignException
+member	__vcrt_ptd@@	120	role=field	size=4	ptr=0	class=-	count=-	name=_CatchStateInParent
+member	__vcrt_ptd@@	16	role=field	size=8	ptr=1	class=-	count=-	name=_translator
+member	__vcrt_ptd@@	24	role=field	size=8	ptr=1	class=-	count=-	name=_purecall
+member	__vcrt_ptd@@	32	role=field	size=8	ptr=1	class=-	count=-	name=_curexception
+member	__vcrt_ptd@@	40	role=field	size=8	ptr=1	class=-	count=-	name=_curcontext
+member	__vcrt_ptd@@	48	role=field	size=4	ptr=0	class=-	count=-	name=_ProcessingThrow
+member	__vcrt_ptd@@	56	role=field	size=8	ptr=1	class=-	count=-	name=_curexcspec
+member	__vcrt_ptd@@	64	role=field	size=4	ptr=0	class=-	count=-	name=_cxxReThrow
+member	__vcrt_ptd@@	72	role=field	size=8	ptr=1	class=-	count=-	name=_pExitContext
+member	__vcrt_ptd@@	8	role=field	size=8	ptr=1	class=-	count=-	name=_unexpected
+member	__vcrt_ptd@@	80	role=field	size=8	ptr=1	class=-	count=-	name=_pUnwindContext
+member	__vcrt_ptd@@	88	role=field	size=8	ptr=1	class=-	count=-	name=_pFrameInfoChain
+member	__vcrt_ptd@@	96	role=field	size=8	ptr=0	class=-	count=-	name=_ImageBase
+member	_iobuf@@	0	role=field	size=8	ptr=1	class=-	count=-	name=_Placeholder
+member	_onexit_table_t@@	0	role=field	size=8	ptr=1	class=-	count=-	name=_first
+member	_onexit_table_t@@	16	role=field	size=8	ptr=1	class=-	count=-	name=_end
+member	_onexit_table_t@@	8	role=field	size=8	ptr=1	class=-	count=-	name=_last
+member	code_page_info@@	0	role=field	size=4	ptr=0	class=-	count=-	name=code_page
+member	code_page_info@@	16	role=field	size=1	ptr=0	class=-	count=32	name=rgrange
+member	code_page_info@@	4	role=field	size=2	ptr=0	class=-	count=6	name=mbulinfo
+member	errentry@?A0x31fdb9ec@@	0	role=field	size=4	ptr=0	class=-	count=-	name=oscode
+member	errentry@?A0x31fdb9ec@@	4	role=field	size=4	ptr=0	class=-	count=-	name=errnocode
+member	lconv@@	0	role=field	size=8	ptr=1	class=-	count=-	name=decimal_point
+member	lconv@@	104	role=field	size=8	ptr=1	class=-	count=-	name=_W_int_curr_symbol
+member	lconv@@	112	role=field	size=8	ptr=1	class=-	count=-	name=_W_currency_symbol
+member	lconv@@	120	role=field	size=8	ptr=1	class=-	count=-	name=_W_mon_decimal_point
+member	lconv@@	128	role=field	size=8	ptr=1	class=-	count=-	name=_W_mon_thousands_sep
+member	lconv@@	136	role=field	size=8	ptr=1	class=-	count=-	name=_W_positive_sign
+member	lconv@@	144	role=field	size=8	ptr=1	class=-	count=-	name=_W_negative_sign
+member	lconv@@	16	role=field	size=8	ptr=1	class=-	count=-	name=grouping
+member	lconv@@	24	role=field	size=8	ptr=1	class=-	count=-	name=int_curr_symbol
+member	lconv@@	32	role=field	size=8	ptr=1	class=-	count=-	name=currency_symbol
+member	lconv@@	40	role=field	size=8	ptr=1	class=-	count=-	name=mon_decimal_point
+member	lconv@@	48	role=field	size=8	ptr=1	class=-	count=-	name=mon_thousands_sep
+member	lconv@@	56	role=field	size=8	ptr=1	class=-	count=-	name=mon_grouping
+member	lconv@@	64	role=field	size=8	ptr=1	class=-	count=-	name=positive_sign
+member	lconv@@	72	role=field	size=8	ptr=1	class=-	count=-	name=negative_sign
+member	lconv@@	8	role=field	size=8	ptr=1	class=-	count=-	name=thousands_sep
+member	lconv@@	80	role=field	size=1	ptr=0	class=-	count=-	name=int_frac_digits
+member	lconv@@	81	role=field	size=1	ptr=0	class=-	count=-	name=frac_digits
+member	lconv@@	82	role=field	size=1	ptr=0	class=-	count=-	name=p_cs_precedes
+member	lconv@@	83	role=field	size=1	ptr=0	class=-	count=-	name=p_sep_by_space
+member	lconv@@	84	role=field	size=1	ptr=0	class=-	count=-	name=n_cs_precedes
+member	lconv@@	85	role=field	size=1	ptr=0	class=-	count=-	name=n_sep_by_space
+member	lconv@@	86	role=field	size=1	ptr=0	class=-	count=-	name=p_sign_posn
+member	lconv@@	87	role=field	size=1	ptr=0	class=-	count=-	name=n_sign_posn
+member	lconv@@	88	role=field	size=8	ptr=1	class=-	count=-	name=_W_decimal_point
+member	lconv@@	96	role=field	size=8	ptr=1	class=-	count=-	name=_W_thousands_sep
 npclass	FH4::HandlerMap4
 npclass	FH4::TryBlockMap4
 npclass	FH4::UWMap4

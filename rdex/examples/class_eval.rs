@@ -42,6 +42,9 @@ mod data_truth;
 #[path = "../tests/class_witness/eval.rs"]
 #[allow(dead_code)]
 mod eval;
+#[path = "../tests/class_witness/strip.rs"]
+#[allow(dead_code)]
+mod strip;
 #[path = "class_eval_parts/targets.rs"]
 mod targets;
 
@@ -152,6 +155,7 @@ fn main() -> ExitCode {
     }
     let mut report = String::new();
     let mut rows: Vec<Row> = Vec::new();
+    let mut variants: Vec<VariantRow> = Vec::new();
     let mut failed = false;
     if let Some(dir) = &witness {
         match witness_rows(dir, site_types.as_deref()) {
@@ -160,6 +164,46 @@ fn main() -> ExitCode {
                 eprintln!("witness: {e}");
                 failed = true;
             }
+        }
+        // Task K3h: the stripped witness, every variant of every globals
+        // build there is.
+        match variant_rows(dir) {
+            Ok(v) => variants = v,
+            Err(e) => {
+                eprintln!("stripped witness: {e}");
+                failed = true;
+            }
+        }
+        // Every removed source names itself, and the claims a variant makes
+        // wrong that its full build does not are held to their caps.
+        let mut totals: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for v in &variants {
+            for wrong in &v.new_wrong {
+                if std::env::var_os("CLASS_EVAL_DIFF").is_some() {
+                    eprintln!(
+                        "{}: a wrong claim the full build does not make: {} {} at {}",
+                        v.label, wrong.tier, wrong.kind, wrong.detail
+                    );
+                }
+                *totals
+                    .entry((
+                        v.variant.key().to_string(),
+                        wrong.kind.clone(),
+                        wrong.tier.clone(),
+                    ))
+                    .or_default() += 1;
+            }
+            for code in &v.missing_codes {
+                eprintln!(
+                    "class_eval: {}: the removed source's diagnostic {code} is not issued",
+                    v.label
+                );
+                failed = true;
+            }
+        }
+        for line in eval::variant_wrong_over_caps(&totals) {
+            eprintln!("class_eval: {line}");
+            failed = true;
         }
         if let Some(g) = &ghidra {
             match ghidra_rows(g, dir) {
@@ -192,6 +236,11 @@ fn main() -> ExitCode {
                 } else {
                     text.push_str(&eval::render(&row.label, &pinned));
                 }
+                // Task K3h: the stripped variants of a pinned build, which
+                // the replay derives from it at test time: floors only.
+                for v in variants.iter().filter(|v| v.config == row.label) {
+                    text.push_str(&eval::floor_lines(&v.label, &v.scores));
+                }
             }
             if let Err(e) = std::fs::write(path, text) {
                 eprintln!("{}: {e}", path.display());
@@ -212,6 +261,9 @@ fn main() -> ExitCode {
     }
     if !rows.is_empty() {
         report.push_str(&tables(&rows));
+    }
+    if !variants.is_empty() {
+        report.push_str(&variant_tables(&rows, &variants));
     }
     // Task K3e-R1: the claims no truth record covers are held to their caps.
     let over = eval::unjudged_over_caps(&unjudged_totals(&rows));
@@ -467,6 +519,227 @@ fn witness_rows(dir: &Path, vectre: Option<&Path>) -> Result<Vec<Row>, String> {
         return Err(format!("{}: no binary line", dir.display()));
     }
     Ok(rows)
+}
+
+// ── Task K3h: the stripped witness ─────────────────────────────────────────
+
+/// One stripped variant of one `globals` build, measured against the
+/// build's own truth.
+struct VariantRow {
+    /// `<config>~<variant>`.
+    label: String,
+    /// The build it was derived from.
+    config: String,
+    variant: strip::Variant,
+    /// The data metric only.
+    scores: Scores,
+    /// The codes of the map's diagnostics.
+    codes: BTreeSet<String>,
+    /// The removed sources' codes the map did not issue.
+    missing_codes: Vec<&'static str>,
+    /// What the transformation took out: debug entries, relocation bytes,
+    /// descriptors renamed.
+    removed: (usize, usize, usize),
+    /// The claims wrong on the variant and not on the full build, at the
+    /// proven and inferred tiers.
+    new_wrong: Vec<eval::NewWrong>,
+}
+
+/// Every variant ([`strip::VARIANTS`]) of every `globals` build of the
+/// witness whose binary is here (the pinned one always; the rest where
+/// `cargo xtask class-witness` built them), each scored on the data metric
+/// against the build's truth.
+fn variant_rows(dir: &Path) -> Result<Vec<VariantRow>, String> {
+    let manifest = std::fs::read_to_string(dir.join("manifest.tsv"))
+        .map_err(|e| format!("{}: {e}", dir.join("manifest.tsv").display()))?;
+    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("target")
+        .join("class-witness");
+    let mut out = Vec::new();
+    for line in manifest.lines().filter(|l| l.starts_with("binary\t")) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let config = fields
+            .get(1)
+            .ok_or("manifest: a binary line without a name")?;
+        if !line.contains("\tprogram=globals\t") {
+            continue;
+        }
+        let pinned = line.contains("\tpinned=1\t");
+        let bin = if pinned {
+            dir.join("bin").join(format!("{config}.bin"))
+        } else {
+            built.join(config).join("globals.exe")
+        };
+        let Ok(bytes) = std::fs::read(&bin) else {
+            if pinned {
+                return Err(format!("{}: not readable", bin.display()));
+            }
+            continue;
+        };
+        let original = PeImage::load(&bytes).map_err(|e| format!("{}: {e}", bin.display()))?;
+        let truth_path = dir.join("truth").join(format!("{config}.tsv"));
+        let truth = std::fs::read_to_string(&truth_path)
+            .map_err(|e| format!("{}: {e}", truth_path.display()))
+            .and_then(|t| Truth::parse(&t))?;
+        let full = answers(&original);
+        for variant in strip::VARIANTS {
+            let label = strip::variant_label(config, variant);
+            let stripped = strip::strip(&bytes, variant).map_err(|e| format!("{label}: {e}"))?;
+            let image = PeImage::load(&stripped.bytes).map_err(|e| format!("{label}: {e}"))?;
+            let answers = eval::variant_answers(&original, &image, &stripped.renamed);
+            if std::env::var_os("CLASS_EVAL_DIFF").is_some() {
+                for line in eval::data_differences(&truth, &answers.data) {
+                    eprintln!("{label}: {line}");
+                }
+            }
+            let missing_codes =
+                eval::expected_codes(variant.removes_debug(), variant.removes_relocations())
+                    .into_iter()
+                    .filter(|code| !answers.data.codes.contains(*code))
+                    .collect();
+            out.push(VariantRow {
+                label,
+                config: (*config).to_string(),
+                variant,
+                scores: eval::score_data(&truth, &answers.data),
+                new_wrong: eval::new_wrong_claims(&truth, &full.data, &answers.data),
+                codes: answers.data.codes,
+                missing_codes,
+                removed: (
+                    stripped.debug_entries,
+                    stripped.relocation_bytes,
+                    stripped.descriptors,
+                ),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The stripped witness's report (task K3h): per tier, each data metric
+/// summed over the `globals` builds with variants, on the full builds and
+/// on each variant side by side; the diagnostics each variant issued; the
+/// claims a variant makes wrong that the full build does not.
+fn variant_tables(rows: &[Row], variants: &[VariantRow]) -> String {
+    let mut out = String::new();
+    let configs: BTreeSet<&str> = variants.iter().map(|v| v.config.as_str()).collect();
+    let full: Vec<&Row> = rows
+        .iter()
+        .filter(|r| configs.contains(r.label.as_str()))
+        .collect();
+    let _ = writeln!(
+        out,
+        "\n## The stripped witness (task K3h)\n\nThe same {} `globals` builds with one source taken out each (`tests/class_witness/strip.rs`): `nodebug` the debug directory (no POGO, no CodeView), `norelocs` the base relocations (`IMAGE_FILE_RELOCS_STRIPPED`), `nonames` the RTTI type names (each descriptor's name a neutral one of the same length; a class is judged by the descriptor it names), `stripped` all three. The truth is each build's own; what the eval measures from the binary (the referenced literals, the access widths) is the full build's. Each cell: matched/claims/truth, P and R in percent, summed over the builds.",
+        configs.len()
+    );
+    let columns: Vec<String> = std::iter::once("full".to_string())
+        .chain(strip::VARIANTS.iter().map(|v| v.key().to_string()))
+        .collect();
+    let mut metrics: Vec<String> = Vec::new();
+    for kind in eval::DATA_KINDS {
+        metrics.push(format!("data-{kind}"));
+        metrics.push(format!("data-{kind}-child"));
+        metrics.push(format!("data-{kind}-recall"));
+    }
+    metrics.extend(eval::DATA_FIGURES.iter().map(|f| (*f).to_string()));
+    for tier in eval::DATA_TIERS {
+        let _ = writeln!(
+            out,
+            "\n### stripped witness, {tier}\n\n| metric | {} |\n|---|{}",
+            columns.join(" | "),
+            "---|".repeat(columns.len())
+        );
+        for metric in &metrics {
+            let mut cells = Vec::new();
+            let mut total = Count::default();
+            for r in &full {
+                total.add(count(&r.scores, metric, tier));
+            }
+            cells.push(total);
+            for variant in strip::VARIANTS {
+                let mut total = Count::default();
+                for v in variants.iter().filter(|v| v.variant == variant) {
+                    total.add(count(&v.scores, metric, tier));
+                }
+                cells.push(total);
+            }
+            if cells.iter().all(|c| c.truth == 0 && c.claims == 0) {
+                continue;
+            }
+            let shown: Vec<String> = cells.into_iter().map(|c| cell(metric, c)).collect();
+            let _ = writeln!(out, "| {metric} | {} |", shown.join(" | "));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n### stripped witness, diagnostics\n\n| variant | removed (debug entries, relocation bytes, descriptors renamed) | expected | builds issuing every expected code | codes issued on every build |\n|---|---|---|---|---|"
+    );
+    for variant in strip::VARIANTS {
+        let members: Vec<&VariantRow> = variants.iter().filter(|v| v.variant == variant).collect();
+        let expected = eval::expected_codes(variant.removes_debug(), variant.removes_relocations());
+        let whole = members
+            .iter()
+            .filter(|v| v.missing_codes.is_empty())
+            .count();
+        let common: BTreeSet<&String> = members
+            .iter()
+            .map(|v| v.codes.iter().collect::<BTreeSet<_>>())
+            .reduce(|a, b| a.intersection(&b).copied().collect())
+            .unwrap_or_default();
+        let common: Vec<&str> = common.into_iter().map(String::as_str).collect();
+        let removed = members.iter().fold((0, 0, 0), |a, v| {
+            (a.0 + v.removed.0, a.1 + v.removed.1, a.2 + v.removed.2)
+        });
+        let _ = writeln!(
+            out,
+            "| {} | {}, {}, {} | {} | {whole}/{} | {} |",
+            variant.key(),
+            removed.0,
+            removed.1,
+            removed.2,
+            if expected.is_empty() {
+                "(none: the descriptors stay)".to_string()
+            } else {
+                expected.join(" ")
+            },
+            members.len(),
+            common.join(" ")
+        );
+    }
+    // The wrong claims a variant makes that its full build does not, by
+    // (variant, row, tier), with the cap and the first examples.
+    let mut by_row: BTreeMap<(&str, &str, &str), Vec<String>> = BTreeMap::new();
+    for v in variants {
+        for w in &v.new_wrong {
+            by_row
+                .entry((v.variant.key(), w.kind.as_str(), w.tier.as_str()))
+                .or_default()
+                .push(format!("{} {}", v.config, w.detail));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n### stripped witness, wrong claims the full build does not make (proven and inferred)\n\nEach is a defect, held to `VARIANT_WRONG_CAPS` (whose comments name each row's cause) until it is fixed.\n\n| variant | row | tier | claims (cap) | examples |\n|---|---|---|---|---|"
+    );
+    if by_row.is_empty() {
+        let _ = writeln!(out, "| - | - | - | 0 | none |");
+    }
+    for ((variant, kind, tier), examples) in &by_row {
+        let _ = writeln!(
+            out,
+            "| {variant} | {kind} | {tier} | {} ({}) | {} |",
+            examples.len(),
+            eval::variant_wrong_cap(variant, kind, tier),
+            examples
+                .iter()
+                .take(eval::UNJUDGED_EXAMPLES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    out
 }
 
 /// A real corpus: `label \t image \t pdb` per line.
@@ -1758,6 +2031,17 @@ fn extract_truth(
             by_name
                 .entry(eval::squeeze(&c.name.to_string()))
                 .or_insert(t.index());
+        } else if let Ok(pdb::TypeData::Union(u)) = t.parse()
+            && !u.properties.forward_reference()
+        {
+            // Task K3h: a union's full record, so a member or a global
+            // declared through its forward reference is laid out (and
+            // sized) by it. A union is never a vftable's class.
+            let key = match u.unique_name {
+                Some(n) => class_key_of_unique(&n.to_string()),
+                None => u.name.to_string().into_owned(),
+            };
+            full.entry(key).or_insert(t.index());
         }
     }
     let types = Types {

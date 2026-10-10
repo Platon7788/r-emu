@@ -18,12 +18,20 @@
 //!   git ignores. `--program <stem>` rebuilds one program's configurations
 //!   and keeps every other committed binary, truth file and manifest line as
 //!   it is (a rebuild changes the binaries' digests, see `Config::cl_flags`).
+//!   Task K3h: it then writes the stripped witness (`--variants` alone
+//!   does only that, see [`write_variants`]).
 //!   Off-line and Windows-only: it needs Visual Studio. The gate
 //!   replays the pinned binaries against their committed truth
 //!   (`rdex/tests/class_witness_replay.rs`) and needs no compiler.
 //! * `class-eval` is a launcher for the `class_eval` example, like
 //!   `funcpeval`: the measurement needs `rdex` and its PDB reader, and
 //!   `xtask` stays dependency-free.
+
+// Task K3h: the stripped witness's transformations, one file shared with
+// the `class_eval` example and `rdex/tests/class_witness_replay.rs`.
+#[path = "../../rdex/tests/class_witness/strip.rs"]
+#[allow(dead_code)]
+mod strip;
 
 use crate::gate::sha256::sha256_hex;
 use crate::util::{cargo_bin, exit_code_byte, workspace_root};
@@ -312,6 +320,20 @@ fn banner(tool: &Path, env: &BTreeMap<String, String>) -> String {
 }
 
 pub(crate) fn run_class_witness(args: &[String]) -> ExitCode {
+    if let [flag] = args
+        && flag == "--variants"
+    {
+        return match write_variants() {
+            Ok(summary) => {
+                println!("{summary}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("xtask class-witness --variants: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let only = match args {
         [] => None,
         [flag, stem] if flag == "--program" && PROGRAMS.iter().any(|p| p.stem == stem) => {
@@ -320,7 +342,7 @@ pub(crate) fn run_class_witness(args: &[String]) -> ExitCode {
         _ => {
             let stems: Vec<&str> = PROGRAMS.iter().map(|p| p.stem).collect();
             eprintln!(
-                "xtask: `class-witness` takes no arguments or `--program <{}>`, got {args:?}",
+                "xtask: `class-witness` takes no arguments, `--program <{}>` or `--variants`, got {args:?}",
                 stems.join("|")
             );
             return ExitCode::from(2);
@@ -487,10 +509,78 @@ fn build_witness(only: Option<&str>) -> Result<String, String> {
     let path = staging.join("manifest.tsv");
     std::fs::write(&path, manifest).map_err(|e| format!("{}: {e}", path.display()))?;
     swap_in(&staging, &witness, &scratch)?;
+    // Task K3h: the stripped variants of the globals builds just made.
+    if only.is_none_or(|stem| stem == "globals") {
+        println!("{}", write_variants()?);
+    }
     Ok(format!(
         "{built} configurations built ({} kept as committed), {} pinned ({pinned_bytes} bytes) in {WITNESS_DIR}/bin; truth in {WITNESS_DIR}/truth, manifest {WITNESS_DIR}/manifest.tsv; PDBs and unpinned binaries under target/class-witness/",
         matrix().len() - built,
         PINNED.len()
+    ))
+}
+
+/// The stripped witness (task K3h, the K3 design's "The stripped witness"):
+/// each `globals` build transformed by [`strip::strip`] into every
+/// [`strip::VARIANTS`], written beside the build as
+/// `target/class-witness/<config>/variants/globals~<variant>.exe`, with a
+/// `variants.tsv` naming each file's SHA-256 and what was taken out. The
+/// pinned build is read from `bin/`, the rest from where this command built
+/// them; a build that is not there is named and skipped. The variants share
+/// their build's truth: nothing moves, so every RVA it names is the same
+/// byte. The `class_eval` example and the replay apply the same
+/// transformation in memory, from this one file.
+fn write_variants() -> Result<String, String> {
+    let root = workspace_root();
+    let witness = root.join(WITNESS_DIR);
+    let scratch = root.join("target").join("class-witness");
+    let mut written = 0usize;
+    let mut skipped = Vec::new();
+    for config in matrix().into_iter().filter(|c| c.program.stem == "globals") {
+        let name = config.name();
+        let source = if PINNED.contains(&name.as_str()) {
+            witness.join("bin").join(format!("{name}.bin"))
+        } else {
+            scratch.join(&name).join(config.output())
+        };
+        let Ok(bytes) = std::fs::read(&source) else {
+            skipped.push(name);
+            continue;
+        };
+        let dir = scratch.join(&name).join("variants");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut tsv = String::from(
+            "# The stripped variants of this build (task K3h), written by `cargo xtask class-witness --variants` from rdex/tests/class_witness/strip.rs; they share the build's truth.\n",
+        );
+        for variant in strip::VARIANTS {
+            let stripped = strip::strip(&bytes, variant).map_err(|e| format!("{name}: {e}"))?;
+            let file = format!("globals~{}.exe", variant.key());
+            let path = dir.join(&file);
+            std::fs::write(&path, &stripped.bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            tsv.push_str(&format!(
+                "variant\t{}\tfile={file}\tsha256={}\tdebug_entries={}\trelocation_bytes={}\tdescriptors={}\n",
+                variant.key(),
+                sha256_hex(&stripped.bytes),
+                stripped.debug_entries,
+                stripped.relocation_bytes,
+                stripped.descriptors
+            ));
+            written += 1;
+        }
+        let path = dir.join("variants.tsv");
+        std::fs::write(&path, tsv).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let skipped = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; not built, so not transformed: {} (run `cargo xtask class-witness --program globals`)",
+            skipped.join(", ")
+        )
+    };
+    Ok(format!(
+        "{written} stripped variants written under target/class-witness/<config>/variants/{skipped}"
     ))
 }
 
@@ -623,6 +713,41 @@ mod tests {
             PINNED.len(),
             "bin/ holds exactly the pinned binaries"
         );
+    }
+
+    /// Task K3h: the stripped variants of the pinned globals build are
+    /// deterministic, keep every byte in place, and take out what each
+    /// says: the debug entries, the relocation blocks (and mark the image
+    /// stripped), both together.
+    #[test]
+    fn the_stripped_variants_are_deterministic_and_take_out_their_source() {
+        let pinned = PINNED
+            .iter()
+            .find(|p| p.starts_with("globals-"))
+            .expect("a pinned globals build");
+        let bytes = std::fs::read(
+            workspace_root()
+                .join(WITNESS_DIR)
+                .join("bin")
+                .join(format!("{pinned}.bin")),
+        )
+        .expect("the pinned globals build");
+        for variant in strip::VARIANTS {
+            let once = strip::strip(&bytes, variant).expect("strips");
+            assert_eq!(once, strip::strip(&bytes, variant).expect("strips"));
+            assert_eq!(once.bytes.len(), bytes.len());
+            assert_eq!(once.debug_entries > 0, variant.removes_debug());
+            assert_eq!(once.relocation_bytes > 0, variant.removes_relocations());
+            // IMAGE_FILE_HEADER.Characteristics & IMAGE_FILE_RELOCS_STRIPPED.
+            let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().expect("4 bytes")) as usize;
+            let stripped_flag = once.bytes[pe + 4 + 18] & 1 != 0;
+            assert_eq!(stripped_flag, variant.removes_relocations());
+        }
+        assert_eq!(
+            strip::Variant::of_key("stripped"),
+            Some(strip::Variant::Stripped)
+        );
+        assert!(strip::strip(b"MZ not a PE", strip::Variant::NoDebug).is_err());
     }
 
     #[test]
