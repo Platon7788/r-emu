@@ -859,15 +859,13 @@ impl Search<'_, '_, '_> {
         let Some(rva) = self.rva(target) else {
             return Callee::Direct(target);
         };
-        let Some(bytes) = self
-            .image
-            .image()
+        let Some(bytes) = crate::work_meter::image(self.image)
             .get(rva as usize..(rva as usize).saturating_add(16))
         else {
             return Callee::Direct(target);
         };
         let mut decoder = Decoder::with_ip(bitness, &bytes, target, DecoderOptions::NONE);
-        let jump = decoder.decode();
+        let jump = crate::work_meter::decode(&mut decoder);
         if jump.mnemonic() != Mnemonic::Jmp {
             return Callee::Direct(target);
         }
@@ -2137,7 +2135,7 @@ fn arg_calls(search: &Search<'_, '_, '_>, entry: u64, end: u64) -> (Vec<ArgCall>
     };
     let len = u32::try_from(end.saturating_sub(entry)).unwrap_or(u32::MAX);
     let stop = start.saturating_add(len);
-    let Some(bytes) = image.image().get(start as usize..stop as usize) else {
+    let Some(bytes) = crate::work_meter::image(image).get(start as usize..stop as usize) else {
         return (out, 0);
     };
     let needs_relocation = image.is_relocatable() && !is_64;
@@ -2157,7 +2155,7 @@ fn arg_calls(search: &Search<'_, '_, '_>, entry: u64, end: u64) -> (Vec<ArgCall>
             break;
         }
         charged += 1;
-        decoder.decode_out(&mut instruction);
+        crate::work_meter::decode_out(&mut decoder, &mut instruction);
         if instruction.is_invalid() {
             break;
         }

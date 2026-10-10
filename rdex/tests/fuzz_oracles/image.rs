@@ -357,7 +357,7 @@ fn door<T>(f: impl FnOnce() -> T) -> (T, Door) {
 /// only over [`PeImage::as_memory`], which answers every byte). `None` for a
 /// base the engine's memory cannot map (not page-aligned, or an image that
 /// reaches the top of the address space).
-fn dump_of(image: &PeImage) -> Option<OwnedMemory> {
+pub fn dump_of(image: &PeImage) -> Option<OwnedMemory> {
     let base = image.base();
     if !base.is_multiple_of(0x1000) || held_pages(image) > MAX_DUMP {
         return None;

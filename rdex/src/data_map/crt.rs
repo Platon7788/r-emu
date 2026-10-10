@@ -90,7 +90,7 @@ use crate::evidence::{ProofStep, Tier};
 use crate::function_map::FunctionMap;
 use crate::limits::{
     MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CRT_CERTIFICATES, MAX_CRT_CONSUMER_CALLS,
-    MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS,
+    MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS, MAX_INITIALIZER_BYTES,
 };
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
@@ -607,9 +607,11 @@ fn bracket(image: &PeImage, a: u32, z: u32, width: u32) -> Result<(), String> {
 /// The pointer-sized word at `rva`.
 fn word(image: &PeImage, rva: u32, width: u32) -> Option<u64> {
     if width == 8 {
-        image.image().read_u64(rva as usize)
+        crate::work_meter::image(image).read_u64(rva as usize)
     } else {
-        image.image().read_u32(rva as usize).map(u64::from)
+        crate::work_meter::image(image)
+            .read_u32(rva as usize)
+            .map(u64::from)
     }
 }
 
@@ -1135,11 +1137,10 @@ fn consumer_calls(
     let mut stub_of = |target: u64| -> Option<u64> {
         *stubs.entry(target).or_insert_with(|| {
             let rva = rva_in(image, target)?;
-            let bytes = image
-                .image()
+            let bytes = crate::work_meter::image(image)
                 .get(rva as usize..(rva as usize).saturating_add(16))?;
             let mut decoder = Decoder::with_ip(bitness, &bytes, target, DecoderOptions::NONE);
-            let jump = decoder.decode();
+            let jump = crate::work_meter::decode(&mut decoder);
             (jump.mnemonic() == Mnemonic::Jmp && jump.op0_kind() == OpKind::Memory)
                 .then(|| fixed_address(&jump))
                 .flatten()
@@ -1190,10 +1191,14 @@ fn consumer_calls(
             break;
         };
         decoded = total;
-        if stride.tick_by(u32::try_from(len / 1024).unwrap_or(u32::MAX).max(1)) {
+        // One tick per run, and one per KiB the decode below crosses (task
+        // K3h: a run between two function starts can be megabytes of code,
+        // and charging it whole before decoding left a Chromium image's
+        // probe unasked for 138 ms).
+        if stride.tick() {
             return Err(Cancelled);
         }
-        let Some(bytes) = image.image().get(start as usize..end as usize) else {
+        let Some(bytes) = crate::work_meter::image(image).get(start as usize..end as usize) else {
             continue;
         };
         let Some(ip) = va_of(image, start) else {
@@ -1203,8 +1208,15 @@ fn consumer_calls(
         let mut decoder = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE);
         let mut args = Args::default();
         let mut instruction = Instruction::default();
+        let mut ticked = 0usize;
         while decoder.can_decode() {
-            decoder.decode_out(&mut instruction);
+            while decoder.position().saturating_sub(ticked) >= 1024 {
+                ticked += 1024;
+                if stride.tick() {
+                    return Err(Cancelled);
+                }
+            }
+            crate::work_meter::decode_out(&mut decoder, &mut instruction);
             if instruction.is_invalid() {
                 args.reset();
                 continue;
@@ -1548,14 +1560,13 @@ impl<'i, 'a> Certifier<'i, 'a> {
         let Some(rva) = rva_in(image, target) else {
             return target;
         };
-        let Some(bytes) = image
-            .image()
-            .get(rva as usize..(rva as usize).saturating_add(16))
+        let Some(bytes) =
+            crate::work_meter::image(image).get(rva as usize..(rva as usize).saturating_add(16))
         else {
             return target;
         };
         let mut decoder = Decoder::with_ip(bitness, &bytes, target, DecoderOptions::NONE);
-        let jump = decoder.decode();
+        let jump = crate::work_meter::decode(&mut decoder);
         if jump.mnemonic() == Mnemonic::Jmp
             && matches!(jump.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32)
         {
@@ -1876,13 +1887,10 @@ impl<'i, 'a> Certifier<'i, 'a> {
     }
 }
 
-/// The bytes of an initializer [`handed_a_function`] decodes at most.
-const INITIALIZER_BYTES: u32 = 4096;
-
 /// Each direct call or jump in the function at `entry` whose first
 /// argument is a constant address in the image's code: `(target, site)`.
 /// The decode runs from `entry` to the next function the map starts, at
-/// most [`INITIALIZER_BYTES`], and stops at a return.
+/// most [`MAX_INITIALIZER_BYTES`], and stops at a return.
 fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
     let image = inputs.image;
     let is_64 = image.is_64_bit();
@@ -1892,9 +1900,9 @@ fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
     let functions = inputs.functions.functions();
     let after = functions.partition_point(|f| f.start <= start);
     // Capped at the top of the RVA space; the image's bytes bound it further.
-    let window = start.saturating_add(INITIALIZER_BYTES);
+    let window = start.saturating_add(MAX_INITIALIZER_BYTES);
     let end = functions.get(after).map_or(window, |f| f.start).min(window);
-    let Some(bytes) = image.image().get(start as usize..end as usize) else {
+    let Some(bytes) = crate::work_meter::image(image).get(start as usize..end as usize) else {
         return Vec::new();
     };
     let needs_relocation = image.is_relocatable() && !is_64;
@@ -1908,7 +1916,7 @@ fn handed_a_function(inputs: &Inputs<'_>, entry: u64) -> Vec<(u64, u64)> {
     let mut instruction = Instruction::default();
     let mut out = Vec::new();
     while decoder.can_decode() {
-        decoder.decode_out(&mut instruction);
+        crate::work_meter::decode_out(&mut decoder, &mut instruction);
         if instruction.is_invalid() {
             break;
         }

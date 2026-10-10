@@ -526,3 +526,20 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # the directory or of an entry's own bytes still refuses the whole
 # directory. Two variants of the non_exhaustive DebugPayload and the
 # method PeSymbolizer::debug_directory_refusal, none an item of its own
+# Task K3h (VectRE's condition: the limits are constants in rdex::limits):
+# every other ceiling the data map runs under, the arbiter's (K3b), the CRT
+# search's (K3c, K3d) and the emulation certificate's (K3d); the last was the
+# sandbox's private constant until K3h
++ limits::MAX_DATA_NESTING_DEPTH
++ limits::MAX_DATA_CONTESTED_PER_ITEM
++ limits::MAX_DATA_CONTESTED_PER_IMAGE
++ limits::MAX_DATA_PROOFS_PER_ITEM
++ limits::MAX_DATA_DIAGNOSTICS_PER_IMAGE
++ limits::MAX_DATA_ARBITER_STEPS
++ limits::MAX_CRT_CONSUMER_CALLS
++ limits::MAX_CRT_TABLE_SLOTS
++ limits::MAX_CRT_SHAPE_WORDS_PER_IMAGE
++ limits::MAX_CRT_CERTIFICATES
++ limits::MAX_CERTIFICATE_STEPS
++ limits::MAX_CERTIFICATE_PAGES
++ limits::MAX_CERTIFICATE_SENTINELS

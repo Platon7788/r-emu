@@ -112,6 +112,17 @@
 //! [`CancelProbe`]: the probe is asked by every reader the map runs, every
 //! 1024 claims and items, and once per section; a cancelled build returns
 //! [`Cancelled`], never a map built in part.
+//!
+//! # The work meter (task K3h)
+//!
+//! Every byte a data-map reader takes from an image or a dump, every
+//! instruction decoded for the map and every instruction a certificate
+//! executes is counted by `crate::work_meter`, a counter no budget reads
+//! (`#[doc(hidden)]`, a test seam). The `data_map` fuzz target holds what
+//! it counts to a bound linear in the image plus the budgets above, so a
+//! reader whose work no budget charges is a finding; the unit test
+//! `every_image_read_and_decode_in_the_data_map_is_metered` refuses a read
+//! or a decode that goes around the meter.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -133,9 +144,15 @@ use crate::rtti::{ClassId, TypeInfo};
 use crate::virtual_calls::ClassKey;
 
 pub use crate::limits::{
-    MAX_DATA_CENSUS_JOIN_OBJECTS, MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_DUMP_COMPARE_BYTES,
-    MAX_DATA_ITEM_VALUE_BYTES, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_REFERENCED_ADDRESSES,
-    MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES, MAX_ONEXIT_ENTRIES,
+    MAX_CERTIFICATE_PAGES, MAX_CERTIFICATE_SENTINELS, MAX_CERTIFICATE_STEPS, MAX_CRT_CERTIFICATES,
+    MAX_CRT_CONSUMER_CALLS, MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS,
+    MAX_DATA_ARBITER_STEPS, MAX_DATA_CENSUS_JOIN_OBJECTS, MAX_DATA_CLAIMS_PER_IMAGE,
+    MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM, MAX_DATA_DIAGNOSTICS_PER_IMAGE,
+    MAX_DATA_DUMP_COMPARE_BYTES, MAX_DATA_GLOBALS_WORK, MAX_DATA_INITIALIZERS,
+    MAX_DATA_ITEM_VALUE_BYTES, MAX_DATA_ITEMS_PER_IMAGE, MAX_DATA_NESTING_DEPTH,
+    MAX_DATA_PROOFS_PER_ITEM, MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES,
+    MAX_DATA_STRING_SCAN_BYTES, MAX_GLOBAL_EXTENT_BYTES, MAX_INITIALIZER_BYTES,
+    MAX_INITIALIZER_FLOW_STEPS, MAX_ONEXIT_ENTRIES, MAX_VECTOR_ITERATOR_CERTIFICATES,
 };
 
 mod arbiter;
@@ -202,8 +219,11 @@ pub fn data_map(
 ///   argument of its `_register_onexit_function` calls, is read and decoded
 ///   with the `__security_cookie` of the CRT DLL the import resolves into
 ///   (measured on 2026-10-09: see `data_map/dump.rs`); every decoded entry
-///   must be a function entry of the module, else `PE0254` and no entry is
-///   reported. An EXE's table lives in the CRT DLL: `PE0255`.
+///   must lie in an executable section of the module, else `PE0254` and no
+///   entry is reported; a registration is `Observed` only when its function
+///   is a start the function map gives or a static `atexit` registration
+///   names, and a `Candidate` with a `PE0249` otherwise (task K3h). An
+///   EXE's table lives in the CRT DLL: `PE0255`.
 ///
 /// `Err` only for a cancel.
 pub fn data_map_of_dump_module(
@@ -302,16 +322,28 @@ pub(crate) fn build_with_hints(
     origin: ValueOrigin,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<(DataMap, DumpHints), Cancelled> {
-    let mut gathered = sources::gather(parsed, inputs, options, ceilings, checkpoint)?;
+    // Behind a guard (task K3h): a cancel in the arbiter frees what was
+    // gathered off the caller's thread.
+    let mut gathered = checkpoint.heavy(Some(sources::gather(
+        parsed, inputs, options, ceilings, checkpoint,
+    )?));
+    let Some(gathered) = gathered.as_mut() else {
+        return Err(Cancelled);
+    };
     let hints = std::mem::take(&mut gathered.hints);
     let image = parsed.image();
-    let mut arbiter = arbiter::Arbiter::new(ceilings, image.base());
-    arbiter.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
-    arbiter.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
-    arbiter.attach_meta_words(std::mem::take(&mut gathered.metas), checkpoint)?;
+    // The tree behind a guard: a cancel frees it off the caller's thread.
+    let mut arbiter = checkpoint.heavy(Some(arbiter::Arbiter::new(ceilings, image.base())));
+    let placing = arbiter.as_mut().ok_or(Cancelled)?;
+    placing.place_all(std::mem::take(&mut gathered.claims), checkpoint)?;
+    placing.absorb_words(std::mem::take(&mut gathered.words), checkpoint)?;
+    placing.attach_meta_words(std::mem::take(&mut gathered.metas), checkpoint)?;
     let groups = std::mem::take(&mut gathered.groups);
-    let (items, mut arbitration) =
-        arbiter.finish(&sources::Layout::of(image, origin), &groups, checkpoint)?;
+    let (items, mut arbitration) = arbiter.take().ok_or(Cancelled)?.finish(
+        &sources::Layout::of(image, origin),
+        &groups,
+        checkpoint,
+    )?;
     gathered
         .diagnostics
         .entries
@@ -320,15 +352,15 @@ pub(crate) fn build_with_hints(
     let status = if gathered.partial.is_empty() {
         DataMapStatus::Complete
     } else {
-        DataMapStatus::Partial(gathered.partial)
+        DataMapStatus::Partial(std::mem::take(&mut gathered.partial))
     };
     Ok((
         DataMap {
             base: image.base(),
             items,
-            crt_tables: gathered.crt_tables,
+            crt_tables: std::mem::take(&mut gathered.crt_tables),
             atexit: std::mem::take(&mut gathered.atexit),
-            diagnostics: gathered.diagnostics,
+            diagnostics: std::mem::take(&mut gathered.diagnostics),
             status,
         },
         hints,

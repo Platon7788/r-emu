@@ -581,7 +581,7 @@ pub(crate) fn scan_function(
             return (facts, FunctionEnd::Budget, charged);
         }
         charged += 1;
-        decoder.decode_out(&mut instruction);
+        crate::work_meter::decode_out(&mut decoder, &mut instruction);
         if instruction.is_invalid() {
             return (facts, FunctionEnd::Open, charged);
         }
@@ -756,7 +756,7 @@ fn scan_with(
             let mut after_end = *offset == 0;
             let mut filler = *offset == 0;
             while decoder.can_decode() {
-                decoder.decode_out(&mut instruction);
+                crate::work_meter::decode_out(&mut decoder, &mut instruction);
                 let at = instruction.ip();
                 // A tick per KiB passed, with no division on the common path.
                 let position = before + (at - ip);
@@ -1381,7 +1381,7 @@ pub(crate) fn scan_data_references(
             let first = (ip - module.base) as u32;
             let mut cursor = sites.map_or(0, |s| s.partition_point(|r| *r < first));
             while decoder.can_decode() {
-                decoder.decode_out(&mut instruction);
+                crate::work_meter::decode_out(&mut decoder, &mut instruction);
                 let at = instruction.ip();
                 let position = before + (at - ip);
                 while position >= next_kib {

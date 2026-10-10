@@ -27,13 +27,18 @@ const FUZZ_DEFAULT_JOBS: u32 = 4;
 /// The per-input time limit, in seconds, past which libFuzzer names an
 /// input a `timeout-*` artifact, per target: 2 s for the readers that take
 /// microseconds to milliseconds an input in the fuzz build, 10 s for
-/// `pointer_tables`, whose input is a whole image through every door. Task
+/// `pointer_tables` and `data_map` (task K3h), whose input is a whole image
+/// through every door. Task
 /// FUZZ fix round 1 (review M5) replaced one 20 s limit, which let a
 /// 0.2 ms `clr_metadata` input grow 100,000 times before anything named it;
 /// each oracle also holds its own CPU time to a bound linear in the input
 /// (`rdex/tests/fuzz_oracles/work.rs`), so this is the outer net.
 fn fuzz_input_timeout(target: &str) -> u32 {
-    if target == "pointer_tables" { 10 } else { 2 }
+    if matches!(target, "pointer_tables" | "data_map") {
+        10
+    } else {
+        2
+    }
 }
 
 /// The time, in seconds, past which libFuzzer writes a `slow-unit-*`
@@ -210,7 +215,8 @@ fn fuzz_args(run: &FuzzRun, root: &Path) -> Vec<String> {
 /// `corpus/`, `artifacts/`, `last/` — and libFuzzer's `-fork` scratch goes
 /// to `target/fuzz/tmp/` (`TEMP`/`TMP`), so a run on a host whose system
 /// drive is small does not fill it. `RDEX_FUZZ_LAST_INPUT_DIR` is set for
-/// `pointer_tables` only: its inputs run a few dozen a second, where writing
+/// `pointer_tables` and `data_map` only: their inputs run a few dozen a
+/// second (each a whole image through every door), where writing
 /// each one down costs nothing and is the only record of an input a process
 /// dies on without a panic (`rdex/fuzz/fuzz_targets/last_input.rs`); the
 /// `clr_metadata` target runs thousands a second, where it would cost the
@@ -250,7 +256,7 @@ pub(crate) fn run_fuzz(args: &[String]) -> ExitCode {
         .current_dir(&root)
         .env("TEMP", &temp)
         .env("TMP", &temp);
-    if run.target == "pointer_tables" {
+    if matches!(run.target.as_str(), "pointer_tables" | "data_map") {
         command.env("RDEX_FUZZ_LAST_INPUT_DIR", home.join("last"));
     }
     let status = match command.status() {
@@ -322,7 +328,8 @@ mod tests {
                 "pe_relocations",
                 "minidump_streams",
                 "demangle",
-                "pe_image"
+                "pe_image",
+                "data_map"
             ]
         );
         for target in &targets {

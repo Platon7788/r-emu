@@ -621,6 +621,11 @@ fn dyn_tls_init() -> Vec<u8> {
 /// is `callback` at 0x1000; its array at 0x2048 between `.CRT$XLA` and
 /// `.CRT$XLZ`; the `__xd` table at [`XD_A`]..[`XD_Z`] holding [`ENTRY`].
 fn xd_image(callback: &[u8]) -> PeImage {
+    PeImage::load(&xd_file(callback)).expect("the test image loads")
+}
+
+/// [`xd_image`]'s file bytes.
+fn xd_file(callback: &[u8]) -> Vec<u8> {
     let mut code = vec![0xC3u8; 0x60];
     put(&mut code, 0, callback);
     let mut rdata = Vec::new();
@@ -639,7 +644,7 @@ fn xd_image(callback: &[u8]) -> PeImage {
     let mut directories = vec![(9usize, 0x2000u32, 40u32)];
     directories.push(with_pogo(&mut rdata, groups));
     rdata.resize(0x300, 0);
-    test_image::build(
+    test_image::build_file(
         true,
         &[
             (".text", 0x1000, CODE, code),
@@ -708,6 +713,11 @@ const WRAPPER: u32 = 0x1340;
 /// 0x2000), with the `__xc` table (POGO-recorded) holding [`INITIALIZER`],
 /// which hands [`ENTRY`] to `wrapper` at [`WRAPPER`].
 fn atexit_image(import: &str, wrapper: &[u8]) -> PeImage {
+    PeImage::load(&atexit_file(import, wrapper)).expect("the test image loads")
+}
+
+/// [`atexit_image`]'s file bytes.
+fn atexit_file(import: &str, wrapper: &[u8]) -> Vec<u8> {
     let mut code = vec![0xC3u8; 0x400];
     let mut init = vec![0x48, 0x8D, 0x0D];
     init.extend_from_slice(&rel(ENTRY, INITIALIZER + 7));
@@ -736,7 +746,7 @@ fn atexit_image(import: &str, wrapper: &[u8]) -> PeImage {
     let mut directories = vec![(1usize, 0x2040u32, 40u32), (12, 0x2000, 16)];
     directories.push(with_pogo(&mut rdata, XC));
     rdata.resize(0x300, 0);
-    test_image::build(
+    test_image::build_file(
         true,
         &[
             (".text", 0x1000, CODE, code),
@@ -804,4 +814,32 @@ fn pe0250_a_function_that_hands_its_argument_elsewhere_is_no_atexit_wrapper() {
 
 fn rules_of(proofs: &[ProofStep]) -> Vec<&'static str> {
     proofs.iter().map(ProofStep::rule_id).collect()
+}
+
+/// Task K3h: the `data_map` fuzz target's seeds from this module's images.
+pub(super) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "certificate-initterm",
+            static_file(INITTERM, Some(XC), (XC_A, XC_Z)),
+        ),
+        (
+            "certificate-initterm-e",
+            static_file(INITTERM_E, Some(XC), (XC_A, XC_Z)),
+        ),
+        (
+            "certificate-other-table",
+            static_file(INITTERM, None, (OTHER_A, OTHER_Z)),
+        ),
+        (
+            "hostile-certificate-infinite-loop",
+            static_file(FOREVER, Some(XC), (XC_A, XC_Z)),
+        ),
+        ("certificate-dyn-tls-init", xd_file(&dyn_tls_init())),
+        ("certificate-tls-callback-walks-nothing", xd_file(&[0xC3])),
+        (
+            "certificate-atexit-wrapper",
+            atexit_file("_crt_atexit", &wrapper_calling_the_slot()),
+        ),
+    ]
 }

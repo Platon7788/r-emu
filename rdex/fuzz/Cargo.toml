@@ -80,3 +80,10 @@ path = "fuzz_targets/pe_image.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "data_map"
+path = "fuzz_targets/data_map.rs"
+test = false
+doc = false
+bench = false

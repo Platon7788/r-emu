@@ -543,6 +543,10 @@ impl<'a> Module<'a> {
         }
         let is_64 = image.is_64_bit();
         let mut sections = Vec::new();
+        // Asked per run (task K3h): a relocated image's runs are split at
+        // every patched word, millions on a Chromium image mapped at its
+        // dump's base, which held the probe unasked for 190 ms here.
+        let mut runs = checkpoint.stride(crate::cancel::PER_ITEM);
         for section in image.sections() {
             let start = section.rva as usize;
             let end = start
@@ -550,11 +554,13 @@ impl<'a> Module<'a> {
                 .min(image.image().len());
             // The section's present bytes, borrowed from the image (task
             // FUZZ-F1): its zero fill is not copied.
-            let segments = image
-                .image()
-                .runs(start..end)
-                .map(|(rva, bytes)| (rva - start, Segment::Cow(Cow::Borrowed(bytes))))
-                .collect();
+            let mut segments = Vec::new();
+            for (rva, bytes) in image.image().runs(start..end) {
+                if runs.tick() {
+                    return Err(crate::cancel::Cancelled.into());
+                }
+                segments.push((rva - start, Segment::Cow(Cow::Borrowed(bytes))));
+            }
             let is_code = section.characteristics & SCN_EXECUTE != 0;
             sections.push(SectionView {
                 name: section.name.clone(),

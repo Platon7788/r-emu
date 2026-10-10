@@ -333,6 +333,16 @@
 //!   [`DebugPayload::FileOnly`], read by neither door. `PeSymbolizer`
 //!   reads the public reader and names the refusal that denies it the
 //!   `RSDS` record (`PeSymbolizer::debug_directory_refusal`).
+//!   Task K3h
+//!   re-exports every other ceiling the data map runs under, so each is a
+//!   constant of `rdex::limits` the facade names: the arbiter's
+//!   ([`MAX_DATA_NESTING_DEPTH`], [`MAX_DATA_CONTESTED_PER_ITEM`],
+//!   [`MAX_DATA_CONTESTED_PER_IMAGE`], [`MAX_DATA_PROOFS_PER_ITEM`],
+//!   [`MAX_DATA_DIAGNOSTICS_PER_IMAGE`], [`MAX_DATA_ARBITER_STEPS`]), the
+//!   CRT search's ([`MAX_CRT_CONSUMER_CALLS`], [`MAX_CRT_TABLE_SLOTS`],
+//!   [`MAX_CRT_SHAPE_WORDS_PER_IMAGE`], [`MAX_CRT_CERTIFICATES`]) and the
+//!   emulation certificate's ([`MAX_CERTIFICATE_STEPS`],
+//!   [`MAX_CERTIFICATE_PAGES`], [`MAX_CERTIFICATE_SENTINELS`]).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -595,6 +605,16 @@ pub use crate::data_map::{DumpValue, ObjectEdge};
 pub use crate::limits::{
     MAX_DATA_CENSUS_JOIN_OBJECTS, MAX_DATA_DUMP_COMPARE_BYTES, MAX_DATA_ITEM_VALUE_BYTES,
     MAX_ONEXIT_ENTRIES,
+};
+// Task K3h (VectRE's sign-off condition: the limits are constants in
+// `rdex::limits`): every other ceiling the data map runs under — the
+// arbiter's (K3b), the CRT search's and the emulation certificate's (K3c,
+// K3d) — each a PE0259 or a PE0250 naming the count reached
+pub use crate::limits::{
+    MAX_CERTIFICATE_PAGES, MAX_CERTIFICATE_SENTINELS, MAX_CERTIFICATE_STEPS, MAX_CRT_CERTIFICATES,
+    MAX_CRT_CONSUMER_CALLS, MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS,
+    MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
+    MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_NESTING_DEPTH, MAX_DATA_PROOFS_PER_ITEM,
 };
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
