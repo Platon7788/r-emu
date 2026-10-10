@@ -1910,3 +1910,12 @@ mod sweep_arbiter;
 
 // Task K3h-d: the sweep over data_map/globals.rs.
 mod sweep_globals;
+
+// Task K3h-d: the sweep over data_map/dump.rs, its later lines.
+mod sweep_dump_b;
+
+// Task K3h-d: the sweep over data_map/crt.rs, its later lines.
+mod sweep_crt_b;
+
+// Task K3h-d: the sweep over data_map/arbiter.rs, its later lines.
+mod sweep_arbiter_b;
