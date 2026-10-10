@@ -1302,8 +1302,12 @@ impl AccessTally {
 pub(crate) struct DataReference {
     /// The first instruction that names it.
     pub site: u64,
-    /// A `lea` or an immediate takes it: an object's address.
-    pub taken: bool,
+    /// The first instruction that **takes** it: a `lea`, a `push imm`, a
+    /// `mov` of an immediate, or an immediate a relocation vouches for. Only
+    /// a taking can start an object such as a string (task K3h); a load or a
+    /// store through it (`mov r, [X]`, `call [X]`, `cmp [X], ...`) is an
+    /// access at a width, never a taking. `None`: only accessed.
+    pub taken: Option<u64>,
     /// The reads and writes through it, by width.
     pub accesses: AccessTally,
     /// Where the image lists its code relocations, whether one vouches for
@@ -1423,7 +1427,14 @@ pub(crate) fn scan_data_references(
                     }
                 }
                 if let Some((address, vouched)) = operands.immediate {
-                    note(&mut out, address, at, vouched, None);
+                    // An immediate takes the address it names where it is
+                    // pushed or moved (a value handed on), or where a
+                    // relocation, not the absence of a table, vouches for
+                    // it: a `cmp eax, imm` equal to an address takes nothing.
+                    let moved = matches!(instruction.mnemonic(), Mnemonic::Push | Mnemonic::Mov);
+                    if moved || (sites.is_some() && vouched) {
+                        note(&mut out, address, at, vouched, None);
+                    }
                 }
             }
         }
@@ -1448,7 +1459,7 @@ fn note(out: &mut DataReferences, address: u64, site: u64, vouched: bool, width:
             }
             e.insert(DataReference {
                 site,
-                taken: false,
+                taken: None,
                 accesses: AccessTally::default(),
                 vouched: false,
             })
@@ -1457,7 +1468,9 @@ fn note(out: &mut DataReferences, address: u64, site: u64, vouched: bool, width:
     entry.vouched |= vouched;
     match width {
         Some(width) => entry.accesses.add(width),
-        None => entry.taken = true,
+        None => {
+            entry.taken.get_or_insert(site);
+        }
     }
 }
 

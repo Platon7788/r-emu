@@ -1238,6 +1238,88 @@ fn referenced_strings_narrow_and_wide_are_items_and_unreferenced_ones_are_not() 
     assert!(!codes(&map).contains(&STRING_UNTERMINATED));
 }
 
+/// Task K3h: only an address taken starts a string. A load through the
+/// address (`mov rax, [X]`, `call [X]`) is an access at a width: on a
+/// stripped image a pointer word's low bytes read as a short string, and
+/// nothing else refuses it.
+#[test]
+fn a_load_or_call_through_an_address_never_starts_a_string_there() {
+    let mut rdata = Vec::new();
+    // Words whose low bytes read as two or three characters and a zero.
+    put(&mut rdata, 0x10, b"ab\0\0\0\0\0\0");
+    put(&mut rdata, 0x20, b"xyz\0\0\0\0\0");
+    put(&mut rdata, 0x30, b"loaded\0");
+    // Taken: by a `lea`, and by a `mov` of an immediate.
+    put(&mut rdata, 0x40, b"taken by lea\0");
+    put(&mut rdata, 0x60, b"taken by mov\0");
+    rdata.resize(0x100, 0);
+    let mut code = Code::new();
+    code.mov_rax(0x2010)
+        .rip(&[0xFF, 0x15], 0x2020)
+        .mov_eax(0x2030)
+        .lea_rcx(0x2040);
+    // mov rax, BASE + 0x2060
+    code.0.extend_from_slice(&[0x48, 0xB8]);
+    code.0.extend_from_slice(&(BASE + 0x2060).to_le_bytes());
+    let code = code.done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let strings: Vec<(u32, u32)> = map
+        .walk()
+        .filter(|i| i.kind.name() == "string")
+        .map(|i| (i.start, i.end))
+        .collect();
+    assert_eq!(strings, vec![(0x2040, 0x204d), (0x2060, 0x206d)]);
+    // The loaded word is still an accessed width, not lost.
+    assert!(matches!(
+        map.innermost_at(0x2010).map(|i| &i.kind),
+        Some(ItemKind::Unknown {
+            width: Width::Accessed { bytes: 8, .. }
+        })
+    ));
+}
+
+/// Task K3h: on an image with no base relocations, an address the code
+/// takes (`lea rcx, [__dyn_tls_init_callback]`) may hold a pointer whose low
+/// bytes read as two characters and a zero. A "string" inside one aligned
+/// word whose value is an address of the image is that pointer, not a
+/// string; a short string whose word is not an address stays one.
+#[test]
+fn a_pointer_word_taken_by_address_is_not_a_string_on_an_image_without_relocations() {
+    let mut rdata = Vec::new();
+    // 0x1_4000_3a5c: `\:` and a zero, then the rest of the address.
+    put(&mut rdata, 0x10, &(BASE + 0x3a5c).to_le_bytes());
+    put(&mut rdata, 0x20, b"ok\0");
+    rdata.resize(0x100, 0);
+    let code = Code::new().lea_rcx(0x2010).lea_rcx(0x2020).done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+            (".data", 0x3000, DATA, vec![0; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    assert!(codes(&map).contains(&RELOCATIONS_STRIPPED));
+    let strings: Vec<(u32, u32)> = map
+        .walk()
+        .filter(|i| i.kind.name() == "string")
+        .map(|i| (i.start, i.end))
+        .collect();
+    assert_eq!(strings, vec![(0x2020, 0x2023)]);
+}
+
 #[test]
 fn a_string_a_relocated_word_points_at_is_referenced_and_one_holding_a_word_is_not() {
     let mut rdata = Vec::new();

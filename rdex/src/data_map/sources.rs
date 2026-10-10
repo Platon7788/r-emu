@@ -546,6 +546,7 @@ pub(super) fn gather(
     let found = super::references::gather(
         parsed,
         &words,
+        matches!(&*relocation_sites, Some(Ok(_))),
         ceilings,
         checkpoint,
         &mut diagnostics,
