@@ -1006,7 +1006,15 @@ pub fn truth_kind(kind: &ItemKind) -> Option<&'static str> {
 /// The data map's claims in the truth's terms: every item at every level,
 /// at its tier, and the CRT tables found.
 pub fn data_answers(map: &DataMap) -> DataAnswers {
-    let mut out = DataAnswers::default();
+    let mut out = DataAnswers {
+        codes: map
+            .diagnostics()
+            .entries
+            .iter()
+            .map(|e| e.code.to_string())
+            .collect(),
+        ..DataAnswers::default()
+    };
     for item in map.walk() {
         if let ItemKind::String { encoding, .. } = &item.kind {
             let encoding = match encoding {
@@ -1434,6 +1442,207 @@ pub struct DataAnswers {
     /// width, not the declared type's. `None`: no image was read, and a
     /// width is judged against the truth's base type.
     pub access: Option<BTreeMap<u32, u64>>,
+    /// The codes of the map's diagnostics (task K3h: the stripped witness
+    /// holds each removed source to its code).
+    pub codes: BTreeSet<String>,
+}
+
+// ---------------------------------------------------------------------------
+// The stripped witness (task K3h)
+// ---------------------------------------------------------------------------
+
+/// The code each removed source must produce on a stripped variant (the K3
+/// design's "The stripped witness"): (whether the variant removes the debug
+/// directory, whether it strips the relocations) -> the codes. POGO lives in
+/// the debug directory, so its absence is `PE0245`; stripped relocations are
+/// `PE0260`. Overwritten RTTI names remove no source the map can detect —
+/// the descriptors are still there, under other names — so they have no
+/// code: the eval judges the classes by the descriptor they name.
+pub fn expected_codes(removes_debug: bool, removes_relocations: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if removes_debug {
+        out.push(rdex::diagnostics::POGO_ABSENT);
+    }
+    if removes_relocations {
+        out.push(rdex::diagnostics::RELOCATIONS_STRIPPED);
+    }
+    out
+}
+
+/// The data map's answers on a stripped variant of `original`, in the
+/// terms of `original`'s truth (task K3h): the truth is shared, so what the
+/// eval measures from the binary itself — which literals the image
+/// references, the widths the code accesses — is taken from `original`, and
+/// a class named by an overwritten descriptor (`renamed`, (original,
+/// neutral) whole descriptor names) is judged under the name it replaced.
+pub fn variant_answers(
+    original: &PeImage,
+    variant: &PeImage,
+    renamed: &[(String, String)],
+) -> Answers {
+    let mut out = answers(variant);
+    out.data.string_reach = Some(image_references(original));
+    out.data.access = Some(image_access_widths(original));
+    let back: BTreeMap<String, String> = renamed
+        .iter()
+        .map(|(o, n)| (class_key_of_unique(n), class_key_of_unique(o)))
+        .collect();
+    out.data.classes = std::mem::take(&mut out.data.classes)
+        .into_iter()
+        .map(|(tier, rva, key)| {
+            let key = back.get(&key).cloned().unwrap_or(key);
+            (tier, rva, key)
+        })
+        .collect();
+    out
+}
+
+/// One claim a stripped variant makes wrong that the full build does not
+/// (task K3h).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NewWrong {
+    pub tier: String,
+    /// The row: an item kind (`<kind>` or `<kind>-child`), `width`,
+    /// `width-child`, `class`, `crt` or `atexit`.
+    pub kind: String,
+    /// Where, and what was claimed.
+    pub detail: String,
+}
+
+/// The ceiling on the wrong claims a stripped variant makes that its full
+/// build does not, per (variant key, row, tier), summed over the sixteen
+/// `globals` builds; a row not listed has cap 0, and growth past a cap
+/// turns `cargo xtask class-eval --witness` red. Every row here is a defect
+/// with its root cause named, kept visible, not excused: the cap is the
+/// measured count, and it only goes down as the cause is fixed.
+///
+/// measured: 2026-10-10 by `cargo xtask class-eval --witness rdex/tests/class_witness`
+pub const VARIANT_WRONG_CAPS: &[(&str, &str, &str, usize)] = &[
+    // Strings read from a word that holds an address (x64
+    // `__guard_dispatch_icall_fptr`, `__dyn_tls_init_callback`,
+    // `_pDestructExceptionObject`; x86 the same, and the first word of
+    // `tokenTable` and `LocaleNameToIndexTable`, a `const char*`): the code
+    // loads the word (`call [X]`, `mov r, [X]`), the reader takes that as a
+    // reference to a string at X, and the address's low bytes read as two or
+    // three characters and a zero. On the full build the base relocation at
+    // the word makes it a proven pointer, and a string holding a relocated
+    // word is refused (`references.rs`); with the relocations stripped
+    // nothing refuses it. And, on the x86 /Od /MT builds, strings starting
+    // two bytes into a literal (`"__based("` + 2, the undecorator's
+    // `push offset str+2`): the literal's own start was referenced only by
+    // relocated words of a pointer table, which a stripped image does not
+    // vouch for, so the literal is not claimed and its suffix is.
+    ("norelocs", "string", "inferred", 18),
+    ("stripped", "string", "inferred", 18),
+    // Widths at addresses the code names only through an indexed absolute
+    // operand (`mov ecx, [edx*4 + g_const_table]`, x86): rdex's code scan
+    // counts the displacement as an access at its width, the eval's own
+    // measure (`image_access_widths`) counts only operands with no base and
+    // no index, so the two disagree and the claim is judged wrong. On the
+    // full build a proven relocated pointer covered those words (a pointer
+    // table's slot, a `const char*` member), so no width item was emitted
+    // there. Measured: counting indexed operands in the eval removes every
+    // one of these rows, and 44 of the 58 proven width claims wrong on the
+    // full builds (all x86), whose precision goes from 96.21% to 99.08%.
+    ("norelocs", "width", "proven", 17),
+    ("norelocs", "width-child", "proven", 26),
+    ("stripped", "width", "proven", 17),
+    ("stripped", "width-child", "proven", 26),
+];
+
+/// The cap [`VARIANT_WRONG_CAPS`] holds a row to, 0 for a row it does not
+/// list.
+pub fn variant_wrong_cap(variant: &str, kind: &str, tier: &str) -> usize {
+    VARIANT_WRONG_CAPS
+        .iter()
+        .find(|(v, k, t, _)| *v == variant && *k == kind && *t == tier)
+        .map_or(0, |(_, _, _, cap)| *cap)
+}
+
+/// The rows over their cap: `totals` is the new wrong claims by (variant
+/// key, row, tier), summed over the builds measured.
+pub fn variant_wrong_over_caps(totals: &BTreeMap<(String, String, String), usize>) -> Vec<String> {
+    totals
+        .iter()
+        .filter(|((v, k, t), n)| **n > variant_wrong_cap(v, k, t))
+        .map(|((v, k, t), n)| {
+            format!(
+                "{n} {t} {k} claims on the `{v}` variants are wrong where the full builds' are not, above VARIANT_WRONG_CAPS ({}): with fewer sources the map said something wrong; read them with CLASS_EVAL_DIFF=1",
+                variant_wrong_cap(v, k, t)
+            )
+        })
+        .collect()
+}
+
+/// The judged claims of `variant` that are wrong and not wrong on the full
+/// build (`full`), at the proven and inferred tiers (task K3h: with fewer
+/// sources the map must say less, never something wrong; a claim wrong on
+/// the full build too is the full build's finding, reported there).
+pub fn new_wrong_claims(truth: &Truth, full: &DataAnswers, variant: &DataAnswers) -> Vec<NewWrong> {
+    let wrong = |answers: &DataAnswers| -> BTreeSet<(String, String, u32)> {
+        let mut judged = judge_items(truth, answers);
+        judged.extend(judge_widths(truth, answers));
+        judged
+            .into_iter()
+            .filter(|((_, tier), _)| tier == "proven" || tier == "inferred")
+            .flat_map(|((kind, tier), row)| {
+                row.wrong
+                    .into_iter()
+                    .map(move |(start, _)| (tier.clone(), kind.clone(), start))
+            })
+            .collect()
+    };
+    let before = wrong(full);
+    let mut out: Vec<NewWrong> = wrong(variant)
+        .difference(&before)
+        .map(|(tier, kind, start)| NewWrong {
+            tier: tier.clone(),
+            kind: kind.clone(),
+            detail: format!("{start:#x}"),
+        })
+        .collect();
+    let new = |tier: &str, kind: &str, detail: String| NewWrong {
+        tier: tier.to_string(),
+        kind: kind.to_string(),
+        detail,
+    };
+    // A class the variant names at a global that is not the truth's class
+    // there nor a base of it (`data-class-atleast`), and that the full
+    // build does not name.
+    let truth_classes: BTreeSet<(u32, String)> = truth
+        .data
+        .gdata
+        .iter()
+        .filter_map(|d| Some((d.rva, d.class.clone()?)))
+        .collect();
+    for (tier, rva, class) in &variant.classes {
+        let right = truth_classes
+            .iter()
+            .any(|(r, c)| r == rva && (c == class || derives_from(truth, c, class)));
+        if (tier == "proven" || tier == "inferred")
+            && !right
+            && !full.classes.contains(&(tier.clone(), *rva, class.clone()))
+        {
+            out.push(new(tier, "class", format!("{class} at {rva:#x}")));
+        }
+    }
+    // A CRT table's bounds or an `atexit` entry the truth does not state.
+    let strict = |tier: &str| tier == "proven" || tier == "inferred";
+    for claim @ (tier, letter, a, z) in &variant.crt {
+        if strict(tier)
+            && truth.data.crt.get(letter) != Some(&(*a, *z))
+            && !full.crt.contains(claim)
+        {
+            out.push(new(tier, "crt", format!("__x{letter} at {a:#x}..{z:#x}")));
+        }
+    }
+    let registered: BTreeSet<u32> = truth.data.atexits.iter().map(|(f, _, _)| *f).collect();
+    for claim @ (tier, function) in &variant.atexit {
+        if strict(tier) && !registered.contains(function) && !full.atexit.contains(claim) {
+            out.push(new(tier, "atexit", format!("{function:#x}")));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

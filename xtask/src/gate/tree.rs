@@ -620,8 +620,10 @@ mod tests {
             "rdex/tests/class_witness/replay.expected",
             "rdex/tests/class_witness/manifest.tsv",
             "rdex/tests/class_witness/bin/witness-x86-nogr-o2.bin",
-            // Task K3h: the pinned globals build the data floors replay.
+            // Task K3h: the pinned globals build the data floors replay,
+            // and the transformations its stripped variants are made by.
             "rdex/tests/class_witness/bin/globals-x86-nogr-o2-md.bin",
+            "rdex/tests/class_witness/strip.rs",
             // Task DUMP-CORPUS: the cdb text and the truth excerpt the
             // corpus tests include, and the committed matrix spec.
             "xtask/src/corpus/fixtures/cdb_heap_list.txt",

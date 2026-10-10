@@ -434,3 +434,329 @@ globals-x86-nogr-o2-md	floor	unjudged structure	proven	claims<=7
 globals-x86-nogr-o2-md	floor	unjudged width layout-unknown	proven	claims<=1
 globals-x86-nogr-o2-md	floor	reach global security-cookie	proven	claims<=1
 globals-x86-nogr-o2-md	floor	reach structure header-directory	proven	claims<=1
+globals-x86-nogr-o2-md~nodebug	floor	data-vtable	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-vtable	inferred	precision=100	recall>=4/7
+globals-x86-nogr-o2-md~nodebug	floor	data-vtable-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-vtable-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-vtable-recall	inferred	recall>=4/7
+globals-x86-nogr-o2-md~nodebug	floor	data-rtti	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-rtti	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-rtti-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-rtti-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-string	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-string	inferred	precision=100	recall>=3/3
+globals-x86-nogr-o2-md~nodebug	floor	data-string-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-string-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-string-recall	inferred	recall>=3/3
+globals-x86-nogr-o2-md~nodebug	floor	data-import-slot	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-import-slot	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-import-slot-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-import-slot-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-import-slot-recall	proven	recall>=38/38
+globals-x86-nogr-o2-md~nodebug	floor	data-crt-table	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-crt-table	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~nodebug	floor	data-crt-table-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-crt-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-crt-table-recall	inferred	recall>=2/5
+globals-x86-nogr-o2-md~nodebug	floor	data-tls-callbacks	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-tls-callbacks	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-tls-callbacks-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-tls-callbacks-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table	candidate	precision>=2/3	recall>=2/8
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-table-recall	candidate	recall>=2/8
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer	proven	precision=100	recall>=3/8
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-pointer-recall	proven	recall>=3/8
+globals-x86-nogr-o2-md~nodebug	floor	data-global	proven	precision=100	recall>=3/30
+globals-x86-nogr-o2-md~nodebug	floor	data-global	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-recall	proven	recall>=3/30
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class-array	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class-array	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class-array-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-global-class-array-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-structure	proven	precision=100	recall>=2/2
+globals-x86-nogr-o2-md~nodebug	floor	data-structure	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-structure-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-structure-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-structure-recall	proven	recall>=2/2
+globals-x86-nogr-o2-md~nodebug	floor	data-class-exact	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-class-exact	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-class-atleast	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-class-atleast	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-s1-class	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-s1-class	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-width	proven	precision>=32/35	recall>=17/21
+globals-x86-nogr-o2-md~nodebug	floor	data-width	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-width-child	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	data-width-child	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	crt-bounds	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	crt-bounds	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~nodebug	floor	tls-bounds	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	tls-bounds	inferred	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	atexit-entries	proven	precision=100
+globals-x86-nogr-o2-md~nodebug	floor	atexit-entries	inferred	precision=100	recall>=8/8
+globals-x86-nogr-o2-md~nodebug	floor	unjudged pointer-table	candidate	claims<=3
+globals-x86-nogr-o2-md~nodebug	floor	unjudged pointer	proven	claims<=4
+globals-x86-nogr-o2-md~nodebug	floor	unjudged pointer layout-unknown	proven	claims<=1
+globals-x86-nogr-o2-md~nodebug	floor	unjudged pointer-child	proven	claims<=6
+globals-x86-nogr-o2-md~nodebug	floor	unjudged structure	proven	claims<=2
+globals-x86-nogr-o2-md~nodebug	floor	unjudged width layout-unknown	proven	claims<=1
+globals-x86-nogr-o2-md~nodebug	floor	reach global security-cookie	proven	claims<=1
+globals-x86-nogr-o2-md~nodebug	floor	reach structure header-directory	proven	claims<=1
+globals-x86-nogr-o2-md~norelocs	floor	data-vtable	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-vtable	inferred	precision=100	recall>=4/7
+globals-x86-nogr-o2-md~norelocs	floor	data-vtable-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-vtable-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-vtable-recall	inferred	recall>=4/7
+globals-x86-nogr-o2-md~norelocs	floor	data-rtti	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-rtti	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-rtti-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-rtti-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-string	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-string	inferred	precision=100	recall>=3/3
+globals-x86-nogr-o2-md~norelocs	floor	data-string-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-string-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-string-recall	inferred	recall>=3/3
+globals-x86-nogr-o2-md~norelocs	floor	data-import-slot	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-import-slot	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-import-slot-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-import-slot-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-import-slot-recall	proven	recall>=38/38
+globals-x86-nogr-o2-md~norelocs	floor	data-crt-table	proven	precision=100	recall>=3/5
+globals-x86-nogr-o2-md~norelocs	floor	data-crt-table	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~norelocs	floor	data-crt-table-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-crt-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-crt-table-recall	proven	recall>=3/5
+globals-x86-nogr-o2-md~norelocs	floor	data-crt-table-recall	inferred	recall>=2/5
+globals-x86-nogr-o2-md~norelocs	floor	data-tls-callbacks	proven	precision=100	recall>=1/1
+globals-x86-nogr-o2-md~norelocs	floor	data-tls-callbacks	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-tls-callbacks-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-tls-callbacks-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-tls-callbacks-recall	proven	recall>=1/1
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table	candidate	precision>=2/3	recall>=2/8
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-table-recall	candidate	recall>=2/8
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-pointer-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md~norelocs	floor	data-global	proven	precision=100	recall>=3/30
+globals-x86-nogr-o2-md~norelocs	floor	data-global	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-recall	proven	recall>=3/30
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class-array	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class-array	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class-array-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-global-class-array-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-structure	proven	precision=100	recall>=2/2
+globals-x86-nogr-o2-md~norelocs	floor	data-structure	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-structure-child	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-structure-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-structure-recall	proven	recall>=2/2
+globals-x86-nogr-o2-md~norelocs	floor	data-class-exact	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-class-exact	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-class-atleast	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-class-atleast	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-s1-class	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-s1-class	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-width	proven	precision>=36/39	recall>=18/21
+globals-x86-nogr-o2-md~norelocs	floor	data-width	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	data-width-child	proven	precision>=0/3
+globals-x86-nogr-o2-md~norelocs	floor	data-width-child	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	crt-bounds	proven	precision=100	recall>=3/5
+globals-x86-nogr-o2-md~norelocs	floor	crt-bounds	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~norelocs	floor	tls-bounds	proven	precision=100	recall>=1/1
+globals-x86-nogr-o2-md~norelocs	floor	tls-bounds	inferred	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	atexit-entries	proven	precision=100
+globals-x86-nogr-o2-md~norelocs	floor	atexit-entries	inferred	precision=100	recall>=8/8
+globals-x86-nogr-o2-md~norelocs	floor	unjudged pointer-table	candidate	claims<=3
+globals-x86-nogr-o2-md~norelocs	floor	unjudged structure	proven	claims<=6
+globals-x86-nogr-o2-md~norelocs	floor	unjudged width layout-unknown	proven	claims<=2
+globals-x86-nogr-o2-md~norelocs	floor	reach global security-cookie	proven	claims<=1
+globals-x86-nogr-o2-md~norelocs	floor	reach structure header-directory	proven	claims<=1
+globals-x86-nogr-o2-md~nonames	floor	data-vtable	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-vtable	inferred	precision=100	recall>=4/7
+globals-x86-nogr-o2-md~nonames	floor	data-vtable-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-vtable-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-vtable-recall	inferred	recall>=4/7
+globals-x86-nogr-o2-md~nonames	floor	data-rtti	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-rtti	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-rtti-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-rtti-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-string	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-string	inferred	precision=100	recall>=3/3
+globals-x86-nogr-o2-md~nonames	floor	data-string-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-string-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-string-recall	inferred	recall>=3/3
+globals-x86-nogr-o2-md~nonames	floor	data-import-slot	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-import-slot	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-import-slot-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-import-slot-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-import-slot-recall	proven	recall>=38/38
+globals-x86-nogr-o2-md~nonames	floor	data-crt-table	proven	precision=100	recall>=3/5
+globals-x86-nogr-o2-md~nonames	floor	data-crt-table	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~nonames	floor	data-crt-table-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-crt-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-crt-table-recall	proven	recall>=3/5
+globals-x86-nogr-o2-md~nonames	floor	data-crt-table-recall	inferred	recall>=2/5
+globals-x86-nogr-o2-md~nonames	floor	data-tls-callbacks	proven	precision=100	recall>=1/1
+globals-x86-nogr-o2-md~nonames	floor	data-tls-callbacks	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-tls-callbacks-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-tls-callbacks-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-tls-callbacks-recall	proven	recall>=1/1
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table	candidate	precision>=2/3	recall>=2/8
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-table-recall	candidate	recall>=2/8
+globals-x86-nogr-o2-md~nonames	floor	data-pointer	proven	precision=100	recall>=3/8
+globals-x86-nogr-o2-md~nonames	floor	data-pointer	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-pointer-recall	proven	recall>=3/8
+globals-x86-nogr-o2-md~nonames	floor	data-global	proven	precision=100	recall>=3/30
+globals-x86-nogr-o2-md~nonames	floor	data-global	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-recall	proven	recall>=3/30
+globals-x86-nogr-o2-md~nonames	floor	data-global-class	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class-array	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class-array	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class-array-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-global-class-array-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-structure	proven	precision=100	recall>=2/2
+globals-x86-nogr-o2-md~nonames	floor	data-structure	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-structure-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-structure-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-structure-recall	proven	recall>=2/2
+globals-x86-nogr-o2-md~nonames	floor	data-class-exact	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-class-exact	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-class-atleast	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-class-atleast	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-s1-class	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-s1-class	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-width	proven	precision>=32/35	recall>=17/21
+globals-x86-nogr-o2-md~nonames	floor	data-width	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-width-child	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	data-width-child	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	crt-bounds	proven	precision=100	recall>=3/5
+globals-x86-nogr-o2-md~nonames	floor	crt-bounds	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~nonames	floor	tls-bounds	proven	precision=100	recall>=1/1
+globals-x86-nogr-o2-md~nonames	floor	tls-bounds	inferred	precision=100
+globals-x86-nogr-o2-md~nonames	floor	atexit-entries	proven	precision=100
+globals-x86-nogr-o2-md~nonames	floor	atexit-entries	inferred	precision=100	recall>=8/8
+globals-x86-nogr-o2-md~nonames	floor	unjudged pointer-table	candidate	claims<=3
+globals-x86-nogr-o2-md~nonames	floor	unjudged pointer	proven	claims<=4
+globals-x86-nogr-o2-md~nonames	floor	unjudged pointer layout-unknown	proven	claims<=1
+globals-x86-nogr-o2-md~nonames	floor	unjudged pointer-child	proven	claims<=6
+globals-x86-nogr-o2-md~nonames	floor	unjudged structure	proven	claims<=7
+globals-x86-nogr-o2-md~nonames	floor	unjudged width layout-unknown	proven	claims<=1
+globals-x86-nogr-o2-md~nonames	floor	reach global security-cookie	proven	claims<=1
+globals-x86-nogr-o2-md~nonames	floor	reach structure header-directory	proven	claims<=1
+globals-x86-nogr-o2-md~stripped	floor	data-vtable	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-vtable	inferred	precision=100	recall>=4/7
+globals-x86-nogr-o2-md~stripped	floor	data-vtable-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-vtable-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-vtable-recall	inferred	recall>=4/7
+globals-x86-nogr-o2-md~stripped	floor	data-rtti	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-rtti	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-rtti-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-rtti-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-string	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-string	inferred	precision=100	recall>=3/3
+globals-x86-nogr-o2-md~stripped	floor	data-string-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-string-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-string-recall	inferred	recall>=3/3
+globals-x86-nogr-o2-md~stripped	floor	data-import-slot	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-import-slot	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-import-slot-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-import-slot-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-import-slot-recall	proven	recall>=38/38
+globals-x86-nogr-o2-md~stripped	floor	data-crt-table	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-crt-table	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~stripped	floor	data-crt-table-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-crt-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-crt-table-recall	inferred	recall>=2/5
+globals-x86-nogr-o2-md~stripped	floor	data-tls-callbacks	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-tls-callbacks	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-tls-callbacks-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-tls-callbacks-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table	candidate	precision>=2/3	recall>=2/8
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-table-recall	candidate	recall>=2/8
+globals-x86-nogr-o2-md~stripped	floor	data-pointer	proven	precision=100	recall>=1/8
+globals-x86-nogr-o2-md~stripped	floor	data-pointer	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-pointer-recall	proven	recall>=1/8
+globals-x86-nogr-o2-md~stripped	floor	data-global	proven	precision=100	recall>=3/30
+globals-x86-nogr-o2-md~stripped	floor	data-global	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-recall	proven	recall>=3/30
+globals-x86-nogr-o2-md~stripped	floor	data-global-class	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class-array	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class-array	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class-array-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-global-class-array-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-structure	proven	precision=100	recall>=2/2
+globals-x86-nogr-o2-md~stripped	floor	data-structure	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-structure-child	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-structure-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-structure-recall	proven	recall>=2/2
+globals-x86-nogr-o2-md~stripped	floor	data-class-exact	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-class-exact	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-class-atleast	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-class-atleast	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-s1-class	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-s1-class	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-width	proven	precision>=36/39	recall>=18/21
+globals-x86-nogr-o2-md~stripped	floor	data-width	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	data-width-child	proven	precision>=0/3
+globals-x86-nogr-o2-md~stripped	floor	data-width-child	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	crt-bounds	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	crt-bounds	inferred	precision=100	recall>=2/5
+globals-x86-nogr-o2-md~stripped	floor	tls-bounds	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	tls-bounds	inferred	precision=100
+globals-x86-nogr-o2-md~stripped	floor	atexit-entries	proven	precision=100
+globals-x86-nogr-o2-md~stripped	floor	atexit-entries	inferred	precision=100	recall>=8/8
+globals-x86-nogr-o2-md~stripped	floor	unjudged pointer-table	candidate	claims<=3
+globals-x86-nogr-o2-md~stripped	floor	unjudged structure	proven	claims<=1
+globals-x86-nogr-o2-md~stripped	floor	unjudged width layout-unknown	proven	claims<=2
+globals-x86-nogr-o2-md~stripped	floor	reach global security-cookie	proven	claims<=1
+globals-x86-nogr-o2-md~stripped	floor	reach structure header-directory	proven	claims<=1
