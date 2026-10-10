@@ -1530,38 +1530,24 @@ pub struct NewWrong {
 /// measured count, and it only goes down as the cause is fixed.
 ///
 /// measured: 2026-10-10 by `cargo xtask class-eval --witness rdex/tests/class_witness`
-pub const VARIANT_WRONG_CAPS: &[(&str, &str, &str, usize)] = &[
-    // Strings read from a word that holds an address (x64
-    // `__guard_dispatch_icall_fptr`, `__dyn_tls_init_callback`,
-    // `_pDestructExceptionObject`; x86 the same, and the first word of
-    // `tokenTable` and `LocaleNameToIndexTable`, a `const char*`): the code
-    // loads the word (`call [X]`, `mov r, [X]`), the reader takes that as a
-    // reference to a string at X, and the address's low bytes read as two or
-    // three characters and a zero. On the full build the base relocation at
-    // the word makes it a proven pointer, and a string holding a relocated
-    // word is refused (`references.rs`); with the relocations stripped
-    // nothing refuses it. And, on the x86 /Od /MT builds, strings starting
-    // two bytes into a literal (`"__based("` + 2, the undecorator's
-    // `push offset str+2`): the literal's own start was referenced only by
-    // relocated words of a pointer table, which a stripped image does not
-    // vouch for, so the literal is not claimed and its suffix is.
-    ("norelocs", "string", "inferred", 18),
-    ("stripped", "string", "inferred", 18),
-    // Widths at addresses the code names only through an indexed absolute
-    // operand (`mov ecx, [edx*4 + g_const_table]`, x86): rdex's code scan
-    // counts the displacement as an access at its width, the eval's own
-    // measure (`image_access_widths`) counts only operands with no base and
-    // no index, so the two disagree and the claim is judged wrong. On the
-    // full build a proven relocated pointer covered those words (a pointer
-    // table's slot, a `const char*` member), so no width item was emitted
-    // there. Measured: counting indexed operands in the eval removes every
-    // one of these rows, and 44 of the 58 proven width claims wrong on the
-    // full builds (all x86), whose precision goes from 96.21% to 99.08%.
-    ("norelocs", "width", "proven", 17),
-    ("norelocs", "width-child", "proven", 26),
-    ("stripped", "width", "proven", 17),
-    ("stripped", "width-child", "proven", 26),
-];
+/// (task K3h-f: every row is at 0, so none is listed).
+///
+/// The rows K3h measured and K3h-f fixed, kept so a row that comes back can
+/// be read against its old cause:
+/// * `string`, inferred, 18 on `norelocs` and `stripped`: strings read from
+///   a pointer word. 3 were loads through the word (`call [X]`), which
+///   never start a string now (`code_scan`'s `DataReference::taken`); 7 the
+///   code takes the address of for real (`lea rcx, [__dyn_tls_init_callback]`),
+///   refused where the relocations were not read and the "string" ends
+///   inside one aligned word whose value is an image address
+///   (`references.rs`); 8 were tail-merged suffixes (`"__ptr64" + 2`), right
+///   by [`tail_merged`].
+/// * `width` 17 and `width-child` 26, proven, on `norelocs` and `stripped`:
+///   indexed absolute operands (`mov ecx, [edx*4 + g_const_table]`) counted
+///   as scalar accesses at the displacement; the code scan keeps them as
+///   array-base hints only, which [`fixed_memory_address`] states for the
+///   eval.
+pub const VARIANT_WRONG_CAPS: &[(&str, &str, &str, usize)] = &[];
 
 /// The cap [`VARIANT_WRONG_CAPS`] holds a row to, 0 for a row it does not
 /// list.
@@ -1975,7 +1961,7 @@ pub fn tail_merged(
             };
             truth.data.string_encodings.get(literal).map(String::as_str) == Some(*encoding)
                 && u64::from(end) == u64::from(*literal) + bytes
-                && (start - literal) % unit == 0
+                && (start - literal).is_multiple_of(unit)
         })
 }
 
@@ -2142,7 +2128,9 @@ pub fn unjudged_rows() -> Vec<String> {
 /// rows `replay.expected` holds; `class_witness_replay.rs` holds the rule).
 ///
 /// measured: 2026-10-09 by `cargo xtask class-eval --witness rdex/tests/class_witness`;
-/// the `layout unknown` rows 2026-10-10, after the truth's layouts (task K3h)
+/// the `layout unknown` rows 2026-10-10, after the truth's layouts (task K3h);
+/// `width` no-record 2026-10-10 again, after task K3h-f (108 -> 106: an
+/// access group is one item, and an indexed operand no access)
 pub const UNJUDGED_CAPS: &[(&str, &str, Unjudged, usize)] = &[
     // Literals the code references that no `??_C@` public names: a run of
     // characters inside an array, or a CRT string with a local name only.
@@ -2159,7 +2147,7 @@ pub const UNJUDGED_CAPS: &[(&str, &str, Unjudged, usize)] = &[
     ("pointer-child", "proven", Unjudged::NoRecord, 160),
     // Header-directory structures the PDB names nothing in.
     ("structure", "proven", Unjudged::NoRecord, 120),
-    ("width", "proven", Unjudged::NoRecord, 108),
+    ("width", "proven", Unjudged::NoRecord, 106),
     // Task K3h, `layout unknown`: claims inside a truth item whose type the
     // truth lays out no fields of. Until the truth carried a layout for
     // every aggregate global (`layout`/`member` records, task K3h item 1)
