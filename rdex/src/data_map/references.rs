@@ -494,7 +494,7 @@ pub(super) fn gather(
 /// and the word's value is an address inside the image.
 fn pointer_shaped(image: &PeImage, bytes: &[u8], rva: u32, end: u32) -> bool {
     let width: u32 = if image.is_64_bit() { 8 } else { 4 };
-    if rva % width != 0 || end.checked_sub(rva).is_none_or(|len| len > width) {
+    if !rva.is_multiple_of(width) || end.checked_sub(rva).is_none_or(|len| len > width) {
         return false;
     }
     let value = match bytes.get(..width as usize) {
@@ -507,7 +507,7 @@ fn pointer_shaped(image: &PeImage, bytes: &[u8], rva: u32, end: u32) -> bool {
     };
     value
         .checked_sub(image.base())
-        .is_some_and(|offset| offset < u64::from(image.size_of_image()))
+        .is_some_and(|offset| offset < image.size_of_image())
 }
 
 /// One reading of the bytes at a referenced address.
