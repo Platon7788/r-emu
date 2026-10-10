@@ -32,9 +32,11 @@
 //!   callback, which only task K3d's emulation certificate can vouch for);
 //! * **the bracket alone** (design T4): a run of function entries the
 //!   pointer-table scan found in read-only data, framed by null words, that
-//!   no source names: `Candidate` and [`CrtTableKind::Unclassified`]. It
-//!   cannot tell `__xc` from `__xp` or from any other null-terminated
-//!   callback list (the witness's decoy is one).
+//!   no source names, and whose two brackets the code names (task K3h-g;
+//!   the shape alone listed thousands of vtables on a large image):
+//!   `Candidate` and [`CrtTableKind::Unclassified`]. It cannot tell `__xc`
+//!   from `__xp` or from any other null-terminated callback list walked
+//!   from bracket to bracket.
 //!
 //! A kind no source reaches is a [`CrtSearch`] naming every method tried,
 //! with a `PE0247`. A found table's non-null slot that is not a function
@@ -144,6 +146,10 @@ pub(super) struct Inputs<'a> {
     pub(super) relocated: &'a [u32],
     /// Whether emulation certificates may run (task K3d).
     pub(super) certificates: bool,
+    /// The RVAs the code names at all, accessed or taken, ascending (task
+    /// K3h-g): a table found by its bracket shape alone is one only where
+    /// the code names both its brackets.
+    pub(super) named: &'a [u32],
 }
 
 /// One consumer call with constant arguments.
@@ -784,9 +790,26 @@ pub(super) fn table(
     Ok(())
 }
 
+/// Whether the code names both `a` and `z` (`named` ascending): how a
+/// table's walker takes its bounds, `_initterm(a, z)` or a loop from one
+/// bracket to the other.
+fn named_by_code(named: &[u32], a: u32, z: u32) -> bool {
+    named.binary_search(&a).is_ok() && named.binary_search(&z).is_ok()
+}
+
 /// Design T4: a run of function entries the scan found in read-only data,
-/// framed by null words, that no found table or `.CRT$` group holds — a
-/// `Candidate` table of no kind.
+/// framed by null words, that no found table or `.CRT$` group holds, and
+/// whose two brackets the code names — a `Candidate` table of no kind.
+///
+/// **The code naming both brackets** (task K3h-g) is the measured
+/// criterion: the bracket shape alone listed 6,409 candidate tables on a
+/// 127 MiB embedded-browser DLL and 245 on `mshtml.dll`, none of which
+/// became an item (each was a vtable or another function slice that a null
+/// word happens to precede and follow; the code names 6,189 of the browser
+/// DLL's at their first slot, as a vptr store does). The code names both
+/// brackets of 29 of them there, of none on `mshtml.dll`, and of none of
+/// the class witness's two (its decoy callback list is walked from its
+/// first slot, so it is no candidate now).
 fn bracket_shapes(
     found: &mut Found,
     inputs: &Inputs<'_>,
@@ -825,7 +848,11 @@ fn bracket_shapes(
                 .any(|t| t.start <= x && x <= t.end)
                 || crt_groups.iter().any(|(s, e)| *s <= x && x < *e)
         };
-        if held(a) || held(z) || bracket(inputs.image, a, z, width).is_err() {
+        if held(a)
+            || held(z)
+            || !named_by_code(inputs.named, a, z)
+            || bracket(inputs.image, a, z, width).is_err()
+        {
             continue;
         }
         let proofs = vec![

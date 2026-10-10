@@ -48,7 +48,7 @@ use object::pe;
 
 use super::arbiter::{Claim, Word};
 use super::{Ceilings, ItemExtent, ItemKind, PartialReason, PointerTarget, StringEncoding};
-use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
+use crate::cancel::{Cancelled, Checkpoint, Heavy, PER_ITEM};
 use crate::diagnostics::{
     DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, Diagnostics, Refusal, STRING_UNTERMINATED,
 };
@@ -259,18 +259,17 @@ impl Scan {
     }
 }
 
-/// The widths and strings of `parsed`. `words` are the relocated words the
-/// map gathered; `relocated_words_read` says the base relocations were read,
-/// so `words` is every pointer word the image has.
-pub(super) fn gather(
+/// The code's data references in `parsed`: the access groups of its data
+/// sections, the addresses it takes, starts at, names and writes (task
+/// K3h-g: split from [`gather`], which reads the strings, so the CRT search
+/// can read what the code names).
+pub(super) fn scan<'c, 'p>(
     parsed: &ParsedImage<'_>,
-    words: &[Word],
-    relocated_words_read: bool,
     ceilings: &Ceilings,
-    checkpoint: &Checkpoint<'_>,
+    checkpoint: &'c Checkpoint<'p>,
     diagnostics: &mut Diagnostics,
     partial: &mut Vec<PartialReason>,
-) -> Result<Found, Cancelled> {
+) -> Result<Scanned<'c, 'p>, Cancelled> {
     let image = parsed.image();
     let base = image.base();
     let sections = sections_of(image);
@@ -396,6 +395,65 @@ pub(super) fn gather(
         }
     }
     drop(refs);
+    Ok(Scanned {
+        groups,
+        candidates,
+        starts,
+        named,
+        written,
+    })
+}
+
+/// String candidates: rva -> (the first code site taking it, the first
+/// relocated word pointing at it).
+type Candidates = BTreeMap<u32, (Option<u64>, Option<u32>)>;
+
+/// What the code scan says of the data ([`scan`]), before the strings: read
+/// ahead of the CRT search (task K3h-g), which holds a table found by its
+/// bracket shape alone to the code naming both its brackets. Behind guards,
+/// as the scan's maps were (task K3h).
+pub(super) struct Scanned<'c, 'p> {
+    groups: Heavy<'c, 'p, Vec<AccessGroup>>,
+    /// rva -> (the first code site taking it, the first relocated word).
+    candidates: Heavy<'c, 'p, Candidates>,
+    starts: Heavy<'c, 'p, Vec<u32>>,
+    named: Heavy<'c, 'p, Vec<u32>>,
+    written: Heavy<'c, 'p, Vec<u32>>,
+}
+
+impl Scanned<'_, '_> {
+    /// The RVAs the code names at all, accessed or taken, ascending.
+    pub(super) fn named(&self) -> &[u32] {
+        &self.named
+    }
+}
+
+/// The strings of `parsed` from what the code scan found and the relocated
+/// words: `words` are the relocated words the map gathered;
+/// `relocated_words_read` says the base relocations were read, so `words` is
+/// every pointer word the image has.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gather(
+    parsed: &ParsedImage<'_>,
+    scanned: Scanned<'_, '_>,
+    words: &[Word],
+    relocated_words_read: bool,
+    ceilings: &Ceilings,
+    checkpoint: &Checkpoint<'_>,
+    diagnostics: &mut Diagnostics,
+    partial: &mut Vec<PartialReason>,
+) -> Result<Found, Cancelled> {
+    let image = parsed.image();
+    let base = image.base();
+    let sections = sections_of(image);
+    let mut stride = checkpoint.stride(PER_ITEM);
+    let Scanned {
+        groups,
+        mut candidates,
+        starts,
+        named,
+        written,
+    } = scanned;
     let mut relocated: Vec<(u32, u32)> = Vec::new();
     for word in words {
         if stride.tick() {

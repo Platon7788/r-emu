@@ -19,8 +19,19 @@ fn gathered(
 ) -> (Found, Diagnostics, Vec<PartialReason>) {
     let mut diagnostics = Diagnostics::new();
     let mut partial = Vec::new();
+    let parsed = ParsedImage::new(image);
+    let checkpoint = Checkpoint::never();
+    let scanned = super::super::references::scan(
+        &parsed,
+        ceilings,
+        &checkpoint,
+        &mut diagnostics,
+        &mut partial,
+    )
+    .expect("no probe");
     let found = gather(
-        &ParsedImage::new(image),
+        &parsed,
+        scanned,
         &[],
         relocated_words_read,
         ceilings,

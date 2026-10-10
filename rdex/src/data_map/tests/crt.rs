@@ -473,6 +473,7 @@ fn hostile_a_sum_over_image_values_that_overflows_is_a_coded_refusal() {
         width: 8,
         relocated: &[],
         certificates: true,
+        named: &[],
     };
     let checkpoint = Checkpoint::never();
     let mut found = Found::default();

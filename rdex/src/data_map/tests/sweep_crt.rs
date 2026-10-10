@@ -146,6 +146,8 @@ struct Given<'a> {
     pogo: bool,
     tables: &'a [PtrTable],
     certificates: bool,
+    /// What the code names; `None`: what the image's own code scan finds.
+    named: Option<&'a [u32]>,
 }
 
 impl Given<'_> {
@@ -156,6 +158,7 @@ impl Given<'_> {
             pogo: false,
             tables: &[],
             certificates: false,
+            named: None,
         }
     }
 }
@@ -173,6 +176,14 @@ fn search_under(
         .iter()
         .map(|(rva, size, name)| (*rva, *size, name.to_string()))
         .collect();
+    let scanned = crate::data_map::references::scan(
+        &ParsedImage::new(image),
+        &crate::data_map::Ceilings::default(),
+        checkpoint,
+        &mut Diagnostics::new(),
+        &mut Vec::new(),
+    )?;
+    let scanned = scanned.named().to_vec();
     let inputs = Inputs {
         image,
         functions,
@@ -183,6 +194,7 @@ fn search_under(
         width: if image.is_64_bit() { 8 } else { 4 },
         relocated: &[],
         certificates: given.certificates,
+        named: given.named.unwrap_or(&scanned),
     };
     crt::find(&inputs, checkpoint)
 }
@@ -976,6 +988,7 @@ fn read_table(image: &PeImage, tables: &[PtrTable], (a, z): (u32, u32)) -> Found
         width: 8,
         relocated: &[],
         certificates: false,
+        named: &[],
     };
     let mut found = Found::default();
     crt::table(
@@ -1096,6 +1109,9 @@ fn a_ninth_stray_slot_is_counted_past_the_listed_eight() {
 // The bracket alone (design T4)
 // ===========================================================================
 
+/// The brackets [`A`] and [`Z`], as the code names them.
+const NAMED: &[u32] = &[A, Z];
+
 #[test]
 fn a_bracketed_run_nothing_holds_is_a_candidate_table() {
     let tables = [run(A + 8, 1)];
@@ -1103,6 +1119,7 @@ fn a_bracketed_run_nothing_holds_is_a_candidate_table() {
         &image(rets(), rdata()),
         &Given {
             tables: &tables,
+            named: Some(NAMED),
             ..Given::nothing()
         },
     );
@@ -1110,6 +1127,62 @@ fn a_bracketed_run_nothing_holds_is_a_candidate_table() {
         listed(&found),
         vec![(CrtTableKind::Unclassified, A, Z, Tier::Candidate)]
     );
+}
+
+/// Task K3h-g: the bracket shape alone is no table. One the code names at
+/// neither bracket, or at one of the two (a vtable's first slot, named by
+/// its vptr stores, is the common case), is no candidate; one the code
+/// names at both, as `lea rcx, [a]; lea rdx, [z]` does, is. Measured on a
+/// 127 MiB embedded-browser DLL: 6,409 candidates by the shape alone, 29
+/// named at both brackets.
+#[test]
+fn a_bracketed_run_is_a_candidate_only_where_the_code_names_both_brackets() {
+    let tables = [run(A + 8, 1)];
+    for (named, expected) in [
+        (&[][..], vec![]),
+        (&[A][..], vec![]),
+        (&[Z][..], vec![]),
+        (&[A + 8][..], vec![]),
+        (
+            &[A, A + 8, Z][..],
+            vec![(CrtTableKind::Unclassified, A, Z, Tier::Candidate)],
+        ),
+    ] {
+        let found = search(
+            &image(rets(), rdata()),
+            &Given {
+                tables: &tables,
+                named: Some(named),
+                ..Given::nothing()
+            },
+        );
+        assert_eq!(listed(&found), expected, "named {named:x?}");
+    }
+    // The code itself, read by the code scan: two `lea`s of the brackets
+    // and no consumer call.
+    let mut code = rets();
+    lea_rcx(&mut code, 0x1100, A);
+    lea_rdx(&mut code, 0x1107, Z);
+    let found = search(
+        &image(code, rdata()),
+        &Given {
+            tables: &tables,
+            ..Given::nothing()
+        },
+    );
+    assert_eq!(
+        listed(&found),
+        vec![(CrtTableKind::Unclassified, A, Z, Tier::Candidate)],
+        "the code scan names both brackets"
+    );
+    let found = search(
+        &image(rets(), rdata()),
+        &Given {
+            tables: &tables,
+            ..Given::nothing()
+        },
+    );
+    assert_eq!(listed(&found), vec![], "code of `ret`s names neither");
 }
 
 #[test]
@@ -1121,13 +1194,15 @@ fn a_run_without_a_null_bracket_before_it_is_no_table() {
         &image(rets(), rdata),
         &Given {
             tables: &tables,
+            named: Some(NAMED),
             ..Given::nothing()
         },
     );
     assert_eq!(listed(&found), vec![], "the bracket does not hold");
 }
 
-/// `(a, z)` of the found table from one consumer call, and the runs.
+/// `(a, z)` of the found table from one consumer call, and the runs; the
+/// code names every bracket the tests use.
 fn found_table_and_runs(tables: &[PtrTable]) -> Found {
     let mut code = rets();
     consumer(&mut code, CALLS, A, Z);
@@ -1137,6 +1212,7 @@ fn found_table_and_runs(tables: &[PtrTable]) -> Found {
         &Given {
             imports: Some(&imports),
             tables,
+            named: Some(&[A, Z, Z + 0x10, 0x2200, 0x2210]),
             ..Given::nothing()
         },
     )
@@ -1189,6 +1265,7 @@ fn a_run_whose_bracket_a_crt_group_holds_is_no_table_and_one_past_the_group_is()
                 groups: &groups,
                 pogo: true,
                 tables: &tables,
+                named: Some(NAMED),
                 ..Given::nothing()
             },
         );

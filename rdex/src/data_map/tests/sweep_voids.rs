@@ -135,6 +135,7 @@ fn consumer_in_third_section(characteristics: u32) -> Vec<(CrtTableKind, u32, u3
             width: 8,
             relocated: &[],
             certificates: false,
+            named: &[],
         },
         &Checkpoint::never(),
     )
@@ -189,12 +190,23 @@ fn an_unpaired_surrogate_inside_an_unterminated_wide_run_makes_no_run() {
         };
         let mut diagnostics = Diagnostics::new();
         let mut partial = Vec::new();
+        let parsed = ParsedImage::new(&image);
+        let checkpoint = Checkpoint::never();
+        let scanned = crate::data_map::references::scan(
+            &parsed,
+            &ceilings,
+            &checkpoint,
+            &mut diagnostics,
+            &mut partial,
+        )
+        .expect("no probe");
         crate::data_map::references::gather(
-            &ParsedImage::new(&image),
+            &parsed,
+            scanned,
             &[],
             true,
             &ceilings,
-            &Checkpoint::never(),
+            &checkpoint,
             &mut diagnostics,
             &mut partial,
         )
