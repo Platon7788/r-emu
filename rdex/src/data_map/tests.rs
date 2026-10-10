@@ -689,18 +689,25 @@ fn hostile_claims_overlapping_nested_and_repeated_stay_inside_every_ceiling() {
                 reached,
                 cap,
             } => {
-                assert!(*reached > 0 && *cap > 0, "{limit}");
+                // A ceiling reached names a count past its cap (task K3h-d:
+                // the two contested ceilings were one row, which named the
+                // image's cap of 1 Mi with a count of 200).
+                assert!(*reached > *cap && *cap > 0, "{limit}: {reached} of {cap}");
                 *limit
             }
             other => panic!("{other:?}"),
         })
         .collect();
+    assert!(
+        !limits.contains(&"MAX_DATA_CONTESTED_PER_IMAGE"),
+        "only the per-item ceiling turned contested claims away: {limits:?}"
+    );
     for limit in [
         "MAX_DATA_ARBITER_STEPS",
         "MAX_DATA_NESTING_DEPTH",
         "MAX_DATA_PROOFS_PER_ITEM",
         "MAX_DATA_DIAGNOSTICS_PER_IMAGE",
-        "MAX_DATA_CONTESTED_PER_ITEM and MAX_DATA_CONTESTED_PER_IMAGE",
+        "MAX_DATA_CONTESTED_PER_ITEM",
     ] {
         assert!(limits.contains(&limit), "{limit} not reached: {limits:?}");
     }
@@ -708,6 +715,55 @@ fn hostile_claims_overlapping_nested_and_repeated_stay_inside_every_ceiling() {
         arbitration.diagnostics.by_code(DATA_MAP_CEILING).len(),
         limits.len(),
         "one PE0259 per ceiling reached"
+    );
+}
+
+/// Task K3h-d: the image's ceiling on contested claims is its own row,
+/// named with its own cap and the claims it saw, apart from the per-item
+/// ceiling (one row named both, with the image's cap and a count below it).
+#[test]
+fn the_images_contested_ceiling_is_named_apart_from_the_items() {
+    // Five items, each contested by one claim of another kind at its tier.
+    let mut claims = Vec::new();
+    for i in 0..5u32 {
+        claims.push(c(i * 0x10, i * 0x10 + 8, vtable(), Tier::Inferred));
+        claims.push(c(
+            i * 0x10,
+            i * 0x10 + 8,
+            structure(HeaderStructure::LoadConfig),
+            Tier::Inferred,
+        ));
+    }
+    let ceilings = Ceilings {
+        contested: 3,
+        ..Ceilings::default()
+    };
+    let checkpoint = Checkpoint::never();
+    let mut arbiter = Arbiter::new(&ceilings, 0);
+    arbiter.place_all(claims, &checkpoint).expect("no probe");
+    let layout = Layout {
+        sections: Vec::new(),
+        origin: ValueOrigin::File,
+    };
+    let (items, arbitration) = arbiter.finish(&layout, &[], &checkpoint).expect("no probe");
+    let kept: usize = items.iter().map(|i| i.contested.len()).sum();
+    assert_eq!(kept, 3, "the image keeps its three");
+    let ceilings_reached: Vec<(&str, u64, u64)> = arbitration
+        .partial
+        .iter()
+        .filter_map(|r| match r {
+            PartialReason::Ceiling {
+                limit,
+                cap,
+                reached,
+            } => Some((*limit, *cap, *reached)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ceilings_reached,
+        vec![("MAX_DATA_CONTESTED_PER_IMAGE", 3, 10)],
+        "ten contested claims (two per item) met the image's cap of three"
     );
 }
 

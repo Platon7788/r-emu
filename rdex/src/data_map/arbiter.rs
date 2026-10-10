@@ -266,7 +266,10 @@ struct Ctx {
     exhausted: bool,
     items: Counter,
     nesting: Counter,
+    /// Contested claims kept, and those the image's ceiling turned away.
     contested: Counter,
+    /// Contested claims an item's ceiling turned away (`kept` unused).
+    contested_on_item: Counter,
     proofs: Counter,
     findings: Counter,
     unplaced: u64,
@@ -294,15 +297,18 @@ impl Ctx {
         }
     }
 
-    /// Keep `claim` on `item`, under the per-item and the per-image ceiling.
+    /// Keep `claim` on `item`, under the per-item and the per-image ceiling;
+    /// a claim past one is counted against the ceiling that turned it away
+    /// (task K3h-d: the two were one count, so a map whose one item reached
+    /// its 64 said the image's ceiling of 1 Mi was reached at 200).
     fn contest(&mut self, item: &mut DataItem, claim: ContestedClaim) {
-        if item.contested.len() < self.ceilings.contested_per_item
-            && self.contested.kept < self.ceilings.contested as u64
-        {
+        if item.contested.len() >= self.ceilings.contested_per_item {
+            self.contested_on_item.dropped += 1;
+        } else if self.contested.kept >= self.ceilings.contested as u64 {
+            self.contested.dropped += 1;
+        } else {
             self.contested.kept += 1;
             item.contested.push(claim);
-        } else {
-            self.contested.dropped += 1;
         }
     }
 
@@ -408,6 +414,7 @@ impl Arbiter {
                 items: Counter::default(),
                 nesting: Counter::default(),
                 contested: Counter::default(),
+                contested_on_item: Counter::default(),
                 proofs: Counter::default(),
                 findings: Counter::default(),
                 unplaced: 0,
@@ -653,7 +660,7 @@ impl Arbiter {
     /// reached, naming the count reached.
     fn ceilings_reached(&mut self) -> Vec<PartialReason> {
         let c = self.ctx.ceilings;
-        let rows: [(&'static str, u64, u64, u64, &str); 6] = [
+        let rows: [(&'static str, u64, u64, u64, &str); 7] = [
             (
                 "MAX_DATA_ITEMS_PER_IMAGE",
                 c.items as u64,
@@ -669,11 +676,18 @@ impl Arbiter {
                 "claims nested deeper are not in the map",
             ),
             (
-                "MAX_DATA_CONTESTED_PER_ITEM and MAX_DATA_CONTESTED_PER_IMAGE",
+                "MAX_DATA_CONTESTED_PER_ITEM",
+                c.contested_per_item as u64,
+                c.contested_per_item as u64 + self.ctx.contested_on_item.dropped,
+                self.ctx.contested_on_item.dropped,
+                "contested claims past it on their item are counted, not kept",
+            ),
+            (
+                "MAX_DATA_CONTESTED_PER_IMAGE",
                 c.contested as u64,
                 self.ctx.contested.kept + self.ctx.contested.dropped,
                 self.ctx.contested.dropped,
-                "contested claims past them are counted, not kept",
+                "contested claims past it are counted, not kept",
             ),
             (
                 "MAX_DATA_PROOFS_PER_ITEM",
@@ -1063,7 +1077,7 @@ fn conflict(level: &mut BTreeMap<u32, Node>, claim: Claim, keys: Vec<u32>, ctx: 
                 if contest.item.contested.len() < ctx.ceilings.contested_per_item {
                     contest.item.contested.push(rival);
                 } else {
-                    ctx.contested.dropped += 1;
+                    ctx.contested_on_item.dropped += 1;
                 }
             }
         } else {
