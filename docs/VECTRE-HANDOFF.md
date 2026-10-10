@@ -1953,6 +1953,25 @@ warm / 9.8 ms cold (the dump, was 45.7), all of it CPU; worst cancels 32.8,
 10.4 and 9.3 ms. In the default shape 6.3, 8.1 and 8.1 / 9.2 ms, cancels
 10.9, 10.9 and 9.4 ms.
 
+**The data map's three doors (task K3h-d, 2026-10-10, the default shape,
+release, over K3h-f's commit 5b `6e590593` and the K3 merge `8d7f50b5`;
+`cargo test --release -p rdex --test cancel_latency data_map_of_ -- --include-ignored --nocapture --test-threads 1`,
+host idle but for this run):** all six tests pass; every gap and cancel
+is under 100 ms, the largest gap 57.6 ms and the worst cancel 56.8 ms.
+
+| door | input | run | asks | largest gap (its CPU part) | cold run: largest gap (CPU) | cancels: worst (CPU) / median (count) |
+|---|---|---|---|---|---|---|
+| `data_map::data_map` | SysWOW64/mshtml.dll | 1061.6 ms | 21479 | 7.74 ms (7.73 CPU) | — | 3.94 ms (3.94 CPU) / 1.57 ms (8) |
+| `data_map::data_map` | msedge.dll | 61943.2 ms | 302919 | 57.57 ms (57.20 CPU) | — | 29.33 ms (24.15 CPU) / 12.06 ms (4) |
+| `data_map::data_map` | mshtml.dll | 1867.1 ms | 30241 | 4.71 ms (4.71 CPU) | — | 1.82 ms (1.82 CPU) / 0.66 ms (8) |
+| `data_map::data_map_of_dump_module` | msedge.dll in a full dump | 193038.8 ms | 31021646 | 37.52 ms (37.52 CPU) | 198505.0 ms: 42.86 ms (42.86 CPU) | 56.80 ms (50.85 CPU) / 32.12 ms (8) |
+| `data_map::data_map_of_dump_module` | mshtml.dll in a full dump | 32791.8 ms | 5508381 | 7.23 ms (7.23 CPU) | 29589.5 ms: 20.72 ms (17.71 CPU) | 3.12 ms (3.12 CPU) / 2.99 ms (8) |
+| `data_map::data_map_of_memory` | msedge.dll in a full dump | 30732.6 ms | 309763 | 31.67 ms (31.67 CPU) | 31433.7 ms: 41.09 ms (41.09 CPU) | 10.38 ms (10.38 CPU) / 5.63 ms (8) |
+| `data_map::data_map_of_memory` | mshtml.dll in a full dump | 1981.0 ms | 30404 | 5.02 ms (5.00 CPU) | 1992.2 ms: 4.88 ms (4.88 CPU) | 1.16 ms (1.16 CPU) / 1.01 ms (8) |
+
+The file door's cancels on `msedge.dll` are four: the other four instants
+fell after its run had finished.
+
 **Where a gap is, not only how long** — `cargo test --release -p rdex
 --test cancel_latency -- --ignored --nocapture where_the_largest_gaps_are`
 with `RDEX_CANCEL_WHERE=<door substring>` runs a door once with a probe that
