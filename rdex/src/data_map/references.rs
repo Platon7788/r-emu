@@ -82,6 +82,13 @@ pub(super) struct Found {
     pub(super) strings: Vec<Claim>,
     /// The access groups of the data sections, sorted and disjoint.
     pub(super) groups: Vec<AccessGroup>,
+    /// The RVAs the code takes the address of or bases an indexed operand
+    /// at, ascending: where it says an object or an array starts.
+    pub(super) starts: Vec<u32>,
+    /// The RVAs the code names at all, accessed or taken, ascending.
+    pub(super) named: Vec<u32>,
+    /// The RVAs the code writes through, ascending.
+    pub(super) written: Vec<u32>,
 }
 
 /// A section as these readers see it.
@@ -261,12 +268,28 @@ pub(super) fn gather(
     // short string).
     // rva -> (the first code site taking it, the first relocated word).
     let mut candidates = checkpoint.heavy(BTreeMap::<u32, (Option<u64>, Option<u32>)>::new());
+    // What the pointer tables are held to (task K3h): the addresses the code
+    // takes or bases an indexed operand at, and the addresses it names at
+    // all (accessed or taken), both ascending.
+    let mut starts = checkpoint.heavy(Vec::<u32>::new());
+    let mut named = checkpoint.heavy(Vec::<u32>::new());
+    let mut written = checkpoint.heavy(Vec::<u32>::new());
     for (&va, reference) in refs.iter() {
         if stride.tick() {
             return Err(Cancelled);
         }
-        if let (Some(site), Some(rva)) = (reference.taken, rva_of(va)) {
+        let Some(rva) = rva_of(va) else { continue };
+        if let Some(site) = reference.taken {
             candidates.entry(rva).or_default().0 = Some(site);
+        }
+        if reference.taken.is_some() || reference.array_base {
+            starts.push(rva);
+        }
+        if reference.taken.is_some() || reference.accesses.count() > 0 {
+            named.push(rva);
+        }
+        if reference.written {
+            written.push(rva);
         }
     }
     drop(refs);
@@ -459,6 +482,9 @@ pub(super) fn gather(
     Ok(Found {
         strings,
         groups: groups.into_inner(),
+        starts: starts.into_inner(),
+        named: named.into_inner(),
+        written: written.into_inner(),
     })
 }
 
