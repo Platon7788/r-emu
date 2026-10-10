@@ -36,7 +36,9 @@ fn mapped(file: &[u8]) -> (u64, Vec<u8>) {
     let base = image.base();
     let mut memory: OwnedMemory = OwnedMemory::new();
     image.map_into(&mut memory).expect("the witness maps");
-    let mut bytes = vec![0u8; usize::try_from(image.size_of_image()).expect("small")];
+    // The committed witness, a few hundred KiB: its declared size is its size.
+    let size = image.size_of_image();
+    let mut bytes = vec![0u8; usize::try_from(size).expect("a small image")];
     for (page, chunk) in bytes.chunks_mut(0x1000).enumerate() {
         let _ = memory.read(base + page as u64 * 0x1000, chunk);
     }
