@@ -1919,3 +1919,12 @@ mod sweep_crt_b;
 
 // Task K3h-d: the sweep over data_map/arbiter.rs, its later lines.
 mod sweep_arbiter_b;
+
+// Task K3h-d: the sweep over data_map/globals.rs, part b.
+mod sweep_globals_b;
+
+// Task K3h-d: the sweep over data_map/globals.rs, part c.
+mod sweep_globals_c;
+
+// Task K3h-d: the sweep's re-measured voids, across the data map's files.
+mod sweep_voids;
