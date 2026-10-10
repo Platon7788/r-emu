@@ -4,7 +4,7 @@
 
 use crate::test_support::{cfg_test_module_spans, masked};
 use crate::util::workspace_root;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // --- No reservation from a count the file declares (task R9 slice T2
 // fix round 2, the owner's structural guard) -----------------------------
@@ -1019,7 +1019,20 @@ fn no_rdex_reader_reserves_from_a_count_the_file_declares() {
             test_only.push(if file.is_file() { file } else { dir });
         }
     }
-    files.retain(|f| !test_only.contains(f));
+    // And the modules a test-only module declares are test-only too:
+    // `a/tests.rs`'s `mod sweep;` is `a/tests/sweep.rs` (task K3h-d).
+    let test_dirs: Vec<PathBuf> = test_only
+        .iter()
+        .filter(|f| f.file_name().is_some_and(|n| n != "mod.rs"))
+        .map(|f| f.with_extension(""))
+        .chain(
+            test_only
+                .iter()
+                .filter(|f| f.file_name().is_some_and(|n| n == "mod.rs"))
+                .filter_map(|f| f.parent().map(Path::to_path_buf)),
+        )
+        .collect();
+    files.retain(|f| !test_only.contains(f) && !test_dirs.iter().any(|d| f.starts_with(d)));
     let mut offences = Vec::new();
     let mut matched = vec![0usize; RDEX_RESERVATIONS_REVIEWED.len()];
     let mut sites = 0usize;

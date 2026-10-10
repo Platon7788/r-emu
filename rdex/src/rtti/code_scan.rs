@@ -2509,5 +2509,4 @@ mod tests {
 
 // Task K3h-d: the tests the mutation sweep over this file asked for.
 #[cfg(test)]
-#[path = "code_scan_sweep_tests.rs"]
 mod sweep_tests;
