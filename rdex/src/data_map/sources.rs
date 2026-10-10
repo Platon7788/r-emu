@@ -546,11 +546,14 @@ pub(super) fn gather(
     let found = super::references::gather(
         parsed,
         &words,
+        matches!(&*relocation_sites, Some(Ok(_))),
         ceilings,
         checkpoint,
         &mut diagnostics,
         &mut partial,
     )?;
+    fn_slices_held_to_their_references(&mut sink.claims[..], &words[..], &found, checkpoint)?;
+    vptr_candidates_the_code_rewrites_dropped(&mut sink.claims, image.base(), &found, checkpoint)?;
     // The strings share the claim ceiling with the claims and the words.
     sink.cap = ceilings.claims.saturating_sub(words.len());
     for string in found.strings {
@@ -1017,6 +1020,107 @@ fn type_claims(
 }
 
 /// A pointer table's claim, at the tier its shape earns.
+/// An `Inferred` function-slice table is held to what the code says of it
+/// (task K3h): something must take its first slot's address (a `lea`, a
+/// handed-on immediate, an indexed operand based there, a relocated word
+/// pointing there), and the code must name no other slot of it on its own.
+/// A run of function pointers that fails either is a `Candidate`: the run
+/// may be the trailing fields of a struct array whose elements alternate
+/// null and non-null pointers (`__acrt_initializers`: each element `{
+/// _initialize, _uninitialize }`, a null `_initialize` starting the run
+/// mid-element, at an address nothing takes), or two pointer globals side
+/// by side (`__dyn_tls_init_callback`, then `__dyn_tls_dtor_callback`,
+/// which the code loads and calls on its own). Every word is a function
+/// pointer either way; what the bytes alone do not prove is that the words
+/// are one table.
+pub(super) fn fn_slices_held_to_their_references(
+    claims: &mut [Claim],
+    words: &[Word],
+    found: &super::references::Found,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<(), Cancelled> {
+    let mut pointed_at: Vec<u32> = Vec::new();
+    let mut stride = checkpoint.stride(PER_ITEM);
+    for word in words {
+        if stride.tick() {
+            return Err(Cancelled);
+        }
+        if let PointerTarget::Data(rva) = word.target {
+            pointed_at.push(rva);
+        }
+    }
+    let pointed_at = super::arbiter::sorted_under(pointed_at, |r| *r, checkpoint)?;
+    for claim in claims.iter_mut() {
+        if stride.tick() {
+            return Err(Cancelled);
+        }
+        if claim.tier != Tier::Inferred
+            || !matches!(
+                claim.kind,
+                ItemKind::PointerTable {
+                    shape: PointerTableShape::FnSlice,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
+        let (start, end) = (claim.start, claim.end);
+        let referenced =
+            found.starts.binary_search(&start).is_ok() || pointed_at.binary_search(&start).is_ok();
+        let first_inside = found.named.partition_point(|rva| *rva <= start);
+        let slot_named = found.named.get(first_inside).is_some_and(|rva| *rva < end);
+        if !referenced || slot_named {
+            claim.tier = Tier::Candidate;
+        }
+    }
+    Ok(())
+}
+
+/// A `Candidate` class global stands on relocated vptr words alone
+/// (`globals.rs`: an object the compiler initialised whole). Where the code
+/// writes through one of those words, the word is only the object's first
+/// value: MSVC `/O2` emits `g_multi`'s `Left` vptr in `.data` and its
+/// dynamic initializer stores `Multi`'s over it, and `g_vderived`'s virtual
+/// base `VBase` holds `VBase`'s vptr until the initializer stores
+/// `VDerived`'s. Without the initializer's proof (no CRT table found, as on
+/// an image with no debug directory) such a claim names a class the object
+/// does not have, so it is dropped (task K3h).
+pub(super) fn vptr_candidates_the_code_rewrites_dropped(
+    claims: &mut Vec<Claim>,
+    base: u64,
+    found: &super::references::Found,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<(), Cancelled> {
+    let mut stride = checkpoint.stride(PER_ITEM);
+    let mut cancelled = false;
+    claims.retain(|claim| {
+        if cancelled || stride.tick() {
+            cancelled = true;
+            return true;
+        }
+        let candidate_class = claim.tier == Tier::Candidate
+            && matches!(
+                claim.kind,
+                ItemKind::Global {
+                    ty: super::GlobalType::Class { .. }
+                }
+            );
+        !(candidate_class
+            && claim.proofs.iter().any(|proof| match proof {
+                ProofStep::Relocation { at } => at
+                    .checked_sub(base)
+                    .and_then(|rva| u32::try_from(rva).ok())
+                    .is_some_and(|rva| found.written.binary_search(&rva).is_ok()),
+                _ => false,
+            }))
+    });
+    if cancelled {
+        return Err(Cancelled);
+    }
+    Ok(())
+}
+
 fn table_claim(
     image: &PeImage,
     table: &PtrTable,

@@ -14,9 +14,11 @@
 //!
 //! # Strings
 //!
-//! A string is **referenced** when an instruction names its first byte or a
-//! relocated word points at it (sign-off item 3: an unreferenced run is not
-//! emitted). At a referenced address of a read-only data section the reader
+//! A string is **referenced** when an instruction takes the address of its
+//! first byte (a `lea`, a `push imm`, a `mov` of an immediate, a relocated
+//! immediate) or a relocated word points at it (sign-off item 3: an
+//! unreferenced run is not emitted). A load or a store through the address
+//! is an access, not a reference that starts a string (task K3h). At a referenced address of a read-only data section the reader
 //! tries a narrow reading (UTF-8, no control character but tab, line feed
 //! and carriage return) and, at an even address, a UTF-16 one of Latin-1
 //! characters (every code unit's high byte zero: wider UTF-16 text is not
@@ -27,7 +29,9 @@
 //! only where the narrow one has at most one character (a UTF-16 string of
 //! ASCII text reads narrow as one character). A one-character string is
 //! ambiguous between the two and is not emitted. A string that holds a
-//! relocated word is not one. Every string is `Inferred`: its proofs are the
+//! relocated word is not one; on an image whose base relocations were not
+//! read, neither is one that ends inside one pointer-aligned word whose
+//! value is an address of the image (a pointer's low bytes, task K3h). Every string is `Inferred`: its proofs are the
 //! reference and the terminator.
 //!
 //! A run of valid characters with no terminator within the cap or its
@@ -78,6 +82,13 @@ pub(super) struct Found {
     pub(super) strings: Vec<Claim>,
     /// The access groups of the data sections, sorted and disjoint.
     pub(super) groups: Vec<AccessGroup>,
+    /// The RVAs the code takes the address of or bases an indexed operand
+    /// at, ascending: where it says an object or an array starts.
+    pub(super) starts: Vec<u32>,
+    /// The RVAs the code names at all, accessed or taken, ascending.
+    pub(super) named: Vec<u32>,
+    /// The RVAs the code writes through, ascending.
+    pub(super) written: Vec<u32>,
 }
 
 /// A section as these readers see it.
@@ -146,10 +157,12 @@ fn ceiling(
 }
 
 /// The widths and strings of `parsed`. `words` are the relocated words the
-/// map gathered.
+/// map gathered; `relocated_words_read` says the base relocations were read,
+/// so `words` is every pointer word the image has.
 pub(super) fn gather(
     parsed: &ParsedImage<'_>,
     words: &[Word],
+    relocated_words_read: bool,
     ceilings: &Ceilings,
     checkpoint: &Checkpoint<'_>,
     diagnostics: &mut Diagnostics,
@@ -248,15 +261,35 @@ pub(super) fn gather(
         }
     }
 
-    // --- String candidates: referenced by code or by a relocated word.
-    // rva -> (the first code site, the first relocated word).
+    // --- String candidates: an address the code takes, or a relocated word
+    // points at. A load or a store through an address (`mov r, [X]`, `call
+    // [X]`) says X is accessed at a width; it never starts a string there
+    // (task K3h: on a stripped image a pointer word's low bytes read as a
+    // short string).
+    // rva -> (the first code site taking it, the first relocated word).
     let mut candidates = checkpoint.heavy(BTreeMap::<u32, (Option<u64>, Option<u32>)>::new());
+    // What the pointer tables are held to (task K3h): the addresses the code
+    // takes or bases an indexed operand at, and the addresses it names at
+    // all (accessed or taken), both ascending.
+    let mut starts = checkpoint.heavy(Vec::<u32>::new());
+    let mut named = checkpoint.heavy(Vec::<u32>::new());
+    let mut written = checkpoint.heavy(Vec::<u32>::new());
     for (&va, reference) in refs.iter() {
         if stride.tick() {
             return Err(Cancelled);
         }
-        if let Some(rva) = rva_of(va) {
-            candidates.entry(rva).or_default().0 = Some(reference.site);
+        let Some(rva) = rva_of(va) else { continue };
+        if let Some(site) = reference.taken {
+            candidates.entry(rva).or_default().0 = Some(site);
+        }
+        if reference.taken.is_some() || reference.array_base {
+            starts.push(rva);
+        }
+        if reference.taken.is_some() || reference.accesses.count() > 0 {
+            named.push(rva);
+        }
+        if reference.written {
+            written.push(rva);
         }
     }
     drop(refs);
@@ -324,8 +357,11 @@ pub(super) fn gather(
             StringEncoding::Utf16 => 2,
         };
         match reading {
-            Reading::Ended { chars, bytes } => {
-                let end = rva + bytes as u32 + unit;
+            Reading::Ended {
+                chars,
+                bytes: length,
+            } => {
+                let end = rva + length as u32 + unit;
                 // A reference into a string already read, ending at its
                 // terminator, is its tail (`lea rdx, [s + 2]`), not a
                 // string of its own.
@@ -338,6 +374,14 @@ pub(super) fn gather(
                 // A string holds no relocated word.
                 let first = relocated.partition_point(|w| w.1 <= rva);
                 if relocated.get(first).is_some_and(|w| w.0 < end) {
+                    continue;
+                }
+                // Where no base relocation says which words are pointers,
+                // a "string" ending inside one aligned word whose value is
+                // an address of the image is that pointer's low bytes
+                // (task K3h: `__dyn_tls_init_callback`, whose address the
+                // CRT takes, reads as two or three characters and a zero).
+                if !relocated_words_read && pointer_shaped(image, &bytes, rva, end) {
                     continue;
                 }
                 let mut proofs = Vec::new();
@@ -438,7 +482,32 @@ pub(super) fn gather(
     Ok(Found {
         strings,
         groups: groups.into_inner(),
+        starts: starts.into_inner(),
+        named: named.into_inner(),
+        written: written.into_inner(),
     })
+}
+
+/// Whether the bytes at `rva` (`bytes`, read from there), as a string
+/// ending at `end`, are rather a pointer: `rva` is aligned to the image's
+/// pointer width, the string and its terminator lie inside that one word,
+/// and the word's value is an address inside the image.
+fn pointer_shaped(image: &PeImage, bytes: &[u8], rva: u32, end: u32) -> bool {
+    let width: u32 = if image.is_64_bit() { 8 } else { 4 };
+    if !rva.is_multiple_of(width) || end.checked_sub(rva).is_none_or(|len| len > width) {
+        return false;
+    }
+    let value = match bytes.get(..width as usize) {
+        Some(&[a, b, c, d]) => u64::from(u32::from_le_bytes([a, b, c, d])),
+        Some(word) => match <[u8; 8]>::try_from(word) {
+            Ok(word) => u64::from_le_bytes(word),
+            Err(_) => return false,
+        },
+        None => return false,
+    };
+    value
+        .checked_sub(image.base())
+        .is_some_and(|offset| offset < image.size_of_image())
 }
 
 /// One reading of the bytes at a referenced address.

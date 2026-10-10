@@ -207,11 +207,11 @@
 //! | `PE0236` | `debug-directory-headers-unreadable` | Refused | [`PeDebugError::Headers`](crate::pe_debug::PeDebugError) — the headers of a module in memory are not a PE's, or its debug directory slot cannot be read (task FACTS20, VectRE R30) |
 //! | `PE0237` | `debug-directory-not-whole-entries` | Refused | [`PeDebugError::NotWholeEntries`](crate::pe_debug::PeDebugError) — the debug directory's size is not a multiple of the 28-byte `IMAGE_DEBUG_DIRECTORY` (task FACTS20) |
 //! | `PE0238` | `debug-directory-too-many-entries` | Refused | [`PeDebugError::TooManyEntries`](crate::pe_debug::PeDebugError) — the debug directory declares more than [`MAX_DEBUG_ENTRIES`](crate::limits::MAX_DEBUG_ENTRIES) entries (task FACTS20) |
-//! | `PE0239` | `debug-range-overflows-rva` | Refused | [`PeDebugError::OverflowsRva`](crate::pe_debug::PeDebugError) — the debug directory's or a payload's `rva + size` overflows a 32-bit RVA (task FACTS20) |
-//! | `PE0240` | `debug-range-past-image` | Refused | [`PeDebugError::OutsideImage`](crate::pe_debug::PeDebugError) — the debug directory or a payload ends past `SizeOfImage` (task FACTS20) |
-//! | `PE0241` | `debug-payload-above-ceiling` | Refused | [`PeDebugError::PayloadAboveCeiling`](crate::pe_debug::PeDebugError) — a payload is larger than [`MAX_DEBUG_PAYLOAD_SIZE`](crate::limits::MAX_DEBUG_PAYLOAD_SIZE), refused before it is allocated (task FACTS20) |
-//! | `PE0242` | `debug-rva-above-base` | Refused | [`PeDebugError::RvaAboveBase`](crate::pe_debug::PeDebugError) — an entry or a payload of a module in memory lies above the top of the address space (`base + rva` overflows) (task FACTS20) |
-//! | `PE0243` | `debug-directory-unreadable` | Refused | [`PeDebugError::Unreadable`](crate::pe_debug::PeDebugError) — an entry or a payload the memory does not hold: pages a dump did not capture (task FACTS20) |
+//! | `PE0239` | `debug-range-overflows-rva` | Refused | [`PeDebugError::OverflowsRva`](crate::pe_debug::PeDebugError) — an `rva + size` overflows a 32-bit RVA. The directory's own range refuses the whole directory; one entry's payload range (`AddressOfRawData` + `SizeOfData`) is refused for that entry alone, which is still reported, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0240` | `debug-range-past-image` | Refused | [`PeDebugError::OutsideImage`](crate::pe_debug::PeDebugError) — a range ends past `SizeOfImage`. The directory's own range refuses the whole directory; one entry's payload range is refused for that entry alone, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0241` | `debug-payload-above-ceiling` | Refused | [`PeDebugError::PayloadAboveCeiling`](crate::pe_debug::PeDebugError) — a payload is larger than [`MAX_DEBUG_PAYLOAD_SIZE`](crate::limits::MAX_DEBUG_PAYLOAD_SIZE) and is refused before it is allocated. It is always one payload's refusal: that entry's payload is [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code, and every other entry is still read (task FACTS20; per entry since task R30.2) |
+//! | `PE0242` | `debug-rva-above-base` | Refused | [`PeDebugError::RvaAboveBase`](crate::pe_debug::PeDebugError) — a range of a module in memory lies above the top of the address space (`base + rva` overflows). An entry's own 28 bytes there refuse the whole directory; one entry's payload there is refused for that entry alone, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0243` | `debug-directory-unreadable` | Refused | [`PeDebugError::Unreadable`](crate::pe_debug::PeDebugError) — bytes the memory does not hold (pages a dump did not capture). An entry's own 28 bytes unread refuse the whole directory; one entry's payload unread is refused for that entry alone, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
 //! | `PE0244` | `data-map-source-refused` | Degraded | an input reader of the data map refused (type recovery, the pointer-table scan, the imports, the debug directory, the TLS directory, the load config): the map is built from the rest, the message quotes the refusal, and the map's status is partial (task K3b) |
 //! | `PE0245` | `pogo-absent` | Note | the image carries no POGO debug record, so no group bounds come from the linker (task K3b) |
 //! | `PE0246` | `pogo-range-invalid` | Degraded | a POGO group lies outside every section, crosses a section's end, or overlaps another group: the group is ignored (task K3b) |
@@ -2118,6 +2118,34 @@ mod tests {
                 "the doc table must carry `{}` exactly once as `{row}`",
                 entry.code
             );
+        }
+    }
+
+    /// Since task R30.2 a payload range's refusal is that entry's
+    /// `DebugPayload::NotRead`, while a refusal about the directory itself
+    /// still refuses the whole directory: the rows of the codes that can be
+    /// either say both, and the ceiling's row says it is one payload's.
+    #[test]
+    fn the_debug_range_rows_say_a_payload_refusal_is_per_entry() {
+        let source = include_str!("diagnostics.rs");
+        for code in ["PE0239", "PE0240", "PE0241", "PE0242", "PE0243"] {
+            let prefix = format!("//! | `{code}` |");
+            let row = source
+                .lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("no doc row for {code}"));
+            assert!(
+                row.contains("DebugPayload::NotRead") && row.contains("for that entry alone")
+                    || code == "PE0241" && row.contains("always one payload's refusal"),
+                "{code}'s row must say a payload's refusal is per entry: {row}"
+            );
+            if code != "PE0241" {
+                assert!(
+                    row.contains("refuse the whole directory")
+                        || row.contains("refuses the whole directory"),
+                    "{code}'s row must say a directory-level refusal still refuses the directory: {row}"
+                );
+            }
         }
     }
 

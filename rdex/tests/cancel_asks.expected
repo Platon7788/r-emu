@@ -1,7 +1,7 @@
 # How often each cancellable door asks its probe over one full run, on
 # fixed inputs (task R8 fix round 1, F2). Generated: never edit by hand.
 #   RDEX_CANCEL_ASKS_BLESS=1 cargo test -p rdex --test cancel_latency every_door_asks
-sources-digest: 62b38b4b8bc4e6838ccbb9623306e5dc95ed72521f80affba393d8f28ee7d624
+sources-digest: 9ffa10642e3dfdeba32c4be4f68cb1e9e904907499fb89cad6ae1eca751e461f
 input mshtml.dll: 24055808 bytes, sha256 fb55c42faf7e8ba9
 input SysWOW64/mshtml.dll: 18688000 bytes, sha256 c5d55311b668c263
 input mscorlib.dll: 5445432 bytes, sha256 5bffb20e1217bad3
@@ -16,9 +16,9 @@ FunctionMap::of_file_with on SysWOW64/mshtml.dll: 16069 asks
 FunctionMap::of_file_with on mscorlib.dll: 54 asks
 rtti::recover_types_with on mshtml.dll: 1337 asks
 rtti::recover_types_with on SysWOW64/mshtml.dll: 1472 asks
-pointer_tables_from_parsed_with (the .pdata functions) on mshtml.dll: 16871 asks
+pointer_tables_from_parsed_with (the .pdata functions) on mshtml.dll: 16931 asks
 pointer_tables_from_parsed_with (the .pdata functions) on SysWOW64/mshtml.dll: 2351 asks
-pointer_tables_from_parsed_with (no functions) on mshtml.dll: 18176 asks
+pointer_tables_from_parsed_with (no functions) on mshtml.dll: 18236 asks
 pointer_tables_from_parsed_with (no functions) on SysWOW64/mshtml.dll: 2351 asks
 pe_seeds::scope_seeds_from_parsed_with on mshtml.dll: 958 asks
 pe_seeds::cxx_seeds_from_parsed_with on mshtml.dll: 958 asks
@@ -34,5 +34,5 @@ pe_anomalies::read_pe_anomalies_with on SysWOW64/mshtml.dll: 10 asks
 pe_anomalies::read_pe_anomalies_with on mscorlib.dll: 3 asks
 ByteSource::chunks_with (a strings scan) on mshtml.dll: 31 asks
 ByteSource::chunks_with (a strings scan) on SysWOW64/mshtml.dll: 31 asks
-data_map::data_map on mshtml.dll: 29896 asks
-data_map::data_map on SysWOW64/mshtml.dll: 21462 asks
+data_map::data_map on mshtml.dll: 30241 asks
+data_map::data_map on SysWOW64/mshtml.dll: 21479 asks

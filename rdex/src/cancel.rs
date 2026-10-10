@@ -824,6 +824,13 @@ impl Stride<'_, '_> {
         self.left = self.every;
         self.checkpoint.poll()
     }
+
+    /// Whether some ask of the checkpoint has seen the probe answer `true`,
+    /// without asking again ([`Checkpoint::was_cancelled`]).
+    #[inline]
+    pub(crate) fn was_cancelled(&self) -> bool {
+        self.checkpoint.was_cancelled()
+    }
 }
 
 #[cfg(test)]

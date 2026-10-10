@@ -1126,26 +1126,17 @@ fn widths_come_from_the_accesses_one_item_marked_mixed_never_split() {
             (0x3804, 0x4000, unknown(Width::ZeroFill), zero),
         ]
     );
-    // The overlapping accesses: one item, its offsets its children, each
-    // with its own width; one offset read at two widths has no children.
+    // The overlapping accesses: one item, marked mixed, with no children:
+    // the word read at 0x3002 lies inside the dword read at 0x3000, so the
+    // accesses prove no field boundary there (task K3h: an offset inside an
+    // earlier, wider read was made a child of its own).
     let mixed = map
         .items()
         .iter()
         .find(|i| i.start == 0x3000)
         .expect("the item at 0x3000");
-    assert_eq!(map.item_at(0x3002).len(), 2, "the item, then its child");
-    let children: Vec<_> = mixed
-        .children
-        .iter()
-        .map(|c| (c.start, c.end, c.kind.clone()))
-        .collect();
-    assert_eq!(
-        children,
-        vec![
-            (0x3000, 0x3002, accessed(4, false, 2)),
-            (0x3002, 0x3004, accessed(2, false, 1)),
-        ]
-    );
+    assert_eq!(map.item_at(0x3002).len(), 1, "the item, and no child");
+    assert!(mixed.children.is_empty(), "{:?}", mixed.children);
     assert_eq!(mixed.extent, ItemExtent::AtLeast);
     assert!(
         mixed
@@ -1161,6 +1152,170 @@ fn widths_come_from_the_accesses_one_item_marked_mixed_never_split() {
         "{}",
         map.diagnostics()
     );
+}
+
+/// Task K3h (x64 `/O2 /MT`): an `Inferred` function slice must be one table
+/// by what the code says of it. One whose first slot nothing takes (the
+/// tail of `__acrt_initializers`, a struct array, from a null
+/// `_initialize` on) or whose later slot the code names on its own
+/// (`__dyn_tls_init_callback` and `__dyn_tls_dtor_callback`, two globals)
+/// is a candidate; one the code takes, bases an indexed operand at, or a
+/// relocated word points at stays inferred.
+#[test]
+fn a_function_slice_nothing_takes_or_whose_slot_is_named_alone_is_a_candidate() {
+    use super::arbiter::Word;
+    use super::references::Found;
+    let mut claims = vec![
+        c(0x2000, 0x2010, fn_slice(2), Tier::Inferred),
+        c(0x2100, 0x2110, fn_slice(2), Tier::Inferred),
+        c(0x2200, 0x2210, fn_slice(2), Tier::Inferred),
+        c(0x2300, 0x2318, fn_slice(3), Tier::Inferred),
+        c(0x2400, 0x2410, fn_slice(2), Tier::Proven),
+    ];
+    let words = [Word {
+        start: 0x3000,
+        width: 8,
+        target: PointerTarget::Data(0x2300),
+    }];
+    let found = Found {
+        starts: vec![0x2000, 0x2200],
+        // 0x2208: the second slot of the table at 0x2200, loaded alone.
+        named: vec![0x2000, 0x2200, 0x2208, 0x2318],
+        ..Found::default()
+    };
+    super::sources::fn_slices_held_to_their_references(
+        &mut claims,
+        &words,
+        &found,
+        &Checkpoint::never(),
+    )
+    .expect("no probe");
+    let tiers: Vec<(u32, Tier)> = claims.iter().map(|c| (c.start, c.tier.clone())).collect();
+    assert_eq!(
+        tiers,
+        vec![
+            (0x2000, Tier::Inferred),
+            (0x2100, Tier::Candidate),
+            (0x2200, Tier::Candidate),
+            (0x2300, Tier::Inferred),
+            (0x2400, Tier::Proven),
+        ]
+    );
+}
+
+/// Task K3h (the nodebug witness, `/O2 /MT`): a candidate class global
+/// stands on its relocated vptr words alone. Where the code writes through
+/// one of them, the word is only the object's first value (`g_multi` holds
+/// `Left`'s vptr until its initializer stores `Multi`'s), so the candidate
+/// is dropped. One whose words the code does not write stays, and so does a
+/// claim of a higher tier.
+#[test]
+fn a_candidate_class_whose_vptr_word_the_code_rewrites_is_dropped() {
+    use super::references::Found;
+    let class = |name: &str, tier: Tier, word: u32| Claim {
+        start: word,
+        end: word + 8,
+        extent: ItemExtent::AtLeast,
+        kind: ItemKind::Global {
+            ty: GlobalType::Class {
+                class: ClassRef {
+                    name: name.to_string(),
+                    id: None,
+                    key: None,
+                },
+                exactness: ClassExactness::Exact,
+            },
+        },
+        name: None,
+        tier,
+        proofs: vec![ProofStep::Relocation {
+            at: BASE + u64::from(word),
+        }],
+    };
+    let mut claims = vec![
+        class("gw::Left", Tier::Candidate, 0x3060),
+        class("gw::Literal", Tier::Candidate, 0x3040),
+        class("gw::Multi", Tier::Inferred, 0x3080),
+    ];
+    let found = Found {
+        written: vec![0x3060, 0x3080],
+        ..Found::default()
+    };
+    super::sources::vptr_candidates_the_code_rewrites_dropped(
+        &mut claims,
+        BASE,
+        &found,
+        &Checkpoint::never(),
+    )
+    .expect("no probe");
+    let kept: Vec<u32> = claims.iter().map(|c| c.start).collect();
+    assert_eq!(kept, vec![0x3040, 0x3080]);
+}
+
+/// Task K3h: the code scan says which addresses an instruction writes
+/// through (a `mov [X], r`), apart from those it only reads (`mov r, [X]`,
+/// `cmp [X], 0`).
+#[test]
+fn the_data_references_know_a_write_from_a_read() {
+    let code = Code::new()
+        .rip(&[0x48, 0x89, 0x05], 0x3000) // mov [rip+X], rax
+        .mov_rax(0x3010)
+        .done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".data", 0x3000, DATA, vec![0; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let parsed = crate::parsed_image::ParsedImage::new(&image);
+    let module = crate::rtti::scan::Module::from_parsed_under(
+        &parsed,
+        &crate::rtti::RecoverOptions::new(),
+        &Checkpoint::never(),
+    )
+    .expect("the module");
+    let refs = crate::rtti::code_scan::scan_data_references(&module, 1024, &Checkpoint::never())
+        .expect("no probe")
+        .refs;
+    let written: Vec<(u64, bool)> = refs.iter().map(|(va, r)| (*va - BASE, r.written)).collect();
+    assert_eq!(written, vec![(0x3000, true), (0x3010, false)]);
+}
+
+/// Task K3h (x64 `/Od /MT`, `tokenTable`, elements 12 to 14): a struct of
+/// `{ const char*, int }` copied by halves reads its `int` and padding as a
+/// qword at +8 and the padding alone as a dword at +12. The padding is no
+/// field of its own: one item, the qword's width, marked mixed.
+#[test]
+fn an_offset_inside_an_earlier_wider_read_is_no_field_of_its_own() {
+    let code = Code::new()
+        .mov_rax(0x3008)
+        .mov_eax(0x300c)
+        .mov_eax(0x300c)
+        .done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".data", 0x3000, DATA, vec![0x11; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let item = map
+        .items()
+        .iter()
+        .find(|i| i.start == 0x3008)
+        .expect("the item at 0x3008");
+    assert_eq!(
+        (item.start, item.end, item.kind.clone()),
+        (0x3008, 0x3010, accessed(8, true, 3))
+    );
+    assert!(item.children.is_empty(), "{:?}", item.children);
+    assert_eq!(map.innermost_at(0x300c).map(|i| i.start), Some(0x3008));
 }
 
 #[test]
@@ -1236,6 +1391,125 @@ fn referenced_strings_narrow_and_wide_are_items_and_unreferenced_ones_are_not() 
         Some("unknown")
     );
     assert!(!codes(&map).contains(&STRING_UNTERMINATED));
+}
+
+/// Task K3h: `[reg*s + disp]` with an absolute `disp` is an array access
+/// based at `disp` (x86 `mov ecx, [edx*4 + g_const_table]`): which element
+/// it reads is not known, so it is no scalar access of its width at `disp`.
+/// A base-free, index-free absolute operand still is.
+#[test]
+fn an_indexed_absolute_operand_is_no_scalar_access_at_its_displacement() {
+    const X86_BASE: u32 = 0x1000_0000;
+    let mut code = vec![0x8B, 0x0C, 0x95]; // mov ecx, [edx*4 + disp32]
+    code.extend_from_slice(&(X86_BASE + 0x2010).to_le_bytes());
+    code.push(0xA1); // mov eax, [disp32]
+    code.extend_from_slice(&(X86_BASE + 0x2040).to_le_bytes());
+    code.push(0xC3);
+    let image = test_image::build(
+        false,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".data", 0x2000, DATA, vec![0x11; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let got: Vec<(u32, u32, ItemKind)> = map
+        .walk()
+        .filter(|i| {
+            matches!(
+                i.kind,
+                ItemKind::Unknown {
+                    width: Width::Accessed { .. }
+                }
+            )
+        })
+        .map(|i| (i.start, i.end, i.kind.clone()))
+        .collect();
+    assert_eq!(got, vec![(0x2040, 0x2044, accessed(4, false, 1))]);
+}
+
+/// Task K3h: only an address taken starts a string. A load through the
+/// address (`mov rax, [X]`, `call [X]`) is an access at a width: on a
+/// stripped image a pointer word's low bytes read as a short string, and
+/// nothing else refuses it.
+#[test]
+fn a_load_or_call_through_an_address_never_starts_a_string_there() {
+    let mut rdata = Vec::new();
+    // Words whose low bytes read as two or three characters and a zero.
+    put(&mut rdata, 0x10, b"ab\0\0\0\0\0\0");
+    put(&mut rdata, 0x20, b"xyz\0\0\0\0\0");
+    put(&mut rdata, 0x30, b"loaded\0");
+    // Taken: by a `lea`, and by a `mov` of an immediate.
+    put(&mut rdata, 0x40, b"taken by lea\0");
+    put(&mut rdata, 0x60, b"taken by mov\0");
+    rdata.resize(0x100, 0);
+    let mut code = Code::new();
+    code.mov_rax(0x2010)
+        .rip(&[0xFF, 0x15], 0x2020)
+        .mov_eax(0x2030)
+        .lea_rcx(0x2040);
+    // mov rax, BASE + 0x2060
+    code.0.extend_from_slice(&[0x48, 0xB8]);
+    code.0.extend_from_slice(&(BASE + 0x2060).to_le_bytes());
+    let code = code.done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    let strings: Vec<(u32, u32)> = map
+        .walk()
+        .filter(|i| i.kind.name() == "string")
+        .map(|i| (i.start, i.end))
+        .collect();
+    assert_eq!(strings, vec![(0x2040, 0x204d), (0x2060, 0x206d)]);
+    // The loaded word is still an accessed width, not lost.
+    assert!(matches!(
+        map.innermost_at(0x2010).map(|i| &i.kind),
+        Some(ItemKind::Unknown {
+            width: Width::Accessed { bytes: 8, .. }
+        })
+    ));
+}
+
+/// Task K3h: on an image with no base relocations, an address the code
+/// takes (`lea rcx, [__dyn_tls_init_callback]`) may hold a pointer whose low
+/// bytes read as two characters and a zero. A "string" inside one aligned
+/// word whose value is an address of the image is that pointer, not a
+/// string; a short string whose word is not an address stays one.
+#[test]
+fn a_pointer_word_taken_by_address_is_not_a_string_on_an_image_without_relocations() {
+    let mut rdata = Vec::new();
+    // 0x1_4000_3a5c: `\:` and a zero, then the rest of the address.
+    put(&mut rdata, 0x10, &(BASE + 0x3a5c).to_le_bytes());
+    put(&mut rdata, 0x20, b"ok\0");
+    rdata.resize(0x100, 0);
+    let code = Code::new().lea_rcx(0x2010).lea_rcx(0x2020).done();
+    let image = test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, code),
+            (".rdata", 0x2000, RDATA, rdata),
+            (".data", 0x3000, DATA, vec![0; 0x100]),
+        ],
+        &[],
+        0x1000,
+    );
+    let map = map_of(&image, &Ceilings::default());
+    assert!(codes(&map).contains(&RELOCATIONS_STRIPPED));
+    let strings: Vec<(u32, u32)> = map
+        .walk()
+        .filter(|i| i.kind.name() == "string")
+        .map(|i| (i.start, i.end))
+        .collect();
+    assert_eq!(strings, vec![(0x2020, 0x2023)]);
 }
 
 #[test]

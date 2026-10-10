@@ -416,7 +416,7 @@ globals-x86-nogr-o2-md	floor	data-class-atleast	proven	precision=100
 globals-x86-nogr-o2-md	floor	data-class-atleast	inferred	precision=100
 globals-x86-nogr-o2-md	floor	data-s1-class	proven	precision=100
 globals-x86-nogr-o2-md	floor	data-s1-class	inferred	precision=100
-globals-x86-nogr-o2-md	floor	data-width	proven	precision>=32/35	recall>=17/21
+globals-x86-nogr-o2-md	floor	data-width	proven	precision>=32/33	recall>=17/21
 globals-x86-nogr-o2-md	floor	data-width	inferred	precision=100
 globals-x86-nogr-o2-md	floor	data-width-child	proven	precision=100
 globals-x86-nogr-o2-md	floor	data-width-child	inferred	precision=100
@@ -498,7 +498,7 @@ globals-x86-nogr-o2-md~nodebug	floor	data-class-atleast	proven	precision=100
 globals-x86-nogr-o2-md~nodebug	floor	data-class-atleast	inferred	precision=100
 globals-x86-nogr-o2-md~nodebug	floor	data-s1-class	proven	precision=100
 globals-x86-nogr-o2-md~nodebug	floor	data-s1-class	inferred	precision=100
-globals-x86-nogr-o2-md~nodebug	floor	data-width	proven	precision>=32/35	recall>=17/21
+globals-x86-nogr-o2-md~nodebug	floor	data-width	proven	precision>=32/33	recall>=17/21
 globals-x86-nogr-o2-md~nodebug	floor	data-width	inferred	precision=100
 globals-x86-nogr-o2-md~nodebug	floor	data-width-child	proven	precision=100
 globals-x86-nogr-o2-md~nodebug	floor	data-width-child	inferred	precision=100
@@ -582,9 +582,9 @@ globals-x86-nogr-o2-md~norelocs	floor	data-class-atleast	proven	precision=100
 globals-x86-nogr-o2-md~norelocs	floor	data-class-atleast	inferred	precision=100
 globals-x86-nogr-o2-md~norelocs	floor	data-s1-class	proven	precision=100
 globals-x86-nogr-o2-md~norelocs	floor	data-s1-class	inferred	precision=100
-globals-x86-nogr-o2-md~norelocs	floor	data-width	proven	precision>=36/39	recall>=18/21
+globals-x86-nogr-o2-md~norelocs	floor	data-width	proven	precision>=36/37	recall>=18/21
 globals-x86-nogr-o2-md~norelocs	floor	data-width	inferred	precision=100
-globals-x86-nogr-o2-md~norelocs	floor	data-width-child	proven	precision>=0/3
+globals-x86-nogr-o2-md~norelocs	floor	data-width-child	proven	precision=100
 globals-x86-nogr-o2-md~norelocs	floor	data-width-child	inferred	precision=100
 globals-x86-nogr-o2-md~norelocs	floor	crt-bounds	proven	precision=100	recall>=3/5
 globals-x86-nogr-o2-md~norelocs	floor	crt-bounds	inferred	precision=100	recall>=2/5
@@ -663,7 +663,7 @@ globals-x86-nogr-o2-md~nonames	floor	data-class-atleast	proven	precision=100
 globals-x86-nogr-o2-md~nonames	floor	data-class-atleast	inferred	precision=100
 globals-x86-nogr-o2-md~nonames	floor	data-s1-class	proven	precision=100
 globals-x86-nogr-o2-md~nonames	floor	data-s1-class	inferred	precision=100
-globals-x86-nogr-o2-md~nonames	floor	data-width	proven	precision>=32/35	recall>=17/21
+globals-x86-nogr-o2-md~nonames	floor	data-width	proven	precision>=32/33	recall>=17/21
 globals-x86-nogr-o2-md~nonames	floor	data-width	inferred	precision=100
 globals-x86-nogr-o2-md~nonames	floor	data-width-child	proven	precision=100
 globals-x86-nogr-o2-md~nonames	floor	data-width-child	inferred	precision=100
@@ -745,9 +745,9 @@ globals-x86-nogr-o2-md~stripped	floor	data-class-atleast	proven	precision=100
 globals-x86-nogr-o2-md~stripped	floor	data-class-atleast	inferred	precision=100
 globals-x86-nogr-o2-md~stripped	floor	data-s1-class	proven	precision=100
 globals-x86-nogr-o2-md~stripped	floor	data-s1-class	inferred	precision=100
-globals-x86-nogr-o2-md~stripped	floor	data-width	proven	precision>=36/39	recall>=18/21
+globals-x86-nogr-o2-md~stripped	floor	data-width	proven	precision>=36/37	recall>=18/21
 globals-x86-nogr-o2-md~stripped	floor	data-width	inferred	precision=100
-globals-x86-nogr-o2-md~stripped	floor	data-width-child	proven	precision>=0/3
+globals-x86-nogr-o2-md~stripped	floor	data-width-child	proven	precision=100
 globals-x86-nogr-o2-md~stripped	floor	data-width-child	inferred	precision=100
 globals-x86-nogr-o2-md~stripped	floor	crt-bounds	proven	precision=100
 globals-x86-nogr-o2-md~stripped	floor	crt-bounds	inferred	precision=100	recall>=2/5

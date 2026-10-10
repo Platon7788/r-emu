@@ -766,9 +766,17 @@ fn accessed_width(offsets: &[Offset]) -> (Width, Option<ProofStep>) {
     )
 }
 
-/// The item of an access group, cut at `end`: one item, its accessed
-/// offsets its children when there is more than one (VectRE sign-off item 7:
-/// never a split at the top).
+/// The item of an access group, cut at `end`: one item, marked mixed when
+/// its bytes were read at more than one width, and never split (VectRE
+/// sign-off item 7: children follow the proven fields).
+///
+/// The accesses prove no field inside a group. A group is formed of the
+/// accesses whose extents overlap, so every offset past its first lies
+/// inside an earlier, wider read (`mov rbx, [g + 8]` and `mov eax, [g +
+/// 12]`, an `/Od` copy of a 16-byte struct's last half): that read says the
+/// bytes are read together, and the later offset is no field boundary.
+/// Until task K3h each offset was a child of its own, and the padding of
+/// `tokenTable`'s elements became a field.
 fn accessed(group: &AccessGroup, end: u32, ctx: &mut Ctx) -> Node {
     let offsets: Vec<Offset> = group
         .offsets
@@ -777,32 +785,16 @@ fn accessed(group: &AccessGroup, end: u32, ctx: &mut Ctx) -> Node {
         .take_while(|o| o.rva < end)
         .collect();
     ctx.step(offsets.len());
-    let unknown = |start: u32, end: u32, offsets: &[Offset]| {
-        let (width, proof) = accessed_width(offsets);
-        Claim {
-            start,
-            end,
-            extent: ItemExtent::AtLeast,
-            kind: ItemKind::Unknown { width },
-            name: None,
-            tier: Tier::Proven,
-            proofs: proof.into_iter().collect(),
-        }
-    };
-    let mut node = ctx.node(unknown(group.start, end, &offsets));
-    if offsets.len() > 1 {
-        for (i, offset) in offsets.iter().enumerate() {
-            let child_end = offsets.get(i + 1).map_or(end, |next| next.rva);
-            if !ctx.room() {
-                break;
-            }
-            let mut child = ctx.node(unknown(offset.rva, child_end, std::slice::from_ref(offset)));
-            child.item.extent = ItemExtent::Stated;
-            node.kids.insert(offset.rva, child);
-        }
-        node.height = 1;
-    }
-    node
+    let (width, proof) = accessed_width(&offsets);
+    ctx.node(Claim {
+        start: group.start,
+        end,
+        extent: ItemExtent::AtLeast,
+        kind: ItemKind::Unknown { width },
+        name: None,
+        tier: Tier::Proven,
+        proofs: proof.into_iter().collect(),
+    })
 }
 
 /// `level`'s nodes as items, children and values set, in order.

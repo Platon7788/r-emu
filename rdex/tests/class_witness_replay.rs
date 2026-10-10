@@ -770,6 +770,59 @@ fn the_string_scope_keeps_the_referenced_literals_and_counts_the_rest_apart() {
     assert!(!all_in.contains_key(&(eval::STRING_OUTSIDE_SCOPE.to_string(), "scope".to_string())));
 }
 
+/// Task K3h: MSVC stores identical string tails once, so `"__ptr64" + 2` is
+/// a string the code hands on with no `??_C@` record of its own. A claim at
+/// a suffix of a literal is right when it ends at the literal's terminator,
+/// the code takes its start's address, and the encoding matches; it is
+/// wrong when nothing takes it, when it stops short of the terminator, or
+/// when its encoding is not the literal's.
+#[test]
+fn a_tail_merged_suffix_the_code_takes_is_a_right_string() {
+    let truth = Truth::parse(
+        "binary\tglobals-tails\tmachine=x86\tptr=4\nstring\t00002000\t??_C@_07A@__ptr64@\tencoding=narrow\tbytes=8\nstring\t00002010\t??_C@_1M@B@?$AAw?$AAi?$AAd?$AAe@\tencoding=wide\tbytes=10\n",
+    )
+    .expect("the truth parses");
+    let judged = |start: u32, end: u32, encoding: &'static str, takes: &[u32]| {
+        let mut answers = eval::DataAnswers {
+            string_takes: Some(takes.iter().copied().collect()),
+            ..eval::DataAnswers::default()
+        };
+        let key = ("inferred".to_string(), "string".to_string(), start);
+        answers.items.insert(key.clone());
+        answers.item_ends.insert(key, end);
+        answers
+            .string_encodings
+            .insert(("inferred".to_string(), start), encoding);
+        let rows = eval::judge_items(&truth, &answers);
+        let row = &rows[&("string".to_string(), "inferred".to_string())];
+        (row.right.len(), row.wrong.len())
+    };
+    // "ptr64": two bytes in, to the literal's own terminator, taken.
+    assert_eq!(judged(0x2002, 0x2008, "narrow", &[0x2002]), (1, 0));
+    // Nothing takes its start.
+    assert_eq!(judged(0x2002, 0x2008, "narrow", &[0x2000]), (0, 1));
+    // Stops short of the literal's terminator.
+    assert_eq!(judged(0x2002, 0x2006, "narrow", &[0x2002]), (0, 1));
+    // A wide suffix at a whole code unit, and one read narrow.
+    assert_eq!(judged(0x2014, 0x201a, "wide", &[0x2014]), (1, 0));
+    assert_eq!(judged(0x2014, 0x201a, "narrow", &[0x2014]), (0, 1));
+    // With no measure of what the code takes, no suffix is right.
+    let mut answers = eval::DataAnswers::default();
+    let key = ("inferred".to_string(), "string".to_string(), 0x2002);
+    answers.items.insert(key.clone());
+    answers.item_ends.insert(key, 0x2008);
+    answers
+        .string_encodings
+        .insert(("inferred".to_string(), 0x2002), "narrow");
+    let rows = eval::judge_items(&truth, &answers);
+    assert_eq!(
+        rows[&("string".to_string(), "inferred".to_string())]
+            .wrong
+            .len(),
+        1
+    );
+}
+
 /// Task K3c, part 1, as task K3e-R1 left it: a claim leaves precision for
 /// the "outside the truth's reach" bucket only on a positive rule **and**
 /// the truth's own spelling at its start, never because it went unmatched;

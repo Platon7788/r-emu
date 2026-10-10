@@ -1302,8 +1302,20 @@ impl AccessTally {
 pub(crate) struct DataReference {
     /// The first instruction that names it.
     pub site: u64,
-    /// A `lea` or an immediate takes it: an object's address.
-    pub taken: bool,
+    /// The first instruction that **takes** it: a `lea`, a `push imm`, a
+    /// `mov` of an immediate, or an immediate a relocation vouches for. Only
+    /// a taking can start an object such as a string (task K3h); a load or a
+    /// store through it (`mov r, [X]`, `call [X]`, `cmp [X], ...`) is an
+    /// access at a width, never a taking. `None`: only accessed.
+    pub taken: Option<u64>,
+    /// An indexed operand is based at it (`[reg*s + X]`): an array access
+    /// whose element is not known, so neither an access at X nor a taking
+    /// of X, only a hint that an array starts there (task K3h).
+    pub array_base: bool,
+    /// Some instruction writes through it (its memory operand is the first
+    /// operand of an instruction that does not only read it): the bytes
+    /// there are not only the file's (task K3h).
+    pub written: bool,
     /// The reads and writes through it, by width.
     pub accesses: AccessTally,
     /// Where the image lists its code relocations, whether one vouches for
@@ -1328,9 +1340,12 @@ pub(crate) struct DataReferences {
 
 /// Decode every code section of `module` once and keep each data address
 /// an instruction names through a fixed operand — a RIP-relative or an
-/// absolute memory operand, or an immediate that is an address of the
-/// image — with how: taken (`lea`, an immediate) or read and written at a
-/// width (the memory operand's size). The relocation rule is
+/// absolute memory operand with no base and no index, or an immediate that
+/// is an address of the image — with how: taken (`lea`, an immediate) or
+/// read and written at a width (the memory operand's size). An indexed
+/// absolute operand (`[reg*s + disp]`) is an array access, not a scalar one
+/// at `disp`: it is kept as an array-base hint at `disp`
+/// ([`DataReference::array_base`]), never as an access or a taking. The relocation rule is
 /// [`scan_code`]'s: an absolute operand counts at a relocated site, unless
 /// the table vouches for fewer than half of them.
 ///
@@ -1412,18 +1427,37 @@ pub(crate) fn scan_data_references(
                 absolute += u64::from(operands.absolute);
                 relocated += u64::from(operands.relocated);
                 let lea = instruction.mnemonic() == Mnemonic::Lea;
+                // `[reg*s + disp]` with an absolute `disp` is an array access
+                // based at `disp`: the operand's width is the element's and
+                // the scale a stride, and which element is read is not
+                // known. It is never a scalar access of that width at
+                // `disp`, nor a taking of `disp` (task K3h): it is kept as
+                // an array-base hint only. (`[reg + disp]` has a base and is
+                // never a fixed operand.)
+                let indexed = instruction.memory_index() != Register::None;
                 if let Some((address, vouched)) = operands.fixed {
                     let width = u8::try_from(instruction.memory_size().size())
                         .ok()
                         .filter(|w| *w != 0);
-                    if lea {
-                        note(&mut out, address, at, vouched, None);
+                    if indexed {
+                        note(&mut out, address, at, vouched, Naming::ArrayBase);
+                    } else if lea {
+                        note(&mut out, address, at, vouched, Naming::Taken);
                     } else if let Some(width) = width {
-                        note(&mut out, address, at, vouched, Some(width));
+                        let write = instruction.op0_kind() == OpKind::Memory
+                            && !reads_only(instruction.mnemonic());
+                        note(&mut out, address, at, vouched, Naming::Access(width, write));
                     }
                 }
                 if let Some((address, vouched)) = operands.immediate {
-                    note(&mut out, address, at, vouched, None);
+                    // An immediate takes the address it names where it is
+                    // pushed or moved (a value handed on), or where a
+                    // relocation, not the absence of a table, vouches for
+                    // it: a `cmp eax, imm` equal to an address takes nothing.
+                    let moved = matches!(instruction.mnemonic(), Mnemonic::Push | Mnemonic::Mov);
+                    if moved || (sites.is_some() && vouched) {
+                        note(&mut out, address, at, vouched, Naming::Taken);
+                    }
                 }
             }
         }
@@ -1435,9 +1469,19 @@ pub(crate) fn scan_data_references(
     Ok(out)
 }
 
-/// Count one naming of `address` at `site`: an access of `width` bytes, or
-/// (`None`) an address taken.
-fn note(out: &mut DataReferences, address: u64, site: u64, vouched: bool, width: Option<u8>) {
+/// How an instruction names an address.
+#[derive(Debug, Clone, Copy)]
+enum Naming {
+    /// Read or written at this many bytes; `true`: written.
+    Access(u8, bool),
+    /// Its address taken.
+    Taken,
+    /// The base of an indexed operand.
+    ArrayBase,
+}
+
+/// Count one naming of `address` at `site`.
+fn note(out: &mut DataReferences, address: u64, site: u64, vouched: bool, naming: Naming) {
     let len = out.refs.len();
     let entry = match out.refs.entry(address) {
         std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -1448,16 +1492,24 @@ fn note(out: &mut DataReferences, address: u64, site: u64, vouched: bool, width:
             }
             e.insert(DataReference {
                 site,
-                taken: false,
+                taken: None,
+                array_base: false,
+                written: false,
                 accesses: AccessTally::default(),
                 vouched: false,
             })
         }
     };
     entry.vouched |= vouched;
-    match width {
-        Some(width) => entry.accesses.add(width),
-        None => entry.taken = true,
+    match naming {
+        Naming::Access(width, write) => {
+            entry.accesses.add(width);
+            entry.written |= write;
+        }
+        Naming::Taken => {
+            entry.taken.get_or_insert(site);
+        }
+        Naming::ArrayBase => entry.array_base = true,
     }
 }
 
