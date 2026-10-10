@@ -499,9 +499,14 @@ pub(crate) fn data_lines(
             .any(|(a, z)| matches!((a, z), (Some(a), Some(z)) if *a < rva && rva < *z))
     };
 
+    // The field layout of every aggregate a data symbol's type reaches (task
+    // K3h): `layout` and `member` records, and each aggregate global's key.
+    let roots: Vec<pdb::TypeIndex> = data.symbols.iter().map(|s| s.type_index).collect();
+    let (layouts, layout_of) = layouts(types, &roots);
+
     // gdata.
     let mut by_name: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
-    for s in &data.symbols {
+    for (i, s) in data.symbols.iter().enumerate() {
         by_name.entry(s.name.as_str()).or_default().insert(s.rva);
         let shape = shape_of(types, s.type_index);
         let kind = kind_of_name(&s.name).unwrap_or(if in_table(s.rva) {
@@ -515,7 +520,7 @@ pub(crate) fn data_lines(
             .clone()
             .unwrap_or_else(|| types.name(s.type_index, 0));
         out.push(format!(
-            "gdata\t{:08x}\t{}\tscope={}\tsection={}\tsize={}\tkind={kind}\tclass={}\tcount={}\twidth={}\town={}\ttype={}",
+            "gdata\t{:08x}\t{}\tscope={}\tsection={}\tsize={}\tkind={kind}\tclass={}\tcount={}\twidth={}\town={}\tlayout={}\ttype={}",
             s.rva,
             s.name,
             s.scope,
@@ -525,9 +530,12 @@ pub(crate) fn data_lines(
             dash(shape.count),
             dash(shape.width),
             own(s.rva),
+            layout_of.get(&i).map_or("-", String::as_str),
             type_text,
         ));
     }
+    out.extend(layouts.lines);
+    notes.extend(layouts.notes);
 
     // The publics: data publics, string literals, import slots.
     let (mut strings, mut imports) = (0usize, 0usize);
@@ -930,4 +938,334 @@ pub(crate) fn pogo_note(image: &PeImage) -> String {
     } else {
         format!("POGO `.CRT$` groups: {}", groups.join(" "))
     }
+}
+
+// ── Task K3h: the field layout of every aggregate global ───────────────────
+
+/// How deep the layouts are followed from a global: a member or base of an
+/// aggregate type, or the element of an array of one, is one level. Far
+/// above the witness (the note `layouts: … nested N deep at most` prints
+/// the measure); an aggregate below it is not laid out, and the eval leaves
+/// a claim there unjudged.
+const MAX_LAYOUT_DEPTH: u32 = 16;
+/// The most members (fields, bases, vfptrs) one aggregate is laid out with:
+/// an aggregate with more is not laid out (a note says so).
+const MAX_LAYOUT_MEMBERS: usize = 4096;
+/// The units of work the layouts cost in all, charged before each: an
+/// aggregate visited, a member read. A ceiling on a hostile PDB's type
+/// graph, far above the witness's (the note prints the units spent).
+const MAX_LAYOUT_WORK: u32 = 1 << 22;
+
+/// What one member's type makes it: a scalar (`ptr` whether it is a
+/// pointer), an aggregate, or an array of either, by its element.
+struct MemberShape {
+    /// The element's size in bytes (the whole member's when `count` is
+    /// `None`).
+    size: u64,
+    ptr: bool,
+    /// The element's aggregate (its full record), if it is one.
+    aggregate: Option<pdb::TypeIndex>,
+    /// The element count of an array, flattened over its dimensions.
+    count: Option<u64>,
+}
+
+/// The layouts written so far, and the key each aggregate is written under.
+pub(crate) struct Layouts {
+    pub(crate) lines: Vec<String>,
+    pub(crate) notes: Vec<String>,
+    /// Full record index -> layout key.
+    keys: BTreeMap<u32, String>,
+    /// Layout key -> the full record it was given to.
+    taken: BTreeMap<String, u32>,
+    work: u32,
+    capped: bool,
+}
+
+impl Layouts {
+    fn new() -> Self {
+        Layouts {
+            lines: Vec::new(),
+            notes: Vec::new(),
+            keys: BTreeMap::new(),
+            taken: BTreeMap::new(),
+            work: 0,
+            capped: false,
+        }
+    }
+
+    /// Charge one unit of work; `false` once [`MAX_LAYOUT_WORK`] is spent.
+    fn charge(&mut self) -> bool {
+        match self.work.checked_add(1).filter(|w| *w <= MAX_LAYOUT_WORK) {
+            Some(w) => {
+                self.work = w;
+                true
+            }
+            None => {
+                if !self.capped {
+                    self.capped = true;
+                    self.notes.push(format!(
+                        "layouts: MAX_LAYOUT_WORK ({MAX_LAYOUT_WORK}) spent; the aggregates not yet laid out have no layout record"
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    /// The layout key of the aggregate whose full record is `full`: its
+    /// class key, or, where another record already holds that key, the key
+    /// with `#<n>` (the first `n` from 2 not taken), so two different
+    /// aggregates never share a layout.
+    fn key_of(&mut self, types: &Types<'_>, full: pdb::TypeIndex) -> String {
+        if let Some(key) = self.keys.get(&full.0) {
+            return key.clone();
+        }
+        let base = types
+            .key_of(full)
+            .unwrap_or_else(|| format!("<type {}>", full.0));
+        let mut key = base.clone();
+        let mut n: u32 = 2;
+        while self.taken.get(&key).is_some_and(|i| *i != full.0) {
+            key = format!("{base}#{n}");
+            n = n.saturating_add(1);
+        }
+        self.taken.insert(key.clone(), full.0);
+        self.keys.insert(full.0, key.clone());
+        key
+    }
+}
+
+/// The full record of the aggregate `index` names (a forward reference
+/// resolved through its key), with its modifiers peeled; `None` for a type
+/// that is not an aggregate.
+fn full_aggregate(types: &Types<'_>, index: pdb::TypeIndex) -> Option<pdb::TypeIndex> {
+    let mut at = index;
+    for _ in 0..MAX_PEEL {
+        let forward = match types.data(at)? {
+            pdb::TypeData::Modifier(m) => {
+                at = m.underlying_type;
+                continue;
+            }
+            pdb::TypeData::Class(c) => c.properties.forward_reference(),
+            pdb::TypeData::Union(u) => u.properties.forward_reference(),
+            _ => return None,
+        };
+        return if forward {
+            types.full.get(&types.key_of(at)?).copied()
+        } else {
+            Some(at)
+        };
+    }
+    None
+}
+
+/// What a member of type `index` is ([`MemberShape`]).
+fn member_shape(types: &Types<'_>, index: pdb::TypeIndex) -> MemberShape {
+    let mut at = index;
+    for _ in 0..MAX_PEEL {
+        match types.data(at) {
+            Some(pdb::TypeData::Modifier(m)) => at = m.underlying_type,
+            _ => break,
+        }
+    }
+    let element_of = |i: pdb::TypeIndex| -> (u64, bool, Option<pdb::TypeIndex>) {
+        if let Some(full) = full_aggregate(types, i) {
+            return (types.size(full, 0), false, Some(full));
+        }
+        let mut j = i;
+        for _ in 0..MAX_PEEL {
+            match types.data(j) {
+                Some(pdb::TypeData::Modifier(m)) => j = m.underlying_type,
+                Some(pdb::TypeData::Pointer(_)) => return (types.ptr, true, None),
+                Some(pdb::TypeData::Primitive(p)) => {
+                    return (types.size(j, 0), p.indirection.is_some(), None);
+                }
+                _ => break,
+            }
+        }
+        (types.size(j, 0), false, None)
+    };
+    match types.data(at) {
+        Some(pdb::TypeData::Array(a)) => {
+            let total = u64::from(a.dimensions.last().copied().unwrap_or(0));
+            let mut element = a.element_type;
+            for _ in 0..MAX_PEEL {
+                let inner = match types.data(element) {
+                    Some(pdb::TypeData::Modifier(m)) => match types.data(m.underlying_type) {
+                        Some(pdb::TypeData::Array(inner)) => inner,
+                        _ => break,
+                    },
+                    Some(pdb::TypeData::Array(inner)) => inner,
+                    _ => break,
+                };
+                element = inner.element_type;
+            }
+            let (size, ptr, aggregate) = element_of(element);
+            MemberShape {
+                size,
+                ptr,
+                aggregate,
+                count: total.checked_div(size),
+            }
+        }
+        _ => {
+            let (size, ptr, aggregate) = element_of(at);
+            MemberShape {
+                size,
+                ptr,
+                aggregate,
+                count: None,
+            }
+        }
+    }
+}
+
+/// The `layout` and `member` records of every aggregate a data symbol's
+/// type reaches (task K3h): the global's own type, or its array's element,
+/// and below it every member, base and array element of an aggregate type,
+/// to [`MAX_LAYOUT_DEPTH`]. One `layout` record per aggregate (its key, its
+/// size, how many virtual bases it has, its name) and one `member` record
+/// per vfptr, vbptr, non-virtual base and data member (its offset, role,
+/// size, whether it is a pointer, the aggregate it is, and its element
+/// count where it is an array: `size` is then the element's). A static
+/// member, a method or a nested type declaration takes no storage in the
+/// aggregate and has no record.
+///
+/// Returns the layouts and the layout key of each symbol's aggregate, by
+/// the symbol's index in `symbols` (the types of the data symbols).
+pub(crate) fn layouts(
+    types: &Types<'_>,
+    symbols: &[pdb::TypeIndex],
+) -> (Layouts, BTreeMap<usize, String>) {
+    let mut out = Layouts::new();
+    let mut of_symbol = BTreeMap::new();
+    let mut roots: Vec<(pdb::TypeIndex, u32)> = Vec::new();
+    for (i, index) in symbols.iter().enumerate() {
+        if let Some(full) = member_shape(types, *index).aggregate {
+            of_symbol.insert(i, out.key_of(types, full));
+            roots.push((full, 0));
+        }
+    }
+    // Breadth-first from the roots in symbol order, so each aggregate is
+    // laid out from its shallowest place. The records' order does not
+    // matter (the truth's lines are sorted); the keys' does, and every key
+    // is assigned in this fixed walk of the type graph.
+    let mut stack: std::collections::VecDeque<(pdb::TypeIndex, u32)> = roots.into_iter().collect();
+    let mut done: BTreeSet<u32> = BTreeSet::new();
+    let mut deepest = 0u32;
+    while let Some((full, depth)) = stack.pop_front() {
+        if done.contains(&full.0) {
+            continue;
+        }
+        if !out.charge() {
+            break;
+        }
+        done.insert(full.0);
+        deepest = deepest.max(depth);
+        let key = out.key_of(types, full);
+        let (size, name, fields) = match types.data(full) {
+            Some(pdb::TypeData::Class(c)) => (
+                c.size,
+                c.name.to_string().into_owned(),
+                types.fields(c.fields),
+            ),
+            Some(pdb::TypeData::Union(u)) => (
+                u.size,
+                u.name.to_string().into_owned(),
+                types.fields(Some(u.fields)),
+            ),
+            _ => continue,
+        };
+        let mut members: Vec<String> = Vec::new();
+        let mut nested: Vec<pdb::TypeIndex> = Vec::new();
+        let mut vbases = 0u32;
+        let mut over = false;
+        let ptr = types.ptr;
+        for field in &fields {
+            if !out.charge() {
+                over = true;
+                break;
+            }
+            if members.len() >= MAX_LAYOUT_MEMBERS {
+                out.notes.push(format!(
+                    "layouts: `{key}` has more than MAX_LAYOUT_MEMBERS ({MAX_LAYOUT_MEMBERS}) members; not laid out"
+                ));
+                over = true;
+                break;
+            }
+            match field {
+                pdb::TypeData::VirtualFunctionTablePointer(_) => members.push(format!(
+                    "member\t{key}\t0\trole=vfptr\tsize={ptr}\tptr=1\tclass=-\tcount=-\tname=-"
+                )),
+                pdb::TypeData::BaseClass(b) => {
+                    let Some(base) = full_aggregate(types, b.base_class) else {
+                        continue;
+                    };
+                    let base_key = out.key_of(types, base);
+                    members.push(format!(
+                        "member\t{key}\t{}\trole=base\tsize={}\tptr=0\tclass={base_key}\tcount=-\tname=-",
+                        b.offset,
+                        types.size(base, 0)
+                    ));
+                    nested.push(base);
+                }
+                pdb::TypeData::VirtualBaseClass(v) => {
+                    vbases = vbases.saturating_add(1);
+                    if v.direct {
+                        members.push(format!(
+                            "member\t{key}\t{}\trole=vbptr\tsize={ptr}\tptr=1\tclass=-\tcount=-\tname=-",
+                            v.base_pointer_offset
+                        ));
+                    }
+                }
+                pdb::TypeData::Member(m) => {
+                    let shape = member_shape(types, m.field_type);
+                    let class = match shape.aggregate {
+                        Some(a) => {
+                            nested.push(a);
+                            out.key_of(types, a)
+                        }
+                        None => "-".to_string(),
+                    };
+                    members.push(format!(
+                        "member\t{key}\t{}\trole=field\tsize={}\tptr={}\tclass={class}\tcount={}\tname={}",
+                        m.offset,
+                        shape.size,
+                        u8::from(shape.ptr),
+                        shape
+                            .count
+                            .map_or_else(|| "-".to_string(), |c| c.to_string()),
+                        m.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if over {
+            continue;
+        }
+        out.lines.push(format!(
+            "layout\t{key}\tsize={size}\tvbases={vbases}\tname={name}"
+        ));
+        out.lines.extend(members);
+        match depth.checked_add(1).filter(|d| *d <= MAX_LAYOUT_DEPTH) {
+            Some(next) => stack.extend(nested.into_iter().map(|n| (n, next))),
+            None if !nested.is_empty() => out.notes.push(format!(
+                "layouts: `{key}` is MAX_LAYOUT_DEPTH ({MAX_LAYOUT_DEPTH}) deep; its {} nested aggregate(s) are not laid out from it",
+                nested.len()
+            )),
+            None => {}
+        }
+    }
+    let written = out
+        .lines
+        .iter()
+        .filter(|l| l.starts_with("layout\t"))
+        .count();
+    out.notes.push(format!(
+        "layouts: {written} aggregate(s) laid out, {} member record(s), nested {deepest} deep at most, {} unit(s) of work",
+        out.lines.len() - written,
+        out.work
+    ));
+    (out, of_symbol)
 }

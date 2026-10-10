@@ -1758,6 +1758,17 @@ fn extract_truth(
             by_name
                 .entry(eval::squeeze(&c.name.to_string()))
                 .or_insert(t.index());
+        } else if let Ok(pdb::TypeData::Union(u)) = t.parse()
+            && !u.properties.forward_reference()
+        {
+            // Task K3h: a union's full record, so a member or a global
+            // declared through its forward reference is laid out (and
+            // sized) by it. A union is never a vftable's class.
+            let key = match u.unique_name {
+                Some(n) => class_key_of_unique(&n.to_string()),
+                None => u.name.to_string().into_owned(),
+            };
+            full.entry(key).or_insert(t.index());
         }
     }
     let types = Types {

@@ -1020,3 +1020,61 @@ fn a_claim_where_the_layout_is_unknown_is_unjudged_for_that_reason() {
         Some((1, 0))
     );
 }
+
+/// Task K3h, item 1: a global whose truth names its layout is judged by
+/// the `layout`/`member` records, of any class or struct, nested
+/// aggregates and arrays of them included: a pointer at a pointer member
+/// of a nested struct, at an element of a pointer array inside it, and at
+/// an element of an array of structs is right; one at an integer member,
+/// in padding, or across an element is wrong; one past the members of a
+/// class with a virtual base, or inside an aggregate the truth names but
+/// does not lay out, is unjudged.
+#[test]
+fn a_claim_inside_an_aggregate_is_judged_by_its_nested_layout() {
+    use eval::{Judgment, Unjudged, judge};
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x64\tptr=8\n",
+        "layout\tInner@@\tsize=32\tvbases=0\tname=Inner\n",
+        "member\tInner@@\t0\trole=field\tsize=8\tptr=1\tclass=-\tcount=-\tname=p\n",
+        "member\tInner@@\t8\trole=field\tsize=4\tptr=0\tclass=-\tcount=-\tname=n\n",
+        "member\tInner@@\t16\trole=field\tsize=8\tptr=1\tclass=-\tcount=2\tname=fns\n",
+        "layout\tOuter@@\tsize=48\tvbases=0\tname=Outer\n",
+        "member\tOuter@@\t0\trole=field\tsize=8\tptr=0\tclass=-\tcount=-\tname=tag\n",
+        "member\tOuter@@\t8\trole=field\tsize=32\tptr=0\tclass=Inner@@\tcount=-\tname=in\n",
+        "member\tOuter@@\t40\trole=field\tsize=8\tptr=0\tclass=Opaque@@\tcount=-\tname=o\n",
+        "layout\tV@@\tsize=24\tvbases=1\tname=V\n",
+        "member\tV@@\t0\trole=vbptr\tsize=8\tptr=1\tclass=-\tcount=-\tname=-\n",
+        "member\tV@@\t8\trole=field\tsize=4\tptr=0\tclass=-\tcount=-\tname=v\n",
+        "gdata\t00002000\tg_outer\tscope=global\tsection=.data\tsize=48\tkind=global-class\tclass=Outer@@\tcount=-\twidth=-\town=1\tlayout=Outer@@\ttype=Outer\n",
+        "gdata\t00003000\tg_inners\tscope=global\tsection=.data\tsize=64\tkind=global-class-array\tclass=Inner@@\tcount=2\twidth=-\town=1\tlayout=Inner@@\ttype=Inner[2]\n",
+        "gdata\t00004000\tg_v\tscope=global\tsection=.data\tsize=24\tkind=global-class\tclass=V@@\tcount=-\twidth=-\town=1\tlayout=V@@\ttype=V\n",
+        "gdata\t00005000\t_tls_used\tscope=global\tsection=.rdata\tsize=48\tkind=structure\tclass=Outer@@\tcount=-\twidth=-\town=0\tlayout=Outer@@\ttype=Outer\n",
+    ))
+    .expect("the truth parses");
+    assert_eq!(truth.data.layouts.len(), 3);
+    let items = truth.data.items(&truth.vtables);
+    let j = |kind: &str, start: u32, len: u32| judge(&truth, &items, kind, start, start + len);
+    let unknown = Judgment::Unjudged(Unjudged::LayoutUnknown);
+    // g_outer: `in.p`, `in.fns[1]`; `tag` is an integer, `in.n` too, and
+    // 0x200c is padding after `in.n`.
+    assert_eq!(j("pointer", 0x2008, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x2020, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x2000, 8), Judgment::Wrong);
+    assert_eq!(j("pointer", 0x2010, 8), Judgment::Wrong);
+    assert_eq!(j("unknown", 0x2014, 4), Judgment::Wrong, "padding");
+    assert_eq!(j("unknown", 0x2010, 4), Judgment::Right, "in.n");
+    // The whole nested struct at its start, as one item of its extent.
+    assert_eq!(j("structure", 0x2008, 32), Judgment::Right);
+    // `o`'s aggregate is named and not laid out.
+    assert_eq!(j("pointer", 0x2028, 8), unknown);
+    // The array of structs: the second element's `fns[0]`; a pointer table
+    // starting mid-element and running across the next is wrong.
+    assert_eq!(j("pointer", 0x3030, 8), Judgment::Right);
+    assert_eq!(j("pointer-table", 0x3018, 16), Judgment::Wrong);
+    // V's vbptr is placed; past its members lies the virtual base.
+    assert_eq!(j("pointer", 0x4000, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x4010, 8), unknown);
+    // A header structure the CRT defines is laid out like any aggregate.
+    assert_eq!(j("pointer", 0x5008, 8), Judgment::Right);
+    assert_eq!(j("pointer", 0x5000, 8), Judgment::Wrong);
+}

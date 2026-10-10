@@ -27,7 +27,9 @@
 //!
 //! | record | positional | named |
 //! |---|---|---|
-//! | `gdata` | rva, name | `scope` (`global`, `local`, `tls`), `section`, `size`, `kind`, `class`, `count`, `width`, `own`, `type` |
+//! | `gdata` | rva, name | `scope` (`global`, `local`, `tls`), `section`, `size`, `kind`, `class`, `count`, `width`, `own`, `layout` (task K3h: the layout key of its aggregate type or element, `-` for none), `type` |
+//! | `layout` | layout key | `size`, `vbases` (how many virtual bases, direct or not), `name` |
+//! | `member` | layout key, offset | `role` (`field`, `base`, `vfptr`, `vbptr`), `size` (an array's element's), `ptr` (`1` a pointer type), `class` (the layout key of its aggregate type or element, `-`), `count` (an array's element count, `-`), `name` |
 //! | `pubdata` | rva, public name | `section`, `kind`, `own` |
 //! | `crt` | table letter (`c`, `i`, `p`, `t`, `l`, `d`) | `a`, `z` (the brackets' RVAs), `slots`, `section` |
 //! | `crtentry` | table letter, slot rva | `target` (rva, `-` for a null slot), `name` |
@@ -45,6 +47,14 @@
 //! `public` (a data public nothing else classifies). `width` is the size of
 //! the base type (the element's for an array); `own` says whether the
 //! witness's own object file contributed the bytes.
+//!
+//! The `layout` and `member` records (task K3h) lay out every aggregate a
+//! data symbol's type reaches, from the PDB's member lists: the global's
+//! class or struct (or its array's element), and below it each member,
+//! base and array element of an aggregate type, CRT structures included.
+//! A claim inside an aggregate global is judged against them
+//! ([`placement`]); the `class`/`field` records stay the class metrics'
+//! (they describe the classes with a vftable only).
 //!
 //! The `string` metric's scope (task K3f): a literal counts toward recall
 //! only when the image references it — an instruction names its RVA or a
@@ -232,6 +242,38 @@ pub struct TruthDatum {
     pub count: Option<u64>,
     /// The PDB's type text (`type=`), empty where the record has none.
     pub ty: String,
+    /// The layout key of the global's aggregate type, or of its array's
+    /// element (`layout=`, task K3h): a key of [`DataTruth::layouts`].
+    /// `None` for a scalar, and in a truth written before K3h.
+    pub layout: Option<String>,
+}
+
+/// One member of an aggregate's layout (a `member` record, task K3h).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutMember {
+    /// The offset in the aggregate.
+    pub offset: u64,
+    /// `field`, `base` (a non-virtual base), `vfptr` or `vbptr`.
+    pub role: String,
+    /// The size in bytes: the element's for an array.
+    pub size: u64,
+    /// Whether the member (an array's element) is of a pointer type.
+    pub ptr: bool,
+    /// The layout key of the member's (an array's element's) aggregate.
+    pub class: Option<String>,
+    /// The element count of an array member.
+    pub count: Option<u64>,
+}
+
+/// An aggregate's layout (a `layout` record and its `member` records, task
+/// K3h).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TruthLayout {
+    pub size: u64,
+    /// How many virtual bases the aggregate has, direct or not: their
+    /// place is not fixed in the type, so no member places them.
+    pub vbases: u32,
+    pub members: Vec<LayoutMember>,
 }
 
 impl TruthDatum {
@@ -281,6 +323,9 @@ pub struct DataTruth {
     /// the mangled name states it: the bytes the record covers.
     pub string_bytes: BTreeMap<u32, u64>,
     pub imports: BTreeSet<u32>,
+    /// Layout key -> the aggregate's layout (task K3h): every aggregate a
+    /// data symbol's type reaches, CRT structures included.
+    pub layouts: BTreeMap<String, TruthLayout>,
 }
 
 /// The item kinds the data metric scores, in the order it prints them.
@@ -428,7 +473,31 @@ fn parse_data(data: &mut DataTruth, fields: &[&str]) -> Result<(), String> {
             },
             count: named(fields, "count").and_then(|c| c.parse().ok()),
             ty: named(fields, "type").unwrap_or("").to_string(),
+            layout: named(fields, "layout")
+                .filter(|l| *l != "-")
+                .map(str::to_string),
         }),
+        "layout" => {
+            let key = at(1)?.to_string();
+            let layout = data.layouts.entry(key).or_default();
+            layout.size = need("size")?.parse().map_err(|_| "size".to_string())?;
+            layout.vbases = need("vbases")?.parse().map_err(|_| "vbases".to_string())?;
+        }
+        "member" => {
+            let key = at(1)?.to_string();
+            let offset = at(2)?.parse().map_err(|_| "offset".to_string())?;
+            let member = LayoutMember {
+                offset,
+                role: need("role")?.to_string(),
+                size: need("size")?.parse().map_err(|_| "size".to_string())?,
+                ptr: need("ptr")? == "1",
+                class: named(fields, "class")
+                    .filter(|c| *c != "-")
+                    .map(str::to_string),
+                count: named(fields, "count").and_then(|c| c.parse().ok()),
+            };
+            data.layouts.entry(key).or_default().members.push(member);
+        }
         "pubdata" => {
             data.pubdata
                 .push((hex(at(1)?)?, at(2)?.to_string(), need("kind")?.to_string()))
@@ -576,7 +645,7 @@ impl Truth {
                     truth.npclasses.insert(at(1)?.to_string());
                 }
                 "gdata" | "pubdata" | "crt" | "crtentry" | "tls" | "init" | "atexit" | "string"
-                | "imp" => {
+                | "imp" | "layout" | "member" => {
                     parse_data(&mut truth.data, &fields).map_err(|e| bad(&e))?;
                 }
                 other => return Err(bad(&format!("unknown record `{other}`"))),
@@ -1802,7 +1871,8 @@ pub fn unjudged_rows() -> Vec<String> {
 /// gate's replay pins one, `globals-x86-nogr-o2-md`, whose own unjudged
 /// rows `replay.expected` holds; `class_witness_replay.rs` holds the rule).
 ///
-/// measured: 2026-10-09 by `cargo xtask class-eval --witness rdex/tests/class_witness`
+/// measured: 2026-10-09 by `cargo xtask class-eval --witness rdex/tests/class_witness`;
+/// the `layout unknown` rows 2026-10-10, after the truth's layouts (task K3h)
 pub const UNJUDGED_CAPS: &[(&str, &str, Unjudged, usize)] = &[
     // Literals the code references that no `??_C@` public names: a run of
     // characters inside an array, or a CRT string with a local name only.
@@ -1821,19 +1891,18 @@ pub const UNJUDGED_CAPS: &[(&str, &str, Unjudged, usize)] = &[
     ("structure", "proven", Unjudged::NoRecord, 120),
     ("width", "proven", Unjudged::NoRecord, 108),
     // Task K3h, `layout unknown`: claims inside a truth item whose type the
-    // truth lays out no fields of. Nearly all lie in the /MT builds' CRT
-    // structures and class arrays (`LcidToLocaleNameTable`,
-    // `__acrt_rg_language`, `nameTable`, `__acrt_initializers`, …), which
-    // have no `class` record because the extraction writes one for each
-    // class with a vftable only; the rest past the part of
-    // `gw::g_vderived` the truth places (its virtual base `VBase`). Until
-    // K3h they counted right by non-contradiction alone.
-    ("pointer-table", "inferred", Unjudged::LayoutUnknown, 2),
-    ("pointer-table", "candidate", Unjudged::LayoutUnknown, 22),
-    ("pointer", "proven", Unjudged::LayoutUnknown, 6076),
-    ("pointer-child", "proven", Unjudged::LayoutUnknown, 172),
-    ("width", "proven", Unjudged::LayoutUnknown, 384),
-    ("width-child", "proven", Unjudged::LayoutUnknown, 16),
+    // truth lays out no fields of. Until the truth carried a layout for
+    // every aggregate global (`layout`/`member` records, task K3h item 1)
+    // they were 6,076 pointers, 172 pointer children, 384 widths, 16 width
+    // children and 24 pointer tables, nearly all in the /MT builds' CRT
+    // structures and class arrays. What is left is one pointer and one
+    // width on each /O2 build, past the part of `gw::g_vderived` its type
+    // places (its virtual base `VBase`'s vfptr and field): the type does
+    // not fix a virtual base's offset.
+    ("pointer", "proven", Unjudged::LayoutUnknown, 4),
+    ("pointer-child", "proven", Unjudged::LayoutUnknown, 4),
+    ("width", "proven", Unjudged::LayoutUnknown, 4),
+    ("width-child", "proven", Unjudged::LayoutUnknown, 4),
 ];
 
 /// The cap `UNJUDGED_CAPS` holds a row to, 0 for a row it does not list.
@@ -2329,6 +2398,101 @@ pub enum Placement {
     No,
 }
 
+/// How deep [`place_in`] follows nested aggregates: deeper is unknown.
+pub const MAX_PLACE_DEPTH: u32 = 32;
+/// The members [`place_in`] looks at for one claim, charged before each: a
+/// ceiling on a hostile truth's layout graph (a member is looked at once
+/// per aggregate the claim's place descends through).
+pub const MAX_PLACE_WORK: u32 = 1 << 16;
+
+/// A claim, as [`place_in`] fits it to a layout.
+#[derive(Debug, Clone, Copy)]
+struct Claim {
+    /// Its extent in bytes.
+    len: u64,
+    /// Whether it is a pointer: it fits only a member of a pointer type,
+    /// pointer-wide.
+    pointer: bool,
+    /// An accessed width (`unknown`), which fits at a member's start
+    /// whatever its extent (a vector load is wider than the type).
+    any_extent: bool,
+    /// The image's pointer width.
+    ptr: u64,
+}
+
+/// Where a claim at offset `at` of an aggregate laid out as `key` lies
+/// (task K3h): [`Placement::Fits`] at the start of a scalar member (or an
+/// array's element) of its extent, of a pointer type for a pointer; at an
+/// aggregate member's or a whole array's start for a claim of the member's
+/// extent (not a pointer); or anywhere a nested aggregate (a member, a
+/// base, an array's element) fits it. [`Placement::LayoutUnknown`] where
+/// the place descends into an aggregate the truth does not lay out (past
+/// [`MAX_PLACE_DEPTH`] or [`MAX_PLACE_WORK`] too), or lies in no member of
+/// an aggregate with a virtual base (whose place the type does not fix).
+/// [`Placement::No`] otherwise: padding, or a member of another type or
+/// extent.
+fn place_in(
+    truth: &Truth,
+    key: &str,
+    at: u64,
+    claim: &Claim,
+    depth: u32,
+    budget: &mut u32,
+) -> Placement {
+    let Some(layout) = truth.data.layouts.get(key) else {
+        return Placement::LayoutUnknown;
+    };
+    if depth > MAX_PLACE_DEPTH {
+        return Placement::LayoutUnknown;
+    }
+    let exact = |width: u64| claim.any_extent || claim.len == width;
+    let mut unknown = false;
+    let mut in_a_member = false;
+    for m in &layout.members {
+        let Some(left) = budget.checked_sub(1) else {
+            return Placement::LayoutUnknown;
+        };
+        *budget = left;
+        let Some(extent) = m.size.checked_mul(m.count.unwrap_or(1)) else {
+            unknown = true;
+            continue;
+        };
+        let Some(rel) = at.checked_sub(m.offset).filter(|rel| *rel < extent.max(1)) else {
+            continue;
+        };
+        in_a_member = true;
+        // The member as a whole: an aggregate or an array at its start.
+        if rel == 0 && !claim.pointer && (m.class.is_some() || m.count.is_some()) && exact(extent) {
+            return Placement::Fits;
+        }
+        if m.size == 0 {
+            unknown = true;
+            continue;
+        }
+        let in_element = rel % m.size;
+        match &m.class {
+            Some(class) => match place_in(truth, class, in_element, claim, depth + 1, budget) {
+                Placement::Fits => return Placement::Fits,
+                Placement::LayoutUnknown => unknown = true,
+                Placement::No => {}
+            },
+            None => {
+                if in_element == 0
+                    && exact(m.size)
+                    && (!claim.pointer || (m.ptr && m.size == claim.ptr))
+                {
+                    return Placement::Fits;
+                }
+            }
+        }
+    }
+    if unknown || (!in_a_member && layout.vbases > 0) {
+        Placement::LayoutUnknown
+    } else {
+        Placement::No
+    }
+}
+
 /// Where an item of `kind` at `[start, end)` lies inside an item of the
 /// truth (task K3e; K3e-R1: a pointer only where the PDB's type is one):
 /// [`Placement::Fits`] inside a class global or a class array whose class
@@ -2341,13 +2505,15 @@ pub enum Placement {
 /// it (task K3e-R1: a claim of another extent contradicts the type).
 ///
 /// Task K3h: inside an item whose type the truth gives no field layout —
-/// a class or class array with no `class` record to lay it out (the
-/// extraction writes one for each class with a vftable only, so the CRT's
-/// own structures have none), the part of a class with a virtual base past
-/// the fields the truth places (the virtual base's offset is not fixed),
-/// a class-typed global whose class the PDB names no key for —
-/// the place is [`Placement::LayoutUnknown`] unless another item fits it.
-/// Until K3h such a claim counted right by non-contradiction alone.
+/// a class or class array with no layout to lay it out, the part of a class
+/// with a virtual base past the fields the truth places (the virtual base's
+/// offset is not fixed), a class-typed global whose class the PDB names no
+/// key for — the place is [`Placement::LayoutUnknown`] unless another item
+/// fits it. Until K3h such a claim counted right by non-contradiction
+/// alone. A global whose truth names its layout (`layout=`) is judged by
+/// [`place_in`] against the `layout`/`member` records, nested aggregates
+/// and arrays of them included; a truth written before them falls back to
+/// the class records, which lay out the classes with a vftable only.
 pub fn placement(truth: &Truth, start: u32, end: u32, kind: &str) -> Placement {
     let ptr: u64 = if truth.machine == "x64" { 8 } else { 4 };
     let pointer = kind == "pointer";
@@ -2356,11 +2522,38 @@ pub fn placement(truth: &Truth, start: u32, end: u32, kind: &str) -> Placement {
         u64::from(at) <= u64::from(start) && u64::from(end) <= u64::from(at) + size
     };
     let mut unknown = false;
+    let mut budget = MAX_PLACE_WORK;
     for d in &truth.data.gdata {
         if d.size == 0 || !inside(d.rva, d.size) {
             continue;
         }
         let offset = u64::from(start - d.rva);
+        // Task K3h: an aggregate global the truth lays out (`layout=`), of
+        // any kind (a class, a class array, a header structure the CRT
+        // defines), is judged by its layout, its nested aggregates and
+        // arrays included.
+        if let Some(key) = &d.layout {
+            let element = match d.count {
+                Some(count) if count > 0 => d.size / count,
+                _ => d.size,
+            };
+            if element == 0 {
+                unknown = true;
+                continue;
+            }
+            let claim = Claim {
+                len: u64::from(end.saturating_sub(start)),
+                pointer,
+                any_extent: kind == "unknown",
+                ptr,
+            };
+            match place_in(truth, key, offset % element, &claim, 0, &mut budget) {
+                Placement::Fits => return Placement::Fits,
+                Placement::LayoutUnknown => unknown = true,
+                Placement::No => {}
+            }
+            continue;
+        }
         let fits = match (d.kind.as_str(), &d.class) {
             ("global-class" | "global-class-array", Some(class)) => {
                 let element = match (d.kind.as_str(), d.count) {

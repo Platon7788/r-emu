@@ -416,7 +416,7 @@ globals-x86-nogr-o2-md	floor	data-class-atleast	proven	precision=100
 globals-x86-nogr-o2-md	floor	data-class-atleast	inferred	precision=100
 globals-x86-nogr-o2-md	floor	data-s1-class	proven	precision=100
 globals-x86-nogr-o2-md	floor	data-s1-class	inferred	precision=100
-globals-x86-nogr-o2-md	floor	data-width	proven	precision>=24/27	recall>=17/21
+globals-x86-nogr-o2-md	floor	data-width	proven	precision>=32/35	recall>=17/21
 globals-x86-nogr-o2-md	floor	data-width	inferred	precision=100
 globals-x86-nogr-o2-md	floor	data-width-child	proven	precision=100
 globals-x86-nogr-o2-md	floor	data-width-child	inferred	precision=100
@@ -431,6 +431,6 @@ globals-x86-nogr-o2-md	floor	unjudged pointer	proven	claims<=4
 globals-x86-nogr-o2-md	floor	unjudged pointer layout-unknown	proven	claims<=1
 globals-x86-nogr-o2-md	floor	unjudged pointer-child	proven	claims<=6
 globals-x86-nogr-o2-md	floor	unjudged structure	proven	claims<=7
-globals-x86-nogr-o2-md	floor	unjudged width layout-unknown	proven	claims<=9
+globals-x86-nogr-o2-md	floor	unjudged width layout-unknown	proven	claims<=1
 globals-x86-nogr-o2-md	floor	reach global security-cookie	proven	claims<=1
 globals-x86-nogr-o2-md	floor	reach structure header-directory	proven	claims<=1
