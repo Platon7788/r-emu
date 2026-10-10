@@ -249,7 +249,9 @@ pub(super) fn of_module(
 ) -> Result<DataMap, Cancelled> {
     let memory = loader.memory_with_disk_images();
     let ceilings = Ceilings::default();
-    let file = memory.disk_image(module.base);
+    // The disk-image search reads and maps the module's file (348 MB for a
+    // Chromium image): asked per chunk read and per load (task K3h-f).
+    let file = memory.disk_image_under(module.base, checkpoint)?;
     let (mut map, hints, facts) = match file {
         Some(file) => {
             let parsed = ParsedImage::new(file);
@@ -409,7 +411,12 @@ impl DumpSource for LoaderSource<'_, '_, '_> {
             .ok_or_else(|| format!("{va:#x} lies in no module the dump lists"))?;
         let base = module.base_address();
         let owned;
-        let image = match self.memory.disk_image(base) {
+        let image = match self
+            .memory
+            .disk_image_under(base, self.checkpoint)
+            .map_err(|_| {
+                format!("the search for the image of the module at {base:#x} was cancelled")
+            })? {
             Some(image) => image,
             None => {
                 owned = PeImage::from_mapped_memory_under(self.memory, base, self.checkpoint)
@@ -1294,6 +1301,8 @@ fn decode_table(
     };
     let (key_module, cookie) = match run.source.cookie_of_module_at(provider) {
         Ok(key) => key,
+        // A search the cancel stopped is no refusal of the table.
+        Err(_) if run.stride.was_cancelled() => return Err(Cancelled),
         Err(why) => return Ok(Err(format!("the CRT's key is not read: {why}"))),
     };
     let mut bounds = [0u64; 3];

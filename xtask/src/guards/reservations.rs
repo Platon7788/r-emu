@@ -758,6 +758,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "one answer per address the caller holds",
     ),
     (
+        "minidump_modules.rs",
+        "expected",
+        1,
+        "a disk image's length as the filesystem stated it, held to MAX_DISK_IMAGE_FILE_SIZE before the read (and the read holds that ceiling itself): one buffer for the file, reserved once so a chunked, cancellable read never copies what it has read (task K3h-f)",
+    ),
+    (
         "pe_exception.rs",
         "usize::from(count) * UNWIND_CODE_SIZE as usize",
         1,
