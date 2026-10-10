@@ -612,6 +612,18 @@ fn read_candidate_under(
     checkpoint: &Checkpoint<'_>,
 ) -> std::result::Result<std::result::Result<Option<Vec<u8>>, DiskImageRefusal>, cancel::Cancelled>
 {
+    read_candidate_capped(path, MAX_DISK_IMAGE_FILE_SIZE, checkpoint)
+}
+
+/// [`read_candidate_under`] under a ceiling of `max` bytes
+/// ([`MAX_DISK_IMAGE_FILE_SIZE`] in production; a test's few bytes, so its
+/// edge is tested without a gigabyte file).
+fn read_candidate_capped(
+    path: &Path,
+    max: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<std::result::Result<Option<Vec<u8>>, DiskImageRefusal>, cancel::Cancelled>
+{
     #[cfg(test)]
     outcome_tests::PROBES.with(|probes| probes.set(probes.get() + 1));
     let metadata = match probe_metadata(path) {
@@ -621,14 +633,14 @@ fn read_candidate_under(
     if !metadata.is_file() {
         return Ok(Ok(None));
     }
-    if metadata.len() > MAX_DISK_IMAGE_FILE_SIZE {
+    if metadata.len() > max {
         return Ok(Err(DiskImageRefusal::TooLarge {
             path: path.to_path_buf(),
             len: metadata.len(),
-            limit: MAX_DISK_IMAGE_FILE_SIZE,
+            limit: max,
         }));
     }
-    Ok(read_at_most_under(path, MAX_DISK_IMAGE_FILE_SIZE, metadata.len(), checkpoint)?.map(Some))
+    Ok(read_at_most_under(path, max, metadata.len(), checkpoint)?.map(Some))
 }
 
 /// The bytes [`read_at_most_under`] reads between two asks of its
@@ -684,16 +696,31 @@ fn read_at_most_under(
     expected: u64,
     checkpoint: &Checkpoint<'_>,
 ) -> std::result::Result<std::result::Result<Vec<u8>, DiskImageRefusal>, cancel::Cancelled> {
+    match std::fs::File::open(path) {
+        Ok(file) => read_capped(file, path, max, expected, checkpoint),
+        Err(error) => Ok(Err(DiskImageRefusal::Unreadable {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        })),
+    }
+}
+
+/// [`read_at_most_under`]'s read, from any reader (a test's, which fails
+/// on cue): an interrupted read is asked again, any other error refuses
+/// the file as [`DiskImageRefusal::Unreadable`] naming `path`.
+fn read_capped(
+    reader: impl std::io::Read,
+    path: &Path,
+    max: u64,
+    expected: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<std::result::Result<Vec<u8>, DiskImageRefusal>, cancel::Cancelled> {
     use std::io::Read;
     let unreadable = |error: std::io::Error| DiskImageRefusal::Unreadable {
         path: path.to_path_buf(),
         error: error.to_string(),
     };
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) => return Ok(Err(unreadable(error))),
-    };
-    let mut limited = file.take(max.saturating_add(1));
+    let mut limited = reader.take(max.saturating_add(1));
     let expected = usize::try_from(expected.min(max)).unwrap_or(0);
     let mut bytes = checkpoint.heavy(Vec::with_capacity(expected));
     let mut chunk = vec![0u8; DISK_READ_CHUNK];
@@ -2972,6 +2999,75 @@ mod tests {
         );
         assert_eq!(read_at_most(&path, 17).expect("at the ceiling").len(), 17);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Task K3h-d (mutation sweep): the size ceiling is inclusive, and a
+    /// file past it is refused by its metadata, as `TooLarge` naming its
+    /// length, before a byte is read (the read's own `ChangedWhileRead` is
+    /// for a file that grew between the two).
+    #[test]
+    fn a_file_at_the_size_ceiling_is_read_and_one_past_it_is_too_large() {
+        let dir = std::env::temp_dir().join(format!("rdex-capped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let at = dir.join("at.dll");
+        let past = dir.join("past.dll");
+        std::fs::write(&at, [0x4Du8; 16]).expect("the file");
+        std::fs::write(&past, [0x4Du8; 17]).expect("the file");
+        let never = Checkpoint::never();
+        let read = cancel::uncancelled(read_candidate_capped(&at, 16, &never));
+        assert_eq!(read.expect("at the ceiling").map(|b| b.len()), Some(16));
+        let refused = cancel::uncancelled(read_candidate_capped(&past, 16, &never));
+        match refused {
+            Err(DiskImageRefusal::TooLarge { len, limit, .. }) => {
+                assert_eq!((len, limit), (17, 16))
+            }
+            other => panic!("17 bytes against a ceiling of 16: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader that answers each call from a script: an error, or bytes.
+    struct Scripted(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl std::io::Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(error)) => Err(error),
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+            }
+        }
+    }
+
+    /// Task K3h-d (mutation sweep): an interrupted read is asked again and
+    /// the file is read whole; any other error refuses it as unreadable,
+    /// naming the error, and is never retried into an answer.
+    #[test]
+    fn an_interrupted_read_is_retried_and_another_error_refuses_the_file() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("scripted.dll");
+        let never = Checkpoint::never();
+        let script = |first: Error| {
+            Scripted(
+                vec![Err(first), Ok(b"MZ".to_vec()), Ok(b"..".to_vec())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let interrupted = Error::new(ErrorKind::Interrupted, "a signal");
+        let read = cancel::uncancelled(read_capped(script(interrupted), path, 16, 0, &never));
+        assert_eq!(read.expect("retried").as_slice(), b"MZ..");
+        let broken = Error::other("the disk went away");
+        let refused = cancel::uncancelled(read_capped(script(broken), path, 16, 0, &never));
+        match refused {
+            Err(DiskImageRefusal::Unreadable { error, .. }) => {
+                assert!(error.contains("the disk went away"), "{error}")
+            }
+            other => panic!("another error is a refusal: {other:?}"),
+        }
     }
 
     /// What listed modules `(base, claimed, proven)` cover, as the door builds it:

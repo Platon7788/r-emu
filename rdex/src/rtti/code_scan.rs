@@ -1357,6 +1357,18 @@ pub(crate) fn scan_data_references(
     ceiling: usize,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<DataReferences, cancel::Cancelled> {
+    scan_data_references_within(module, ceiling, MAX_CODE_SCAN_BYTES_PER_IMAGE, checkpoint)
+}
+
+/// [`scan_data_references`] that decodes at most `max_bytes`: the
+/// registry's [`MAX_CODE_SCAN_BYTES_PER_IMAGE`], or a test's small one, so
+/// the ceiling's edge is tested without decoding 256 MiB (task K3h-d).
+fn scan_data_references_within(
+    module: &Module<'_>,
+    ceiling: usize,
+    max_bytes: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<DataReferences, cancel::Cancelled> {
     let sites = module.code_relocations.as_deref();
     let bitness = if module.is_64 { 64 } else { 32 };
     let mut out = DataReferences {
@@ -1385,7 +1397,7 @@ pub(crate) fn scan_data_references(
                 continue;
             }
             decoded_memory.insert(from, to);
-            if out.decoded + bytes.len() as u64 > MAX_CODE_SCAN_BYTES_PER_IMAGE {
+            if out.decoded + bytes.len() as u64 > max_bytes {
                 out.capped = Some("MAX_CODE_SCAN_BYTES_PER_IMAGE");
                 break 'sections;
             }
@@ -2494,3 +2506,7 @@ mod tests {
         assert_eq!(ended, FunctionEnd::NotCode);
     }
 }
+
+// Task K3h-d: the tests the mutation sweep over this file asked for.
+#[cfg(test)]
+mod sweep_tests;
