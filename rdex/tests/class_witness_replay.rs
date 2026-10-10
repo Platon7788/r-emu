@@ -1316,3 +1316,46 @@ fn a_claim_inside_an_aggregate_is_judged_by_its_nested_layout() {
     assert_eq!(j("pointer", 0x5008, 8), Judgment::Right);
     assert_eq!(j("pointer", 0x5000, 8), Judgment::Wrong);
 }
+
+/// Task K3h-d: on x86 an `__int64` is read as two dwords, the second at
+/// `+4`. An access of exactly half a scalar's width, at an offset aligned to
+/// that half and inside the scalar, is consistent with it
+/// ([`eval::is_aligned_half_of_scalar`]); any other access inside it is
+/// still wrong.
+#[test]
+fn an_aligned_half_of_a_scalar_is_a_right_width() {
+    use eval::{DataAnswers, is_aligned_half_of_scalar, judge_widths};
+    assert!(is_aligned_half_of_scalar(8, 0, 4));
+    assert!(is_aligned_half_of_scalar(8, 4, 4));
+    assert!(is_aligned_half_of_scalar(4, 2, 2));
+    assert!(!is_aligned_half_of_scalar(8, 2, 4), "across the middle");
+    assert!(!is_aligned_half_of_scalar(8, 4, 2), "a quarter");
+    assert!(!is_aligned_half_of_scalar(8, 8, 4), "past the end");
+    assert!(!is_aligned_half_of_scalar(1, 0, 0), "a byte has no half");
+    let truth = Truth::parse(concat!(
+        "binary\tt\tmachine=x86\tptr=4\n",
+        "gdata\t00002200\tg_wide\tscope=global\tsection=.data\tsize=8\tkind=global\tclass=-\tcount=-\twidth=8\town=1\ttype=__int64\n",
+        "gdata\t00002300\tg_ptr\tscope=global\tsection=.data\tsize=8\tkind=pointer\tclass=-\tcount=-\twidth=8\town=1\ttype=void *\n",
+    ))
+    .expect("the truth parses");
+    let mut answers = DataAnswers::default();
+    for (start, width) in [
+        (0x2204, 4),
+        (0x2202, 4),
+        (0x2204, 2),
+        (0x2206, 1),
+        (0x2304, 4),
+    ] {
+        answers.widths.insert(("proven".to_string(), start, width));
+    }
+    let judged = judge_widths(&truth, &answers);
+    let row = &judged[&("width".to_string(), "proven".to_string())];
+    assert_eq!(row.right, vec![0x2204], "the high dword of the __int64");
+    let mut wrong: Vec<u32> = row.wrong.iter().map(|(s, _)| *s).collect();
+    wrong.sort_unstable();
+    assert_eq!(
+        wrong,
+        vec![0x2202, 0x2204, 0x2206, 0x2304],
+        "across the middle, a quarter, a byte, and half of what is no plain scalar"
+    );
+}

@@ -2611,6 +2611,22 @@ pub fn fixed_memory_address(instruction: &iced_x86::Instruction) -> Option<u64> 
     }
 }
 
+/// Whether an access of `len` bytes at `offset` into a scalar of `width`
+/// bytes is one of the scalar's aligned halves, the one split-access rule
+/// the eval judges widths by (task K3h-d). On x86 an `__int64` or any other
+/// 8-byte scalar is read and written as two dwords, the second at `+4`
+/// (`mov eax, [__isa_inverted]` / `mov edx, [__isa_inverted+4]`): such an
+/// access is consistent with the scalar, not a claim against its type. Only
+/// an exact half at an offset aligned to it, inside the scalar: a byte of a
+/// dword, or a dword across the middle of a qword, is not one.
+pub fn is_aligned_half_of_scalar(width: u64, offset: u64, len: u64) -> bool {
+    width >= 2
+        && width.is_multiple_of(2)
+        && len == width / 2
+        && offset.is_multiple_of(len)
+        && offset + len <= width
+}
+
 /// The width the code accesses each address of `image` at, measured by the
 /// eval itself rather than by the reader it judges (task K3e): a straight
 /// decode of every executable section, each memory operand at a fixed
@@ -2937,7 +2953,16 @@ pub fn placement(truth: &Truth, start: u32, end: u32, kind: &str) -> Placement {
                             && (!pointer || (pointer_typed && width == ptr))
                     }
                     Some(width) => {
-                        offset == 0 && exact(width) && (!pointer || (pointer_typed && width == ptr))
+                        (offset == 0
+                            && exact(width)
+                            && (!pointer || (pointer_typed && width == ptr)))
+                            || (kind == "unknown"
+                                && d.kind == "global"
+                                && is_aligned_half_of_scalar(
+                                    width,
+                                    offset,
+                                    u64::from(end.saturating_sub(start)),
+                                ))
                     }
                     None => {
                         unknown = true;
