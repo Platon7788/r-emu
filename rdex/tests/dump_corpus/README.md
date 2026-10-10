@@ -79,6 +79,14 @@ object census, then `data_map_of_dump_module` with it) and fails on:
 Under `--inject`, one right `Observed` claim is turned wrong in the
 parsed counts (`flip-global-class`), and the rule must report it.
 
+### The data map over the whole corpus (task K3h-d)
+
+`examples/datamap_corpus.rs` runs the data map's dump door over every
+module of every dump the manifest lists and prints counts only: items per
+kind and tier, partial maps, each ceiling reached, refused sources, panics,
+and empty maps of a readable image. It is not part of `corpus-check` and
+has no truth; its dated record is `rdex/tests/datamap_corpus.recorded`.
+
 ### `corpus-check`'s exit
 
 `corpus-check` fails in these cases:
