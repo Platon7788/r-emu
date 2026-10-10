@@ -1886,3 +1886,6 @@ pub(super) fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
 
 // Task K3h: the data_map fuzz target's seeds, from the images above.
 mod seeds;
+
+// Task K3h-d: the tests the mutation sweep over the K3 lines asked for.
+mod sweep;
