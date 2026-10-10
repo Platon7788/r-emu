@@ -201,8 +201,9 @@ pub fn data_map(
 ///   (task K3h-g): its captured pages, the module's file (where this
 ///   machine has the one the dump recorded,
 ///   [`DumpWithDiskImages::disk_image`](crate::minidump_modules::DumpWithDiskImages::disk_image))
-///   filling only pages the dump did not capture, in the headers and the
-///   sections the process cannot write. The headers and the section table
+///   filling only the pages the dump did not capture (a writable section's
+///   file bytes are what the process started from; its values still say
+///   they were not captured). The headers and the section table
 ///   are the captured ones; a file whose section table differs is set aside
 ///   (it fills nothing and no value is compared with it), captured headers
 ///   that are not a PE's are laid out by the file's, and captured bytes that

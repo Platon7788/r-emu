@@ -6,10 +6,9 @@
 //!
 //! The static map is built from the module as the process had it: its
 //! captured pages, with the module's file (where this machine has it,
-//! mapped at the module's base, relocations applied) filling only what the
-//! dump did not capture of the headers and the sections the process cannot
-//! write (`of_module`, task K3h-g; until then it was built from the file
-//! whenever there was one). Every item, at every level, is read from the
+//! mapped at the module's base, relocations applied) filling only the pages
+//! the dump did not capture (`of_module`, task K3h-g; until then it was
+//! built from the file whenever there was one). Every item, at every level, is read from the
 //! dump in 4 KiB pieces and compared with the file:
 //!
 //! * every byte captured: [`ValueOrigin::DumpEqualsFile`] or
@@ -260,9 +259,11 @@ impl Facts {
 /// owner's large real-world dump, a game-engine DLL's dump door gave 44
 /// items where the memory door over the same mapped image gave 11,038. Now:
 ///
-/// * the image is read out of [`DumpWithDiskImages`]: every captured page
-///   is the dump's, and the file fills only pages the dump did not capture,
-///   only in its headers and the sections the process cannot write;
+/// * the image is read out of the dump with the file under it
+///   (`CapturedOverFile`): every captured page is the dump's, and the file
+///   fills only the pages the dump did not capture (a writable section too:
+///   its file bytes are what the process started from, and the values say
+///   they were not captured);
 /// * the headers and the section table are the captured ones when captured.
 ///   Where they differ from the file's (section count, name, RVA, virtual
 ///   size, characteristics), the file is not that image: it is set aside,
@@ -288,19 +289,15 @@ pub(super) fn of_module(
     // Chromium image): asked per chunk read and per load (task K3h-f).
     let mut file = memory.disk_image_under(base, checkpoint)?;
     let mut set_aside: Option<String> = None;
-    // Headers the dump did not capture are the file's, over their whole
-    // first page as the loader maps it (the view serves only
-    // `SizeOfHeaders` bytes of it, and an image is read a page at a time).
-    let mut probe = [0u8; 2];
-    let headers_captured = {
-        crate::work_meter::read(probe.len());
-        memory.dump().read(base, &mut probe).is_ok()
-    };
     let mut image = match file {
-        Some(disk) if !headers_captured => {
-            read_image(&FileHeaders::new(&memory, base, disk), base, checkpoint)?
+        // Every page the dump captured is the dump's; the file, whose
+        // identity the search checked, fills every other page of the module.
+        Some(disk) => {
+            let captured = merged(memory.dump().memory_ranges());
+            let filled = CapturedOverFile::new(memory.dump(), base, disk, captured);
+            read_image(&filled, base, checkpoint)?
         }
-        _ => read_image(&memory, base, checkpoint)?,
+        None => read_image(&memory, base, checkpoint)?,
     };
     match (&image, file) {
         (Ok(captured), Some(disk)) => {
@@ -440,6 +437,103 @@ pub(super) fn layout_difference(captured: &PeImage, file: &PeImage) -> Option<St
             a.rva
         ))
     })
+}
+
+/// A dump's memory with the module's file under it (task K3h-g): a page the
+/// dump captured is the dump's, and every other byte of the module is the
+/// file's, headers, writable sections and IAT included. This is the image
+/// the static map is built from, the process's where it was captured and
+/// the image it started from elsewhere; [`DumpWithDiskImages`] serves less
+/// (no writable section, no IAT), because a reader of it takes what it
+/// serves for the process's bytes, which the dump door's values do not
+/// (they compare and say [`ValueOrigin::NotCaptured`] themselves). Read-only.
+pub(super) struct CapturedOverFile<'m> {
+    dump: &'m dyn MemoryTrait,
+    file: &'m PeImage,
+    base: u64,
+    /// The dump's captured ranges, sorted and merged.
+    captured: Vec<(u64, u64)>,
+}
+
+impl<'m> CapturedOverFile<'m> {
+    pub(super) fn new(
+        dump: &'m dyn MemoryTrait,
+        base: u64,
+        file: &'m PeImage,
+        captured: Vec<(u64, u64)>,
+    ) -> Self {
+        CapturedOverFile {
+            dump,
+            file,
+            base,
+            captured,
+        }
+    }
+
+    /// Where the dump's next captured range starts above `addr`.
+    fn next_captured_after(&self, addr: u64) -> u64 {
+        let index = self.captured.partition_point(|&(start, _)| start <= addr);
+        self.captured
+            .get(index)
+            .map_or(u64::MAX, |&(start, _)| start)
+    }
+
+    /// The file's bytes at `addr`, up to the next captured range.
+    fn file_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        let offset = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        // At most a page past `addr`: the image is read a page at a time.
+        let room = usize::try_from(self.next_captured_after(addr) - addr)
+            .unwrap_or(usize::MAX)
+            .min(PIECE as usize);
+        let data = crate::work_meter::image(self.file).view_at(offset, room)?;
+        Some(MemoryRegionRef {
+            address: addr,
+            data,
+            permissions: Permission::READ,
+        })
+    }
+}
+
+impl MemoryTrait for CapturedOverFile<'_> {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        self.dump
+            .find_region(addr)
+            .or_else(|| self.file_region(addr))
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        match self.dump.permissions(addr) {
+            Ok(permissions) => Ok(permissions),
+            Err(error) => match self.file_region(addr) {
+                Some(region) => Ok(region.permissions),
+                None => Err(error),
+            },
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "the dump door's captured-over-file view is read-only".into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "the dump door's captured-over-file view is read-only".into(),
+        ))
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::PermissionDenied {
+            address: addr,
+            size,
+            kind: AccessKind::Write,
+        })
+    }
 }
 
 /// A dump's memory with the headers of the module's file over the module's

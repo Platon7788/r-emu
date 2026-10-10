@@ -146,6 +146,16 @@ pub(crate) fn image(image: &PeImage) -> MeteredImage<'_> {
 }
 
 impl<'a> MeteredImage<'a> {
+    /// [`SparseImage::view_at`], the run of bytes at `rva` cut to `at_most`,
+    /// charged by the bytes it answers (task K3h-g: the dump door's image
+    /// read a page at a time, so its caller cuts to a page).
+    pub(crate) fn view_at(self, rva: usize, at_most: usize) -> Option<&'a [u8]> {
+        let bytes = self.bytes.view_at(rva)?;
+        let bytes = &bytes[..bytes.len().min(at_most)];
+        read(bytes.len());
+        Some(bytes)
+    }
+
     /// [`SparseImage::get`], charged by the bytes it answers.
     pub(crate) fn get(self, range: Range<usize>) -> Option<Cow<'a, [u8]>> {
         let bytes = self.bytes.get(range)?;

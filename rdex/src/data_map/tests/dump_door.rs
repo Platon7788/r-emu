@@ -359,3 +359,35 @@ fn captured_headers_that_are_not_a_pes_are_laid_out_by_the_files() {
         laid_out[0].message
     );
 }
+
+/// A dump that captured none of the module (a `MiniDumpNormal` dump): the
+/// file fills every page the dump did not capture, writable sections and
+/// the IAT included, so the static map is the file door's item for item
+/// (the RTTI in `.data` among them). The file's bytes there are the image
+/// the process started from, and the values still say they were not
+/// captured. A first cut filled through `DumpWithDiskImages`, which serves
+/// no writable section, and lost the witness's RTTI.
+#[test]
+fn a_module_the_dump_did_not_capture_is_mapped_from_its_file_whole() {
+    let map = door("normal", WITNESS_X64, &[]);
+    let image = PeImage::load(WITNESS_X64).expect("the witness loads");
+    let expected = crate::data_map::data_map(
+        &crate::parsed_image::ParsedImage::new(&image),
+        &DataMapInputs::new(),
+        &DataMapOptions::new(),
+    )
+    .expect("no probe");
+    assert!(
+        map.walk().any(|item| item.kind.name() == "rtti"),
+        "the RTTI in `.data` is mapped"
+    );
+    assert_eq!(shape(&map), shape(&expected), "the file door's items");
+    assert!(pe0262(&map).is_empty(), "{}", map.diagnostics());
+    assert!(
+        map.diagnostics()
+            .iter()
+            .any(|d| d.code == DATA_NOT_CAPTURED && d.message.contains(".data")),
+        "the values of `.data` are not captured: {}",
+        map.diagnostics()
+    );
+}
