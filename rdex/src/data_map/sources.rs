@@ -494,7 +494,7 @@ pub(super) fn gather(
             caller_types,
             tables: &crt_tables,
             imports: parsed.imports_with_notes().ok().map(|(imports, _)| imports),
-            words: &*words,
+            words: &words,
             relocated: &highlow_sites,
             certificates: options.runs_emulation_certificates(),
         },
@@ -545,7 +545,7 @@ pub(super) fn gather(
     // --- The code's access widths and the referenced strings (task K3f).
     let found = super::references::gather(
         parsed,
-        &*words,
+        &words,
         ceilings,
         checkpoint,
         &mut diagnostics,
