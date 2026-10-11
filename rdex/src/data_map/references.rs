@@ -848,6 +848,146 @@ fn read_wide(bytes: &[u8], cap: usize) -> Reading {
 mod tests {
     use super::*;
 
+    fn unlimited() -> Scan {
+        Scan {
+            spent: 0,
+            budget: u64::MAX,
+        }
+    }
+
+    /// A chunk the reader cannot answer ends the run there, and its charge
+    /// is given back: the run is what was looked at.
+    #[test]
+    fn a_chunk_that_cannot_be_read_ends_the_run_and_costs_nothing() {
+        let bytes = vec![b'A'; 300];
+        let mut scan = unlimited();
+        let got = scan.run_from(600, 1, true, |at, n| {
+            bytes.get(at..at + n).map(std::borrow::Cow::Borrowed)
+        });
+        assert_eq!(got, Some((256, false)), "the first chunk, then nothing");
+        assert_eq!(scan.spent, 256);
+    }
+
+    /// A UTF-16 reading ends at its zero unit, wherever it lies in the chunk
+    /// (the unit's offset is twice its index).
+    #[test]
+    fn a_wide_reading_ends_at_its_zero_unit() {
+        let mut scan = unlimited();
+        assert_eq!(scan.run(b"A\0B\0C\0D\0\0\0E\0", 2, true), Some((10, true)));
+        assert_eq!(scan.spent, 10);
+    }
+
+    /// The unit after a stop that lies in the next chunk is charged too, and
+    /// refused when it does not fit; a stop inside a chunk gives back what
+    /// lies past it.
+    #[test]
+    fn the_unit_after_a_stop_in_the_next_chunk_is_charged() {
+        let mut bytes = Vec::new();
+        for _ in 0..127 {
+            bytes.extend_from_slice(b"A\0");
+        }
+        bytes.extend_from_slice(&[0x00, 0x41]); // unit 127, above Latin-1
+        bytes.extend_from_slice(b"B\0C\0");
+        let mut scan = unlimited();
+        assert_eq!(scan.run(&bytes, 2, true), Some((258, false)));
+        assert_eq!(scan.spent, 258, "the chunk and the unit after it");
+        let mut scan = Scan {
+            spent: 0,
+            budget: 257,
+        };
+        assert_eq!(
+            scan.run(&bytes, 2, true),
+            None,
+            "the unit after does not fit"
+        );
+        let mut scan = Scan {
+            spent: 0,
+            budget: 258,
+        };
+        assert_eq!(
+            scan.run(&bytes, 2, true),
+            Some((258, false)),
+            "it fits exactly"
+        );
+        // A stop at the chunk's last unit with nothing after it.
+        let mut scan = unlimited();
+        assert_eq!(scan.run(&bytes[..256], 2, true), Some((256, false)));
+        assert_eq!(scan.spent, 256);
+    }
+
+    /// The reader stops at the first unit no string holds, so that is what
+    /// a reading costs: each class of byte a narrow string never holds, and
+    /// each class of unit a UTF-16 one never holds.
+    #[test]
+    fn a_reading_costs_up_to_the_first_unit_no_string_holds() {
+        for (stop, why) in [
+            (0x01u8, "a control character"),
+            (0x1F, "a control character"),
+            (0x7F, "DEL"),
+            (0xC0, "no UTF-8 lead byte"),
+            (0xC1, "no UTF-8 lead byte"),
+            (0xF5, "past UTF-8's range"),
+            (0xFF, "past UTF-8's range"),
+        ] {
+            let mut bytes = vec![b'A'; 100];
+            bytes[3] = stop;
+            let mut scan = unlimited();
+            assert_eq!(scan.run(&bytes, 1, true), Some((4, false)), "{why}");
+            assert_eq!(scan.spent, 4, "{why}");
+        }
+        for ok in [b'\t', b'\n', b'\r', b' ', 0x80, 0xC3, 0xF4] {
+            let mut bytes = vec![b'A'; 100];
+            bytes[3] = ok;
+            let mut scan = unlimited();
+            assert_eq!(scan.run(&bytes, 1, true), Some((100, false)), "{ok:#x}");
+        }
+        for (unit, why) in [
+            ([0x41u8, 0x01u8], "above Latin-1"),
+            ([0x01, 0x00], "a control character"),
+            ([0x85, 0x00], "a C1 control"),
+        ] {
+            let mut bytes = b"A\0B\0C\0D\0E\0F\0".to_vec();
+            bytes[4..6].copy_from_slice(&unit);
+            let mut scan = unlimited();
+            assert_eq!(scan.run(&bytes, 2, true), Some((8, false)), "{why}");
+        }
+        for unit in [[b'\t', 0], [0xE9, 0], [0xA0, 0]] {
+            let mut bytes = b"A\0B\0C\0D\0E\0".to_vec();
+            bytes[4..6].copy_from_slice(&unit);
+            let mut scan = unlimited();
+            assert_eq!(scan.run(&bytes, 2, true), Some((10, false)), "{unit:?}");
+        }
+    }
+
+    /// How far a run past the cap goes: to its terminator, to its section's
+    /// end, or as far as the budget paid for.
+    #[test]
+    fn the_reach_of_a_run_is_its_terminator_its_sections_end_or_the_budget() {
+        use crate::function_map::test_image::{self, CODE, RDATA};
+        let mut rdata = vec![b'A'; 0x600];
+        rdata[0x400] = 0;
+        let image = test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, vec![0xC3; 0x10]),
+                (".rdata", 0x2000, RDATA, rdata),
+            ],
+            &[],
+            0x1000,
+        );
+        let mut scan = unlimited();
+        assert_eq!(scan.reach(&image, 0x2000, 0x2600, 1), (0x400, true));
+        assert_eq!(scan.reach(&image, 0x2401, 0x2600, 1), (0x1FF, false));
+        let mut scan = Scan {
+            spent: 100,
+            budget: 100 + 0x300,
+        };
+        assert_eq!(
+            scan.reach(&image, 0x2000, 0x2600, 1),
+            (0x300, false),
+            "three chunks were paid for and looked at"
+        );
+    }
     /// Task K3h-g: a reading of what the scan looked at is the reading of
     /// the whole window, so stopping early changes no answer, only the
     /// cost. Over 200,000 windows drawn from bytes that make strings,
