@@ -1231,6 +1231,20 @@ fn recover_options(probe: Option<CancelProbe>) -> RecoverOptions {
     }
 }
 
+fn data_map_options(probe: Option<CancelProbe>) -> rdex::data_map::DataMapOptions {
+    match probe {
+        Some(probe) => rdex::data_map::DataMapOptions::new().cancel(probe),
+        None => rdex::data_map::DataMapOptions::new(),
+    }
+}
+
+fn data_map_outcome(result: Result<rdex::data_map::DataMap, rdex::cancel::Cancelled>) -> Outcome {
+    match result {
+        Ok(map) => Outcome::Done(Digest::later(map, digest)),
+        Err(_) => Outcome::Cancelled,
+    }
+}
+
 fn map_outcome(result: Result<FunctionMap, rdex::cancel::Cancelled>) -> Outcome {
     match result {
         Ok(map) => Outcome::Done(Digest::later(map, map_digest)),
@@ -2002,6 +2016,105 @@ fn census_of_dump() -> Vec<Door> {
     }]
 }
 
+/// Task K3h: the data map of an image file (task K3b's first door), with
+/// nothing handed in, so every reader it runs — type recovery, the function
+/// map, the pointer-table scan, its own sources, the CRT search and its
+/// emulation certificates, the initializer search, the arbiter — runs under
+/// the one probe.
+fn data_map_of_file() -> Vec<Door> {
+    use rdex::data_map::{DataMapInputs, data_map};
+    over_native(|input| {
+        Door::new(
+            "data_map::data_map",
+            &input.name,
+            || {
+                data_map_outcome(data_map(
+                    &ParsedImage::new(input.image()),
+                    &DataMapInputs::new(),
+                    &data_map_options(None),
+                ))
+            },
+            |probe| {
+                data_map_outcome(data_map(
+                    &ParsedImage::new(input.image()),
+                    &DataMapInputs::new(),
+                    &data_map_options(probe),
+                ))
+            },
+        )
+    })
+}
+
+/// Task K3h: the data map of an image mapped in memory (VectRE sign-off item
+/// 8): the input images as the full dump holds them.
+fn data_map_of_memory() -> Vec<Door> {
+    use rdex::data_map::{DataMapInputs, data_map_of_memory};
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        Door::new(
+            "data_map::data_map_of_memory",
+            &format!("{name} in a full dump"),
+            move || {
+                data_map_outcome(data_map_of_memory(
+                    &*plain.memory,
+                    base,
+                    &DataMapInputs::new(),
+                    &data_map_options(None),
+                ))
+            },
+            move |probe| {
+                data_map_outcome(data_map_of_memory(
+                    &*dumped.memory,
+                    base,
+                    &DataMapInputs::new(),
+                    &data_map_options(probe),
+                ))
+            },
+        )
+    })
+}
+
+/// Task K3h: the data map of a module of a dump (task K3g's door): the
+/// static map from the module's file, then each item's value read from the
+/// dump and compared with the file, and the onexit table. No census is
+/// joined: the census is its own door ([`census_of_dump`]).
+fn data_map_of_dump_module() -> Vec<Door> {
+    use rdex::data_map::data_map_of_dump_module;
+    over_dump(|dumped, name, base| {
+        let set = dumped
+            .loader
+            .module_set()
+            .expect("the dump's module set, read without a probe");
+        let module = Arc::new(
+            set.modules
+                .into_iter()
+                .find(|m| m.base == base)
+                .unwrap_or_else(|| panic!("the module set holds {name} at {base:#x}")),
+        );
+        let (plain, plain_module) = (dumped.clone(), module.clone());
+        Door::new(
+            "data_map::data_map_of_dump_module",
+            &format!("{name} in a full dump"),
+            move || {
+                data_map_outcome(data_map_of_dump_module(
+                    &plain.loader,
+                    &plain_module,
+                    None,
+                    &data_map_options(None),
+                ))
+            },
+            move |probe| {
+                data_map_outcome(data_map_of_dump_module(
+                    &dumped.loader,
+                    &module,
+                    None,
+                    &data_map_options(probe),
+                ))
+            },
+        )
+    })
+}
+
 // ===========================================================================
 // The tests: two per door
 // ===========================================================================
@@ -2139,6 +2252,21 @@ door_tests!(
     census_of_dump,
     census_of_dump_is_unchanged_and_never_partial,
     census_of_dump_stops_within_100_ms
+);
+door_tests!(
+    data_map_of_file,
+    data_map_of_file_is_unchanged_and_never_partial,
+    data_map_of_file_stops_within_100_ms
+);
+door_tests!(
+    data_map_of_memory,
+    data_map_of_memory_is_unchanged_and_never_partial,
+    data_map_of_memory_stops_within_100_ms
+);
+door_tests!(
+    data_map_of_dump_module,
+    data_map_of_dump_module_is_unchanged_and_never_partial,
+    data_map_of_dump_module_stops_within_100_ms
 );
 door_tests!(
     virtual_calls_resolve_all,
@@ -2521,6 +2649,8 @@ fn where_the_largest_gaps_are() {
         hidden_modules,
         census_of_dump,
         module_set,
+        data_map_of_memory,
+        data_map_of_dump_module,
     ];
     for door in families
         .into_iter()
@@ -2669,6 +2799,7 @@ fn every_door() -> Vec<Door> {
         checksum,
         anomalies,
         chunk_walk,
+        data_map_of_file,
     ]
     .into_iter()
     .flat_map(|family| family())
@@ -2687,6 +2818,15 @@ const ASKS_BLESS: &str = "RDEX_CANCEL_ASKS_BLESS";
 const CHECKPOINT_SOURCES: &[&str] = &[
     "src/byte_source.rs",
     "src/cancel.rs",
+    // Task K3h: the data map's checkpoints (its file door is pinned).
+    "src/data_map.rs",
+    "src/data_map/arbiter.rs",
+    "src/data_map/certificate.rs",
+    "src/data_map/crt.rs",
+    "src/data_map/dump.rs",
+    "src/data_map/globals.rs",
+    "src/data_map/references.rs",
+    "src/data_map/sources.rs",
     "src/function_map.rs",
     "src/function_map/discovery.rs",
     "src/function_map/fingerprint.rs",

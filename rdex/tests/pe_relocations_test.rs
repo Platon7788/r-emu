@@ -385,8 +385,17 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
             "rdex/src/wow64_context.rs",
             "rdex/src/minidump_loader.rs",
             "rdex/src/pe_debug.rs",
+            "rdex/src/data_map.rs",
+            "rdex/src/data_map/references.rs",
+            "rdex/src/rtti/code_scan.rs",
+            "rdex/src/data_map/certificate.rs",
+            "rdex/src/data_map/sources.rs",
+            "rdex/src/data_map/dump.rs",
+            "rdex/src/data_map/crt.rs",
+            "rdex/src/data_map/arbiter.rs",
+            "rdex/src/data_map/globals.rs",
         ],
-        "the record covers the two loader-parity parsers, task MODSRC's module set and hidden-module door, then the object census, its dump wiring, and the WOW64 context (task K2 mutation sweep), then the loader's contexts at a width (the K2 review round), then the typed debug-directory readers (task FACTS20), in this order"
+        "the record covers the two loader-parity parsers, task MODSRC's module set and hidden-module door, then the object census, its dump wiring, and the WOW64 context (task K2 mutation sweep), then the loader's contexts at a width (the K2 review round), then the typed debug-directory readers (task FACTS20), then the data map and the code scan it runs (task K3h-d), in this order"
     );
     for file in &files {
         assert!(file.measured, "{}: no measured: line", file.path);

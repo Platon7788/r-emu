@@ -4,7 +4,7 @@
 
 use crate::test_support::{cfg_test_module_spans, masked};
 use crate::util::workspace_root;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // --- No reservation from a count the file declares (task R9 slice T2
 // fix round 2, the owner's structural guard) -----------------------------
@@ -623,6 +623,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "a section's words, whose bytes are held",
     ),
     (
+        "rtti/code_scan.rs",
+        "len",
+        1,
+        "one function's window for scan_function (task K3e): at most the bytes the code section holds past the entry and MAX_INITIALIZER_BYTES (4096), whatever end the caller passes",
+    ),
+    (
         "rtti/scan.rs",
         "order.len()",
         1,
@@ -750,6 +756,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "addresses.len()",
         1,
         "one answer per address the caller holds",
+    ),
+    (
+        "minidump_modules.rs",
+        "expected",
+        1,
+        "a disk image's length as the filesystem stated it, held to MAX_DISK_IMAGE_FILE_SIZE before the read (and the read holds that ceiling itself): one buffer for the file, reserved once so a chunked, cancellable read never copies what it has read (task K3h-f)",
     ),
     (
         "pe_exception.rs",
@@ -913,6 +925,13 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "flow_from's visited flags: one per byte read_up_to already returned, at most FLOW_WINDOW",
     ),
+    // --- data_map/ (task K3d): the emulation sandbox ---
+    (
+        "data_map/certificate.rs",
+        "total as usize",
+        1,
+        "the TLS template's size, held under the sandbox's TLS block (IMPORTS_AT - TLS_BLOCK_AT, 896 KiB, a constant) on the line before",
+    ),
 ];
 
 /// **No reader in `rdex/src/` reserves memory from a count the file
@@ -1000,7 +1019,20 @@ fn no_rdex_reader_reserves_from_a_count_the_file_declares() {
             test_only.push(if file.is_file() { file } else { dir });
         }
     }
-    files.retain(|f| !test_only.contains(f));
+    // And the modules a test-only module declares are test-only too:
+    // `a/tests.rs`'s `mod sweep;` is `a/tests/sweep.rs` (task K3h-d).
+    let test_dirs: Vec<PathBuf> = test_only
+        .iter()
+        .filter(|f| f.file_name().is_some_and(|n| n != "mod.rs"))
+        .map(|f| f.with_extension(""))
+        .chain(
+            test_only
+                .iter()
+                .filter(|f| f.file_name().is_some_and(|n| n == "mod.rs"))
+                .filter_map(|f| f.parent().map(Path::to_path_buf)),
+        )
+        .collect();
+    files.retain(|f| !test_only.contains(f) && !test_dirs.iter().any(|d| f.starts_with(d)));
     let mut offences = Vec::new();
     let mut matched = vec![0usize; RDEX_RESERVATIONS_REVIEWED.len()];
     let mut sites = 0usize;

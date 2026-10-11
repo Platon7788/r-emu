@@ -1695,6 +1695,327 @@ pub const MAX_MODULE_SET_NAME: usize = 256;
 /// Enforced by `minidump_modules/module_set.rs`.
 pub const MAX_MODULE_SET_NAMES_PER_BASE: usize = 8;
 
+/// The most claims the data map gathers from its sources for one image
+/// (task K3b): 4 Mi. Every relocated data word is a claim, so this is the
+/// ceiling a hostile `.reloc` meets; the largest real figure the plan names
+/// is in the hundreds of thousands (a browser DLL's relocations), and the
+/// value is a first guess that task K3h sets from measurement. Claims past it
+/// are not gathered, a `PE0259` names the count reached, and the map's
+/// status is partial.
+///
+/// Enforced by `data_map.rs`.
+pub const MAX_DATA_CLAIMS_PER_IMAGE: usize = 1 << 22;
+
+/// The most items the data map holds for one image, at every level of
+/// nesting (task K3b): 2 Mi. One item is about 200 bytes with its proofs, so
+/// this bounds the map near 400 MiB on a hostile image. A first guess, set
+/// from measurement in task K3h. Claims the arbiter would place past it are
+/// not placed, the unknown gaps past it are not filled, a `PE0259` names the
+/// count reached, and the map's status is partial.
+///
+/// Enforced by `data_map.rs`.
+pub const MAX_DATA_ITEMS_PER_IMAGE: usize = 1 << 21;
+
+/// The deepest the data map nests one item inside another (task K3b): 16
+/// levels. Real nesting is two deep (an import slot in the import address
+/// table, a table in a CRT group); the ceiling bounds the arbiter's descent
+/// and its recursion on hostile claims nested inside each other. A claim
+/// that would nest deeper is not placed, and a `PE0259` counts them.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_NESTING_DEPTH: usize = 16;
+
+/// The most contested claims the data map keeps on one item (task K3b): 64.
+/// A real item loses to at most a handful of rival readers; past the
+/// ceiling the rivals are counted in a `PE0259`, not kept.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_CONTESTED_PER_ITEM: usize = 64;
+
+/// The most contested claims the data map keeps in all (task K3b): 1 Mi,
+/// half the item ceiling. Past it they are counted in a `PE0259`, not kept.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_CONTESTED_PER_IMAGE: usize = 1 << 20;
+
+/// The most proofs the data map keeps on one item (task K3b): 64. An item
+/// merges the claims of every reader that saw it, a handful in practice;
+/// a vtable found without RTTI carries one proof per store, which a hostile
+/// image can multiply. Past the ceiling proofs are counted in a `PE0259`.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_PROOFS_PER_ITEM: usize = 64;
+
+/// The most proofs of one rule the data map keeps on one item (task
+/// K3h-g): 8. Past it a proof of that rule is counted on the item
+/// (`DataItem::repeated_proofs`, per rule id), not kept, and is no ceiling
+/// reached. Measured 2026-10-10 on the K3h-d corpus's system DLLs: every
+/// item that reached [`MAX_DATA_PROOFS_PER_ITEM`] was a vtable whose
+/// `vptr.store` proofs, one per function storing it (constructors,
+/// destructors, inlined copies), ran to 101 on `shell32.dll`, 144 on a GPU
+/// driver's user-mode DLL and over a thousand on `mshtml.dll`: one rule
+/// repeated, not 64 kinds of evidence. Eight keep every rule's first sites
+/// and leave [`MAX_DATA_PROOFS_PER_ITEM`] the hostile-input bound it was
+/// meant to be.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_PROOFS_PER_RULE: usize = 8;
+
+/// The most findings the data map's arbiter records (task K3b): 4096
+/// `PE0257`s. A compiler's own output has none; past the ceiling they are
+/// counted in a `PE0259`, not kept.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_DIAGNOSTICS_PER_IMAGE: usize = 4096;
+
+/// The arbiter's step budget for one image (task K3b): 2^28 steps, each a
+/// node visited, moved, merged or a proof compared — 64 per claim at the
+/// claim ceiling. Placing a real claim costs a few steps (a lookup in a
+/// sorted map); overlapping or nested hostile claims cost more, and the
+/// budget bounds the total whatever their pattern. Past it the remaining
+/// claims are not placed, a `PE0259` names the steps spent, and the map is
+/// partial. A first guess, set from measurement in task K3h.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_ARBITER_STEPS: u64 = 1 << 28;
+
+/// The most calls of the CRT's `_initterm` and `_initterm_e` imports the
+/// data map reads arguments from in one image (task K3c, design D2's T1):
+/// 64. A CRT startup makes two (one per table), a DLL's attach path the same
+/// two; past the ceiling the further calls are not read, a `PE0259` names
+/// the count reached, and the map is partial. The decode that finds them is
+/// bounded by [`MAX_CODE_SCAN_BYTES_PER_IMAGE`].
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_CONSUMER_CALLS: usize = 64;
+
+/// The most slots the data map reads in one CRT table (task K3c): 64 Ki. A
+/// real table holds one slot per initializer of the image, tens to a few
+/// thousand; a POGO record or a call argument can state any range, and a
+/// table past the ceiling is refused with a `PE0259` naming the count and a
+/// partial map, never read in part.
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_TABLE_SLOTS: u32 = 1 << 16;
+
+/// The most words the data map's table-shape check reads in one image (task
+/// K3d): 1 Mi, sixteen tables of [`MAX_CRT_TABLE_SLOTS`] slots. The check
+/// runs, before any per-image ceiling, on every direct call of a local
+/// function whose two constant arguments frame a run of words, reading
+/// the two null brackets and each word between them; a hostile image can
+/// repeat such a call at every 19 bytes of code. A real static CRT frames
+/// its tables in two to four calls of tens to a few thousand words. Past it
+/// the remaining calls are not checked, a `PE0259` names the words read,
+/// and the map is partial.
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_SHAPE_WORDS_PER_IMAGE: u64 = 1 << 20;
+
+/// The most functions the data map certifies by emulation in one image
+/// (task K3d, design D2's T2, the K3 design's figure): 16. A static CRT has
+/// one `_initterm`, one `_initterm_e`, one `__dyn_tls_init` (each TLS
+/// callback is a candidate for it) and one `atexit` wrapper; the rest of
+/// the budget is for images that link a CRT twice. The candidates are tried
+/// in that order, and those past the ceiling are not run: a `PE0259` names
+/// the count met, and the map is partial.
+///
+/// Enforced by `data_map/crt.rs`.
+pub const MAX_CRT_CERTIFICATES: usize = 16;
+
+/// The most instructions one certificate run executes (task K3d, the K3
+/// design's figure): 4096. On the K3d globals witness (x86 and x64, `/MD`
+/// and `/MT`, 2026-10-09) the static CRT's `_initterm` and `_initterm_e`
+/// take 97 to 108 over their two runs, `__dyn_tls_init` 30 to 45, and the
+/// `atexit` wrapper 9 or 10 before it reaches its import: the budget is
+/// forty times the largest run. A run that reaches the budget is no certificate:
+/// a `PE0250` names the instructions executed, and the map is partial.
+///
+/// Enforced by `data_map/certificate.rs`.
+pub const MAX_CERTIFICATE_STEPS: u64 = 4096;
+
+/// The most 4 KiB pages one certificate run maps (task K3d): 512, 2 MiB —
+/// the sandbox's own 20 (sentinels, table, thread block, TLS array, a
+/// 64 KiB stack), the copy of the image's TLS template, and the image's
+/// pages, paged in on first touch (a witness run touches under ten). A run
+/// that reaches it is no certificate: a `PE0250` names the pages mapped,
+/// and the map is partial.
+///
+/// Enforced by `data_map/certificate.rs`.
+pub const MAX_CERTIFICATE_PAGES: usize = 512;
+
+/// The most sentinels one certificate run lays in its sandbox (task K3d;
+/// a constant of `data_map/certificate.rs` until task K3h moved it here):
+/// 192, the sandbox's one page of 16-byte stubs less the 64 tripwires that
+/// follow them. A `__dyn_tls_init` candidate is run on the `__xd` table's
+/// own slots, one sentinel each; a table of more slots is not run, and the
+/// candidate is refused with a `PE0250` naming the slots counted.
+///
+/// Enforced by `data_map/certificate.rs`.
+pub const MAX_CERTIFICATE_SENTINELS: usize = 192;
+
+/// The most distinct data addresses the data map keeps from the code (task
+/// K3f): 1 Mi. Each is an address an instruction names through a fixed
+/// operand, with its access widths, about 64 bytes held. A real image names
+/// a few per KiB of code; a hostile one can name a new address every seven
+/// bytes. Namings of new addresses past it are not kept, a `PE0259` names
+/// the count reached, and the map's status is partial. A first guess, set
+/// from measurement in task K3h.
+///
+/// Enforced by `data_map/references.rs` (through `rtti/code_scan.rs`).
+pub const MAX_DATA_REFERENCED_ADDRESSES: usize = 1 << 20;
+
+/// The longest string the data map reads at a referenced address (task
+/// K3f, the K3 design's figure): 4096 bytes, its terminator excluded. A run
+/// of valid characters that has not ended by then is not a string of the
+/// map: a `PE0258` names it with the bytes read, a `PE0259` names how far
+/// the longest such run goes (to its terminator, its section's end or the
+/// scan budget; task K3h-g, it named the cap), and the map's status is
+/// partial. Measured 2026-10-10 (task K3h-g): an embedded-browser DLL of
+/// 127 MiB has 53 referenced runs past it, the longest 54,436 bytes to its
+/// terminator; `mshtml.dll` one, of 5,710. The figure stays the design's:
+/// those runs are not in the map, and the `PE0259` says how long they are.
+///
+/// Enforced by `data_map/references.rs`.
+pub const MAX_DATA_STRING_BYTES: usize = 4096;
+
+/// The most bytes the data map's string reader examines for one image (task
+/// K3f): 64 MiB. Each referenced address costs at most
+/// [`MAX_DATA_STRING_BYTES`] twice (a narrow and a wide reading), and a
+/// hostile image can reference every byte of a long run of string-looking
+/// bytes; this bounds the sum. Past it no further address is read as a
+/// string, a `PE0259` names the bytes examined, and the map's status is
+/// partial.
+///
+/// **What is charged** (task K3h-g): the bytes each reading looks at, up to
+/// its terminator or the first unit no string holds, a chunk of 256 charged
+/// before it is looked at and the rest given back. Until then each address
+/// was charged its whole window, `MAX_DATA_STRING_BYTES + 2` twice, so the
+/// budget ran out after about 16 Ki references however short their strings:
+/// 178 modules of the K3h-d dump corpus reached it. **Measured 2026-10-10**
+/// with the ceiling lifted: the embedded-browser DLL of 127 MiB (320,510
+/// referenced addresses) looks at 7.1 MB, a GPU driver's user-mode DLL of
+/// 65 MiB at 0.2 MB, `mshtml.dll` at 0.7 MB, `shell32.dll` at 0.3 MB. The
+/// largest is a ninth of the ceiling, so the ceiling stays at 64 MiB, the
+/// hostile-input bound.
+///
+/// Enforced by `data_map/references.rs`.
+pub const MAX_DATA_STRING_SCAN_BYTES: u64 = 64 << 20;
+
+/// The most distinct dynamic initializers the data map reads for the class
+/// of a global in one image (task K3e, design D3): 16 Ki. They are the
+/// targets of the `__xc` and `__xi` tables found at `Inferred` or better: a
+/// real image has one per dynamically initialized global, tens to a few
+/// thousand (the witness's static CRT has under forty). Past it the
+/// remaining initializers are not read, a `PE0259` names the count met,
+/// and the map is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_DATA_INITIALIZERS: usize = 1 << 14;
+
+/// The most bytes of one function the data map decodes for the class of a
+/// global (task K3e): 4096, an initializer, the constructor it calls, the
+/// `atexit` destructor it registers, or the destructor that one calls. The
+/// witness's longest is under 0x100 bytes (the `/Od` virtual-base
+/// constructor). A function longer than that is decoded only that far,
+/// and what it would have said is open (`PE0251`). The CRT search's look
+/// for the function an initializer hands on (`data_map/crt.rs`) decodes at
+/// most this far too; until task K3h it kept its own copy of the figure.
+///
+/// Enforced by `data_map/globals.rs` (through `rtti/code_scan.rs`) and
+/// `data_map/crt.rs`.
+pub const MAX_INITIALIZER_BYTES: u32 = 4096;
+
+/// The most instructions the data map decodes for the classes of the
+/// globals of one image, over every initializer, constructor and
+/// destructor it reads (task K3e, the K3 design's `MAX_INITIALIZER_FLOW_STEPS`):
+/// 1 Mi, each instruction one step charged as it is decoded. A function's
+/// summary is decoded once and kept, so many initializers calling one
+/// constructor cost it once; a hostile table of distinct initializers costs
+/// at most this. Past it no further function is read, a `PE0259` names the
+/// steps spent, and the map is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_INITIALIZER_FLOW_STEPS: u64 = 1 << 20;
+
+/// The most units of work the data map spends on the classes of the globals
+/// of one image past decoding their code (task K3e, its security review):
+/// 16 Mi. A unit is a store compared with a global (each `atexit`
+/// destructor's stores against each global its initializer constructs), a
+/// proof merged or recorded when several initializers construct one global,
+/// a store, write or array call an initializer's S1 reads, or a relocated
+/// word read for a vptr. The decode itself is
+/// [`MAX_INITIALIZER_FLOW_STEPS`]'s; this bounds the products of what it
+/// found, which a hostile image can make quadratic (many class arrays in one
+/// initializer times many destructor stores). The witness spends under
+/// 10 Ki. Past it nothing further is compared or merged, the globals left
+/// undecided are not claimed, a `PE0259` names the units spent, and the map
+/// is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_DATA_GLOBALS_WORK: u64 = 1 << 24;
+
+/// The most bytes a class-typed global's lower bound grows by the writes
+/// its initializer and its constructor make into it (task K3e): 64 KiB.
+/// The item's end is the end of the run of written bytes from its start,
+/// gaps of at most a pointer allowed; the witness's largest object is 40
+/// bytes. A run longer than this is cut there, and the item says `AtLeast`.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_GLOBAL_EXTENT_BYTES: u32 = 1 << 16;
+
+/// The most local functions the data map certifies by emulation as the
+/// vector constructor iterator in one image (task K3e): 8. MSVC links one
+/// or two (`eh vector constructor iterator`, `__ehvec_ctor`); each run is
+/// bounded by [`MAX_CERTIFICATE_STEPS`] and [`MAX_CERTIFICATE_PAGES`].
+/// Candidates past it are not run, a `PE0259` names the count met, and the
+/// map is partial.
+///
+/// Enforced by `data_map/globals.rs`.
+pub const MAX_VECTOR_ITERATOR_CERTIFICATES: usize = 8;
+
+/// The most bytes of a module's data the dump door compares between the
+/// dump and the image file to tell each item's [`ValueOrigin`] (task K3g):
+/// 256 MiB. Every item at every level is read once, its children again, so a
+/// module costs its data sections times the nesting depth at most; the
+/// witness's modules cost under 64 KiB. Each 4 KiB read is charged before it
+/// is made; past the ceiling the items left keep
+/// [`ValueOrigin::Memory`](crate::data_map::ValueOrigin::Memory) (not told
+/// apart), a `PE0259` names the bytes compared, and the map is partial.
+///
+/// Enforced by `data_map/dump.rs`.
+///
+/// [`ValueOrigin`]: crate::data_map::ValueOrigin
+pub const MAX_DATA_DUMP_COMPARE_BYTES: u64 = 1 << 28;
+
+/// The most bytes of its current value one item carries from a dump (task
+/// K3g): 256. A word, a vtable head, a short string; the item's range says
+/// where the rest is, and [`DumpValue::truncated`](crate::data_map::DumpValue)
+/// says it was cut.
+///
+/// Enforced by `data_map/dump.rs`.
+pub const MAX_DATA_ITEM_VALUE_BYTES: usize = 256;
+
+/// The most census objects the dump door examines when it joins the census
+/// to the class globals of one module (task K3g): 64 Ki. A census holds at
+/// most one object of each width at a start, so a well-formed one costs a
+/// global at most two; a hostile census with many objects at one global is
+/// charged object by object before each is compared. Past it the globals
+/// left keep their static tier, a `PE0259` names the objects examined, and
+/// the map is partial.
+///
+/// Enforced by `data_map/dump.rs`.
+pub const MAX_DATA_CENSUS_JOIN_OBJECTS: u64 = 1 << 16;
+
+/// The most entries of one module-local onexit table the dump door decodes
+/// (task K3g, the K3 design's `MAX_ONEXIT_ENTRIES`): 64 Ki. The count is
+/// what the table's own decoded bounds declare, so it is never trusted for
+/// an allocation; each entry is charged before it is read. A table that
+/// declares more is decoded up to the ceiling, a `PE0259` names the count it
+/// declared, and the map is partial.
+///
+/// Enforced by `data_map/dump.rs`.
+pub const MAX_ONEXIT_ENTRIES: u64 = 1 << 16;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1798,6 +2119,65 @@ mod tests {
         assert_eq!(declared_max_constant("/// bounded by MAX_X above"), None);
         assert_eq!(declared_max_constant("const MIN_X: u32 = 1;"), None);
         assert_eq!(declared_max_constant("publicconst MAX_X: u32 = 1;"), None);
+    }
+
+    /// Every ceiling the data map runs under, by the `Enforced by` line
+    /// of its documentation: `(name, enforced by a data_map reader)`.
+    fn data_map_ceilings() -> Vec<String> {
+        let text = include_str!("limits.rs");
+        let mut out = Vec::new();
+        let mut data_map = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if let Some(doc) = trimmed.strip_prefix("///") {
+                if doc.contains("Enforced by `data_map") {
+                    data_map = true;
+                }
+                continue;
+            }
+            if let Some(name) = declared_max_constant(line)
+                && data_map
+            {
+                out.push(name.to_string());
+            }
+            data_map = false;
+        }
+        out
+    }
+
+    /// VectRE's sign-off condition for the data map (2026-10-09): "limits
+    /// are constants in `rdex::limits`" — every one the map runs under is
+    /// re-exported by the facade, so a ceiling a `PE0259` names is one
+    /// VectRE can read (task K3h). A new ceiling whose documentation says
+    /// it is enforced by a `data_map` reader and that `facts.rs` does not
+    /// re-export is red here.
+    #[test]
+    fn every_data_map_ceiling_is_a_facade_constant() {
+        let ceilings = data_map_ceilings();
+        assert!(
+            ceilings.len() >= 28,
+            "only {} data-map ceilings were found by their `Enforced by` lines: the parse is not reading limits.rs",
+            ceilings.len()
+        );
+        let facts = include_str!("facts.rs");
+        let code: String = facts
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let missing: Vec<&String> = ceilings
+            .iter()
+            .filter(|name| {
+                !code
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| word == name.as_str())
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{} data-map ceiling(s) are not re-exported by rdex::facts: {missing:?}. Add each to a `pub use crate::limits::{{…}}` in rdex/src/facts.rs and to the open block of rdex/facts.recorded",
+            missing.len()
+        );
     }
 
     /// The registry is not empty and holds what the crate started with — a

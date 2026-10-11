@@ -271,6 +271,81 @@
 //!   `extent`, an [`ObjectExtent`] (its heap block's end, or one past its
 //!   last vptr word). [`Census`] is `Send + Sync`, pinned at compile time
 //!   by `rdex/tests/census_send_sync_test.rs`.
+//! * **Since version 21 (task K3b, plan K3, the facade VectRE signed off on
+//!   2026-10-09; published 2026-10-11 by task K3i after task K3h's floors
+//!   and a green gate):** the data map of a module — the three doors
+//!   [`data_map`] (an image), [`data_map_of_dump_module`] (a module of a
+//!   dump) and [`data_map_of_memory`] (an image mapped in any memory), their
+//!   [`DataMapInputs`] and [`DataMapOptions`] (private fields, builders), and
+//!   the answer, a [`DataMap`] (private fields; `Send + Sync`, pinned by
+//!   `rdex/tests/data_map_test.rs`) of [`DataItem`]s — sorted, disjoint,
+//!   children inside their parents — with [`DataMap::item_at`] (the path to
+//!   the innermost item) and [`DataMap::innermost_at`], each item's
+//!   [`ItemKind`] ([`ClassRef`], [`RttiObject`], [`PointerTableShape`],
+//!   [`CrtTableKind`], [`StringEncoding`], [`PointerTarget`], [`GlobalType`],
+//!   [`HeaderGlobal`], [`HeaderStructure`], [`Width`]), [`ItemExtent`],
+//!   [`ItemName`], [`ContestedClaim`] and [`ValueOrigin`]; the CRT tables
+//!   ([`CrtTables`], [`CrtTable`], [`CrtEntry`], [`CrtSearch`],
+//!   [`GlobalConstruction`]), the `atexit` registrations
+//!   ([`AtexitRegistration`], [`AtexitSource`]), the status
+//!   ([`DataMapStatus`], [`PartialReason`]), and the two ceilings
+//!   [`MAX_DATA_CLAIMS_PER_IMAGE`] and [`MAX_DATA_ITEMS_PER_IMAGE`]. Codes
+//!   `PE0244`..`PE0249`, `PE0256`, `PE0257`, `PE0259` and `PE0260`. Every
+//!   enum and every struct with public fields is `#[non_exhaustive]`. Task
+//!   K3f adds the widths from the code's accesses ([`Width::Accessed`] with
+//!   its access count), the referenced strings, the relocated pointers read
+//!   from the relocation table itself, the ceilings
+//!   [`MAX_DATA_REFERENCED_ADDRESSES`], [`MAX_DATA_STRING_BYTES`] and
+//!   [`MAX_DATA_STRING_SCAN_BYTES`], and `PE0258`. Task K3d adds the
+//!   emulation certificate: a static CRT's `_initterm` and `_initterm_e`,
+//!   its `__dyn_tls_init` and its `atexit` wrapper, run in a sandbox and
+//!   listed in [`CrtTables::wrappers`] as [`CrtWrapper`]s with their
+//!   [`CrtWrapperRole`]; the `crt.emulation-certificate` proof step;
+//!   `PE0250`; and the switch [`DataMapOptions::emulation_certificates`].
+//!   Task K3e adds a global's class from its initializer's final vptr store
+//!   ([`GlobalType::Class`], [`GlobalType::ClassArray`] through the
+//!   certified vector constructor iterator,
+//!   [`CrtWrapperRole::VectorConstructorIterator`]), the static `atexit`
+//!   registrations, `PE0251`..`PE0253`, and the ceilings
+//!   [`MAX_DATA_INITIALIZERS`], [`MAX_INITIALIZER_BYTES`],
+//!   [`MAX_INITIALIZER_FLOW_STEPS`], [`MAX_DATA_GLOBALS_WORK`],
+//!   [`MAX_GLOBAL_EXTENT_BYTES`] and [`MAX_VECTOR_ITERATOR_CERTIFICATES`].
+//!   Task K3e-R1: a vtable item starts at its RTTI meta word, its first
+//!   child, and [`DataItem::address_point`] gives the address point. Task
+//!   K3g fills the dump door: each item's [`ValueOrigin`] against the
+//!   module's file and its current value ([`DataItem::current`], a
+//!   [`DumpValue`] whose pointer carries an [`ObjectEdge`] into the census),
+//!   the census join (a class global `Observed`, or contested with
+//!   `PE0252`), a DLL's onexit table decoded
+//!   ([`AtexitSource::DumpTable`]), [`DataMapOptions::dump_identity`],
+//!   `PE0254`, `PE0255`, `PE0261`, and the ceilings
+//!   [`MAX_DATA_DUMP_COMPARE_BYTES`], [`MAX_DATA_ITEM_VALUE_BYTES`],
+//!   [`MAX_DATA_CENSUS_JOIN_OBJECTS`] and [`MAX_ONEXIT_ENTRIES`].
+//!   Task R30.2 (VectRE request R30.2, no item of its own) splits the
+//!   debug directory's refusals by level: a fault of the directory or of
+//!   an entry's own 28 bytes (`PE0236`..`PE0238`, and `PE0239`, `PE0240`,
+//!   `PE0242`, `PE0243` about [`DebugRange::Directory`] or
+//!   [`DebugRange::Entry`]) still refuses the whole directory, while a
+//!   payload's (`PE0239`..`PE0243` about [`DebugRange::Payload`]) is that
+//!   entry's [`DebugPayload::NotRead`], carrying the same [`PeDebugError`],
+//!   beside every other entry with its header fields; a payload only in
+//!   the file (`AddressOfRawData` zero, `SizeOfData` not) is
+//!   [`DebugPayload::FileOnly`], read by neither door. `PeSymbolizer`
+//!   reads the public reader and names the refusal that denies it the
+//!   `RSDS` record (`PeSymbolizer::debug_directory_refusal`).
+//!   Task K3h
+//!   re-exports every other ceiling the data map runs under, so each is a
+//!   constant of `rdex::limits` the facade names: the arbiter's
+//!   ([`MAX_DATA_NESTING_DEPTH`], [`MAX_DATA_CONTESTED_PER_ITEM`],
+//!   [`MAX_DATA_CONTESTED_PER_IMAGE`], [`MAX_DATA_PROOFS_PER_ITEM`],
+//!   [`MAX_DATA_DIAGNOSTICS_PER_IMAGE`], [`MAX_DATA_ARBITER_STEPS`]), the
+//!   CRT search's ([`MAX_CRT_CONSUMER_CALLS`], [`MAX_CRT_TABLE_SLOTS`],
+//!   [`MAX_CRT_SHAPE_WORDS_PER_IMAGE`], [`MAX_CRT_CERTIFICATES`]) and the
+//!   emulation certificate's ([`MAX_CERTIFICATE_STEPS`],
+//!   [`MAX_CERTIFICATE_PAGES`], [`MAX_CERTIFICATE_SENTINELS`]).
+//!   Task K3h-g adds [`MAX_DATA_PROOFS_PER_RULE`]: an item keeps at most
+//!   that many proofs of one rule and counts the rest per rule id
+//!   (`DataItem::repeated_proofs`).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -324,8 +399,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 20);`.
-pub const FACTS_VERSION: u32 = 20;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 21);`.
+pub const FACTS_VERSION: u32 = 21;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -505,6 +580,49 @@ pub use crate::objects::{
 };
 // What an object's extent rests on, the range `Census::object_at` answers in (FACTS20)
 pub use crate::objects::ObjectExtent;
+
+// ── The data map of a module: claims arbitrated into items (task K3b) ──────
+pub use crate::data_map::{
+    AtexitRegistration, AtexitSource, ClassRef, ContestedClaim, CrtEntry, CrtSearch, CrtTable,
+    CrtTableKind, CrtTables, DataItem, DataMap, DataMapInputs, DataMapOptions, DataMapStatus,
+    GlobalConstruction, GlobalType, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName,
+    PartialReason, PointerTableShape, PointerTarget, RttiObject, StringEncoding, ValueOrigin,
+    Width, data_map, data_map_of_dump_module, data_map_of_memory,
+};
+pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
+// Task K3f: the ceilings of the widths and strings read from the code
+pub use crate::limits::{
+    MAX_DATA_REFERENCED_ADDRESSES, MAX_DATA_STRING_BYTES, MAX_DATA_STRING_SCAN_BYTES,
+};
+// Task K3d: the CRT functions an emulation certificate identified
+pub use crate::data_map::{CrtWrapper, CrtWrapperRole};
+// Task K3e: the ceilings of the initializer search (a global's class, class
+// arrays, the static `atexit` registrations), PE0251..PE0253 and PE0259
+pub use crate::limits::{
+    MAX_DATA_GLOBALS_WORK, MAX_DATA_INITIALIZERS, MAX_GLOBAL_EXTENT_BYTES, MAX_INITIALIZER_BYTES,
+    MAX_INITIALIZER_FLOW_STEPS, MAX_VECTOR_ITERATOR_CERTIFICATES,
+};
+// Task K3g: a dump item's current value and its edge into the census, and
+// the dump door's ceilings, PE0254, PE0255, PE0261 and PE0259
+pub use crate::data_map::{DumpValue, ObjectEdge};
+pub use crate::limits::{
+    MAX_DATA_CENSUS_JOIN_OBJECTS, MAX_DATA_DUMP_COMPARE_BYTES, MAX_DATA_ITEM_VALUE_BYTES,
+    MAX_ONEXIT_ENTRIES,
+};
+// Task K3h (VectRE's sign-off condition: the limits are constants in
+// `rdex::limits`): every other ceiling the data map runs under — the
+// arbiter's (K3b), the CRT search's and the emulation certificate's (K3c,
+// K3d) — each a PE0259 or a PE0250 naming the count reached
+pub use crate::limits::{
+    MAX_CERTIFICATE_PAGES, MAX_CERTIFICATE_SENTINELS, MAX_CERTIFICATE_STEPS, MAX_CRT_CERTIFICATES,
+    MAX_CRT_CONSUMER_CALLS, MAX_CRT_SHAPE_WORDS_PER_IMAGE, MAX_CRT_TABLE_SLOTS,
+    MAX_DATA_ARBITER_STEPS, MAX_DATA_CONTESTED_PER_IMAGE, MAX_DATA_CONTESTED_PER_ITEM,
+    MAX_DATA_DIAGNOSTICS_PER_IMAGE, MAX_DATA_NESTING_DEPTH, MAX_DATA_PROOFS_PER_ITEM,
+};
+
+// Task K3h-g: the proofs of one rule an item keeps; the rest are counted on
+// the item (`DataItem::repeated_proofs`)
+pub use crate::limits::MAX_DATA_PROOFS_PER_RULE;
 
 // ── A thread's context at a width; the 32-bit one of a WOW64 thread (WOW64-CTX) ─
 pub use crate::wow64_context::{ContextOfWidth, ContextSource, Wow64ContextRefusal};

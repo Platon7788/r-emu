@@ -225,6 +225,27 @@ fn every_pe_image_finding_and_seed_holds_to_its_oracle() {
     eprintln!("pe_image: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
+/// Task K3h: the `data_map` target's findings and seeds — the images the
+/// data map's own hostile and per-code tests lay
+/// (`data_map::tests::seeds`) — each through `fuzz_oracles::data_map`: the
+/// work the independent meter counted, the peak heap and this thread's CPU,
+/// each held to its bound. The first run (`cargo xtask fuzz data_map --time
+/// 600`, 2026-10-10, four workers, about 56,500 executions) found no input
+/// over a bound; libFuzzer named five `timeout-*` inputs (10 s) and 22 slow
+/// units (2 s), and none reproduced alone: 0 to 121 ms each in the fuzz
+/// build. The five are committed as `unreproduced-timeout-*` regressions.
+#[test]
+fn every_data_map_finding_and_seed_holds_to_its_oracle() {
+    let (regressions, seeds) = replay("data_map", |bytes| {
+        fuzz_oracles::data_map::check(bytes).map(|c| fuzz_oracles::data_map::summary(&c))
+    });
+    assert!(
+        seeds >= 20,
+        "the data_map target replayed {seeds} seed(s) from rdex/tests/fuzz_seeds/data_map: a replay of nothing proves nothing"
+    );
+    eprintln!("data_map: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
 /// The `pe_image` seeds and the two findings of task
 /// FUZZ-F1, written from the fixture builder
 /// (`fuzz_oracles::image::seeds`). Run by hand after a change to either:

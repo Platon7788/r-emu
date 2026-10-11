@@ -8,7 +8,7 @@
 //! relative path. The found and mismatched files are this test
 //! binary's own image, a PE only on Windows, the one host the case is
 //! compiled for. Every filesystem probe the search makes goes through
-//! `read_candidate`, which counts them on this thread in [`PROBES`]; the
+//! `read_candidate_under`, which counts them on this thread in [`PROBES`]; the
 //! count is what proves the view searched each module once, and the same
 //! count from the loader's own door is what proves the view's search is that
 //! door's search.
@@ -16,7 +16,7 @@
 use super::*;
 
 thread_local! {
-    /// The filesystem probes `read_candidate` made on this thread.
+    /// The filesystem probes `read_candidate_under` made on this thread.
     pub(super) static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -811,5 +811,63 @@ mod host {
             bases.len() as u64,
             "a module searched twice"
         );
+    }
+
+    /// Task K3h-f: the search reads a file in chunks and asks the cancel
+    /// probe before each, and around each load: a probe that answers `true`
+    /// at its third ask (inside the read of this test binary, which is
+    /// larger than three chunks) stops it there with `Cancelled`, and the
+    /// slot keeps no answer; a later search finds the image. Before, the
+    /// whole file was read and mapped twice with no ask at all.
+    #[test]
+    fn a_cancelled_disk_image_search_stops_inside_the_read_and_keeps_no_answer() {
+        let exe = this_exe();
+        let len = std::fs::metadata(&exe.path).expect("the test binary").len();
+        assert!(
+            len > 3 * DISK_READ_CHUNK as u64,
+            "the test binary ({len} bytes) is not larger than three chunks"
+        );
+        let scratch = Scratch::new("cancelled");
+        let loader = scratch.load(&[Module {
+            path: exe.path.to_string_lossy().into_owned(),
+            base: FOUND,
+            size_of_image: exe.size,
+            time_date_stamp: exe.stamp,
+            rsds: Some(exe.rsds),
+        }]);
+        let view = DumpWithDiskImages::with_plan(&loader, recorded_path_only());
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = asked.clone();
+        let probe: cancel::CancelProbe =
+            Arc::new(move || counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= 3);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(view.disk_image_under(FOUND, &checkpoint).is_err());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(
+            view.disk_image_outcome_if_searched(FOUND),
+            Some(&DiskImageOutcome::NotSearchedYet),
+            "a cancelled search keeps no answer"
+        );
+        // A full run asks once per chunk of the file at least.
+        let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = asked.clone();
+        let never: cancel::CancelProbe = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        });
+        let image = view
+            .disk_image_under(FOUND, &Checkpoint::new(Some(&never)))
+            .expect("no cancel")
+            .expect("the test binary is found at its recorded path");
+        assert_eq!(image.base(), FOUND);
+        assert!(
+            asked.load(std::sync::atomic::Ordering::Relaxed) >= len / DISK_READ_CHUNK as u64,
+            "{} asks for a file of {len} bytes",
+            asked.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(matches!(
+            view.disk_image_outcome_if_searched(FOUND),
+            Some(DiskImageOutcome::Found { .. })
+        ));
     }
 }

@@ -450,3 +450,102 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + pe_debug::read_pe_debug_directory_typed
 # What an object's extent rests on: the range Census::object_at answers in
 + objects::ObjectExtent
+
+version 21 additive 2026-10-09 (task K3b, plan K3: the data map of a module, the facade VectRE signed off on 2026-10-09; published 2026-10-11 by task K3i after task K3h's floors and a green gate)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The doors: an image, a module of a dump, an image mapped in any memory
++ data_map::data_map
++ data_map::data_map_of_dump_module
++ data_map::data_map_of_memory
++ data_map::DataMapInputs
++ data_map::DataMapOptions
+# The answer: the map, its items, their kinds
++ data_map::DataMap
++ data_map::DataMapStatus
++ data_map::PartialReason
++ data_map::DataItem
++ data_map::ItemExtent
++ data_map::ItemName
++ data_map::ContestedClaim
++ data_map::ItemKind
++ data_map::ClassRef
++ data_map::RttiObject
++ data_map::PointerTableShape
++ data_map::StringEncoding
++ data_map::PointerTarget
++ data_map::GlobalType
++ data_map::HeaderGlobal
++ data_map::HeaderStructure
++ data_map::Width
++ data_map::ValueOrigin
+# The CRT tables and the atexit registrations
++ data_map::CrtTables
++ data_map::CrtTable
++ data_map::CrtTableKind
++ data_map::CrtEntry
++ data_map::CrtSearch
++ data_map::GlobalConstruction
++ data_map::AtexitRegistration
++ data_map::AtexitSource
+# Its ceilings, PE0259
++ limits::MAX_DATA_CLAIMS_PER_IMAGE
++ limits::MAX_DATA_ITEMS_PER_IMAGE
+# The ceilings of the widths and strings read from the code, PE0258 and PE0259 (task K3f)
++ limits::MAX_DATA_REFERENCED_ADDRESSES
++ limits::MAX_DATA_STRING_BYTES
++ limits::MAX_DATA_STRING_SCAN_BYTES
+# The CRT functions an emulation certificate identified, PE0250 (task K3d)
++ data_map::CrtWrapper
++ data_map::CrtWrapperRole
+# The ceilings of the initializer search, PE0251..PE0253 and PE0259 (task
+# K3e); K3e also gave CrtWrapperRole the variant VectorConstructorIterator
+# (the certified vector constructor iterator behind a class array), and task
+# K3e-R1 the method DataItem::address_point (a vtable item starts at its
+# RTTI meta word), neither an item of its own
++ limits::MAX_DATA_INITIALIZERS
++ limits::MAX_INITIALIZER_BYTES
++ limits::MAX_INITIALIZER_FLOW_STEPS
++ limits::MAX_DATA_GLOBALS_WORK
++ limits::MAX_GLOBAL_EXTENT_BYTES
++ limits::MAX_VECTOR_ITERATOR_CERTIFICATES
+# The dump door (task K3g): a dump item's current value and its edge into
+# the census, and the door's ceilings, PE0254, PE0255, PE0261 and PE0259;
+# K3g also gave DataItem the field `current`, DataMapOptions the method
+# dump_identity and AtexitSource::DumpTable the field `table`, none an item
+# of its own
++ data_map::DumpValue
++ data_map::ObjectEdge
++ limits::MAX_DATA_CENSUS_JOIN_OBJECTS
++ limits::MAX_DATA_DUMP_COMPARE_BYTES
++ limits::MAX_DATA_ITEM_VALUE_BYTES
++ limits::MAX_ONEXIT_ENTRIES
+# Task R30.2 (VectRE request R30.2): the debug directory's readers answer
+# a payload they cannot read as that entry's DebugPayload::NotRead { size,
+# refusal } (PE0239..PE0243 about DebugRange::Payload), and a payload only
+# in the file as DebugPayload::FileOnly { size, file_offset }; a fault of
+# the directory or of an entry's own bytes still refuses the whole
+# directory. Two variants of the non_exhaustive DebugPayload and the
+# method PeSymbolizer::debug_directory_refusal, none an item of its own
+# Task K3h (VectRE's condition: the limits are constants in rdex::limits):
+# every other ceiling the data map runs under, the arbiter's (K3b), the CRT
+# search's (K3c, K3d) and the emulation certificate's (K3d); the last was the
+# sandbox's private constant until K3h
++ limits::MAX_DATA_NESTING_DEPTH
++ limits::MAX_DATA_CONTESTED_PER_ITEM
++ limits::MAX_DATA_CONTESTED_PER_IMAGE
++ limits::MAX_DATA_PROOFS_PER_ITEM
++ limits::MAX_DATA_DIAGNOSTICS_PER_IMAGE
++ limits::MAX_DATA_ARBITER_STEPS
++ limits::MAX_CRT_CONSUMER_CALLS
++ limits::MAX_CRT_TABLE_SLOTS
++ limits::MAX_CRT_SHAPE_WORDS_PER_IMAGE
++ limits::MAX_CRT_CERTIFICATES
++ limits::MAX_CERTIFICATE_STEPS
++ limits::MAX_CERTIFICATE_PAGES
++ limits::MAX_CERTIFICATE_SENTINELS
+# Task K3h-g: an item keeps at most eight proofs of one rule and counts the
+# rest per rule id on the field DataItem::repeated_proofs (not an item of
+# its own), so a vtable a hundred functions store no longer reaches
+# MAX_DATA_PROOFS_PER_ITEM; PE0262 (the dump door's captured module
+# disagrees with its file) is a code, not an item
++ limits::MAX_DATA_PROOFS_PER_RULE

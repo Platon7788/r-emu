@@ -60,7 +60,7 @@ use crate::limits::{
 use crate::minidump_loader::{ExceptionRecord, MinidumpLoader};
 use crate::minidump_memory::MinidumpMemory;
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory};
-use crate::pe_image::{ImageSource, PeImage};
+use crate::pe_image::{ImageSource, LoadOptions, PeImage};
 use crate::peb::{
     LDR_FLAG_PROCESS_ATTACH_CALLED, LdrEntry, LdrList, ldr_pointer, peb_image_base_address,
     walk_ldr_list,
@@ -602,25 +602,50 @@ fn nt_symbol_path_directories(value: &str) -> Vec<PathBuf> {
 /// error of the probe — access denied, a sharing violation, a network
 /// failure — is [`DiskImageRefusal::Unprobeable`], which the search records
 /// and goes on past.
-fn read_candidate(path: &Path) -> std::result::Result<Option<Vec<u8>>, DiskImageRefusal> {
+///
+/// The file is read in chunks of [`DISK_READ_CHUNK`] bytes, `checkpoint`
+/// asked before each (task K3h-f: a 348 MB image read whole held a cancel
+/// 365 to 520 ms): `Err(Cancelled)` once it says so, and the bytes read are
+/// freed on the reaper.
+fn read_candidate_under(
+    path: &Path,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<std::result::Result<Option<Vec<u8>>, DiskImageRefusal>, cancel::Cancelled>
+{
+    read_candidate_capped(path, MAX_DISK_IMAGE_FILE_SIZE, checkpoint)
+}
+
+/// [`read_candidate_under`] under a ceiling of `max` bytes
+/// ([`MAX_DISK_IMAGE_FILE_SIZE`] in production; a test's few bytes, so its
+/// edge is tested without a gigabyte file).
+fn read_candidate_capped(
+    path: &Path,
+    max: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<std::result::Result<Option<Vec<u8>>, DiskImageRefusal>, cancel::Cancelled>
+{
     #[cfg(test)]
     outcome_tests::PROBES.with(|probes| probes.set(probes.get() + 1));
     let metadata = match probe_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) => return no_file_or_unprobeable(path, error),
+        Err(error) => return Ok(no_file_or_unprobeable(path, error)),
     };
     if !metadata.is_file() {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    if metadata.len() > MAX_DISK_IMAGE_FILE_SIZE {
-        return Err(DiskImageRefusal::TooLarge {
+    if metadata.len() > max {
+        return Ok(Err(DiskImageRefusal::TooLarge {
             path: path.to_path_buf(),
             len: metadata.len(),
-            limit: MAX_DISK_IMAGE_FILE_SIZE,
-        });
+            limit: max,
+        }));
     }
-    read_at_most(path, MAX_DISK_IMAGE_FILE_SIZE).map(Some)
+    Ok(read_at_most_under(path, max, metadata.len(), checkpoint)?.map(Some))
 }
+
+/// The bytes [`read_at_most_under`] reads between two asks of its
+/// checkpoint: 1 MiB, a millisecond or less from a disk cache.
+const DISK_READ_CHUNK: usize = 1 << 20;
 
 /// `std::fs::metadata`, with a test's injected failure in front of it.
 fn probe_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
@@ -632,7 +657,7 @@ fn probe_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
 }
 
 /// A failed probe of `path`: no file there (`Ok(None)`), or
-/// [`DiskImageRefusal::Unprobeable`] — see [`read_candidate`].
+/// [`DiskImageRefusal::Unprobeable`] — see [`read_candidate_under`].
 fn no_file_or_unprobeable(
     path: &Path,
     error: std::io::Error,
@@ -653,24 +678,69 @@ fn no_file_or_unprobeable(
 /// through `take(max + 1)`, the one byte past the cap being the proof — and
 /// a file that grew between the two calls is refused, not read to its new
 /// end (G8-3).
+#[cfg(test)]
 fn read_at_most(path: &Path, max: u64) -> std::result::Result<Vec<u8>, DiskImageRefusal> {
+    cancel::uncancelled(read_at_most_under(path, max, 0, &Checkpoint::never()))
+}
+
+/// The read above (the whole file, refused once it proves longer than
+/// `max`), in chunks of [`DISK_READ_CHUNK`] bytes, `checkpoint` asked
+/// before each. `expected` is the length the filesystem stated a
+/// moment ago, already held to `max` by the caller: the buffer is reserved
+/// for it once (at most `max`), so the read never moves what it has read
+/// (a 348 MB buffer regrown by doubling copies it again). The read itself
+/// still holds the ceiling, past whatever `expected` said.
+fn read_at_most_under(
+    path: &Path,
+    max: u64,
+    expected: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<std::result::Result<Vec<u8>, DiskImageRefusal>, cancel::Cancelled> {
+    match std::fs::File::open(path) {
+        Ok(file) => read_capped(file, path, max, expected, checkpoint),
+        Err(error) => Ok(Err(DiskImageRefusal::Unreadable {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        })),
+    }
+}
+
+/// [`read_at_most_under`]'s read, from any reader (a test's, which fails
+/// on cue): an interrupted read is asked again, any other error refuses
+/// the file as [`DiskImageRefusal::Unreadable`] naming `path`.
+fn read_capped(
+    reader: impl std::io::Read,
+    path: &Path,
+    max: u64,
+    expected: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<std::result::Result<Vec<u8>, DiskImageRefusal>, cancel::Cancelled> {
     use std::io::Read;
     let unreadable = |error: std::io::Error| DiskImageRefusal::Unreadable {
         path: path.to_path_buf(),
         error: error.to_string(),
     };
-    let file = std::fs::File::open(path).map_err(unreadable)?;
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    if bytes.len() as u64 > max {
-        return Err(DiskImageRefusal::ChangedWhileRead {
-            path: path.to_path_buf(),
-            limit: max,
-        });
+    let mut limited = reader.take(max.saturating_add(1));
+    let expected = usize::try_from(expected.min(max)).unwrap_or(0);
+    let mut bytes = checkpoint.heavy(Vec::with_capacity(expected));
+    let mut chunk = vec![0u8; DISK_READ_CHUNK];
+    loop {
+        checkpoint.check()?;
+        let read = match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Ok(Err(unreadable(error))),
+        };
+        bytes.extend_from_slice(&chunk[..read]);
+        if bytes.len() as u64 > max {
+            return Ok(Err(DiskImageRefusal::ChangedWhileRead {
+                path: path.to_path_buf(),
+                limit: max,
+            }));
+        }
     }
-    Ok(bytes)
+    Ok(Ok(bytes.into_inner()))
 }
 
 /// A disk-image search with its options resolved: the store directories,
@@ -758,6 +828,21 @@ impl MinidumpLoader<'_> {
     /// The one disk-image search, with every answer kept: the image, the
     /// typed outcome, the diagnostics.
     fn search_disk_image(&self, module: &ModuleInfo, plan: &SearchPlan) -> DiskSearch {
+        cancel::uncancelled(self.search_disk_image_under(module, plan, &Checkpoint::never()))
+    }
+
+    /// [`search_disk_image`](Self::search_disk_image) asking `checkpoint`
+    /// per chunk of each file read and around each load (task K3h-f: the
+    /// dump door's search read and mapped a 348 MB image twice without
+    /// asking, its first ask 365 to 520 ms in). `Err(Cancelled)` once it
+    /// says so: no answer is kept, and what was read or mapped is freed on
+    /// the reaper.
+    fn search_disk_image_under(
+        &self,
+        module: &ModuleInfo,
+        plan: &SearchPlan,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<DiskSearch, cancel::Cancelled> {
         let mut diagnostics = Diagnostics::new();
         let ended = |refusal: DiskImageRefusal, diagnostics: Diagnostics| DiskSearch {
             outcome: DiskImageOutcome::Refused(refusal.clone()),
@@ -769,13 +854,13 @@ impl MinidumpLoader<'_> {
             .iter()
             .find(|candidate| candidate.base_address() == module.base_address)
         else {
-            return ended(
+            return Ok(ended(
                 DiskImageRefusal::NotListed {
                     name: module.name.clone(),
                     base: module.base_address,
                 },
                 diagnostics,
-            );
+            ));
         };
         let identity = ModuleIdentity::of(record);
         let mut looked = Vec::new();
@@ -810,7 +895,7 @@ impl MinidumpLoader<'_> {
             first_refusal.get_or_insert(refusal);
         }
         for path in candidates {
-            let file = match read_candidate(&path) {
+            let file = match read_candidate_under(&path, checkpoint)? {
                 Ok(Some(file)) => file,
                 Ok(None) => {
                     looked.push(format!("{path:?}: no file"));
@@ -822,20 +907,29 @@ impl MinidumpLoader<'_> {
                     first_refusal.get_or_insert(refusal);
                     continue;
                 }
-                Err(refusal) => return ended(refusal, diagnostics),
+                Err(refusal) => return Ok(ended(refusal, diagnostics)),
             };
             // Identity first, at the preferred base: a file that is not the
             // module must not be relocated, and one that cannot be mapped at
             // all is not the module either.
-            let probe = match PeImage::load(&file) {
-                Ok(image) => image,
+            let loaded = PeImage::load_under(&file, LoadOptions::strict(), checkpoint);
+            if checkpoint.was_cancelled() {
+                checkpoint.bury(file);
+                if let Ok(loaded) = loaded {
+                    checkpoint.bury(loaded);
+                }
+                return Err(cancel::Cancelled);
+            }
+            let probe = match loaded {
+                Ok((image, _)) => image,
                 Err(error) => {
                     let refusal = DiskImageRefusal::NotAnImage {
                         path,
-                        error: error.to_string(),
+                        error: anyhow::Error::from(error).to_string(),
                     };
                     looked.push(refusal.to_string());
                     first_refusal.get_or_insert(refusal);
+                    checkpoint.release(file);
                     continue;
                 }
             };
@@ -853,12 +947,26 @@ impl MinidumpLoader<'_> {
                     let refusal = DiskImageRefusal::IdentityMismatch { path, why };
                     looked.push(refusal.to_string());
                     first_refusal.get_or_insert(refusal);
+                    checkpoint.release(probe);
+                    checkpoint.release(file);
                     continue;
                 }
             };
-            drop(probe);
-            return match PeImage::load_at(&file, identity.base) {
-                Ok(image) => DiskSearch {
+            // The probe's mapping is a third of a gigabyte for `msedge.dll`:
+            // freed off the caller's thread when the call can be cancelled.
+            checkpoint.release(probe);
+            checkpoint.check()?;
+            let mapped =
+                PeImage::load_under(&file, LoadOptions::strict().base(identity.base), checkpoint);
+            checkpoint.release(file);
+            if checkpoint.was_cancelled() {
+                if let Ok(mapped) = mapped {
+                    checkpoint.bury(mapped);
+                }
+                return Err(cancel::Cancelled);
+            }
+            return Ok(match mapped {
+                Ok((image, _)) => DiskSearch {
                     image: Ok(Some(image.with_source(ImageSource::Disk))),
                     outcome: DiskImageOutcome::Found {
                         path,
@@ -871,11 +979,11 @@ impl MinidumpLoader<'_> {
                         path,
                         name: identity.file_name.clone(),
                         base: identity.base,
-                        error: format!("{error:#}"),
+                        error: format!("{:#}", anyhow::Error::from(error)),
                     },
                     diagnostics,
                 ),
-            };
+            });
         }
         let skipped_note = if skipped.is_empty() {
             String::new()
@@ -904,11 +1012,11 @@ impl MinidumpLoader<'_> {
                 stores_not_searched: skipped.len(),
             },
         };
-        DiskSearch {
+        Ok(DiskSearch {
             image: Ok(None),
             outcome,
             diagnostics,
-        }
+        })
     }
 
     /// A memory view of this dump that answers every page the dump did not
@@ -931,6 +1039,19 @@ struct DiskSlot {
 struct SlotSearch {
     image: Option<Arc<DiskImage>>,
     outcome: DiskImageOutcome,
+}
+
+impl SlotSearch {
+    fn of(search: DiskSearch) -> Self {
+        SlotSearch {
+            image: search
+                .image
+                .ok()
+                .flatten()
+                .map(|image| Arc::new(DiskImage::new(image))),
+            outcome: search.outcome,
+        }
+    }
 }
 
 /// One disk-image search's answers:
@@ -1178,16 +1299,48 @@ impl<'l> DumpWithDiskImages<'l> {
             #[cfg(test)]
             self.searches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let search = self.loader.search_disk_image(&slot.info, &self.plan);
-            SlotSearch {
-                image: search
-                    .image
-                    .ok()
-                    .flatten()
-                    .map(|image| Arc::new(DiskImage::new(image))),
-                outcome: search.outcome,
-            }
+            SlotSearch::of(self.loader.search_disk_image(&slot.info, &self.plan))
         })
+    }
+
+    /// [`disk_image`](Self::disk_image), the search (when no read has made
+    /// it yet) asking `checkpoint` per chunk of each file read and around
+    /// each load (task K3h-f). `Err(Cancelled)` once it says so: the slot
+    /// keeps no answer, so a later question searches again.
+    pub(crate) fn disk_image_under(
+        &self,
+        base: u64,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<Option<&PeImage>, cancel::Cancelled> {
+        let Some(slot) = self.slot_at(base) else {
+            return Ok(None);
+        };
+        if slot.searched.get().is_none() {
+            #[cfg(test)]
+            self.searches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let search = self
+                .loader
+                .search_disk_image_under(&slot.info, &self.plan, checkpoint)?;
+            // Another thread's search may have answered first: its answer
+            // is the one kept, and this one is freed off the thread.
+            if let Err(lost) = slot.searched.set(SlotSearch::of(search)) {
+                checkpoint.release(lost);
+            }
+        }
+        Ok(self.image_of(slot).map(|disk| &disk.image))
+    }
+
+    /// The ranges, `[start, end)` as addresses and sorted, where the disk
+    /// image of the module at `base` stands in for what the dump did not
+    /// capture (its headers and the sections the process cannot write, less
+    /// the IAT), when a search already found one; `None` otherwise. Never
+    /// searches (task K3h-g: the dump door compares the captured bytes with
+    /// the file there).
+    pub(crate) fn served_ranges(&self, base: u64) -> Option<Vec<(u64, u64)>> {
+        let slot = self.slot_at(base)?;
+        let disk = slot.searched.get()?.image.as_deref()?;
+        Some(disk.served.iter().map(|&(s, e, _)| (s, e)).collect())
     }
 
     fn image_of<'s>(&'s self, slot: &'s DiskSlot) -> Option<&'s DiskImage> {
@@ -2858,6 +3011,75 @@ mod tests {
         );
         assert_eq!(read_at_most(&path, 17).expect("at the ceiling").len(), 17);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Task K3h-d (mutation sweep): the size ceiling is inclusive, and a
+    /// file past it is refused by its metadata, as `TooLarge` naming its
+    /// length, before a byte is read (the read's own `ChangedWhileRead` is
+    /// for a file that grew between the two).
+    #[test]
+    fn a_file_at_the_size_ceiling_is_read_and_one_past_it_is_too_large() {
+        let dir = std::env::temp_dir().join(format!("rdex-capped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let at = dir.join("at.dll");
+        let past = dir.join("past.dll");
+        std::fs::write(&at, [0x4Du8; 16]).expect("the file");
+        std::fs::write(&past, [0x4Du8; 17]).expect("the file");
+        let never = Checkpoint::never();
+        let read = cancel::uncancelled(read_candidate_capped(&at, 16, &never));
+        assert_eq!(read.expect("at the ceiling").map(|b| b.len()), Some(16));
+        let refused = cancel::uncancelled(read_candidate_capped(&past, 16, &never));
+        match refused {
+            Err(DiskImageRefusal::TooLarge { len, limit, .. }) => {
+                assert_eq!((len, limit), (17, 16))
+            }
+            other => panic!("17 bytes against a ceiling of 16: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader that answers each call from a script: an error, or bytes.
+    struct Scripted(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl std::io::Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Err(error)) => Err(error),
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                }
+            }
+        }
+    }
+
+    /// Task K3h-d (mutation sweep): an interrupted read is asked again and
+    /// the file is read whole; any other error refuses it as unreadable,
+    /// naming the error, and is never retried into an answer.
+    #[test]
+    fn an_interrupted_read_is_retried_and_another_error_refuses_the_file() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("scripted.dll");
+        let never = Checkpoint::never();
+        let script = |first: Error| {
+            Scripted(
+                vec![Err(first), Ok(b"MZ".to_vec()), Ok(b"..".to_vec())]
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        let interrupted = Error::new(ErrorKind::Interrupted, "a signal");
+        let read = cancel::uncancelled(read_capped(script(interrupted), path, 16, 0, &never));
+        assert_eq!(read.expect("retried").as_slice(), b"MZ..");
+        let broken = Error::other("the disk went away");
+        let refused = cancel::uncancelled(read_capped(script(broken), path, 16, 0, &never));
+        match refused {
+            Err(DiskImageRefusal::Unreadable { error, .. }) => {
+                assert!(error.contains("the disk went away"), "{error}")
+            }
+            other => panic!("another error is a refusal: {other:?}"),
+        }
     }
 
     /// What listed modules `(base, claimed, proven)` cover, as the door builds it:

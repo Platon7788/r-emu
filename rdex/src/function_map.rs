@@ -3599,6 +3599,19 @@ pub(crate) mod test_image {
         directories: &[(usize, u32, u32)],
         entry: u32,
     ) -> PeImage {
+        PeImage::load(&build_file(wide, sections, directories, entry))
+            .expect("the test image loads")
+    }
+
+    /// [`build`]'s file bytes, for a test that edits the headers first.
+    /// The section table starts at [`SECTION_TABLE`] (PE32+) and the
+    /// optional header at [`OPTIONAL_HEADER`].
+    pub(crate) fn build_file(
+        wide: bool,
+        sections: &[Section<'_>],
+        directories: &[(usize, u32, u32)],
+        entry: u32,
+    ) -> Vec<u8> {
         let optional_size: usize = if wide { 0xF0 } else { 0xE0 };
         let coff = 0x44usize;
         let optional = coff + 20;
@@ -3654,8 +3667,13 @@ pub(crate) mod test_image {
             file[raw..raw + data.len()].copy_from_slice(data);
             raw += size as usize;
         }
-        PeImage::load(&file).expect("the test image loads")
+        file
     }
+
+    /// Where [`build_file`] puts the optional header.
+    pub(crate) const OPTIONAL_HEADER: usize = 0x58;
+    /// Where [`build_file`] puts a PE32+ image's section table.
+    pub(crate) const SECTION_TABLE: usize = OPTIONAL_HEADER + 0xF0;
 
     /// `.pdata` bytes for `(begin, end, unwind_info)` entries.
     pub(crate) fn pdata(entries: &[(u32, u32, u32)]) -> Vec<u8> {

@@ -105,6 +105,8 @@ pub mod evidence;
 pub mod virtual_calls;
 // Task K2: live C++ objects in a dump. The census, not an engine registry.
 pub mod objects;
+// Task K3b: the data map of a module, claims arbitrated into items.
+pub mod data_map;
 // Wave 6 task 8: dumps — call stacks, hidden modules, module images from disk,
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;
@@ -125,6 +127,11 @@ pub mod parsed_image;
 // VectRE request R8: cancellation of the long readers, one probe type and
 // one refusal.
 pub mod cancel;
+
+// The data map's independent work meter (task K3h): a test seam for the
+// `data_map` fuzz oracle, not a supported item.
+#[doc(hidden)]
+pub mod work_meter;
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,

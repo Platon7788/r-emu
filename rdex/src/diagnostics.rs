@@ -207,11 +207,30 @@
 //! | `PE0236` | `debug-directory-headers-unreadable` | Refused | [`PeDebugError::Headers`](crate::pe_debug::PeDebugError) — the headers of a module in memory are not a PE's, or its debug directory slot cannot be read (task FACTS20, VectRE R30) |
 //! | `PE0237` | `debug-directory-not-whole-entries` | Refused | [`PeDebugError::NotWholeEntries`](crate::pe_debug::PeDebugError) — the debug directory's size is not a multiple of the 28-byte `IMAGE_DEBUG_DIRECTORY` (task FACTS20) |
 //! | `PE0238` | `debug-directory-too-many-entries` | Refused | [`PeDebugError::TooManyEntries`](crate::pe_debug::PeDebugError) — the debug directory declares more than [`MAX_DEBUG_ENTRIES`](crate::limits::MAX_DEBUG_ENTRIES) entries (task FACTS20) |
-//! | `PE0239` | `debug-range-overflows-rva` | Refused | [`PeDebugError::OverflowsRva`](crate::pe_debug::PeDebugError) — the debug directory's or a payload's `rva + size` overflows a 32-bit RVA (task FACTS20) |
-//! | `PE0240` | `debug-range-past-image` | Refused | [`PeDebugError::OutsideImage`](crate::pe_debug::PeDebugError) — the debug directory or a payload ends past `SizeOfImage` (task FACTS20) |
-//! | `PE0241` | `debug-payload-above-ceiling` | Refused | [`PeDebugError::PayloadAboveCeiling`](crate::pe_debug::PeDebugError) — a payload is larger than [`MAX_DEBUG_PAYLOAD_SIZE`](crate::limits::MAX_DEBUG_PAYLOAD_SIZE), refused before it is allocated (task FACTS20) |
-//! | `PE0242` | `debug-rva-above-base` | Refused | [`PeDebugError::RvaAboveBase`](crate::pe_debug::PeDebugError) — an entry or a payload of a module in memory lies above the top of the address space (`base + rva` overflows) (task FACTS20) |
-//! | `PE0243` | `debug-directory-unreadable` | Refused | [`PeDebugError::Unreadable`](crate::pe_debug::PeDebugError) — an entry or a payload the memory does not hold: pages a dump did not capture (task FACTS20) |
+//! | `PE0239` | `debug-range-overflows-rva` | Refused | [`PeDebugError::OverflowsRva`](crate::pe_debug::PeDebugError) — an `rva + size` overflows a 32-bit RVA. The directory's own range refuses the whole directory; one entry's payload range (`AddressOfRawData` + `SizeOfData`) is refused for that entry alone, which is still reported, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0240` | `debug-range-past-image` | Refused | [`PeDebugError::OutsideImage`](crate::pe_debug::PeDebugError) — a range ends past `SizeOfImage`. The directory's own range refuses the whole directory; one entry's payload range is refused for that entry alone, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0241` | `debug-payload-above-ceiling` | Refused | [`PeDebugError::PayloadAboveCeiling`](crate::pe_debug::PeDebugError) — a payload is larger than [`MAX_DEBUG_PAYLOAD_SIZE`](crate::limits::MAX_DEBUG_PAYLOAD_SIZE) and is refused before it is allocated. It is always one payload's refusal: that entry's payload is [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code, and every other entry is still read (task FACTS20; per entry since task R30.2) |
+//! | `PE0242` | `debug-rva-above-base` | Refused | [`PeDebugError::RvaAboveBase`](crate::pe_debug::PeDebugError) — a range of a module in memory lies above the top of the address space (`base + rva` overflows). An entry's own 28 bytes there refuse the whole directory; one entry's payload there is refused for that entry alone, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0243` | `debug-directory-unreadable` | Refused | [`PeDebugError::Unreadable`](crate::pe_debug::PeDebugError) — bytes the memory does not hold (pages a dump did not capture). An entry's own 28 bytes unread refuse the whole directory; one entry's payload unread is refused for that entry alone, its payload [`DebugPayload::NotRead`](crate::pe_debug::DebugPayload) carrying this code (task FACTS20; per entry since task R30.2) |
+//! | `PE0244` | `data-map-source-refused` | Degraded | an input reader of the data map refused (type recovery, the pointer-table scan, the imports, the debug directory, the TLS directory, the load config): the map is built from the rest, the message quotes the refusal, and the map's status is partial (task K3b) |
+//! | `PE0245` | `pogo-absent` | Note | the image carries no POGO debug record, so no group bounds come from the linker (task K3b) |
+//! | `PE0246` | `pogo-range-invalid` | Degraded | a POGO group lies outside every section, crosses a section's end, or overlaps another group: the group is ignored (task K3b) |
+//! | `PE0247` | `crt-table-not-found` | Note | a CRT table kind (`__xi`, `__xc`, `__xp`, `__xt`, `__xd`, `__xl`) was searched for and not found: the message names every method tried (the POGO groups, the `_initterm`/`_initterm_e` import calls, the bracket bytes, the TLS directory) and why each failed; "not found" is never "absent" (task K3c) |
+//! | `PE0248` | `crt-table-bounds-disagree` | Degraded | the POGO groups, the consumer call's constant arguments and the bracket bytes (null sentinels at both ends) disagree on a CRT table's bounds: every source's bounds are listed, and a table whose bounds two sources give differently is refused, never picked (task K3c) |
+//! | `PE0249` | `crt-entry-not-function` | Degraded | a non-null slot of a found CRT table is not a function entry by evidence (the function map, a run of function entries the pointer-table scan found, or, for a table two sources agree on, a target in an executable section, which the CRT calls): the entry is kept, unconstructed (task K3c) |
+//! | `PE0250` | `crt-wrapper-uncertified` | Degraded / Note | a candidate CRT function — a local function called with a table's two constant bounds (`_initterm`, `_initterm_e`), a TLS callback (`__dyn_tls_init`), a function an initializer hands a function to (`atexit`) — was run in the emulation sandbox and is not certified: the message says what it did instead (the sentinels it called, the import it reached, the memory it touched outside the sandbox), or which budget it reached and the count, and a budget reached leaves the map partial; as a `Note`, an `atexit` candidate that is simply not one (task K3d) |
+//! | `PE0251` | `initializer-class-open` | Degraded | a dynamic initializer constructs a global whose class the data map does not claim: no final vptr store was found, because a call with `this` in the global goes to a constructor that hands `this` on after its last store (a chain deeper than one hop), reaches no summary (an indirect call, a flow cut short or open), the vtable stored names no class or no subobject offset, the stores place objects at more than one start that are no array, the vector constructor iterator is not certified, or an address does not fit; the message names the initializer, the global and the reason (task K3e) |
+//! | `PE0252` | `initializer-class-contested` | Degraded | the static sources of a global's class disagree: two final vptr stores at one start name different classes, the `atexit` destructor stores a vtable of a class that is neither the constructed class nor a base of it, the relocated vptr word names an unrelated class, or two initializers construct one global as different classes; no class is claimed and both are listed (task K3e; task K3g adds the dump's census class) |
+//! | `PE0253` | `atexit-target-not-function` | Degraded | an initializer hands a CRT `atexit`-family function (an import, or the local wrapper an emulation certificate identified) an argument that is not a function entry by the function map's evidence: no registration is recorded (task K3e) |
+//! | `PE0254` | `onexit-table-undecodable` | Degraded | a DLL's module-local onexit table, located as the constant first argument its code hands the CRT's `_register_onexit_function` import, is not decoded from a dump: a word of it or of its array is not captured, the CRT key (the `__security_cookie` of the module the import resolves into, read from the dump) cannot be read, its three bounds do not decode in order inside the address space, the array overlaps the table itself, or a decoded entry is not a function entry of the module (not a start the function map gives, no function a static `atexit` registration names, not in an executable section); no registration of that table is reported, never a guessed one (task K3g) |
+//! | `PE0255` | `onexit-table-foreign` | Note | an EXE registers its `atexit` functions through the CRT DLL (`_crt_atexit`, or `_register_onexit_function` on a table its own CRT start-up leaves at the `-1` sentinel): the table lives in the CRT DLL's memory and is not read (task K3g; reading it is task K9) |
+//! | `PE0256` | `tls-callbacks-disagree` | Degraded | the TLS directory's callback array and the `.CRT$XLA`/`.CRT$XLZ` groups or their null brackets disagree: the `__xl` table is not found, and the directory's own array stays the TLS callbacks (task K3c) |
+//! | `PE0257` | `data-claims-contested` | Degraded | two incompatible claims at the same proof tier overlap: the data map keeps both as contested on one item of unknown kind covering them, and picks neither (task K3b) |
+//! | `PE0258` | `string-unterminated` | Degraded | a run of valid characters at an address the code or a relocation references does not end within [`MAX_DATA_STRING_BYTES`](crate::limits::MAX_DATA_STRING_BYTES) or before its section's bytes end: it is not a string of the data map, and the message names where it was read and how far (task K3f) |
+//! | `PE0259` | `data-map-ceiling` | Degraded | a data-map ceiling ([`MAX_DATA_CLAIMS_PER_IMAGE`](crate::limits::MAX_DATA_CLAIMS_PER_IMAGE), [`MAX_DATA_ITEMS_PER_IMAGE`](crate::limits::MAX_DATA_ITEMS_PER_IMAGE), the nesting depth, the contested claims per item and per image, the proofs per item, the findings, or the arbiter's step budget [`MAX_DATA_ARBITER_STEPS`](crate::limits::MAX_DATA_ARBITER_STEPS)) was reached: the message names the limit and the count reached, what lies past it is not in the map, and the map's status is partial (task K3b) |
+//! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
+//! | `PE0261` | `data-not-captured` | Degraded | a dump does not capture bytes of a module's data section that no file can stand in for (a writable section, or a module whose file is not on this machine): the items over them carry `ValueOrigin::NotCaptured` and no current value; the message names the section and the bytes missing (task K3g) |
+//! | `PE0262` | `dump-image-differs-from-file` | Degraded / Note | the dump door's module, as the process had it, disagrees with its file on disk, whose identity (`TimeDateStamp`, `SizeOfImage`, `RSDS`) the disk-image search accepted: as `Degraded`, the captured section table differs from the file's, or the captured headers are not a PE's and the file's headers lay the captured pages out, and the file is set aside and fills no page; as a `Note`, captured bytes of the headers or of a section the file stands in for differ from the file's, counted per section. The captured bytes win either way (task K3h-g) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1002,6 +1021,68 @@ pub const DEBUG_PAYLOAD_ABOVE_CEILING: &str = "PE0241";
 pub const DEBUG_RVA_ABOVE_BASE: &str = "PE0242";
 /// `PE0243`. An entry or a payload the memory does not hold.
 pub const DEBUG_DIRECTORY_UNREADABLE: &str = "PE0243";
+
+// Task K3b (plan `2026-10-09-k3-data-map.md`): the data map. K3 holds
+// `PE0244`..`PE0262` (`PE0262` by task K3h-g), with `PE0263`..`PE0269`
+// reserved for its fix rounds;
+// each task issues the codes its row names, so the gaps below are K3c..K3g's.
+
+/// `PE0244`. An input reader of the data map refused; the map is built from
+/// the rest.
+pub const DATA_MAP_SOURCE_REFUSED: &str = "PE0244";
+/// `PE0245`. A note: the image carries no POGO record.
+pub const POGO_ABSENT: &str = "PE0245";
+/// `PE0246`. A POGO range outside its section or overlapping another: ignored.
+pub const POGO_RANGE_INVALID: &str = "PE0246";
+/// `PE0247`. A CRT table searched for and not found: every method tried,
+/// and why each failed.
+pub const CRT_TABLE_NOT_FOUND: &str = "PE0247";
+/// `PE0248`. The POGO groups, the consumer call's arguments and the bracket
+/// bytes disagree on a CRT table's bounds: each source's bounds are listed.
+pub const CRT_TABLE_BOUNDS_DISAGREE: &str = "PE0248";
+/// `PE0249`. A non-null CRT table slot that is not a function entry by
+/// evidence: the entry is kept, unconstructed.
+pub const CRT_ENTRY_NOT_FUNCTION: &str = "PE0249";
+/// `PE0250`. A candidate CRT function's emulation certificate failed: it
+/// did not do what the CRT function does, it touched memory outside the
+/// sandbox, or it ran out of budget.
+pub const CRT_WRAPPER_UNCERTIFIED: &str = "PE0250";
+/// `PE0251`. A dynamic initializer's global is constructed and its class is
+/// not claimed: no final vptr store was found (task K3e).
+pub const INITIALIZER_CLASS_OPEN: &str = "PE0251";
+/// `PE0252`. The static sources of a global's class disagree: no class is
+/// claimed (task K3e).
+pub const INITIALIZER_CLASS_CONTESTED: &str = "PE0252";
+/// `PE0253`. An `atexit` registration's argument is not a function entry
+/// (task K3e).
+pub const ATEXIT_TARGET_NOT_FUNCTION: &str = "PE0253";
+/// `PE0254`. A DLL's module-local onexit table is not decoded from a dump:
+/// a word is not captured, the CRT key cannot be read, or a decoded entry is
+/// not a function entry (task K3g).
+pub const ONEXIT_TABLE_UNDECODABLE: &str = "PE0254";
+/// `PE0255`. A note: an EXE's `atexit` table lives in the CRT DLL and is not
+/// read (task K3g; task K9 reads it).
+pub const ONEXIT_TABLE_FOREIGN: &str = "PE0255";
+/// `PE0256`. The TLS directory's callback array and the `__xl` groups or
+/// their brackets disagree.
+pub const TLS_CALLBACKS_DISAGREE: &str = "PE0256";
+/// `PE0257`. Two incompatible claims at the same tier overlap: the item is
+/// contested.
+pub const DATA_CLAIMS_CONTESTED: &str = "PE0257";
+/// `PE0258`. A referenced run of characters with no terminator within the
+/// cap or its section: not a string of the map.
+pub const STRING_UNTERMINATED: &str = "PE0258";
+/// `PE0259`. A data-map ceiling was reached: the map is partial.
+pub const DATA_MAP_CEILING: &str = "PE0259";
+/// `PE0260`. A note: no relocation proves a pointer on this image.
+pub const RELOCATIONS_STRIPPED: &str = "PE0260";
+/// `PE0261`. A dump does not capture bytes of a data section no file can
+/// stand in for: their items carry `ValueOrigin::NotCaptured` (task K3g).
+pub const DATA_NOT_CAPTURED: &str = "PE0261";
+/// `PE0262`. The dump door's captured module disagrees with its file on
+/// disk: the captured bytes win, and the file is set aside when the section
+/// tables differ (task K3h-g).
+pub const DUMP_IMAGE_DIFFERS_FROM_FILE: &str = "PE0262";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -1894,6 +1975,101 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "debug-directory-unreadable",
         severities: &[Severity::Refused],
     },
+    CodeEntry {
+        code: DATA_MAP_SOURCE_REFUSED,
+        name: "data-map-source-refused",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: POGO_ABSENT,
+        name: "pogo-absent",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: POGO_RANGE_INVALID,
+        name: "pogo-range-invalid",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CRT_TABLE_NOT_FOUND,
+        name: "crt-table-not-found",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CRT_TABLE_BOUNDS_DISAGREE,
+        name: "crt-table-bounds-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CRT_ENTRY_NOT_FUNCTION,
+        name: "crt-entry-not-function",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CRT_WRAPPER_UNCERTIFIED,
+        name: "crt-wrapper-uncertified",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
+    CodeEntry {
+        code: INITIALIZER_CLASS_OPEN,
+        name: "initializer-class-open",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: INITIALIZER_CLASS_CONTESTED,
+        name: "initializer-class-contested",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: ATEXIT_TARGET_NOT_FUNCTION,
+        name: "atexit-target-not-function",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: ONEXIT_TABLE_UNDECODABLE,
+        name: "onexit-table-undecodable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: ONEXIT_TABLE_FOREIGN,
+        name: "onexit-table-foreign",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: TLS_CALLBACKS_DISAGREE,
+        name: "tls-callbacks-disagree",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DATA_CLAIMS_CONTESTED,
+        name: "data-claims-contested",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: STRING_UNTERMINATED,
+        name: "string-unterminated",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DATA_MAP_CEILING,
+        name: "data-map-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: RELOCATIONS_STRIPPED,
+        name: "relocations-stripped",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: DATA_NOT_CAPTURED,
+        name: "data-not-captured",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DUMP_IMAGE_DIFFERS_FROM_FILE,
+        name: "dump-image-differs-from-file",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -1953,6 +2129,34 @@ mod tests {
                 "the doc table must carry `{}` exactly once as `{row}`",
                 entry.code
             );
+        }
+    }
+
+    /// Since task R30.2 a payload range's refusal is that entry's
+    /// `DebugPayload::NotRead`, while a refusal about the directory itself
+    /// still refuses the whole directory: the rows of the codes that can be
+    /// either say both, and the ceiling's row says it is one payload's.
+    #[test]
+    fn the_debug_range_rows_say_a_payload_refusal_is_per_entry() {
+        let source = include_str!("diagnostics.rs");
+        for code in ["PE0239", "PE0240", "PE0241", "PE0242", "PE0243"] {
+            let prefix = format!("//! | `{code}` |");
+            let row = source
+                .lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("no doc row for {code}"));
+            assert!(
+                row.contains("DebugPayload::NotRead") && row.contains("for that entry alone")
+                    || code == "PE0241" && row.contains("always one payload's refusal"),
+                "{code}'s row must say a payload's refusal is per entry: {row}"
+            );
+            if code != "PE0241" {
+                assert!(
+                    row.contains("refuse the whole directory")
+                        || row.contains("refuses the whole directory"),
+                    "{code}'s row must say a directory-level refusal still refuses the directory: {row}"
+                );
+            }
         }
     }
 
@@ -2018,8 +2222,28 @@ mod tests {
         assert_eq!(known_code("PE0243"), Some("PE0243"));
         assert_eq!(
             known_code("PE0244"),
+            Some("PE0244"),
+            "FACTS20 issued PE0236..PE0243, one per PeDebugError variant; K3 continues at PE0244"
+        );
+        for issued in ["PE0244", "PE0245", "PE0246", "PE0257", "PE0259", "PE0260"] {
+            assert_eq!(known_code(issued), Some(issued), "K3b issued {issued}");
+        }
+        for issued in ["PE0247", "PE0248", "PE0249", "PE0256"] {
+            assert_eq!(known_code(issued), Some(issued), "K3c issued {issued}");
+        }
+        assert_eq!(known_code("PE0258"), Some("PE0258"), "K3f issued PE0258");
+        assert_eq!(known_code("PE0250"), Some("PE0250"), "K3d issued PE0250");
+        for issued in ["PE0251", "PE0252", "PE0253"] {
+            assert_eq!(known_code(issued), Some(issued), "K3e issued {issued}");
+        }
+        for issued in ["PE0254", "PE0255", "PE0261"] {
+            assert_eq!(known_code(issued), Some(issued), "K3g issued {issued}");
+        }
+        assert_eq!(known_code("PE0262"), Some("PE0262"), "K3h-g issued PE0262");
+        assert_eq!(
+            known_code("PE0263"),
             None,
-            "FACTS20 issued PE0236..PE0243, one per PeDebugError variant, nothing past it"
+            "K3 issued PE0244..PE0262; PE0263..PE0269 are reserved for its fix rounds"
         );
         assert_eq!(
             known_code("PE0219"),

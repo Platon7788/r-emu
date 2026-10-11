@@ -6,6 +6,7 @@ pub(crate) mod census;
 pub(crate) mod check;
 pub(crate) mod compare;
 pub(crate) mod dumpfacts;
+pub(crate) mod globals;
 pub(crate) mod json;
 pub(crate) mod manifest;
 pub(crate) mod run;

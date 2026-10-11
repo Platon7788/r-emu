@@ -357,6 +357,12 @@ impl Fold {
             folded: Vec::new(),
         };
         for index in 0..table.len() {
+            // Asked per entry here too (task K3h-f: two map lookups per entry
+            // over `msedge.dll`'s table were 44 to 65 ms with no ask, the
+            // largest stretch left in the data map's file and memory doors).
+            if stride.tick() {
+                return None;
+            }
             let unit = unit[primary(index)] as usize;
             fold.owner.push(unit as u32);
             if primary(index) == index && unit != index {

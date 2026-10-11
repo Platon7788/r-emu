@@ -12,8 +12,8 @@
 //! symbols, data publics, the CRT tables, `atexit`, TLS callbacks, string
 //! literals, import slots) and the data metric: precision and recall per
 //! item kind and per proof tier, printed for every image whose truth
-//! carries the data records. rdex has no data map yet, so every data figure
-//! is 0 (RED) until task K3b.
+//! carries the data records. Since task K3b the claims are `rdex::data_map`'s
+//! (artifact sources only), each item at every level at its tier.
 //!
 //! # Modes
 //!
@@ -42,6 +42,9 @@ mod data_truth;
 #[path = "../tests/class_witness/eval.rs"]
 #[allow(dead_code)]
 mod eval;
+#[path = "../tests/class_witness/strip.rs"]
+#[allow(dead_code)]
+mod strip;
 #[path = "class_eval_parts/targets.rs"]
 mod targets;
 
@@ -152,6 +155,7 @@ fn main() -> ExitCode {
     }
     let mut report = String::new();
     let mut rows: Vec<Row> = Vec::new();
+    let mut variants: Vec<VariantRow> = Vec::new();
     let mut failed = false;
     if let Some(dir) = &witness {
         match witness_rows(dir, site_types.as_deref()) {
@@ -160,6 +164,46 @@ fn main() -> ExitCode {
                 eprintln!("witness: {e}");
                 failed = true;
             }
+        }
+        // Task K3h: the stripped witness, every variant of every globals
+        // build there is.
+        match variant_rows(dir) {
+            Ok(v) => variants = v,
+            Err(e) => {
+                eprintln!("stripped witness: {e}");
+                failed = true;
+            }
+        }
+        // Every removed source names itself, and the claims a variant makes
+        // wrong that its full build does not are held to their caps.
+        let mut totals: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for v in &variants {
+            for wrong in &v.new_wrong {
+                if std::env::var_os("CLASS_EVAL_DIFF").is_some() {
+                    eprintln!(
+                        "{}: a wrong claim the full build does not make: {} {} at {}",
+                        v.label, wrong.tier, wrong.kind, wrong.detail
+                    );
+                }
+                *totals
+                    .entry((
+                        v.variant.key().to_string(),
+                        wrong.kind.clone(),
+                        wrong.tier.clone(),
+                    ))
+                    .or_default() += 1;
+            }
+            for code in &v.missing_codes {
+                eprintln!(
+                    "class_eval: {}: the removed source's diagnostic {code} is not issued",
+                    v.label
+                );
+                failed = true;
+            }
+        }
+        for line in eval::variant_wrong_over_caps(&totals) {
+            eprintln!("class_eval: {line}");
+            failed = true;
         }
         if let Some(g) = &ghidra {
             match ghidra_rows(g, dir) {
@@ -172,7 +216,7 @@ fn main() -> ExitCode {
         }
         if let Some(path) = &replay {
             let mut text = String::from(
-                "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n",
+                "# The class-recovery replay (task CLASS-EVAL): today's rdex on the committed witness binaries, scored against their committed truth. Written by `cargo xtask class-eval --witness rdex/tests/class_witness --write-replay <this file>`; held by tests/class_witness_replay.rs.\n# Task K3h: a binary with a data truth (the pinned globals build) has its data metrics held by floors, one `<label>\\tfloor\\t<metric>\\t<tier>` line per row a floor binds: `precision=100` (no wrong claim: every item kind at both levels on the proven and inferred tiers, whatever was measured), `precision>=m/c` and `recall>=f/t` (at least the measured value), `claims<=n` (an unjudged or out-of-reach row at most its measured claims; such a row with no line is held to 0). Every other line is held exactly.\n",
             );
             for row in rows.iter().filter(|r| r.corpus == "witness" && r.pinned) {
                 // The replay pins the query in its upper-bound mode only (task
@@ -185,7 +229,18 @@ fn main() -> ExitCode {
                     })
                     .map(|(k, v)| (k.clone(), *v))
                     .collect();
-                text.push_str(&eval::render(&row.label, &pinned));
+                if row.has_data {
+                    // Task K3h: a data truth's metrics are held by floors.
+                    text.push_str(&eval::render(&row.label, &eval::exact_scores(&pinned)));
+                    text.push_str(&eval::floor_lines(&row.label, &pinned));
+                } else {
+                    text.push_str(&eval::render(&row.label, &pinned));
+                }
+                // Task K3h: the stripped variants of a pinned build, which
+                // the replay derives from it at test time: floors only.
+                for v in variants.iter().filter(|v| v.config == row.label) {
+                    text.push_str(&eval::floor_lines(&v.label, &v.scores));
+                }
             }
             if let Err(e) = std::fs::write(path, text) {
                 eprintln!("{}: {e}", path.display());
@@ -207,6 +262,15 @@ fn main() -> ExitCode {
     if !rows.is_empty() {
         report.push_str(&tables(&rows));
     }
+    if !variants.is_empty() {
+        report.push_str(&variant_tables(&rows, &variants));
+    }
+    // Task K3e-R1: the claims no truth record covers are held to their caps.
+    let over = eval::unjudged_over_caps(&unjudged_totals(&rows));
+    for line in &over {
+        eprintln!("class_eval: {line}");
+    }
+    failed |= !over.is_empty();
     let only: Vec<String> = only
         .map(|o| o.to_string_lossy().split(',').map(str::to_string).collect())
         .unwrap_or_default();
@@ -266,6 +330,9 @@ struct Row {
     has_data: bool,
     /// The data map's claims per tier (task K3a).
     data_tiers: BTreeMap<String, usize>,
+    /// The first unjudged claims per (kind or kind-child, tier, reason)
+    /// (task K3e-R1; task K3h the reason): the report's examples.
+    unjudged: BTreeMap<(String, String, eval::Unjudged), Vec<u32>>,
     rtti_vt: (usize, usize),
     rtti_classes: (usize, usize),
     guard: String,
@@ -319,12 +386,26 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
     let start = Instant::now();
     let answers = answers(image);
     if std::env::var_os("CLASS_EVAL_DIFF").is_some() {
-        for line in eval::differences(truth, &answers, 12) {
+        for line in eval::differences(truth, &answers, 12)
+            .into_iter()
+            .chain(eval::data_differences(truth, &answers.data))
+        {
             eprintln!("{}: {line}", labels.label);
         }
     }
     let seconds = start.elapsed().as_secs_f64();
     let (rtti_vt, rtti_classes) = eval::rtti_coverage(truth);
+    let mut unjudged = BTreeMap::new();
+    if truth.data.present {
+        let mut judged = eval::judge_items(truth, &answers.data);
+        judged.extend(eval::judge_widths(truth, &answers.data));
+        for ((kind, tier), row) in judged {
+            for (why, starts) in row.unjudged {
+                let first: Vec<u32> = starts.into_iter().take(eval::UNJUDGED_EXAMPLES).collect();
+                unjudged.insert((kind.clone(), tier.clone(), why), first);
+            }
+        }
+    }
     Row {
         label: labels.label.to_string(),
         corpus: labels.corpus.to_string(),
@@ -337,6 +418,7 @@ fn measure(labels: &Labels<'_>, image: &PeImage, truth: &Truth, types: Option<&S
         scores: score(truth, &answers, types),
         has_data: truth.data.present,
         data_tiers: eval::data_tier_distribution(&answers.data),
+        unjudged,
         rtti_vt,
         rtti_classes,
         guard: guard_of(image),
@@ -437,6 +519,227 @@ fn witness_rows(dir: &Path, vectre: Option<&Path>) -> Result<Vec<Row>, String> {
         return Err(format!("{}: no binary line", dir.display()));
     }
     Ok(rows)
+}
+
+// ── Task K3h: the stripped witness ─────────────────────────────────────────
+
+/// One stripped variant of one `globals` build, measured against the
+/// build's own truth.
+struct VariantRow {
+    /// `<config>~<variant>`.
+    label: String,
+    /// The build it was derived from.
+    config: String,
+    variant: strip::Variant,
+    /// The data metric only.
+    scores: Scores,
+    /// The codes of the map's diagnostics.
+    codes: BTreeSet<String>,
+    /// The removed sources' codes the map did not issue.
+    missing_codes: Vec<&'static str>,
+    /// What the transformation took out: debug entries, relocation bytes,
+    /// descriptors renamed.
+    removed: (usize, usize, usize),
+    /// The claims wrong on the variant and not on the full build, at the
+    /// proven and inferred tiers.
+    new_wrong: Vec<eval::NewWrong>,
+}
+
+/// Every variant ([`strip::VARIANTS`]) of every `globals` build of the
+/// witness whose binary is here (the pinned one always; the rest where
+/// `cargo xtask class-witness` built them), each scored on the data metric
+/// against the build's truth.
+fn variant_rows(dir: &Path) -> Result<Vec<VariantRow>, String> {
+    let manifest = std::fs::read_to_string(dir.join("manifest.tsv"))
+        .map_err(|e| format!("{}: {e}", dir.join("manifest.tsv").display()))?;
+    let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("target")
+        .join("class-witness");
+    let mut out = Vec::new();
+    for line in manifest.lines().filter(|l| l.starts_with("binary\t")) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let config = fields
+            .get(1)
+            .ok_or("manifest: a binary line without a name")?;
+        if !line.contains("\tprogram=globals\t") {
+            continue;
+        }
+        let pinned = line.contains("\tpinned=1\t");
+        let bin = if pinned {
+            dir.join("bin").join(format!("{config}.bin"))
+        } else {
+            built.join(config).join("globals.exe")
+        };
+        let Ok(bytes) = std::fs::read(&bin) else {
+            if pinned {
+                return Err(format!("{}: not readable", bin.display()));
+            }
+            continue;
+        };
+        let original = PeImage::load(&bytes).map_err(|e| format!("{}: {e}", bin.display()))?;
+        let truth_path = dir.join("truth").join(format!("{config}.tsv"));
+        let truth = std::fs::read_to_string(&truth_path)
+            .map_err(|e| format!("{}: {e}", truth_path.display()))
+            .and_then(|t| Truth::parse(&t))?;
+        let full = answers(&original);
+        for variant in strip::VARIANTS {
+            let label = strip::variant_label(config, variant);
+            let stripped = strip::strip(&bytes, variant).map_err(|e| format!("{label}: {e}"))?;
+            let image = PeImage::load(&stripped.bytes).map_err(|e| format!("{label}: {e}"))?;
+            let answers = eval::variant_answers(&original, &image, &stripped.renamed);
+            if std::env::var_os("CLASS_EVAL_DIFF").is_some() {
+                for line in eval::data_differences(&truth, &answers.data) {
+                    eprintln!("{label}: {line}");
+                }
+            }
+            let missing_codes =
+                eval::expected_codes(variant.removes_debug(), variant.removes_relocations())
+                    .into_iter()
+                    .filter(|code| !answers.data.codes.contains(*code))
+                    .collect();
+            out.push(VariantRow {
+                label,
+                config: (*config).to_string(),
+                variant,
+                scores: eval::score_data(&truth, &answers.data),
+                new_wrong: eval::new_wrong_claims(&truth, &full.data, &answers.data),
+                codes: answers.data.codes,
+                missing_codes,
+                removed: (
+                    stripped.debug_entries,
+                    stripped.relocation_bytes,
+                    stripped.descriptors,
+                ),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The stripped witness's report (task K3h): per tier, each data metric
+/// summed over the `globals` builds with variants, on the full builds and
+/// on each variant side by side; the diagnostics each variant issued; the
+/// claims a variant makes wrong that the full build does not.
+fn variant_tables(rows: &[Row], variants: &[VariantRow]) -> String {
+    let mut out = String::new();
+    let configs: BTreeSet<&str> = variants.iter().map(|v| v.config.as_str()).collect();
+    let full: Vec<&Row> = rows
+        .iter()
+        .filter(|r| configs.contains(r.label.as_str()))
+        .collect();
+    let _ = writeln!(
+        out,
+        "\n## The stripped witness (task K3h)\n\nThe same {} `globals` builds with one source taken out each (`tests/class_witness/strip.rs`): `nodebug` the debug directory (no POGO, no CodeView), `norelocs` the base relocations (`IMAGE_FILE_RELOCS_STRIPPED`), `nonames` the RTTI type names (each descriptor's name a neutral one of the same length; a class is judged by the descriptor it names), `stripped` all three. The truth is each build's own; what the eval measures from the binary (the referenced literals, the access widths) is the full build's. Each cell: matched/claims/truth, P and R in percent, summed over the builds.",
+        configs.len()
+    );
+    let columns: Vec<String> = std::iter::once("full".to_string())
+        .chain(strip::VARIANTS.iter().map(|v| v.key().to_string()))
+        .collect();
+    let mut metrics: Vec<String> = Vec::new();
+    for kind in eval::DATA_KINDS {
+        metrics.push(format!("data-{kind}"));
+        metrics.push(format!("data-{kind}-child"));
+        metrics.push(format!("data-{kind}-recall"));
+    }
+    metrics.extend(eval::DATA_FIGURES.iter().map(|f| (*f).to_string()));
+    for tier in eval::DATA_TIERS {
+        let _ = writeln!(
+            out,
+            "\n### stripped witness, {tier}\n\n| metric | {} |\n|---|{}",
+            columns.join(" | "),
+            "---|".repeat(columns.len())
+        );
+        for metric in &metrics {
+            let mut cells = Vec::new();
+            let mut total = Count::default();
+            for r in &full {
+                total.add(count(&r.scores, metric, tier));
+            }
+            cells.push(total);
+            for variant in strip::VARIANTS {
+                let mut total = Count::default();
+                for v in variants.iter().filter(|v| v.variant == variant) {
+                    total.add(count(&v.scores, metric, tier));
+                }
+                cells.push(total);
+            }
+            if cells.iter().all(|c| c.truth == 0 && c.claims == 0) {
+                continue;
+            }
+            let shown: Vec<String> = cells.into_iter().map(|c| cell(metric, c)).collect();
+            let _ = writeln!(out, "| {metric} | {} |", shown.join(" | "));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n### stripped witness, diagnostics\n\n| variant | removed (debug entries, relocation bytes, descriptors renamed) | expected | builds issuing every expected code | codes issued on every build |\n|---|---|---|---|---|"
+    );
+    for variant in strip::VARIANTS {
+        let members: Vec<&VariantRow> = variants.iter().filter(|v| v.variant == variant).collect();
+        let expected = eval::expected_codes(variant.removes_debug(), variant.removes_relocations());
+        let whole = members
+            .iter()
+            .filter(|v| v.missing_codes.is_empty())
+            .count();
+        let common: BTreeSet<&String> = members
+            .iter()
+            .map(|v| v.codes.iter().collect::<BTreeSet<_>>())
+            .reduce(|a, b| a.intersection(&b).copied().collect())
+            .unwrap_or_default();
+        let common: Vec<&str> = common.into_iter().map(String::as_str).collect();
+        let removed = members.iter().fold((0, 0, 0), |a, v| {
+            (a.0 + v.removed.0, a.1 + v.removed.1, a.2 + v.removed.2)
+        });
+        let _ = writeln!(
+            out,
+            "| {} | {}, {}, {} | {} | {whole}/{} | {} |",
+            variant.key(),
+            removed.0,
+            removed.1,
+            removed.2,
+            if expected.is_empty() {
+                "(none: the descriptors stay)".to_string()
+            } else {
+                expected.join(" ")
+            },
+            members.len(),
+            common.join(" ")
+        );
+    }
+    // The wrong claims a variant makes that its full build does not, by
+    // (variant, row, tier), with the cap and the first examples.
+    let mut by_row: BTreeMap<(&str, &str, &str), Vec<String>> = BTreeMap::new();
+    for v in variants {
+        for w in &v.new_wrong {
+            by_row
+                .entry((v.variant.key(), w.kind.as_str(), w.tier.as_str()))
+                .or_default()
+                .push(format!("{} {}", v.config, w.detail));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n### stripped witness, wrong claims the full build does not make (proven and inferred)\n\nEach is a defect, held to `VARIANT_WRONG_CAPS` (whose comments name each row's cause) until it is fixed.\n\n| variant | row | tier | claims (cap) | examples |\n|---|---|---|---|---|"
+    );
+    if by_row.is_empty() {
+        let _ = writeln!(out, "| - | - | - | 0 | none |");
+    }
+    for ((variant, kind, tier), examples) in &by_row {
+        let _ = writeln!(
+            out,
+            "| {variant} | {kind} | {tier} | {} ({}) | {} |",
+            examples.len(),
+            eval::variant_wrong_cap(variant, kind, tier),
+            examples
+                .iter()
+                .take(eval::UNJUDGED_EXAMPLES)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    out
 }
 
 /// A real corpus: `label \t image \t pdb` per line.
@@ -582,8 +885,15 @@ fn cell(metric: &str, c: Count) -> String {
             )
         };
     }
+    // Task K3e-R1: a data claim the truth covers without contradiction is
+    // right without being one of the truth's items; recall counts those
+    // found.
+    let found = match c.recalled {
+        Some(found) if found != c.matched => format!(" (found {found})"),
+        _ => String::new(),
+    };
     format!(
-        "{}/{}/{} P {} R {}",
+        "{}/{}/{} P {} R {}{found}",
         c.matched,
         c.claims,
         c.truth,
@@ -754,6 +1064,7 @@ fn ghidra_rows(dir: &Path, witness: &Path) -> Result<Vec<Row>, String> {
             // it out rather than score it as finding none.
             has_data: false,
             data_tiers: BTreeMap::new(),
+            unjudged: BTreeMap::new(),
             rtti_vt,
             rtti_classes,
             guard: "-".to_string(),
@@ -824,7 +1135,7 @@ fn tables(rows: &[Row]) -> String {
 
 /// The data metric (task K3a): one table per item kind and per figure, a
 /// column per tier, over the images whose truth carries the data records.
-/// With no data map in rdex yet, every claim count is 0 and every recall is
+/// A kind no source gives has every claim count 0 and every recall
 /// 0.00: the tables print that, they do not drop it.
 fn data_tables(rows: &[Row]) -> String {
     let with_data: Vec<&Row> = rows.iter().filter(|r| r.has_data).collect();
@@ -834,7 +1145,7 @@ fn data_tables(rows: &[Row]) -> String {
     }
     let _ = writeln!(
         out,
-        "\n## The data map (task K3a)\n\nrdex builds no data map yet (task K3b), so every claim count below is 0 and every recall 0.00: the RED state K3 starts from, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size, `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function."
+        "\n## The data map (tasks K3a, K3b, K3f)\n\nThe claims are rdex::data_map's (task K3b: artifact sources; task K3f: the code's access widths, the referenced strings, the relocated pointers), every item at every level at its tier; a kind no source gives yet has 0 claims, printed rather than left out. Each cell: matched/claims/truth, then P and R in percent, at one proof tier. A kind is the K3 facade's item kind as the PDB truth gives it; `data-class-*` judge the class of each class-typed global (at-least: the truth's class derives from the claim), `data-width` the base type's size against the width the code accesses an item at (task K3f: a summary of the accesses, which a vector or x87 load makes wider than the type and a byte test narrower), `data-string` the referenced `??_C@` literals (the unreferenced ones are counted apart, below), `crt-bounds` and `tls-bounds` the tables' brackets, `atexit-entries` each registered function.\n\nTask K3e scores the map by level. `data-<kind>` is the top-level items, judged by their start against the truth's items of the kind. `data-<kind>-child` is the items nested inside another (a relocated word or an accessed field inside a class global, a class array, a CRT table or a pointer table; an import slot inside the import address table), each right where the truth has an item of the kind at its start or where it lies inside a truth item at a place the item's type allows (a field's offset where the PDB lays the class out, a pointer at a pointer-wide one; an element's start in an array) — precision only. `data-<kind>-recall` is the truth's items of the kind found at any level by their start — recall only. `data-width` and `data-width-child` judge the width as the access width: right where the eval's own decode of the code summarises the accesses at that address to it (and the place is right as above); the truth of `data-width` is the typed globals the code accesses. `data-s1-class` is design D3's falsifier: its truth the polymorphic globals a dynamic initializer constructs, its claims the classes S1 names (a final vptr store or a constructor summary); its recall is S1's naming rate, and 100 less it the refusal rate.\n\nTask K3e-R1 judges every claim, at both levels and for the widths, by coverage. A claim where the truth has an item of its kind at its start is right. A claim at an address no truth record covers (`gdata` over its size, `pubdata` at its address, a CRT table over its brackets, a string literal over its bytes, an import slot, a vftable over its slots) is unjudged: it is counted in the unjudged table below and left out of precision. A covered claim is wrong where another kind starts there or the type of the item holding it puts no such item there (a pointer only in a field, an element or a scalar of a pointer type), and right otherwise. A cell's `(found n)` is the truth's items of the kind the claims found, which recall counts, where that differs from the right claims."
     );
     let _ = writeln!(
         out,
@@ -849,11 +1160,7 @@ fn data_tables(rows: &[Row]) -> String {
             .collect();
         let _ = writeln!(out, "| {} | {} |", r.label, cells.join(" | "));
     }
-    let metrics: Vec<String> = eval::DATA_KINDS
-        .iter()
-        .map(|k| format!("data-{k}"))
-        .chain(eval::DATA_FIGURES.iter().map(|f| (*f).to_string()))
-        .collect();
+    let metrics: Vec<String> = eval::data_metric_names();
     for metric in &metrics {
         let _ = writeln!(
             out,
@@ -877,6 +1184,151 @@ fn data_tables(rows: &[Row]) -> String {
             }
             let shown: Vec<String> = cells.into_iter().map(|c| cell(metric, c)).collect();
             let _ = writeln!(out, "| {name} | {} |", shown.join(" | "));
+        }
+    }
+    out.push_str(&string_scope_table(&with_data));
+    out.push_str(&reach_table(&with_data));
+    out.push_str(&unjudged_table(&with_data));
+    out
+}
+
+/// The unjudged claims over the witness images that carry a data truth,
+/// by (kind or kind-child, tier, reason) (task K3e-R1; task K3h the
+/// reason).
+fn unjudged_totals(rows: &[Row]) -> BTreeMap<(String, String, eval::Unjudged), usize> {
+    let mut totals = BTreeMap::new();
+    for r in rows.iter().filter(|r| r.corpus == "witness" && r.has_data) {
+        for level in eval::unjudged_rows() {
+            for why in eval::Unjudged::ALL {
+                for tier in eval::DATA_TIERS {
+                    let n = count(&r.scores, &eval::unjudged_metric(&level, why), tier).claims;
+                    if n > 0 {
+                        *totals
+                            .entry((level.clone(), (*tier).to_string(), why))
+                            .or_default() += n;
+                    }
+                }
+            }
+        }
+    }
+    totals
+}
+
+/// The claims the truth leaves unjudged (task K3e-R1; task K3h the
+/// reason): per kind, level and reason, the claims per tier over every
+/// image with a data truth, the cap that holds each (`UNJUDGED_CAPS`), and
+/// the first addresses of each.
+fn unjudged_table(rows: &[&Row]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n### unjudged (claims the truth neither confirms nor contradicts, left out of precision)\n\nA claim is wrong only where a truth record (`gdata`, `pubdata`, `crt`, `string`, `imp`, `vtable`) covers its address and contradicts it. Two reasons leave a claim unjudged, each counted apart: `no truth record covers it` (task K3e-R1: the PDB says nothing there), and `layout unknown` (task K3h: a record covers it, but the truth gives the type of the item holding it no field layout, so nothing it states confirms or contradicts what lies at that place; until K3h such a claim counted right by non-contradiction alone). Each cell: the claims, then the cap `UNJUDGED_CAPS` holds the sum over the witness's images to; growth past a cap makes this command fail. `width` is the accessed width of an unknown item.\n\n| kind | reason | {} | examples (image: RVAs) |\n|---|---|{}---|",
+        eval::DATA_TIERS.join(" | "),
+        "---|".repeat(eval::DATA_TIERS.len())
+    );
+    for level in eval::unjudged_rows() {
+        for why in eval::Unjudged::ALL {
+            let metric = eval::unjudged_metric(&level, why);
+            let cells: Vec<usize> = eval::DATA_TIERS
+                .iter()
+                .map(|tier| {
+                    rows.iter()
+                        .map(|r| count(&r.scores, &metric, tier).claims)
+                        .sum()
+                })
+                .collect();
+            if cells.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let shown: Vec<String> = eval::DATA_TIERS
+                .iter()
+                .zip(&cells)
+                .map(|(tier, n)| format!("{n} (cap {})", eval::unjudged_cap(&level, tier, why)))
+                .collect();
+            let mut examples = Vec::new();
+            for r in rows {
+                let addresses: Vec<String> = eval::DATA_TIERS
+                    .iter()
+                    .filter_map(|tier| r.unjudged.get(&(level.clone(), (*tier).to_string(), why)))
+                    .flatten()
+                    .take(3)
+                    .map(|rva| format!("{rva:#x}"))
+                    .collect();
+                if !addresses.is_empty() {
+                    examples.push(format!("{}: {}", r.label, addresses.join(" ")));
+                }
+                if examples.len() == 2 {
+                    break;
+                }
+            }
+            let _ = writeln!(
+                out,
+                "| {level} | {} | {} | {} |",
+                why.reason(),
+                shown.join(" | "),
+                examples.join("; ")
+            );
+        }
+    }
+    out
+}
+
+/// Task K3f: the string literals outside the string metric's scope — the
+/// ones the image does not reference, which `data-string` does not count —
+/// beside the ones it does, per group.
+fn string_scope_table(rows: &[&Row]) -> String {
+    let mut out = format!(
+        "\n### {}\n\nThe `??_C@` literals no instruction names and no relocated word points at (computed by the eval from each binary: a straight decode of the code sections and the relocations): the data map omits an unreferenced string (VectRE sign-off item 3), so these are outside the scope of `data-string`, whose truth is the referenced literals only.\n\n| group | outside the scope | in the scope |\n|---|---|---|\n",
+        eval::STRING_OUTSIDE_SCOPE
+    );
+    for (name, members) in data_groups(rows) {
+        let mut outside = 0;
+        let mut inside = 0;
+        for r in &members {
+            outside += count(&r.scores, eval::STRING_OUTSIDE_SCOPE, "scope").truth;
+            inside += eval::DATA_TIERS
+                .first()
+                .map_or(0, |tier| count(&r.scores, "data-string", tier).truth);
+        }
+        let _ = writeln!(out, "| {name} | {outside} | {inside} |");
+    }
+    out
+}
+
+/// The claims outside the truth's reach (task K3c): per item kind and
+/// category, the claims per tier over every image, with the category's
+/// reason. They are neither right nor wrong and are not in any precision
+/// above.
+fn reach_table(rows: &[&Row]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n### outside the truth's reach (claims the PDB cannot judge, left out of precision)\n\n| kind | category | {} | reason |\n|---|---|{}---|",
+        eval::DATA_TIERS.join(" | "),
+        "---|".repeat(eval::DATA_TIERS.len())
+    );
+    for kind in eval::DATA_KINDS {
+        for reach in eval::Reach::ALL {
+            let metric = eval::reach_metric(kind, reach);
+            let cells: Vec<usize> = eval::DATA_TIERS
+                .iter()
+                .map(|tier| {
+                    rows.iter()
+                        .map(|r| count(&r.scores, &metric, tier).claims)
+                        .sum()
+                })
+                .collect();
+            if cells.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let shown: Vec<String> = cells.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                out,
+                "| {kind} | {} | {} | {} |",
+                reach.key(),
+                shown.join(" | "),
+                reach.reason()
+            );
         }
     }
     out
@@ -1315,6 +1767,9 @@ struct Symbols {
     starts: BTreeSet<u32>,
     /// rva -> procedure names.
     procedures: BTreeMap<u32, Vec<String>>,
+    /// rva -> the code length its procedure record states (the longest,
+    /// where several records start there; task K3e-R1).
+    procedure_lengths: BTreeMap<u32, u32>,
     /// (rva, name) of each thunk.
     thunks: Vec<(u32, String)>,
     /// rva -> data symbol names (`S_GDATA32`, `S_LDATA32`): a vftable of
@@ -1372,6 +1827,8 @@ fn read_symbols(
                                 .entry(rva.0)
                                 .or_default()
                                 .push(p.name.to_string().into_owned());
+                            let length = out.procedure_lengths.entry(rva.0).or_default();
+                            *length = (*length).max(p.len);
                             out.starts.insert(rva.0);
                         }
                     }
@@ -1574,6 +2031,17 @@ fn extract_truth(
             by_name
                 .entry(eval::squeeze(&c.name.to_string()))
                 .or_insert(t.index());
+        } else if let Ok(pdb::TypeData::Union(u)) = t.parse()
+            && !u.properties.forward_reference()
+        {
+            // Task K3h: a union's full record, so a member or a global
+            // declared through its forward reference is laid out (and
+            // sized) by it. A union is never a vftable's class.
+            let key = match u.unique_name {
+                Some(n) => class_key_of_unique(&n.to_string()),
+                None => u.name.to_string().into_owned(),
+            };
+            full.entry(key).or_insert(t.index());
         }
     }
     let types = Types {

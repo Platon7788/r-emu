@@ -245,7 +245,8 @@ fn more_entries_than_the_ceiling_are_refused_naming_it() {
 
 /// The two payload bounds, on the mapped image with one field rewritten:
 /// a size above the cap is refused before anything is allocated, and a
-/// payload that would end past `SizeOfImage` is refused naming both.
+/// payload that would end past `SizeOfImage` is refused naming both — each
+/// as entry 0's `NotRead`, the other five entries read (task R30.2).
 #[test]
 fn a_payload_above_the_cap_or_past_the_image_is_refused_naming_the_numbers() {
     let (file, _) = six_entry_image();
@@ -258,9 +259,7 @@ fn a_payload_above_the_cap_or_past_the_image_is_refused_naming_the_numbers() {
     memory
         .write(size_field, &(MAX_DEBUG_PAYLOAD_SIZE + 1).to_le_bytes())
         .unwrap();
-    let error = read_pe_debug_directory_from_memory(&memory, base)
-        .unwrap_err()
-        .to_string();
+    let error = payload_refusal(&memory, base, 0).to_string();
     assert!(
         error.contains("entry 0")
             && error.contains("0x10001")
@@ -270,9 +269,7 @@ fn a_payload_above_the_cap_or_past_the_image_is_refused_naming_the_numbers() {
 
     let mut memory = mapped_writable(&image);
     memory.write(size_field, &0x3000u32.to_le_bytes()).unwrap();
-    let error = read_pe_debug_directory_from_memory(&memory, base)
-        .unwrap_err()
-        .to_string();
+    let error = payload_refusal(&memory, base, 0).to_string();
     assert!(
         error.contains("entry 0")
             && error.contains("0x3000")
@@ -282,10 +279,10 @@ fn a_payload_above_the_cap_or_past_the_image_is_refused_naming_the_numbers() {
 }
 
 /// A payload the memory does not hold — the page a dump did not capture —
-/// is an error naming the range, never a list with that entry's payload
-/// missing.
+/// is that entry's `NotRead` naming the range, never a list with that
+/// entry missing (task R30.2: until then, the whole directory's refusal).
 #[test]
-fn a_payload_the_memory_does_not_hold_is_an_error_not_a_shorter_list() {
+fn a_payload_the_memory_does_not_hold_is_named_in_its_entry_not_dropped() {
     let (file, _) = six_entry_image();
     let image = PeImage::load(&file).unwrap();
     let base = image.base();
@@ -294,8 +291,7 @@ fn a_payload_the_memory_does_not_hold_is_an_error_not_a_shorter_list() {
     let rva_field = base + u64::from(RDATA_RVA) + 20;
     memory.write(rva_field, &0x4800u32.to_le_bytes()).unwrap();
     memory.unmap(base + 0x4000, 0x1000).unwrap();
-    let error = read_pe_debug_directory_from_memory(&memory, base).unwrap_err();
-    let error = format!("{error:#}");
+    let error = payload_refusal(&memory, base, 0).to_string();
     assert!(
         error.contains("entry 0") && error.contains("RVA 0x4800"),
         "{error}"
@@ -362,8 +358,9 @@ fn a_debug_slot_with_either_half_zero_is_no_directory() {
 }
 
 // ===========================================================================
-// The symbolizer's PDB key survives an unrelated entry the public reader
-// refuses the directory over (task-7 review, M1)
+// The symbolizer's PDB key survives an unrelated entry whose payload cannot
+// be read (task-7 review, M1); since R30.2 through the public reader, which
+// reports that entry as `NotRead`
 // ===========================================================================
 
 /// A process holding exactly one module: the fixture, at its own base.
@@ -411,8 +408,8 @@ fn pdb_key_of(memory: &OwnedMemory, image: &PeImage) -> Option<PdbInfo> {
 }
 
 /// `[RSDS, FPO]`, the FPO payload declared at 80 KiB: over
-/// `MAX_DEBUG_PAYLOAD_SIZE`, and so the public reader's named refusal — while
-/// the symbolizer, which asks for CodeView only, still answers the PDB key.
+/// `MAX_DEBUG_PAYLOAD_SIZE`, and so entry 1's `NotRead` (`PE0241`) — while
+/// the RSDS entry, and with it the symbolizer's PDB key, is answered.
 #[test]
 fn the_symbolizer_answers_the_pdb_key_beside_an_fpo_table_over_the_cap() {
     let rsds = rsds_record(GUID, 9, "C:\\build\\fpo.pdb");
@@ -436,11 +433,11 @@ fn the_symbolizer_answers_the_pdb_key_beside_an_fpo_table_over_the_cap() {
         .write(size_field, &0x1_4000u32.to_le_bytes())
         .unwrap();
 
-    let error = read_pe_debug_directory_from_memory(&memory, base)
-        .unwrap_err()
-        .to_string();
+    let error = payload_refusal(&memory, base, 1);
+    assert_eq!(error.code(), "PE0241");
     assert!(
-        error.contains("entry 1") && error.contains("MAX_DEBUG_PAYLOAD_SIZE"),
+        error.to_string().contains("entry 1")
+            && error.to_string().contains("MAX_DEBUG_PAYLOAD_SIZE"),
         "{error}"
     );
     assert_eq!(
@@ -456,7 +453,8 @@ fn the_symbolizer_answers_the_pdb_key_beside_an_fpo_table_over_the_cap() {
 
 /// `[RSDS, POGO]` with the POGO payload on a page the memory does not hold —
 /// a dump that captured the RSDS page and not the next one. The public
-/// reader refuses naming the range; the symbolizer never reads that page.
+/// reader names the range in entry 1's `NotRead` (`PE0243`); the PDB key
+/// is answered.
 #[test]
 fn the_symbolizer_answers_the_pdb_key_when_a_later_payloads_page_is_absent() {
     let rsds = rsds_record(GUID, 4, "C:\\build\\absent.pdb");
@@ -480,8 +478,9 @@ fn the_symbolizer_answers_the_pdb_key_when_a_later_payloads_page_is_absent() {
     memory.write(rva_field, &DATA_RVA.to_le_bytes()).unwrap();
     memory.unmap(base + u64::from(DATA_RVA), 0x1000).unwrap();
 
-    let error = read_pe_debug_directory_from_memory(&memory, base).unwrap_err();
-    let error = format!("{error:#}");
+    let error = payload_refusal(&memory, base, 1);
+    assert_eq!(error.code(), "PE0243");
+    let error = error.to_string();
     assert!(
         error.contains("entry 1") && error.contains(&format!("RVA {DATA_RVA:#x}")),
         "{error}"
@@ -502,6 +501,27 @@ fn the_symbolizer_answers_the_pdb_key_when_a_later_payloads_page_is_absent() {
 fn refused_in_memory(memory: &OwnedMemory, base: u64) -> PeDebugError {
     read_pe_debug_directory_from_memory_typed(memory, base)
         .expect_err("the fixture is built to be refused")
+}
+
+/// The refusal of entry `index`'s payload alone (task R30.2): the directory
+/// is read, the entry is there with its declared size, and its payload is
+/// `NotRead` with that size beside the refusal.
+fn payload_refusal(memory: &OwnedMemory, base: u64, index: usize) -> PeDebugError {
+    let entries = read_pe_debug_directory_from_memory_typed(memory, base)
+        .expect("a payload's refusal is not the directory's");
+    // The `anyhow` door answers the same list.
+    assert_eq!(
+        read_pe_debug_directory_from_memory(memory, base).unwrap(),
+        entries
+    );
+    let entry = &entries[index];
+    match &entry.payload {
+        DebugPayload::NotRead { size, refusal } => {
+            assert_eq!(*size, entry.size, "NotRead carries the declared size");
+            refusal.clone()
+        }
+        other => panic!("entry {index} was read: {other:?}"),
+    }
 }
 
 #[test]
@@ -589,7 +609,7 @@ fn six_entries_with_entry_0(size: u32, rva: u32) -> (OwnedMemory, u64) {
 #[test]
 fn pe0239_a_payload_whose_rva_plus_size_overflows() {
     let (memory, base) = six_entries_with_entry_0(0x200, 0xffff_ff00);
-    let error = refused_in_memory(&memory, base);
+    let error = payload_refusal(&memory, base, 0);
     assert_eq!(
         error,
         PeDebugError::OverflowsRva {
@@ -609,7 +629,7 @@ fn pe0239_a_payload_whose_rva_plus_size_overflows() {
 #[test]
 fn pe0240_a_payload_past_size_of_image() {
     let (memory, base) = six_entries_with_entry_0(0x3000, 0x2600);
-    let error = refused_in_memory(&memory, base);
+    let error = payload_refusal(&memory, base, 0);
     assert!(
         matches!(error, PeDebugError::OutsideImage { range: DebugRange::Payload { index: 0, kind: 2 }, rva: 0x2600, size: 0x3000, size_of_image, .. } if size_of_image == SIZE_OF_IMAGE),
         "{error:?}"
@@ -620,7 +640,7 @@ fn pe0240_a_payload_past_size_of_image() {
 #[test]
 fn pe0241_a_payload_above_the_ceiling() {
     let (memory, base) = six_entries_with_entry_0(MAX_DEBUG_PAYLOAD_SIZE + 1, 0x2600);
-    let error = refused_in_memory(&memory, base);
+    let error = payload_refusal(&memory, base, 0);
     assert!(
         matches!(error, PeDebugError::PayloadAboveCeiling { index: 0, kind: 2, size, cap, .. } if size == MAX_DEBUG_PAYLOAD_SIZE + 1 && cap == MAX_DEBUG_PAYLOAD_SIZE),
         "{error:?}"
@@ -660,7 +680,7 @@ fn pe0242_an_entry_above_the_top_of_the_address_space() {
 fn pe0243_a_payload_on_a_page_the_memory_does_not_hold() {
     let (mut memory, base) = six_entries_with_entry_0(0x10, 0x4800);
     memory.unmap(base + 0x4000, 0x1000).unwrap();
-    let error = refused_in_memory(&memory, base);
+    let error = payload_refusal(&memory, base, 0);
     assert!(
         matches!(
             error,
@@ -708,7 +728,7 @@ fn exactly_the_entry_ceiling_is_read() {
 #[test]
 fn a_payload_of_exactly_the_ceiling_is_judged_by_the_image_not_the_ceiling() {
     let (memory, base) = six_entries_with_entry_0(MAX_DEBUG_PAYLOAD_SIZE, 0x2600);
-    let error = refused_in_memory(&memory, base);
+    let error = payload_refusal(&memory, base, 0);
     assert!(
         matches!(error, PeDebugError::OutsideImage { range: DebugRange::Payload { index: 0, kind: 2 }, rva: 0x2600, size, .. } if size == MAX_DEBUG_PAYLOAD_SIZE),
         "{error:?}"
@@ -728,9 +748,368 @@ fn a_payload_ending_exactly_at_size_of_image_is_read() {
     );
 
     let (memory, base) = six_entries_with_entry_0(0x11, SIZE_OF_IMAGE - 0x10);
-    let error = refused_in_memory(&memory, base);
+    let error = payload_refusal(&memory, base, 0);
     assert!(
         matches!(error, PeDebugError::OutsideImage { size: 0x11, size_of_image, .. } if size_of_image == SIZE_OF_IMAGE),
         "{error:?}"
     );
+}
+
+// ===========================================================================
+// R30.2: a payload's refusal is its entry's `NotRead`; the directory's is
+// the whole answer; a payload only in the file is `FileOnly`
+// ===========================================================================
+
+/// The fields of an entry, without its payload.
+fn header_of(entry: &DebugEntry) -> (u32, u32, u32, u32, u32) {
+    (
+        entry.kind,
+        entry.rva,
+        entry.size,
+        entry.time_date_stamp,
+        entry.file_offset,
+    )
+}
+
+/// `[RSDS, FPO, POGO]`: the FPO payload declared at 80 KiB (over
+/// `MAX_DEBUG_PAYLOAD_SIZE`), the POGO payload moved to `.data` and that
+/// page left out of the memory. The PDB key is there; the two other entries
+/// are `NotRead` with `PE0241` and `PE0243`, every header field reported.
+#[test]
+fn an_intact_rsds_beside_an_oversize_fpo_and_an_uncaptured_pogo() {
+    let rsds = rsds_record(GUID, 5, "C:\\build\\three.pdb");
+    let fpo = [0u8; 16];
+    let pogo = pogo_payload();
+    let blob = build_debug_blob(
+        RDATA_RVA,
+        &[
+            (2, 0x11, 0x1600, Some(&rsds)),
+            (3, 0x22, 0x1640, Some(&fpo)),
+            (13, 0x33, 0x1660, Some(&pogo)),
+        ],
+    );
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .section(Section::data(pogo.clone()))
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let mut memory = mapped_writable(&image);
+    let entry = |index: u64| base + u64::from(RDATA_RVA) + 28 * index;
+    memory
+        .write(entry(1) + 16, &0x1_4000u32.to_le_bytes())
+        .unwrap();
+    memory
+        .write(entry(2) + 20, &DATA_RVA.to_le_bytes())
+        .unwrap();
+    memory.unmap(base + u64::from(DATA_RVA), 0x1000).unwrap();
+
+    let entries =
+        read_pe_debug_directory_from_memory_typed(&memory, base).expect("no directory-level fault");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        entries[0].payload,
+        DebugPayload::CodeView(PdbInfo {
+            guid: GUID,
+            age: 5,
+            filename: "C:\\build\\three.pdb".into()
+        })
+    );
+    assert_eq!(
+        header_of(&entries[1]),
+        (3, blob.payload_rvas[1], 0x1_4000, 0x22, 0x1640)
+    );
+    assert_eq!(
+        header_of(&entries[2]),
+        (13, DATA_RVA, pogo.len() as u32, 0x33, 0x1660)
+    );
+    let codes: Vec<_> = entries[1..]
+        .iter()
+        .map(|entry| match &entry.payload {
+            DebugPayload::NotRead { size, refusal } => {
+                assert_eq!(*size, entry.size);
+                refusal.code()
+            }
+            other => panic!("read: {other:?}"),
+        })
+        .collect();
+    assert_eq!(codes, ["PE0241", "PE0243"]);
+    assert!(matches!(
+        entries[2].payload,
+        DebugPayload::NotRead {
+            refusal: PeDebugError::Unreadable {
+                range: DebugRange::Payload { index: 2, kind: 13 },
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(pdb_key_of(&memory, &image).map(|info| info.age), Some(5));
+}
+
+/// Every directory-level fault refuses the whole directory, the intact
+/// `RSDS` entry 0 with it: the directory's range overflowing (`PE0239`) or
+/// past `SizeOfImage` (`PE0240`), and an entry's own bytes on a page the
+/// memory does not hold (`PE0243`). `PE0236`, `PE0237`, `PE0238` and
+/// `PE0242` have their tests above.
+#[test]
+fn each_directory_level_fault_still_refuses_the_whole_directory() {
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let slot = base + Fixture::x64().directory_entry_offset(DIRECTORY_DEBUG) as u64;
+    let who = format!("the module mapped at {base:#x}");
+
+    let mut memory = mapped_writable(&image);
+    memory.write(slot, &0xffff_fff0u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        refused_in_memory(&memory, base),
+        PeDebugError::OverflowsRva {
+            image: who.clone(),
+            range: DebugRange::Directory,
+            rva: 0xffff_fff0,
+            size: 6 * 28,
+        }
+    );
+
+    let mut memory = mapped_writable(&image);
+    memory
+        .write(slot, &(SIZE_OF_IMAGE - 28).to_le_bytes())
+        .unwrap();
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(
+            error,
+            PeDebugError::OutsideImage {
+                range: DebugRange::Directory,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0240");
+
+    let mut memory = mapped_writable(&image);
+    memory.unmap(base + u64::from(RDATA_RVA), 0x1000).unwrap();
+    let error = refused_in_memory(&memory, base);
+    assert!(
+        matches!(
+            error,
+            PeDebugError::Unreadable {
+                range: DebugRange::Entry { index: 0 },
+                rva: RDATA_RVA,
+                size: 28,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0243");
+}
+
+/// Two `RSDS` entries are two entries, in directory order, each decoded:
+/// the reader does not choose between them.
+#[test]
+fn two_rsds_entries_stay_two_entries() {
+    let first = rsds_record(GUID, 1, "C:\\a\\first.pdb");
+    let second = rsds_record([0x44; 16], 2, "C:\\b\\second.pdb");
+    let blob = build_debug_blob(
+        RDATA_RVA,
+        &[(2, 1, 0x1600, Some(&first)), (2, 2, 0x1640, Some(&second))],
+    );
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let from_file = read_pe_debug_directory(&image).unwrap();
+    let keys: Vec<_> = from_file
+        .iter()
+        .map(|entry| match &entry.payload {
+            DebugPayload::CodeView(info) => (info.age, info.filename.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (1, "C:\\a\\first.pdb".to_string()),
+            (2, "C:\\b\\second.pdb".to_string())
+        ]
+    );
+    let memory = mapped_writable(&image);
+    assert_eq!(
+        read_pe_debug_directory_from_memory(&memory, image.base()).unwrap(),
+        from_file
+    );
+}
+
+/// `AddressOfRawData == 0` with a non-zero `SizeOfData` and a
+/// `PointerToRawData`: an `NB10` record an old linker left only in the file.
+/// Both doors say `FileOnly` with the size and the file offset — not an
+/// empty payload, which is what an entry with `SizeOfData == 0` still is.
+#[test]
+fn a_payload_only_in_the_file_is_file_only_in_both_doors() {
+    let rsds = rsds_record(GUID, 3, "x.pdb");
+    let mut blob = build_debug_blob(
+        RDATA_RVA,
+        &[
+            (2, 1, 0x1600, Some(&rsds)),
+            (2, 2, 0x3400, None),
+            (14, 3, 0, None),
+        ],
+    );
+    // Entry 1's SizeOfData: a 0x40-byte record the loader does not map.
+    blob.bytes[28 + 16..28 + 20].copy_from_slice(&0x40u32.to_le_bytes());
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let from_file = read_pe_debug_directory_typed(&image).unwrap();
+    assert_eq!(
+        (header_of(&from_file[1]), &from_file[1].payload),
+        (
+            (2, 0, 0x40, 2, 0x3400),
+            &DebugPayload::FileOnly {
+                size: 0x40,
+                file_offset: 0x3400
+            }
+        )
+    );
+    assert_eq!(from_file[2].payload, DebugPayload::Other(Vec::new()));
+    assert!(matches!(from_file[0].payload, DebugPayload::CodeView(_)));
+
+    let memory = mapped_writable(&image);
+    assert_eq!(
+        read_pe_debug_directory_from_memory_typed(&memory, image.base()).unwrap(),
+        from_file
+    );
+}
+
+/// The symbolizer reads the public reader since R30.2, and a refusal that
+/// denies it the PDB key is named by `debug_directory_refusal`, not read as
+/// "no PDB": a directory that is not whole entries (`PE0237`), and a
+/// `CODEVIEW` payload on a page the memory does not hold (`PE0243`, that
+/// entry's `NotRead`). An intact key leaves it `None`.
+#[test]
+fn the_symbolizer_names_the_refusal_that_denies_it_the_pdb_key() {
+    fn analysed(memory: &OwnedMemory, image: &PeImage) -> rdex::pe_symbolizer::PeSymbolizer {
+        let mut symbolizer = rdex::pe_symbolizer::PeSymbolizer::new(FixtureProcess {
+            base: image.base(),
+            size: image.size_of_image(),
+        });
+        let _ =
+            rdex::symbolizer::Symbolizer::resolve_address(&mut symbolizer, memory, image.base());
+        symbolizer
+    }
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+
+    let intact = analysed(&mapped_writable(&image), &image);
+    assert!(intact.get_pdb_info(base).is_some());
+    assert_eq!(intact.debug_directory_refusal(base), None);
+
+    let slot = base + Fixture::x64().directory_entry_offset(DIRECTORY_DEBUG) as u64;
+    let mut memory = mapped_writable(&image);
+    memory
+        .write(slot + 4, &(6 * 28 + 1u32).to_le_bytes())
+        .unwrap();
+    let symbolizer = analysed(&memory, &image);
+    assert_eq!(symbolizer.get_pdb_info(base), None);
+    let refusal = symbolizer
+        .debug_directory_refusal(base)
+        .expect("the directory's refusal is named");
+    assert_eq!(refusal.code(), "PE0237");
+    assert_eq!(
+        Some(refusal),
+        read_pe_debug_directory_from_memory_typed(&memory, base)
+            .err()
+            .as_ref()
+    );
+
+    let (mut memory, base) = six_entries_with_entry_0(0x10, 0x4800);
+    memory.unmap(base + 0x4000, 0x1000).unwrap();
+    let symbolizer = analysed(&memory, &image);
+    assert_eq!(symbolizer.get_pdb_info(base), None);
+    assert_eq!(
+        symbolizer
+            .debug_directory_refusal(base)
+            .map(PeDebugError::code),
+        Some("PE0243")
+    );
+}
+
+/// The data map's POGO groups come from the debug directory: with another
+/// entry `NotRead` (the pinned x64 witness's `CODEVIEW` entry declared over
+/// `MAX_DEBUG_PAYLOAD_SIZE`), the POGO entry is still read, the map neither
+/// refuses the debug directory as a source (`PE0244`) nor says POGO is
+/// absent (`PE0245`), and `__xi` / `__xc` keep their `data.pogo-group`
+/// proof. Until R30.2 that entry refused the directory and took the groups
+/// with it.
+#[test]
+fn the_data_maps_pogo_groups_survive_another_entry_not_read() {
+    use rdex::data_map::{CrtTableKind, DataMapInputs, DataMapOptions, data_map_of_memory};
+    let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/class_witness/bin/witness-x64-gr-o2.bin");
+    let bytes = std::fs::read(&bin).expect("the pinned x64 witness");
+    let image = PeImage::load(&bytes).expect("a PE");
+    let base = image.base();
+    let (directory_rva, _) = image
+        .data_directory(DIRECTORY_DEBUG)
+        .expect("a debug directory");
+    let entries = read_pe_debug_directory(&image).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(entry.payload, DebugPayload::Pogo(_))),
+        "the witness carries a POGO table"
+    );
+    let codeview = entries
+        .iter()
+        .position(|entry| entry.kind == 2)
+        .expect("a CODEVIEW entry");
+
+    let mut memory = mapped_writable(&image);
+    let size_field = base + u64::from(directory_rva) + 28 * codeview as u64 + 16;
+    memory
+        .write(size_field, &(MAX_DEBUG_PAYLOAD_SIZE + 1).to_le_bytes())
+        .unwrap();
+    let read = read_pe_debug_directory_from_memory(&memory, base).unwrap();
+    assert!(
+        matches!(&read[codeview].payload, DebugPayload::NotRead { refusal, .. } if refusal.code() == "PE0241")
+    );
+
+    let map = data_map_of_memory(&memory, base, &DataMapInputs::new(), &DataMapOptions::new())
+        .expect("no cancel");
+    for code in ["PE0244", "PE0245"] {
+        assert!(
+            map.diagnostics().by_code(code).is_empty(),
+            "{code}: {}",
+            map.diagnostics()
+        );
+    }
+    for kind in [CrtTableKind::CInit, CrtTableKind::CxxInit] {
+        let table = map
+            .crt_tables()
+            .found
+            .iter()
+            .find(|t| t.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind:?}"));
+        assert!(
+            table
+                .proofs
+                .iter()
+                .any(|p| p.rule_id() == "data.pogo-group"),
+            "{kind:?} lost its POGO group"
+        );
+    }
 }

@@ -101,13 +101,16 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: the gate compares the pinned\n\
          \x20           sample (rdex/tests/demangle_host_oracle.rs); the full run is\n\
          \x20           dated in docs/demangle-eval-2026-09.md.\n\
-         \x20 class-witness [--program witness|exports|globals]\n\
+         \x20 class-witness [--program witness|exports|globals | --variants]\n\
          \x20           compile the witness programs under\n\
          \x20           rdex/tests/class_witness/src/ with cl.exe for\n\
          \x20           {{x86, x64}} x {{/GR, /GR-}} x {{/Od, /O2}} (globals.cpp with\n\
          \x20           /MD and /MT), full PDBs under target/class-witness/, and\n\
          \x20           write the committed binaries, the truth read from each PDB,\n\
          \x20           and manifest.tsv. `--program` rebuilds one program only.\n\
+         \x20           `--variants` writes only the stripped witness: each globals\n\
+         \x20           build without its debug directory, its relocations, its\n\
+         \x20           RTTI names, and all three (task K3h).\n\
          \x20           Deliberately NOT part of `gate`: it needs Visual Studio; the\n\
          \x20           gate replays the committed witness\n\
          \x20           (rdex/tests/class_witness_replay.rs).\n\
