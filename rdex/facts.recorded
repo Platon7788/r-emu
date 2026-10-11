@@ -451,7 +451,7 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # What an object's extent rests on: the range Census::object_at answers in
 + objects::ObjectExtent
 
-version 21 additive 2026-10-09 (task K3b, plan K3: the data map of a module, the facade VectRE signed off on 2026-10-09; NOT YET PUBLISHED: publication waits for task K3h's floors and a green gate, and K3c..K3i may still fold items into this version before then)
+version 21 additive 2026-10-09 (task K3b, plan K3: the data map of a module, the facade VectRE signed off on 2026-10-09; published 2026-10-11 by task K3i after task K3h's floors and a green gate)
 baseline: 22516bdf70147b664149036092bf545eca5d102b
 # The doors: an image, a module of a dump, an image mapped in any memory
 + data_map::data_map

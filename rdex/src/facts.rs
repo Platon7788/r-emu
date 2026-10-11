@@ -272,7 +272,7 @@
 //!   last vptr word). [`Census`] is `Send + Sync`, pinned at compile time
 //!   by `rdex/tests/census_send_sync_test.rs`.
 //! * **Since version 21 (task K3b, plan K3, the facade VectRE signed off on
-//!   2026-10-09; not yet published: publication waits for task K3h's floors
+//!   2026-10-09; published 2026-10-11 by task K3i after task K3h's floors
 //!   and a green gate):** the data map of a module — the three doors
 //!   [`data_map`] (an image), [`data_map_of_dump_module`] (a module of a
 //!   dump) and [`data_map_of_memory`] (an image mapped in any memory), their
