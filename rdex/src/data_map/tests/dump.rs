@@ -1112,22 +1112,26 @@ fn the_files_headers_lie_over_the_captured_pages_and_cut_what_runs_into_them() {
     let below = base - 0x1000;
     let dump = Flat {
         start: below,
-        bytes: vec![0x11; 0x3000],
+        bytes: (0..0x3000u32).map(|i| (i % 251) as u8).collect(),
     };
     let mut view = FileHeaders::new(&dump, base, &file);
     // A region below the base is cut at the base.
     let region = view.find_region(base - 0x10).expect("captured");
     assert_eq!((region.address, region.data.len()), (base - 0x10, 0x10));
-    assert!(region.data.iter().all(|b| *b == 0x11));
+    let expect: Vec<u8> = (0xFF0..0x1000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(region.data, &expect[..], "the bytes at the address asked");
     let mut buf = [0u8; 0x20];
     view.read(base - 0x10, &mut buf)
         .expect("reads across the base");
-    assert!(buf[..0x10].iter().all(|b| *b == 0x11));
+    assert_eq!(&buf[..0x10], &expect[..]);
     assert_eq!(&buf[0x10..0x12], b"MZ", "the header span is the file's");
     // Past the header page the dump answers.
     let mut word = [0u8; 4];
     view.read(base + 0x1000, &mut word).expect("captured");
-    assert_eq!(word, [0x11; 4]);
+    let at = (0x2000u32..0x2004)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    assert_eq!(&word[..], &at[..]);
     // What the memory says, cut the same way.
     assert_eq!(view.stretch_at(base - 0x10), Stretch::Held { end: base });
     assert_eq!(

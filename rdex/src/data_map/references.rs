@@ -913,6 +913,13 @@ mod tests {
         let mut scan = unlimited();
         assert_eq!(scan.run(&bytes[..256], 2, true), Some((256, false)));
         assert_eq!(scan.spent, 256);
+        // The same at the last unit of a second chunk: the run ends with
+        // what there is, not past it.
+        let mut two = b"A\0".repeat(128);
+        two.extend_from_slice(&bytes[..256]);
+        let mut scan = unlimited();
+        assert_eq!(scan.run(&two, 2, true), Some((512, false)));
+        assert_eq!(scan.spent, 512);
     }
 
     /// The reader stops at the first unit no string holds, so that is what
