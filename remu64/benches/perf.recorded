@@ -740,7 +740,16 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 2c9ff5e52108bf8d 40
+engine-digest: 1fc7df6d151527fa 40
+note: 2026-10-12 IDIV paired-minimum overflow fix: standard cargo xtask bench
+note: re-ran on the quiet host after checked_div replaced the panicking divide,
+note: with let Some/else constructing the error only on failure (PERFREG guard).
+note: All four unchanged reference bands passed: decode_share 0.5385,
+note: straight_vs_hot 0.9201, cold_vs_hot 1.4959, modelled_share 0.9978.
+note: This validates the current engine against the existing reference figures;
+note: it does not replace those dated figures or claim unchanged performance.
+note: Individual workload timing spreads reached 44.6 percent in this run;
+note: absolute costs are observations, not the gate's comparison contract.
 note: Re-digested on 2026-09-28 (rdex task FUZZ-F1 round 1) with a note,
 note: NOT a re-take. The only change under remu64/src is in memory.rs: a new
 note: public enum `Stretch` and a defaulted `MemoryTrait::stretch_at` with

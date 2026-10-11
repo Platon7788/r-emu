@@ -409,7 +409,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let divisor_signed = sign_extend(divisor);
-        let quotient = dividend / divisor_signed;
+        // The RDX:RAX dividend can be i128::MIN. Dividing it by -1 must
+        // report #DE, not panic before the destination-range check below.
+        let Some(quotient) = dividend.checked_div(divisor_signed) else {
+            return Err(EmulatorError::DivisionByZero);
+        };
         let remainder = dividend % divisor_signed;
 
         // Check for overflow (quotient outside destination range)
