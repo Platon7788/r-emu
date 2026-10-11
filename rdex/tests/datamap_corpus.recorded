@@ -19,7 +19,9 @@
 #   task K3h-g's four fixes: the dump door maps the captured image, one rule
 #   repeated on an item is counted rather than a ceiling, the string scan is
 #   charged by what it looks at, a bracket-shaped CRT candidate needs the
-#   code to name both brackets).
+#   code to name both brackets). Re-run at 27c1f1ab (the string scan reads
+#   a chunk only after charging it; the mutation sweep's closing tests),
+#   2026-10-11 02:32 to 02:37 UTC: every row below identical.
 # the manifest: 142 dumps (110 of the witnesses, 32 of real processes; every
 #   writer and flag set the matrix spec names); 18 read through their native
 #   view of a WOW64 process, as corpus_facts reads them.
