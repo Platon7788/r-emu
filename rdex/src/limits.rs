@@ -1746,6 +1746,21 @@ pub const MAX_DATA_CONTESTED_PER_IMAGE: usize = 1 << 20;
 /// Enforced by `data_map/arbiter.rs`.
 pub const MAX_DATA_PROOFS_PER_ITEM: usize = 64;
 
+/// The most proofs of one rule the data map keeps on one item (task
+/// K3h-g): 8. Past it a proof of that rule is counted on the item
+/// (`DataItem::repeated_proofs`, per rule id), not kept, and is no ceiling
+/// reached. Measured 2026-10-10 on the K3h-d corpus's system DLLs: every
+/// item that reached [`MAX_DATA_PROOFS_PER_ITEM`] was a vtable whose
+/// `vptr.store` proofs, one per function storing it (constructors,
+/// destructors, inlined copies), ran to 101 on `shell32.dll`, 144 on a GPU
+/// driver's user-mode DLL and over a thousand on `mshtml.dll`: one rule
+/// repeated, not 64 kinds of evidence. Eight keep every rule's first sites
+/// and leave [`MAX_DATA_PROOFS_PER_ITEM`] the hostile-input bound it was
+/// meant to be.
+///
+/// Enforced by `data_map/arbiter.rs`.
+pub const MAX_DATA_PROOFS_PER_RULE: usize = 8;
+
 /// The most findings the data map's arbiter records (task K3b): 4096
 /// `PE0257`s. A compiler's own output has none; past the ceiling they are
 /// counted in a `PE0259`, not kept.
@@ -1852,8 +1867,13 @@ pub const MAX_DATA_REFERENCED_ADDRESSES: usize = 1 << 20;
 /// The longest string the data map reads at a referenced address (task
 /// K3f, the K3 design's figure): 4096 bytes, its terminator excluded. A run
 /// of valid characters that has not ended by then is not a string of the
-/// map: a `PE0258` names it with the bytes read, a `PE0259` counts them, and
-/// the map's status is partial.
+/// map: a `PE0258` names it with the bytes read, a `PE0259` names how far
+/// the longest such run goes (to its terminator, its section's end or the
+/// scan budget; task K3h-g, it named the cap), and the map's status is
+/// partial. Measured 2026-10-10 (task K3h-g): an embedded-browser DLL of
+/// 127 MiB has 53 referenced runs past it, the longest 54,436 bytes to its
+/// terminator; `mshtml.dll` one, of 5,710. The figure stays the design's:
+/// those runs are not in the map, and the `PE0259` says how long they are.
 ///
 /// Enforced by `data_map/references.rs`.
 pub const MAX_DATA_STRING_BYTES: usize = 4096;
@@ -1865,6 +1885,18 @@ pub const MAX_DATA_STRING_BYTES: usize = 4096;
 /// bytes; this bounds the sum. Past it no further address is read as a
 /// string, a `PE0259` names the bytes examined, and the map's status is
 /// partial.
+///
+/// **What is charged** (task K3h-g): the bytes each reading looks at, up to
+/// its terminator or the first unit no string holds, a chunk of 256 charged
+/// before it is looked at and the rest given back. Until then each address
+/// was charged its whole window, `MAX_DATA_STRING_BYTES + 2` twice, so the
+/// budget ran out after about 16 Ki references however short their strings:
+/// 178 modules of the K3h-d dump corpus reached it. **Measured 2026-10-10**
+/// with the ceiling lifted: the embedded-browser DLL of 127 MiB (320,510
+/// referenced addresses) looks at 7.1 MB, a GPU driver's user-mode DLL of
+/// 65 MiB at 0.2 MB, `mshtml.dll` at 0.7 MB, `shell32.dll` at 0.3 MB. The
+/// largest is a ninth of the ceiling, so the ceiling stays at 64 MiB, the
+/// hostile-input bound.
 ///
 /// Enforced by `data_map/references.rs`.
 pub const MAX_DATA_STRING_SCAN_BYTES: u64 = 64 << 20;

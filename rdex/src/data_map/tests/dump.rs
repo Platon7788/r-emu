@@ -34,6 +34,8 @@ struct Fake {
     regions: Vec<(u64, Vec<u8>)>,
     captured: Vec<(u64, u64)>,
     file: Option<Vec<u8>>,
+    /// Where the file stands in (task K3h-g); empty unless a test says.
+    served: Vec<(u64, u64)>,
     cookie: Result<(u64, u64), String>,
 }
 
@@ -43,6 +45,7 @@ impl Fake {
             regions: Vec::new(),
             captured: Vec::new(),
             file,
+            served: Vec::new(),
             cookie: Ok((CRT_BASE, COOKIE)),
         }
     }
@@ -92,6 +95,10 @@ impl DumpSource for Fake {
             }
             None => false,
         }
+    }
+
+    fn served(&self) -> &[(u64, u64)] {
+        &self.served
     }
 
     fn has_file(&self) -> bool {
@@ -146,6 +153,7 @@ fn item(start: u32, end: u32, kind: ItemKind, tier: Tier) -> DataItem {
         name: None,
         tier,
         proofs: Vec::new(),
+        repeated_proofs: Vec::new(),
         contested: Vec::new(),
         children: Vec::new(),
         value: ValueOrigin::File,
@@ -895,4 +903,250 @@ fn hostile_an_image_at_the_top_of_the_address_space_is_refused_by_code_never_a_p
     assert_eq!(map.items()[1].value, ValueOrigin::Memory, "unaddressable");
     assert_eq!(map.items()[1].tier, Tier::Inferred);
     assert!(matches!(map.status(), DataMapStatus::Partial(_)));
+}
+
+// ===========================================================================
+// The captured image against its file (task K3h-g)
+// ===========================================================================
+
+/// Captured bytes that differ from the file where it stands in are counted
+/// per section in one `PE0262` note, piece by piece across a range longer
+/// than a piece and ending short of one; equal pieces (the headers here)
+/// and ranges the file does not stand in for (the writable `.data`) are
+/// not listed.
+#[test]
+fn pe0262_counts_the_captured_bytes_that_differ_from_the_file_per_section() {
+    use crate::diagnostics::{DUMP_IMAGE_DIFFERS_FROM_FILE, Severity};
+    let file = file();
+    let mut image = file.clone();
+    image[DATA as usize + 8] = 0x55; // writable: not compared
+    image[RDATA as usize + 0x10] = 1;
+    image[TEXT as usize + 0x800] = 2;
+    image[END as usize - 0x20] = 3; // in the last, short piece
+    let last = END - 0x10;
+    let fake = Fake {
+        served: vec![
+            (BASE, BASE + 0x100),
+            (BASE + u64::from(RDATA), BASE + u64::from(END)),
+        ],
+        ..Fake::new(Some(file))
+            .capture(BASE, image[..0x100].to_vec())
+            .capture(
+                BASE + u64::from(DATA),
+                image[DATA as usize..last as usize].to_vec(),
+            )
+    };
+    let mut map = map_of(BASE, Vec::new());
+    run(
+        &mut map,
+        &DumpHints::default(),
+        &facts(false),
+        &fake,
+        None,
+        &DumpCeilings::default(),
+    );
+    let notes: Vec<_> = map
+        .diagnostics()
+        .iter()
+        .filter(|d| d.code == DUMP_IMAGE_DIFFERS_FROM_FILE)
+        .collect();
+    assert_eq!(notes.len(), 1, "{}", map.diagnostics());
+    assert_eq!(notes[0].severity, Severity::Note);
+    assert!(
+        notes[0].message.ends_with(
+            "in bytes per section: \".rdata\" 1, \".text\" 2; the captured bytes are the map's"
+        ),
+        "{}",
+        notes[0].message
+    );
+    // Nothing differs where the file stands in: no note.
+    let fake = Fake {
+        served: vec![(BASE + u64::from(RDATA), BASE + u64::from(END))],
+        ..Fake::new(Some(image.clone())).capture(
+            BASE + u64::from(RDATA),
+            image[RDATA as usize..END as usize].to_vec(),
+        )
+    };
+    let mut map = map_of(BASE, Vec::new());
+    run(
+        &mut map,
+        &DumpHints::default(),
+        &facts(false),
+        &fake,
+        None,
+        &DumpCeilings::default(),
+    );
+    assert!(
+        map.diagnostics()
+            .iter()
+            .all(|d| d.code != DUMP_IMAGE_DIFFERS_FROM_FILE),
+        "{}",
+        map.diagnostics()
+    );
+}
+
+/// One flat region `[start, start + bytes.len())`, read-only, that says
+/// what it holds: `Held` inside, `Absent` elsewhere, each up to the next
+/// change.
+struct Flat {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl remu64::memory::MemoryTrait for Flat {
+    fn find_region(&self, addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+        let offset = usize::try_from(addr.checked_sub(self.start)?).ok()?;
+        (offset < self.bytes.len()).then_some(remu64::memory::MemoryRegionRef {
+            address: self.start,
+            data: &self.bytes,
+            permissions: remu64::Permission::READ,
+        })
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<remu64::Permission> {
+        match self.find_region(addr) {
+            Some(_) => Ok(remu64::Permission::READ),
+            None => Err(remu64::EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: remu64::AccessKind::Read,
+            }),
+        }
+    }
+
+    fn stretch_at(&self, addr: u64) -> remu64::memory::Stretch {
+        let end = self.start + self.bytes.len() as u64;
+        if addr < self.start {
+            remu64::memory::Stretch::Absent { end: self.start }
+        } else if addr < end {
+            remu64::memory::Stretch::Held { end }
+        } else {
+            remu64::memory::Stretch::Absent { end: u64::MAX }
+        }
+    }
+
+    fn map(&mut self, _: u64, _: usize, _: remu64::Permission) -> remu64::Result<()> {
+        Ok(())
+    }
+
+    fn unmap(&mut self, _: u64, _: usize) -> remu64::Result<()> {
+        Ok(())
+    }
+
+    fn protect(&mut self, _: u64, _: usize, _: remu64::Permission) -> remu64::Result<()> {
+        Ok(())
+    }
+}
+
+/// A small image: headers, `.text` at 0x1000 and `.rdata` at 0x2000, each
+/// a page of one byte value.
+fn small_file() -> crate::pe_image::PeImage {
+    use crate::function_map::test_image::{self, CODE, RDATA};
+    test_image::build(
+        true,
+        &[
+            (".text", 0x1000, CODE, vec![0xC3; 0x1000]),
+            (".rdata", 0x2000, RDATA, vec![0x22; 0x1000]),
+        ],
+        &[],
+        0x1000,
+    )
+}
+
+/// The dump door's image (task K3h-g): a captured page is the dump's, and
+/// every other byte of the module, before it and after it, is the file's.
+#[test]
+fn the_captured_pages_lie_over_the_file_and_the_file_fills_the_rest() {
+    use crate::data_map::dump::CapturedOverFile;
+    use remu64::memory::MemoryTrait;
+    let file = small_file();
+    let base = file.base();
+    // A captured range that starts inside a page: the file's bytes before
+    // it stop where it starts.
+    let captured = base + 0x1800;
+    let dump = Flat {
+        start: captured,
+        bytes: vec![0xAA; 0x800],
+    };
+    let mut view = CapturedOverFile::new(&dump, base, &file, vec![(captured, captured + 0x800)]);
+    let mut buf = vec![0u8; 0x3000];
+    view.read(base, &mut buf).expect("the module reads whole");
+    assert_eq!(&buf[..2], b"MZ", "the headers are the file's");
+    assert!(
+        buf[0x1000..0x1800].iter().all(|b| *b == 0xC3),
+        "the file's bytes up to the captured range"
+    );
+    assert!(
+        buf[0x1800..0x2000].iter().all(|b| *b == 0xAA),
+        "the captured range is the dump's"
+    );
+    assert!(
+        buf[0x2000..].iter().all(|b| *b == 0x22),
+        "the page after it is the file's"
+    );
+    assert!(view.permissions(base + 0x2000).is_ok());
+    assert!(
+        view.permissions(base + 0x10_0000).is_err(),
+        "past the module"
+    );
+    // Read-only.
+    assert!(view.map(base, 0x1000, remu64::Permission::ALL).is_err());
+    assert!(view.unmap(base, 0x1000).is_err());
+    assert!(view.protect(base, 0x1000, remu64::Permission::ALL).is_err());
+}
+
+/// The file's headers over captured pages whose own headers are not a PE's
+/// (task K3h-g): the header span is the file's; a captured region that
+/// starts below the module and runs into the span is cut at the module's
+/// base, by a read and by `stretch_at`.
+#[test]
+fn the_files_headers_lie_over_the_captured_pages_and_cut_what_runs_into_them() {
+    use crate::data_map::dump::FileHeaders;
+    use remu64::memory::{MemoryTrait, Stretch};
+    let file = small_file();
+    let base = file.base();
+    let below = base - 0x1000;
+    let dump = Flat {
+        start: below,
+        bytes: (0..0x3000u32).map(|i| (i % 251) as u8).collect(),
+    };
+    let mut view = FileHeaders::new(&dump, base, &file);
+    // A region below the base is cut at the base.
+    let region = view.find_region(base - 0x10).expect("captured");
+    assert_eq!((region.address, region.data.len()), (base - 0x10, 0x10));
+    let expect: Vec<u8> = (0xFF0..0x1000u32).map(|i| (i % 251) as u8).collect();
+    assert_eq!(region.data, &expect[..], "the bytes at the address asked");
+    let mut buf = [0u8; 0x20];
+    view.read(base - 0x10, &mut buf)
+        .expect("reads across the base");
+    assert_eq!(&buf[..0x10], &expect[..]);
+    assert_eq!(&buf[0x10..0x12], b"MZ", "the header span is the file's");
+    // Past the header page the dump answers.
+    let mut word = [0u8; 4];
+    view.read(base + 0x1000, &mut word).expect("captured");
+    let at = (0x2000u32..0x2004)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    assert_eq!(&word[..], &at[..]);
+    // What the memory says, cut the same way.
+    assert_eq!(view.stretch_at(base - 0x10), Stretch::Held { end: base });
+    assert_eq!(
+        view.stretch_at(below - 0x10),
+        Stretch::Absent { end: below }
+    );
+    assert_eq!(view.stretch_at(base), Stretch::Held { end: base + 0x1000 });
+    assert_eq!(
+        view.stretch_at(base + 0x1000),
+        Stretch::Held {
+            end: below + 0x3000
+        },
+        "above the base nothing is cut"
+    );
+    assert!(view.map(base, 0x1000, remu64::Permission::ALL).is_err());
+    assert!(view.unmap(base, 0x1000).is_err());
+    assert!(view.protect(base, 0x1000, remu64::Permission::ALL).is_err());
 }

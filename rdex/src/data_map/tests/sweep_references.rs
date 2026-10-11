@@ -19,8 +19,19 @@ fn gathered(
 ) -> (Found, Diagnostics, Vec<PartialReason>) {
     let mut diagnostics = Diagnostics::new();
     let mut partial = Vec::new();
+    let parsed = ParsedImage::new(image);
+    let checkpoint = Checkpoint::never();
+    let scanned = super::super::references::scan(
+        &parsed,
+        ceilings,
+        &checkpoint,
+        &mut diagnostics,
+        &mut partial,
+    )
+    .expect("no probe");
     let found = gather(
-        &ParsedImage::new(image),
+        &parsed,
+        scanned,
         &[],
         relocated_words_read,
         ceilings,
@@ -250,11 +261,15 @@ fn a_string_in_a_writable_section_is_not_read() {
     );
 }
 
-/// Each referenced address costs `MAX_DATA_STRING_BYTES + 2` bytes of the
-/// scan budget (room for both readings and their terminators), and an
-/// address whose window lands exactly on the budget is still read.
+/// Each reading is charged by the bytes it looks at, up to its terminator or
+/// the first unit no string holds (task K3h-g; the whole window of
+/// `MAX_DATA_STRING_BYTES + 2` was charged before, 18 bytes an address
+/// here). A chunk is charged before it is looked at and what lies past the
+/// stop is given back: `first\0` costs 6 narrow bytes and 4 wide ones (the
+/// unit `fi` is above Latin-1, and the unit after it goes with it), `second\0`
+/// 7 and 4, `third\0` 6 and 4, 31 in all.
 #[test]
-fn the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget() {
+fn the_string_scan_spends_what_each_reading_looks_at_and_reads_up_to_the_budget() {
     let mut rdata = Vec::new();
     put(&mut rdata, 0x10, b"first\0");
     put(&mut rdata, 0x40, b"second\0");
@@ -266,6 +281,36 @@ fn the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget() 
         .lea_rcx(0x2070)
         .done();
     let image = x64_rdata(code, rdata);
+    let scan_reached = |partial: &[PartialReason]| -> Vec<(u64, u64)> {
+        partial
+            .iter()
+            .filter_map(|r| match r {
+                PartialReason::Ceiling {
+                    limit: "MAX_DATA_STRING_SCAN_BYTES",
+                    cap,
+                    reached,
+                } => Some((*cap, *reached)),
+                _ => None,
+            })
+            .collect()
+    };
+    // 45: the third address's wide chunk (18) fits after 27 spent; all three
+    // are read for 31, and no ceiling is reached. The old charge, 54 for
+    // three windows, left the third unread.
+    let ceilings = Ceilings {
+        string_bytes: 16,
+        string_scan: 45,
+        ..Ceilings::default()
+    };
+    let (found, diagnostics, partial) = gathered(&image, true, &ceilings);
+    assert_eq!(
+        string_spans(&found),
+        vec![(0x2010, 0x2016), (0x2040, 0x2047), (0x2070, 0x2076)],
+        "three short strings fit a budget below three windows: {diagnostics}"
+    );
+    assert_eq!(scan_reached(&partial), vec![], "no ceiling: {diagnostics}");
+    // 36: after 21 spent, the third address's first narrow chunk (17) does
+    // not fit; the count reached is what was spent.
     let ceilings = Ceilings {
         string_bytes: 16,
         string_scan: 36,
@@ -275,23 +320,12 @@ fn the_string_scan_spends_cap_plus_two_per_address_and_reads_up_to_the_budget() 
     assert_eq!(
         string_spans(&found),
         vec![(0x2010, 0x2016), (0x2040, 0x2047)],
-        "two windows of 16 + 2 bytes fill the budget of 36 exactly: {diagnostics}"
+        "{diagnostics}"
     );
-    let reached: Vec<(u64, u64)> = partial
-        .iter()
-        .filter_map(|r| match r {
-            PartialReason::Ceiling {
-                limit: "MAX_DATA_STRING_SCAN_BYTES",
-                cap,
-                reached,
-            } => Some((*cap, *reached)),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        reached,
-        vec![(36, 36)],
-        "the third address is past the budget, and 36 bytes were scanned"
+        scan_reached(&partial),
+        vec![(36, 21)],
+        "the third address is past the budget, and 21 bytes were looked at"
     );
 }
 
@@ -612,5 +646,115 @@ fn a_word_whose_value_is_the_images_end_is_not_a_pointer() {
         string_spans(&found),
         vec![(0x2010, 0x2013)],
         "base + 0x3141 is the image's end and no address of it; base + 0x3140 is its last byte"
+    );
+}
+
+// ===========================================================================
+// Task K3h-g: the scan charged by what it looks at
+// ===========================================================================
+
+/// A string longer than one scan chunk (256 bytes) is read chunk after
+/// chunk from where it starts, whole.
+#[test]
+fn a_string_longer_than_a_scan_chunk_is_read_whole() {
+    let mut rdata = vec![0u8; 0x400];
+    let text: Vec<u8> = (0..300u32).map(|i| b'a' + (i % 26) as u8).collect();
+    put(&mut rdata, 0x10, &text);
+    let image = x64_rdata(Code::new().lea_rcx(0x2010).done(), rdata);
+    let (found, diagnostics, _) = gathered(&image, true, &Ceilings::default());
+    assert_eq!(
+        string_spans(&found),
+        vec![(0x2010, 0x2010 + 301)],
+        "{diagnostics}"
+    );
+}
+
+/// A wide reading the budget cannot pay for leaves its address unread, as
+/// a narrow one does, and the `PE0259` counts every address left: here the
+/// first and second addresses' narrow readings fit (6 and 7 bytes, a 17-byte
+/// chunk charged first) and their wide ones (18) do not; the third's narrow
+/// one does not either.
+#[test]
+fn an_address_whose_wide_reading_the_budget_cannot_pay_for_is_unread() {
+    let mut rdata = Vec::new();
+    put(&mut rdata, 0x10, b"first\0");
+    put(&mut rdata, 0x40, b"second\0");
+    put(&mut rdata, 0x70, b"third\0");
+    rdata.resize(0x100, 0);
+    let code = Code::new()
+        .lea_rcx(0x2010)
+        .lea_rcx(0x2040)
+        .lea_rcx(0x2070)
+        .done();
+    let image = x64_rdata(code, rdata);
+    let ceilings = Ceilings {
+        string_bytes: 16,
+        string_scan: 23,
+        ..Ceilings::default()
+    };
+    let (found, diagnostics, _) = gathered(&image, true, &ceilings);
+    assert_eq!(string_spans(&found), vec![], "{diagnostics}");
+    let ceiling = diagnostics.by_code(DATA_MAP_CEILING);
+    assert_eq!(ceiling.len(), 1, "{diagnostics}");
+    assert!(
+        ceiling[0]
+            .message
+            .contains("the 3 referenced address(es) past it are not read as strings"),
+        "{}",
+        ceiling[0].message
+    );
+}
+
+/// The `MAX_DATA_STRING_BYTES` `PE0259` names the longest run past the cap,
+/// whichever order the runs come in, and a run that ends at its section's
+/// end is not taken for one as long that ends at its terminator.
+#[test]
+fn the_string_cap_names_the_longest_run_past_it() {
+    let reached = |rdata: Vec<u8>, refs: &[u32]| -> String {
+        let mut code = Code::new();
+        for &at in refs {
+            code.lea_rcx(at);
+        }
+        let image = x64_rdata(code.done(), rdata);
+        let ceilings = Ceilings {
+            string_bytes: 0x100,
+            ..Ceilings::default()
+        };
+        let (_, diagnostics, _) = gathered(&image, true, &ceilings);
+        let ceiling = diagnostics.by_code(DATA_MAP_CEILING);
+        ceiling
+            .iter()
+            .find(|d| d.message.contains("MAX_DATA_STRING_BYTES"))
+            .map(|d| d.message.clone())
+            .unwrap_or_default()
+    };
+    // A short run past the cap, then a longer one.
+    let mut rdata = vec![b'A'; 0x180];
+    rdata.push(0);
+    rdata.resize(0x200, 0);
+    rdata.extend(std::iter::repeat_n(b'B', 0x300));
+    rdata.push(0);
+    rdata.resize(0x600, 0);
+    let message = reached(rdata, &[0x2000, 0x2200]);
+    assert!(
+        message.contains("the count reached is 768,")
+            && message.contains("the longest runs 768 bytes to its terminator"),
+        "{message}"
+    );
+    // A run of 0x180 to its terminator, then one of 0x180 to its section's
+    // end: the first is named.
+    let mut rdata = vec![b'A'; 0x180];
+    rdata.push(0);
+    rdata.resize(0x280, 0);
+    rdata.extend(std::iter::repeat_n(b'B', 0x180));
+    assert_eq!(
+        rdata.len(),
+        0x400,
+        "the section's file bytes end with the run"
+    );
+    let message = reached(rdata, &[0x2000, 0x2280]);
+    assert!(
+        message.contains("the longest runs 384 bytes to its terminator"),
+        "{message}"
     );
 }

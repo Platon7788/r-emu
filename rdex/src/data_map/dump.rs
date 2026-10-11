@@ -4,10 +4,12 @@
 //!
 //! # Values
 //!
-//! The static map is built from the module's file where this machine has
-//! it, mapped at the module's base (relocations applied), so the file's
-//! bytes are what the process started from. Every item, at every level, is
-//! read from the dump in 4 KiB pieces and compared with the file:
+//! The static map is built from the module as the process had it: its
+//! captured pages, with the module's file (where this machine has it,
+//! mapped at the module's base, relocations applied) filling only the pages
+//! the dump did not capture (`of_module`, task K3h-g; until then it was
+//! built from the file whenever there was one). Every item, at every level, is read from the
+//! dump in 4 KiB pieces and compared with the file:
 //!
 //! * every byte captured: [`ValueOrigin::DumpEqualsFile`] or
 //!   [`ValueOrigin::DumpDiffers`] (a zero-fill byte the dump holds as zero
@@ -20,9 +22,9 @@
 //!   [`ValueOrigin::NotCaptured`], and no current value. Each such section
 //!   gets one `PE0261` naming the bytes missing.
 //!
-//! Without a file the static map is the image as the dump holds it, and a
-//! captured item's value is [`ValueOrigin::Memory`]: nothing to compare it
-//! with. Each piece is charged to [`MAX_DATA_DUMP_COMPARE_BYTES`] before it
+//! Without a file, or with one set aside because its section table is not
+//! the captured one (`PE0262`), a captured item's value is
+//! [`ValueOrigin::Memory`]: nothing to compare it with. Each piece is charged to [`MAX_DATA_DUMP_COMPARE_BYTES`] before it
 //! is read; past it the items left keep [`ValueOrigin::Memory`], a `PE0259`
 //! names the bytes compared, and the map is partial.
 //!
@@ -108,8 +110,8 @@ use super::{
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::diagnostics::{
     CRT_ENTRY_NOT_FUNCTION, DATA_MAP_CEILING, DATA_MAP_SOURCE_REFUSED, DATA_NOT_CAPTURED,
-    Diagnostics, INITIALIZER_CLASS_CONTESTED, ONEXIT_TABLE_FOREIGN, ONEXIT_TABLE_UNDECODABLE,
-    Refusal,
+    DUMP_IMAGE_DIFFERS_FROM_FILE, Diagnostics, INITIALIZER_CLASS_CONTESTED, ONEXIT_TABLE_FOREIGN,
+    ONEXIT_TABLE_UNDECODABLE, Refusal,
 };
 use crate::evidence::{ObservedEvidence, ProofStep, Tier};
 use crate::limits::{
@@ -117,6 +119,8 @@ use crate::limits::{
     MAX_ONEXIT_ENTRIES,
 };
 use minidump::Module;
+use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
+use remu64::{AccessKind, EmulatorError, Permission};
 
 use crate::minidump_loader::MinidumpLoader;
 use crate::minidump_modules::{DumpWithDiskImages, SetModule};
@@ -164,6 +168,13 @@ pub(super) trait DumpSource {
     fn read_file(&self, rva: u32, buf: &mut [u8]) -> bool;
     /// Whether the module's file stands in for it.
     fn has_file(&self) -> bool;
+    /// The ranges, `[start, end)` as addresses and sorted, where the file
+    /// stands in for what the dump did not capture (its headers and the
+    /// sections the process cannot write, less the IAT): where the captured
+    /// bytes are compared with the file's (task K3h-g). Empty without a file.
+    fn served(&self) -> &[(u64, u64)] {
+        &[]
+    }
     /// The base and the run-time `__security_cookie` of the module holding
     /// `va`, or why they are not read.
     fn cookie_of_module_at(&self, va: u64) -> Result<(u64, u64), String>;
@@ -238,8 +249,32 @@ impl Facts {
 // ===========================================================================
 // The door
 // ===========================================================================
-
-/// The dump door's body: the static map, then [`apply`].
+/// The dump door's body: the static map of the module as the process had
+/// it, then [`apply`].
+///
+/// **The image is the captured one** (task K3h-g). Until then the static map
+/// was built from the module's file whenever the disk-image search accepted
+/// one, so a module whose file is not what was mapped (a packed or
+/// protected image, unpacked at run time) was mapped as its file: on the
+/// owner's large real-world dump, a game-engine DLL's dump door gave 44
+/// items where the memory door over the same mapped image gave 11,038. Now:
+///
+/// * the image is read out of the dump with the file under it
+///   (`CapturedOverFile`): every captured page is the dump's, and the file
+///   fills only the pages the dump did not capture (a writable section too:
+///   its file bytes are what the process started from, and the values say
+///   they were not captured);
+/// * the headers and the section table are the captured ones when captured.
+///   Where they differ from the file's (section count, name, RVA, virtual
+///   size, characteristics), the file is not that image: it is set aside,
+///   the image is read from the dump alone, every value is
+///   [`ValueOrigin::Memory`], and a `PE0262` names the first difference;
+/// * captured headers that are not a PE's (an anti-dump header scramble),
+///   with a file whose identity holds: the file's headers lay out the
+///   captured pages, the file fills nothing else, and a `PE0262` says so;
+/// * captured bytes of a range the file stands in for that differ from the
+///   file's are counted per section in a `PE0262` note ([`apply`]): the
+///   captured bytes win.
 pub(super) fn of_module(
     loader: &MinidumpLoader<'_>,
     module: &SetModule,
@@ -249,70 +284,93 @@ pub(super) fn of_module(
 ) -> Result<DataMap, Cancelled> {
     let memory = loader.memory_with_disk_images();
     let ceilings = Ceilings::default();
+    let base = module.base;
     // The disk-image search reads and maps the module's file (348 MB for a
     // Chromium image): asked per chunk read and per load (task K3h-f).
-    let file = memory.disk_image_under(module.base, checkpoint)?;
-    let (mut map, hints, facts) = match file {
-        Some(file) => {
-            let parsed = ParsedImage::new(file);
-            let (map, hints) = super::build_with_hints(
+    let mut file = memory.disk_image_under(base, checkpoint)?;
+    let mut set_aside: Option<String> = None;
+    let mut image = match file {
+        // Every page the dump captured is the dump's; the file, whose
+        // identity the search checked, fills every other page of the module.
+        Some(disk) => {
+            let captured = merged(memory.dump().memory_ranges());
+            let filled = CapturedOverFile::new(memory.dump(), base, disk, captured);
+            read_image(&filled, base, checkpoint)?
+        }
+        None => read_image(&memory, base, checkpoint)?,
+    };
+    match (&image, file) {
+        (Ok(captured), Some(disk)) => {
+            if let Some(why) = layout_difference(captured, disk) {
+                set_aside = Some(format!(
+                    "the section table the dump captured for the module at {base:#x} differs from its file's ({why}): the file is not the image the process had, so it is set aside and fills no page, and the map is of the captured pages alone"
+                ));
+                file = None;
+                let dump_alone = read_image(memory.dump(), base, checkpoint)?;
+                checkpoint.release(std::mem::replace(&mut image, dump_alone));
+            }
+        }
+        (Err(error), Some(disk)) => {
+            let laid_out = FileHeaders::new(memory.dump(), base, disk);
+            let read = read_image(&laid_out, base, checkpoint)?;
+            if read.is_ok() {
+                set_aside = Some(format!(
+                    "the headers the dump captured for the module at {base:#x} are not a PE's ({error:#}): the headers of its file, whose identity the disk-image search checked, lay out the captured pages, and the file fills no other page"
+                ));
+                file = None;
+                image = read;
+            }
+        }
+        _ => {}
+    }
+    let origin = if file.is_some() {
+        ValueOrigin::File
+    } else {
+        ValueOrigin::Memory
+    };
+    let (mut map, hints, facts) = match image {
+        Ok(image) => {
+            let parsed = ParsedImage::new(&image);
+            let built = super::build_with_hints(
                 &parsed,
                 &DataMapInputs::new(),
                 options,
                 &ceilings,
-                ValueOrigin::File,
+                origin,
                 checkpoint,
-            )?;
+            );
             let facts = Facts::of(&parsed);
+            drop(parsed);
+            checkpoint.release(image);
+            let (map, hints) = built?;
             (map, hints, facts)
         }
-        None => {
-            let image = PeImage::from_mapped_memory_under(&memory, module.base, checkpoint);
-            if checkpoint.was_cancelled() {
-                checkpoint.bury(image);
-                return Err(Cancelled);
-            }
-            match image {
-                Ok(image) => {
-                    let parsed = ParsedImage::new(&image);
-                    let built = super::build_with_hints(
-                        &parsed,
-                        &DataMapInputs::new(),
-                        options,
-                        &ceilings,
-                        ValueOrigin::Memory,
-                        checkpoint,
-                    );
-                    let facts = Facts::of(&parsed);
-                    drop(parsed);
-                    checkpoint.release(image);
-                    let (map, hints) = built?;
-                    (map, hints, facts)
-                }
-                Err(error) => {
-                    let mut diagnostics = Diagnostics::new();
-                    diagnostics.push(super::sources::source_refused(
-                        "image headers",
-                        &format!(
-                            "the module at {:#x} was not read from the dump: {error:#}",
-                            module.base
-                        ),
-                    ));
-                    return Ok(DataMap {
-                        base: module.base,
-                        items: Vec::new(),
-                        crt_tables: super::CrtTables::default(),
-                        atexit: Vec::new(),
-                        diagnostics,
-                        status: DataMapStatus::Partial(vec![PartialReason::SourceRefused {
-                            source: "image headers",
-                        }]),
-                    });
-                }
-            }
+        Err(error) => {
+            let mut diagnostics = Diagnostics::new();
+            diagnostics.push(super::sources::source_refused(
+                "image headers",
+                &format!("the module at {base:#x} was not read from the dump: {error:#}"),
+            ));
+            return Ok(DataMap {
+                base,
+                items: Vec::new(),
+                crt_tables: super::CrtTables::default(),
+                atexit: Vec::new(),
+                diagnostics,
+                status: DataMapStatus::Partial(vec![PartialReason::SourceRefused {
+                    source: "image headers",
+                }]),
+            });
         }
     };
-    let source = LoaderSource::new(loader, &memory, file, checkpoint);
+    if let Some(why) = set_aside {
+        map.diagnostics.push(Refusal::degraded(
+            "dump image",
+            why,
+            DUMP_IMAGE_DIFFERS_FROM_FILE,
+        ));
+    }
+    let source = LoaderSource::new(loader, &memory, base, file, checkpoint);
     apply(
         &mut map,
         &hints,
@@ -326,6 +384,272 @@ pub(super) fn of_module(
     Ok(map)
 }
 
+/// The module at `base` read out of `memory`, `Err(Cancelled)` for a cancel
+/// (the partial image freed off the thread).
+fn read_image(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<anyhow::Result<PeImage>, Cancelled> {
+    let image = PeImage::from_mapped_memory_under(memory, base, checkpoint);
+    if checkpoint.was_cancelled() {
+        checkpoint.bury(image);
+        return Err(Cancelled);
+    }
+    Ok(image)
+}
+
+/// The first difference between two images' section tables, by count, then
+/// per section by name, RVA, virtual size and characteristics (the sizes
+/// of raw data are not compared: an image read out of memory states its
+/// mapped sizes there).
+pub(super) fn layout_difference(captured: &PeImage, file: &PeImage) -> Option<String> {
+    let (ours, theirs) = (captured.sections(), file.sections());
+    if ours.len() != theirs.len() {
+        return Some(format!(
+            "{} sections captured, {} in the file",
+            ours.len(),
+            theirs.len()
+        ));
+    }
+    ours.iter().zip(theirs).enumerate().find_map(|(index, (a, b))| {
+        let (what, captured, file) = if a.name != b.name {
+            ("name", format!("{:?}", a.name), format!("{:?}", b.name))
+        } else if a.rva != b.rva {
+            ("RVA", format!("{:#x}", a.rva), format!("{:#x}", b.rva))
+        } else if a.virtual_size != b.virtual_size {
+            (
+                "virtual size",
+                format!("{:#x}", a.virtual_size),
+                format!("{:#x}", b.virtual_size),
+            )
+        } else if a.characteristics != b.characteristics {
+            (
+                "characteristics",
+                format!("{:#x}", a.characteristics),
+                format!("{:#x}", b.characteristics),
+            )
+        } else {
+            return None;
+        };
+        Some(format!(
+            "section {index}, at RVA {:#x}: its {what} is {captured} captured and {file} in the file",
+            a.rva
+        ))
+    })
+}
+
+/// A dump's memory with the module's file under it (task K3h-g): a page the
+/// dump captured is the dump's, and every other byte of the module is the
+/// file's, headers, writable sections and IAT included. This is the image
+/// the static map is built from, the process's where it was captured and
+/// the image it started from elsewhere; [`DumpWithDiskImages`] serves less
+/// (no writable section, no IAT), because a reader of it takes what it
+/// serves for the process's bytes, which the dump door's values do not
+/// (they compare and say [`ValueOrigin::NotCaptured`] themselves). Read-only.
+pub(super) struct CapturedOverFile<'m> {
+    dump: &'m dyn MemoryTrait,
+    file: &'m PeImage,
+    base: u64,
+    /// The dump's captured ranges, sorted and merged.
+    captured: Vec<(u64, u64)>,
+}
+
+impl<'m> CapturedOverFile<'m> {
+    pub(super) fn new(
+        dump: &'m dyn MemoryTrait,
+        base: u64,
+        file: &'m PeImage,
+        captured: Vec<(u64, u64)>,
+    ) -> Self {
+        CapturedOverFile {
+            dump,
+            file,
+            base,
+            captured,
+        }
+    }
+
+    /// Where the dump's next captured range starts above `addr`.
+    fn next_captured_after(&self, addr: u64) -> u64 {
+        let index = self.captured.partition_point(|&(start, _)| start <= addr);
+        self.captured
+            .get(index)
+            .map_or(u64::MAX, |&(start, _)| start)
+    }
+
+    /// The file's bytes at `addr`, up to the next captured range.
+    fn file_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        let offset = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        // At most a page past `addr`: the image is read a page at a time.
+        let room = usize::try_from(self.next_captured_after(addr) - addr)
+            .unwrap_or(usize::MAX)
+            .min(PIECE as usize);
+        let data = crate::work_meter::image(self.file).view_at(offset, room)?;
+        Some(MemoryRegionRef {
+            address: addr,
+            data,
+            permissions: Permission::READ,
+        })
+    }
+}
+
+impl MemoryTrait for CapturedOverFile<'_> {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        self.dump
+            .find_region(addr)
+            .or_else(|| self.file_region(addr))
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        match self.dump.permissions(addr) {
+            Ok(permissions) => Ok(permissions),
+            Err(error) => match self.file_region(addr) {
+                Some(region) => Ok(region.permissions),
+                None => Err(error),
+            },
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "the dump door's captured-over-file view is read-only".into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "the dump door's captured-over-file view is read-only".into(),
+        ))
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::PermissionDenied {
+            address: addr,
+            size,
+            kind: AccessKind::Write,
+        })
+    }
+}
+
+/// A dump's memory with the headers of the module's file over the module's
+/// header page (task K3h-g): the headers of a module whose headers the dump
+/// did not capture, and how the captured pages of a module whose captured
+/// headers are not a PE's are laid out. Read-only.
+pub(super) struct FileHeaders<'m> {
+    inner: &'m dyn MemoryTrait,
+    base: u64,
+    headers: Vec<u8>,
+}
+
+impl<'m> FileHeaders<'m> {
+    pub(super) fn new(inner: &'m dyn MemoryTrait, base: u64, file: &PeImage) -> Self {
+        // `SizeOfHeaders` rounded up to the page the loader maps it in.
+        let span = usize::try_from(file.size_of_headers())
+            .ok()
+            .and_then(|n| n.checked_next_multiple_of(PIECE as usize))
+            .unwrap_or(0);
+        let headers = crate::work_meter::image(file)
+            .get(0..span.min(file.image().len()))
+            .map(|bytes| bytes.into_owned())
+            .unwrap_or_default();
+        FileHeaders {
+            inner,
+            base,
+            headers,
+        }
+    }
+
+    /// The offset of `addr` inside the header span.
+    fn in_headers(&self, addr: u64) -> Option<usize> {
+        let offset = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        (offset < self.headers.len()).then_some(offset)
+    }
+}
+
+impl MemoryTrait for FileHeaders<'_> {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        match self.in_headers(addr) {
+            Some(offset) => Some(MemoryRegionRef {
+                address: addr,
+                data: &self.headers[offset..],
+                permissions: Permission::READ,
+            }),
+            None => {
+                let region = self.inner.find_region(addr)?;
+                // A region of the dump that starts below the header span and
+                // runs into it is cut at the span's start.
+                if addr < self.base {
+                    let room = usize::try_from(self.base - addr).unwrap_or(usize::MAX);
+                    let skip = usize::try_from(addr - region.address).ok()?;
+                    let data = region.data.get(skip..)?;
+                    return Some(MemoryRegionRef {
+                        address: addr,
+                        data: &data[..data.len().min(room)],
+                        permissions: region.permissions,
+                    });
+                }
+                Some(region)
+            }
+        }
+    }
+
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        let span_end = self.base.saturating_add(self.headers.len() as u64);
+        if self.in_headers(addr).is_some() {
+            return Stretch::Held { end: span_end };
+        }
+        let cut = |end: u64| {
+            if addr < self.base {
+                end.min(self.base)
+            } else {
+                end
+            }
+        };
+        match self.inner.stretch_at(addr) {
+            Stretch::Held { end } => Stretch::Held { end: cut(end) },
+            Stretch::Absent { end } => Stretch::Absent { end: cut(end) },
+            Stretch::Zero { end } => Stretch::Zero { end: cut(end) },
+            other => other,
+        }
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        match self.in_headers(addr) {
+            Some(_) => Ok(Permission::READ),
+            None => self.inner.permissions(addr),
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "the dump door's header overlay is a read-only view".into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "the dump door's header overlay is a read-only view".into(),
+        ))
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::PermissionDenied {
+            address: addr,
+            size,
+            kind: AccessKind::Write,
+        })
+    }
+}
+
 /// The dump as [`DumpSource`] reads it: the loader's captured ranges, the
 /// raw dump's bytes, the module's file.
 struct LoaderSource<'l, 'c, 'p> {
@@ -333,6 +657,8 @@ struct LoaderSource<'l, 'c, 'p> {
     memory: &'l DumpWithDiskImages<'l>,
     file: Option<&'l PeImage>,
     captured: Vec<(u64, u64)>,
+    /// Where the file stands in, when it is not set aside.
+    served: Vec<(u64, u64)>,
     checkpoint: &'c Checkpoint<'p>,
 }
 
@@ -340,14 +666,20 @@ impl<'l, 'c, 'p> LoaderSource<'l, 'c, 'p> {
     fn new(
         loader: &'l MinidumpLoader<'l>,
         memory: &'l DumpWithDiskImages<'l>,
+        base: u64,
         file: Option<&'l PeImage>,
         checkpoint: &'c Checkpoint<'p>,
     ) -> Self {
+        let served = match file {
+            Some(_) => memory.served_ranges(base).unwrap_or_default(),
+            None => Vec::new(),
+        };
         LoaderSource {
             loader,
             memory,
             file,
             captured: merged(memory.dump().memory_ranges()),
+            served,
             checkpoint,
         }
     }
@@ -397,6 +729,10 @@ impl DumpSource for LoaderSource<'_, '_, '_> {
 
     fn has_file(&self) -> bool {
         self.file.is_some()
+    }
+
+    fn served(&self) -> &[(u64, u64)] {
+        &self.served
     }
 
     fn cookie_of_module_at(&self, va: u64) -> Result<(u64, u64), String> {
@@ -505,6 +841,7 @@ pub(super) fn apply(
     map.items = items;
     valued?;
     not_captured(&mut run)?;
+    file_differences(&mut run)?;
     if let Some(census) = census {
         join(map, census, &mut run)?;
     }
@@ -826,6 +1163,77 @@ fn not_captured(run: &mut Run<'_, '_, '_>) -> Result<(), Cancelled> {
                 "the dump does not capture {missing} of the {size} bytes of the section {name} at {start:#x}, and no file stands in for them: the items over them carry the value `not captured`"
             ),
             DATA_NOT_CAPTURED,
+        ));
+    }
+    Ok(())
+}
+
+/// A `PE0262` note counting, per section, the captured bytes the file
+/// stands in for ([`DumpSource::served`]) that differ from the file's (task
+/// K3h-g): the captured bytes are the map's either way. The work is the
+/// captured part of the served ranges, which lie inside the module, so it
+/// is bounded by `SizeOfImage` (at most `MAX_IMAGE_SIZE`); each 4 KiB piece
+/// asks the probe before it is read.
+fn file_differences(run: &mut Run<'_, '_, '_>) -> Result<(), Cancelled> {
+    let source = run.source;
+    let served = source.served();
+    if served.is_empty() {
+        return Ok(());
+    }
+    let mut per: BTreeMap<String, u64> = BTreeMap::new();
+    let mut dump_piece = [0u8; PIECE as usize];
+    let mut file_piece = [0u8; PIECE as usize];
+    for &(start, end) in served {
+        let captured = source.captured();
+        let mut i = captured.partition_point(|r| r.1 <= start);
+        while let Some(&(a, b)) = captured.get(i) {
+            if a >= end {
+                break;
+            }
+            let mut at = a.max(start);
+            let stop = b.min(end);
+            while at < stop {
+                if run.stride.tick() {
+                    return Err(Cancelled);
+                }
+                // `n` is at most PIECE.
+                let n = (stop - at).min(PIECE);
+                let Some(rva) = at
+                    .checked_sub(run.base)
+                    .and_then(|offset| u32::try_from(offset).ok())
+                else {
+                    break;
+                };
+                let dump = &mut dump_piece[..n as usize];
+                let file = &mut file_piece[..n as usize];
+                if source.read_dump(at, dump) && source.read_file(rva, file) && dump != file {
+                    let differing = dump.iter().zip(file.iter()).filter(|(x, y)| x != y).count();
+                    let name = run
+                        .facts
+                        .section_at(rva)
+                        .map_or_else(|| "headers".to_string(), |s| s.name.clone());
+                    let count = per.entry(name).or_default();
+                    *count = count.saturating_add(differing as u64);
+                }
+                at += n;
+            }
+            i += 1;
+        }
+    }
+    if !per.is_empty() {
+        let listed: Vec<String> = per
+            .iter()
+            .take(LISTED)
+            .map(|(name, n)| format!("{name:?} {n}"))
+            .collect();
+        run.diagnostics.push(Refusal::note(
+            "dump image",
+            format!(
+                "captured bytes of the module at {:#x} differ from its file where the file would stand in for them (the headers and the sections the process cannot write), in bytes per section: {}; the captured bytes are the map's",
+                run.base,
+                listed.join(", ")
+            ),
+            DUMP_IMAGE_DIFFERS_FROM_FILE,
         ));
     }
     Ok(())
@@ -1510,6 +1918,7 @@ fn make_table_item(
         name: None,
         tier,
         proofs: vec![proof],
+        repeated_proofs: Vec::new(),
         contested: Vec::new(),
         children,
         value,
@@ -1575,6 +1984,7 @@ fn cut(item: DataItem, lo: u32, hi: u32) -> (Option<DataItem>, Option<DataItem>,
             name: None,
             tier: tier.clone(),
             proofs: Vec::new(),
+            repeated_proofs: Vec::new(),
             contested: Vec::new(),
             children,
             value,

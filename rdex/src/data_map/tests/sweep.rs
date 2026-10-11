@@ -34,6 +34,7 @@ fn item(
         name: None,
         tier: Tier::Proven,
         proofs,
+        repeated_proofs: Vec::new(),
         contested: Vec::new(),
         children,
         value: ValueOrigin::File,

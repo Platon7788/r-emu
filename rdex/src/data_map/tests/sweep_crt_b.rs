@@ -203,6 +203,7 @@ fn search(
         width: if image.is_64_bit() { 8 } else { 4 },
         relocated,
         certificates,
+        named: &[],
     };
     crt::find(&inputs, &Checkpoint::never()).expect("no probe")
 }

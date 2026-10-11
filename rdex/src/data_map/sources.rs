@@ -391,6 +391,19 @@ pub(super) fn gather(
         _ => Vec::new(),
     };
 
+    // --- The code's data references (task K3f), read before the CRT search
+    // (task K3h-g), which holds a table found by its bracket shape alone to
+    // the code naming both its brackets.
+    let mut scan_partial = Vec::new();
+    let mut scan_diagnostics = Diagnostics::new();
+    let scanned = super::references::scan(
+        parsed,
+        ceilings,
+        checkpoint,
+        &mut scan_diagnostics,
+        &mut scan_partial,
+    )?;
+
     // --- The CRT tables (task K3c): the POGO groups, the consumer calls and
     // the bracket bytes; the TLS callbacks tied to the TLS directory.
     let crt = super::crt::find(
@@ -404,6 +417,7 @@ pub(super) fn gather(
             width,
             relocated: &highlow_sites,
             certificates: options.runs_emulation_certificates(),
+            named: scanned.named(),
         },
         checkpoint,
     )?;
@@ -541,10 +555,13 @@ pub(super) fn gather(
         sink.push(c)?;
     }
     partial.extend(crt_partial);
+    partial.extend(scan_partial);
+    diagnostics.entries.extend(scan_diagnostics.entries);
 
     // --- The code's access widths and the referenced strings (task K3f).
     let found = super::references::gather(
         parsed,
+        scanned,
         &words,
         matches!(&*relocation_sites, Some(Ok(_))),
         ceilings,

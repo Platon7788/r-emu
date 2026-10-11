@@ -331,6 +331,7 @@ fn place_all_asks_the_probe_once_per_65536_steps_spent() {
     let checkpoint = Checkpoint::new(Some(&probe));
     let ceilings = Ceilings {
         proofs_per_item: 1024,
+        proofs_per_rule: 1024,
         ..Ceilings::default()
     };
     let mut arbiter = Arbiter::new(&ceilings, 0);
@@ -370,6 +371,7 @@ fn absorb_words_asks_the_probe_once_per_65536_steps_spent_from_where_it_starts()
     let checkpoint = Checkpoint::new(Some(&probe));
     let ceilings = Ceilings {
         proofs_per_item: 1024,
+        proofs_per_rule: 1024,
         ..Ceilings::default()
     };
     let mut arbiter = Arbiter::new(&ceilings, 0);

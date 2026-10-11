@@ -177,6 +177,7 @@ fn item(start: u32, end: u32, kind: ItemKind, tier: Tier) -> DataItem {
         name: None,
         tier,
         proofs: Vec::new(),
+        repeated_proofs: Vec::new(),
         contested: Vec::new(),
         children: Vec::new(),
         value: ValueOrigin::File,
