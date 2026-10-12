@@ -1,6 +1,7 @@
 //! The file door and the memory door of each ported reader held to each
 //! other over the same bytes (task ARCH-AUDIT-3a): `pe_debug` and
-//! `pe_exception`, over the committed coverage samples
+//! `pe_exception`, and since task ARCH-AUDIT-3b `pe_exports`, `pe_imports`
+//! and the delay-load imports, over the committed coverage samples
 //! (`remu64-coverage/samples/deep64.list` and `deep32.list`, both widths).
 //!
 //! # The three legs
@@ -25,9 +26,19 @@
 //!   refuse — the directory `Unreadable`, or the payload `NotRead` with the
 //!   `Unreadable` refusal — and agree with each other. Neither may answer
 //!   with the zeros a page it never saw would read as (defect D3).
+//!   Task ARCH-AUDIT-3b adds, one page at a time: the export directory, the
+//!   export address, name pointer and ordinal tables, an export name; the
+//!   import descriptors, a lookup table, a hint/name entry, the import
+//!   address table; the delay-load descriptors, a delay name table, a delay
+//!   hint/name entry, the delay import address table. A page the reader
+//!   reads must be refused `Unreadable` by both doors alike; a page it does
+//!   not read (an import address table behind a lookup table) must leave the
+//!   answer what it was with the page there. Neither is ever an answer read
+//!   from zeros.
 //! * **Floors** on what was compared, so the oracle cannot pass having
 //!   compared nothing: modules of each width, debug entries, `.pdata`
-//!   entries, and holes of each kind.
+//!   entries, export, import and delay-load directories and entries, and
+//!   holes of each kind.
 //!
 //! # Host requirements
 //!
@@ -97,13 +108,29 @@ mod host {
         PeExceptionError, PeRuntimeFunction, read_pe_exception_directory_from_memory_typed,
         read_pe_exception_directory_typed,
     };
+    use rdex::pe_exports::{
+        PeExport, PeExportsError, read_pe_exports_from_memory_with_notes_typed,
+        read_pe_exports_with_notes_typed,
+    };
     use rdex::pe_image::{PeImage, mapped_data_directory};
+    use rdex::pe_imports::{
+        ImportNote, PeImport, PeImportsError, read_pe_delay_imports_from_memory_typed,
+        read_pe_delay_imports_typed, read_pe_imports_from_memory_with_notes_typed,
+        read_pe_imports_with_notes_typed,
+    };
+    use rdex::pe_load_note::LoadNote;
     use remu64::memory::{MemoryTrait, OwnedMemory};
 
     /// `IMAGE_DIRECTORY_ENTRY_DEBUG`.
     const DEBUG: usize = 6;
     /// `IMAGE_DIRECTORY_ENTRY_EXCEPTION`.
     const EXCEPTION: usize = 3;
+    /// `IMAGE_DIRECTORY_ENTRY_EXPORT`.
+    const EXPORT: usize = 0;
+    /// `IMAGE_DIRECTORY_ENTRY_IMPORT`.
+    const IMPORT: usize = 1;
+    /// `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`.
+    const DELAY_IMPORT: usize = 13;
     const PAGE: u64 = 0x1000;
 
     // Measured 2026-10-12 on this host: 53 + 43 modules (the six optional
@@ -120,6 +147,26 @@ mod host {
     const FLOOR_DIRECTORY_HOLES: usize = 90;
     const FLOOR_PAYLOAD_HOLES: usize = 80;
     const FLOOR_PDATA_HOLES: usize = 50;
+    // Task ARCH-AUDIT-3b, measured 2026-10-12 on this host over the same
+    // 96 modules: 91 export, 94 import and 72 delay-load directories; 56,161
+    // exports, 32,378 imports and 14,648 delay-load imports; 364 holes under
+    // the export directory and its tables, 62 under an export name, 188 under
+    // import descriptors and lookup tables, 57 under a hint/name entry, 128
+    // under an import address table, 144 under delay-load descriptors and
+    // name tables, 19 under a delay-load hint/name entry.
+    const FLOOR_EXPORT_DIRECTORIES: usize = 85;
+    const FLOOR_EXPORTS: usize = 50_000;
+    const FLOOR_IMPORT_DIRECTORIES: usize = 88;
+    const FLOOR_IMPORTS: usize = 29_000;
+    const FLOOR_DELAY_DIRECTORIES: usize = 65;
+    const FLOOR_DELAY_IMPORTS: usize = 13_000;
+    const FLOOR_EXPORT_HOLES: usize = 340;
+    const FLOOR_EXPORT_NAME_HOLES: usize = 55;
+    const FLOOR_IMPORT_HOLES: usize = 175;
+    const FLOOR_IMPORT_STRING_HOLES: usize = 50;
+    const FLOOR_IAT_HOLES: usize = 115;
+    const FLOOR_DELAY_HOLES: usize = 130;
+    const FLOOR_DELAY_STRING_HOLES: usize = 15;
 
     #[derive(Default, Debug)]
     struct Tally {
@@ -131,6 +178,27 @@ mod host {
         directory_holes: usize,
         payload_holes: usize,
         pdata_holes: usize,
+        export_directories: usize,
+        exports: usize,
+        import_directories: usize,
+        imports: usize,
+        delay_directories: usize,
+        delay_imports: usize,
+        /// Holes under the export directory and its three tables.
+        export_holes: usize,
+        /// Holes under an export name on a page of its own.
+        export_name_holes: usize,
+        /// Holes under the import descriptors and a lookup table.
+        import_holes: usize,
+        /// Holes under a hint/name entry on a page of its own.
+        import_string_holes: usize,
+        /// Holes under an import or delay import address table the walk
+        /// does not read.
+        iat_holes: usize,
+        /// Holes under the delay-load descriptors and a delay name table.
+        delay_holes: usize,
+        /// Holes under a delay hint/name entry on a page of its own.
+        delay_string_holes: usize,
     }
 
     /// The sample: every path of both coverage lists present on this host.
@@ -303,6 +371,51 @@ mod host {
                 FLOOR_PAYLOAD_HOLES,
             ),
             (".pdata holes", tally.pdata_holes, FLOOR_PDATA_HOLES),
+            (
+                "export directories",
+                tally.export_directories,
+                FLOOR_EXPORT_DIRECTORIES,
+            ),
+            ("exports", tally.exports, FLOOR_EXPORTS),
+            (
+                "import directories",
+                tally.import_directories,
+                FLOOR_IMPORT_DIRECTORIES,
+            ),
+            ("imports", tally.imports, FLOOR_IMPORTS),
+            (
+                "delay-load directories",
+                tally.delay_directories,
+                FLOOR_DELAY_DIRECTORIES,
+            ),
+            (
+                "delay-load imports",
+                tally.delay_imports,
+                FLOOR_DELAY_IMPORTS,
+            ),
+            ("export holes", tally.export_holes, FLOOR_EXPORT_HOLES),
+            (
+                "export name holes",
+                tally.export_name_holes,
+                FLOOR_EXPORT_NAME_HOLES,
+            ),
+            ("import holes", tally.import_holes, FLOOR_IMPORT_HOLES),
+            (
+                "import hint/name holes",
+                tally.import_string_holes,
+                FLOOR_IMPORT_STRING_HOLES,
+            ),
+            (
+                "import address table holes",
+                tally.iat_holes,
+                FLOOR_IAT_HOLES,
+            ),
+            ("delay-load holes", tally.delay_holes, FLOOR_DELAY_HOLES),
+            (
+                "delay-load hint/name holes",
+                tally.delay_string_holes,
+                FLOOR_DELAY_STRING_HOLES,
+            ),
         ];
         for (what, compared, floor) in floors {
             assert!(
@@ -358,6 +471,7 @@ mod host {
                 exception_read_back.as_ref().map(Vec::len),
             ));
         }
+        compare_name_readers(name, image, &read_back, &memory, tally, failures);
         if let Ok(entries) = &debug_file {
             tally.debug_entries += entries.len();
         }
@@ -446,6 +560,8 @@ mod host {
             }
         }
 
+        holes_under_name_readers(name, image, &mut memory, tally, failures);
+
         // (b) A hole in the middle of the `.pdata` table.
         if let (Some((directory_rva, directory_size)), Ok(table)) =
             (image.data_directory(EXCEPTION), &exception_file)
@@ -493,5 +609,431 @@ mod host {
             debug_shape(read_pe_debug_directory_from_memory_typed(memory, base)),
             debug_shape(read_pe_debug_directory_typed(&read_back)),
         )
+    }
+
+    // -----------------------------------------------------------------------
+    // Exports, imports and delay-load imports (task ARCH-AUDIT-3b)
+    // -----------------------------------------------------------------------
+
+    type Exports = Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError>;
+    type Imports = Result<(Vec<PeImport>, Vec<ImportNote>), PeImportsError>;
+    type Delay = Result<Vec<PeImport>, PeImportsError>;
+
+    fn blank_exports(mut error: PeExportsError) -> PeExportsError {
+        match &mut error {
+            PeExportsError::Headers { reason } => reason.clear(),
+            PeExportsError::Unreadable { image, reason, .. } => {
+                image.clear();
+                reason.clear();
+            }
+            PeExportsError::TooSmall { image, .. }
+            | PeExportsError::TableOverflowsRva { image, .. }
+            | PeExportsError::CountOverflowsSize { image, .. }
+            | PeExportsError::OutsideImage { image, .. }
+            | PeExportsError::OrdinalBaseAboveU16 { image, .. }
+            | PeExportsError::OrdinalsPastU16 { image, .. }
+            | PeExportsError::NamesWithoutOrdinals { image, .. }
+            | PeExportsError::CountAboveCeiling { image, .. }
+            | PeExportsError::NameTooLong { image, .. }
+            | PeExportsError::NameNotUtf8 { image, .. }
+            | PeExportsError::ForwarderUnterminated { image, .. }
+            | PeExportsError::ForwarderWithoutDot { image, .. }
+            | PeExportsError::ForwarderWithoutSymbol { image, .. }
+            | PeExportsError::ForwarderOrdinalNotU16 { image, .. } => image.clear(),
+            other => panic!("an export refusal this oracle does not normalise: {other:?}"),
+        }
+        error
+    }
+
+    fn blank_imports(mut error: PeImportsError) -> PeImportsError {
+        match &mut error {
+            PeImportsError::Headers { reason } => reason.clear(),
+            PeImportsError::Unreadable { image, reason, .. } => {
+                image.clear();
+                reason.clear();
+            }
+            PeImportsError::OutsideImage { image, .. }
+            | PeImportsError::ChainUnterminated { image, .. }
+            | PeImportsError::StringUnterminated { image, .. }
+            | PeImportsError::NameTooLong { image, .. }
+            | PeImportsError::EmptyImportName { image, .. }
+            | PeImportsError::ThunkNotAnRva { image, .. }
+            | PeImportsError::BoundWithoutLookupTable { image, .. }
+            | PeImportsError::NullFirstThunk { image, .. }
+            | PeImportsError::SlotOutsideImage { image, .. }
+            | PeImportsError::SlotOutsideIatDirectory { image, .. }
+            | PeImportsError::TooManyDescriptors { image, .. }
+            | PeImportsError::TooManySlots { image, .. }
+            | PeImportsError::DelayNotRvaBased { image, .. }
+            | PeImportsError::DelayDescriptorIncomplete { image, .. } => image.clear(),
+            other => panic!("an import refusal this oracle does not normalise: {other:?}"),
+        }
+        error
+    }
+
+    /// The three readers' answers through one door.
+    #[derive(Debug, PartialEq)]
+    struct NameReaders {
+        exports: Exports,
+        imports: Imports,
+        delay: Delay,
+    }
+
+    fn file_door(image: &PeImage) -> NameReaders {
+        NameReaders {
+            exports: read_pe_exports_with_notes_typed(image).map_err(blank_exports),
+            imports: read_pe_imports_with_notes_typed(image).map_err(blank_imports),
+            delay: read_pe_delay_imports_typed(image).map_err(blank_imports),
+        }
+    }
+
+    fn memory_door(memory: &OwnedMemory, base: u64) -> NameReaders {
+        NameReaders {
+            exports: read_pe_exports_from_memory_with_notes_typed(memory, base)
+                .map_err(blank_exports),
+            imports: read_pe_imports_from_memory_with_notes_typed(memory, base)
+                .map_err(blank_imports),
+            delay: read_pe_delay_imports_from_memory_typed(memory, base).map_err(blank_imports),
+        }
+    }
+
+    /// (a) for the three readers: the file door over the image, the memory
+    /// door, and the file door over the image read back out of the memory.
+    fn compare_name_readers(
+        name: &str,
+        image: &PeImage,
+        read_back: &PeImage,
+        memory: &OwnedMemory,
+        tally: &mut Tally,
+        failures: &mut Vec<String>,
+    ) {
+        let file = file_door(image);
+        let from_memory = memory_door(memory, image.base());
+        let from_read_back = file_door(read_back);
+        for (what, differs) in [
+            (
+                "exports",
+                file.exports != from_memory.exports || file.exports != from_read_back.exports,
+            ),
+            (
+                "imports",
+                file.imports != from_memory.imports || file.imports != from_read_back.imports,
+            ),
+            (
+                "delay-load imports",
+                file.delay != from_memory.delay || file.delay != from_read_back.delay,
+            ),
+        ] {
+            if differs {
+                failures.push(format!(
+                    "{name}: {what}: the doors disagree:\n  file {:?}\n  memory {:?}\n  read back {:?}",
+                    shorten(&file),
+                    shorten(&from_memory),
+                    shorten(&from_read_back)
+                ));
+            }
+        }
+        if image.data_directory(EXPORT).is_some() {
+            tally.export_directories += 1;
+        }
+        if image.data_directory_rva(IMPORT).is_some() {
+            tally.import_directories += 1;
+        }
+        if image.data_directory_rva(DELAY_IMPORT).is_some() {
+            tally.delay_directories += 1;
+        }
+        if let Ok((exports, _)) = &file.exports {
+            tally.exports += exports.len();
+        }
+        if let Ok((imports, _)) = &file.imports {
+            tally.imports += imports.len();
+        }
+        if let Ok(imports) = &file.delay {
+            tally.delay_imports += imports.len();
+        }
+    }
+
+    /// A failure message's view of the three answers: lengths and refusals.
+    fn shorten(readers: &NameReaders) -> String {
+        format!(
+            "exports {:?}, imports {:?}, delay {:?}",
+            readers
+                .exports
+                .as_ref()
+                .map(|(exports, notes)| (exports.len(), notes.len())),
+            readers
+                .imports
+                .as_ref()
+                .map(|(imports, notes)| (imports.len(), notes.len())),
+            readers.delay.as_ref().map(Vec::len),
+        )
+    }
+
+    fn u32_at(memory: &OwnedMemory, base: u64, rva: u32) -> u32 {
+        memory.read_u32(base + u64::from(rva)).unwrap_or(0)
+    }
+
+    /// What the walk must answer with a page removed: `Read` — a page it
+    /// reads — is refused `Unreadable` by both doors; `NotRead` leaves the
+    /// answer what it was with the page there, or is refused `Unreadable`
+    /// when the page holds something else the walk reads.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Expect {
+        Read,
+        NotRead,
+    }
+
+    /// One reader's hole: its answer from the memory door and from the file
+    /// door over the image read back, held to the rule.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a test's one check, named in place"
+    )]
+    fn check_hole<T: PartialEq + std::fmt::Debug, E: PartialEq + std::fmt::Debug>(
+        name: &str,
+        kind: &str,
+        page: u64,
+        expect: Expect,
+        whole: &Result<T, E>,
+        memory_answer: &Result<T, E>,
+        read_back_answer: &Result<T, E>,
+        unreadable: impl Fn(&E) -> bool,
+        failures: &mut Vec<String>,
+    ) {
+        let refused = |answer: &Result<T, E>| answer.as_ref().err().is_some_and(&unreadable);
+        let ok = match expect {
+            Expect::Read => refused(memory_answer) && refused(read_back_answer),
+            Expect::NotRead => {
+                (refused(memory_answer) || memory_answer == whole)
+                    && (refused(read_back_answer) || read_back_answer == whole)
+            }
+        } && memory_answer == read_back_answer;
+        if !ok {
+            let brief = |answer: &Result<T, E>| match answer {
+                Ok(_) if answer == whole => "Ok, as with the page there".to_string(),
+                Ok(_) => "Ok, but not what the doors answer with the page there".to_string(),
+                Err(error) => format!("{error:?}"),
+            };
+            failures.push(format!(
+                "{name}: the page at RVA {page:#x} under {kind} removed: memory {}\n  read back {}",
+                brief(memory_answer),
+                brief(read_back_answer)
+            ));
+        }
+    }
+
+    /// (b) for the three readers.
+    fn holes_under_name_readers(
+        name: &str,
+        image: &PeImage,
+        memory: &mut OwnedMemory,
+        tally: &mut Tally,
+        failures: &mut Vec<String>,
+    ) {
+        let base = image.base();
+        let size_of_image = image.size_of_image();
+        let whole = memory_door(memory, base);
+        let usable =
+            |page: u64, taken: &[u64]| page != 0 && page < size_of_image && !taken.contains(&page);
+        // Every hole runs both doors over the memory with the page removed.
+        let run = |memory: &mut OwnedMemory, page: u64| {
+            with_hole(memory, base, page, |memory| {
+                let read_back = PeImage::from_mapped_memory(memory, base)
+                    .unwrap_or_else(|error| panic!("{name}: read back: {error:#}"));
+                (memory_door(memory, base), file_door(&read_back))
+            })
+        };
+        let export_unreadable =
+            |error: &PeExportsError| matches!(error, PeExportsError::Unreadable { .. });
+        let import_unreadable =
+            |error: &PeImportsError| matches!(error, PeImportsError::Unreadable { .. });
+        let width: u32 = if image.is_64_bit() { 8 } else { 4 };
+        let ordinal_flag: u64 = if image.is_64_bit() { 1 << 63 } else { 1 << 31 };
+        let thunk = |memory: &OwnedMemory, rva: u32| -> u64 {
+            if width == 8 {
+                memory.read_u64(base + u64::from(rva)).unwrap_or(0)
+            } else {
+                u64::from(u32_at(memory, base, rva))
+            }
+        };
+        // The first named thunk of the table at `table` whose hint/name page
+        // is none of `taken`.
+        let hint_name_page = |memory: &OwnedMemory, table: u32, taken: &[u64]| {
+            (0..256u32)
+                .map(|index| thunk(memory, table + index * width))
+                .take_while(|&value| value != 0)
+                .filter(|&value| value & ordinal_flag == 0)
+                .map(|value| page_of(value & 0xFFFF_FFFF))
+                .find(|&page| usable(page, taken))
+        };
+
+        // Exports.
+        if let (Some((directory, _)), Ok((exports, _))) =
+            (image.data_directory(EXPORT), &whole.exports)
+            && !exports.is_empty()
+        {
+            let field = |offset: u32| u32_at(memory, base, directory + offset);
+            let (functions, names) = (field(20), field(24));
+            let (address_table, name_table, ordinal_table) = (field(28), field(32), field(36));
+            let mut pages = vec![("the export directory", page_of(u64::from(directory)))];
+            if functions != 0 && address_table != 0 {
+                pages.push((
+                    "the export address table",
+                    page_of(u64::from(address_table) + 4 * u64::from(functions / 2)),
+                ));
+            }
+            if names != 0 && name_table != 0 && ordinal_table != 0 {
+                pages.push((
+                    "the export name pointer table",
+                    page_of(u64::from(name_table) + 4 * u64::from(names / 2)),
+                ));
+                pages.push((
+                    "the export ordinal table",
+                    page_of(u64::from(ordinal_table) + 2 * u64::from(names / 2)),
+                ));
+            }
+            let taken: Vec<u64> = pages.iter().map(|&(_, page)| page).collect();
+            let name_page = (names != 0 && name_table != 0)
+                .then(|| {
+                    (names / 2..names)
+                        .chain(0..names / 2)
+                        .take(256)
+                        .map(|index| {
+                            page_of(u64::from(u32_at(memory, base, name_table + 4 * index)))
+                        })
+                        .find(|&page| usable(page, &taken))
+                })
+                .flatten();
+            for (kind, page) in pages
+                .into_iter()
+                .chain(name_page.map(|page| ("an export name", page)))
+            {
+                if page == 0 || page >= size_of_image {
+                    continue;
+                }
+                let (memory_answer, read_back_answer) = run(memory, page);
+                if kind == "an export name" {
+                    tally.export_name_holes += 1;
+                } else {
+                    tally.export_holes += 1;
+                }
+                check_hole(
+                    name,
+                    kind,
+                    page,
+                    Expect::Read,
+                    &whole.exports,
+                    &memory_answer.exports,
+                    &read_back_answer.exports,
+                    export_unreadable,
+                    failures,
+                );
+            }
+        }
+
+        // Imports.
+        if let (Some(directory), Ok((imports, _))) =
+            (image.data_directory_rva(IMPORT), &whole.imports)
+            && !imports.is_empty()
+        {
+            let lookup = u32_at(memory, base, directory);
+            let first_thunk = u32_at(memory, base, directory + 16);
+            let table = if lookup != 0 { lookup } else { first_thunk };
+            let mut pages = vec![
+                (
+                    "the import descriptors",
+                    page_of(u64::from(directory)),
+                    Expect::Read,
+                ),
+                (
+                    "an import lookup table",
+                    page_of(u64::from(table)),
+                    Expect::Read,
+                ),
+            ];
+            let taken: Vec<u64> = pages.iter().map(|&(_, page, _)| page).collect();
+            if let Some(page) = hint_name_page(memory, table, &taken) {
+                pages.push(("a hint/name entry", page, Expect::Read));
+            }
+            let taken: Vec<u64> = pages.iter().map(|&(_, page, _)| page).collect();
+            let iat = page_of(u64::from(first_thunk));
+            if lookup != 0 && usable(iat, &taken) {
+                pages.push(("an import address table", iat, Expect::NotRead));
+            }
+            for (kind, page, expect) in pages {
+                if page == 0 || page >= size_of_image {
+                    continue;
+                }
+                let (memory_answer, read_back_answer) = run(memory, page);
+                match (kind, expect) {
+                    (_, Expect::NotRead) => tally.iat_holes += 1,
+                    ("a hint/name entry", _) => tally.import_string_holes += 1,
+                    _ => tally.import_holes += 1,
+                }
+                check_hole(
+                    name,
+                    kind,
+                    page,
+                    expect,
+                    &whole.imports,
+                    &memory_answer.imports,
+                    &read_back_answer.imports,
+                    import_unreadable,
+                    failures,
+                );
+            }
+        }
+
+        // Delay-load imports.
+        if let (Some(directory), Ok(imports)) =
+            (image.data_directory_rva(DELAY_IMPORT), &whole.delay)
+            && !imports.is_empty()
+        {
+            let iat = u32_at(memory, base, directory + 12);
+            let table = u32_at(memory, base, directory + 16);
+            let mut pages = vec![
+                (
+                    "the delay-load descriptors",
+                    page_of(u64::from(directory)),
+                    Expect::Read,
+                ),
+                (
+                    "a delay-load name table",
+                    page_of(u64::from(table)),
+                    Expect::Read,
+                ),
+            ];
+            let taken: Vec<u64> = pages.iter().map(|&(_, page, _)| page).collect();
+            if let Some(page) = hint_name_page(memory, table, &taken) {
+                pages.push(("a delay-load hint/name entry", page, Expect::Read));
+            }
+            let taken: Vec<u64> = pages.iter().map(|&(_, page, _)| page).collect();
+            let iat = page_of(u64::from(iat));
+            if usable(iat, &taken) {
+                pages.push(("a delay-load import address table", iat, Expect::NotRead));
+            }
+            for (kind, page, expect) in pages {
+                if page == 0 || page >= size_of_image {
+                    continue;
+                }
+                let (memory_answer, read_back_answer) = run(memory, page);
+                match (kind, expect) {
+                    (_, Expect::NotRead) => tally.iat_holes += 1,
+                    ("a delay-load hint/name entry", _) => tally.delay_string_holes += 1,
+                    _ => tally.delay_holes += 1,
+                }
+                check_hole(
+                    name,
+                    kind,
+                    page,
+                    expect,
+                    &whole.delay,
+                    &memory_answer.delay,
+                    &read_back_answer.delay,
+                    import_unreadable,
+                    failures,
+                );
+            }
+        }
     }
 }
