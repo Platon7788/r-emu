@@ -161,19 +161,23 @@ pub(crate) trait ModuleSource: RvaBytes {
     fn directory_rva(&self, index: usize) -> Result<Option<u32>>;
 
     /// The section table, in header order. Read on demand from a memory.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tasks 3b-3d port the readers that walk sections")
-    )]
     fn sections(&self) -> Result<Cow<'_, [ModuleSection]>>;
+
+    /// `AddressOfEntryPoint`; zero when the image declares none (task
+    /// ARCH-AUDIT-3d: the pointer-table scan takes the entry point as a
+    /// function start, and read it through a second header walk before).
+    fn entry_rva(&self) -> u32;
+
+    /// `f` over the module as a [`MemoryTrait`] that refuses every byte the
+    /// source does not hold — for a reader below this one that takes a
+    /// memory (the unwinder's `chain_parent`, task ARCH-AUDIT-3d). A memory
+    /// source hands its own memory; an image hands [`ChunkMemory`] over
+    /// itself, where `PeImage::as_memory` reads an absent byte as zero.
+    fn with_memory<R>(&self, f: impl FnOnce(&dyn MemoryTrait) -> R) -> R;
 }
 
 /// One section header, as both sources state it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "tasks 3b-3d port the readers that walk sections")
-)]
 pub(crate) struct ModuleSection {
     /// The 8-byte name with its NUL padding stripped.
     pub name: String,
@@ -181,8 +185,35 @@ pub(crate) struct ModuleSection {
     pub rva: u32,
     /// `VirtualSize`, as declared.
     pub virtual_size: u32,
+    /// `SizeOfRawData`, as declared.
+    pub raw_size: u32,
+    /// The extent the loader maps ([`loader_extent`]).
+    pub mapped_size: u32,
     /// `Characteristics`.
     pub characteristics: u32,
+}
+
+/// The extent the loader maps for a section: `VirtualSize` (or, when it is
+/// zero, `SizeOfRawData`) rounded up to `SectionAlignment`, and never past
+/// `SizeOfImage` — `PeImage`'s `mapped_size`, so both sources state one
+/// extent (task ARCH-AUDIT-3d; type recovery's memory door took the larger
+/// of the two sizes rounded to a page before).
+pub(crate) fn loader_extent(
+    rva: u32,
+    virtual_size: u32,
+    raw_size: u32,
+    section_alignment: u32,
+    size_of_image: u32,
+) -> u32 {
+    let declared = if virtual_size == 0 {
+        raw_size
+    } else {
+        virtual_size
+    };
+    declared
+        .checked_next_multiple_of(section_alignment.max(1))
+        .unwrap_or(u32::MAX)
+        .min(size_of_image.saturating_sub(rva))
 }
 
 /// What [`read_rva`] could not hand out.
@@ -346,9 +377,95 @@ impl ModuleSource for PeImage {
                     name: section.name.clone(),
                     rva: section.rva,
                     virtual_size: section.virtual_size,
+                    raw_size: section.raw_size,
+                    mapped_size: section.mapped_size,
                     characteristics: section.characteristics,
                 })
                 .collect(),
+        ))
+    }
+
+    fn entry_rva(&self) -> u32 {
+        self.entry_point_rva().unwrap_or(0)
+    }
+
+    fn with_memory<R>(&self, f: impl FnOnce(&dyn MemoryTrait) -> R) -> R {
+        f(&ChunkMemory { source: self })
+    }
+}
+
+/// A source as a read-only [`MemoryTrait`] at its base (task ARCH-AUDIT-3d):
+/// a held chunk the source lends is a region, zero fill a region of zeros,
+/// and a byte the source does not hold — `Absent`, or a chunk it can only
+/// copy — no region, so a read of it fails as unmapped rather than reading
+/// zeros (what `PeImage::as_memory` answers for a page an image was read
+/// back without).
+pub(crate) struct ChunkMemory<'s, S: RvaBytes + ?Sized> {
+    source: &'s S,
+}
+
+/// The zero fill a [`ChunkMemory`] lends, a page at a time.
+static ZERO_PAGE: [u8; 0x1000] = [0; 0x1000];
+
+impl<S: RvaBytes + ?Sized> MemoryTrait for ChunkMemory<'_, S> {
+    fn find_region(&self, addr: u64) -> Option<remu64::memory::MemoryRegionRef<'_>> {
+        let at = addr.checked_sub(self.source.base())?;
+        if at >= self.source.byte_len() {
+            return None;
+        }
+        let room = usize::try_from(u64::MAX - addr).unwrap_or(usize::MAX);
+        if room == 0 {
+            return None;
+        }
+        let data: &[u8] = match self.source.chunk_at(at, u64::MAX) {
+            Chunk::Held(Cow::Borrowed(bytes)) => bytes,
+            Chunk::Zero(n) | Chunk::Unmapped(n) | Chunk::Truncated(n) => {
+                &ZERO_PAGE[..usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .min(ZERO_PAGE.len())]
+            }
+            _ => return None,
+        };
+        Some(remu64::memory::MemoryRegionRef {
+            address: addr,
+            data: &data[..data.len().min(room)],
+            permissions: Permission::READ,
+        })
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<remu64::memory::MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        match self.find_region(addr) {
+            Some(_) => Ok(Permission::READ),
+            None => Err(remu64::EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: remu64::AccessKind::Read,
+            }),
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument(
+            "ChunkMemory is a read-only view of a module source; nothing can be mapped into it"
+                .into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument(
+            "ChunkMemory is a read-only view of a module source; nothing can be unmapped from it"
+                .into(),
+        ))
+    }
+
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(remu64::EmulatorError::InvalidArgument(
+            "ChunkMemory is a read-only view of a module source; its pages cannot be re-protected"
+                .into(),
         ))
     }
 }
@@ -556,6 +673,14 @@ impl ModuleSource for MappedModule<'_> {
         let base = self.bytes.base();
         let memory = self.bytes.memory;
         let file_header = self.file_header_rva();
+        let section_alignment = memory
+            .read_u32(self.address(
+                self.headers.optional_header_rva.saturating_add(32),
+                "SectionAlignment",
+            )?)
+            .with_context(|| {
+                format!("reading SectionAlignment of the module mapped at {base:#x}")
+            })?;
         let optional_size = memory
             .read_u16(self.address(file_header + 16, "SizeOfOptionalHeader")?)
             .with_context(|| {
@@ -578,14 +703,31 @@ impl ModuleSource for MappedModule<'_> {
             };
             let name = &header[..8];
             let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(8)];
+            let (rva, virtual_size, raw_size) = (word(12), word(8), word(16));
             sections.push(ModuleSection {
                 name: String::from_utf8_lossy(name).into_owned(),
-                rva: word(12),
-                virtual_size: word(8),
+                rva,
+                virtual_size,
+                raw_size,
+                mapped_size: loader_extent(
+                    rva,
+                    virtual_size,
+                    raw_size,
+                    section_alignment,
+                    self.headers.size_of_image,
+                ),
                 characteristics: word(36),
             });
         }
         Ok(Cow::Owned(sections))
+    }
+
+    fn entry_rva(&self) -> u32 {
+        self.headers.entry_rva
+    }
+
+    fn with_memory<R>(&self, f: impl FnOnce(&dyn MemoryTrait) -> R) -> R {
+        f(self.bytes.memory)
     }
 }
 

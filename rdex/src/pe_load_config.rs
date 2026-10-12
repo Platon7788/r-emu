@@ -135,6 +135,8 @@ use std::borrow::Cow;
 use anyhow::{Result, bail};
 use object::pe;
 
+use crate::byte_source::{Chunk, Chunks};
+use crate::module_source::{ModuleSource, first_absent, read_rva};
 use crate::pe_image::PeImage;
 
 /// The most entries any Guard table or the SafeSEH table is read with.
@@ -400,41 +402,59 @@ type Structure<'a> = (u32, Cow<'a, [u8]>, &'static Layout);
 /// The load config structure's bytes (to its own `Size`) and the layout for
 /// this image's width, or `None` for an image that declares no directory.
 /// The two refusals are [`read_pe_load_config`]'s.
-fn structure_of(image: &PeImage) -> Result<Option<Structure<'_>>> {
+///
+/// One body over any [`ModuleSource`] (task ARCH-AUDIT-3d, for type
+/// recovery's memory door): the bytes are read through
+/// [`read_rva`], so a byte the source does not hold — a page an image was
+/// read back without — is a refusal naming it, never the zeros
+/// `SparseImage::get` read it as.
+fn structure_of<S: ModuleSource + ?Sized>(source: &S) -> Result<Option<Structure<'static>>> {
     let Some((directory_rva, _directory_size)) =
-        image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+        source.directory(pe::IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)?
     else {
         return Ok(None);
     };
+    let who = source.who();
     let start = directory_rva as usize;
-    let bytes = image.image();
-    let Some(size_bytes) = start.checked_add(4).and_then(|end| bytes.get(start..end)) else {
+    let len = usize::try_from(source.byte_len()).unwrap_or(usize::MAX);
+    let mut size_bytes = [0u8; 4];
+    if start.checked_add(4).is_none_or(|end| end > len) {
         bail!(
-            "this image's load config directory at RVA {directory_rva:#x} has no room for the structure's own 4-byte Size field before the mapped image ends ({} bytes)",
-            bytes.len()
+            "{who}'s load config directory at RVA {directory_rva:#x} has no room for the structure's own 4-byte Size field before the mapped image ends ({len} bytes)"
         );
-    };
-    let size = u32::from_le_bytes(size_bytes[..].try_into().expect("four bytes"));
+    }
+    read_rva(source, directory_rva, &mut size_bytes).map_err(|hole| {
+        anyhow::anyhow!(
+            "{who}'s load config structure at RVA {directory_rva:#x}: its Size field is not held: {}",
+            hole.reason
+        )
+    })?;
+    let size = u32::from_le_bytes(size_bytes);
     // The structure must lie in the image to its own `Size`; what is read of
     // it is the fields, all below `STRUCTURE_READ` (task FUZZ-F1: `Size` is
     // a number the file declares, and the bytes past the last field are
     // never looked at).
     let fits = start
         .checked_add(size as usize)
-        .is_some_and(|end| end <= bytes.len());
-    let read = (size as usize).min(STRUCTURE_READ);
-    let Some(structure) = fits.then(|| bytes.get(start..start + read)).flatten() else {
+        .is_some_and(|end| end <= len);
+    if !fits {
         bail!(
-            "this image's load config structure at RVA {directory_rva:#x} says it is {size:#x} bytes, which runs past the mapped image ({:#x} bytes)",
-            bytes.len()
+            "{who}'s load config structure at RVA {directory_rva:#x} says it is {size:#x} bytes, which runs past the mapped image ({len:#x} bytes)"
         );
-    };
-    let layout = if image.is_64_bit() {
+    }
+    let mut structure = vec![0u8; (size as usize).min(STRUCTURE_READ)];
+    read_rva(source, directory_rva, &mut structure).map_err(|hole| {
+        anyhow::anyhow!(
+            "{who}'s load config structure at RVA {directory_rva:#x} is not all held: {}",
+            hole.reason
+        )
+    })?;
+    let layout = if source.is_pe32_plus() {
         &LAYOUT_64
     } else {
         &LAYOUT_32
     };
-    Ok(Some((size, structure, layout)))
+    Ok(Some((size, Cow::Owned(structure), layout)))
 }
 
 /// How much of the structure the readers here look at: the end of the last
@@ -455,8 +475,8 @@ fn field(structure: &[u8], (offset, width): (usize, usize)) -> Option<u64> {
 /// `(rva, count)` of its first entry: `None` when `Size` stops before either
 /// field or the VA is zero (the table is not declared); an error when the
 /// count is above [`MAX_GUARD_CF_ENTRIES`] or the VA is not inside the image.
-fn declared_table(
-    image: &PeImage,
+fn declared_table<S: ModuleSource + ?Sized>(
+    image: &S,
     structure: &[u8],
     what: &str,
     table: (usize, usize),
@@ -468,18 +488,19 @@ fn declared_table(
     if va == 0 {
         return Ok(None);
     }
+    let who = image.who();
     if count > MAX_GUARD_CF_ENTRIES {
         bail!(
-            "this image's {what} at {va:#x} declares {count} entries, more than MAX_GUARD_CF_ENTRIES ({MAX_GUARD_CF_ENTRIES}); not a table this reader will allocate for"
+            "{who}'s {what} at {va:#x} declares {count} entries, more than MAX_GUARD_CF_ENTRIES ({MAX_GUARD_CF_ENTRIES}); not a table this reader will allocate for"
         );
     }
+    let size_of_image = u64::from(ModuleSource::size_of_image(image));
     let Some(rva) = va
         .checked_sub(image.base())
-        .filter(|rva| *rva < image.size_of_image())
+        .filter(|rva| *rva < size_of_image)
     else {
         bail!(
-            "this image's {what} is at {va:#x}, which is not inside the {:#x} bytes mapped at {:#x}",
-            image.size_of_image(),
+            "{who}'s {what} is at {va:#x}, which is not inside the {size_of_image:#x} bytes mapped at {:#x}",
             image.base()
         );
     };
@@ -501,6 +522,18 @@ fn declared_table(
 /// caller's to judge (`crate::pe_seeds::entry_points` drops it with a
 /// `PE0018` and holds the rest to a code section).
 pub fn read_guard_table(image: &PeImage, which: GuardTable) -> Result<Vec<GuardTableEntry>> {
+    guard_table_of(image, which)
+}
+
+/// [`read_guard_table`]'s one body, over any [`ModuleSource`] (task
+/// ARCH-AUDIT-3d: type recovery reads a mapped module's Guard CF table
+/// through it rather than through a copy of the module loaded as an
+/// image). A byte of the structure or the table the source does not hold
+/// is a refusal naming it.
+pub(crate) fn guard_table_of<S: ModuleSource + ?Sized>(
+    image: &S,
+    which: GuardTable,
+) -> Result<Vec<GuardTableEntry>> {
     let Some((_, structure, layout)) = structure_of(image)? else {
         return Ok(Vec::new());
     };
@@ -522,24 +555,32 @@ pub fn read_guard_table(image: &PeImage, which: GuardTable) -> Result<Vec<GuardT
 
 /// `count` entries of `stride` bytes from `rva`, the RVA in the first four
 /// bytes of each and the flags byte, when the stride has one, in the fifth.
-fn read_rva_table(
-    image: &PeImage,
+fn read_rva_table<S: ModuleSource + ?Sized>(
+    image: &S,
     what: &str,
     rva: u32,
     count: u64,
     stride: usize,
 ) -> Result<Vec<GuardTableEntry>> {
-    let bytes = image.image();
+    let who = image.who();
+    let len = usize::try_from(image.byte_len()).unwrap_or(usize::MAX);
     let start = rva as usize;
     let length = (count as usize).checked_mul(stride).ok_or_else(|| {
-        anyhow::anyhow!("this image's {what}: {count} entries of {stride} bytes overflow")
+        anyhow::anyhow!("{who}'s {what}: {count} entries of {stride} bytes overflow")
     })?;
-    let Some(end) = start.checked_add(length).filter(|&end| end <= bytes.len()) else {
+    if start.checked_add(length).is_none_or(|end| end > len) {
         bail!(
-            "this image's {what} at RVA {rva:#x} declares {count} entries of {stride} bytes ({length:#x} bytes), which runs past the mapped image ({:#x} bytes)",
-            bytes.len()
+            "{who}'s {what} at RVA {rva:#x} declares {count} entries of {stride} bytes ({length:#x} bytes), which runs past the mapped image ({len:#x} bytes)"
         );
-    };
+    }
+    // A byte of the table the source does not hold refuses the table: an
+    // entry read from it would be zeros nobody saw (task ARCH-AUDIT-3d).
+    if let Some(absent) = first_absent(image, rva, length as u64) {
+        // The source's sentence for the one byte, so the re-read on this
+        // failure path is a byte whatever the table declares.
+        let reason = image.hole_reason(absent as u32, 1, absent);
+        bail!("{who}'s {what} at RVA {rva:#x} is not all held: RVA {absent:#x} is not: {reason}");
+    }
     let entry = |entry: &[u8]| GuardTableEntry {
         rva: u32::from_le_bytes(entry[..4].try_into().expect("four bytes")),
         flags: entry.get(4).copied().unwrap_or(0),
@@ -550,22 +591,26 @@ fn read_rva_table(
     // held 18 MB for a file of 2 KB (the image oracle's finding). Every
     // table a linker writes lies in one run of the image's bytes, and is
     // read whole, as before.
-    if let Some(table) = bytes.lend(start..end) {
+    if let Ok(table) = image.slice(start as u64, length as u64) {
         return Ok(table.chunks_exact(stride).map(entry).collect());
     }
     let mut out = Vec::new();
     let mut next = 0usize;
-    for (run, held) in bytes.runs(start..end) {
-        let first = ((run - start) / stride).max(next);
-        let last = (run + held.len() - start)
-            .div_ceil(stride)
-            .min(count as usize);
-        for index in first..last {
-            let mut raw = [0u8; 4 + 15];
-            bytes.copy_into(start + index * stride, &mut raw[..stride]);
-            out.push(entry(&raw[..stride]));
+    let mut at = start;
+    for chunk in Chunks::new(image, start as u64, length as u64) {
+        let n = chunk.len() as usize;
+        if matches!(chunk, Chunk::Held(_)) {
+            let first = ((at - start) / stride).max(next);
+            let last = (at + n - start).div_ceil(stride).min(count as usize);
+            for index in first..last {
+                let mut raw = [0u8; 4 + 15];
+                // Inside the table, which holds no absent byte.
+                let _ = read_rva(image, rva + (index * stride) as u32, &mut raw[..stride]);
+                out.push(entry(&raw[..stride]));
+            }
+            next = next.max(last);
         }
-        next = next.max(last);
+        at += n;
     }
     Ok(out)
 }
