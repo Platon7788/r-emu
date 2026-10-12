@@ -2211,6 +2211,10 @@ mod tests {
         bytes[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
         let nt = e_lfanew as usize;
         bytes[nt..nt + 4].copy_from_slice(&PE_SIGNATURE.to_le_bytes());
+        // `Machine`: AMD64 for a PE32+ header, I386 for a PE32 one, as a
+        // loaded image carries it (the table is read for AMD64 only).
+        let machine: u16 = if magic == 0x20b { 0x8664 } else { 0x014c };
+        bytes[nt + 4..nt + 6].copy_from_slice(&machine.to_le_bytes());
         let optional = nt + 0x18;
         bytes[optional..optional + 2].copy_from_slice(&magic.to_le_bytes());
         bytes[optional + 0x38..optional + 0x3c].copy_from_slice(&size_of_image.to_le_bytes());
