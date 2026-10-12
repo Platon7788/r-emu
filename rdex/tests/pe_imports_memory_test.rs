@@ -848,4 +848,15 @@ fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
             .any(|entry| entry.message.contains("the delay-load name table of")),
         "{found}"
     );
+    // E4 (task ARCH-AUDIT-3b): the memory door has no PE0016 channel and
+    // drops the walk's zero-filled reads. Nothing is lost by that: mapped
+    // into a memory, the zeroed tail is pages the memory holds as zeros —
+    // no memory can say "the file ended here" — so the walk over it reads
+    // the same answer and records no zero-filled read to drop.
+    let mut memory = OwnedMemory::new();
+    image.map_into(&mut memory).unwrap();
+    assert_eq!(
+        rdex::read_pe_delay_imports_from_memory(&memory, image.base()).unwrap(),
+        rdex::read_pe_delay_imports(&image).unwrap()
+    );
 }
