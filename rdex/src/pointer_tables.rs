@@ -806,9 +806,7 @@ impl fmt::Display for PointerTablesError {
                 f,
                 "jump tables: the range (begin {begin:#x}, end {end:#x}) begins inside an entry of the image's exception directory but is not that entry"
             ),
-            PointerTablesError::Cancelled => {
-                write!(f, "pointer tables: {}", crate::cancel::Cancelled)
-            }
+            PointerTablesError::Cancelled => f.write_str("the pointer-table scan was cancelled"),
         }
     }
 }

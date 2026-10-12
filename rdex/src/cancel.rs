@@ -29,7 +29,10 @@
 //!   [`crate::pe_imports_rebuild::PeImportsRebuildError::Cancelled`]) or as
 //!   the error itself (`Result<FunctionMap, Cancelled>`); the `anyhow` doors
 //!   carry it as the root of the `anyhow::Error`, so
-//!   `error.is::<Cancelled>()` answers. [`is_cancelled`] asks both shapes.
+//!   `error.is::<Cancelled>()` answers. Each such variant gives [`Cancelled`]
+//!   as its `source()` and says only that its call was cancelled, so
+//!   [`is_cancelled`] answers both shapes by finding [`Cancelled`] in the
+//!   chain, and this module names none of those error types.
 //! * [`ReadOptions`] — the options of a reader whose one setting is its
 //!   probe (the seed, SEH and hash readers, the anomaly scan, the hidden-module
 //!   sweep, the IAT-candidate scan, a module read back out of guest memory).
@@ -824,6 +827,29 @@ impl Stride<'_, '_> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A typed door's `Cancelled` shows the cancel sentence once under
+    /// `{:#}`: the variant's `Display` is its own short sentence and
+    /// [`Cancelled`] is its `source()`, never both (ARCH-AUDIT-1 fix round
+    /// 1). And [`is_cancelled`] finds it through that source.
+    #[test]
+    fn a_typed_cancel_says_the_cancel_sentence_once_and_is_cancelled() {
+        let errors = [
+            anyhow::Error::from(crate::rtti::PeRttiError::Cancelled),
+            anyhow::Error::from(crate::pointer_tables::PointerTablesError::Cancelled),
+            anyhow::Error::from(crate::pe_imports_rebuild::PeImportsRebuildError::Cancelled),
+        ];
+        for error in errors {
+            let text = format!("{error:#}");
+            assert_eq!(
+                text.matches("the caller's cancel probe answered true")
+                    .count(),
+                1,
+                "the cancel sentence must appear exactly once: {text}"
+            );
+            assert!(is_cancelled(&error), "not found as a cancellation: {text}");
+        }
+    }
 
     fn counting(answer_true_from: usize) -> (CancelProbe, Arc<AtomicUsize>) {
         let asked = Arc::new(AtomicUsize::new(0));

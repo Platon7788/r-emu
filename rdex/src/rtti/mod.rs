@@ -1768,7 +1768,7 @@ impl fmt::Display for PeRttiError {
                 f,
                 "the image carries {count} vtables, above MAX_RTTI_VTABLES ({cap}); refused rather than modelled in part"
             ),
-            PeRttiError::Cancelled => write!(f, "type recovery: {}", crate::cancel::Cancelled),
+            PeRttiError::Cancelled => f.write_str("type recovery was cancelled"),
         }
     }
 }

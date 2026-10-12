@@ -288,7 +288,7 @@ impl fmt::Display for PeImportsRebuildError {
                 f,
                 "the rebuilt import directory laid out from RVA {rva:#x} does not fit: {what}"
             ),
-            E::Cancelled => write!(f, "the IAT candidate scan: {}", crate::cancel::Cancelled),
+            E::Cancelled => f.write_str("the IAT candidate scan was cancelled"),
         }
     }
 }
