@@ -3549,7 +3549,9 @@ impl crate::byte_source::ByteSource for PeImage {
 
     /// Held where the image stores bytes; inside a claimed span, `Truncated`
     /// over a section's raw data past the end of a short file, `Zero`
-    /// elsewhere; `Unmapped` where no span is. See
+    /// elsewhere; `Unmapped` where no span is. `Absent`, in a span or not,
+    /// over a range the memory an image was read back from did not hold
+    /// (task ARCH-AUDIT-3b, O2). See
     /// [`crate::byte_source`] for the host measurements behind each.
     fn chunk_at(&self, at: u64, max: u64) -> crate::byte_source::Chunk<'_> {
         use crate::byte_source::Chunk;
@@ -3562,7 +3564,24 @@ impl crate::byte_source::ByteSource for PeImage {
         let span = self.spans.get(index).copied();
         let Some((start, end)) = span.filter(|&(start, _)| start <= rva) else {
             let next = span.map_or(len, |(start, _)| u64::from(start));
-            return Chunk::Unmapped(next.saturating_sub(at).clamp(1, max));
+            let n = next.saturating_sub(at).clamp(1, max);
+            // A range the memory an image was read back from did not hold
+            // is absent wherever it lies — outside every section too (task
+            // ARCH-AUDIT-3b, O2: it was `Unmapped` here, read as zeros by a
+            // reader that the memory itself refused).
+            let index = self
+                .absent
+                .partition_point(|&(from, len)| u64::from(from) + u64::from(len) <= at);
+            if let Some(&(from, absent_len)) = self.absent.get(index) {
+                let (from, to) = (u64::from(from), u64::from(from) + u64::from(absent_len));
+                if from <= at {
+                    return Chunk::Absent((to - at).min(n));
+                }
+                if from < at + n {
+                    return Chunk::Unmapped(from - at);
+                }
+            }
+            return Chunk::Unmapped(n);
         };
         let _ = start;
         let max = max.min(u64::from(end) - at);
