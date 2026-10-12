@@ -2228,4 +2228,55 @@ mod tests {
             "the memory door ran with its own budgets: {in_memory:?}"
         );
     }
+
+    /// Task ARCH-AUDIT-3d: both doors give a section the loader's extent.
+    /// `.rdata` declares `VirtualSize` 0x100 over 0x1200 bytes of raw data:
+    /// the loader maps one page of it, and `.data` follows at 0x3000. The
+    /// memory door took `max(VirtualSize, SizeOfRawData)` rounded to a page
+    /// — two pages, over `.data` — and scanned `.data`'s table a second
+    /// time as `.rdata`'s.
+    #[test]
+    fn both_doors_give_a_section_the_loaders_extent() {
+        use crate::parsed_image::pe_fixture::{DATA_RVA, RDATA_RVA};
+        let mut data = vec![0u8; 0x40];
+        for (index, offset) in [0u64, 0x10, 0x20, 0x30].iter().enumerate() {
+            let va = PREFERRED_BASE_64 + u64::from(TEXT_RVA) + offset;
+            data[index * 8..index * 8 + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        let mut rdata = Section::rdata(vec![0x11; 0x1200]);
+        rdata.virtual_size = 0x100;
+        assert_eq!((RDATA_RVA, DATA_RVA), (0x2000, 0x3000));
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x40]))
+            .section(rdata)
+            .section(Section::data(data))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let never = Checkpoint::never();
+        let tables = |found: Found| found.map(|(tables, _)| tables).unwrap();
+        let on_file = tables(from_parsed(
+            &ParsedImage::new(&image),
+            None,
+            &[],
+            None,
+            &DecodeBudget::new(),
+            &TableBudget::new(),
+            &never,
+        ));
+        let in_memory = tables(from_memory(
+            &memory,
+            image.base(),
+            None,
+            &[],
+            None,
+            &DecodeBudget::new(),
+            &TableBudget::new(),
+            &never,
+        ));
+        assert_eq!(on_file.len(), 1, "{on_file:?}");
+        assert_eq!(on_file[0].section, ".data");
+        assert_eq!(in_memory, on_file);
+    }
 }

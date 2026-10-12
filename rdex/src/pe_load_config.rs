@@ -838,4 +838,52 @@ mod tests {
             "IMAGE_GUARD_CF_INSTRUMENTED is set on every System32 image; GuardFlags read {flags:#x}"
         );
     }
+
+    /// Task ARCH-AUDIT-3d: an image read back out of a memory that did not
+    /// hold the Guard CF table's page refuses the table, naming the range;
+    /// it read the page's zeros before, which are not entries, and answered
+    /// an empty table. With the page held, both entries.
+    #[test]
+    fn a_guard_table_on_a_page_the_read_back_image_does_not_hold_is_refused() {
+        use crate::parsed_image::pe_fixture::{
+            DATA_RVA, Fixture, LOAD_CONFIG_64_THROUGH_GUARD_FLAGS, LoadConfig, PREFERRED_BASE_64,
+            Section, TEXT_RVA, build_load_config_blob,
+        };
+        use remu64::memory::{MemoryTrait, OwnedMemory};
+        let config = LoadConfig {
+            size: LOAD_CONFIG_64_THROUGH_GUARD_FLAGS,
+            security_cookie: 0,
+            se_handler_table: (0, 0),
+            guard_cf_check_function_pointer: 0,
+            guard_cf_function_table: (PREFERRED_BASE_64 + u64::from(DATA_RVA), 2),
+            guard_flags: 0,
+        };
+        let mut table = Vec::new();
+        table.extend_from_slice(&TEXT_RVA.to_le_bytes());
+        table.extend_from_slice(&(TEXT_RVA + 0x10).to_le_bytes());
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x40]))
+            .load_config(&build_load_config_blob(true, &config))
+            .section(Section::data(table))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let held = PeImage::from_mapped_memory(&memory, image.base()).unwrap();
+        assert_eq!(
+            read_guard_table(&held, GuardTable::CfFunction)
+                .unwrap()
+                .len(),
+            2
+        );
+        memory
+            .unmap(image.base() + u64::from(DATA_RVA), 0x1000)
+            .unwrap();
+        let holed = PeImage::from_mapped_memory(&memory, image.base()).unwrap();
+        let refusal = read_guard_table(&holed, GuardTable::CfFunction).unwrap_err();
+        assert!(
+            format!("{refusal:#}").contains("is not all held"),
+            "{refusal:#}"
+        );
+    }
 }
