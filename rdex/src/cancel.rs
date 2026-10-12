@@ -128,24 +128,11 @@ impl fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 /// Whether `error` is a cancellation: a [`Cancelled`] anywhere in its
-/// chain, or one of the typed errors' `Cancelled` variants inside it. The
-/// question an `anyhow` door's caller asks before reporting an error.
+/// chain. The typed errors' `Cancelled` variants give it as their
+/// `source`, so one inside `error` is found too. The question an `anyhow`
+/// door's caller asks before reporting an error.
 pub fn is_cancelled(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.is::<Cancelled>()
-            || matches!(
-                cause.downcast_ref::<crate::rtti::PeRttiError>(),
-                Some(crate::rtti::PeRttiError::Cancelled)
-            )
-            || matches!(
-                cause.downcast_ref::<crate::pointer_tables::PointerTablesError>(),
-                Some(crate::pointer_tables::PointerTablesError::Cancelled)
-            )
-            || matches!(
-                cause.downcast_ref::<crate::pe_imports_rebuild::PeImportsRebuildError>(),
-                Some(crate::pe_imports_rebuild::PeImportsRebuildError::Cancelled)
-            )
-    })
+    error.chain().any(|cause| cause.is::<Cancelled>())
 }
 
 /// The options of a reader whose one setting is its [`CancelProbe`] — see

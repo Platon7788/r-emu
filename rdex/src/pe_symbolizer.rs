@@ -817,3 +817,28 @@ fn load_symbols_from_iter(
     }
     Ok(())
 }
+
+// Here rather than in `rtti`, which sits below the symbolizer (task
+// ARCH-AUDIT-1).
+impl crate::rtti::SymbolLookup for PeSymbolizer {
+    /// A name the symbolizer *read* at exactly `va` — a PDB's, an export's,
+    /// an import's. A name the function map assembled (`sub_<VA>`, the entry
+    /// point's, a TLS callback's, a vtable slot's `Class::vftable[n]`) is
+    /// not a symbol and is not handed to type recovery, which would
+    /// otherwise name a vtable after the name it gave (wave 6 task 11).
+    fn symbol_at(&self, va: u64) -> Option<String> {
+        use crate::function_map::NameSource;
+        use crate::symbolizer::SymbolSource;
+        let hit = self.resolve_symbol_with_offset(va)?;
+        if hit.offset != 0 {
+            return None;
+        }
+        match hit.symbol.source {
+            SymbolSource::Pdb
+            | SymbolSource::Image(NameSource::ExportTable | NameSource::ImportDirectory) => {
+                hit.symbol.name.clone()
+            }
+            _ => None,
+        }
+    }
+}

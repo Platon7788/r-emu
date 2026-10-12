@@ -819,10 +819,9 @@ pub const CLR_VALUE_CEILING: &str = "PE0131";
 pub const CLR_VALUE_TYPE_UNRESOLVED: &str = "PE0132";
 /// `PE0133`.
 pub const CLR_INTEROP_ENTRY_WITHHELD: &str = "PE0133";
-/// `PE0134`. The relocation walk's own ceiling (task FUZZ-F1): not a
-/// Windows-loader leniency; since task R26.1 the relocation walk returns it as
-/// [`LoadNote::RelocationSitesCapped`](crate::pe_load_note::LoadNote::RelocationSitesCapped), the one `LoadNote` outside the leniency catalogue.
-pub const RELOCATION_SITES_CAPPED: &str = "PE0134";
+// `PE0134` is defined beside the `LoadNote` that carries it, below this
+// module (task ARCH-AUDIT-1).
+pub use crate::pe_load_note::RELOCATION_SITES_CAPPED;
 /// `PE0135`. The export directory's size past the image, kept under a lenient
 /// load (task R25.4).
 pub const EXPORT_SIZE_PAST_IMAGE: &str = "PE0135";

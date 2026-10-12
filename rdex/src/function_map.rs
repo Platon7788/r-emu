@@ -319,10 +319,7 @@ use crate::clr_metadata::{ClrMetadataError, IlBody, ManagedImage, Token};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::MAX_FUNCTION_DECODE_BYTES;
 use crate::parsed_image::ParsedImage;
-use crate::pe_exception::{
-    HandlerNames, PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
-    read_unwind_info,
-};
+use crate::pe_exception::{HandlerNames, PeRuntimeFunction};
 use crate::pe_exports::{PeExport, PeExportTarget};
 use crate::pe_image::{LoadOptions, PeImage};
 use crate::pe_imports::{ImportName, PeImport};
@@ -331,6 +328,7 @@ use crate::pe_load_config::{
     read_pe_load_config, read_se_handler_table,
 };
 use crate::pe_seeds::{CxxFuncletKind, EntryKind, handler_data_seeds};
+use crate::pe_seh::primaries;
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
 
 pub(crate) mod discovery;
@@ -1078,129 +1076,6 @@ impl Builder<'_, '_, '_> {
             kind,
         });
     }
-}
-
-/// `.pdata`'s primaries and the fragments joined to each, by the rule
-/// `crate::pointer_tables` uses (task 6b, fix round 1, review I-7): a
-/// `UNW_FLAG_CHAININFO` entry is a fragment of what [`chain_parent`]
-/// answers; a `RUNTIME_FUNCTION_INDIRECT` entry is a fragment of the entry
-/// its `UnwindData` names (`RtlLookupFunctionEntry` answers that entry for
-/// any address in the indirect one's range). A chain that cannot be
-/// resolved leaves the entry a function of its own, named (`PE0094`).
-pub(crate) fn primaries(
-    table: &[PeRuntimeFunction],
-    memory: &dyn MemoryTrait,
-    base: u64,
-    diagnostics: &mut Diagnostics,
-    work: &mut u64,
-    checkpoint: &Checkpoint<'_>,
-) -> Vec<usize> {
-    let mut primary_of: Vec<usize> = (0..table.len()).collect();
-    let unjoined = |diagnostics: &mut Diagnostics, entry: &PeRuntimeFunction, why: String| {
-        diagnostics.push(Refusal::degraded(
-            format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
-            format!(
-                "the chain of the entry (begin {:#x}, end {:#x}) could not be resolved, so the function map lists it as a function of its own: {why}",
-                entry.begin, entry.end
-            ),
-            diagnostics::FUNCTION_MAP_FRAGMENT_UNJOINED,
-        ))
-    };
-    let index_of = |begin: u32| table.binary_search_by_key(&begin, |e| e.begin).ok();
-    // Reads an `UNWIND_INFO` per entry (task R8). Stopped early, the join is
-    // partial, and every caller refuses its call on the same checkpoint.
-    let mut stride = checkpoint.stride(cancel::PER_READ);
-    for (index, entry) in table.iter().enumerate() {
-        if stride.tick() {
-            return primary_of;
-        }
-        let from = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
-            let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
-            let mut raw = [0u8; 12];
-            let read = base
-                .checked_add(u64::from(target_rva))
-                .is_some_and(|va| memory.read(va, &mut raw).is_ok());
-            let target = PeRuntimeFunction::from_bytes(&raw);
-            match index_of(target.begin).filter(|&i| read && table[i] == target) {
-                Some(i) if i != index => i,
-                _ => {
-                    unjoined(
-                        diagnostics,
-                        entry,
-                        format!(
-                            "its UnwindData is RUNTIME_FUNCTION_INDIRECT to RVA {target_rva:#x}, which holds no entry of the exception directory"
-                        ),
-                    );
-                    continue;
-                }
-            }
-        } else {
-            index
-        };
-        let from_entry = table[from];
-        let chained = from_entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
-            || read_unwind_info(memory, base, from_entry.unwind_info)
-                .is_ok_and(|info| info.flags & UNW_FLAG_CHAININFO != 0);
-        let primary = if chained {
-            match chain_parent(table, memory, base, from) {
-                Ok(parent) => parent.unwrap_or(from),
-                Err(error) => {
-                    unjoined(diagnostics, entry, format!("{error:#}"));
-                    continue;
-                }
-            }
-        } else {
-            from
-        };
-        primary_of[index] = primary;
-    }
-    // An indirect entry may name an entry that is itself a fragment: follow
-    // to the root. Each entry is resolved once (its root memoised), so the
-    // whole pass is linear in the table (fix round 1, M6); a loop is refused.
-    let direct = primary_of.clone();
-    // 0 = unresolved, 1 = on the current path, 2 = resolved.
-    let mut state = vec![0u8; table.len()];
-    let mut stride = checkpoint.stride(cancel::PER_ITEM);
-    for start in 0..table.len() {
-        if stride.tick() {
-            return primary_of;
-        }
-        if state[start] == 2 {
-            continue;
-        }
-        let mut path = Vec::new();
-        let mut at = start;
-        let root = loop {
-            *work += 1;
-            match state[at] {
-                2 => break Some(primary_of[at]),
-                1 => break None,
-                _ => {}
-            }
-            if direct[at] == at {
-                state[at] = 2;
-                break Some(at);
-            }
-            state[at] = 1;
-            path.push(at);
-            at = direct[at];
-        };
-        for &entry in &path {
-            state[entry] = 2;
-            match root {
-                Some(root) => primary_of[entry] = root,
-                None => {
-                    unjoined(
-                        diagnostics,
-                        &table[entry],
-                        "its chain of indirect and chained entries loops".to_string(),
-                    );
-                    primary_of[entry] = entry;
-                }
-            }
-        }
-    }
-    primary_of
 }
 
 /// The `PE0116` notes for the primaries whose `BeginAddress` is inside the

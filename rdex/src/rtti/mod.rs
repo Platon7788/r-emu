@@ -137,22 +137,9 @@ impl fmt::Display for Abi {
     }
 }
 
-/// Index of a [`Class`] in [`TypeInfo::classes`].
-///
-/// **Per [`TypeInfo`]**, which is per image: the same class in two modules of
-/// one dump has two ids, because the CRT compares types by *name* and a
-/// `std::exception` in `msvcp140.dll` is a different `TypeDescriptor` from
-/// the one in every binary that throws one. A consumer merging modules keys
-/// on `(TypeInfo::image_base, Class::raw_name)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ClassId(pub u32);
-
-/// Index of a [`VTable`] in [`TypeInfo::vtables`]. Per [`TypeInfo`], like
-/// [`ClassId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct VTableId(pub u32);
+// Defined in `evidence`, whose proof steps name them, below this module
+// (task ARCH-AUDIT-1).
+pub use crate::evidence::{ClassId, VTableId};
 
 /// Index of a [`TypeDescriptor`] in [`TypeInfo::type_descriptors`]. Per
 /// [`TypeInfo`], like [`ClassId`].
@@ -1585,29 +1572,6 @@ impl SymbolLookup for HashMap<u64, String> {
     }
 }
 
-impl SymbolLookup for crate::pe_symbolizer::PeSymbolizer {
-    /// A name the symbolizer *read* at exactly `va` — a PDB's, an export's,
-    /// an import's. A name the function map assembled (`sub_<VA>`, the entry
-    /// point's, a TLS callback's, a vtable slot's `Class::vftable[n]`) is
-    /// not a symbol and is not handed to type recovery, which would
-    /// otherwise name a vtable after the name it gave (wave 6 task 11).
-    fn symbol_at(&self, va: u64) -> Option<String> {
-        use crate::function_map::NameSource;
-        use crate::symbolizer::SymbolSource;
-        let hit = self.resolve_symbol_with_offset(va)?;
-        if hit.offset != 0 {
-            return None;
-        }
-        match hit.symbol.source {
-            SymbolSource::Pdb
-            | SymbolSource::Image(NameSource::ExportTable | NameSource::ImportDirectory) => {
-                hit.symbol.name.clone()
-            }
-            _ => None,
-        }
-    }
-}
-
 impl<T: SymbolLookup + ?Sized> SymbolLookup for &T {
     fn symbol_at(&self, va: u64) -> Option<String> {
         (**self).symbol_at(va)
@@ -1809,7 +1773,14 @@ impl fmt::Display for PeRttiError {
     }
 }
 
-impl std::error::Error for PeRttiError {}
+impl std::error::Error for PeRttiError {
+    /// A cancel's cause is [`Cancelled`](crate::cancel::Cancelled), which is what
+    /// [`is_cancelled`](crate::cancel::is_cancelled) looks for: `cancel` sits below
+    /// this module and names no error of its.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        matches!(self, PeRttiError::Cancelled).then_some(&crate::cancel::Cancelled)
+    }
+}
 
 impl From<crate::cancel::Cancelled> for PeRttiError {
     fn from(_: crate::cancel::Cancelled) -> Self {

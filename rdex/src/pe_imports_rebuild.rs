@@ -293,7 +293,14 @@ impl fmt::Display for PeImportsRebuildError {
     }
 }
 
-impl std::error::Error for PeImportsRebuildError {}
+impl std::error::Error for PeImportsRebuildError {
+    /// A cancel's cause is [`Cancelled`](crate::cancel::Cancelled), which is what
+    /// [`is_cancelled`](crate::cancel::is_cancelled) looks for: `cancel` sits below
+    /// this module and names no error of its.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        matches!(self, PeImportsRebuildError::Cancelled).then_some(&crate::cancel::Cancelled)
+    }
+}
 
 impl From<crate::cancel::Cancelled> for PeImportsRebuildError {
     fn from(_: crate::cancel::Cancelled) -> Self {

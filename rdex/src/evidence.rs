@@ -29,7 +29,23 @@
 
 use std::fmt;
 
-use crate::rtti::{ClassId, VTableId};
+/// Index of a [`Class`](crate::rtti::Class) in [`TypeInfo::classes`](crate::rtti::TypeInfo::classes).
+///
+/// **Per [`TypeInfo`](crate::rtti::TypeInfo)**, which is per image: the same class in two modules of
+/// one dump has two ids, because the CRT compares types by *name* and a
+/// `std::exception` in `msvcp140.dll` is a different `TypeDescriptor` from
+/// the one in every binary that throws one. A consumer merging modules keys
+/// on `(TypeInfo::image_base, Class::raw_name)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ClassId(pub u32);
+
+/// Index of a [`VTable`](crate::rtti::VTable) in [`TypeInfo::vtables`](crate::rtti::TypeInfo::vtables). Per
+/// [`TypeInfo`](crate::rtti::TypeInfo), like
+/// [`ClassId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VTableId(pub u32);
 
 /// How sure a fact is. Each tier is measured on its own against ground
 /// truth (`cargo xtask class-eval`); a consumer that wants only what the
