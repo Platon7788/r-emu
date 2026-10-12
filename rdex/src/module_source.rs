@@ -85,11 +85,6 @@
 //! header page in memory (`pe_image::mapped_data_directory`, fix round 1 of
 //! task 1, L5).
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pe_debug and pe_exception port onto it next")
-)]
-
 use std::borrow::Cow;
 
 use anyhow::{Context, Result, anyhow};
