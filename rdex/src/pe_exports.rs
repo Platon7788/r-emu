@@ -5,7 +5,7 @@
 //! reads a module **mapped in guest memory** — a dump's module, or one an
 //! engine holds — through the crate's one PE header walk over guest memory
 //! ([`crate::pe_image::mapped_headers`]). Both are [`walk_exports`] over a
-//! [`ModuleSource`] (task ARCH-AUDIT-3b: until then each backing had its own
+//! module source (`crate::module_source`; task ARCH-AUDIT-3b: until then each backing had its own
 //! private byte abstraction, and the file's zero-filled a page an image read
 //! back out of memory did not hold), so they return the same [`PeExport`]s
 //! in the same order, entry for entry, and refuse a byte neither holds the
@@ -86,7 +86,7 @@ pub(crate) const EXPORT_DIRECTORY_SIZE: u32 = 40;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeExportsError {
     /// The headers of a module in guest memory could not be read as a PE's,
-    /// or its directory slot could not be read — [`mapped_headers`]'s
+    /// or its directory slot could not be read — [`mapped_headers`](crate::pe_image::mapped_headers)'s
     /// sentence.
     Headers {
         /// The sentence.
@@ -1290,69 +1290,6 @@ fn name_bytes<S: RvaBytes + ?Sized>(source: &S, rva: u32, size_of_image: u32) ->
         NameBytes::TooLong
     } else {
         NameBytes::Unterminated
-    }
-}
-
-/// The import walks' byte abstraction until they are ported onto the module
-/// source in the next commit of task ARCH-AUDIT-3b; the export walk no
-/// longer reads through it.
-pub(crate) trait RvaSource {
-    /// `SizeOfImage`.
-    fn size_of_image(&self) -> u32;
-    /// Fill `into` from `rva`.
-    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()>;
-    /// How to name this image in an error.
-    fn who(&self) -> String;
-    /// `(rva, length)` ranges that are zero because the file ended inside
-    /// them.
-    fn truncated_ranges(&self) -> &[(u32, u32)] {
-        &[]
-    }
-}
-
-impl RvaSource for PeImage {
-    fn size_of_image(&self) -> u32 {
-        u32::try_from(self.image().len()).unwrap_or(u32::MAX)
-    }
-    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
-        if !self.image().copy_into(rva as usize, into) {
-            anyhow::bail!(
-                "RVA {rva:#x} with {} bytes runs past the mapped image ({:#x} bytes)",
-                into.len(),
-                self.image().len()
-            );
-        }
-        Ok(())
-    }
-    fn who(&self) -> String {
-        "this image".to_string()
-    }
-    fn truncated_ranges(&self) -> &[(u32, u32)] {
-        PeImage::truncated_ranges(self)
-    }
-}
-
-/// The module mapped at `base` in guest memory, as an [`RvaSource`].
-pub(crate) struct MappedRva<'a> {
-    pub(crate) memory: &'a dyn MemoryTrait,
-    pub(crate) base: u64,
-    pub(crate) size_of_image: u32,
-}
-
-impl RvaSource for MappedRva<'_> {
-    fn size_of_image(&self) -> u32 {
-        self.size_of_image
-    }
-    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
-        let address = self.base.checked_add(u64::from(rva)).ok_or_else(|| {
-            anyhow::anyhow!("RVA {rva:#x} does not fit above the base {:#x}", self.base)
-        })?;
-        self.memory
-            .read(address, into)
-            .map_err(|error| anyhow::anyhow!("{error}"))
-    }
-    fn who(&self) -> String {
-        format!("the module mapped at {:#x}", self.base)
     }
 }
 

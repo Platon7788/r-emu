@@ -113,8 +113,9 @@ use remu64::memory::MemoryTrait;
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH};
-use crate::pe_exports::{MappedRva as MappedModule, RvaSource, TaintedRead};
-use crate::pe_image::{ImageSource, MappedHeaders, PeImage, directory_slot, mapped_headers};
+use crate::module_source::{MappedModule, ModuleSource, read_rva};
+use crate::pe_exports::{TaintedRead, ZeroFilledRead, tainted_by_truncation};
+use crate::pe_image::{ImageSource, PeImage};
 
 /// How wide one entry of an import lookup table, and therefore one IAT slot,
 /// is.
@@ -167,6 +168,16 @@ impl ThunkWidth {
     /// two that could disagree.
     pub fn of(image: &PeImage) -> Self {
         if image.is_64_bit() {
+            ThunkWidth::Bits64
+        } else {
+            ThunkWidth::Bits32
+        }
+    }
+
+    /// The width a module source's optional header declares — for a
+    /// [`PeImage`], [`of`](Self::of)'s answer.
+    pub(crate) fn of_source<S: ModuleSource + ?Sized>(source: &S) -> Self {
+        if source.is_pe32_plus() {
             ThunkWidth::Bits64
         } else {
             ThunkWidth::Bits32
@@ -411,7 +422,10 @@ impl ImportBinding {
 ///
 /// Since task R2 this is the import core `walk_imports` over the file's
 /// mapped image, and [`read_pe_imports_from_memory`] is the same core over
-/// guest memory, through the [`RvaSource`] the export readers share; the
+/// guest memory; since task ARCH-AUDIT-3b it is one body over the crate's
+/// module source, every byte read through its one rule for holes, so a page
+/// an image read back out of memory did not hold is refused as the memory
+/// refuses it rather than read as zeros. The
 /// one rule that differs between the backings — a descriptor with no lookup
 /// table — is argued there. **An image whose bytes came out of a process**
 /// — [`PeImage::from_mapped_memory`] ([`ImageSource::Mapped`]) or a
@@ -495,7 +509,11 @@ pub(crate) fn read_pe_imports_with_notes_and_tainted(
 ) -> std::result::Result<(Vec<PeImport>, Vec<ImportNote>, Diagnostics), PeImportsError> {
     let walk = walk_image_imports(image)?;
     let mut tainted = Diagnostics::new();
-    push_tainted(&mut tainted, image, &walk.tainted);
+    push_tainted(
+        &mut tainted,
+        image,
+        &tainted_by_truncation(image, &walk.zero_filled),
+    );
     Ok((walk.imports, walk.notes, tainted))
 }
 
@@ -514,20 +532,55 @@ pub(crate) fn imports_diagnostics(notes: &[ImportNote], tainted: Diagnostics) ->
 fn walk_image_imports(image: &PeImage) -> Walk<ImportWalk> {
     #[cfg(test)]
     crate::parsed_image::reads::imports();
-    let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) else {
+    imports_of(image, Backing::of(image))
+}
+
+/// The import directory of `source`, found by the loader's rule — the slot's
+/// RVA, whatever its size ([`ModuleSource::directory_rva`]) — and held to
+/// `IMAGE_DIRECTORY_ENTRY_IAT` when the source declares one.
+fn imports_of<S: ModuleSource + ?Sized>(source: &S, backing: Backing) -> Walk<ImportWalk> {
+    let Some(directory_rva) = source
+        .directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)
+        .map_err(headers)?
+    else {
         return Ok(ImportWalk {
             imports: Vec::new(),
             notes: Vec::new(),
-            tainted: Vec::new(),
+            zero_filled: Vec::new(),
         });
     };
+    let iat_directory = source
+        .directory(pe::IMAGE_DIRECTORY_ENTRY_IAT)
+        .map_err(headers)?;
     walk_imports(
-        image,
-        ThunkWidth::of(image),
+        source,
+        ThunkWidth::of_source(source),
         directory_rva,
-        image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_IAT),
-        Backing::of(image),
+        iat_directory,
+        backing,
     )
+}
+
+/// The delay-load import directory of `source`, found by its RVA as the
+/// import directory is.
+fn delay_imports_of<S: ModuleSource + ?Sized>(
+    source: &S,
+) -> Walk<(Vec<PeImport>, Vec<ZeroFilledRead>)> {
+    let Some(directory_rva) = source
+        .directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+        .map_err(headers)?
+    else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    walk_delay_imports(source, ThunkWidth::of_source(source), directory_rva)
+}
+
+/// A header or slot refusal of a module in guest memory, as
+/// [`PeImportsError::Headers`].
+fn headers(error: anyhow::Error) -> PeImportsError {
+    PeImportsError::Headers {
+        reason: format!("{error:#}"),
+    }
 }
 
 /// An [`ImportNote`] as a `Degraded` `PE0120` entry.
@@ -599,19 +652,19 @@ pub fn read_pe_delay_imports_with_diagnostics(
 ) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
     #[cfg(test)]
     crate::parsed_image::reads::delay_imports();
-    let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
-    else {
-        return Ok((Vec::new(), Diagnostics::new()));
-    };
-    let (imports, tainted) = walk_delay_imports(image, ThunkWidth::of(image), directory_rva)?;
+    let (imports, zero_filled) = delay_imports_of(image)?;
     let mut found = Diagnostics::new();
-    push_tainted(&mut found, image, &tainted);
+    push_tainted(
+        &mut found,
+        image,
+        &tainted_by_truncation(image, &zero_filled),
+    );
     Ok((imports, found))
 }
 
 /// The import directory of the module **mapped in guest memory** at `base`
 /// — a minidump's module, or one an engine holds — as [`read_pe_imports`]
-/// reads it from the file: the same core over the same [`RvaSource`] the
+/// reads it from the file: the same core over the module source the
 /// export readers use, so the two readers return the same [`PeImport`]s in
 /// the same order and can only differ where the backing does (task R2,
 /// VectRE request R2).
@@ -685,28 +738,8 @@ pub fn read_pe_imports_from_memory_with_notes_typed(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> std::result::Result<(Vec<PeImport>, Vec<ImportNote>), PeImportsError> {
-    let (module, headers) = mapped_module(memory, base)?;
-    let directory = |index: usize| {
-        directory_slot(memory, base, &headers, index).map_err(|error| PeImportsError::Headers {
-            reason: format!("{error:#}"),
-        })
-    };
-    let Some((directory_rva, _)) = directory(pe::IMAGE_DIRECTORY_ENTRY_IMPORT)? else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    if directory_rva == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let iat_directory =
-        directory(pe::IMAGE_DIRECTORY_ENTRY_IAT)?.filter(|&(rva, size)| rva != 0 && size != 0);
-    walk_imports(
-        &module,
-        width_of(&headers),
-        directory_rva,
-        iat_directory,
-        Backing::Memory,
-    )
-    .map(|walk| (walk.imports, walk.notes))
+    let module = MappedModule::new(memory, base).map_err(headers)?;
+    imports_of(&module, Backing::Memory).map(|walk| (walk.imports, walk.notes))
 }
 
 /// The delay-load import directory of the module mapped in guest memory at
@@ -735,52 +768,18 @@ pub fn read_pe_delay_imports_from_memory(
 }
 
 /// [`read_pe_delay_imports_from_memory`] with its refusal typed.
+///
+/// The walk's zero-filled reads are dropped here, as they are by the
+/// memory door of the import directory, and nothing is lost by it (E4,
+/// task ARCH-AUDIT-3b): a memory answers no byte as zero fill it does not
+/// hold — [`MemoryTrait::stretch_at`] has no `Unmapped` or `Truncated`
+/// state — so a walk over one records none.
 pub fn read_pe_delay_imports_from_memory_typed(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> std::result::Result<Vec<PeImport>, PeImportsError> {
-    let (module, headers) = mapped_module(memory, base)?;
-    let slot = directory_slot(
-        memory,
-        base,
-        &headers,
-        pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
-    )
-    .map_err(|error| PeImportsError::Headers {
-        reason: format!("{error:#}"),
-    })?;
-    let Some((directory_rva, _)) = slot else {
-        return Ok(Vec::new());
-    };
-    if directory_rva == 0 {
-        return Ok(Vec::new());
-    }
-    walk_delay_imports(&module, width_of(&headers), directory_rva).map(|(imports, _)| imports)
-}
-
-/// The module at `base` as an [`RvaSource`], with its headers.
-fn mapped_module(
-    memory: &dyn MemoryTrait,
-    base: u64,
-) -> std::result::Result<(MappedModule<'_>, MappedHeaders), PeImportsError> {
-    let headers = mapped_headers(memory, base).map_err(|error| PeImportsError::Headers {
-        reason: format!("{error:#}"),
-    })?;
-    let module = MappedModule {
-        memory,
-        base,
-        size_of_image: headers.size_of_image,
-    };
-    Ok((module, headers))
-}
-
-/// The thunk width a mapped module's optional header declares.
-fn width_of(headers: &MappedHeaders) -> ThunkWidth {
-    if headers.is_64_bit {
-        ThunkWidth::Bits64
-    } else {
-        ThunkWidth::Bits32
-    }
+    let module = MappedModule::new(memory, base).map_err(headers)?;
+    delay_imports_of(&module).map(|(imports, _)| imports)
 }
 
 // ===========================================================================
@@ -835,30 +834,32 @@ type Walk<T> = std::result::Result<T, PeImportsError>;
 type What<'w> = &'w dyn Fn() -> String;
 
 /// What the import walk produced: the imports, what memory could not name,
-/// and the reads that came from a zeroed tail.
+/// and the reads answered in part with zero fill.
 struct ImportWalk {
     imports: Vec<PeImport>,
     notes: Vec<ImportNote>,
-    tainted: Vec<TaintedRead>,
+    zero_filled: Vec<ZeroFilledRead>,
 }
 
-/// Bounds-checked reads by RVA over an [`RvaSource`], every range checked
-/// against `SizeOfImage` before it is read, and every read that overlaps a
-/// range the file did not hold ([`RvaSource::truncated_ranges`]) recorded.
-struct Reader<'a> {
-    source: &'a dyn RvaSource,
+/// Bounds-checked reads by RVA over a [`ModuleSource`], every range checked
+/// against `SizeOfImage` before it is read and every byte read through
+/// [`read_rva`]: a byte the source does not hold is the
+/// [`PeImportsError::Unreadable`] refusal, never zeros, and a read answered
+/// in part with zero fill (`Unmapped`, `Truncated`) is recorded.
+struct Reader<'a, S: ?Sized> {
+    source: &'a S,
     who: String,
     size_of_image: u32,
-    tainted: std::cell::RefCell<Vec<TaintedRead>>,
+    zero_filled: std::cell::RefCell<Vec<ZeroFilledRead>>,
 }
 
-impl<'a> Reader<'a> {
-    fn new(source: &'a dyn RvaSource) -> Self {
+impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
+    fn new(source: &'a S) -> Self {
         Reader {
             source,
-            who: source.who(),
+            who: source.who().into_owned(),
             size_of_image: source.size_of_image(),
-            tainted: std::cell::RefCell::new(Vec::new()),
+            zero_filled: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -878,25 +879,18 @@ impl<'a> Reader<'a> {
     fn read(&self, what: What<'_>, rva: u32, into: &mut [u8]) -> Walk<()> {
         let size = u32::try_from(into.len()).unwrap_or(u32::MAX);
         self.inside(what, rva, size)?;
-        self.source
-            .read(rva, into)
-            .map_err(|error| PeImportsError::Unreadable {
-                image: self.who.clone(),
+        let read = read_rva(self.source, rva, into).map_err(|hole| PeImportsError::Unreadable {
+            image: self.who.clone(),
+            what: what(),
+            rva,
+            reason: hole.reason,
+        })?;
+        if read.zero_filled {
+            self.zero_filled.borrow_mut().push(ZeroFilledRead {
                 what: what(),
                 rva,
-                reason: format!("{error:#}"),
-            })?;
-        let read_end = u64::from(rva) + u64::from(size);
-        for &(tail_rva, tail_len) in self.source.truncated_ranges() {
-            let tail_end = u64::from(tail_rva) + u64::from(tail_len);
-            if u64::from(rva) < tail_end && u64::from(tail_rva) < read_end {
-                self.tainted.borrow_mut().push(TaintedRead {
-                    what: what(),
-                    rva,
-                    size,
-                    range: (tail_rva, tail_len),
-                });
-            }
+                size,
+            });
         }
         Ok(())
     }
@@ -964,14 +958,14 @@ impl<'a> Reader<'a> {
             })
     }
 
-    fn into_tainted(self) -> Vec<TaintedRead> {
-        self.tainted.into_inner()
+    fn into_zero_filled(self) -> Vec<ZeroFilledRead> {
+        self.zero_filled.into_inner()
     }
 }
 
 /// What one thunk names: an ordinal, or the name at a hint/name RVA.
-fn thunk_name(
-    reader: &Reader<'_>,
+fn thunk_name<S: ModuleSource + ?Sized>(
+    reader: &Reader<'_, S>,
     width: ThunkWidth,
     value: u64,
     library: &str,
@@ -1009,8 +1003,8 @@ fn thunk_name(
 /// nowhere on a [`Backing::Memory`] (an [`ImportNote::NoNameTable`]
 /// instead) — and each slot held to `iat_directory` when the image
 /// declares one.
-fn walk_imports(
-    source: &dyn RvaSource,
+fn walk_imports<S: ModuleSource + ?Sized>(
+    source: &S,
     width: ThunkWidth,
     directory_rva: u32,
     iat_directory: Option<(u32, u32)>,
@@ -1150,19 +1144,19 @@ fn walk_imports(
     Ok(ImportWalk {
         imports,
         notes,
-        tainted: reader.into_tainted(),
+        zero_filled: reader.into_zero_filled(),
     })
 }
 
 /// **The delay-load core.** The descriptor chain at `directory_rva`, each
 /// descriptor's names from its own name table, each slot at
-/// `ImportAddressTableRVA + index * width`; with the reads that came from a
-/// zeroed tail.
-fn walk_delay_imports(
-    source: &dyn RvaSource,
+/// `ImportAddressTableRVA + index * width`; with the reads answered in part
+/// with zero fill.
+fn walk_delay_imports<S: ModuleSource + ?Sized>(
+    source: &S,
     width: ThunkWidth,
     directory_rva: u32,
-) -> Walk<(Vec<PeImport>, Vec<TaintedRead>)> {
+) -> Walk<(Vec<PeImport>, Vec<ZeroFilledRead>)> {
     let reader = Reader::new(source);
     let stride = width.bytes() as u32;
     let mut imports = Vec::new();
@@ -1241,14 +1235,18 @@ fn walk_delay_imports(
             });
         }
     }
-    Ok((imports, reader.into_tainted()))
+    Ok((imports, reader.into_zero_filled()))
 }
 
 /// Count one more descriptor of a chain, refusing the one past
 /// [`MAX_IMPORT_DESCRIPTORS`] by name — wave 6 task 11 (GW-1). The chain is
 /// NUL-terminated inside the image, so without the bound a chain that never
 /// ends is walked to the end of a gigabyte image before anything is said.
-fn count_descriptor(reader: &Reader<'_>, count: &mut usize, which: &str) -> Walk<()> {
+fn count_descriptor<S: ModuleSource + ?Sized>(
+    reader: &Reader<'_, S>,
+    count: &mut usize,
+    which: &str,
+) -> Walk<()> {
     if *count == MAX_IMPORT_DESCRIPTORS {
         return Err(PeImportsError::TooManyDescriptors {
             image: reader.who.clone(),
@@ -1266,7 +1264,12 @@ fn count_descriptor(reader: &Reader<'_>, count: &mut usize, which: &str) -> Walk
 /// per-descriptor bound would let [`MAX_IMPORT_DESCRIPTORS`] descriptors
 /// each read a thunk list of that length. Since task R2 it counts the slots
 /// of a descriptor the memory reader could only count, not name, too.
-fn count_slot(reader: &Reader<'_>, read: u32, which: &str, library: &str) -> Walk<()> {
+fn count_slot<S: ModuleSource + ?Sized>(
+    reader: &Reader<'_, S>,
+    read: u32,
+    which: &str,
+    library: &str,
+) -> Walk<()> {
     if read >= MAX_IAT_SLOTS {
         return Err(PeImportsError::TooManySlots {
             image: reader.who.clone(),
@@ -1291,7 +1294,7 @@ fn count_slot(reader: &Reader<'_>, read: u32, which: &str, library: &str) -> Wal
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeImportsError {
     /// The headers of a module in guest memory could not be read as a PE's,
-    /// or a directory slot could not be read — [`mapped_headers`]'s
+    /// or a directory slot could not be read — [`mapped_headers`](crate::pe_image::mapped_headers)'s
     /// sentence.
     Headers {
         /// The sentence.
