@@ -96,19 +96,9 @@ pub const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 /// on an x64 host. Measured.
 pub const PROCESSOR_AMD_X8664: u32 = 8664;
 
-/// How many processors this environment claims to have: **one**.
-///
-/// It is a `const` rather than a literal in [`write_system_info`] because two
-/// places now answer the question and they must be the same claim, not two
-/// numbers that happen to agree: `GetSystemInfo`'s `dwNumberOfProcessors`, and
-/// `PEB.NumberOfProcessors`, which [`crate::peb`] fills in for a PE-loaded
-/// process and which a guest reads inline instead of calling.
-///
-/// One, because this environment executes one instruction stream — and because
-/// it is the number `ntdll` consults when it decides whether a critical section
-/// should spin at all. One processor, zero spin, and [`super::sync`] stores
-/// zero; the three answers agree because they are one fact.
-pub const NUMBER_OF_PROCESSORS: u32 = 1;
+// Defined in `peb`, which sits below `winapi` and fills in `PEB.NumberOfProcessors`
+// (task ARCH-AUDIT-1).
+pub use crate::peb::NUMBER_OF_PROCESSORS;
 
 /// The `TEB.ClientId.UniqueThread` this run's thread reports.
 ///

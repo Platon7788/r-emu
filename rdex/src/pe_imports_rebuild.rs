@@ -288,12 +288,19 @@ impl fmt::Display for PeImportsRebuildError {
                 f,
                 "the rebuilt import directory laid out from RVA {rva:#x} does not fit: {what}"
             ),
-            E::Cancelled => write!(f, "the IAT candidate scan: {}", crate::cancel::Cancelled),
+            E::Cancelled => f.write_str("the IAT candidate scan was cancelled"),
         }
     }
 }
 
-impl std::error::Error for PeImportsRebuildError {}
+impl std::error::Error for PeImportsRebuildError {
+    /// A cancel's cause is [`Cancelled`](crate::cancel::Cancelled), which is what
+    /// [`is_cancelled`](crate::cancel::is_cancelled) looks for: `cancel` sits below
+    /// this module and names no error of its.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        matches!(self, PeImportsRebuildError::Cancelled).then_some(&crate::cancel::Cancelled)
+    }
+}
 
 impl From<crate::cancel::Cancelled> for PeImportsRebuildError {
     fn from(_: crate::cancel::Cancelled) -> Self {

@@ -35,6 +35,7 @@
 //! implementors under `rdex/tests/` (`BareProcess` and its siblings) take
 //! the defaults, which is what the defaults are for.
 
+pub use crate::thread_context::ProcessArchitecture;
 use crate::thread_context::ThreadContext;
 use anyhow::Result;
 use remu64::memory::MemoryTrait;
@@ -385,53 +386,4 @@ pub struct ModuleInfo {
     pub size: u64,
     /// The full path, when the source recorded one.
     pub path: Option<String>,
-}
-
-/// Supported process architectures
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessArchitecture {
-    /// 32-bit x86. Runs, in [`remu64::EngineMode::Mode32`], with the 32-bit
-    /// address-space layout and `FS` carrying the TEB.
-    X86,
-    /// 64-bit x86. Runs, in [`remu64::EngineMode::Mode64`], with `GS`
-    /// carrying the TEB.
-    X64,
-    /// 64-bit ARM. Reported when a dump says so, and **refused** by everything
-    /// that would have to execute it: `AddressSpaceLayout::for_architecture`,
-    /// `VMContext`'s constructor and `SyntheticPeb::new` each `bail!` on it by
-    /// name. It is here so an ARM64 dump is rejected for what it is instead of
-    /// being mistaken for x64 — which is also why
-    /// [`pointer_width_bits`](Self::pointer_width_bits) still answers 64 for it
-    /// rather than pretending the variant cannot occur.
-    Arm64,
-}
-
-impl ProcessArchitecture {
-    /// How wide a pointer is in this guest.
-    ///
-    /// `Arm64` answers 64 because that is the truth about the architecture, not
-    /// a claim that rdex can run it — the places that cannot are
-    /// [`AddressSpaceLayout::for_architecture`](crate::AddressSpaceLayout::for_architecture)
-    /// and [`VMContext::new`](crate::VMContext), and both refuse it by name.
-    pub fn pointer_width_bits(self) -> u32 {
-        match self {
-            ProcessArchitecture::X86 => 32,
-            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => 64,
-        }
-    }
-
-    /// The highest address a user-mode pointer in this guest can hold.
-    ///
-    /// For `X86` that is `0xFFFF_FFFF` — the width limit, which is what the
-    /// truncated-pointer argument is about. For the 64-bit architectures it is
-    /// the top of the low canonical half; an address above it is not a large
-    /// pointer but an unrepresentable one.
-    pub fn max_user_address(self) -> u64 {
-        match self {
-            ProcessArchitecture::X86 => crate::address_space::MAX_USER_ADDRESS_32,
-            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => {
-                crate::address_space::MAX_USER_ADDRESS_64
-            }
-        }
-    }
 }

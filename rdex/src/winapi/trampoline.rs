@@ -46,54 +46,16 @@ use remu64::{EmulatorError, Permission, Result};
 use crate::syscall::GuestEngine;
 use crate::winapi::ShimAbi;
 
-/// Bytes of address space each emulated import owns.
-///
-/// Only the first byte is ever executed. The slot is padded out to 16 so that a
-/// trampoline address is recognisably aligned and a stray jump into the middle
-/// of the page can be rejected rather than silently mapped to the wrong API.
-pub const TRAMPOLINE_STRIDE: u64 = 16;
+// Defined in `address_space`, below this module (task ARCH-AUDIT-1).
+pub use crate::address_space::TRAMPOLINE_STRIDE;
 
-/// How many emulated imports a table holds unless the caller says otherwise.
-///
-/// **This was 256** — one page at [`TRAMPOLINE_STRIDE`] bytes a slot — and 256
-/// is not enough for a real program. Measured over the 101 shipped binaries in
-/// `remu64-coverage/samples/` (`cargo run --release -p remu64-coverage --
-/// --imports`, which reports each binary's distinct imported functions):
-///
-/// | distinct imports | binaries |
-/// |---|---|
-/// | > 256 | **62 of 101** |
-/// | > 512 | 28 |
-/// | > 1024 | 10 |
-/// | > 2048 | 2 |
-/// | > 4096 | **0** |
-///
-/// The median binary imports 331 functions and the largest, `shell32.dll`,
-/// imports 2916 — 11.4× the old capacity. Nothing in the sample exceeds 4096,
-/// so this default covers every one of them with room left for the emulated
-/// APIs the environment registers on its own behalf, and the failure it
-/// replaces was not subtle: [`Trampolines::reserve`] refuses, so *loading* a
-/// program with 300 imports failed outright.
-///
-/// 4096 slots is 64 KiB of guest address space — sixteen pages of `INT3`,
-/// which costs nothing next to the images being emulated.
-pub const DEFAULT_TRAMPOLINE_SLOTS: usize = 4096;
+pub use crate::address_space::DEFAULT_TRAMPOLINE_SLOTS;
 
 /// Size of the region [`DEFAULT_TRAMPOLINE_SLOTS`] slots need.
 pub const DEFAULT_TRAMPOLINE_REGION_SIZE: usize =
     DEFAULT_TRAMPOLINE_SLOTS * TRAMPOLINE_STRIDE as usize;
 
-/// Where the trampoline page goes if the caller does not choose.
-///
-/// It sits above the heap region and looks like a user-mode address, so guest
-/// code that sanity-checks a function pointer is satisfied. It is inside the
-/// range Windows loads 64-bit DLLs into, and a real dump may already own it,
-/// which is why `VMContext::new` and `WindowsEnvironment::from_process` place
-/// the region against the process's memory
-/// ([`AddressSpaceLayout::with_trampolines_placed`](crate::AddressSpaceLayout::with_trampolines_placed),
-/// H10) before anything installs it. [`Trampolines::install`] still probes
-/// upwards, as a net under that placement.
-pub const DEFAULT_TRAMPOLINE_BASE: u64 = 0x0000_7FFE_0000_0000;
+pub use crate::address_space::DEFAULT_TRAMPOLINE_BASE;
 
 /// How many page-sized steps [`Trampolines::install`] will take looking for
 /// free address space before giving up.

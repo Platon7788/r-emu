@@ -155,7 +155,7 @@ use crate::pe_exception::{
     UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, lookup_runtime_function,
     read_pe_exception_directory_from_memory, read_unwind_info, resolve_indirect,
 };
-use crate::process_trait::ProcessArchitecture;
+use crate::thread_context::ProcessArchitecture;
 use crate::thread_context::ThreadContext;
 
 /// Which handler `virtual_unwind` is asked for — the `HandlerType` argument

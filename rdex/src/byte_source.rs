@@ -489,12 +489,6 @@ impl<'m> ModuleBytes<'m> {
         ModuleBytes { memory, base, len }
     }
 
-    /// The module whose headers are at `base`: its `SizeOfImage` from them.
-    pub fn of(memory: &'m dyn MemoryTrait, base: u64) -> anyhow::Result<Self> {
-        let headers = crate::pe_image::mapped_headers(memory, base)?;
-        Ok(Self::new(memory, base, u64::from(headers.size_of_image)))
-    }
-
     /// Where the module is mapped.
     pub fn base(&self) -> u64 {
         self.base

@@ -32,9 +32,60 @@
 
 use anyhow::Result;
 
-use crate::pe_image::{PeImage, RelocationKind};
+use crate::pe_image::PeImage;
 use crate::pe_load_note::LoadNote;
 use crate::sparse_image::SparseImage;
+
+/// The kinds of base relocation this loader applies: exactly the set
+/// `ntdll`'s `LdrProcessRelocationBlockLongLong` applies, and no `Other`.
+/// A type outside this set is refused by name at load — see
+/// [`crate::pe_relocations::apply_relocations`] for why a skip would be a
+/// bug rather than a feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocationKind {
+    /// `IMAGE_REL_BASED_ABSOLUTE`. A no-op by definition — the padding that
+    /// rounds a relocation block out to four bytes, when a linker bothers.
+    Absolute,
+    /// `IMAGE_REL_BASED_HIGH`: the high 16 bits of a 32-bit address.
+    High,
+    /// `IMAGE_REL_BASED_LOW`: the low 16 bits of a 32-bit address.
+    Low,
+    /// `IMAGE_REL_BASED_HIGHLOW`: a 32-bit address in the image.
+    HighLow,
+    /// `IMAGE_REL_BASED_HIGHADJ`: the high 16 bits, adjusted by the low
+    /// half carried in the *next* table entry, which the walk consumes.
+    HighAdj,
+    /// `IMAGE_REL_BASED_DIR64`: a 64-bit address in the image.
+    Dir64,
+}
+
+impl RelocationKind {
+    /// How many bytes of the image a site of this kind covers.
+    pub fn width(self) -> usize {
+        match self {
+            RelocationKind::Absolute => 0,
+            RelocationKind::High | RelocationKind::Low | RelocationKind::HighAdj => 2,
+            RelocationKind::HighLow => 4,
+            RelocationKind::Dir64 => 8,
+        }
+    }
+
+    /// The kind for an `IMAGE_REL_BASED_*` number, or `None` for a type the
+    /// loader does not apply. The one table of what is applied and how wide:
+    /// [`crate::pe_relocations::apply_relocations`] refuses by this `None`
+    /// and slices by [`width`](Self::width).
+    pub fn from_type(typ: u16) -> Option<RelocationKind> {
+        Some(match typ {
+            crate::pe_relocations::IMAGE_REL_BASED_ABSOLUTE => RelocationKind::Absolute,
+            crate::pe_relocations::IMAGE_REL_BASED_HIGH => RelocationKind::High,
+            crate::pe_relocations::IMAGE_REL_BASED_LOW => RelocationKind::Low,
+            crate::pe_relocations::IMAGE_REL_BASED_HIGHLOW => RelocationKind::HighLow,
+            crate::pe_relocations::IMAGE_REL_BASED_HIGHADJ => RelocationKind::HighAdj,
+            crate::pe_relocations::IMAGE_REL_BASED_DIR64 => RelocationKind::Dir64,
+            _ => return None,
+        })
+    }
+}
 
 /// How many bytes of a block's entries the walk reads at a time: a page,
 /// 2,048 entries.
@@ -291,28 +342,6 @@ impl DirectoryBytes for &dyn RelocationSource {
     }
     fn read_into(&self, rva: usize, into: &mut [u8]) {
         into.copy_from_slice(&self.image_bytes()[rva..rva + into.len()]);
-    }
-}
-
-impl DirectoryBytes for PeImage {
-    fn directory(&self) -> Option<(u32, u32)> {
-        self.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
-    }
-    fn image_len(&self) -> usize {
-        self.image().len()
-    }
-    fn read_into(&self, rva: usize, into: &mut [u8]) {
-        let read = self.image().copy_into(rva, into);
-        debug_assert!(read, "inside the image");
-    }
-    fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
-        self.image().stretch_at(rva)
-    }
-    fn site_limit(&self) -> usize {
-        self.relocation_site_limit()
-    }
-    fn cut_sites(&self) -> bool {
-        self.relocation_sites_cut()
     }
 }
 

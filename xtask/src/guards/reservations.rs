@@ -2,9 +2,9 @@
 
 #![cfg(test)]
 
-use crate::test_support::{cfg_test_module_spans, masked};
+use crate::test_support::{cfg_test_module_spans, masked, production_files_under};
 use crate::util::workspace_root;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // --- No reservation from a count the file declares (task R9 slice T2
 // fix round 2, the owner's structural guard) -----------------------------
@@ -712,8 +712,14 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map.rs",
         "table.len()",
-        3,
+        2,
         "the .pdata entries already read into `table`, one flag or state byte per entry",
+    ),
+    (
+        "pe_seh.rs",
+        "table.len()",
+        1,
+        "the .pdata entries already read into `table`, one state byte per entry (`primaries`, moved from function_map.rs by task ARCH-AUDIT-1)",
     ),
     (
         "function_map.rs",
@@ -782,10 +788,10 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "a string read a chunk at a time: at most one STRING_CHUNK page, and the first chunk STRING_FIRST_CHUNK",
     ),
     (
-        "pe_imports.rs",
+        "executor.rs",
         "imports.len()",
         1,
-        "one IAT entry per import already resolved",
+        "one IAT entry per import already resolved (`bind_import_list`, moved from pe_imports.rs by task ARCH-AUDIT-1)",
     ),
     (
         "read_in_pieces.rs",
@@ -972,67 +978,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
 #[test]
 fn no_rdex_reader_reserves_from_a_count_the_file_declares() {
     let dir = workspace_root().join("rdex/src");
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut pending = vec![dir.clone()];
-    while let Some(at) = pending.pop() {
-        for entry in std::fs::read_dir(&at)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", at.display()))
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
+    let files = production_files_under(&dir);
     assert!(
         files.len() >= 60,
         "the scan found {} files in rdex/src; a scan that found nothing to scan proves nothing",
         files.len()
     );
-    // The files of `#[cfg(test)] mod name;` modules hold tests only:
-    // `a.rs` declaring `mod t;` is `a/t.rs`; `mod.rs` or `lib.rs`
-    // declaring it is `t.rs` beside it.
-    let mut test_only: Vec<PathBuf> = Vec::new();
-    for path in &files {
-        let text = std::fs::read_to_string(path).expect("reading a source file");
-        for module in production_code(&text).1 {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let parent = path.parent().expect("a file has a directory");
-            let base = if stem == "mod" || stem == "lib" {
-                parent.to_path_buf()
-            } else {
-                parent.join(stem)
-            };
-            let file = base.join(format!("{module}.rs"));
-            let dir = base.join(&module).join("mod.rs");
-            assert!(
-                file.is_file() || dir.is_file(),
-                "{} declares #[cfg(test)] mod {module}; and neither {} nor {} exists: the scan would not know which file to leave out",
-                path.display(),
-                file.display(),
-                dir.display()
-            );
-            test_only.push(if file.is_file() { file } else { dir });
-        }
-    }
-    // And the modules a test-only module declares are test-only too:
-    // `a/tests.rs`'s `mod sweep;` is `a/tests/sweep.rs` (task K3h-d).
-    let test_dirs: Vec<PathBuf> = test_only
-        .iter()
-        .filter(|f| f.file_name().is_some_and(|n| n != "mod.rs"))
-        .map(|f| f.with_extension(""))
-        .chain(
-            test_only
-                .iter()
-                .filter(|f| f.file_name().is_some_and(|n| n == "mod.rs"))
-                .filter_map(|f| f.parent().map(Path::to_path_buf)),
-        )
-        .collect();
-    files.retain(|f| !test_only.contains(f) && !test_dirs.iter().any(|d| f.starts_with(d)));
     let mut offences = Vec::new();
     let mut matched = vec![0usize; RDEX_RESERVATIONS_REVIEWED.len()];
     let mut sites = 0usize;

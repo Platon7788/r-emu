@@ -1430,9 +1430,35 @@ mod oracle {
     // =======================================================================
 
     /// One fixup as `dumpbin /loadconfig` lists it: `(page, rva, detail)`
-    /// where `detail` is `call NNNNN` / `branch NNNNN` for symbol 3 and
+    /// where `detail` is `call NNNNN` / `branch NNNNN` for symbol 3,
+    /// `register <name>` for symbol 5 (see [`SWITCHTABLE_SYMBOL`]) and
     /// `type N` otherwise.
     type DumpbinFixup = (u32, u32, String);
+
+    /// `IMAGE_DYNAMIC_RELOCATION_GUARD_SWITCHTABLE_BRANCH`.
+    ///
+    /// Its fixup's 4-bit field is the register the switch table's branch
+    /// goes through, and dumpbin prints it in one of two forms, by version
+    /// (measured 2026-10-12 on this host's `ntoskrnl.exe` of 2026-03-07,
+    /// page `0x204000` rva `0x2044FE`):
+    ///
+    /// | dumpbin | prints |
+    /// |---|---|
+    /// | 14.44.35229 (toolset dir 14.44.35207) | `type 1` |
+    /// | 14.51.36260 (toolset dir 14.51.36231, the default since the Visual Studio update of 2026-10-11) | `register rcx` |
+    /// | 14.52.36725 (preview) | `register rcx` |
+    ///
+    /// Both are read as `register <name>` through [`X64_REGISTERS`], so the
+    /// newer dumpbin is an external witness for rdex's register numbering
+    /// and an older one still compares.
+    const SWITCHTABLE_SYMBOL: u64 = 5;
+
+    /// The x64 register numbering of a switch-table fixup: 0 rax, 1 rcx, …,
+    /// 8..15 r8..r15.
+    const X64_REGISTERS: [&str; 16] = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
 
     /// `dumpbin /loadconfig`'s Dynamic Value Relocation Table listing:
     /// `(symbol, kind name, fixups)` in order. Function-override tables
@@ -1490,15 +1516,28 @@ mod oracle {
                 assert_eq!(parts.next(), Some("rva"));
                 let rva = u32::from_str_radix(parts.next().unwrap(), 16).unwrap();
                 let detail: Vec<&str> = parts.collect();
-                let detail = match detail.as_slice() {
-                    ["type", n] => format!("type {n}"),
-                    [kind, "import", "index", n] => format!("{kind} {n}"),
-                    other => other.join(" "),
-                };
                 let current = relocations.last_mut().expect("a fixup before any symbol");
                 if current.0 == 7 {
                     continue;
                 }
+                let switchtable = current.0 == SWITCHTABLE_SYMBOL;
+                let detail = match detail.as_slice() {
+                    // `[00000000] = page 00204000 rva 002044FE register rcx`
+                    // (dumpbin 14.51 and later), or `type 1` (14.44).
+                    ["register", name] if switchtable => format!("register {name}"),
+                    ["type", n] if switchtable => {
+                        match u8::from_str_radix(n, 16)
+                            .ok()
+                            .and_then(|n| X64_REGISTERS.get(usize::from(n)))
+                        {
+                            Some(name) => format!("register {name}"),
+                            None => format!("type {n}"),
+                        }
+                    }
+                    ["type", n] => format!("type {n}"),
+                    [kind, "import", "index", n] => format!("{kind} {n}"),
+                    other => other.join(" "),
+                };
                 current.2.push((page, rva, detail));
             }
         }
@@ -1530,7 +1569,12 @@ mod oracle {
                         | (u8::from(cfg_check) << 2)
                 )
             }
-            DvrtFixup::SwitchtableBranch { register, .. } => format!("type {register:X}"),
+            DvrtFixup::SwitchtableBranch { register, .. } => {
+                match X64_REGISTERS.get(usize::from(register)) {
+                    Some(name) => format!("register {name}"),
+                    None => format!("register number {register}"),
+                }
+            }
             DvrtFixup::Absolute { kind, .. } => format!("type {kind:X}"),
             other => panic!("a fixup kind this oracle does not print: {other:?}"),
         }

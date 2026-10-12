@@ -40,10 +40,8 @@
 //! [`tls`](super::tls) exists to prevent, arriving through the width instead of
 //! through the base.
 
-use anyhow::{Result, bail};
 use remu64::memory::MemoryTrait;
 
-use crate::process_trait::ProcessArchitecture;
 use crate::syscall::GuestEngine;
 
 /// The number of slots in `TEB.TlsSlots` itself, before the expansion array at
@@ -57,162 +55,9 @@ use crate::syscall::GuestEngine;
 /// checked them.
 pub use super::tls::TLS_MINIMUM_AVAILABLE;
 
-/// Where the TEB fields this layer touches sit, for one guest architecture.
-///
-/// Build one with [`for_architecture`](Self::for_architecture), or take one
-/// from [`AddressSpaceLayout::teb_fields`](crate::AddressSpaceLayout::teb_fields)
-/// — which is the route that cannot disagree with the band the TEB was mapped
-/// in, because both come from the same architecture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TebLayout {
-    architecture: ProcessArchitecture,
-    self_pointer: u64,
-    client_id_process: u64,
-    client_id_thread: u64,
-    peb: u64,
-    last_error: u64,
-    tls_slots: u64,
-    stack_base: u64,
-    stack_limit: u64,
-    pointer_bytes: u64,
-}
-
-/// The x86-64 TEB, as `winapi_host_oracle.rs` measures it on the host.
-const X64: TebLayout = TebLayout {
-    architecture: ProcessArchitecture::X64,
-    self_pointer: 0x30,
-    client_id_process: 0x40,
-    client_id_thread: 0x48,
-    peb: 0x60,
-    last_error: 0x68,
-    tls_slots: 0x1480,
-    stack_base: 0x08,
-    stack_limit: 0x10,
-    pointer_bytes: 8,
-};
-
-/// The 32-bit TEB, as `wow64_host_oracle.rs` measures it in a real WoW64
-/// process on the host.
-const X86: TebLayout = TebLayout {
-    architecture: ProcessArchitecture::X86,
-    self_pointer: 0x18,
-    client_id_process: 0x20,
-    client_id_thread: 0x24,
-    peb: 0x30,
-    last_error: 0x34,
-    tls_slots: 0xE10,
-    stack_base: 0x04,
-    stack_limit: 0x08,
-    pointer_bytes: 4,
-};
-
-impl TebLayout {
-    /// The x86-64 TEB shape, as a constant.
-    ///
-    /// [`for_architecture`](Self::for_architecture) is the route a caller with
-    /// an architecture in hand takes; these two exist so that a *constant* can
-    /// be derived from this module rather than copied out of it — a test that
-    /// needs `0x68` at compile time writes `TebLayout::X64.last_error(0)` and
-    /// is then checking this file rather than agreeing with itself.
-    pub const X64: TebLayout = X64;
-
-    /// The 32-bit TEB shape. See [`X64`](Self::X64).
-    pub const X86: TebLayout = X86;
-
-    /// The TEB layout for `architecture`.
-    ///
-    /// `Arm64` is an error and not a default, for the reason
-    /// [`AddressSpaceLayout::for_architecture`](crate::AddressSpaceLayout::for_architecture)
-    /// gives: answering with the x64 offsets would hand back a plausible TEB
-    /// for a guest whose first instruction cannot be decoded.
-    pub fn for_architecture(architecture: ProcessArchitecture) -> Result<Self> {
-        match architecture {
-            ProcessArchitecture::X64 => Ok(X64),
-            ProcessArchitecture::X86 => Ok(X86),
-            ProcessArchitecture::Arm64 => bail!(
-                "rdex has no TEB layout for ARM64: this emulator executes x86 and x86-64 only, \
-                 and an ARM64 thread's TEB has neither of these shapes"
-            ),
-        }
-    }
-
-    /// Which guest this layout is for.
-    pub const fn architecture(&self) -> ProcessArchitecture {
-        self.architecture
-    }
-
-    /// How wide a pointer — and a TLS slot — is in this guest.
-    pub const fn pointer_bytes(&self) -> u64 {
-        self.pointer_bytes
-    }
-
-    /// `TEB.NtTib.Self`: the TEB's own address, stored inside itself.
-    pub const fn self_pointer(&self, teb: u64) -> u64 {
-        teb + self.self_pointer
-    }
-
-    /// `TEB.ClientId.UniqueProcess`.
-    pub const fn client_id_process(&self, teb: u64) -> u64 {
-        teb + self.client_id_process
-    }
-
-    /// `TEB.ClientId.UniqueThread`.
-    pub const fn client_id_thread(&self, teb: u64) -> u64 {
-        teb + self.client_id_thread
-    }
-
-    /// `TEB.ProcessEnvironmentBlock`.
-    pub const fn peb(&self, teb: u64) -> u64 {
-        teb + self.peb
-    }
-
-    /// `TEB.LastErrorValue`. A `ULONG` at both widths — what moves is *where*
-    /// it is, not how big it is.
-    pub const fn last_error(&self, teb: u64) -> u64 {
-        teb + self.last_error
-    }
-
-    /// The base of `TEB.TlsSlots`.
-    pub const fn tls_slots(&self, teb: u64) -> u64 {
-        teb + self.tls_slots
-    }
-
-    /// `TEB.NtTib.StackBase`: the **top** of the thread's stack (the higher
-    /// address). The second pointer of the TIB, right after
-    /// `ExceptionList` — which is offset zero at both widths and so is not
-    /// a field this layout chooses (`crate::peb::teb_link` states it).
-    /// Not measured by the TEB probes, which move a field through an API
-    /// and look for it; these two are `winnt.h`'s `NT_TIB` and are
-    /// exercised by the 32-bit dispatcher's chain-bounds check in
-    /// `tests/seh32_host_oracle.rs`.
-    pub const fn stack_base(&self, teb: u64) -> u64 {
-        teb + self.stack_base
-    }
-
-    /// `TEB.NtTib.StackLimit`: the lowest committed address of the stack.
-    pub const fn stack_limit(&self, teb: u64) -> u64 {
-        teb + self.stack_limit
-    }
-
-    /// The address of TLS slot `index`, which is the base plus `index` strides.
-    ///
-    /// The caller is responsible for rejecting an index at or above
-    /// [`TLS_MINIMUM_AVAILABLE`]; [`tls::slot_address`](super::tls::slot_address)
-    /// is the one that does, and this is the arithmetic under it.
-    pub const fn tls_slot(&self, teb: u64, index: u32) -> u64 {
-        self.tls_slots(teb) + self.pointer_bytes * index as u64
-    }
-
-    /// One past the last byte of the TEB this layer will read or write.
-    ///
-    /// The TLS array is the highest field here at both widths, so this is where
-    /// it ends. [`PeProcess`](crate::PeProcess) maps a synthetic TEB and needs
-    /// to know it is big enough; asking is better than a second constant that
-    /// has to be kept in step by hand.
-    pub const fn highest_field_end(&self, teb: u64) -> u64 {
-        self.tls_slot(teb, TLS_MINIMUM_AVAILABLE)
-    }
-}
+// Defined in `teb_worlds`, which sits below `winapi` and reads TEBs out of a
+// dump with it (task ARCH-AUDIT-1).
+pub use crate::teb_worlds::TebLayout;
 
 /// Read a pointer-shaped value out of guest memory at the guest's own width,
 /// zero-extended.
@@ -251,6 +96,7 @@ pub fn write_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread_context::ProcessArchitecture;
 
     /// The two layouts must not agree on a single offset that matters.
     ///

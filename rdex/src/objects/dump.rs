@@ -48,9 +48,9 @@ use crate::diagnostics::{
 };
 use crate::dump_heap::DumpHeaps;
 use crate::function_map::{FunctionMap, FunctionMapOptions};
-use crate::process_trait::ProcessArchitecture;
 use crate::rtti::{PeRttiError, RecoverOptions, TypeInfo, recover_types_from_memory_with};
 use crate::teb_worlds::{MemoryWords, TebWidth, TebWords, teb_of_width};
+use crate::thread_context::ProcessArchitecture;
 use crate::{DiskImageOutcome, DumpWithDiskImages, MinidumpLoader};
 
 /// How [`census_of_dump`] runs.

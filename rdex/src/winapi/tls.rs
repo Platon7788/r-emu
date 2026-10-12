@@ -24,9 +24,9 @@ use remu64::{EmulatorError, Result};
 use super::teb::TebLayout;
 use crate::syscall::GuestEngine;
 
-/// `TLS_MINIMUM_AVAILABLE`: the number of slots in `TEB.TlsSlots` itself,
-/// before the expansion array at `TEB.TlsExpansionSlots` is involved.
-pub const TLS_MINIMUM_AVAILABLE: u32 = 64;
+// Defined in `teb_worlds` beside the `TebLayout` that ends at it (task
+// ARCH-AUDIT-1).
+pub use crate::teb_worlds::TLS_MINIMUM_AVAILABLE;
 
 /// `TLS_OUT_OF_INDEXES`, the failure return of `TlsAlloc`.
 pub const TLS_OUT_OF_INDEXES: u64 = 0xFFFF_FFFF;

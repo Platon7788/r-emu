@@ -67,6 +67,11 @@
 
 use core::fmt;
 
+/// `PE0134`. The relocation walk's own ceiling (task FUZZ-F1): not a
+/// Windows-loader leniency; since task R26.1 the relocation walk returns it as
+/// [`LoadNote::RelocationSitesCapped`](crate::pe_load_note::LoadNote::RelocationSitesCapped), the one `LoadNote` outside the leniency catalogue.
+pub const RELOCATION_SITES_CAPPED: &str = "PE0134";
+
 /// Which of the export directory's three tables a note is about.
 ///
 /// Exhaustive on purpose (task FACADE3): `IMAGE_EXPORT_DIRECTORY` has
@@ -307,7 +312,7 @@ impl LoadNote {
             LoadNote::ExportNamesInZeroFill { .. } => "PE1014",
             LoadNote::RelocationEntriesInZeroFill { .. } => "PE1015",
             LoadNote::ExportNamesRepeated { .. } => "PE1016",
-            LoadNote::RelocationSitesCapped { .. } => crate::diagnostics::RELOCATION_SITES_CAPPED,
+            LoadNote::RelocationSitesCapped { .. } => RELOCATION_SITES_CAPPED,
         }
     }
 

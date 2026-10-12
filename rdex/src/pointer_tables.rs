@@ -806,14 +806,19 @@ impl fmt::Display for PointerTablesError {
                 f,
                 "jump tables: the range (begin {begin:#x}, end {end:#x}) begins inside an entry of the image's exception directory but is not that entry"
             ),
-            PointerTablesError::Cancelled => {
-                write!(f, "pointer tables: {}", crate::cancel::Cancelled)
-            }
+            PointerTablesError::Cancelled => f.write_str("the pointer-table scan was cancelled"),
         }
     }
 }
 
-impl std::error::Error for PointerTablesError {}
+impl std::error::Error for PointerTablesError {
+    /// A cancel's cause is [`Cancelled`](crate::cancel::Cancelled), which is what
+    /// [`is_cancelled`](crate::cancel::is_cancelled) looks for: `cancel` sits below
+    /// this module and names no error of its.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        matches!(self, PointerTablesError::Cancelled).then_some(&crate::cancel::Cancelled)
+    }
+}
 
 impl From<PeRttiError> for PointerTablesError {
     /// A type-recovery refusal is the scan's `TypeRecovery` refusal — except

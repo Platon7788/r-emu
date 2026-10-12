@@ -67,9 +67,8 @@ use std::fmt;
 
 use remu64::memory::MemoryTrait;
 
-use crate::teb_worlds::{TebRefusal, TebWidth};
+use crate::teb_worlds::{TebLayout, TebRefusal, TebWidth};
 use crate::thread_context::ThreadContext;
-use crate::winapi::TebLayout;
 
 /// `WOW64_TLS_CPURESERVED`: the TEB64 TLS slot that names the CPU area.
 pub const WOW64_TLS_CPURESERVED: u64 = 1;
@@ -542,7 +541,7 @@ fn cpu_area_context<M: MemoryTrait + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process_trait::ProcessArchitecture;
+    use crate::thread_context::ProcessArchitecture;
     use remu64::Permission;
     use remu64::memory::OwnedMemory;
 

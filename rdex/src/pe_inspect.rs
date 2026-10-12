@@ -8,6 +8,7 @@ use object::LittleEndian as LE;
 use object::pe;
 use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
 
+use crate::apiset::{ApiSetError, ApiSetMap};
 use crate::pe_anomalies::Anomaly;
 use crate::pe_clr::ClrHeader;
 use crate::pe_dvrt::DynamicRelocationTable;
@@ -287,6 +288,54 @@ impl PeInspect {
     pub fn anomalies(&self, file: &[u8]) -> Vec<Anomaly> {
         crate::pe_anomalies::read_pe_anomalies_typed(file).unwrap_or_default()
     }
+}
+
+// Here rather than in `apiset`, which sits below the readers whose
+// `PeInspect` finds the section (task ARCH-AUDIT-1).
+impl ApiSetMap {
+    /// The map inside `apisetschema.dll`'s bytes: the raw data of its
+    /// `.apiset` section, which is what the kernel maps at `PEB.ApiSetMap`.
+    pub fn from_schema_file(file: &[u8]) -> Result<ApiSetMap> {
+        Self::from_schema_file_typed(file).map_err(anyhow::Error::from)
+    }
+
+    /// [`from_schema_file`](Self::from_schema_file) with its refusal typed.
+    pub fn from_schema_file_typed(file: &[u8]) -> std::result::Result<ApiSetMap, ApiSetError> {
+        let section = apiset_section(file)?;
+        Self::from_bytes_typed(section)
+    }
+}
+
+/// The `.apiset` section's raw bytes out of a PE file, through this crate's
+/// own file view (`pe_file.rs`): the section is found by name in the table
+/// and its raw range held to the file's length — the file is trusted no
+/// further than its bounds.
+fn apiset_section(file: &[u8]) -> std::result::Result<&[u8], ApiSetError> {
+    let not_pe = |reason: String| ApiSetError::NotPe { reason };
+    let inspect = crate::pe_inspect::PeInspect::from_bytes(file)
+        .map_err(|error| not_pe(format!("{error:#}")))?;
+    let view = crate::pe_file::FileView::parse(file).map_err(|error| not_pe(error.to_string()))?;
+    let index = inspect
+        .section_names
+        .iter()
+        .position(|name| name == ".apiset")
+        .ok_or(ApiSetError::NoApiSetSection)?;
+    let section = view
+        .sections
+        .get(index)
+        .ok_or(ApiSetError::NoApiSetSection)?;
+    let start = section.raw_offset as usize;
+    let len = section.raw_size as usize;
+    let end = start
+        .checked_add(len)
+        .filter(|&end| end <= file.len())
+        .ok_or_else(|| {
+            not_pe(format!(
+                "the `.apiset` section's raw data ({start:#x}+{len:#x}) lies outside the {:#x}-byte file",
+                file.len()
+            ))
+        })?;
+    Ok(&file[start..end])
 }
 
 #[cfg(test)]
