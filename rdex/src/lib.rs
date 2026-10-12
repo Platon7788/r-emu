@@ -95,6 +95,9 @@ pub mod byte_source;
 pub mod pe_imports_rebuild;
 // Task FUZZ: a length a file declares, read a page at a time.
 mod read_in_pieces;
+// Task ARCH-AUDIT-3a: one source of a module's bytes and header facts for a
+// reader, a file image or a module in memory, and one rule for holes.
+mod module_source;
 // Wave 6 task 6: type recovery (RTTI and class hierarchies for MSVC, Itanium
 // and Rust).
 pub mod rtti;
