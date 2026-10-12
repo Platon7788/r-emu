@@ -279,4 +279,65 @@ mod one_body {
             );
         }
     }
+
+    /// The image of `THREE` as a guest holds it, writable, with its
+    /// `IMAGE_FILE_HEADER.Machine` rewritten to `machine`.
+    fn three_with_machine(machine: u16) -> (PeImage, OwnedMemory) {
+        let file = x64_image_with_pdata(&build_exception_blob(&THREE));
+        let image = PeImage::load(&file).unwrap();
+        let base = image.base();
+        let mut memory = OwnedMemory::new();
+        memory
+            .map(
+                base,
+                image.image().len(),
+                remu64::Permission::READ | remu64::Permission::WRITE,
+            )
+            .unwrap();
+        memory.write(base, &image.image().to_flat()).unwrap();
+        let e_lfanew = u64::from(memory.read_u32(base + 0x3c).unwrap());
+        memory
+            .write(base + e_lfanew + 4, &machine.to_le_bytes())
+            .unwrap();
+        (image, memory)
+    }
+
+    /// The machine rule (fix round 1, O1): `.pdata` is read as 12-byte x64
+    /// `RUNTIME_FUNCTION`s only when `Machine` is AMD64. A PE32+ module of
+    /// any other machine — ARM64, whose entries are 8 bytes, or `0`, which
+    /// no loaded image carries — is refused naming the value, by the memory
+    /// door and by `mapped_exception_directory`; the file door never sees
+    /// one, because the loader refuses the machine first. Until then the
+    /// memory door guessed x64 from the PE32+ width and read the table.
+    #[test]
+    fn a_pe32_plus_module_whose_machine_is_not_amd64_is_refused_naming_it() {
+        let (image, memory) = three_with_machine(0x8664);
+        let base = image.base();
+        assert_eq!(
+            read_pe_exception_directory_from_memory_typed(&memory, base).unwrap(),
+            as_entries(&THREE)
+        );
+        for (machine, named) in [(0xAA64u16, "0xaa64"), (0, "0x0000")] {
+            let (_, memory) = three_with_machine(machine);
+            for (door, answer) in [
+                (
+                    "read_pe_exception_directory_from_memory",
+                    read_pe_exception_directory_from_memory_typed(&memory, base).map(|_| ()),
+                ),
+                (
+                    "mapped_exception_directory",
+                    rdex::pe_exception::mapped_exception_directory_typed(&memory, base).map(|_| ()),
+                ),
+            ] {
+                let refusal = answer.expect_err(door);
+                assert!(
+                    refusal.to_string().contains(named),
+                    "{door}, Machine {machine:#x}: {refusal}"
+                );
+            }
+            // The file door: the loader refuses the machine before any
+            // reader is handed the image, from the file and read back.
+            assert!(rdex::PeImage::from_mapped_memory(&memory, base).is_err());
+        }
+    }
 }
