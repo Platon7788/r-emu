@@ -96,6 +96,472 @@ fn the_file_and_memory_doors_agree_and_a_hole_is_never_zeros() {
     host::run();
 }
 
+/// Task ARCH-AUDIT-3d: the same three legs for type recovery
+/// (`rdex::rtti`) and the pointer-table scan (`rdex::pointer_tables`), over
+/// the blind RTTI fixtures and the C++ DLLs of System32 and SysWOW64 — see
+/// [`cxx`].
+#[test]
+fn the_type_recovery_and_pointer_table_doors_agree_and_a_hole_is_never_zeros() {
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    cxx::run();
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(dead_code)]
+mod pe_fixture;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(dead_code)]
+mod rtti_fixture;
+
+/// Type recovery and the pointer-table scan, file door against memory door
+/// (task ARCH-AUDIT-3d).
+///
+/// * **(a)** Each module through three doors over the same bytes — the file
+///   door over [`PeImage::load`], the memory door over the `OwnedMemory`
+///   `map_into` filled, and the file door over `PeImage::from_mapped_memory`
+///   of that memory — must give the same [`rdex::rtti::TypeInfo`] (every
+///   class, vtable, descriptor, VTT and vtable without RTTI, field for field)
+///   and the same tables, and the same diagnostics with two numbers
+///   normalised (`cxx::diagnostics` says which and why).
+/// * **(b)** One page removed under a vtable's slots (type recovery) and
+///   under a table's slots (pointer tables): the memory door and the file
+///   door over the image read back out of that memory must each mark the
+///   page not read — a `Degraded` diagnostic naming its RVA — and no
+///   vtable or table may end at a word inside it as though the word had
+///   been read (`NotCode`, `NotAddressTaken`, `Foreign`, `NonPointer`,
+///   `NotATarget` with `at` in the page: a value the page never gave). The
+///   two doors must agree.
+/// * Floors on modules, vtables, tables and holes.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cxx {
+    use std::path::Path;
+
+    use rdex::diagnostics::{Diagnostics, Severity};
+    use rdex::pe_image::PeImage;
+    use rdex::pointer_tables::{
+        PointerTablesError, PtrTable, TableEnd, TableShape,
+        pointer_tables_from_memory_with_diagnostics, pointer_tables_with_diagnostics,
+    };
+    use rdex::rtti::{
+        Abi, PeRttiError, TypeInfo, VTableEnd, recover_types_from_memory_typed, recover_types_typed,
+    };
+    use remu64::memory::{MemoryTrait, OwnedMemory};
+
+    const PAGE: u64 = 0x1000;
+
+    /// The C++ DLLs: rich MSVC RTTI, COM vtables, both widths. The two
+    /// marked optional are installed by a redistributable.
+    const MODULES: &[(&str, bool)] = &[
+        ("C:/Windows/System32/msvcp140.dll", true),
+        ("C:/Windows/System32/combase.dll", false),
+        ("C:/Windows/System32/d3d11.dll", false),
+        ("C:/Windows/System32/ole32.dll", false),
+        ("C:/Windows/System32/mfc140u.dll", true),
+        ("C:/Windows/SysWOW64/msvcp140.dll", true),
+        ("C:/Windows/SysWOW64/combase.dll", false),
+        ("C:/Windows/SysWOW64/d3d11.dll", false),
+    ];
+
+    // Measured 2026-10-12 on this host: 17 modules (the nine fixtures and
+    // the eight DLLs), 1,117 vtables, 2,408 tables, 11 and 17 holes. Each
+    // floor a little under its measurement.
+    const FLOOR_MODULES: usize = 15;
+    const FLOOR_VTABLES: usize = 1_000;
+    const FLOOR_TABLES: usize = 2_200;
+    const FLOOR_RTTI_HOLES: usize = 10;
+    const FLOOR_TABLE_HOLES: usize = 15;
+
+    #[derive(Default, Debug)]
+    struct Tally {
+        modules: usize,
+        vtables: usize,
+        tables: usize,
+        rtti_holes: usize,
+        table_holes: usize,
+    }
+
+    type Diag = (&'static str, Severity, String, String);
+    type Rtti = Result<(TypeInfo, Vec<Diag>), String>;
+    type Tables = Result<(Vec<PtrTable>, Vec<Diag>), String>;
+
+    /// The diagnostics as `(code, severity, subject, message)`, with two
+    /// numbers normalised and nothing else:
+    ///
+    /// * the door word of the summary (`file` / `memory`);
+    /// * how many bytes the code scan decoded. A memory holds a code
+    ///   section's last page to its end, where a file holds its raw data
+    ///   and the rest is zero fill no segment stores, and the scan decodes
+    ///   what is held: measured on this sample, every module's count differs
+    ///   by that tail (1,024 against 4,096 bytes on the fixtures) and
+    ///   nothing found differs — which the classes, vtables and every other
+    ///   sentence, compared exactly, show.
+    fn diagnostics(diagnostics: &Diagnostics) -> Vec<Diag> {
+        diagnostics
+            .iter()
+            .map(|d| {
+                let mut message = d.message.replace(" image (memory)", " image (file)");
+                if let Some(rest) = message.strip_prefix("the code scan decoded ")
+                    && let Some((_, tail)) = rest.split_once(' ')
+                {
+                    message = format!("the code scan decoded _ {tail}");
+                }
+                (d.code, d.severity, d.subject.clone(), message)
+            })
+            .collect()
+    }
+
+    fn rtti_shape(answer: Result<TypeInfo, PeRttiError>) -> Rtti {
+        match answer {
+            Ok(mut info) => {
+                let diagnostics = diagnostics(&info.diagnostics);
+                info.diagnostics = Diagnostics::new();
+                Ok((info, diagnostics))
+            }
+            Err(error) => Err(format!("{error:?}")),
+        }
+    }
+
+    fn tables_shape(answer: Result<(Vec<PtrTable>, Diagnostics), PointerTablesError>) -> Tables {
+        answer
+            .map(|(tables, found)| (tables, diagnostics(&found)))
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    struct Doors {
+        rtti: Rtti,
+        tables: Tables,
+    }
+
+    fn file_doors(image: &PeImage) -> Doors {
+        Doors {
+            rtti: rtti_shape(recover_types_typed(image, None)),
+            tables: tables_shape(pointer_tables_with_diagnostics(image, None, &[])),
+        }
+    }
+
+    fn memory_doors(memory: &OwnedMemory, base: u64) -> Doors {
+        Doors {
+            rtti: rtti_shape(recover_types_from_memory_typed(memory, base, None)),
+            tables: tables_shape(pointer_tables_from_memory_with_diagnostics(
+                memory,
+                base,
+                None,
+                &[],
+            )),
+        }
+    }
+
+    fn read_back_doors(memory: &OwnedMemory, base: u64) -> Doors {
+        let image = PeImage::from_mapped_memory(memory, base)
+            .unwrap_or_else(|error| panic!("read back at {base:#x}: {error:#}"));
+        file_doors(&image)
+    }
+
+    /// The first difference between two answers, briefly: the lists are
+    /// long, so the first element that differs is what a reader needs.
+    fn first_difference<T: PartialEq + std::fmt::Debug>(what: &str, a: &[T], b: &[T]) -> String {
+        if a.len() != b.len() {
+            return format!("{what}: {} against {}", a.len(), b.len());
+        }
+        match a.iter().zip(b).position(|(x, y)| x != y) {
+            Some(i) => format!("{what}[{i}]: {:?}\n    against {:?}", a[i], b[i]),
+            None => format!("{what}: equal"),
+        }
+    }
+
+    fn describe_rtti(a: &Rtti, b: &Rtti) -> String {
+        match (a, b) {
+            (Ok((x, dx)), Ok((y, dy))) => [
+                first_difference("classes", &x.classes, &y.classes),
+                first_difference("vtables", &x.vtables, &y.vtables),
+                first_difference("type descriptors", &x.type_descriptors, &y.type_descriptors),
+                first_difference("vtts", &x.vtts, &y.vtts),
+                first_difference("rttiless", &x.rttiless, &y.rttiless),
+                first_difference("sections", &x.sections_scanned, &y.sections_scanned),
+                first_difference("diagnostics", dx, dy),
+            ]
+            .into_iter()
+            .filter(|line| !line.ends_with(": equal"))
+            .collect::<Vec<_>>()
+            .join("\n  "),
+            _ => format!("{:?}\n  against {:?}", a.as_ref().err(), b.as_ref().err()),
+        }
+    }
+
+    fn describe_tables(a: &Tables, b: &Tables) -> String {
+        match (a, b) {
+            (Ok((x, dx)), Ok((y, dy))) => [
+                first_difference("tables", x, y),
+                first_difference("diagnostics", dx, dy),
+            ]
+            .into_iter()
+            .filter(|line| !line.ends_with(": equal"))
+            .collect::<Vec<_>>()
+            .join("\n  "),
+            _ => format!("{:?}\n  against {:?}", a.as_ref().err(), b.as_ref().err()),
+        }
+    }
+
+    fn mapped(image: &PeImage) -> OwnedMemory {
+        let mut memory = OwnedMemory::new();
+        image
+            .map_into(&mut memory)
+            .expect("a loaded image maps into an empty memory");
+        memory
+    }
+
+    /// `memory` with the page at `rva` of the module at `base` unmapped, the
+    /// doors run over it, and the page put back.
+    fn with_hole<T>(
+        memory: &mut OwnedMemory,
+        base: u64,
+        rva: u64,
+        run: impl FnOnce(&OwnedMemory) -> T,
+    ) -> T {
+        let address = base + rva;
+        let permissions = memory.permissions(address).expect("a mapped page");
+        let mut bytes = vec![0u8; PAGE as usize];
+        memory.read(address, &mut bytes).expect("a readable page");
+        memory
+            .unmap(address, PAGE as usize)
+            .expect("one page unmaps");
+        let answer = run(memory);
+        memory
+            .map(address, PAGE as usize, permissions)
+            .expect("the page maps back");
+        memory.write_code(address, &bytes).expect("and is restored");
+        answer
+    }
+
+    /// Whether a `Degraded` diagnostic names the page at `hole`.
+    fn names_the_hole(diagnostics: &[Diag], hole: u64) -> bool {
+        let rva = format!("{hole:#x}");
+        diagnostics.iter().any(|(_, severity, _, message)| {
+            *severity == Severity::Degraded && message.contains(&rva)
+        })
+    }
+
+    /// A vtable end that states a word read at `at`.
+    fn vtable_end_read_at(end: &VTableEnd) -> Option<u64> {
+        match end {
+            VTableEnd::NotCode { at, .. }
+            | VTableEnd::Foreign { at, .. }
+            | VTableEnd::NotAddressTaken { at, .. } => Some(*at),
+            _ => None,
+        }
+    }
+
+    /// A table end that states a word read at `at`.
+    fn table_end_read_at(end: &TableEnd) -> Option<u64> {
+        match end {
+            TableEnd::NonPointer { at, .. }
+            | TableEnd::NotATarget { at, .. }
+            | TableEnd::Foreign { at, .. } => Some(*at),
+            _ => None,
+        }
+    }
+
+    pub fn run() {
+        let mut tally = Tally::default();
+        let mut failures: Vec<String> = Vec::new();
+        for fixture in crate::rtti_fixture::all_images() {
+            let image = PeImage::load(&fixture.file)
+                .unwrap_or_else(|error| panic!("{}: {error:#}", fixture.name));
+            compare_module(&fixture.name, &image, &mut tally, &mut failures);
+        }
+        for &(path, optional) in MODULES {
+            if !Path::new(path).exists() {
+                assert!(optional, "{path} is not on this host");
+                continue;
+            }
+            let file = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let image = PeImage::load(&file).unwrap_or_else(|error| panic!("{path}: {error:#}"));
+            compare_module(path, &image, &mut tally, &mut failures);
+        }
+        eprintln!("type recovery and pointer tables parity: {tally:?}");
+        assert!(
+            failures.is_empty(),
+            "{} disagreement(s) between the doors:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        for (what, compared, floor) in [
+            ("modules", tally.modules, FLOOR_MODULES),
+            ("vtables", tally.vtables, FLOOR_VTABLES),
+            ("pointer tables", tally.tables, FLOOR_TABLES),
+            ("type recovery holes", tally.rtti_holes, FLOOR_RTTI_HOLES),
+            ("pointer table holes", tally.table_holes, FLOOR_TABLE_HOLES),
+        ] {
+            assert!(
+                compared >= floor,
+                "{what}: {compared} compared, below the floor of {floor}; the oracle compared too little to mean anything ({tally:?})"
+            );
+        }
+    }
+
+    fn compare_module(name: &str, image: &PeImage, tally: &mut Tally, failures: &mut Vec<String>) {
+        let base = image.base();
+        let width = if image.is_64_bit() { 8 } else { 4 };
+        tally.modules += 1;
+        let mut memory = mapped(image);
+
+        // (a) Three doors over the same bytes.
+        let file = file_doors(image);
+        let in_memory = memory_doors(&memory, base);
+        let read_back = read_back_doors(&memory, base);
+        for (door, other) in [("memory", &in_memory), ("read back", &read_back)] {
+            if file.rtti != other.rtti {
+                failures.push(format!(
+                    "{name}: type recovery, file against {door}:\n  {}",
+                    describe_rtti(&file.rtti, &other.rtti)
+                ));
+            }
+            if file.tables != other.tables {
+                failures.push(format!(
+                    "{name}: pointer tables, file against {door}:\n  {}",
+                    describe_tables(&file.tables, &other.tables)
+                ));
+            }
+        }
+        let info = match &file.rtti {
+            Ok((info, _)) => info,
+            Err(error) => {
+                failures.push(format!("{name}: type recovery refused the file: {error}"));
+                return;
+            }
+        };
+        let tables = match &file.tables {
+            Ok((tables, _)) => tables,
+            Err(error) => {
+                failures.push(format!("{name}: pointer tables refused the file: {error}"));
+                return;
+            }
+        };
+        tally.vtables += info.vtables.len();
+        tally.tables += tables.len();
+
+        // (b) A page removed under the middle slot of the longest vtable of
+        // an ABI with RTTI, away from the header page.
+        let vtable = info
+            .vtables
+            .iter()
+            .filter(|v| v.abi != Abi::Rust && v.slots.len() >= 2)
+            .max_by_key(|v| v.slots.len());
+        if let Some(vtable) = vtable {
+            let middle = vtable.va + width * (vtable.slots.len() as u64 / 2) - base;
+            let hole = middle & !(PAGE - 1);
+            if hole != 0 {
+                tally.rtti_holes += 1;
+                let (memory_answer, read_back_answer) =
+                    with_hole(&mut memory, base, hole, |memory| {
+                        (
+                            rtti_shape(recover_types_from_memory_typed(memory, base, None)),
+                            read_back_doors(memory, base).rtti,
+                        )
+                    });
+                let range = base + hole..base + hole + PAGE;
+                for (door, answer) in [("memory", &memory_answer), ("read back", &read_back_answer)]
+                {
+                    let Ok((found, diagnostics)) = answer else {
+                        continue;
+                    };
+                    if !names_the_hole(diagnostics, hole) {
+                        failures.push(format!(
+                            "{name}: type recovery, {door} door, the page at RVA {hole:#x} under the vtable at {:#x} removed: no Degraded diagnostic names it",
+                            vtable.va
+                        ));
+                    }
+                    let ends = found
+                        .vtables
+                        .iter()
+                        .map(|v| (v.va, &v.ended_by))
+                        .chain(found.rttiless.iter().map(|v| (v.va, &v.ended_by)));
+                    for (va, end) in ends {
+                        if let Some(at) = vtable_end_read_at(end)
+                            && range.contains(&at)
+                        {
+                            failures.push(format!(
+                                "{name}: type recovery, {door} door, the page at RVA {hole:#x} removed: the vtable at {va:#x} ends with {end:?}, a word the page never gave"
+                            ));
+                        }
+                    }
+                }
+                if memory_answer != read_back_answer {
+                    failures.push(format!(
+                        "{name}: type recovery, the hole at RVA {hole:#x}: memory against read back:\n  {}",
+                        describe_rtti(&memory_answer, &read_back_answer)
+                    ));
+                }
+            }
+        }
+
+        // (b) A page removed under the middle slot of the longest table
+        // whose slots are words at its address: not a jump table (its
+        // entries may be narrower) and not a Rust vtable (a header first).
+        let table = tables
+            .iter()
+            .filter(|t| {
+                t.slots.len() >= 2
+                    && !matches!(
+                        t.shape,
+                        TableShape::JumpTable { .. } | TableShape::RustVTable { .. }
+                    )
+            })
+            .max_by_key(|t| t.slots.len());
+        if let Some(table) = table {
+            let middle = table.va + width * (table.slots.len() as u64 / 2) - base;
+            let hole = middle & !(PAGE - 1);
+            if hole != 0 {
+                tally.table_holes += 1;
+                let (memory_answer, read_back_answer) =
+                    with_hole(&mut memory, base, hole, |memory| {
+                        (
+                            tables_shape(pointer_tables_from_memory_with_diagnostics(
+                                memory,
+                                base,
+                                None,
+                                &[],
+                            )),
+                            read_back_doors(memory, base).tables,
+                        )
+                    });
+                let range = base + hole..base + hole + PAGE;
+                for (door, answer) in [("memory", &memory_answer), ("read back", &read_back_answer)]
+                {
+                    let Ok((found, diagnostics)) = answer else {
+                        continue;
+                    };
+                    if !names_the_hole(diagnostics, hole) {
+                        failures.push(format!(
+                            "{name}: pointer tables, {door} door, the page at RVA {hole:#x} under the table at {:#x} removed: no Degraded diagnostic names it",
+                            table.va
+                        ));
+                    }
+                    for found in found {
+                        if let Some(at) = table_end_read_at(&found.ended_by)
+                            && range.contains(&at)
+                        {
+                            failures.push(format!(
+                                "{name}: pointer tables, {door} door, the page at RVA {hole:#x} removed: the table at {:#x} ends with {:?}, a word the page never gave",
+                                found.va, found.ended_by
+                            ));
+                        }
+                    }
+                }
+                if memory_answer != read_back_answer {
+                    failures.push(format!(
+                        "{name}: pointer tables, the hole at RVA {hole:#x}: memory against read back:\n  {}",
+                        describe_tables(&memory_answer, &read_back_answer)
+                    ));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod host {
     use std::path::{Path, PathBuf};
