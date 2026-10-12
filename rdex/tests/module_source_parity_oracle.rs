@@ -110,10 +110,8 @@ fn the_type_recovery_and_pointer_table_doors_agree_and_a_hole_is_never_zeros() {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-#[allow(dead_code)]
 mod pe_fixture;
 #[cfg(all(windows, target_arch = "x86_64"))]
-#[allow(dead_code)]
 mod rtti_fixture;
 
 /// Type recovery and the pointer-table scan, file door against memory door
