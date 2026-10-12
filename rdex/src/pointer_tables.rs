@@ -1013,7 +1013,16 @@ pub fn pointer_tables_from_memory_with_diagnostics(
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_memory(memory, base, types, functions, None, &Checkpoint::never())
+    scan::from_memory(
+        memory,
+        base,
+        types,
+        functions,
+        None,
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
+        &Checkpoint::never(),
+    )
 }
 
 /// [`pointer_tables_from_memory_with_diagnostics`] (or, given `symbols`,
@@ -1030,7 +1039,16 @@ pub fn pointer_tables_from_memory_with(
     options: &PointerTableOptions,
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
     let checkpoint = options.checkpoint();
-    let found = scan::from_memory(memory, base, types, functions, symbols, &checkpoint);
+    let found = scan::from_memory(
+        memory,
+        base,
+        types,
+        functions,
+        symbols,
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
+        &checkpoint,
+    );
     checkpoint.settle(found)
 }
 
@@ -1049,6 +1067,8 @@ pub fn pointer_tables_from_memory_with_symbols(
         types,
         functions,
         Some(symbols),
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
         &Checkpoint::never(),
     )
 }

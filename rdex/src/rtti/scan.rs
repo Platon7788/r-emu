@@ -2444,4 +2444,167 @@ mod tests {
         assert_eq!(slots.len(), 3);
         assert!(matches!(end, VTableEnd::NotCode { .. }), "{end:?}");
     }
+
+    use crate::parsed_image::pe_fixture::{
+        DATA_RVA, Fixture, LOAD_CONFIG_64_THROUGH_GUARD_FLAGS, LoadConfig, PREFERRED_BASE_64,
+        RELOC_RVA, Section, TEXT_RVA, build_load_config_blob,
+    };
+    use remu64::memory::{MemoryTrait, OwnedMemory};
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    /// `file` (a fixture, its NT headers at 0x40) with 0x400 bytes of DOS
+    /// stub put before its NT headers — `e_lfanew` 0x440, `SizeOfHeaders`
+    /// and every raw pointer moved on by 0x400 — and a Rich block whose key
+    /// verifies at 0x400..0x420, past the first 0x400 bytes of the image.
+    /// The checksum is the rule the `pe_rich` module doc states, written
+    /// out here again.
+    fn with_a_rich_block_past_0x400(file: &[u8]) -> Vec<u8> {
+        const SHIFT: usize = 0x400;
+        let old = u32_at(file, 0x3c) as usize;
+        let mut out = file[..old].to_vec();
+        out.resize(old + SHIFT, 0);
+        out.extend_from_slice(&file[old..]);
+        let lfanew = old + SHIFT;
+        out[0x3c..0x40].copy_from_slice(&(lfanew as u32).to_le_bytes());
+        let optional = lfanew + 24;
+        let headers = u32_at(&out, optional + 60) + SHIFT as u32;
+        out[optional + 60..optional + 64].copy_from_slice(&headers.to_le_bytes());
+        let count = u16::from_le_bytes([out[lfanew + 6], out[lfanew + 7]]) as usize;
+        let optional_size = u16::from_le_bytes([out[lfanew + 20], out[lfanew + 21]]) as usize;
+        for index in 0..count {
+            let at = optional + optional_size + 40 * index + 20;
+            let raw = u32_at(&out, at);
+            if raw != 0 {
+                out[at..at + 4].copy_from_slice(&(raw + SHIFT as u32).to_le_bytes());
+            }
+        }
+        let dans = SHIFT;
+        let (comp_id, uses) = (0x0104_8FD3u32, 7u32);
+        let mut key = dans as u32;
+        for (i, &byte) in out[..dans].iter().enumerate() {
+            if !(0x3c..0x40).contains(&i) {
+                key = key.wrapping_add(u32::from(byte).rotate_left((i % 32) as u32));
+            }
+        }
+        key = key.wrapping_add(comp_id.rotate_left(uses % 32));
+        let words = [
+            0x536E_6144 ^ key,
+            key,
+            key,
+            key,
+            comp_id ^ key,
+            uses ^ key,
+            0x6863_6952,
+            key,
+        ];
+        for (i, word) in words.iter().enumerate() {
+            out[dans + 4 * i..dans + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    /// E6 (task ARCH-AUDIT-3d): the Rich header is looked for where the
+    /// headers say it can be — up to `e_lfanew`, bounded by
+    /// `MAX_RICH_HEADER_SCAN` — on both doors; the memory door read a fixed
+    /// 0x400 bytes.
+    #[test]
+    fn the_rich_header_is_read_to_e_lfanew_on_both_doors() {
+        let file = with_a_rich_block_past_0x400(
+            &Fixture::x64()
+                .section(Section::text(vec![0xC3; 0x40]))
+                .build(),
+        );
+        assert!(
+            crate::pe_rich::read_rich_header(&file).is_some_and(|rich| rich.checksum_ok),
+            "the block verifies"
+        );
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let options = RecoverOptions::new();
+        assert!(Module::from_image(&image, &options).unwrap().rich_verified);
+        assert!(
+            Module::from_memory(&memory, image.base(), &options, &Checkpoint::never())
+                .unwrap()
+                .rich_verified,
+            "the memory door reads the Rich block where the file door does"
+        );
+    }
+
+    /// An x64 image with a Guard CF function table of two entries in `.data`
+    /// (its own page) and a `.reloc` of one `DIR64` site in `.text`.
+    fn image_with_guard_and_relocations() -> Vec<u8> {
+        let base = PREFERRED_BASE_64;
+        let config = LoadConfig {
+            size: LOAD_CONFIG_64_THROUGH_GUARD_FLAGS,
+            security_cookie: 0,
+            se_handler_table: (0, 0),
+            guard_cf_check_function_pointer: 0,
+            guard_cf_function_table: (base + u64::from(DATA_RVA), 2),
+            guard_flags: 0,
+        };
+        let mut table = Vec::new();
+        table.extend_from_slice(&TEXT_RVA.to_le_bytes());
+        table.extend_from_slice(&(TEXT_RVA + 0x10).to_le_bytes());
+        Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x40]))
+            .load_config(&build_load_config_blob(true, &config))
+            .section(Section::data(table))
+            .reloc_block(TEXT_RVA, &[(10, 0x8)])
+            .build()
+    }
+
+    /// E6 (task ARCH-AUDIT-3d): a Guard CF table or a relocation directory
+    /// the memory does not hold is named in a `Degraded` diagnostic, on the
+    /// memory door and on the file door over the image read back out of
+    /// that memory. Before, both doors lost the facts in silence.
+    #[test]
+    fn a_guard_table_or_relocation_directory_not_held_is_named_on_both_doors() {
+        let file = image_with_guard_and_relocations();
+        let image = PeImage::load(&file).unwrap();
+        let base = image.base();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        // The fixture exercises both facts.
+        let whole =
+            Module::from_memory(&memory, base, &RecoverOptions::new(), &Checkpoint::never())
+                .unwrap();
+        assert_eq!(
+            whole.guard_fids,
+            Some([TEXT_RVA, TEXT_RVA + 0x10].into_iter().collect())
+        );
+        assert_eq!(whole.code_relocations, Some(vec![TEXT_RVA + 8]));
+        drop(whole);
+        for (page, words) in [
+            (DATA_RVA, "Guard CF function table"),
+            (RELOC_RVA, "base relocation"),
+        ] {
+            let mut holed = OwnedMemory::new();
+            image.map_into(&mut holed).unwrap();
+            holed.unmap(base + u64::from(page), 0x1000).unwrap();
+            let read_back = PeImage::from_mapped_memory(&holed, base).unwrap();
+            for (door, info) in [
+                (
+                    "memory",
+                    crate::rtti::recover_types_from_memory_typed(&holed, base, None).unwrap(),
+                ),
+                (
+                    "read back",
+                    crate::rtti::recover_types_typed(&read_back, None).unwrap(),
+                ),
+            ] {
+                assert!(
+                    info.diagnostics
+                        .degraded()
+                        .iter()
+                        .any(|d| d.message.contains(words)),
+                    "{door} door, the page at RVA {page:#x} removed: no Degraded diagnostic names the {words}: {:#?}",
+                    info.diagnostics
+                );
+            }
+        }
+    }
 }

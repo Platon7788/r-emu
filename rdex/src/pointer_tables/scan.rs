@@ -115,12 +115,18 @@ pub(crate) fn from_parsed(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scan's inputs, its two budgets and its checkpoint, as from_parsed"
+)]
 pub(crate) fn from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
     symbols: Option<&dyn SymbolLookup>,
+    _decode_budget: &DecodeBudget,
+    _table_budget: &TableBudget,
     checkpoint: &Checkpoint<'_>,
 ) -> Found {
     let module = Module::from_memory(memory, base, &module_options(types), checkpoint)
@@ -2078,4 +2084,72 @@ fn scan_section(
     }
     finish(&mut current, &mut runs, TableEnd::SectionEnd);
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsed_image::pe_fixture::{Fixture, PREFERRED_BASE_64, Section, TEXT_RVA};
+    use remu64::memory::OwnedMemory;
+
+    /// An x64 image whose `.data` holds a run of four code pointers into
+    /// `.text`: one data-scan table of four slots.
+    fn image_with_a_table() -> Vec<u8> {
+        let mut data = vec![0u8; 0x40];
+        for (index, offset) in [0u64, 0x10, 0x20, 0x30].iter().enumerate() {
+            let va = PREFERRED_BASE_64 + u64::from(TEXT_RVA) + offset;
+            data[index * 8..index * 8 + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x40]))
+            .section(Section::data(data))
+            .build()
+    }
+
+    /// E5 (task ARCH-AUDIT-3d): the caller's budgets reach the memory door
+    /// as they reach the file door — one slot allowed, and a table of four
+    /// refused whole on both.
+    #[test]
+    fn the_callers_budgets_reach_both_doors() {
+        let file = image_with_a_table();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let never = Checkpoint::never();
+        let (decode, table) = (DecodeBudget::new(), TableBudget::with_slot_cap(1));
+        let on_file = from_parsed(
+            &ParsedImage::new(&image),
+            None,
+            &[],
+            None,
+            &decode,
+            &table,
+            &never,
+        );
+        assert!(
+            matches!(
+                on_file,
+                Err(PointerTablesError::TooManySlots { cap: 1, .. })
+            ),
+            "{on_file:?}"
+        );
+        let (decode, table) = (DecodeBudget::new(), TableBudget::with_slot_cap(1));
+        let in_memory = from_memory(
+            &memory,
+            image.base(),
+            None,
+            &[],
+            None,
+            &decode,
+            &table,
+            &never,
+        );
+        assert!(
+            matches!(
+                in_memory,
+                Err(PointerTablesError::TooManySlots { cap: 1, .. })
+            ),
+            "the memory door ran with its own budgets: {in_memory:?}"
+        );
+    }
 }
