@@ -115,6 +115,23 @@ pub(crate) trait RvaBytes: ByteSource {
     /// The address a memory source read at, for a reader whose sentence
     /// names it; `None` for an image.
     fn address_of(&self, rva: u32) -> Option<u64>;
+
+    /// Where the zero fill that begins at `at` ends — bytes [`read_rva`]
+    /// reads as zeros without the source holding them — when the source can
+    /// say so without reading; `None` when `at` is not zero fill or the
+    /// source cannot tell. For a reader that skips work over zero fill
+    /// (`pe_exports`' name runs, task R25.4), never for what a byte is:
+    /// that is [`read_rva`]'s. Task ARCH-AUDIT-3b: a memory may lend a
+    /// region over its zero fill (an [`ImageMemory`](crate::pe_image::ImageMemory)
+    /// does), which [`ByteSource::chunk_at`] answers `Held`; this asks the
+    /// memory's own [`MemoryTrait::stretch_at`], as the export walk did
+    /// before it was ported. The default walks [`ByteSource::chunk_at`].
+    fn zero_fill_end(&self, at: u64) -> Option<u64> {
+        match self.chunk_at(at, u64::MAX) {
+            Chunk::Zero(n) | Chunk::Unmapped(n) | Chunk::Truncated(n) => Some(at + n),
+            _ => None,
+        }
+    }
 }
 
 /// [`RvaBytes`] plus the header facts every reader needs — see the module
@@ -417,6 +434,18 @@ impl RvaBytes for MemoryBytes<'_> {
     fn address_of(&self, rva: u32) -> Option<u64> {
         self.bytes.base().checked_add(u64::from(rva))
     }
+
+    /// The memory's own [`MemoryTrait::stretch_at`]: a region it lends
+    /// over zero fill is still zero fill.
+    fn zero_fill_end(&self, at: u64) -> Option<u64> {
+        let base = self.bytes.base();
+        match self.memory.stretch_at(base.checked_add(at)?) {
+            remu64::memory::Stretch::Zero { end } => {
+                Some(end.saturating_sub(base).min(self.byte_len())).filter(|&end| end > at)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The module mapped at a base in a memory, as a [`ModuleSource`]: its
@@ -484,6 +513,10 @@ impl RvaBytes for MappedModule<'_> {
 
     fn address_of(&self, rva: u32) -> Option<u64> {
         self.bytes.address_of(rva)
+    }
+
+    fn zero_fill_end(&self, at: u64) -> Option<u64> {
+        self.bytes.zero_fill_end(at)
     }
 }
 

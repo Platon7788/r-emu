@@ -469,28 +469,30 @@ impl PeExport {
 
 /// The positions of a table of `count` entries of `width` bytes at `start`
 /// whose entry lies wholly in zero fill — `Zero`, `Unmapped` or `Truncated`
-/// space, which [`read_rva`] reads as zeros — as `[first, end)` runs in
-/// order. Empty when a byte of the table is one the source does not hold
-/// (`Absent`, or a state a later source measures): the table is then read
-/// whole, and the read refuses the hole (task ARCH-AUDIT-3b — until then the
-/// file side asked `SparseImage::stretch_at`, which answers an absent page of
-/// an image read back out of memory as zero fill, so a name table over such
-/// a page was collapsed as zeros rather than refused). The work is one
-/// [`ByteSource::chunk_at`] per piece of the table.
+/// space, which [`read_rva`] reads as zeros, or what a memory's
+/// `stretch_at` calls zero fill ([`RvaBytes::zero_fill_end`]) — as
+/// `[first, end)` runs in order. Empty when a byte of the table is one the
+/// source does not hold (`Absent`, or a state a later source measures): the
+/// table is then read whole, and the read refuses the hole (task
+/// ARCH-AUDIT-3b — until then the file side asked `SparseImage::stretch_at`,
+/// which answers an absent page of an image read back out of memory as zero
+/// fill, so a name table over such a page was collapsed as zeros rather
+/// than refused). The work is one [`RvaBytes::zero_fill_end`] and at most
+/// one [`ByteSource::chunk_at`](crate::byte_source::ByteSource::chunk_at)
+/// per piece of the table.
 fn zero_positions<S: RvaBytes + ?Sized>(
     source: &S,
     start: u32,
     width: u32,
     count: u32,
 ) -> Vec<(u32, u32)> {
-    let len = u64::from(width) * u64::from(count);
+    let end = (u64::from(start) + u64::from(width) * u64::from(count)).min(source.byte_len());
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut at = u64::from(start);
-    for chunk in Chunks::new(source, at, len) {
-        let next = at + chunk.len();
-        match chunk {
-            Chunk::Held(_) => {}
-            Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => {
+    while at < end {
+        let next = match source.zero_fill_end(at) {
+            Some(zero_end) => {
+                let next = zero_end.min(end).max(at + 1);
                 // Entries wholly inside `[at, next)`.
                 let first = (at - u64::from(start)).div_ceil(u64::from(width));
                 let last = (next - u64::from(start)) / u64::from(width);
@@ -501,9 +503,13 @@ fn zero_positions<S: RvaBytes + ?Sized>(
                         _ => runs.push((first, last)),
                     }
                 }
+                next
             }
-            _ => return Vec::new(),
-        }
+            None => match source.chunk_at(at, end - at) {
+                Chunk::Held(held) => at + (held.len() as u64).clamp(1, end - at),
+                _ => return Vec::new(),
+            },
+        };
         at = next;
     }
     runs
