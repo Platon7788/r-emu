@@ -712,8 +712,14 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map.rs",
         "table.len()",
-        3,
+        2,
         "the .pdata entries already read into `table`, one flag or state byte per entry",
+    ),
+    (
+        "pe_seh.rs",
+        "table.len()",
+        1,
+        "the .pdata entries already read into `table`, one state byte per entry (`primaries`, moved from function_map.rs by task ARCH-AUDIT-1)",
     ),
     (
         "function_map.rs",
@@ -782,10 +788,10 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "a string read a chunk at a time: at most one STRING_CHUNK page, and the first chunk STRING_FIRST_CHUNK",
     ),
     (
-        "pe_imports.rs",
+        "executor.rs",
         "imports.len()",
         1,
-        "one IAT entry per import already resolved",
+        "one IAT entry per import already resolved (`bind_import_list`, moved from pe_imports.rs by task ARCH-AUDIT-1)",
     ),
     (
         "read_in_pieces.rs",

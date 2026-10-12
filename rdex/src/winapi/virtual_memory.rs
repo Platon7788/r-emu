@@ -170,13 +170,8 @@ pub const ERROR_INVALID_PARAMETER: u32 = 87;
 /// [`MINIMUM_APPLICATION_ADDRESS`].
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 
-/// Where a `VirtualAlloc(NULL, …)` starts looking for room.
-///
-/// Below the default heap (`0x7FFC_0000_0000`) and the trampoline page
-/// (`0x7FFE_0000_0000`) — and above the executor's stack, which has sat under
-/// `0x7000_0000_0000` since wave 6 task BAND — with 48
-/// GiB of room in front of the first of them.
-pub const DEFAULT_VIRTUAL_BASE: u64 = 0x0000_7FF0_0000_0000;
+// Defined in `address_space`, below this module (task ARCH-AUDIT-1).
+pub use crate::address_space::DEFAULT_VIRTUAL_BASE;
 
 /// How much address space `VirtualAlloc(NULL, …)` will search before answering
 /// NULL, when nobody has said otherwise: 48 GiB, from [`DEFAULT_VIRTUAL_BASE`]
@@ -739,7 +734,7 @@ mod tests {
     #[test]
     fn the_search_band_is_the_one_the_layout_gave_this_allocator() {
         use crate::address_space::AddressSpaceLayout;
-        use crate::process_trait::ProcessArchitecture;
+        use crate::thread_context::ProcessArchitecture;
 
         let engine = empty_engine();
 

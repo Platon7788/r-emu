@@ -28,15 +28,10 @@ use remu64::{EmulatorError, Permission, Result};
 
 use crate::syscall::GuestEngine;
 
-/// Where the heap region goes if the caller does not choose. Clear of the
-/// trampoline page and of the stack [`FunctionExecutor`](crate::FunctionExecutor)
-/// maps for itself.
-pub const DEFAULT_HEAP_BASE: u64 = 0x0000_7FFC_0000_0000;
+// Defined in `address_space`, below this module (task ARCH-AUDIT-1).
+pub use crate::address_space::DEFAULT_HEAP_BASE;
 
-/// How much address space the heap gets by default: 1 MiB, which is far more
-/// than a single dumped function realistically asks for and small enough that
-/// mapping it costs nothing.
-pub const DEFAULT_HEAP_SIZE: u64 = 0x0010_0000;
+pub use crate::address_space::DEFAULT_HEAP_SIZE;
 
 /// Granularity of every allocation. The NT heap's is 16 on x64 and a good deal
 /// of hand-written SSE code assumes it.

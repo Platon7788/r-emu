@@ -44,13 +44,107 @@
 //! layout is built so it cannot arise; the refusal stays, because a loud
 //! backstop for an invariant is not redundant with the invariant.
 
-use crate::process_trait::ProcessArchitecture;
+use crate::thread_context::ProcessArchitecture;
 use anyhow::{Context, Result, bail};
 
-use crate::winapi::{
-    DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, DEFAULT_TRAMPOLINE_BASE, DEFAULT_TRAMPOLINE_SLOTS,
-    DEFAULT_VIRTUAL_BASE, TRAMPOLINE_STRIDE,
-};
+// The bands' default bases and sizes, defined here below the modules that
+// use them and re-exported at their old paths (task ARCH-AUDIT-1).
+
+/// Where a `VirtualAlloc(NULL, …)` starts looking for room.
+///
+/// Below the default heap (`0x7FFC_0000_0000`) and the trampoline page
+/// (`0x7FFE_0000_0000`) — and above the executor's stack, which has sat under
+/// `0x7000_0000_0000` since wave 6 task BAND — with 48
+/// GiB of room in front of the first of them.
+pub const DEFAULT_VIRTUAL_BASE: u64 = 0x0000_7FF0_0000_0000;
+
+/// Where the heap region goes if the caller does not choose. Clear of the
+/// trampoline page and of the stack [`FunctionExecutor`](crate::FunctionExecutor)
+/// maps for itself.
+pub const DEFAULT_HEAP_BASE: u64 = 0x0000_7FFC_0000_0000;
+
+/// How much address space the heap gets by default: 1 MiB, which is far more
+/// than a single dumped function realistically asks for and small enough that
+/// mapping it costs nothing.
+pub const DEFAULT_HEAP_SIZE: u64 = 0x0010_0000;
+
+/// Bytes of address space each emulated import owns.
+///
+/// Only the first byte is ever executed. The slot is padded out to 16 so that a
+/// trampoline address is recognisably aligned and a stray jump into the middle
+/// of the page can be rejected rather than silently mapped to the wrong API.
+pub const TRAMPOLINE_STRIDE: u64 = 16;
+
+/// How many emulated imports a table holds unless the caller says otherwise.
+///
+/// **This was 256** — one page at [`TRAMPOLINE_STRIDE`] bytes a slot — and 256
+/// is not enough for a real program. Measured over the 101 shipped binaries in
+/// `remu64-coverage/samples/` (`cargo run --release -p remu64-coverage --
+/// --imports`, which reports each binary's distinct imported functions):
+///
+/// | distinct imports | binaries |
+/// |---|---|
+/// | > 256 | **62 of 101** |
+/// | > 512 | 28 |
+/// | > 1024 | 10 |
+/// | > 2048 | 2 |
+/// | > 4096 | **0** |
+///
+/// The median binary imports 331 functions and the largest, `shell32.dll`,
+/// imports 2916 — 11.4× the old capacity. Nothing in the sample exceeds 4096,
+/// so this default covers every one of them with room left for the emulated
+/// APIs the environment registers on its own behalf, and the failure it
+/// replaces was not subtle: [`Trampolines::reserve`](crate::winapi::Trampolines::reserve) refuses, so *loading* a
+/// program with 300 imports failed outright.
+///
+/// 4096 slots is 64 KiB of guest address space — sixteen pages of `INT3`,
+/// which costs nothing next to the images being emulated.
+pub const DEFAULT_TRAMPOLINE_SLOTS: usize = 4096;
+
+/// Where the trampoline page goes if the caller does not choose.
+///
+/// It sits above the heap region and looks like a user-mode address, so guest
+/// code that sanity-checks a function pointer is satisfied. It is inside the
+/// range Windows loads 64-bit DLLs into, and a real dump may already own it,
+/// which is why `VMContext::new` and `WindowsEnvironment::from_process` place
+/// the region against the process's memory
+/// ([`AddressSpaceLayout::with_trampolines_placed`](crate::AddressSpaceLayout::with_trampolines_placed),
+/// H10) before anything installs it. [`Trampolines::install`](crate::winapi::Trampolines::install) still probes
+/// upwards, as a net under that placement.
+pub const DEFAULT_TRAMPOLINE_BASE: u64 = 0x0000_7FFE_0000_0000;
+
+/// Where the synthetic TEB goes unless the caller moves it.
+///
+/// Chosen to sit in the one gap the emulated environment's own bands leave. In
+/// ascending order those are: `VirtualAlloc`'s placement band from
+/// [`DEFAULT_VIRTUAL_BASE`](crate::winapi::DEFAULT_VIRTUAL_BASE)
+/// (`0x7FF0_0000_0000`) upwards, the process heap at
+/// [`DEFAULT_HEAP_BASE`](crate::winapi::DEFAULT_HEAP_BASE)
+/// (`0x7FFC_0000_0000`), the API trampolines at
+/// [`DEFAULT_TRAMPOLINE_BASE`](crate::winapi::DEFAULT_TRAMPOLINE_BASE)
+/// (`0x7FFE_0000_0000`); the executor's stack ended at `0x7FFF_F000_0000`
+/// until wave 6 task BAND and now sits below all of them, under
+/// `0x7000_0000_0000`. `0x7FFD_0000_0000` is between the heap and the
+/// trampolines and is also where a real x64 process keeps its TEBs, so guest
+/// code that sanity-checks the value against `lpMaximumApplicationAddress` is
+/// satisfied.
+pub const DEFAULT_SYNTHETIC_TEB_BASE: u64 = 0x0000_7FFD_0000_0000;
+
+/// How much address space the synthetic TEB owns.
+///
+/// The highest field this environment writes is the TLS slot array —
+/// [`TebLayout::highest_field_end`](crate::winapi::TebLayout::highest_field_end),
+/// which for x64 is `0x1480` plus
+/// [`TLS_MINIMUM_AVAILABLE`](crate::winapi::TLS_MINIMUM_AVAILABLE) 8-byte slots,
+/// ending at `0x1680`; a real x64 TEB is about `0x1838`. Two pages covers both,
+/// so a guest reading a TEB field this layer does not model reads a mapped zero
+/// rather than faulting at an address that looks like a bug in the emulator.
+///
+/// The 32-bit band in [`AddressSpaceLayout`] is the same two pages, and the
+/// 32-bit TLS array ends far lower (`0xE10` plus 64 *4-byte* slots); the
+/// assertion in `pe_process`'s tests is written over the layout so that it
+/// covers both without being told which is which.
+pub const SYNTHETIC_TEB_SIZE: u64 = 0x2000;
 
 /// `SharedUserData` on 32-bit Windows: kernel-mapped, and the ceiling of a
 /// 32-bit user address space. Nothing this crate synthesises may reach it.
@@ -187,7 +281,7 @@ const STACK_FLOOR_64: u64 = 0x0000_0001_0000_0000;
 const WINDOWS_IMAGE_RANGE_64: (u64, u64) = (0x0000_7FF6_0000_0000, 0x0000_8000_0000_0000);
 /// The synthetic TEB band, whose base is
 /// [`DEFAULT_SYNTHETIC_TEB_BASE`](crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE).
-const TEB_SIZE_64: u64 = crate::pe_process::SYNTHETIC_TEB_SIZE;
+const TEB_SIZE_64: u64 = SYNTHETIC_TEB_SIZE;
 /// The 64-bit synthetic-PEB band, 1 MiB above the TEB's base — inside the same
 /// gap between the process heap and the trampolines that the TEB sits in, and
 /// where a real x64 process keeps these structures.
@@ -293,7 +387,7 @@ impl AddressSpaceLayout {
                 },
                 teb: Band {
                     name: "synthetic TEB",
-                    base: crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE,
+                    base: DEFAULT_SYNTHETIC_TEB_BASE,
                     size: TEB_SIZE_64,
                 },
                 peb: Band {
@@ -328,7 +422,7 @@ impl AddressSpaceLayout {
                 teb: Band {
                     name: "synthetic TEB",
                     base: TEB_BASE_32,
-                    size: crate::pe_process::SYNTHETIC_TEB_SIZE,
+                    size: SYNTHETIC_TEB_SIZE,
                 },
                 peb: Band {
                     name: "synthetic PEB",
@@ -880,8 +974,8 @@ impl AddressSpaceLayout {
     /// names a live field in the other — so a right band with the wrong shape
     /// reads a real number that is not the one asked for. Stage 6.3 is exactly
     /// that failure.
-    pub fn teb_fields(&self) -> crate::winapi::TebLayout {
-        crate::winapi::TebLayout::for_architecture(self.architecture)
+    pub fn teb_fields(&self) -> crate::teb_worlds::TebLayout {
+        crate::teb_worlds::TebLayout::for_architecture(self.architecture)
             .expect("a validated layout's architecture is one rdex has a TEB layout for")
     }
 

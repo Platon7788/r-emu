@@ -110,38 +110,10 @@ use crate::peb::{EXCEPTION_CHAIN_END, SyntheticPeb};
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
 use crate::winapi::TebLayout;
 
-/// Where the synthetic TEB goes unless the caller moves it.
-///
-/// Chosen to sit in the one gap the emulated environment's own bands leave. In
-/// ascending order those are: `VirtualAlloc`'s placement band from
-/// [`DEFAULT_VIRTUAL_BASE`](crate::winapi::DEFAULT_VIRTUAL_BASE)
-/// (`0x7FF0_0000_0000`) upwards, the process heap at
-/// [`DEFAULT_HEAP_BASE`](crate::winapi::DEFAULT_HEAP_BASE)
-/// (`0x7FFC_0000_0000`), the API trampolines at
-/// [`DEFAULT_TRAMPOLINE_BASE`](crate::winapi::DEFAULT_TRAMPOLINE_BASE)
-/// (`0x7FFE_0000_0000`); the executor's stack ended at `0x7FFF_F000_0000`
-/// until wave 6 task BAND and now sits below all of them, under
-/// `0x7000_0000_0000`. `0x7FFD_0000_0000` is between the heap and the
-/// trampolines and is also where a real x64 process keeps its TEBs, so guest
-/// code that sanity-checks the value against `lpMaximumApplicationAddress` is
-/// satisfied.
-pub const DEFAULT_SYNTHETIC_TEB_BASE: u64 = 0x0000_7FFD_0000_0000;
+// Defined in `address_space`, below this module (task ARCH-AUDIT-1).
+pub use crate::address_space::DEFAULT_SYNTHETIC_TEB_BASE;
 
-/// How much address space the synthetic TEB owns.
-///
-/// The highest field this environment writes is the TLS slot array —
-/// [`TebLayout::highest_field_end`](crate::winapi::TebLayout::highest_field_end),
-/// which for x64 is `0x1480` plus
-/// [`TLS_MINIMUM_AVAILABLE`](crate::winapi::TLS_MINIMUM_AVAILABLE) 8-byte slots,
-/// ending at `0x1680`; a real x64 TEB is about `0x1838`. Two pages covers both,
-/// so a guest reading a TEB field this layer does not model reads a mapped zero
-/// rather than faulting at an address that looks like a bug in the emulator.
-///
-/// The 32-bit band in [`AddressSpaceLayout`] is the same two pages, and the
-/// 32-bit TLS array ends far lower (`0xE10` plus 64 *4-byte* slots); the
-/// assertion in this module's tests is written over the layout so that it
-/// covers both without being told which is which.
-pub const SYNTHETIC_TEB_SIZE: u64 = 0x2000;
+pub use crate::address_space::SYNTHETIC_TEB_SIZE;
 
 /// The `ClientId.UniqueProcess` a synthetic TEB reports.
 ///
