@@ -107,17 +107,14 @@
 
 use core::fmt;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::executor::FunctionExecutor;
 use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH};
 use crate::pe_exports::{MappedModule, RvaSource, TaintedRead};
 use crate::pe_image::{ImageSource, MappedHeaders, PeImage, directory_slot, mapped_headers};
-use crate::process_trait::ProcessArchitecture;
-use crate::winapi::WindowsEnvironment;
 
 /// How wide one entry of an import lookup table, and therefore one IAT slot,
 /// is.
@@ -298,7 +295,7 @@ pub struct BoundImport {
 /// What [`FunctionExecutor::bind_pe_imports`] did.
 #[derive(Clone, Debug, Default)]
 pub struct ImportBinding {
-    entries: Vec<BoundImport>,
+    pub(crate) entries: Vec<BoundImport>,
 }
 
 impl ImportBinding {
@@ -1714,135 +1711,6 @@ pub fn iat_range_from_memory(
         crate::pe_image::mapped_data_directory(memory, base, pe::IMAGE_DIRECTORY_ENTRY_IAT)?
             .filter(|&(rva, size)| rva != 0 && size != 0),
     )
-}
-
-impl FunctionExecutor<'_> {
-    /// Give every import of `image` a trampoline and write it into the image's
-    /// import address table.
-    ///
-    /// Must run **after**
-    /// [`install_windows_environment`](Self::install_windows_environment) —
-    /// there are no trampoline addresses before it — and again after any
-    /// [`reset_for_reuse`](Self::reset_for_reuse), which drops both the
-    /// environment and the overlay the IAT was written into. Both facts are
-    /// argued in this module's header.
-    ///
-    /// Idempotent: [`WindowsEnvironment::declare`] returns the address a name
-    /// already has, so re-binding the same image writes the same values back.
-    ///
-    /// `image` is the caller's, not this executor's, because a
-    /// [`FunctionExecutor`] holds `&dyn ProcessTrait` and cannot ask a trait
-    /// object for a `PeImage`. Pass [`PeProcess::image`](crate::PeProcess::image).
-    /// Nothing checks that it is the *same* image the executor's process
-    /// mapped — it cannot — so passing a different one writes addresses into
-    /// wherever that image's IAT would be, which is a caller error the type
-    /// system here has no way to refuse.
-    pub fn bind_pe_imports(&mut self, image: &PeImage) -> Result<ImportBinding> {
-        let imports = read_pe_imports(image)?;
-        self.bind_import_list(image, imports)
-    }
-
-    /// Like [`Self::bind_pe_imports`], but for the delay-load IAT.
-    ///
-    /// Optional: Windows normally fills these slots on first use. Call this when
-    /// the host wants delay-loaded APIs bound up front (analysis, or images that
-    /// skip the delay helper). An image with no delay-load directory binds
-    /// nothing and returns an empty [`ImportBinding`].
-    pub fn bind_pe_delay_imports(&mut self, image: &PeImage) -> Result<ImportBinding> {
-        let imports = read_pe_delay_imports(image)?;
-        self.bind_import_list(image, imports)
-    }
-
-    /// Shared binder for ordinary and delay-load import lists.
-    fn bind_import_list(
-        &mut self,
-        image: &PeImage,
-        imports: Vec<PeImport>,
-    ) -> Result<ImportBinding> {
-        // The check that replaced "is this AMD64" when X6 lifted the PE32
-        // refusal, and it is a **stronger** one: the image's width has to agree
-        // with the *guest's*, not with a constant.
-        //
-        // `image` is the caller's, and this function has no way to prove it is
-        // the image the executor's process mapped — the doc comment on
-        // [`Self::bind_pe_imports`] says so. But it can prove the two are the
-        // same width, and that is the failure that matters: a PE32 image bound
-        // in an x64 executor takes its trampolines from the x64 band above
-        // 4 GiB, and a PE32+ image bound in a 32-bit one gets a `Mode32` guest
-        // calling through 8-byte slots. The first is caught again at the store
-        // by `ThunkWidth::encode`, loudly; the second is not caught anywhere
-        // else at all.
-        let image_architecture = if image.is_64_bit() {
-            ProcessArchitecture::X64
-        } else {
-            ProcessArchitecture::X86
-        };
-        let guest = self.vm_context.architecture();
-        if image_architecture != guest {
-            bail!(
-                "this image is machine {:#06x} ({image_architecture:?}) and this executor's guest is {guest:?}. Binding across the two would take the trampoline addresses from the {guest:?} address-space layout and store them in {}-byte import slots, which at best refuses at the first slot and at worst writes a plausible address the guest calls",
-                image.machine(),
-                ThunkWidth::of(image).bytes(),
-            );
-        }
-
-        let width = ThunkWidth::of(image);
-        let base = image.base();
-
-        // Two disjoint field borrows, the same dance `heap_alloc` does and for
-        // the same reason: the environment and the engine are separate fields,
-        // and going through `windows_environment()` would borrow all of `self`.
-        let environment: &mut WindowsEnvironment = self.environment.as_mut().context(
-            "install_windows_environment() must run before there are trampolines to bind imports \
-             to — the trampoline region's address is chosen by probing the guest address space \
-             when the environment is installed, so it does not exist until then",
-        )?;
-        let engine = &mut self.vm_context.engine;
-
-        let mut entries = Vec::with_capacity(imports.len());
-        for import in imports {
-            let name = import.trampoline_name();
-
-            // `declare` reserves a slot without a handler and returns the
-            // existing address if the name already has one, so a shimmed import
-            // keeps its handler and an unshimmed one gets a real address to
-            // fail at. This one call is the "every import gets a trampoline"
-            // rule.
-            let trampoline = environment
-                .declare(&name)
-                .with_context(|| format!("reserving a trampoline for `{name}`"))?;
-            let implemented = environment.is_implemented(&name);
-
-            let iat_address = base + u64::from(import.iat_rva);
-            let bytes = width.encode(trampoline).with_context(|| {
-                format!("writing the trampoline for `{name}` into the import address table")
-            })?;
-            debug_assert_eq!(bytes.len(), width.bytes());
-
-            // `write_code`, not `write`: the IAT normally lives in `.rdata`,
-            // which is mapped read-only, and on Windows the loader writes it
-            // before the page rights are what the section table asked for. A
-            // permission-respecting write would fail on every ordinary image.
-            engine
-                .memory
-                .write_code(iat_address, &bytes)
-                .with_context(|| {
-                    format!(
-                        "writing the import address table slot for `{name}` at {iat_address:#x}"
-                    )
-                })?;
-
-            entries.push(BoundImport {
-                import,
-                name,
-                iat_address,
-                trampoline,
-                implemented,
-            });
-        }
-
-        Ok(ImportBinding { entries })
-    }
 }
 
 #[cfg(test)]

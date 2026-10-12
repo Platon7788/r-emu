@@ -991,7 +991,7 @@ pub fn read_unwind_info(
 /// is called a loop: the unwinder's own bound, [`crate::unwind::MAX_CHAIN_DEPTH`],
 /// so the two walks over the same chain cannot disagree about when it is a
 /// loop. Every real chain is one or two long.
-use crate::unwind::MAX_CHAIN_DEPTH as CHAIN_DEPTH_LIMIT;
+use crate::limits::MAX_CHAIN_DEPTH as CHAIN_DEPTH_LIMIT;
 
 /// The index in `table` of the **primary** the entry at `index` is a fragment
 /// of, following `UNW_FLAG_CHAININFO` through [`read_unwind_info`] to the

@@ -209,11 +209,9 @@ pub use pe_seeds::{
     xfg_hash_of,
 };
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
-pub use process_trait::{
-    DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
-};
+pub use process_trait::{DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessTrait};
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
-pub use thread_context::{ThreadContext, apply_thread_context};
+pub use thread_context::{ProcessArchitecture, ThreadContext, apply_thread_context};
 pub use unwind::{
     ContextPointers, Epilogue, HandlerType, MAX_CHAIN_DEPTH, StackAdjust, Terminator, Unwound,
     epilogue_at, virtual_unwind,

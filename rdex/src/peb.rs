@@ -115,7 +115,21 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use remu64::memory::MemoryTrait;
 
-use crate::process_trait::ProcessArchitecture;
+use crate::thread_context::ProcessArchitecture;
+
+/// How many processors this environment claims to have: **one**.
+///
+/// It is a `const` rather than a literal in [`write_system_info`](crate::winapi::environment::write_system_info) because two
+/// places now answer the question and they must be the same claim, not two
+/// numbers that happen to agree: `GetSystemInfo`'s `dwNumberOfProcessors`, and
+/// `PEB.NumberOfProcessors`, which this module fills in for a PE-loaded
+/// process and which a guest reads inline instead of calling.
+///
+/// One, because this environment executes one instruction stream — and because
+/// it is the number `ntdll` consults when it decides whether a critical section
+/// should spin at all. One processor, zero spin, and [`crate::winapi::sync`] stores
+/// zero; the three answers agree because they are one fact.
+pub const NUMBER_OF_PROCESSORS: u32 = 1;
 
 /// How much address space the synthetic PEB owns: one page.
 ///
@@ -189,7 +203,7 @@ pub struct TebLink {
 /// The TEB offsets `architecture`'s guest code uses to find its PEB and its
 /// exception chain.
 pub fn teb_link(architecture: ProcessArchitecture) -> Result<TebLink> {
-    let layout = crate::winapi::TebLayout::for_architecture(architecture)?;
+    let layout = crate::teb_worlds::TebLayout::for_architecture(architecture)?;
     Ok(TebLink {
         // Offset 0 in both architectures, so it is not a field `TebLayout`
         // chooses and it is stated here.
@@ -487,7 +501,7 @@ impl SyntheticPeb {
             image_base,
             process_heap,
             dynamically_relocated,
-            number_of_processors: crate::winapi::NUMBER_OF_PROCESSORS,
+            number_of_processors: NUMBER_OF_PROCESSORS,
         })
     }
 

@@ -171,56 +171,9 @@ impl MappedSection {
     }
 }
 
-/// The kinds of base relocation this loader applies: exactly the set
-/// `ntdll`'s `LdrProcessRelocationBlockLongLong` applies, and no `Other`.
-/// A type outside this set is refused by name at load — see
-/// [`crate::pe_relocations::apply_relocations`] for why a skip would be a
-/// bug rather than a feature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RelocationKind {
-    /// `IMAGE_REL_BASED_ABSOLUTE`. A no-op by definition — the padding that
-    /// rounds a relocation block out to four bytes, when a linker bothers.
-    Absolute,
-    /// `IMAGE_REL_BASED_HIGH`: the high 16 bits of a 32-bit address.
-    High,
-    /// `IMAGE_REL_BASED_LOW`: the low 16 bits of a 32-bit address.
-    Low,
-    /// `IMAGE_REL_BASED_HIGHLOW`: a 32-bit address in the image.
-    HighLow,
-    /// `IMAGE_REL_BASED_HIGHADJ`: the high 16 bits, adjusted by the low
-    /// half carried in the *next* table entry, which the walk consumes.
-    HighAdj,
-    /// `IMAGE_REL_BASED_DIR64`: a 64-bit address in the image.
-    Dir64,
-}
-
-impl RelocationKind {
-    /// How many bytes of the image a site of this kind covers.
-    pub fn width(self) -> usize {
-        match self {
-            RelocationKind::Absolute => 0,
-            RelocationKind::High | RelocationKind::Low | RelocationKind::HighAdj => 2,
-            RelocationKind::HighLow => 4,
-            RelocationKind::Dir64 => 8,
-        }
-    }
-
-    /// The kind for an `IMAGE_REL_BASED_*` number, or `None` for a type the
-    /// loader does not apply. The one table of what is applied and how wide:
-    /// [`crate::pe_relocations::apply_relocations`] refuses by this `None`
-    /// and slices by [`width`](Self::width).
-    pub fn from_type(typ: u16) -> Option<RelocationKind> {
-        Some(match typ {
-            crate::pe_relocations::IMAGE_REL_BASED_ABSOLUTE => RelocationKind::Absolute,
-            crate::pe_relocations::IMAGE_REL_BASED_HIGH => RelocationKind::High,
-            crate::pe_relocations::IMAGE_REL_BASED_LOW => RelocationKind::Low,
-            crate::pe_relocations::IMAGE_REL_BASED_HIGHLOW => RelocationKind::HighLow,
-            crate::pe_relocations::IMAGE_REL_BASED_HIGHADJ => RelocationKind::HighAdj,
-            crate::pe_relocations::IMAGE_REL_BASED_DIR64 => RelocationKind::Dir64,
-            _ => return None,
-        })
-    }
-}
+// Defined in `pe_relocations`, whose walk decodes it, below this module (task
+// ARCH-AUDIT-1).
+pub use crate::pe_relocations::RelocationKind;
 
 /// One relocation the loader walked, recorded so that a rebase can be checked
 /// site by site.
@@ -3554,6 +3507,39 @@ fn claimed_spans(
     }
     spans.sort_unstable();
     spans
+}
+
+// Here rather than in `pe_relocations`, whose walk sits below this module
+// (task ARCH-AUDIT-1).
+impl crate::pe_relocations::DirectoryBytes for PeImage {
+    fn directory(&self) -> Option<(u32, u32)> {
+        self.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+    }
+    fn image_len(&self) -> usize {
+        self.image().len()
+    }
+    fn read_into(&self, rva: usize, into: &mut [u8]) {
+        let read = self.image().copy_into(rva, into);
+        debug_assert!(read, "inside the image");
+    }
+    fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
+        self.image().stretch_at(rva)
+    }
+    fn site_limit(&self) -> usize {
+        self.relocation_site_limit()
+    }
+    fn cut_sites(&self) -> bool {
+        self.relocation_sites_cut()
+    }
+}
+
+// Here rather than in `byte_source`, which sits below the PE readers.
+impl<'m> crate::byte_source::ModuleBytes<'m> {
+    /// The module whose headers are at `base`: its `SizeOfImage` from them.
+    pub fn of(memory: &'m dyn MemoryTrait, base: u64) -> anyhow::Result<Self> {
+        let headers = mapped_headers(memory, base)?;
+        Ok(Self::new(memory, base, u64::from(headers.size_of_image)))
+    }
 }
 
 impl crate::byte_source::ByteSource for PeImage {
