@@ -305,6 +305,69 @@ pub(crate) fn cfg_test_module_spans(code: &[char]) -> (Vec<(usize, usize)>, Vec<
     (spans, external)
 }
 
+/// Every `.rs` file under `dir`, recursively and sorted, less the files
+/// that hold tests only. Split out of the reservation guard (task
+/// ARCH-AUDIT-1) so the layer guard leaves out the same files.
+pub(crate) fn production_files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(at) = pending.pop() {
+        for entry in std::fs::read_dir(&at)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", at.display()))
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    // The files of `#[cfg(test)] mod name;` modules hold tests only:
+    // `a.rs` declaring `mod t;` is `a/t.rs`; `mod.rs` or `lib.rs`
+    // declaring it is `t.rs` beside it.
+    let mut test_only: Vec<PathBuf> = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).expect("reading a source file");
+        for module in cfg_test_module_spans(&masked(&text).chars().collect::<Vec<char>>()).1 {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let parent = path.parent().expect("a file has a directory");
+            let base = if stem == "mod" || stem == "lib" {
+                parent.to_path_buf()
+            } else {
+                parent.join(stem)
+            };
+            let file = base.join(format!("{module}.rs"));
+            let dir = base.join(&module).join("mod.rs");
+            assert!(
+                file.is_file() || dir.is_file(),
+                "{} declares #[cfg(test)] mod {module}; and neither {} nor {} exists: the scan would not know which file to leave out",
+                path.display(),
+                file.display(),
+                dir.display()
+            );
+            test_only.push(if file.is_file() { file } else { dir });
+        }
+    }
+    // And the modules a test-only module declares are test-only too:
+    // `a/tests.rs`'s `mod sweep;` is `a/tests/sweep.rs` (task K3h-d).
+    let test_dirs: Vec<PathBuf> = test_only
+        .iter()
+        .filter(|f| f.file_name().is_some_and(|n| n != "mod.rs"))
+        .map(|f| f.with_extension(""))
+        .chain(
+            test_only
+                .iter()
+                .filter(|f| f.file_name().is_some_and(|n| n == "mod.rs"))
+                .filter_map(|f| f.parent().map(Path::to_path_buf)),
+        )
+        .collect();
+    files.retain(|f| !test_only.contains(f) && !test_dirs.iter().any(|d| f.starts_with(d)));
+    files
+}
+
 /// A test module in the middle of a file hides only itself: what follows it
 /// is production code and is read.
 #[test]
