@@ -669,6 +669,7 @@ pub(crate) struct RelocationFacts {
 /// names nothing. Asked every [`cancel::PER_ITEM`] entries.
 fn relocation_facts_of<S: ModuleSource + ?Sized>(
     source: &S,
+    module: &Module<'_>,
     sections: &[ModuleSection],
     blocks: &[RelocationBlock],
     checkpoint: &Checkpoint<'_>,
@@ -709,8 +710,19 @@ fn relocation_facts_of<S: ModuleSource + ?Sized>(
             }
             let mut word = [0u8; 8];
             let width = if kind == IMAGE_REL_BASED_DIR64 { 8 } else { 4 };
-            if read_rva(source, rva, &mut word[..width]).is_err() {
+            // The module's own bytes first — a section's segments, the
+            // cheap read — and the source for a word no section holds.
+            let va = base.wrapping_add(u64::from(rva));
+            if !module.held(va, width as u64) {
                 continue;
+            }
+            match module.bytes_at(va, width) {
+                Some(bytes) => word[..width].copy_from_slice(&bytes),
+                None => {
+                    if read_rva(source, rva, &mut word[..width]).is_err() {
+                        continue;
+                    }
+                }
             }
             let value = u64::from_le_bytes(word);
             if value.wrapping_sub(base) < size_of_image {
@@ -947,7 +959,7 @@ impl<'a> Module<'a> {
             };
             match relocations {
                 Ok(blocks) => {
-                    let facts = relocation_facts_of(source, &listed, &blocks, checkpoint)?;
+                    let facts = relocation_facts_of(source, &module, &listed, &blocks, checkpoint)?;
                     module.code_relocations = facts.code_sites;
                     module.data_pointers = facts.data_pointers;
                 }
