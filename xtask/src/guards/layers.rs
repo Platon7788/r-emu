@@ -56,6 +56,10 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("wow64_context", 1),
     ("work_meter", 1),
     ("parsed_image", 1),
+    // A reader's bytes and header facts, a file image or a module in memory,
+    // and the one read rule for holes (task ARCH-AUDIT-3a). Implements its
+    // trait for `PeImage` here, so `pe_image` does not reference it.
+    ("module_source", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
     // The process a reader answers for: a minidump (`minidump_loader`) implements

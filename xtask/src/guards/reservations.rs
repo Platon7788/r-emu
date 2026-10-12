@@ -822,6 +822,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     // --- task FUZZ-F1 fix round 1: the read API, the shared file copy ---
     (
+        "module_source.rs",
+        "len",
+        1,
+        "MemoryBytes::hole_reason re-reading, on the failure path only, the range a reader asked read_rva for, to keep the memory's own sentence: the caller's buffer length, already allocated or on its stack (a debug entry's 28 bytes, a payload under MAX_DEBUG_PAYLOAD_SIZE, a .pdata piece of 4,092 bytes; task ARCH-AUDIT-3a)",
+    ),
+    (
         "byte_source.rs",
         "n as usize",
         1,

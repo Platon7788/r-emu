@@ -1113,3 +1113,92 @@ fn the_data_maps_pogo_groups_survive_another_entry_not_read() {
         );
     }
 }
+
+// ===========================================================================
+// Task ARCH-AUDIT-3a: one body over a module source. An image read back out
+// of a memory that did not hold a page answers as the memory does — never
+// the zeros the image stores there (defect D3).
+// ===========================================================================
+
+/// A refusal with the text that names the image and the memory's own
+/// sentence blanked, so the two doors' refusals compare by everything else.
+fn without_names(error: PeDebugError) -> PeDebugError {
+    let mut error = error;
+    match &mut error {
+        PeDebugError::Unreadable { image, reason, .. } => {
+            image.clear();
+            reason.clear();
+        }
+        other => panic!("not the refusal this test expects: {other:?}"),
+    }
+    error
+}
+
+#[test]
+fn an_image_read_back_without_a_payloads_page_answers_not_read_never_zeros() {
+    let (_, blob) = six_entry_image();
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    // A `.data` section, so the payload moved there lies in a section the
+    // loader maps: the page is the module's, and the dump did not take it.
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .debug_directory(&blob)
+        .section(Section::data(vec![0x77; 0x900]))
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let mut memory = mapped_writable(&image);
+    // Entry 0's payload on a page of its own, and that page not captured.
+    let moved = DATA_RVA + 0x800;
+    memory
+        .write(base + u64::from(RDATA_RVA) + 20, &moved.to_le_bytes())
+        .unwrap();
+    memory.unmap(base + u64::from(DATA_RVA), 0x1000).unwrap();
+    let read_back = PeImage::from_mapped_memory(&memory, base).unwrap();
+    let file_door = read_pe_debug_directory_typed(&read_back).unwrap();
+    let memory_door = read_pe_debug_directory_from_memory_typed(&memory, base).unwrap();
+    let refusal = |entries: &[DebugEntry]| match &entries[0].payload {
+        DebugPayload::NotRead { refusal, .. } => without_names(refusal.clone()),
+        other => panic!("entry 0's payload was read from a page nobody holds: {other:?}"),
+    };
+    assert_eq!(refusal(&file_door), refusal(&memory_door));
+    assert_eq!(refusal(&file_door).code(), "PE0243");
+    assert_eq!(
+        file_door[1..],
+        memory_door[1..],
+        "the other entries are read"
+    );
+    let DebugPayload::NotRead { refusal, .. } = &file_door[0].payload else {
+        unreachable!()
+    };
+    let text = refusal.to_string();
+    assert!(
+        text.contains("this image") && text.contains("0x3800..0x4000"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_image_read_back_without_its_entries_page_refuses_the_directory() {
+    let (file, _) = six_entry_image();
+    let image = PeImage::load(&file).unwrap();
+    let base = image.base();
+    let mut memory = mapped_writable(&image);
+    memory.unmap(base + u64::from(RDATA_RVA), 0x1000).unwrap();
+    let read_back = PeImage::from_mapped_memory(&memory, base).unwrap();
+    let file_door = read_pe_debug_directory_typed(&read_back).expect_err("no entries to read");
+    let memory_door =
+        read_pe_debug_directory_from_memory_typed(&memory, base).expect_err("no entries to read");
+    assert_eq!(without_names(file_door.clone()), without_names(memory_door));
+    assert!(
+        matches!(
+            file_door,
+            PeDebugError::Unreadable {
+                range: DebugRange::Entry { index: 0 },
+                ..
+            }
+        ),
+        "{file_door:?}"
+    );
+}

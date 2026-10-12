@@ -1415,6 +1415,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // 36):** `RDEX_REQUIRE_MODULE_SET_ORACLE` (a `const` in
     // `module_set_host_oracle.rs`), the gate of the authoritative module set held
     // to this process's own loader and to byte-edited dumps of it.
+    // **Thirty-eight since task ARCH-AUDIT-3a (2026-10-12, measured 38 on its
+    // tree over 37):** `RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE` (a literal
+    // read in `module_source_parity_oracle.rs`), the gate of the file and
+    // memory doors of the ported readers held to each other over the coverage
+    // samples, whole and with one page under a directory removed.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1431,8 +1436,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        37,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 37. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        38,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 38. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -1102,6 +1102,9 @@ mod oracle {
             header[0..2].copy_from_slice(&0x5a4du16.to_le_bytes());
             header[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
             header[0x40..0x44].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+            // IMAGE_FILE_HEADER.Machine: AMD64, as a loaded x64 image carries
+            // it — the exception readers read `.pdata` for no other machine.
+            header[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
             let optional = 0x58;
             header[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
             header[optional + 0x38..optional + 0x3c]
