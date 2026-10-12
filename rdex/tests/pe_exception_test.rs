@@ -181,3 +181,137 @@ fn a_duplicate_begin_is_refused_as_unsorted() {
         "{error}"
     );
 }
+
+// ===========================================================================
+// Task ARCH-AUDIT-3a: one body over a module source. Each test here was red
+// on the two bodies it replaced.
+// ===========================================================================
+
+mod one_body {
+    use super::*;
+    use rdex::MAX_EXCEPTION_DIRECTORY_SIZE;
+    use rdex::pe_exception::{
+        PeExceptionError, mapped_exception_directory,
+        read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
+    };
+    use remu64::memory::{MemoryTrait as _, OwnedMemory};
+
+    fn mapped(image: &PeImage) -> OwnedMemory {
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        memory
+    }
+
+    /// E1: the ceiling on the directory's size applies to the file door
+    /// too. The smallest whole table above it, inside a `SizeOfImage` that holds
+    /// it, was decoded by the file door (zero fill: refused only as
+    /// unsorted, after reading as far as the second entry) and refused by
+    /// the memory door by its ceiling; both refuse by the ceiling now.
+    #[test]
+    fn the_ceiling_on_the_directory_size_applies_to_both_doors() {
+        let size = (MAX_EXCEPTION_DIRECTORY_SIZE / 12 + 1) * 12;
+        let file = Fixture::x64()
+            .section(Section::text(code()))
+            .size_of_image(0x10_0000 + size.next_multiple_of(0x1000))
+            .directory(DIRECTORY_EXCEPTION, 0x10_0000, size)
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let file_door = read_pe_exception_directory_typed(&image);
+        assert!(
+            matches!(file_door, Err(PeExceptionError::AboveCeiling { size: s, .. }) if s == size),
+            "{file_door:?}"
+        );
+        let memory = mapped(&image);
+        let memory_door = read_pe_exception_directory_from_memory_typed(&memory, image.base());
+        assert!(
+            matches!(memory_door, Err(PeExceptionError::AboveCeiling { size: s, .. }) if s == size),
+            "{memory_door:?}"
+        );
+    }
+
+    /// 400 entries — two pages of `.pdata` — sorted except entry 5.
+    fn two_pages_unsorted_early() -> (PeImage, OwnedMemory) {
+        let mut entries: Vec<(u32, u32, u32)> = (0..400u32)
+            .map(|i| (TEXT_RVA + i * 4, TEXT_RVA + i * 4 + 2, RDATA_RVA))
+            .collect();
+        entries[5].0 = TEXT_RVA;
+        let blob = build_exception_blob(&entries);
+        assert!(blob.len() > 0x1000, "the table must cross a page");
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x800]))
+            .size_of_image(0x8000)
+            .exception_directory(PDATA_RVA, &blob)
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let memory = mapped(&image);
+        (image, memory)
+    }
+
+    /// The table is unsorted at entry 5 and its second page is absent: the
+    /// absent page wins on both doors. The memory door read on past the
+    /// unsorted entry to refuse a page it could not see; the file door over
+    /// the image read back from that memory stopped at the first unsorted
+    /// entry (and read the absent page as zeros).
+    #[test]
+    fn an_absent_page_wins_over_an_unsorted_entry_on_both_doors() {
+        let (image, mut memory) = two_pages_unsorted_early();
+        let base = image.base();
+        assert!(matches!(
+            read_pe_exception_directory_typed(&image),
+            Err(PeExceptionError::NotSorted {
+                first_unsorted: 5,
+                ..
+            })
+        ));
+        memory
+            .unmap(base + u64::from(PDATA_RVA) + 0x1000, 0x1000)
+            .unwrap();
+        let memory_door = read_pe_exception_directory_from_memory_typed(&memory, base);
+        let read_back = PeImage::from_mapped_memory(&memory, base).unwrap();
+        let file_door = read_pe_exception_directory_typed(&read_back);
+        for (door, answer) in [("memory", &memory_door), ("file", &file_door)] {
+            assert!(
+                matches!(
+                    answer,
+                    Err(PeExceptionError::Unreadable { rva, size: 4800, .. }) if *rva == PDATA_RVA
+                ),
+                "the {door} door: {answer:?}"
+            );
+        }
+    }
+
+    /// The slot rule: the 12-byte `RUNTIME_FUNCTION` table is AMD64's. The
+    /// file door read it only for an AMD64 image (the loader holds the
+    /// machine to the header's width); the memory door read it for any
+    /// PE32+ header, an ARM64 one included, whose `.pdata` entries are 8
+    /// bytes. Both read it for AMD64 only now.
+    #[test]
+    fn a_pe32_plus_module_of_another_machine_has_no_table_in_memory() {
+        let file = x64_image_with_pdata(&build_exception_blob(&THREE));
+        let image = PeImage::load(&file).unwrap();
+        let base = image.base();
+        let mut memory = OwnedMemory::new();
+        memory
+            .map(
+                base,
+                image.image().len(),
+                remu64::Permission::READ | remu64::Permission::WRITE,
+            )
+            .unwrap();
+        memory.write(base, &image.image().to_flat()).unwrap();
+        assert_eq!(
+            read_pe_exception_directory_from_memory_typed(&memory, base).unwrap(),
+            as_entries(&THREE)
+        );
+        // `IMAGE_FILE_HEADER.Machine`, at `e_lfanew + 4`: ARM64.
+        let e_lfanew = u64::from(memory.read_u32(base + 0x3c).unwrap());
+        memory
+            .write(base + e_lfanew + 4, &0xAA64u16.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            read_pe_exception_directory_from_memory_typed(&memory, base).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(mapped_exception_directory(&memory, base).unwrap(), None);
+    }
+}
