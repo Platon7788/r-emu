@@ -127,13 +127,8 @@ pub(crate) trait ModuleSource: RvaBytes {
     fn is_pe32_plus(&self) -> bool;
 
     /// `IMAGE_FILE_HEADER.Machine`. Read on demand from a memory, so a
-    /// failure is the header refusal it would be. No reader ported in this
-    /// task decides by it: `pe_exception` decides by the width (its doc
-    /// says why).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tasks 3b-3d port the readers that need it")
-    )]
+    /// failure is the header refusal it would be. `pe_exception` reads
+    /// `.pdata` only for AMD64 (fix round 1).
     fn machine(&self) -> Result<u16>;
 
     /// Data directory `index` by the slot rule (module documentation).

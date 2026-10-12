@@ -331,6 +331,10 @@ mod one_body {
             ] {
                 let refusal = answer.expect_err(door);
                 assert!(
+                    matches!(refusal, PeExceptionError::UnsupportedMachine { machine: m, .. } if m == machine),
+                    "{door}, Machine {machine:#x}: {refusal:?}"
+                );
+                assert!(
                     refusal.to_string().contains(named),
                     "{door}, Machine {machine:#x}: {refusal}"
                 );

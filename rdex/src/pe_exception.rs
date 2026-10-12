@@ -33,7 +33,7 @@
 //!
 //! Since task ARCH-AUDIT-3a the file reader and the memory reader are **one
 //! body** over a module source (`crate::module_source`): the same slot rule
-//! (a PE32+ module's slot 3), the same bounds, the same ceiling
+//! (a PE32+ AMD64 module's slot 3; any other machine refused), the same bounds, the same ceiling
 //! ([`MAX_EXCEPTION_DIRECTORY_SIZE`] on both doors), the same decoder, and
 //! one rule for a byte nobody holds — a refusal, never zeros, through
 //! either door. `tests/module_source_parity_oracle.rs` holds the doors to
@@ -52,7 +52,7 @@ use remu64::memory::MemoryTrait;
 use crate::module_source::{
     HoleKind, MappedModule, MemoryBytes, ModuleSource, RvaBytes, first_absent, read_rva,
 };
-use crate::pe_image::PeImage;
+use crate::pe_image::{MACHINE_AMD64, PeImage};
 
 /// `sizeof(RUNTIME_FUNCTION)` on x64: three `u32` RVAs.
 pub(crate) const RUNTIME_FUNCTION_SIZE: usize = 12;
@@ -148,6 +148,18 @@ pub enum PeExceptionError {
         /// The previous entry's `begin`.
         previous_begin: u32,
     },
+    /// The module is PE32+ and declares an exception directory, but its
+    /// `IMAGE_FILE_HEADER.Machine` is not `IMAGE_FILE_MACHINE_AMD64`
+    /// (task ARCH-AUDIT-3a fix round 1). The x64 `RUNTIME_FUNCTION` is
+    /// AMD64's layout — an ARM64 `.pdata` entry is 8 bytes — and no loaded
+    /// image carries `Machine` 0, so the table is refused rather than read
+    /// in a format guessed from the optional header's width.
+    UnsupportedMachine {
+        /// Which image.
+        image: String,
+        /// The `Machine` field.
+        machine: u16,
+    },
 }
 
 impl fmt::Display for PeExceptionError {
@@ -199,6 +211,10 @@ impl fmt::Display for PeExceptionError {
                 f,
                 "this image's exception directory at RVA {rva:#x} is not sorted by BeginAddress: entry {first_unsorted} begins at RVA {begin:#x}, not after entry {}'s {previous_begin:#x}. RtlLookupFunctionEntry binary-searches this table, so an unsorted one cannot be looked up, only refused",
                 first_unsorted.saturating_sub(1)
+            ),
+            PeExceptionError::UnsupportedMachine { image, machine } => write!(
+                f,
+                "the exception directory of {image} is not read: its Machine is {machine:#06x}, not IMAGE_FILE_MACHINE_AMD64 (0x8664), and the x64 RUNTIME_FUNCTION layout is AMD64's (an ARM64 .pdata entry is 8 bytes); a table in a guessed format is refused, not read"
             ),
         }
     }
@@ -274,10 +290,11 @@ pub fn read_pe_exception_directory_typed(
 ///
 /// `None` when the module has no such table: a PE32 image (x86 unwinds
 /// through the stack, not `.pdata`), an optional header too short to have
-/// slot 3, or a slot with a zero RVA or size. The width is the rule, not
-/// `Machine`: a file image's loader holds the two to each other, and a
-/// header built in memory may leave `Machine` zero (the unwinder oracle's
-/// synthetic module does). An error when the headers at `base` are not a PE's —
+/// slot 3, or a slot with a zero RVA or size. A PE32+ module that declares
+/// the slot and whose `Machine` is not AMD64 — ARM64, `0`, anything else —
+/// is refused naming the value (`UnsupportedMachine`, fix round 1): the
+/// 12-byte entry is AMD64's, and the width alone is not evidence of it. An
+/// error when the headers at `base` are not a PE's —
 /// no `MZ`, no `PE\0\0`, an optional-header magic that is neither PE32 nor
 /// PE32+ — or cannot be read, which for a minidump means the dump did not
 /// capture them. The distinction matters to the caller: "this module has no
@@ -326,7 +343,8 @@ fn mapped_module(
 }
 
 /// The slot both doors read the table at, by one rule (task ARCH-AUDIT-3a):
-/// a PE32+ module's slot 3 by the module source's slot rule, bounded
+/// a PE32+ module's slot 3 by the module source's slot rule, refused for a
+/// `Machine` other than AMD64 (fix round 1), bounded
 /// to `SizeOfImage`. For a file image the loader has already refused or
 /// dropped a slot past the image, so the bounds can only refuse a memory's.
 fn exception_slot<S: ModuleSource + ?Sized>(
@@ -344,6 +362,16 @@ fn exception_slot<S: ModuleSource + ?Sized>(
     else {
         return Ok(None);
     };
+    // The 12-byte entry is AMD64's; a table is read only for that machine
+    // (fix round 1). A module that declares no table is no table, whatever
+    // its machine.
+    let machine = source.machine().map_err(headers)?;
+    if machine != MACHINE_AMD64 {
+        return Err(PeExceptionError::UnsupportedMachine {
+            image: source.who().into_owned(),
+            machine,
+        });
+    }
     // Every number so far may have come out of guest memory, and the two
     // just read are what the reader will allocate and read by. Bound them
     // **before** either happens, the way `PeImage::load` bounds
@@ -378,8 +406,9 @@ pub use crate::limits::MAX_EXCEPTION_DIRECTORY_SIZE;
 /// memory** at `base`, in file order — [`read_pe_exception_directory`] for a
 /// module that is in a dump or in an engine rather than in a file.
 ///
-/// Same contract, the same body: a module with no table (PE32,
-/// or no directory) is `Ok(Vec::new())`; a table whose size is not a
+/// Same contract, the same body: a module with no table (PE32, or no
+/// directory) is `Ok(Vec::new())`; a PE32+ module of a `Machine` other than
+/// AMD64 that declares one is refused naming it; a table whose size is not a
 /// multiple of 12, above [`MAX_EXCEPTION_DIRECTORY_SIZE`], or not sorted by
 /// `begin` is an error naming the fault; and a table that is not *readable*
 /// — the directory names pages the dump did not capture — is an error

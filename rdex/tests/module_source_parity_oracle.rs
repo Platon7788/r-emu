@@ -215,7 +215,8 @@ mod host {
             }
             PeExceptionError::OverflowsRva { image, .. }
             | PeExceptionError::OutsideImage { image, .. }
-            | PeExceptionError::AboveCeiling { image, .. } => image.clear(),
+            | PeExceptionError::AboveCeiling { image, .. }
+            | PeExceptionError::UnsupportedMachine { image, .. } => image.clear(),
             PeExceptionError::NotWholeEntries { .. }
             | PeExceptionError::RvaAboveBase { .. }
             | PeExceptionError::NotSorted { .. } => {}
