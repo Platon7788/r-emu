@@ -846,11 +846,21 @@ struct ImportWalk {
 /// [`read_rva`]: a byte the source does not hold is the
 /// [`PeImportsError::Unreadable`] refusal, never zeros, and a read answered
 /// in part with zero fill (`Unmapped`, `Truncated`) is recorded.
+///
+/// The walk reads thunk after thunk and string after string, most of them a
+/// few bytes inside one piece the source lends. The reader keeps the last
+/// such piece ([`Reader::held`]) and serves a read that lies wholly inside
+/// it from there: those bytes are held, so [`read_rva`] would answer them
+/// the same, and nothing past the read is looked at but what the source
+/// lent with it (task ARCH-AUDIT-3b: without it the port cost the import
+/// doors 8–19 %, measured).
 struct Reader<'a, S: ?Sized> {
     source: &'a S,
     who: String,
     size_of_image: u32,
     zero_filled: std::cell::RefCell<Vec<ZeroFilledRead>>,
+    /// The last piece the source lent as held bytes, and its RVA.
+    view: std::cell::Cell<Option<(u32, &'a [u8])>>,
 }
 
 impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
@@ -860,6 +870,7 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
             who: source.who().into_owned(),
             size_of_image: source.size_of_image(),
             zero_filled: std::cell::RefCell::new(Vec::new()),
+            view: std::cell::Cell::new(None),
         }
     }
 
@@ -876,9 +887,42 @@ impl<'a, S: ModuleSource + ?Sized> Reader<'a, S> {
         Ok(())
     }
 
+    /// The `len` bytes at `rva` when they lie wholly inside one piece the
+    /// source lends as held bytes: the kept piece, or the one
+    /// [`ByteSource::chunk_at`](crate::byte_source::ByteSource::chunk_at)
+    /// answers at `rva`, kept for the next read. `None` sends the read to
+    /// [`read_rva`], which answers zero fill and holes.
+    fn held(&self, rva: u32, len: usize) -> Option<&'a [u8]> {
+        if let Some((from, view)) = self.view.get()
+            && rva >= from
+            && (rva - from) as usize + len <= view.len()
+        {
+            return Some(&view[(rva - from) as usize..][..len]);
+        }
+        let at = u64::from(rva);
+        if at + len as u64 > self.source.byte_len() || self.source.base().checked_add(at).is_none()
+        {
+            return None;
+        }
+        let max = u64::from(self.size_of_image).saturating_sub(at);
+        match self.source.chunk_at(at, max) {
+            crate::byte_source::Chunk::Held(std::borrow::Cow::Borrowed(view))
+                if view.len() >= len =>
+            {
+                self.view.set(Some((rva, view)));
+                Some(&view[..len])
+            }
+            _ => None,
+        }
+    }
+
     fn read(&self, what: What<'_>, rva: u32, into: &mut [u8]) -> Walk<()> {
         let size = u32::try_from(into.len()).unwrap_or(u32::MAX);
         self.inside(what, rva, size)?;
+        if let Some(bytes) = self.held(rva, into.len()) {
+            into.copy_from_slice(bytes);
+            return Ok(());
+        }
         let read = read_rva(self.source, rva, into).map_err(|hole| PeImportsError::Unreadable {
             image: self.who.clone(),
             what: what(),
