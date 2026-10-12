@@ -339,6 +339,14 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // adjacent protections would otherwise skip this file in silence. Windows
     // x86-64 only.
     ("RDEX_REQUIRE_MODULE_SET_ORACLE", "1"),
+    // `rdex/tests/module_source_parity_oracle.rs`'s gate — task ARCH-AUDIT-3a.
+    // Its references are the committed coverage samples (`deep64.list`,
+    // `deep32.list`): each read by a reader's file door, mapped into memory
+    // and read by its memory door, read back out of that memory, and read
+    // again with one page under a directory removed. Windows x86-64 only;
+    // unset elsewhere every comparison would skip and the gate would still be
+    // green.
+    ("RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the
