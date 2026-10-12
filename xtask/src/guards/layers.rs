@@ -58,6 +58,14 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("parsed_image", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
+    // The process a reader answers for: a minidump (`minidump_loader`) implements
+    // it, and the facts read through it. Its vocabulary, `ProcessArchitecture`,
+    // is in `thread_context`.
+    ("process_trait", 1),
+    // Read TEBs and PEBs out of captured memory, and build the synthetic ones;
+    // `TebLayout` and `NUMBER_OF_PROCESSORS` live here, below `winapi`.
+    ("teb_worlds", 1),
+    ("peb", 1),
     // 2 facts: what the readers' output means about a process.
     ("function_map", 2),
     ("pe_seeds", 2),
@@ -74,10 +82,7 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("call_stack", 2),
     ("minidump_modules", 2),
     ("unwind", 2),
-    ("teb_worlds", 2),
-    ("peb", 2),
     // 3 execution: a process the engine runs, and the calls into it.
-    ("process_trait", 3),
     ("address_space", 3),
     ("winapi", 3),
     ("executor", 3),
@@ -94,6 +99,15 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("facts", 4),
     ("main", 4),
 ];
+
+/// The cycles between top-level modules that stay, each argued: the modules
+/// of one strongly connected component, all in one layer, and why moving an
+/// item cannot break it. The guard refuses any other cycle, and an entry
+/// that no longer names exactly one.
+const RDEX_CYCLES_ARGUED: &[(&[&str], &str)] = &[(
+    &["pe_image", "pe_relocations"],
+    "pe_image applies base relocations through pe_relocations' walk at load, and pe_relocations' public doors relocation_blocks and relocation_blocks_typed take a &PeImage. Breaking the cycle moves those two functions out of rdex::pe_relocations or changes their signature, which is a public API break (task ARCH-AUDIT-1 moved RelocationKind down and the DirectoryBytes impl up, so the two doors are all that is left)",
+)];
 
 /// One reference from code to a name at the crate root: the line, and
 /// the first path segment after `crate::` (or after the `super::` chain
@@ -342,6 +356,59 @@ fn leaf_names(tree: &str) -> Vec<String> {
     }
 }
 
+/// The code of a production source as the layer rule reads it: [`masked`],
+/// and every other item or statement under `#[cfg(test)]` blanked too (a
+/// test-only `use`, function, or the counter call a reader makes in test
+/// builds only), from the attribute to the item's `;` or closing brace.
+/// Test modules are already blank ([`production_part`]).
+fn code_of(text: &str) -> String {
+    let mut code: Vec<char> = masked(text).chars().collect();
+    let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+    let mut i = 0;
+    while i + marker.len() <= code.len() {
+        if code[i..i + marker.len()] != marker[..] {
+            i += 1;
+            continue;
+        }
+        let mut j = i + marker.len();
+        let (mut depth, mut end) = (0i32, code.len());
+        while j < code.len() {
+            match code[j] {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                ';' if depth == 0 => {
+                    end = j + 1;
+                    break;
+                }
+                '{' if depth == 0 => {
+                    let mut braces = 0i32;
+                    for (k, &c) in code.iter().enumerate().skip(j) {
+                        if c == '{' {
+                            braces += 1;
+                        } else if c == '}' {
+                            braces -= 1;
+                            if braces == 0 {
+                                end = k + 1;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        for c in &mut code[i..end] {
+            if *c != '\n' {
+                *c = ' ';
+            }
+        }
+        i = end;
+    }
+    code.into_iter().collect()
+}
+
 /// One production source of rdex: its path under `rdex/src`, and its
 /// text with test modules blanked ([`production_part`]).
 struct Source {
@@ -364,10 +431,12 @@ fn module_of(path: &str) -> Option<(String, usize)> {
 /// Everything the layer rule refuses in `sources`, against `table`:
 /// an upward reference (file, line, both modules and their layers), a
 /// crate-root name the guard cannot place, a module on disk the table
-/// does not name or a table entry with no module, and a cycle between
-/// top-level modules.
+/// does not name or a table entry with no module, a cycle between
+/// top-level modules that `argued` does not name exactly (or that spans
+/// layers), and an `argued` entry that is no longer a cycle.
 fn layer_offences(
     table: &[(&str, usize)],
+    argued: &[(&[&str], &str)],
     on_disk: &BTreeSet<String>,
     reexports: &BTreeMap<String, String>,
     sources: &[Source],
@@ -396,7 +465,7 @@ fn layer_offences(
         if from == "main" {
             continue;
         }
-        for reference in root_references(&masked(&source.text), depth) {
+        for reference in root_references(&code_of(&source.text), depth) {
             let to = if on_disk.contains(&reference.name) {
                 reference.name.clone()
             } else if let Some(module) = reexports.get(&reference.name) {
@@ -422,13 +491,39 @@ fn layer_offences(
             }
         }
     }
+    let mut argued_found = vec![false; argued.len()];
     for (cycle, members) in cycles(&edges) {
-        offences.push(format!(
-            "a cycle between top-level modules: {} (one cycle of a strongly connected component of {} modules: {})",
-            cycle.join(" -> "),
-            members.len(),
-            members.join(" ")
-        ));
+        let entry = argued.iter().position(|(set, _)| {
+            let mut set: Vec<&str> = set.to_vec();
+            set.sort_unstable();
+            set == members.iter().map(String::as_str).collect::<Vec<_>>()
+        });
+        let layers: BTreeSet<Option<&usize>> =
+            members.iter().map(|m| layer.get(m.as_str())).collect();
+        match entry {
+            Some(i) if layers.len() == 1 => argued_found[i] = true,
+            Some(i) => {
+                argued_found[i] = true;
+                offences.push(format!(
+                    "RDEX_CYCLES_ARGUED allows the cycle {}, whose modules are not in one layer: a cycle across layers is an upward reference",
+                    members.join(" ")
+                ));
+            }
+            None => offences.push(format!(
+                "a cycle between top-level modules: {} (one cycle of a strongly connected component of {} modules: {})",
+                cycle.join(" -> "),
+                members.len(),
+                members.join(" ")
+            )),
+        }
+    }
+    for ((set, _), found) in argued.iter().zip(argued_found) {
+        if !found {
+            offences.push(format!(
+                "RDEX_CYCLES_ARGUED lists {}, which is not a cycle of rdex's modules (or not exactly one): remove or correct the entry",
+                set.join(" ")
+            ));
+        }
     }
     offences
 }
@@ -551,14 +646,20 @@ fn no_rdex_module_references_a_higher_layer() {
         .collect();
     let references: usize = sources
         .iter()
-        .filter_map(|s| Some(root_references(&masked(&s.text), module_of(&s.path)?.1).len()))
+        .filter_map(|s| Some(root_references(&code_of(&s.text), module_of(&s.path)?.1).len()))
         .sum();
     assert!(
         sources.len() >= 60 && references > 500,
         "the scan read {} files and {references} crate-root references in rdex/src; it is not reading the code",
         sources.len()
     );
-    let offences = layer_offences(RDEX_LAYERS, &on_disk, &reexports, &sources);
+    let offences = layer_offences(
+        RDEX_LAYERS,
+        RDEX_CYCLES_ARGUED,
+        &on_disk,
+        &reexports,
+        &sources,
+    );
     assert!(
         offences.is_empty(),
         "{} offence(s) against the layers of rdex (RDEX_LAYERS in xtask/src/guards/layers.rs; foundation < readers < facts < execution < facade). A lower module that needs a higher one's item takes the item down to the lowest module that uses it, with a pub use at the old path; one that calls up is glue and moves up:\n{}",
@@ -571,6 +672,10 @@ fn no_rdex_module_references_a_higher_layer() {
 const INJECTED_LAYERS: &[(&str, usize)] = &[("low", 0), ("mid", 1), ("high", 2), ("other", 0)];
 
 fn injected(sources: &[(&str, &str)]) -> Vec<String> {
+    injected_with(&[], sources)
+}
+
+fn injected_with(argued: &[(&[&str], &str)], sources: &[(&str, &str)]) -> Vec<String> {
     let on_disk: BTreeSet<String> = INJECTED_LAYERS.iter().map(|(m, _)| m.to_string()).collect();
     let reexports = crate_root_reexports("pub use high::{Lofty, deep::{Deeper as Alias}};\n");
     let sources: Vec<Source> = sources
@@ -580,7 +685,7 @@ fn injected(sources: &[(&str, &str)]) -> Vec<String> {
             text: production_part(text).unwrap_or_default(),
         })
         .collect();
-    layer_offences(INJECTED_LAYERS, &on_disk, &reexports, &sources)
+    layer_offences(INJECTED_LAYERS, argued, &on_disk, &reexports, &sources)
 }
 
 /// Each form of an upward reference is found and named with its file,
@@ -628,6 +733,11 @@ fn every_form_of_an_upward_reference_is_found() {
             "macro_rules! m { () => { $crate::mid::f() }; }\n",
             "rdex/src/low/mod.rs:1: low (layer 0 foundation) references mid (layer 1 readers)",
         ),
+        (
+            "low.rs",
+            "fn f() {\n    #[cfg(test)]\n    crate::high::count();\n    crate::mid::g();\n}\n",
+            "rdex/src/low.rs:4: low (layer 0 foundation) references mid (layer 1 readers)",
+        ),
     ];
     for (path, text, expected) in cases {
         let offences = injected(&[(path, text)]);
@@ -657,6 +767,10 @@ fn what_is_not_an_upward_reference_is_not_reported() {
             "fn f() {}\n#[cfg(test)]\nmod tests {\n    use crate::high::Thing;\n}\n",
         ),
         ("low/tests.rs", "#![cfg(test)]\nuse crate::high::Thing;\n"),
+        (
+            "low.rs",
+            "fn f() {\n    #[cfg(test)]\n    crate::high::count();\n}\n#[cfg(test)]\n#[allow(dead_code)]\nfn helper() { crate::high::Thing::new(); }\n#[cfg(test)]\nuse crate::mid::X;\n",
+        ),
         ("high.rs", "use crate::{low, mid::X};\n"),
         (
             "low/inner.rs",
@@ -683,7 +797,7 @@ fn an_unplaced_module_a_stale_entry_and_a_cycle_are_refused() {
         .iter()
         .map(|m| m.to_string())
         .collect();
-    let offences = layer_offences(INJECTED_LAYERS, &on_disk, &BTreeMap::new(), &[]);
+    let offences = layer_offences(INJECTED_LAYERS, &[], &on_disk, &BTreeMap::new(), &[]);
     assert_eq!(
         offences,
         vec![
@@ -700,5 +814,47 @@ fn an_unplaced_module_a_stale_entry_and_a_cycle_are_refused() {
     assert_eq!(
         cycle,
         vec!["a cycle between top-level modules: low -> other -> low (one cycle of a strongly connected component of 2 modules: low other)".to_string()]
+    );
+}
+
+/// An argued cycle is allowed only as exactly the component it names and
+/// only within one layer; an entry the code no longer needs is refused.
+#[test]
+fn an_argued_cycle_is_held_to_its_component_and_its_layer() {
+    let pair: &[(&str, &str)] = &[
+        ("low.rs", "use crate::other::A;\n"),
+        ("other.rs", "use crate::low::B;\n"),
+    ];
+    let argued: &[(&[&str], &str)] = &[(&["other", "low"], "why")];
+    assert_eq!(injected_with(argued, pair), Vec::<String>::new());
+    assert_eq!(
+        injected_with(argued, &[]),
+        vec!["RDEX_CYCLES_ARGUED lists other low, which is not a cycle of rdex's modules (or not exactly one): remove or correct the entry".to_string()]
+    );
+    let wider: &[(&str, &str)] = &[
+        ("low.rs", "use crate::other::A;\n"),
+        ("other.rs", "use crate::low::B;\nuse crate::mid::C;\n"),
+        ("mid.rs", "use crate::low::D;\n"),
+    ];
+    let offences = injected_with(argued, wider);
+    assert!(
+        offences.iter().any(
+            |o| o.starts_with("rdex/src/other.rs:2: other (layer 0 foundation) references mid")
+        ) && offences
+            .iter()
+            .any(|o| o.starts_with("a cycle between top-level modules: ")
+                && o.ends_with("modules: low mid other)"))
+            && offences
+                .iter()
+                .any(|o| o.starts_with("RDEX_CYCLES_ARGUED lists other low")),
+        "{offences:#?}"
+    );
+    let across: &[(&[&str], &str)] = &[(&["low", "mid", "other"], "why")];
+    let offences = injected_with(across, wider);
+    assert!(
+        offences.iter().any(|o| o.starts_with(
+            "RDEX_CYCLES_ARGUED allows the cycle low mid other, whose modules are not in one layer"
+        )),
+        "{offences:#?}"
     );
 }
