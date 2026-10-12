@@ -172,6 +172,7 @@ mod cxx {
     const FLOOR_TABLES: usize = 2_200;
     const FLOOR_RTTI_HOLES: usize = 10;
     const FLOOR_TABLE_HOLES: usize = 15;
+    const FLOOR_JUMP_HOLES: usize = 2;
 
     #[derive(Default, Debug)]
     struct Tally {
@@ -180,6 +181,7 @@ mod cxx {
         tables: usize,
         rtti_holes: usize,
         table_holes: usize,
+        jump_holes: usize,
     }
 
     type Diag = (&'static str, Severity, String, String);
@@ -408,6 +410,7 @@ mod cxx {
             ("pointer tables", tally.tables, FLOOR_TABLES),
             ("type recovery holes", tally.rtti_holes, FLOOR_RTTI_HOLES),
             ("pointer table holes", tally.table_holes, FLOOR_TABLE_HOLES),
+            ("jump table holes", tally.jump_holes, FLOOR_JUMP_HOLES),
         ] {
             assert!(
                 compared >= floor,
@@ -568,6 +571,69 @@ mod cxx {
                 if memory_answer != read_back_answer {
                     failures.push(format!(
                         "{name}: pointer tables, the hole at RVA {hole:#x}: memory against read back:\n  {}",
+                        describe_tables(&memory_answer, &read_back_answer)
+                    ));
+                }
+            }
+        }
+
+        // (b) A page removed under the entries of the longest jump table
+        // whose dispatch lies on another page, so the dispatch is still
+        // decoded and the table is what is missing: neither door may check
+        // or hold the table from zeros — no table at that address, and no
+        // refusal of it (`PE0060`) — and each names the page.
+        let jump = tables
+            .iter()
+            .filter(|t| match &t.shape {
+                TableShape::JumpTable { sites, .. } => sites
+                    .iter()
+                    .all(|site| site.index.dispatch_site & !(PAGE - 1) != t.va & !(PAGE - 1)),
+                _ => false,
+            })
+            .max_by_key(|t| t.slots.len());
+        if let Some(table) = jump {
+            let hole = (table.va - base) & !(PAGE - 1);
+            if hole != 0 {
+                tally.jump_holes += 1;
+                let (memory_answer, read_back_answer) =
+                    with_hole(&mut memory, base, hole, |memory| {
+                        (
+                            tables_shape(pointer_tables_from_memory_with_diagnostics(
+                                memory,
+                                base,
+                                None,
+                                &[],
+                            )),
+                            read_back_doors(memory, base).tables,
+                        )
+                    });
+                let at = format!("table at {:#x}", table.va);
+                for (door, answer) in [("memory", &memory_answer), ("read back", &read_back_answer)]
+                {
+                    let Ok((found, diagnostics)) = answer else {
+                        continue;
+                    };
+                    if !names_the_hole(diagnostics, hole) {
+                        failures.push(format!(
+                            "{name}: pointer tables, {door} door, the page at RVA {hole:#x} under the jump table at {:#x} removed: no Degraded diagnostic names it",
+                            table.va
+                        ));
+                    }
+                    let held = found.iter().any(|t| t.va == table.va);
+                    let refused = diagnostics
+                        .iter()
+                        .any(|(code, _, _, message)| *code == "PE0060" && message.contains(&at));
+                    if held || refused {
+                        failures.push(format!(
+                            "{name}: pointer tables, {door} door, the page at RVA {hole:#x} under the jump table at {:#x} removed: the table was {} from the zeros the page never gave",
+                            table.va,
+                            if held { "held" } else { "refused" }
+                        ));
+                    }
+                }
+                if memory_answer != read_back_answer {
+                    failures.push(format!(
+                        "{name}: pointer tables, the jump-table hole at RVA {hole:#x}: memory against read back:\n  {}",
                         describe_tables(&memory_answer, &read_back_answer)
                     ));
                 }
