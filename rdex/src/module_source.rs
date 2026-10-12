@@ -134,6 +134,15 @@ pub(crate) trait ModuleSource: RvaBytes {
     /// Data directory `index` by the slot rule (module documentation).
     fn directory(&self, index: usize) -> Result<Option<(u32, u32)>>;
 
+    /// The RVA of data directory `index` when the slot is present (below
+    /// `NumberOfRvaAndSizes`, capped at sixteen) and its RVA is non-zero,
+    /// **whatever its size** — the loader's rule for the import and
+    /// delay-import directories, whose descriptor chains it walks by RVA to
+    /// their null terminator without reading the size (task ARCH-AUDIT-3b).
+    /// A reader that bounds what it reads by the size uses
+    /// [`directory`](Self::directory).
+    fn directory_rva(&self, index: usize) -> Result<Option<u32>>;
+
     /// The section table, in header order. Read on demand from a memory.
     #[cfg_attr(
         not(test),
@@ -303,6 +312,13 @@ impl ModuleSource for PeImage {
             return Ok(None);
         }
         Ok(self.data_directory(index))
+    }
+
+    fn directory_rva(&self, index: usize) -> Result<Option<u32>> {
+        if index >= DIRECTORY_SLOTS {
+            return Ok(None);
+        }
+        Ok(self.data_directory_rva(index))
     }
 
     fn sections(&self) -> Result<Cow<'_, [ModuleSection]>> {
@@ -495,6 +511,14 @@ impl ModuleSource for MappedModule<'_> {
         )
     }
 
+    fn directory_rva(&self, index: usize) -> Result<Option<u32>> {
+        Ok(
+            directory_slot(self.bytes.memory, self.bytes.base(), &self.headers, index)?
+                .map(|(rva, _)| rva)
+                .filter(|&rva| rva != 0),
+        )
+    }
+
     fn sections(&self) -> Result<Cow<'_, [ModuleSection]>> {
         let base = self.bytes.base();
         let memory = self.bytes.memory;
@@ -663,6 +687,11 @@ mod tests {
                 module.directory(index).unwrap(),
                 image.directory(index).unwrap(),
                 "slot {index}"
+            );
+            assert_eq!(
+                module.directory_rva(index).unwrap(),
+                image.directory_rva(index).unwrap(),
+                "slot {index}'s RVA"
             );
         }
         assert_eq!(

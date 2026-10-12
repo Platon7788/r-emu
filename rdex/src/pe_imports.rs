@@ -113,7 +113,7 @@ use remu64::memory::MemoryTrait;
 
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH};
-use crate::pe_exports::{MappedModule, RvaSource, TaintedRead};
+use crate::pe_exports::{MappedRva as MappedModule, RvaSource, TaintedRead};
 use crate::pe_image::{ImageSource, MappedHeaders, PeImage, directory_slot, mapped_headers};
 
 /// How wide one entry of an import lookup table, and therefore one IAT slot,

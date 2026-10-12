@@ -1,15 +1,16 @@
-//! First-class walk of the PE export directory — **one core, two backings**,
+//! First-class walk of the PE export directory — **one body, two doors**,
 //! by the Windows loader's rule (hardening wave 5, task 8).
 //!
-//! [`read_pe_exports`] reads [`PeImage`]'s mapped bytes (RVA == offset into
-//! [`PeImage::image`]); [`read_pe_exports_from_memory`] reads a module
-//! **mapped in guest memory** — a dump's module, or one an engine holds —
-//! through the crate's one PE header walk over guest memory
-//! ([`crate::pe_image::mapped_headers`]). Both are [`walk_exports`] over an
-//! [`RvaSource`], so they return the same [`PeExport`]s in the same order,
-//! entry for entry, and can only diverge where the *backing* does — a
-//! page-boundary read, `SizeOfImage` against the mapping's length — which
-//! `tests/loader_parity_oracle.rs` compares over the whole corpus. Forwarded
+//! [`read_pe_exports`] reads a [`PeImage`]; [`read_pe_exports_from_memory`]
+//! reads a module **mapped in guest memory** — a dump's module, or one an
+//! engine holds — through the crate's one PE header walk over guest memory
+//! ([`crate::pe_image::mapped_headers`]). Both are [`walk_exports`] over a
+//! [`ModuleSource`] (task ARCH-AUDIT-3b: until then each backing had its own
+//! private byte abstraction, and the file's zero-filled a page an image read
+//! back out of memory did not hold), so they return the same [`PeExport`]s
+//! in the same order, entry for entry, and refuse a byte neither holds the
+//! same way — which `tests/module_source_parity_oracle.rs` and
+//! `tests/loader_parity_oracle.rs` compare over the samples. Forwarded
 //! exports stay as forwards; they are not followed into another DLL here.
 //!
 //! # The rule is the loader's, not `object`'s
@@ -61,10 +62,12 @@ use core::fmt;
 
 use anyhow::Result;
 use object::pe;
-use remu64::memory::{MemoryTrait, Stretch};
+use remu64::memory::MemoryTrait;
 
+use crate::byte_source::{Chunk, Chunks};
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::pe_image::{PeImage, directory_slot, mapped_headers};
+use crate::module_source::{Hole, HoleKind, MappedModule, ModuleSource, RvaBytes, read_rva};
+use crate::pe_image::PeImage;
 use crate::pe_load_note::{ExportTable, LoadNote};
 
 /// `sizeof(IMAGE_EXPORT_DIRECTORY)`.
@@ -464,50 +467,30 @@ impl PeExport {
     }
 }
 
-/// An image the export core — and, since task R2, the import core in
-/// [`crate::pe_imports`] — can read by RVA: the file image, or a module in
-/// guest memory. Crate-private — the two backings are the two readers.
-pub(crate) trait RvaSource {
-    /// `SizeOfImage`: the bound every RVA is checked against.
-    fn size_of_image(&self) -> u32;
-    /// Fill `into` from `rva`; the caller has already checked the range
-    /// lies inside `size_of_image`, so an error here is a backing that does
-    /// not hold the bytes (a page a dump did not capture).
-    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()>;
-    /// How to name this image in an error.
-    fn who(&self) -> String;
-    /// `(rva, length)` ranges that are zero because the file ended inside
-    /// them ([`PeImage::truncated_ranges`]); a read overlapping one is
-    /// reported as [`TaintedRead`]. Empty for a backing with no such range.
-    fn truncated_ranges(&self) -> &[(u32, u32)] {
-        &[]
-    }
-    /// What the source knows about the bytes from `rva` on without reading
-    /// them ([`Stretch`], its ends as RVAs): a `PeImage` knows its zero
-    /// fill, a memory what [`MemoryTrait::stretch_at`] answers. Unknown by
-    /// default.
-    fn stretch_at(&self, rva: u32) -> Stretch {
-        let _ = rva;
-        Stretch::Unknown
-    }
-}
-
 /// The positions of a table of `count` entries of `width` bytes at `start`
-/// whose entry lies wholly in zero fill, as `[first, end)` runs in order —
-/// when `source` can say, stretch by stretch. Empty when it cannot say for
-/// some stretch (`Unknown`, `Absent`): the table is then read whole, as
-/// before task R25.4. The work is one `stretch_at` per stretch.
-fn zero_positions(source: &dyn RvaSource, start: u32, width: u32, count: u32) -> Vec<(u32, u32)> {
-    let end = u64::from(start) + u64::from(width) * u64::from(count);
+/// whose entry lies wholly in zero fill — `Zero`, `Unmapped` or `Truncated`
+/// space, which [`read_rva`] reads as zeros — as `[first, end)` runs in
+/// order. Empty when a byte of the table is one the source does not hold
+/// (`Absent`, or a state a later source measures): the table is then read
+/// whole, and the read refuses the hole (task ARCH-AUDIT-3b — until then the
+/// file side asked `SparseImage::stretch_at`, which answers an absent page of
+/// an image read back out of memory as zero fill, so a name table over such
+/// a page was collapsed as zeros rather than refused). The work is one
+/// [`ByteSource::chunk_at`] per piece of the table.
+fn zero_positions<S: RvaBytes + ?Sized>(
+    source: &S,
+    start: u32,
+    width: u32,
+    count: u32,
+) -> Vec<(u32, u32)> {
+    let len = u64::from(width) * u64::from(count);
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut at = u64::from(start);
-    while at < end {
-        let Ok(rva) = u32::try_from(at) else {
-            return Vec::new();
-        };
-        let next = match source.stretch_at(rva) {
-            Stretch::Zero { end: next } => {
-                let next = next.min(end).max(at + 1);
+    for chunk in Chunks::new(source, at, len) {
+        let next = at + chunk.len();
+        match chunk {
+            Chunk::Held(_) => {}
+            Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => {
                 // Entries wholly inside `[at, next)`.
                 let first = (at - u64::from(start)).div_ceil(u64::from(width));
                 let last = (next - u64::from(start)) / u64::from(width);
@@ -518,11 +501,9 @@ fn zero_positions(source: &dyn RvaSource, start: u32, width: u32, count: u32) ->
                         _ => runs.push((first, last)),
                     }
                 }
-                next
             }
-            Stretch::Held { end: next } => next.min(end).max(at + 1),
             _ => return Vec::new(),
-        };
+        }
         at = next;
     }
     runs
@@ -547,6 +528,23 @@ fn intersect_runs(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
     out
 }
 
+/// A read the walk made that [`read_rva`] answered in part with zeros the
+/// source does not hold as bytes — `Unmapped` or `Truncated` space of a
+/// [`PeImage`] — naming the table or string and where (task ARCH-AUDIT-3b;
+/// the export and import walks both record them). A memory never answers
+/// either state, so a walk over a memory records none. The file doors turn
+/// the ones over a zeroed tail into `PE0016` entries
+/// ([`tainted_by_truncation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZeroFilledRead {
+    /// `the export address table`, `export name 3`, …
+    pub what: String,
+    /// The read's RVA.
+    pub rva: u32,
+    /// Its length.
+    pub size: u32,
+}
+
 /// A read the walk made from a zeroed tail (fix round 1, L6): which table
 /// or string, and where — what `PE0016` is built from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,75 +559,46 @@ pub(crate) struct TaintedRead {
     pub range: (u32, u32),
 }
 
+/// The zero-filled reads of a walk over `image` that overlap a range the
+/// file ended inside ([`PeImage::truncated_ranges`]), one per read and
+/// range, in read order — the `PE0016` list. A zero-filled read of space no
+/// section claims overlaps none and is not here: that is what the walk read
+/// before task ARCH-AUDIT-3b too, and `PE0016` names a zeroed tail.
+pub(crate) fn tainted_by_truncation(image: &PeImage, reads: &[ZeroFilledRead]) -> Vec<TaintedRead> {
+    let mut tainted = Vec::new();
+    for read in reads {
+        let read_end = u64::from(read.rva) + u64::from(read.size);
+        for &(tail_rva, tail_len) in image.truncated_ranges() {
+            let tail_end = u64::from(tail_rva) + u64::from(tail_len);
+            if u64::from(read.rva) < tail_end && u64::from(tail_rva) < read_end {
+                tainted.push(TaintedRead {
+                    what: read.what.clone(),
+                    rva: read.rva,
+                    size: read.size,
+                    range: (tail_rva, tail_len),
+                });
+            }
+        }
+    }
+    tainted
+}
+
 /// What [`walk_exports`] produces: the exports, the leniencies, and the
-/// reads that came from a zeroed tail.
-pub(crate) type Walked = (Vec<PeExport>, Vec<LoadNote>, Vec<TaintedRead>);
+/// reads answered in part with zero fill.
+pub(crate) type Walked = (Vec<PeExport>, Vec<LoadNote>, Vec<ZeroFilledRead>);
 
-impl RvaSource for PeImage {
-    fn size_of_image(&self) -> u32 {
-        u32::try_from(self.image().len()).unwrap_or(u32::MAX)
-    }
-    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
-        if !self.image().copy_into(rva as usize, into) {
-            anyhow::bail!(
-                "RVA {rva:#x} with {} bytes runs past the mapped image ({:#x} bytes)",
-                into.len(),
-                self.image().len()
-            );
-        }
-        Ok(())
-    }
-    fn who(&self) -> String {
-        "this image".to_string()
-    }
-    fn truncated_ranges(&self) -> &[(u32, u32)] {
-        PeImage::truncated_ranges(self)
-    }
-    fn stretch_at(&self, rva: u32) -> Stretch {
-        match self.image().stretch_at(rva as usize) {
-            Some((true, end)) => Stretch::Held { end: end as u64 },
-            Some((false, end)) => Stretch::Zero { end: end as u64 },
-            None => Stretch::Unknown,
-        }
-    }
-}
-
-/// The module mapped at `base` in guest memory, as an [`RvaSource`] — the
-/// export core's backing and, since task R2, the import core's
-/// ([`crate::pe_imports`]).
-pub(crate) struct MappedModule<'a> {
-    pub(crate) memory: &'a dyn MemoryTrait,
-    pub(crate) base: u64,
-    pub(crate) size_of_image: u32,
-}
-
-impl RvaSource for MappedModule<'_> {
-    fn size_of_image(&self) -> u32 {
-        self.size_of_image
-    }
-    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
-        let address = self.base.checked_add(u64::from(rva)).ok_or_else(|| {
-            anyhow::anyhow!("RVA {rva:#x} does not fit above the base {:#x}", self.base)
-        })?;
-        self.memory
-            .read(address, into)
-            .map_err(|error| anyhow::anyhow!("{error}"))
-    }
-    fn who(&self) -> String {
-        format!("the module mapped at {:#x}", self.base)
-    }
-    fn stretch_at(&self, rva: u32) -> Stretch {
-        let Some(address) = self.base.checked_add(u64::from(rva)) else {
-            return Stretch::Unknown;
-        };
-        let rva_of = |end: u64| end.saturating_sub(self.base);
-        match self.memory.stretch_at(address) {
-            Stretch::Held { end } => Stretch::Held { end: rva_of(end) },
-            Stretch::Zero { end } => Stretch::Zero { end: rva_of(end) },
-            Stretch::Absent { end } => Stretch::Absent { end: rva_of(end) },
-            _ => Stretch::Unknown,
-        }
-    }
+/// The export directory of `source` by the slot rule
+/// ([`ModuleSource::directory`]): none is no exports.
+fn exports_of<S: ModuleSource + ?Sized>(source: &S) -> std::result::Result<Walked, PeExportsError> {
+    let Some(directory) = source
+        .directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT)
+        .map_err(|error| PeExportsError::Headers {
+            reason: format!("{error:#}"),
+        })?
+    else {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    };
+    walk_exports(source, directory)
 }
 
 /// Walk the export directory of `image`.
@@ -655,15 +624,13 @@ pub fn read_pe_exports_with_notes(image: &PeImage) -> Result<(Vec<PeExport>, Vec
 }
 
 /// [`read_pe_exports_with_notes`] with its refusal typed.
+/// [`read_pe_exports_with_notes`] with its refusal typed.
 pub fn read_pe_exports_with_notes_typed(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError> {
     #[cfg(test)]
     crate::parsed_image::reads::exports();
-    let Some(directory) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    walk_exports(image, directory).map(|(exports, notes, _)| (exports, notes))
+    exports_of(image).map(|(exports, notes, _)| (exports, notes))
 }
 
 /// [`read_pe_exports_typed`] with everything the walk found as a
@@ -678,15 +645,12 @@ pub fn read_pe_exports_with_notes_typed(
 pub fn read_pe_exports_with_diagnostics(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeExport>, Diagnostics), PeExportsError> {
-    let Some(directory) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXPORT) else {
-        return Ok((Vec::new(), Diagnostics::new()));
-    };
-    let (exports, notes, tainted) = walk_exports(image, directory)?;
+    let (exports, notes, zero_filled) = exports_of(image)?;
     let mut diagnostics = Diagnostics::new();
     for note in notes {
         diagnostics.push(Refusal::from(note));
     }
-    for read in tainted {
+    for read in tainted_by_truncation(image, &zero_filled) {
         let (tail_rva, tail_len) = read.range;
         let section = image
             .sections()
@@ -712,7 +676,8 @@ pub fn read_pe_exports_with_diagnostics(
 /// The export directory of the module **mapped in guest memory** at `base`,
 /// as [`read_pe_exports`] would read it from the file: the same core.
 ///
-/// Refuses by name what [`mapped_headers`] refuses (headers that are not a
+/// Refuses by name what [`mapped_headers`](crate::pe_image::mapped_headers)
+/// refuses (headers that are not a
 /// PE's, or that the memory does not hold) and what the core refuses; a
 /// table or string on a page the memory does not hold is an error naming
 /// the read. Where `object` read a name of any length, this reader refuses
@@ -742,32 +707,18 @@ pub fn read_pe_exports_from_memory_with_notes(
 }
 
 /// [`read_pe_exports_from_memory_with_notes`] with its refusal typed.
+///
+/// A memory answers no byte as zero fill it does not hold (`Unmapped`,
+/// `Truncated`), so the walk records no zero-filled read here and the door
+/// drops nothing by having no `PE0016` channel.
 pub fn read_pe_exports_from_memory_with_notes_typed(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> std::result::Result<(Vec<PeExport>, Vec<LoadNote>), PeExportsError> {
-    let headers = mapped_headers(memory, base).map_err(|error| PeExportsError::Headers {
+    let module = MappedModule::new(memory, base).map_err(|error| PeExportsError::Headers {
         reason: format!("{error:#}"),
     })?;
-    let Some((directory_rva, directory_size)) =
-        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXPORT).map_err(
-            |error| PeExportsError::Headers {
-                reason: format!("{error:#}"),
-            },
-        )?
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    if directory_rva == 0 || directory_size == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let source = MappedModule {
-        memory,
-        base,
-        size_of_image: headers.size_of_image,
-    };
-    walk_exports(&source, (directory_rva, directory_size))
-        .map(|(exports, notes, _)| (exports, notes))
+    exports_of(&module).map(|(exports, notes, _)| (exports, notes))
 }
 
 /// **The core.** The export directory at `directory` of `source`, one
@@ -775,32 +726,30 @@ pub fn read_pe_exports_from_memory_with_notes_typed(
 /// `Address { rva: 0 }`), ordinal `Base + index`, the name from the name
 /// pointer table when one names the slot — the first in table order, and
 /// every later one as an alias (task R25.3).
-pub(crate) fn walk_exports(
-    source: &dyn RvaSource,
+///
+/// One body for both doors (task ARCH-AUDIT-3b): every byte is read through
+/// [`read_rva`], so a byte the source does not hold — a page a dump did not
+/// capture, through the memory or through the image read back out of it —
+/// is the [`PeExportsError::Unreadable`] refusal, never zeros.
+pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
+    source: &S,
     directory: (u32, u32),
 ) -> std::result::Result<Walked, PeExportsError> {
     type Walk<T> = std::result::Result<T, PeExportsError>;
     let (directory_rva, directory_size) = directory;
-    let who = source.who();
+    let who = source.who().into_owned();
     let size_of_image = source.size_of_image();
     let mut notes = Vec::new();
-    // Reads that overlapped a zeroed tail (fix round 1, L6), collected
-    // from inside the read closures.
-    let tainted: std::cell::RefCell<Vec<TaintedRead>> = std::cell::RefCell::new(Vec::new());
-    let truncated = source.truncated_ranges();
-    let taint = |what: &str, rva: u32, size: u32| {
-        for &(tail_rva, tail_len) in truncated {
-            let read_end = u64::from(rva) + u64::from(size);
-            let tail_end = u64::from(tail_rva) + u64::from(tail_len);
-            if u64::from(rva) < tail_end && u64::from(tail_rva) < read_end {
-                tainted.borrow_mut().push(TaintedRead {
-                    what: what.to_string(),
-                    rva,
-                    size,
-                    range: (tail_rva, tail_len),
-                });
-            }
-        }
+    // Reads answered in part with zero fill (`Unmapped`, `Truncated`),
+    // collected from inside the read closures; the file doors keep the ones
+    // over a zeroed tail (fix round 1, L6).
+    let zero_filled: std::cell::RefCell<Vec<ZeroFilledRead>> = std::cell::RefCell::new(Vec::new());
+    let note_zero_filled = |what: &str, rva: u32, size: u32| {
+        zero_filled.borrow_mut().push(ZeroFilledRead {
+            what: what.to_string(),
+            rva,
+            size,
+        });
     };
 
     // Bounds and a read, both in RVAs: every range is checked against
@@ -825,32 +774,41 @@ pub(crate) fn walk_exports(
         }
         Ok(())
     };
-    let unreadable = |what: &str, rva: u32, error: anyhow::Error| PeExportsError::Unreadable {
+    let unreadable = |what: &str, rva: u32, reason: String| PeExportsError::Unreadable {
         image: who.clone(),
         what: what.to_string(),
         rva,
-        reason: format!("{error:#}"),
+        reason,
     };
-    let read_u32s = |what: &str, rva: u32, count: u32| -> Walk<Vec<u32>> {
+    // `count` entries of `N` bytes at `rva`, every byte through `read_rva`.
+    let read_table = |what: &str, rva: u32, count: u32, width: u32| -> Walk<Vec<u8>> {
         let size = count
-            .checked_mul(4)
+            .checked_mul(width)
             .ok_or_else(|| PeExportsError::CountOverflowsSize {
                 image: who.clone(),
                 table: what.to_string(),
                 count,
-                entry_size: 4,
+                entry_size: width,
             })?;
         inside(what, rva, size)?;
-        taint(what, rva, size);
         // A page at a time: `count` is the directory's claim inside a
         // declared `SizeOfImage`, and reserving the table whole held 4 MB
         // for a module whose memory held its headers only (task FUZZ fix
         // round 1). `inside` has bounded `rva + size`, so no offset wraps.
+        let mut filled = false;
         let bytes = crate::read_in_pieces::read_in_pieces(size as usize, |at, into| {
-            source.read(rva + at as u32, into)
+            let read = read_rva(source, rva + at as u32, into)?;
+            filled |= read.zero_filled;
+            Ok::<(), Hole>(())
         })
-        .map_err(|error| unreadable(what, rva, error))?;
-        Ok(bytes
+        .map_err(|hole| unreadable(what, rva, hole.reason))?;
+        if filled {
+            note_zero_filled(what, rva, size);
+        }
+        Ok(bytes)
+    };
+    let read_u32s = |what: &str, rva: u32, count: u32| -> Walk<Vec<u32>> {
+        Ok(read_table(what, rva, count, 4)?
             .as_chunks::<4>()
             .0
             .iter()
@@ -858,63 +816,23 @@ pub(crate) fn walk_exports(
             .collect())
     };
     let read_u16s = |what: &str, rva: u32, count: u32| -> Walk<Vec<u16>> {
-        let size = count
-            .checked_mul(2)
-            .ok_or_else(|| PeExportsError::CountOverflowsSize {
-                image: who.clone(),
-                table: what.to_string(),
-                count,
-                entry_size: 2,
-            })?;
-        inside(what, rva, size)?;
-        taint(what, rva, size);
-        // A page at a time: `count` is the directory's claim inside a
-        // declared `SizeOfImage`, and reserving the table whole held 4 MB
-        // for a module whose memory held its headers only (task FUZZ fix
-        // round 1). `inside` has bounded `rva + size`, so no offset wraps.
-        let bytes = crate::read_in_pieces::read_in_pieces(size as usize, |at, into| {
-            source.read(rva + at as u32, into)
-        })
-        .map_err(|error| unreadable(what, rva, error))?;
-        Ok(bytes
+        Ok(read_table(what, rva, count, 2)?
             .as_chunks::<2>()
             .0
             .iter()
             .map(|chunk| u16::from_le_bytes(*chunk))
             .collect())
     };
-    // A NUL-terminated string at `rva`, byte by byte so that a string that
-    // ends on the last byte of a captured page is read and one that runs
-    // into a page the memory does not hold is an error naming it. `None`
+    // A NUL-terminated string at `rva`, stopping at its NUL so that a string
+    // that ends on the last byte of a captured page is read and one that runs
+    // into a page the source does not hold is an error naming it. `None`
     // when the string reaches `SizeOfImage` without a NUL: the caller
     // decides whether that is a dropped name (`PE1013`) or a refusal.
     let read_name = |what: &str, rva: u32| -> Walk<Option<String>> {
-        let mut bytes = Vec::new();
-        loop {
-            let at = u32::try_from(bytes.len())
-                .ok()
-                .and_then(|len| rva.checked_add(len));
-            let Some(at) = at.filter(|&at| at < size_of_image) else {
-                return Ok(None);
-            };
-            let mut byte = [0u8; 1];
-            source
-                .read(at, &mut byte)
-                .map_err(|error| unreadable(what, rva, error))?;
-            if byte[0] == 0 {
-                // The string's bytes, terminator included: a name that
-                // *starts* in the zeroed tail is an empty string read from
-                // zeros, which is the case that most needs naming.
-                taint(
-                    what,
-                    rva,
-                    u32::try_from(bytes.len())
-                        .unwrap_or(u32::MAX)
-                        .saturating_add(1),
-                );
-                break;
-            }
-            if bytes.len() == MAX_EXPORT_NAME_LENGTH {
+        let (bytes, filled) = match name_bytes(source, rva, size_of_image) {
+            NameBytes::Terminated { bytes, zero_filled } => (bytes, zero_filled),
+            NameBytes::Unterminated => return Ok(None),
+            NameBytes::TooLong => {
                 return Err(PeExportsError::NameTooLong {
                     image: who.clone(),
                     what: what.to_string(),
@@ -922,7 +840,19 @@ pub(crate) fn walk_exports(
                     cap: MAX_EXPORT_NAME_LENGTH,
                 });
             }
-            bytes.push(byte[0]);
+            NameBytes::Hole(hole) => return Err(unreadable(what, rva, hole.reason)),
+        };
+        if filled {
+            // The string's bytes, terminator included: a name that *starts*
+            // in the zeroed tail is an empty string read from zeros, which
+            // is the case that most needs naming.
+            note_zero_filled(
+                what,
+                rva,
+                u32::try_from(bytes.len())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1),
+            );
         }
         String::from_utf8(bytes)
             .map(Some)
@@ -1275,7 +1205,155 @@ pub(crate) fn walk_exports(
         repeat = None;
     }
     flush(&mut repeat, &mut notes);
-    Ok((out, notes, tainted.into_inner()))
+    Ok((out, notes, zero_filled.into_inner()))
+}
+
+/// What [`name_bytes`] found at a string's RVA.
+enum NameBytes {
+    /// The bytes before the NUL, and whether any byte up to and including
+    /// the NUL was zero fill the source does not hold (`Unmapped`,
+    /// `Truncated`).
+    Terminated { bytes: Vec<u8>, zero_filled: bool },
+    /// `SizeOfImage` came before a NUL.
+    Unterminated,
+    /// More than [`MAX_EXPORT_NAME_LENGTH`] bytes and no NUL.
+    TooLong,
+    /// A byte the source does not hold came before a NUL.
+    Hole(Hole),
+}
+
+/// The NUL-terminated name at `rva`, read as the byte-at-a-time read before
+/// task ARCH-AUDIT-3b answered it — a byte at or past `SizeOfImage` ends it
+/// unterminated, a byte the source does not hold is a hole (its sentence
+/// the source's own for that one byte), a NUL ends it, and a byte past the
+/// longest name is one too many — but one [`ByteSource::chunk_at`] per
+/// piece of the string rather than one read per byte. A string whose
+/// window runs past what the source spans (a module mapped where
+/// `base + SizeOfImage` passes the top of the address space) is read byte
+/// by byte through [`read_rva`], which names that hole.
+fn name_bytes<S: RvaBytes + ?Sized>(source: &S, rva: u32, size_of_image: u32) -> NameBytes {
+    let start = u64::from(rva);
+    let end = (start + MAX_EXPORT_NAME_LENGTH as u64 + 1).min(u64::from(size_of_image));
+    let mut bytes = Vec::new();
+    if start < end && end <= source.byte_len() {
+        let mut at = start;
+        for chunk in Chunks::new(source, start, end - start) {
+            let len = chunk.len();
+            match chunk {
+                Chunk::Held(held) => {
+                    if let Some(nul) = held.iter().position(|&byte| byte == 0) {
+                        bytes.extend_from_slice(&held[..nul]);
+                        return NameBytes::Terminated {
+                            bytes,
+                            zero_filled: false,
+                        };
+                    }
+                    bytes.extend_from_slice(&held);
+                }
+                Chunk::Zero(_) => {
+                    return NameBytes::Terminated {
+                        bytes,
+                        zero_filled: false,
+                    };
+                }
+                Chunk::Unmapped(_) | Chunk::Truncated(_) => {
+                    return NameBytes::Terminated {
+                        bytes,
+                        zero_filled: true,
+                    };
+                }
+                _ => {
+                    return NameBytes::Hole(Hole {
+                        kind: HoleKind::Absent,
+                        reason: source.hole_reason(at as u32, 1, at),
+                    });
+                }
+            }
+            at += len;
+        }
+    } else {
+        for at in start..end {
+            let mut byte = [0u8; 1];
+            match read_rva(source, at as u32, &mut byte) {
+                Err(hole) => return NameBytes::Hole(hole),
+                Ok(read) if byte[0] == 0 => {
+                    return NameBytes::Terminated {
+                        bytes,
+                        zero_filled: read.zero_filled,
+                    };
+                }
+                Ok(_) => bytes.push(byte[0]),
+            }
+        }
+    }
+    if bytes.len() > MAX_EXPORT_NAME_LENGTH {
+        NameBytes::TooLong
+    } else {
+        NameBytes::Unterminated
+    }
+}
+
+/// The import walks' byte abstraction until they are ported onto the module
+/// source in the next commit of task ARCH-AUDIT-3b; the export walk no
+/// longer reads through it.
+pub(crate) trait RvaSource {
+    /// `SizeOfImage`.
+    fn size_of_image(&self) -> u32;
+    /// Fill `into` from `rva`.
+    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()>;
+    /// How to name this image in an error.
+    fn who(&self) -> String;
+    /// `(rva, length)` ranges that are zero because the file ended inside
+    /// them.
+    fn truncated_ranges(&self) -> &[(u32, u32)] {
+        &[]
+    }
+}
+
+impl RvaSource for PeImage {
+    fn size_of_image(&self) -> u32 {
+        u32::try_from(self.image().len()).unwrap_or(u32::MAX)
+    }
+    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
+        if !self.image().copy_into(rva as usize, into) {
+            anyhow::bail!(
+                "RVA {rva:#x} with {} bytes runs past the mapped image ({:#x} bytes)",
+                into.len(),
+                self.image().len()
+            );
+        }
+        Ok(())
+    }
+    fn who(&self) -> String {
+        "this image".to_string()
+    }
+    fn truncated_ranges(&self) -> &[(u32, u32)] {
+        PeImage::truncated_ranges(self)
+    }
+}
+
+/// The module mapped at `base` in guest memory, as an [`RvaSource`].
+pub(crate) struct MappedRva<'a> {
+    pub(crate) memory: &'a dyn MemoryTrait,
+    pub(crate) base: u64,
+    pub(crate) size_of_image: u32,
+}
+
+impl RvaSource for MappedRva<'_> {
+    fn size_of_image(&self) -> u32 {
+        self.size_of_image
+    }
+    fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
+        let address = self.base.checked_add(u64::from(rva)).ok_or_else(|| {
+            anyhow::anyhow!("RVA {rva:#x} does not fit above the base {:#x}", self.base)
+        })?;
+        self.memory
+            .read(address, into)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+    fn who(&self) -> String {
+        format!("the module mapped at {:#x}", self.base)
+    }
 }
 
 /// Every name of every export that names an address in the image, to its VA
@@ -1686,9 +1764,12 @@ fn parse_forwarded_ordinal(digits: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
-    /// An [`RvaSource`] that is zero everywhere but the export directory,
-    /// with a `SizeOfImage` large enough to hold a name table at the
-    /// ceiling — without allocating it.
+    use crate::byte_source::ByteSource;
+
+    /// A [`ModuleSource`] that holds zeros everywhere but the export
+    /// directory — held, not zero fill, so the walk reads every name slot as
+    /// a byte it was handed — with a `SizeOfImage` large enough to hold a
+    /// name table at the ceiling, handed out a page at a time.
     struct ZeroImage {
         directory: [u8; EXPORT_DIRECTORY_SIZE as usize],
     }
@@ -1696,24 +1777,61 @@ mod tests {
     const ZERO_IMAGE_DIRECTORY: u32 = 0x1000;
     const ZERO_IMAGE_SIZE: u32 = 0x80_0000;
 
-    impl RvaSource for ZeroImage {
+    impl ByteSource for ZeroImage {
+        fn byte_len(&self) -> u64 {
+            u64::from(ZERO_IMAGE_SIZE)
+        }
+        fn chunk_at(&self, at: u64, max: u64) -> Chunk<'_> {
+            let directory = u64::from(ZERO_IMAGE_DIRECTORY)
+                ..u64::from(ZERO_IMAGE_DIRECTORY + EXPORT_DIRECTORY_SIZE);
+            if directory.contains(&at) {
+                let from = (at - directory.start) as usize;
+                let n = (directory.end - at).min(max) as usize;
+                return Chunk::Held(std::borrow::Cow::Borrowed(&self.directory[from..from + n]));
+            }
+            let stop = if at < directory.start {
+                directory.start
+            } else {
+                self.byte_len()
+            };
+            let n = (stop - at).min(max).clamp(1, 0x1000);
+            Chunk::Held(std::borrow::Cow::Owned(vec![0; n as usize]))
+        }
+    }
+
+    impl RvaBytes for ZeroImage {
+        fn base(&self) -> u64 {
+            0x1000_0000
+        }
+        fn who(&self) -> std::borrow::Cow<'_, str> {
+            "the zero image".into()
+        }
+        fn hole_reason(&self, _rva: u32, _len: usize, _absent: u64) -> String {
+            unreachable!("the zero image holds every byte")
+        }
+        fn address_of(&self, _rva: u32) -> Option<u64> {
+            None
+        }
+    }
+
+    impl ModuleSource for ZeroImage {
         fn size_of_image(&self) -> u32 {
             ZERO_IMAGE_SIZE
         }
-        fn read(&self, rva: u32, into: &mut [u8]) -> Result<()> {
-            let end = rva
-                .checked_add(u32::try_from(into.len()).expect("test reads are small"))
-                .filter(|&end| end <= ZERO_IMAGE_SIZE)
-                .ok_or_else(|| anyhow::anyhow!("read past the zero image"))?;
-            into.fill(0);
-            let directory = ZERO_IMAGE_DIRECTORY..ZERO_IMAGE_DIRECTORY + EXPORT_DIRECTORY_SIZE;
-            for at in rva.max(directory.start)..end.min(directory.end) {
-                into[(at - rva) as usize] = self.directory[(at - directory.start) as usize];
-            }
-            Ok(())
+        fn is_pe32_plus(&self) -> bool {
+            true
         }
-        fn who(&self) -> String {
-            "the zero image".to_string()
+        fn machine(&self) -> Result<u16> {
+            Ok(0x8664)
+        }
+        fn directory(&self, _index: usize) -> Result<Option<(u32, u32)>> {
+            Ok(None)
+        }
+        fn directory_rva(&self, _index: usize) -> Result<Option<u32>> {
+            Ok(None)
+        }
+        fn sections(&self) -> Result<std::borrow::Cow<'_, [crate::module_source::ModuleSection]>> {
+            Ok(std::borrow::Cow::Owned(Vec::new()))
         }
     }
 
