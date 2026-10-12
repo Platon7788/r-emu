@@ -3,27 +3,46 @@
 //! every ABI shares, the diagnostics sink with its per-code cap, and the
 //! orchestration: discover every ABI's headers first, then walk slots with
 //! the union of headers as the stop set, then sort by VA.
+//!
+//! # One body for the module (task ARCH-AUDIT-3d)
+//!
+//! [`Module::from_source`] builds the module from any
+//! [`ModuleSource`](crate::module_source::ModuleSource): the section table,
+//! the bytes and the header facts through the source, every byte by the
+//! module source's one rule for holes, and the three directories a door
+//! reads through its own context ([`DoorReads`]: the file door's
+//! [`ParsedImage`], the memory door's readers over the memory). Until this
+//! task the memory door had a body of its own: it read the section table and
+//! the pages itself, and loaded the module's pages a second time as a
+//! [`PeImage`] for the Guard CF table, the base relocations and the imports
+//! — a third import path whose failure lost the first two facts in silence.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, Range};
 use std::sync::Arc;
 
-use remu64::memory::{MemoryTrait, Stretch};
+use remu64::memory::MemoryTrait;
 
 use super::{
     Abi, Class, ClassHierarchy, PeRttiError, RecoverOptions, Slot, SlotKind, SymbolLookup,
     TypeDescriptor, TypeInfo, VTable, VTableEnd, VTableId, Vtt,
 };
+use crate::byte_source::{Chunk, Chunks};
 use crate::cancel::{self, Checkpoint};
 use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::limits::{
     MAX_HIERARCHY_PATH_DEPTH, MAX_RTTI_CLASSES, MAX_RTTI_DIAGNOSTICS_PER_CODE,
     MAX_RTTI_NAME_LENGTH, MAX_RTTI_SLOTS_PER_IMAGE, MAX_RTTI_VTABLES, MAX_VTABLE_SLOTS,
 };
+use crate::module_source::{
+    MappedModule, ModuleSection, ModuleSource, RvaBytes, first_absent, read_rva,
+};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{PeRuntimeFunction, lookup_runtime_function};
-use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage, mapped_headers};
+use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage};
+use crate::pe_imports::{ImportNote, PeImport};
+use crate::pe_relocations::{DirectoryBytes, RelocationBlock};
 
 /// `IMAGE_SCN_CNT_UNINITIALIZED_DATA`.
 const SCN_UNINITIALIZED: u32 = 0x0000_0080;
@@ -35,10 +54,46 @@ const SCN_EXECUTE: u32 = 0x2000_0000;
 const SCN_READ: u32 = 0x4000_0000;
 /// `IMAGE_SCN_MEM_WRITE`.
 const SCN_WRITE: u32 = 0x8000_0000;
-/// The page a dump's module is read at.
-const PAGE: u32 = 0x1000;
+/// `IMAGE_DIRECTORY_ENTRY_BASERELOC`.
+const DIRECTORY_BASERELOC: usize = 5;
+/// `IMAGE_DIRECTORY_ENTRY_EXPORT`.
+const DIRECTORY_EXPORT: usize = 0;
+/// `IMAGE_DIRECTORY_ENTRY_IMPORT`.
+const DIRECTORY_IMPORT: usize = 1;
+/// `sizeof(IMAGE_EXPORT_DIRECTORY)`.
+const EXPORT_DIRECTORY_SIZE: u32 = 40;
+/// `sizeof(IMAGE_IMPORT_DESCRIPTOR)`.
+const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
 
-/// A page range of a section the memory does not hold, joined to the range
+/// The sentence for data directory `index` of `source` when a byte the
+/// source does not hold lies in its first `head` bytes (all of it when
+/// `head` is `None`); `None` when they are held, or the slot is empty.
+///
+/// The one body asks this before it reads a directory through a door (task
+/// ARCH-AUDIT-3d): a door whose reader reads an image's zero fill as bytes
+/// (the import and export readers' file doors over an image read back out
+/// of memory, until task 3b) would answer from zeros, and the memory door
+/// would refuse — one rule, the source's, for both. Only the head the
+/// directory's own walk starts with is asked where the declared size is
+/// not the walk's bound (the import walk runs to its null descriptor; the
+/// export directory's size bounds the forwarders, not the table); the
+/// relocation walk is bound by the size, so all of it is asked.
+fn directory_not_held<S: ModuleSource + ?Sized>(
+    source: &S,
+    index: usize,
+    head: Option<u32>,
+    what: &str,
+) -> Option<String> {
+    let (rva, size) = source.directory(index).ok().flatten()?;
+    let len = head.map_or(size, |head| head.min(size));
+    let absent = first_absent(source, rva, u64::from(len))?;
+    Some(format!(
+        "{what} at RVA {rva:#x} is not all held: RVA {absent:#x} is not: {}",
+        source.hole_reason(absent as u32, 1, absent)
+    ))
+}
+
+/// A range of a section the source does not hold, joined to the range
 /// before it when the two touch (task FUZZ-F1 round 1: one entry per page
 /// was 9.3 MiB for a section header claiming a gigabyte of a dump that held
 /// two pages).
@@ -51,18 +106,27 @@ fn note_missing(missing: &mut Vec<(String, u32, u32)>, section: &str, at: u32, l
     }
 }
 
-/// The bytes the Rich header is looked for in: the image from its start to
-/// `e_lfanew`, at most [`MAX_RICH_HEADER_SCAN`](crate::limits::MAX_RICH_HEADER_SCAN)
-/// — the window `pe_rich` takes of a file — borrowed from the headers (task
-/// FUZZ-F1: the image is not one slice).
-fn rich_window(image: &PeImage) -> Cow<'_, [u8]> {
-    let bytes = image.image();
-    let end = bytes
-        .read_u32(0x3c)
-        .map_or(0, |e_lfanew| e_lfanew as usize)
-        .min(bytes.len())
-        .min(crate::limits::MAX_RICH_HEADER_SCAN);
-    bytes.get(0..end).unwrap_or_default()
+/// Whether the headers carry a Rich block whose key verifies, looked for
+/// where `pe_rich` looks in a file: from the image's start to `e_lfanew`,
+/// at most [`MAX_RICH_HEADER_SCAN`](crate::limits::MAX_RICH_HEADER_SCAN)
+/// bytes (task ARCH-AUDIT-3d, E6: the memory door read a fixed 0x400 bytes
+/// and missed a block past them). A byte of that window the source does not
+/// hold is the refusal's sentence: the answer is then not known.
+fn rich_verified_of<S: ModuleSource + ?Sized>(source: &S) -> Result<bool, String> {
+    let mut e_lfanew = [0u8; 4];
+    read_rva(source, 0x3c, &mut e_lfanew).map_err(|hole| hole.reason)?;
+    let end = u64::from(u32::from_le_bytes(e_lfanew))
+        .min(source.byte_len())
+        .min(crate::limits::MAX_RICH_HEADER_SCAN as u64);
+    let window = match source.slice(0, end) {
+        Ok(window) => Cow::Borrowed(window),
+        Err(_) => {
+            let mut window = vec![0u8; end as usize];
+            read_rva(source, 0, &mut window).map_err(|hole| hole.reason)?;
+            Cow::Owned(window)
+        }
+    };
+    Ok(crate::pe_rich::read_rich_header(&window).is_some_and(|rich| rich.checksum_ok))
 }
 
 // ===========================================================================
@@ -111,14 +175,20 @@ pub(crate) struct SectionBytes<'a> {
     segments: Vec<(usize, Segment<'a>)>,
 }
 
-/// One segment's bytes: borrowed from an image, owned, or a range of pages
-/// read out of guest memory that every section claiming them shares (task
-/// FUZZ-F1 fix round 1, addendum 3: 4,096 section headers over one 16 KiB
-/// region of a dump were 4,096 copies of it, 136 MB at the peak).
+/// One segment's bytes: borrowed from the module source — an image's run,
+/// a region a memory lends (every section claiming it borrows it, so 4,096
+/// section headers over one 16 KiB region of a dump are one copy: task
+/// FUZZ-F1 fix round 1, addendum 3) — owned, or a range of pages read once
+/// and shared.
 pub(crate) enum Segment<'a> {
-    /// Borrowed from an image, or owned.
+    /// Borrowed from the source, or owned.
     Cow(Cow<'a, [u8]>),
-    /// `range` of pages read once.
+    /// `range` of pages read once. Built by tests since task ARCH-AUDIT-3d,
+    /// which reads every section through the module source.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the code scan's tests build a shared segment")
+    )]
     Shared(Arc<Vec<u8>>, Range<usize>),
 }
 
@@ -357,8 +427,16 @@ pub(crate) struct Module<'a> {
     /// loader overwrote (no lookup table): their slots are not in `imports`,
     /// and each sentence says which (R2 fix round 1, I1; `PE0120`).
     pub imports_unnamed: Vec<String>,
-    /// `(section, rva, length)` ranges a dump did not hold, read as zero.
+    /// `(section, rva, length)` ranges the source does not hold — a page a
+    /// dump did not capture, on either door (task ARCH-AUDIT-3d: the file
+    /// door over an image read back out of memory named none). Nothing is
+    /// found in them.
     pub missing: Vec<(String, u32, u32)>,
+    /// The facts of the image the one body could not read, each a sentence
+    /// for a `Degraded` `PE0046` entry: the Guard CF function table, the
+    /// base relocations, the Rich header (task ARCH-AUDIT-3d, E6: they were
+    /// lost in silence before).
+    pub facts_refused: Vec<String>,
     /// `file` or `memory`, for the summary.
     pub source: &'static str,
     /// The image's headers carry a Rich block whose key verifies: the
@@ -386,21 +464,169 @@ pub(crate) struct Module<'a> {
     pub data_pointers: Vec<u64>,
 }
 
-/// Every RVA `image`'s `GuardCFFunctionTable` lists, or `None` when it has
-/// none (or its reader refuses it — an unlisted table is no evidence).
-/// `checkpoint` is asked every [`cancel::PER_ITEM`] inserts: `msedge.dll`
-/// lists 345,850, whose set took 14–20 ms to build between two asks (fix
-/// round 4, measured); `Err` once it says the call is cancelled.
-pub(crate) fn guard_fids(
-    image: &PeImage,
+/// What a door reads through its own context and hands the one body,
+/// [`Module::from_source`] (task ARCH-AUDIT-3d): the exception directory,
+/// the exports, the imports and the base relocation blocks. The file door
+/// takes them from its [`ParsedImage`] — read once per context, or handed in
+/// by the caller (task R1) — and the memory door from the readers' memory
+/// doors. Each refusal comes back as its sentence.
+pub(crate) trait DoorReads {
+    /// `file` or `memory`: the summary's word, and the Itanium scan's rule
+    /// for an import slot that holds zero (resolved in a dump, unbound in a
+    /// file).
+    fn source(&self) -> &'static str;
+    /// The exception directory, as read.
+    fn functions(&self) -> Result<Vec<PeRuntimeFunction>, String>;
+    /// Exports by name → VA (forwarders excluded), or the reader's refusal.
+    fn exports(&self) -> Result<HashMap<String, u64>, String>;
+    /// `f` over the imports and the notes of the one import reader.
+    fn with_imports<R>(
+        &self,
+        f: impl FnOnce(Result<(&[PeImport], &[ImportNote]), String>) -> R,
+    ) -> R;
+    /// The base relocation blocks, walked by `pe_relocations`' one walk.
+    fn relocation_blocks(&self) -> Result<Vec<RelocationBlock>, String>;
+}
+
+/// The file door's reads: the context's.
+pub(crate) struct FileReads<'p, 'a>(pub &'p ParsedImage<'a>);
+
+impl DoorReads for FileReads<'_, '_> {
+    fn source(&self) -> &'static str {
+        "file"
+    }
+
+    fn functions(&self) -> Result<Vec<PeRuntimeFunction>, String> {
+        match self.0.exception_directory() {
+            Ok(functions) => Ok(functions.to_vec()),
+            // The sentence the `anyhow` door gave, word for word.
+            Err(error) => Err(format!("{:#}", anyhow::Error::from(error.clone()))),
+        }
+    }
+
+    fn exports(&self) -> Result<HashMap<String, u64>, String> {
+        self.0
+            .exports()
+            .map(|exports| crate::pe_exports::named_addresses(exports, self.0.image().base()))
+            .map_err(|error| format!("{:#}", anyhow::Error::from(error.clone())))
+    }
+
+    fn with_imports<R>(
+        &self,
+        f: impl FnOnce(Result<(&[PeImport], &[ImportNote]), String>) -> R,
+    ) -> R {
+        f(self
+            .0
+            .imports_with_notes()
+            .map_err(|error| format!("{:#}", anyhow::Error::from(error.clone()))))
+    }
+
+    fn relocation_blocks(&self) -> Result<Vec<RelocationBlock>, String> {
+        crate::pe_relocations::relocation_blocks(self.0.image())
+            .map(|(blocks, _)| blocks)
+            .map_err(|error| format!("{error:#}"))
+    }
+}
+
+/// The memory door's reads: each reader's memory door over the module
+/// mapped at `base`, and the relocation walk over the module source.
+pub(crate) struct MemoryReads<'m> {
+    pub memory: &'m dyn MemoryTrait,
+    pub module: &'m MappedModule<'m>,
+}
+
+impl DoorReads for MemoryReads<'_> {
+    fn source(&self) -> &'static str {
+        "memory"
+    }
+
+    fn functions(&self) -> Result<Vec<PeRuntimeFunction>, String> {
+        crate::pe_exception::read_pe_exception_directory_from_memory(
+            self.memory,
+            self.module.base(),
+        )
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    fn exports(&self) -> Result<HashMap<String, u64>, String> {
+        let base = self.module.base();
+        crate::pe_exports::read_pe_exports_from_memory(self.memory, base)
+            .map(|exports| crate::pe_exports::named_addresses(&exports, base))
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn with_imports<R>(
+        &self,
+        f: impl FnOnce(Result<(&[PeImport], &[ImportNote]), String>) -> R,
+    ) -> R {
+        let listed = crate::pe_imports::read_pe_imports_from_memory_with_notes(
+            self.memory,
+            self.module.base(),
+        )
+        .map_err(|error| format!("{error:#}"));
+        f(listed
+            .as_ref()
+            .map(|(imports, notes)| (&imports[..], &notes[..]))
+            .map_err(Clone::clone))
+    }
+
+    fn relocation_blocks(&self) -> Result<Vec<RelocationBlock>, String> {
+        crate::pe_relocations::relocation_blocks_walk(&SourceRelocations(self.module))
+            .map(|(blocks, _)| blocks)
+            .map_err(|error| error.reason)
+    }
+}
+
+/// The base relocation directory of a module source, for
+/// `pe_relocations`' one walk. The body reads it only once the whole
+/// directory is held ([`Module::from_source`]), so `read_into` never meets
+/// a byte the source does not hold. A module read out of memory is walked
+/// as a lenient image is (`PeImage::from_mapped_memory`'s policy): a walk
+/// past its site limit keeps what it listed.
+struct SourceRelocations<'s, S: ModuleSource + ?Sized>(&'s S);
+
+impl<S: ModuleSource + ?Sized> DirectoryBytes for SourceRelocations<'_, S> {
+    fn directory(&self) -> Option<(u32, u32)> {
+        self.0.directory(DIRECTORY_BASERELOC).ok().flatten()
+    }
+
+    fn image_len(&self) -> usize {
+        usize::try_from(self.0.byte_len()).unwrap_or(usize::MAX)
+    }
+
+    fn read_into(&self, rva: usize, into: &mut [u8]) {
+        if read_rva(self.0, rva as u32, into).is_err() {
+            into.fill(0);
+        }
+    }
+
+    fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
+        let chunk = self.0.chunk_at(rva as u64, u64::MAX);
+        let end = rva.saturating_add(usize::try_from(chunk.len()).unwrap_or(usize::MAX));
+        Some((matches!(chunk, Chunk::Held(_)), end))
+    }
+
+    fn cut_sites(&self) -> bool {
+        true
+    }
+}
+
+/// Every RVA the source's `GuardCFFunctionTable` lists, or `None` when it
+/// has none; `Err` with the reader's sentence when the reader refuses it
+/// (task ARCH-AUDIT-3d: before, a refusal was `None` in silence — and an
+/// image read back without the table's page read zeros, which are not
+/// entries, so the table vanished). `checkpoint` is asked every
+/// [`cancel::PER_ITEM`] inserts: `msedge.dll` lists 345,850, whose set took
+/// 14–20 ms to build between two asks (fix round 4, measured).
+fn guard_fids_of<S: ModuleSource + ?Sized>(
+    source: &S,
     checkpoint: &Checkpoint<'_>,
-) -> Result<Option<HashSet<u32>>, cancel::Cancelled> {
-    use crate::pe_load_config::{GuardTable, read_guard_table};
-    let Some(entries) = read_guard_table(image, GuardTable::CfFunction)
-        .ok()
-        .filter(|entries| !entries.is_empty())
-    else {
-        return Ok(None);
+) -> Result<Result<Option<HashSet<u32>>, String>, cancel::Cancelled> {
+    use crate::pe_load_config::{GuardTable, guard_table_of};
+    let entries = match guard_table_of(source, GuardTable::CfFunction) {
+        Ok(entries) if entries.is_empty() => return Ok(Ok(None)),
+        Ok(entries) => entries,
+        Err(error) => return Ok(Err(format!("{error:#}"))),
     };
     let mut fids = HashSet::with_capacity(entries.len());
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
@@ -410,7 +636,7 @@ pub(crate) fn guard_fids(
         }
         fids.insert(entry.rva);
     }
-    Ok(Some(fids))
+    Ok(Ok(Some(fids)))
 }
 
 /// Where a slot run ends before its words say so: at another ABI's header
@@ -434,22 +660,20 @@ pub(crate) struct RelocationFacts {
     pub data_pointers: Vec<u64>,
 }
 
-/// [`RelocationFacts`] of `image`. Asked every [`cancel::PER_ITEM`] entries.
-pub(crate) fn relocation_facts(
-    image: &PeImage,
+/// [`RelocationFacts`] of `blocks` over `source`, whose code sections are
+/// `sections`' executable ones. A relocated word the source does not hold
+/// names nothing. Asked every [`cancel::PER_ITEM`] entries.
+fn relocation_facts_of<S: ModuleSource + ?Sized>(
+    source: &S,
+    sections: &[ModuleSection],
+    blocks: &[RelocationBlock],
     checkpoint: &Checkpoint<'_>,
 ) -> Result<RelocationFacts, cancel::Cancelled> {
-    use crate::pe_relocations::{
-        IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW, relocation_blocks,
-    };
-    let Ok((blocks, _)) = relocation_blocks(image) else {
-        return Ok(RelocationFacts::default());
-    };
+    use crate::pe_relocations::{IMAGE_REL_BASED_DIR64, IMAGE_REL_BASED_HIGHLOW};
     let mut data_pointers = Vec::new();
     // The code sections as sorted, disjoint ranges, searched by halving: a
     // hostile table of many sections costs a logarithm per entry.
-    let mut code: Vec<(u32, u32)> = image
-        .sections()
+    let mut code: Vec<(u32, u32)> = sections
         .iter()
         .filter(|s| s.characteristics & SCN_EXECUTE != 0)
         .map(|s| (s.rva, s.rva.saturating_add(s.mapped_size)))
@@ -462,9 +686,10 @@ pub(crate) fn relocation_facts(
             _ => merged.push((from, to)),
         }
     }
+    let (base, size_of_image) = (source.base(), u64::from(source.size_of_image()));
     let mut sites = Vec::new();
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
-    for block in &blocks {
+    for block in blocks {
         for &(kind, offset) in &block.entries {
             if stride.tick() {
                 return Err(cancel::Cancelled);
@@ -478,14 +703,13 @@ pub(crate) fn relocation_facts(
                 sites.push(rva);
                 continue;
             }
-            let word = if kind == IMAGE_REL_BASED_DIR64 {
-                image.image().read_u64(rva as usize)
-            } else {
-                image.image().read_u32(rva as usize).map(u64::from)
-            };
-            if let Some(value) = word
-                && value.wrapping_sub(image.base()) < image.size_of_image()
-            {
+            let mut word = [0u8; 8];
+            let width = if kind == IMAGE_REL_BASED_DIR64 { 8 } else { 4 };
+            if read_rva(source, rva, &mut word[..width]).is_err() {
+                continue;
+            }
+            let value = u64::from_le_bytes(word);
+            if value.wrapping_sub(base) < size_of_image {
                 data_pointers.push(value);
             }
         }
@@ -525,47 +749,96 @@ impl<'a> Module<'a> {
     }
 
     /// [`Module::from_parsed`] asking `checkpoint` between its reads — the
-    /// exception directory, the exports, the Rich header with the Guard CF
-    /// table, the imports: each read whole (a context's directory is never
-    /// left half read), and each about 10 ms on `msedge.dll`. Before this
-    /// the four ran into the first scan's first ask in one piece: 35 ms
-    /// nominal, 62 ms on a loaded host (fix round 2, measured). Once
-    /// cancelled the module is not built and the caller refuses.
+    /// file door of [`Module::from_source`].
     pub(crate) fn from_parsed_under(
         parsed: &ParsedImage<'a>,
         options: &RecoverOptions,
         checkpoint: &Checkpoint<'_>,
     ) -> Result<Self, PeRttiError> {
         let image: &'a PeImage = parsed.image();
-        let machine = image.machine();
+        Self::from_source(image, &FileReads(parsed), options, checkpoint)
+    }
+
+    /// The module mapped at `base` in `memory` — the memory door of
+    /// [`Module::from_source`], over `module`, the caller's
+    /// [`MappedModule`] (its headers read once; the module borrows what the
+    /// memory lends).
+    pub(crate) fn from_mapped(
+        module: &'a MappedModule<'a>,
+        memory: &'a dyn MemoryTrait,
+        options: &RecoverOptions,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Self, PeRttiError> {
+        Self::from_source(module, &MemoryReads { memory, module }, options, checkpoint)
+    }
+
+    /// The one body (task ARCH-AUDIT-3d): the module `source` holds, with
+    /// the directories `door` reads.
+    ///
+    /// * The section table, the machine, the width and the facts are the
+    ///   source's; each section is its loader extent
+    ///   ([`ModuleSection::mapped_size`]), read chunk by chunk: held bytes
+    ///   are segments (borrowed where the source lends them), zero fill is
+    ///   not stored, and a range the source does not hold is
+    ///   [`Module::missing`] — named, never zeros a scanner reads as words.
+    /// * The Guard CF table ([`crate::pe_load_config::guard_table_of`]), the
+    ///   base relocations (`pe_relocations`' walk, once the directory is all
+    ///   held) and the Rich header are read through the source; a fact it
+    ///   could not read is a sentence in [`Module::facts_refused`].
+    ///
+    /// Asks `checkpoint` per chunk of a section (every
+    /// [`cancel::PER_ITEM`]), between the directory reads, and inside the
+    /// Guard CF set and the relocation facts. Once cancelled the module is
+    /// not built and the caller refuses.
+    pub(crate) fn from_source<S: ModuleSource + ?Sized, D: DoorReads>(
+        source: &'a S,
+        door: &D,
+        options: &RecoverOptions,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Self, PeRttiError> {
+        let headers = |error: anyhow::Error| PeRttiError::Headers {
+            reason: format!("{error:#}"),
+        };
+        let machine = source.machine().map_err(headers)?;
         if machine != MACHINE_AMD64 && machine != MACHINE_I386 {
             return Err(PeRttiError::UnsupportedMachine { machine });
         }
-        let is_64 = image.is_64_bit();
-        let mut sections = Vec::new();
-        // Asked per run (task K3h): a relocated image's runs are split at
+        let is_64 = source.is_pe32_plus();
+        let listed = source.sections().map_err(headers)?;
+        let len = source.byte_len();
+        let mut sections = Vec::with_capacity(listed.len());
+        let mut missing = Vec::new();
+        // Asked per chunk (task K3h): a relocated image's runs are split at
         // every patched word, millions on a Chromium image mapped at its
         // dump's base, which held the probe unasked for 190 ms here.
-        let mut runs = checkpoint.stride(crate::cancel::PER_ITEM);
-        for section in image.sections() {
-            let start = section.rva as usize;
+        let mut runs = checkpoint.stride(cancel::PER_ITEM);
+        for section in listed.iter() {
+            let start = u64::from(section.rva).min(len);
             let end = start
-                .saturating_add(section.mapped_size as usize)
-                .min(image.image().len());
-            // The section's present bytes, borrowed from the image (task
-            // FUZZ-F1): its zero fill is not copied.
+                .saturating_add(u64::from(section.mapped_size))
+                .min(len);
             let mut segments = Vec::new();
-            for (rva, bytes) in image.image().runs(start..end) {
+            let mut at = start;
+            for chunk in Chunks::new(source, start, end - start) {
                 if runs.tick() {
-                    return Err(crate::cancel::Cancelled.into());
+                    return Err(cancel::Cancelled.into());
                 }
-                segments.push((rva - start, Segment::Cow(Cow::Borrowed(bytes))));
+                let n = chunk.len();
+                match chunk {
+                    Chunk::Held(bytes) => {
+                        segments.push(((at - start) as usize, Segment::Cow(bytes)));
+                    }
+                    Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => {}
+                    // `Absent`, and any state a later source measures.
+                    _ => note_missing(&mut missing, &section.name, at as u32, n as u32),
+                }
+                at += n;
             }
             let is_code = section.characteristics & SCN_EXECUTE != 0;
             sections.push(SectionView {
                 name: section.name.clone(),
                 rva: section.rva,
-                bytes: SectionBytes::new(end.saturating_sub(start), segments),
+                bytes: SectionBytes::new((end - start) as usize, segments),
                 is_code,
                 initialised: section.characteristics & SCN_UNINITIALIZED == 0
                     && section.raw_size != 0,
@@ -575,354 +848,54 @@ impl<'a> Module<'a> {
         }
         checkpoint.check()?;
         let (functions, functions_refused) = if is_64 {
-            match parsed.exception_directory() {
-                Ok(functions) => (functions.to_vec(), None),
-                // The sentence the `anyhow` door gave, word for word.
-                Err(error) => (
-                    Vec::new(),
-                    Some(format!("{:#}", anyhow::Error::from(error.clone()))),
-                ),
-            }
-        } else {
-            (Vec::new(), None)
-        };
-        checkpoint.check()?;
-        let exports = parsed
-            .exports()
-            .map(|exports| crate::pe_exports::named_addresses(exports, image.base()))
-            .unwrap_or_default();
-        checkpoint.check()?;
-        let guard_fids = guard_fids(image, checkpoint)?;
-        let mut module = Module {
-            base: image.base(),
-            is_64,
-            size_of_image: image.size_of_image() as u32,
-            sections,
-            functions,
-            functions_refused,
-            exports,
-            imports: Vec::new(),
-            imports_refused: None,
-            imports_unnamed: Vec::new(),
-            missing: Vec::new(),
-            source: "file",
-            rich_verified: crate::pe_rich::read_rich_header(&rich_window(image))
-                .is_some_and(|rich| rich.checksum_ok),
-            guard_fids,
-            code_relocations: None,
-            data_pointers: Vec::new(),
-        };
-        if !options.skip_code_scan {
-            let facts = relocation_facts(image, checkpoint)?;
-            module.code_relocations = facts.code_sites;
-            module.data_pointers = facts.data_pointers;
-        }
-        module.functions.sort_by_key(|f| f.begin);
-        checkpoint.check()?;
-        let listed = parsed
-            .imports_with_notes()
-            .map_err(|error| format!("{:#}", anyhow::Error::from(error.clone())));
-        let (imports, refused, unnamed) =
-            import_slots(image.base(), listed, |va| module.read_ptr(va));
-        module.imports = imports;
-        module.imports_refused = refused;
-        module.imports_unnamed = unnamed;
-        Ok(module)
-    }
-
-    /// The module mapped at `base`, its sections read page by page and its
-    /// image loaded once for the Guard CF table and the imports. Asks
-    /// `checkpoint` every [`cancel::PER_READ`] pages and inside the load
-    /// (task R8: `msedge.dll`'s 333 MB are a quarter of a second of reads);
-    /// once cancelled the module is not the memory's, and the caller
-    /// refuses the call.
-    pub fn from_memory(
-        memory: &dyn MemoryTrait,
-        base: u64,
-        options: &RecoverOptions,
-        checkpoint: &Checkpoint<'_>,
-    ) -> Result<Self, PeRttiError> {
-        let headers = mapped_headers(memory, base).map_err(|error| PeRttiError::Headers {
-            reason: format!("{error:#}"),
-        })?;
-        let is_64 = headers.is_64_bit;
-        // The section table follows the optional header:
-        // `SizeOfOptionalHeader` is the u16 four bytes before it (the last
-        // field of `IMAGE_FILE_HEADER`).
-        let optional_size = memory
-            .read_u16(base + u64::from(headers.optional_header_rva) - 4)
-            .map_err(|error| PeRttiError::Headers {
-                reason: format!("SizeOfOptionalHeader: {error}"),
-            })?;
-        let table = base + u64::from(headers.optional_header_rva) + u64::from(optional_size);
-        let machine = memory
-            .read_u16(base + u64::from(headers.optional_header_rva) - 20)
-            .map_err(|error| PeRttiError::Headers {
-                reason: format!("Machine: {error}"),
-            })?;
-        if machine != MACHINE_AMD64 && machine != MACHINE_I386 {
-            return Err(PeRttiError::UnsupportedMachine { machine });
-        }
-        // The section table first; the pages after, each read once however
-        // many sections claim it (task FUZZ-F1 fix round 1, addendum 3: a
-        // table may point any number of sections at one region, and a read
-        // per section held one copy of it per section).
-        struct Header {
-            name: String,
-            rva: u32,
-            end: u32,
-            raw_size: u32,
-            raw_pointer: u32,
-            characteristics: u32,
-            scanned: bool,
-            is_code: bool,
-        }
-        let mut table_entries = Vec::new();
-        for index in 0..headers.section_count {
-            let header = table + u64::from(index) * 40;
-            let mut raw = [0u8; 40];
-            memory
-                .read(header, &mut raw)
-                .map_err(|error| PeRttiError::Headers {
-                    reason: format!("section header {index}: {error}"),
-                })?;
-            let name_len = raw[..8].iter().position(|&b| b == 0).unwrap_or(8);
-            let name = String::from_utf8_lossy(&raw[..name_len]).into_owned();
-            let virtual_size = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-            let rva = u32::from_le_bytes(raw[12..16].try_into().unwrap());
-            let raw_size = u32::from_le_bytes(raw[16..20].try_into().unwrap());
-            let raw_pointer = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-            let characteristics = u32::from_le_bytes(raw[36..40].try_into().unwrap());
-            let extent = virtual_size.max(raw_size);
-            let extent = extent.div_ceil(PAGE).saturating_mul(PAGE);
-            let end = rva.saturating_add(extent).min(headers.size_of_image);
-            if end <= rva {
-                continue;
-            }
-            table_entries.push(Header {
-                name,
-                rva,
-                end,
-                raw_size,
-                raw_pointer,
-                characteristics,
-                scanned: should_scan(characteristics, raw_size, options),
-                is_code: characteristics & SCN_EXECUTE != 0,
-            });
-        }
-        // The module's pages read as an image, once: for the Guard CF table
-        // and for the import reader (task R8: this was two loads of the same
-        // pages, 274 ms each for `msedge.dll`).
-        let as_image = crate::pe_image::PeImage::from_mapped_memory_under(memory, base, checkpoint);
-        // Asked after the load and after each of the table reads that
-        // follow (fix round 2: the load's tail after its last ask, the
-        // exception directory — 7 ms — and the Guard CF table — 8 ms — ran
-        // into the first scan's first ask, 47 ms in one piece on a fresh
-        // mapping of `msedge.dll`, 147 ms on a loaded host). Two thirds of a
-        // gigabyte of pages, the image and the sections, are freed off the
-        // caller's thread when it says so (task R8: 11 ms each).
-        let refuse = |as_image| {
-            checkpoint.bury(as_image);
-            Err(PeRttiError::Cancelled)
-        };
-        if checkpoint.poll() {
-            return refuse(as_image);
-        }
-        let (functions, functions_refused) = if is_64 {
-            match crate::pe_exception::read_pe_exception_directory_from_memory(memory, base) {
+            match door.functions() {
                 Ok(functions) => (functions, None),
-                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+                Err(reason) => (Vec::new(), Some(reason)),
             }
         } else {
             (Vec::new(), None)
         };
-        if checkpoint.poll() {
-            return refuse(as_image);
-        }
-        let exports = crate::pe_exports::read_pe_exports_from_memory(memory, base)
-            .map(|exports| crate::pe_exports::named_addresses(&exports, base))
-            .unwrap_or_default();
-        let guard_fids = match as_image
-            .as_ref()
-            .ok()
-            .map(|image| guard_fids(image, checkpoint))
+        checkpoint.check()?;
+        let mut facts_refused = Vec::new();
+        let exports = match directory_not_held(
+            source,
+            DIRECTORY_EXPORT,
+            Some(EXPORT_DIRECTORY_SIZE),
+            "the export directory",
+        )
+        .map_or_else(|| door.exports(), Err)
         {
-            Some(Err(cancel::Cancelled)) => return refuse(as_image),
-            Some(Ok(fids)) => fids,
-            None => None,
-        };
-        let relocations = match as_image
-            .as_ref()
-            .ok()
-            .filter(|_| !options.skip_code_scan)
-            .map(|image| relocation_facts(image, checkpoint))
-        {
-            Some(Err(cancel::Cancelled)) => return refuse(as_image),
-            Some(Ok(facts)) => facts,
-            None => RelocationFacts::default(),
-        };
-        // The one import reader, over the module's pages read as an image;
-        // each slot's value is what the memory holds (a dump's bound
-        // address).
-        let listed = as_image
-            .as_ref()
-            .map_err(|error| format!("{error:#}"))
-            .and_then(|image| {
-                crate::pe_imports::read_pe_imports_with_notes(image)
-                    .map_err(|error| format!("{error:#}"))
-            });
-        // The pages read as an image are done with before the sections are
-        // read (fix round 2, I3: the two together held 51.6 MB for 65,535
-        // sections of a 2.6 MB file, over the bound the file gives): a third
-        // of a gigabyte for `msedge.dll`, freed off the caller's thread when
-        // the call can be cancelled (fix round 4, measured with the page
-        // copy's free: 31–52 ms).
-        checkpoint.release(as_image);
-        // The ranges read: the union of the sections a scan reads, sorted,
-        // touching ranges joined.
-        let mut wanted: Vec<(u32, u32)> = table_entries
-            .iter()
-            .filter(|entry| entry.scanned || entry.is_code)
-            .map(|entry| (entry.rva, entry.end))
-            .collect();
-        wanted.sort_unstable();
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for (start, end) in wanted {
-            match ranges.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => ranges.push((start, end)),
+            Ok(exports) => exports,
+            Err(reason) => {
+                facts_refused.push(format!(
+                    "the export directory was not read, so no export is a function start or a vtable's symbol: {reason}"
+                ));
+                HashMap::new()
             }
-        }
-        // The pages the memory holds that hold something (task FUZZ-F1): a
-        // page of zeros, or one the memory does not hold, is zero fill no
-        // run stores. What this costs is the non-zero pages of the ranges,
-        // whatever the section headers claim — and a page the memory holds
-        // more than once (sections over one raw range of the file) is held
-        // once (fix round 3, IMP-2: a `PageReader` over the claims the section
-        // table makes on the file). `absent` is the `(rva, length)`
-        // ranges the memory does not hold.
-        let mut pages = crate::sparse_image::PageReader::new(
-            table_entries
-                .iter()
-                .map(|entry| crate::sparse_image::Claim {
-                    rva: entry.rva,
-                    raw_len: entry.raw_size,
-                    file: entry.raw_pointer,
-                })
-                .collect(),
-        );
-        let mut absent: Vec<(u32, u32)> = Vec::new();
-        let note_absent = |absent: &mut Vec<(u32, u32)>, at: u32, len: u32| match absent.last_mut()
-        {
-            Some((start, length)) if *start + *length == at => *length += len,
-            _ => absent.push((at, len)),
         };
-        let mut stride = checkpoint.stride(cancel::PER_READ);
-        let mut page = [0u8; PAGE as usize];
-        for (start, end) in ranges {
-            let mut at = start;
-            while at < end {
-                if stride.tick() {
-                    checkpoint.bury(pages);
-                    return Err(PeRttiError::Cancelled);
-                }
-                // What the memory knows without a read (task FUZZ-F1 round
-                // 1): whole pages it does not map are one absent range, and
-                // whole pages it maps as zeros are zero fill — each stepped
-                // over in one move, so the walk's work follows the pages the
-                // memory holds, not the extent the section headers claim.
-                let whole_pages_to = |stretch_end: u64| {
-                    let stop = stretch_end.saturating_sub(base).min(u64::from(end));
-                    let stop = u32::try_from(stop).unwrap_or(end);
-                    let stop = start + (stop.saturating_sub(start) / PAGE) * PAGE;
-                    (stop > at).then_some(stop)
-                };
-                match memory.stretch_at(base + u64::from(at)) {
-                    Stretch::Absent { end: gone } => {
-                        if let Some(stop) = whole_pages_to(gone) {
-                            note_absent(&mut absent, at, stop - at);
-                            at = stop;
-                            continue;
-                        }
-                    }
-                    Stretch::Zero { end: zero } => {
-                        if let Some(stop) = whole_pages_to(zero) {
-                            at = stop;
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-                let len = PAGE.min(end - at);
-                let into = &mut page[..len as usize];
-                if memory.read(base + u64::from(at), into).is_err() {
-                    note_absent(&mut absent, at, len);
-                } else if into.iter().any(|&b| b != 0) {
-                    pages.push(at, into);
-                }
-                at += len;
+        checkpoint.check()?;
+        let guard_fids = match guard_fids_of(source, checkpoint)? {
+            Ok(fids) => fids,
+            Err(reason) => {
+                facts_refused.push(format!(
+                    "the Guard CF function table was not read, so a slot run is not held to the image's address-taken functions: {reason}"
+                ));
+                None
             }
-        }
-        let held = pages.into_runs();
-        // Each section: the runs and absent ranges inside its extent, the
-        // runs shared rather than copied.
-        let mut sections = Vec::with_capacity(table_entries.len());
-        let mut missing = Vec::new();
-        for entry in table_entries {
-            let Header {
-                name,
-                rva,
-                end,
-                raw_size,
-                raw_pointer: _,
-                characteristics,
-                scanned,
-                is_code,
-            } = entry;
-            let mut segments: Vec<(usize, Segment<'_>)> = Vec::new();
-            if scanned || is_code {
-                let first = held
-                    .partition_point(|(at, _, range)| *at as usize + range.len() <= rva as usize);
-                for (at, pages, range) in &held[first..] {
-                    if *at >= end {
-                        break;
-                    }
-                    let (at, run_end) = (*at as usize, *at as usize + range.len());
-                    let from = at.max(rva as usize);
-                    let to = run_end.min(end as usize);
-                    segments.push((
-                        from - rva as usize,
-                        Segment::Shared(
-                            Arc::clone(pages),
-                            range.start + (from - at)..range.start + (to - at),
-                        ),
-                    ));
-                }
-                let first = absent.partition_point(|(at, len)| at + len <= rva);
-                for &(at, len) in &absent[first..] {
-                    if at >= end {
-                        break;
-                    }
-                    let from = at.max(rva);
-                    let to = (at + len).min(end);
-                    note_missing(&mut missing, &name, from, to - from);
-                }
+        };
+        let rich_verified = match rich_verified_of(source) {
+            Ok(verified) => verified,
+            Err(reason) => {
+                facts_refused.push(format!(
+                    "the Rich header's window (to e_lfanew) was not read, so the headers are not taken as the Microsoft linker's: {reason}"
+                ));
+                false
             }
-            sections.push(SectionView {
-                name,
-                rva,
-                bytes: SectionBytes::new((end - rva) as usize, segments),
-                is_code,
-                initialised: characteristics & SCN_UNINITIALIZED == 0 && raw_size != 0,
-                scanned,
-                writable: characteristics & SCN_WRITE != 0,
-            });
-        }
-        drop(held);
+        };
         let mut module = Module {
-            base,
+            base: source.base(),
             is_64,
-            size_of_image: headers.size_of_image,
+            size_of_image: source.size_of_image(),
             sections,
             functions,
             functions_refused,
@@ -931,33 +904,54 @@ impl<'a> Module<'a> {
             imports_refused: None,
             imports_unnamed: Vec::new(),
             missing,
-            source: "memory",
-            rich_verified: {
-                // The Rich block sits between the DOS stub and `e_lfanew`,
-                // inside the first page of the mapped headers.
-                let mut page = vec![0u8; 0x400];
-                memory.read(base, &mut page).is_ok()
-                    && crate::pe_rich::read_rich_header(&page).is_some_and(|rich| rich.checksum_ok)
-            },
+            facts_refused,
+            source: door.source(),
+            rich_verified,
             guard_fids,
-            code_relocations: relocations.code_sites,
-            data_pointers: relocations.data_pointers,
+            code_relocations: None,
+            data_pointers: Vec::new(),
         };
-        module.functions.sort_by_key(|f| f.begin);
-        if checkpoint.poll() {
-            module.bury(checkpoint);
-            return Err(PeRttiError::Cancelled);
+        if !options.skip_code_scan {
+            let relocations = match source.directory(DIRECTORY_BASERELOC) {
+                Ok(Some(_)) => directory_not_held(
+                    source,
+                    DIRECTORY_BASERELOC,
+                    None,
+                    "the base relocation directory",
+                )
+                .map_or_else(|| door.relocation_blocks(), Err),
+                Ok(None) => Ok(Vec::new()),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            match relocations {
+                Ok(blocks) => {
+                    let facts = relocation_facts_of(source, &listed, &blocks, checkpoint)?;
+                    module.code_relocations = facts.code_sites;
+                    module.data_pointers = facts.data_pointers;
+                }
+                Err(reason) => module.facts_refused.push(format!(
+                    "the base relocations were not read, so the code scan takes an absolute operand anywhere rather than only at a relocated site, and no relocated word names an object: {reason}"
+                )),
+            }
         }
-        let listed = listed
-            .as_ref()
-            .map(|(imports, notes)| (&imports[..], &notes[..]))
-            .map_err(Clone::clone);
+        module.functions.sort_by_key(|f| f.begin);
+        checkpoint.check()?;
         let width = module.width();
-        let (imports, refused, unnamed) = import_slots(base, listed, |va| {
+        let value_at = |va: u64| {
+            let rva = u32::try_from(va.checked_sub(source.base())?).ok()?;
             let mut word = [0u8; 8];
-            memory.read(va, &mut word[..width]).ok()?;
+            read_rva(source, rva, &mut word[..width]).ok()?;
             Some(u64::from_le_bytes(word))
-        });
+        };
+        let (imports, refused, unnamed) = match directory_not_held(
+            source,
+            DIRECTORY_IMPORT,
+            Some(IMPORT_DESCRIPTOR_SIZE),
+            "the import directory",
+        ) {
+            Some(reason) => import_slots(module.base, Err(reason), value_at),
+            None => door.with_imports(|listed| import_slots(module.base, listed, value_at)),
+        };
         module.imports = imports;
         module.imports_refused = refused;
         module.imports_unnamed = unnamed;
@@ -1777,6 +1771,14 @@ pub(crate) fn recover(
             ),
         );
     }
+    for why in &module.facts_refused {
+        sink.degraded(
+            diagnostics::RTTI_SCAN_SUMMARY,
+            "image facts",
+            "type recovery",
+            why.clone(),
+        );
+    }
     for sentence in &module.imports_unnamed {
         if stride.tick() {
             return Err(PeRttiError::Cancelled);
@@ -2335,6 +2337,7 @@ mod tests {
             imports_refused: None,
             imports_unnamed: Vec::new(),
             missing: Vec::new(),
+            facts_refused: Vec::new(),
             source: "test",
             rich_verified: false,
             guard_fids: fids.map(|list| list.iter().copied().collect()),
@@ -2527,9 +2530,14 @@ mod tests {
         let options = RecoverOptions::new();
         assert!(Module::from_image(&image, &options).unwrap().rich_verified);
         assert!(
-            Module::from_memory(&memory, image.base(), &options, &Checkpoint::never())
-                .unwrap()
-                .rich_verified,
+            Module::from_mapped(
+                &MappedModule::new(&memory, image.base()).unwrap(),
+                &memory,
+                &options,
+                &Checkpoint::never()
+            )
+            .unwrap()
+            .rich_verified,
             "the memory door reads the Rich block where the file door does"
         );
     }
@@ -2569,9 +2577,14 @@ mod tests {
         let mut memory = OwnedMemory::new();
         image.map_into(&mut memory).unwrap();
         // The fixture exercises both facts.
-        let whole =
-            Module::from_memory(&memory, base, &RecoverOptions::new(), &Checkpoint::never())
-                .unwrap();
+        let mapped = MappedModule::new(&memory, base).unwrap();
+        let whole = Module::from_mapped(
+            &mapped,
+            &memory,
+            &RecoverOptions::new(),
+            &Checkpoint::never(),
+        )
+        .unwrap();
         assert_eq!(
             whole.guard_fids,
             Some([TEXT_RVA, TEXT_RVA + 0x10].into_iter().collect())

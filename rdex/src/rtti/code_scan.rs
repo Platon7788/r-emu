@@ -1575,6 +1575,7 @@ mod tests {
             imports_refused: None,
             imports_unnamed: Vec::new(),
             missing: Vec::new(),
+            facts_refused: Vec::new(),
             source: "test",
             rich_verified: false,
             guard_fids: None,

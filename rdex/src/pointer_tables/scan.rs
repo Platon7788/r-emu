@@ -39,6 +39,7 @@ use super::{
 use crate::cancel::{self, Checkpoint, Chunked};
 use crate::diagnostics::{self, Diagnostics};
 use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::module_source::{MappedModule, ModuleSource, read_rva};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
@@ -91,6 +92,8 @@ fn module_options(types: Option<&TypeInfo>) -> RecoverOptions {
     }
 }
 
+/// The file door: the module of `parsed`'s image, read by
+/// [`Module::from_source`], scanned by the one body ([`run`]).
 pub(crate) fn from_parsed(
     parsed: &ParsedImage<'_>,
     types: Option<&TypeInfo>,
@@ -102,10 +105,9 @@ pub(crate) fn from_parsed(
 ) -> Found {
     let module = Module::from_parsed_under(parsed, &module_options(types), checkpoint)
         .map_err(module_error)?;
-    let memory = parsed.image().as_memory();
     run(
         &module,
-        &memory,
+        parsed.image(),
         None,
         types,
         functions,
@@ -115,6 +117,12 @@ pub(crate) fn from_parsed(
     )
 }
 
+/// The memory door: the module mapped at `base`, read by
+/// [`Module::from_source`] through a [`MappedModule`], scanned by the one
+/// body ([`run`]) under the caller's budgets, as the file door is (task
+/// ARCH-AUDIT-3d, E5: the memory body ran under `DecodeBudget::new()` and
+/// `TableBudget::new()` whatever the caller passed). A pointer into another
+/// module the memory holds ends a run as [`TableEnd::Foreign`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the scan's inputs, its two budgets and its checkpoint, as from_parsed"
@@ -125,20 +133,23 @@ pub(crate) fn from_memory(
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
     symbols: Option<&dyn SymbolLookup>,
-    _decode_budget: &DecodeBudget,
-    _table_budget: &TableBudget,
+    decode_budget: &DecodeBudget,
+    table_budget: &TableBudget,
     checkpoint: &Checkpoint<'_>,
 ) -> Found {
-    let module = Module::from_memory(memory, base, &module_options(types), checkpoint)
+    let source = MappedModule::new(memory, base).map_err(|error| PointerTablesError::Headers {
+        reason: format!("{error:#}"),
+    })?;
+    let module = Module::from_mapped(&source, memory, &module_options(types), checkpoint)
         .map_err(module_error)?;
     let found = run(
         &module,
-        memory,
+        &source,
         Some(memory),
         types,
         functions,
         symbols,
-        (&DecodeBudget::new(), &TableBudget::new()),
+        (decode_budget, table_budget),
         checkpoint,
     );
     if checkpoint.was_cancelled() {
@@ -500,7 +511,6 @@ pub(crate) fn jump_tables_of_image_function(
 ) -> Found {
     let module = Module::from_image(image, &RecoverOptions::new().without_code_scan())
         .map_err(module_error)?;
-    let memory = image.as_memory();
     let mut sink = Sink::new();
     let budget = DecodeBudget::new().fitted_to(u64::from(module.size_of_image));
     let table_budget = TableBudget::new();
@@ -514,7 +524,7 @@ pub(crate) fn jump_tables_of_image_function(
                     end: function.end,
                 });
             }
-            let chains = chain_map(&module, &memory, &mut sink, &Checkpoint::never());
+            let chains = chain_map(&module, image, &mut sink, &Checkpoint::never());
             let never = Checkpoint::never();
             let Some(layout) = PdataLayout::of(&module, &mut sink, &never) else {
                 return Err(PointerTablesError::Cancelled);
@@ -650,9 +660,9 @@ impl Chains {
 /// Reads one `UNWIND_INFO` flag byte per entry, asking `checkpoint` every
 /// [`cancel::PER_READ`] entries (task R8: 95 ms over `msedge.dll`'s table
 /// in one piece); stopped, the map is partial and the scan refuses.
-fn chain_map(
+fn chain_map<S: ModuleSource + ?Sized>(
     module: &Module<'_>,
-    memory: &dyn MemoryTrait,
+    source: &S,
     sink: &mut Sink,
     checkpoint: &Checkpoint<'_>,
 ) -> Chains {
@@ -680,8 +690,7 @@ fn chain_map(
         let named = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
             let mut raw = [0u8; 12];
-            let read =
-                va_of(module, target_rva).is_some_and(|va| memory.read(va, &mut raw).is_ok());
+            let read = read_rva(source, target_rva, &mut raw).is_ok();
             let target = PeRuntimeFunction::from_bytes(&raw);
             match entry_at(module, target.begin).filter(|&i| read && module.functions[i] == target)
             {
@@ -704,11 +713,12 @@ fn chain_map(
         let mut flags = [0u8; 1];
         let from_entry = module.functions[from];
         let chained = from_entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
-            || (va_of(module, from_entry.unwind_info)
-                .is_some_and(|va| memory.read(va, &mut flags).is_ok())
+            || (read_rva(source, from_entry.unwind_info, &mut flags).is_ok()
                 && (flags[0] >> 3) & UNW_FLAG_CHAININFO != 0);
         let primary = if chained {
-            match chain_parent(&module.functions, memory, module.base, from) {
+            match source
+                .with_memory(|memory| chain_parent(&module.functions, memory, module.base, from))
+            {
                 Ok(parent) => parent.unwrap_or(from),
                 Err(error) => {
                     refuse(sink, entry, format!("{error:#}"));
@@ -1007,9 +1017,9 @@ fn between(
     clippy::too_many_arguments,
     reason = "the scan's inputs, its two budgets and its checkpoint (task R8): each is a separate caller's choice"
 )]
-fn run(
+fn run<S: ModuleSource + ?Sized>(
     module: &Module<'_>,
-    memory: &dyn MemoryTrait,
+    source: &S,
     foreign: Option<&dyn MemoryTrait>,
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
@@ -1145,10 +1155,10 @@ fn run(
 
     // Directories the image names.
     let directory = |index: usize| {
-        crate::pe_image::mapped_data_directory(memory, module.base, index)
+        source
+            .directory(index)
             .ok()
             .flatten()
-            .filter(|&(rva, size)| rva != 0 && size != 0)
             .and_then(|(rva, size)| {
                 let start = va_of(module, rva)?;
                 Some((start, start.checked_add(u64::from(size))?))
@@ -1204,9 +1214,9 @@ fn run(
         boundaries.push((export, ExtentEvidence::Export));
     }
     checkpoint.check()?;
-    if let Ok(headers) = crate::pe_image::mapped_headers(memory, module.base)
-        && headers.entry_rva != 0
-        && let Some(entry) = va_of(module, headers.entry_rva)
+    let entry_rva = source.entry_rva();
+    if entry_rva != 0
+        && let Some(entry) = va_of(module, entry_rva)
     {
         entries.push(entry);
         boundaries.push((entry, ExtentEvidence::EntryPoint));
@@ -1268,7 +1278,7 @@ fn run(
         // The chain map is buried on a cancel, not freed here: its fragment
         // lists for `msedge.dll` took 11–40 ms to free on the caller's
         // thread, most of a cancel's 50–65 ms (fix round 2, measured).
-        let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
+        let chains = checkpoint.heavy(chain_map(module, source, &mut sink, checkpoint));
         checkpoint.check()?;
         let Some(fold) = Fold::of(module, &layout, &chains, &mut sink, checkpoint) else {
             return Err(PointerTablesError::Cancelled);
@@ -1426,7 +1436,7 @@ fn run(
     } else {
         // Only the branch above looks between boundaries.
         drop(boundaries);
-        let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
+        let chains = checkpoint.heavy(chain_map(module, source, &mut sink, checkpoint));
         checkpoint.check()?;
         let Some(fold) = Fold::of(module, &layout, &chains, &mut sink, checkpoint) else {
             return Err(PointerTablesError::Cancelled);

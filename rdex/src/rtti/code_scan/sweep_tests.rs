@@ -63,6 +63,7 @@ fn module_at(is_64: bool, base: u64, code: Vec<u8>) -> Module<'static> {
         imports_refused: None,
         imports_unnamed: Vec::new(),
         missing: Vec::new(),
+        facts_refused: Vec::new(),
         source: "test",
         rich_verified: false,
         guard_fids: None,
