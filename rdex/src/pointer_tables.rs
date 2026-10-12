@@ -637,6 +637,16 @@ pub enum TableEnd {
         /// Entries read.
         entries: u32,
     },
+    /// A word the module's source does not hold — a page a dump did not
+    /// capture, on the memory door or on the file door over an image read
+    /// back out of it (task ARCH-AUDIT-3d): the table is a prefix and what
+    /// follows is not known. Before, the word read as zero and the run ended
+    /// [`NonPointer`](Self::NonPointer) with a value nobody read. The range
+    /// is named in a `PE0090` `Degraded` entry.
+    NotRead {
+        /// Where: the word's first byte.
+        at: u64,
+    },
 }
 
 /// One table.

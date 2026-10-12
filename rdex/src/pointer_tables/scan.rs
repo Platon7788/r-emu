@@ -39,7 +39,7 @@ use super::{
 use crate::cancel::{self, Checkpoint, Chunked};
 use crate::diagnostics::{self, Diagnostics};
 use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
-use crate::module_source::{MappedModule, ModuleSource, read_rva};
+use crate::module_source::{HoleKind, MappedModule, ModuleSource, read_rva};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
@@ -690,7 +690,23 @@ fn chain_map<S: ModuleSource + ?Sized>(
         let named = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
             let mut raw = [0u8; 12];
-            let read = read_rva(source, target_rva, &mut raw).is_ok();
+            let read = match read_rva(source, target_rva, &mut raw) {
+                Ok(_) => true,
+                // A page the source does not hold: the entry it names is
+                // not known (task ARCH-AUDIT-3d), not "no entry".
+                Err(hole) if hole.kind == HoleKind::Absent => {
+                    refuse(
+                        sink,
+                        entry,
+                        format!(
+                            "its UnwindData is RUNTIME_FUNCTION_INDIRECT to RVA {target_rva:#x}, which the module's source does not hold: {}",
+                            hole.reason
+                        ),
+                    );
+                    continue;
+                }
+                Err(_) => false,
+            };
             let target = PeRuntimeFunction::from_bytes(&raw);
             match entry_at(module, target.begin).filter(|&i| read && module.functions[i] == target)
             {
@@ -713,8 +729,24 @@ fn chain_map<S: ModuleSource + ?Sized>(
         let mut flags = [0u8; 1];
         let from_entry = module.functions[from];
         let chained = from_entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
-            || (read_rva(source, from_entry.unwind_info, &mut flags).is_ok()
-                && (flags[0] >> 3) & UNW_FLAG_CHAININFO != 0);
+            || match read_rva(source, from_entry.unwind_info, &mut flags) {
+                Ok(_) => (flags[0] >> 3) & UNW_FLAG_CHAININFO != 0,
+                // Whether the entry is chained is not known where its
+                // UNWIND_INFO is not held (task ARCH-AUDIT-3d): named, and
+                // decoded as a function of its own, as a refused chain is.
+                Err(hole) if hole.kind == HoleKind::Absent => {
+                    refuse(
+                        sink,
+                        entry,
+                        format!(
+                            "its UNWIND_INFO at RVA {:#x}, whose flags say whether it is chained, is not held by the module's source: {}",
+                            from_entry.unwind_info, hole.reason
+                        ),
+                    );
+                    continue;
+                }
+                Err(_) => false,
+            };
         let primary = if chained {
             match source
                 .with_memory(|memory| chain_parent(&module.functions, memory, module.base, from))
@@ -1035,6 +1067,23 @@ fn run<S: ModuleSource + ?Sized>(
     let decode_budget = &decode_budget.fitted_to(u64::from(module.size_of_image));
     let mut sink = Sink::new();
     let w = module.width() as u64;
+    // Every range the source does not hold, named (task ARCH-AUDIT-3d: the
+    // scan read such a page as zeros on both doors and said nothing), asked
+    // every `PER_ITEM` as type recovery asks over the same list.
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for (section, rva, len) in &module.missing {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
+        sink.degraded(
+            diagnostics::MAPPED_PAGE_ABSENT,
+            "missing page",
+            format!("section {section}"),
+            format!(
+                "RVA {rva:#x}+{len:#x} of section `{section}` is not held by the module's source: no table was read in it, and a table that reaches it ends there (TableEnd::NotRead)"
+            ),
+        );
+    }
 
     // 1. Vtables, VTTs and RTTI objects.
     // A private type recovery is buried on a cancel, not freed here: its
@@ -1983,6 +2032,7 @@ fn vtable_table(module: &Module<'_>, vtable: &VTable, ids: bool) -> PtrTable {
         VTableEnd::SectionEnd => TableEnd::SectionEnd,
         VTableEnd::Ceiling { slots } => TableEnd::Ceiling { slots },
         VTableEnd::ImageBudget { slots } => TableEnd::ImageBudget { slots },
+        VTableEnd::NotRead { at } => TableEnd::NotRead { at },
     };
     PtrTable {
         va: vtable.va,
@@ -1999,6 +2049,9 @@ fn vtable_table(module: &Module<'_>, vtable: &VTable, ids: bool) -> PtrTable {
 fn end_after(module: &Module<'_>, at: u64, starts: &HashSet<u64>) -> TableEnd {
     if starts.contains(&at) {
         return TableEnd::NextTable { at };
+    }
+    if !module.held(at, module.width() as u64) {
+        return TableEnd::NotRead { at };
     }
     match module.read_ptr(at) {
         Some(value) => TableEnd::NonPointer { at, value },
@@ -2048,15 +2101,28 @@ fn scan_section(
             return Err(PointerTablesError::Cancelled);
         }
         if let Some(claim_end) = claims.end_of_claim_at(at) {
-            let value = module.read_ptr(at).unwrap_or(0);
             let ended_by = if starts.contains(&at) {
                 TableEnd::NextTable { at }
+            } else if !module.held(at, width as u64) {
+                TableEnd::NotRead { at }
             } else {
-                TableEnd::NonPointer { at, value }
+                TableEnd::NonPointer {
+                    at,
+                    value: module.read_ptr(at).unwrap_or(0),
+                }
             };
             finish(&mut current, &mut runs, ended_by);
             let skip = claim_end.saturating_sub(at).div_ceil(width as u64) * width as u64;
             at = at.saturating_add(skip.max(width as u64));
+            continue;
+        }
+        // A word the source does not hold ends the run there, and the scan
+        // resumes past the range (task ARCH-AUDIT-3d): its zeros were never
+        // the module's.
+        if let Some(resume) = module.hole_end(at, width as u64) {
+            finish(&mut current, &mut runs, TableEnd::NotRead { at });
+            let resume = (resume.max(at + 1) - base).div_ceil(width as u64) * width as u64;
+            at = base.saturating_add(resume);
             continue;
         }
         let Some(raw) = module.read_ptr(at) else {

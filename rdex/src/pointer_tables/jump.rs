@@ -707,6 +707,9 @@ pub(crate) enum SiteError {
     Ceiling(String),
     /// The table runs past its section.
     PastSection(String),
+    /// A byte of the table the module's source does not hold (task
+    /// ARCH-AUDIT-3d): not read, never checked or held from zeros.
+    NotHeld(String),
     /// Not a jump table of this function.
     Outside(String),
     /// Not read: the image's table read budget
@@ -1583,6 +1586,7 @@ fn finish_site(
     // How many jump-table entries the bound reaches.
     let (mut entries, kind, index_extent) = match index_table {
         Some(index_at) => {
+            not_held(module, index_at, positions, "byte index table", site)?;
             let bytes = module.bytes_at(index_at, positions as usize).ok_or_else(|| {
                 SiteError::PastSection(format!(
                     "the byte index table at {index_at:#x} ({positions} bytes) of the dispatch at {site:#x} runs past the end of the section that holds it"
@@ -1652,6 +1656,7 @@ fn finish_site(
         Some(check) if check.covers(entries) => check,
         _ => {
             let length = entries * width;
+            not_held(module, load.table, length, "jump table", site)?;
             let bytes = module.bytes_at(load.table, length as usize).ok_or_else(|| {
                 SiteError::PastSection(format!(
                     "the jump table at {:#x} ({entries} entries of {width} bytes) of the dispatch at {site:#x} runs past the end of the section that holds it",
@@ -1961,6 +1966,23 @@ pub(crate) fn analyse(
     Ok(counts)
 }
 
+/// [`SiteError::NotHeld`] when a byte of the `len` bytes of the `what` at
+/// `va` lies in a range the module's source does not hold.
+fn not_held(
+    module: &Module<'_>,
+    va: u64,
+    len: u64,
+    what: &str,
+    site: u64,
+) -> Result<(), SiteError> {
+    match module.hole_end(va, len) {
+        None => Ok(()),
+        Some(_) => Err(SiteError::NotHeld(format!(
+            "the {what} at {va:#x} ({len} bytes) of the dispatch at {site:#x} lies over a range the module's source does not hold: not read, so neither held nor refused"
+        ))),
+    }
+}
+
 fn report(
     error: SiteError,
     site: u64,
@@ -1989,6 +2011,12 @@ fn report(
         SiteError::PastSection(message) => sink.degraded(
             diagnostics::JUMP_TABLE_PAST_SECTION,
             "jump table past section",
+            format!("jump at {site:#x}"),
+            message,
+        ),
+        SiteError::NotHeld(message) => sink.degraded(
+            diagnostics::MAPPED_PAGE_ABSENT,
+            "jump table not held",
             format!("jump at {site:#x}"),
             message,
         ),

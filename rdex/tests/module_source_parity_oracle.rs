@@ -122,8 +122,9 @@ mod rtti_fixture;
 ///   `map_into` filled, and the file door over `PeImage::from_mapped_memory`
 ///   of that memory — must give the same [`rdex::rtti::TypeInfo`] (every
 ///   class, vtable, descriptor, VTT and vtable without RTTI, field for field)
-///   and the same tables, and the same diagnostics with two numbers
-///   normalised (`cxx::diagnostics` says which and why).
+///   and the same tables, and the same diagnostics with two numbers and
+///   the source's own sentence for a hole normalised (`cxx::diagnostics`
+///   says which and why).
 /// * **(b)** One page removed under a vtable's slots (type recovery) and
 ///   under a table's slots (pointer tables): the memory door and the file
 ///   door over the image read back out of that memory must each mark the
@@ -185,8 +186,8 @@ mod cxx {
     type Rtti = Result<(TypeInfo, Vec<Diag>), String>;
     type Tables = Result<(Vec<PtrTable>, Vec<Diag>), String>;
 
-    /// The diagnostics as `(code, severity, subject, message)`, with two
-    /// numbers normalised and nothing else:
+    /// The diagnostics as `(code, severity, subject, message)`, with three
+    /// things normalised and nothing else:
     ///
     /// * the door word of the summary (`file` / `memory`);
     /// * how many bytes the code scan decoded. A memory holds a code
@@ -195,12 +196,27 @@ mod cxx {
     ///   what is held: measured on this sample, every module's count differs
     ///   by that tail (1,024 against 4,096 bytes on the fixtures) and
     ///   nothing found differs — which the classes, vtables and every other
-    ///   sentence, compared exactly, show.
+    ///   sentence, compared exactly, show;
+    /// * the source's own sentence for a byte it does not hold, which ends a
+    ///   hole's sentence (leg (b) only).
     fn diagnostics(diagnostics: &Diagnostics) -> Vec<Diag> {
         diagnostics
             .iter()
             .map(|d| {
                 let mut message = d.message.replace(" image (memory)", " image (file)");
+                // A hole's sentence ends with the source's own account of
+                // the byte it does not hold — the memory's read error, or
+                // the read-back image's range — which names the door, as
+                // the legs of `host` blank it too.
+                for own in [
+                    "Memory not mapped for ",
+                    "the memory this image was read back from did not hold ",
+                ] {
+                    if let Some(at) = message.find(own) {
+                        message.truncate(at);
+                        message.push_str("<the source's sentence>");
+                    }
+                }
                 if let Some(rest) = message.strip_prefix("the code scan decoded ")
                     && let Some((_, tail)) = rest.split_once(' ')
                 {

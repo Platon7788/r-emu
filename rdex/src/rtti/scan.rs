@@ -430,8 +430,12 @@ pub(crate) struct Module<'a> {
     /// `(section, rva, length)` ranges the source does not hold — a page a
     /// dump did not capture, on either door (task ARCH-AUDIT-3d: the file
     /// door over an image read back out of memory named none). Nothing is
-    /// found in them.
+    /// found in them, and a run that reaches one ends there
+    /// ([`VTableEnd::NotRead`], `TableEnd::NotRead`).
     pub missing: Vec<(String, u32, u32)>,
+    /// The same ranges as `(rva, end)`, sorted and joined, for
+    /// [`Module::held`].
+    pub holes: Vec<(u32, u32)>,
     /// The facts of the image the one body could not read, each a sentence
     /// for a `Degraded` `PE0046` entry: the Guard CF function table, the
     /// base relocations, the Rich header (task ARCH-AUDIT-3d, E6: they were
@@ -724,6 +728,23 @@ fn relocation_facts_of<S: ModuleSource + ?Sized>(
     })
 }
 
+/// `(rva, end)` of each range of `missing`, sorted and joined.
+fn holes_of(missing: &[(String, u32, u32)]) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = missing
+        .iter()
+        .map(|&(_, rva, len)| (rva, rva.saturating_add(len)))
+        .collect();
+    ranges.sort_unstable();
+    let mut holes: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match holes.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => holes.push((from, to)),
+        }
+    }
+    holes
+}
+
 impl<'a> Module<'a> {
     pub fn from_image(image: &'a PeImage, options: &RecoverOptions) -> Result<Self, PeRttiError> {
         Self::from_parsed(&ParsedImage::new(image), options)
@@ -903,6 +924,7 @@ impl<'a> Module<'a> {
             imports: Vec::new(),
             imports_refused: None,
             imports_unnamed: Vec::new(),
+            holes: holes_of(&missing),
             missing,
             facts_refused,
             source: door.source(),
@@ -956,6 +978,26 @@ impl<'a> Module<'a> {
         module.imports_refused = refused;
         module.imports_unnamed = unnamed;
         Ok(module)
+    }
+
+    /// Whether the `len` bytes at `va` are all held: none lies in a range
+    /// the source does not hold ([`Module::missing`]). A range outside the
+    /// image is the reader's own bound to check.
+    pub fn held(&self, va: u64, len: u64) -> bool {
+        self.hole_end(va, len).is_none()
+    }
+
+    /// The VA where the first range the source does not hold among the
+    /// `len` bytes at `va` ends, or `None` when they are all held — for a
+    /// scan that steps over the range in one move.
+    pub fn hole_end(&self, va: u64, len: u64) -> Option<u64> {
+        let rva = va.checked_sub(self.base)?;
+        let end = rva.saturating_add(len);
+        let i = self
+            .holes
+            .partition_point(|&(_, hole_end)| u64::from(hole_end) <= rva);
+        let &(from, to) = self.holes.get(i)?;
+        (u64::from(from) < end).then(|| self.base.saturating_add(u64::from(to)))
     }
 
     /// 8 or 4.
@@ -1141,6 +1183,12 @@ impl<'a> Module<'a> {
             }
             if at != start && stops.referenced.contains(&at) {
                 return (slots, VTableEnd::Referenced { at });
+            }
+            // A word the source does not hold is no word to judge the run
+            // by (task ARCH-AUDIT-3d): the zeros it reads as were never the
+            // module's.
+            if !self.held(at, width) {
+                return (slots, VTableEnd::NotRead { at });
             }
             let Some(value) = self.read_ptr(at) else {
                 return (slots, VTableEnd::SectionEnd);
@@ -1767,7 +1815,7 @@ pub(crate) fn recover(
             "missing page",
             format!("section {section}"),
             format!(
-                "RVA {rva:#x}+{len:#x} of section `{section}` is not in the memory: read as zero, so nothing in it was found"
+                "RVA {rva:#x}+{len:#x} of section `{section}` is not in the memory: nothing in it was read, so nothing in it was found, and a slot run that reaches it ends there (VTableEnd::NotRead)"
             ),
         );
     }
@@ -2337,6 +2385,7 @@ mod tests {
             imports_refused: None,
             imports_unnamed: Vec::new(),
             missing: Vec::new(),
+            holes: Vec::new(),
             facts_refused: Vec::new(),
             source: "test",
             rich_verified: false,
@@ -2446,6 +2495,31 @@ mod tests {
         );
         assert_eq!(slots.len(), 3);
         assert!(matches!(end, VTableEnd::NotCode { .. }), "{end:?}");
+    }
+
+    /// Task ARCH-AUDIT-3d: a word the source does not hold ends the run
+    /// with `NotRead` — not with `NotCode { value: 0 }`, a value nobody read.
+    #[test]
+    fn the_slot_walk_stops_at_a_word_the_source_does_not_hold() {
+        let mut module = module_with_a_run(None);
+        module.missing = vec![(".rdata".to_string(), 0x2010, 0x1ff0)];
+        module.holes = holes_of(&module.missing);
+        let start = 0x1_4000_2000u64;
+        let (slots, end) = module.walk_slots(
+            start,
+            Stops {
+                headers: &HashSet::new(),
+                referenced: &HashSet::new(),
+            },
+            &|_: u64, _: u64| None,
+            None,
+            None,
+            &SlotBudget::new(),
+        );
+        assert_eq!(slots.len(), 2);
+        assert_eq!(end, VTableEnd::NotRead { at: start + 16 });
+        assert!(module.held(start, 16) && !module.held(start + 8, 16));
+        assert_eq!(module.hole_end(start + 16, 8), Some(0x1_4000_4000));
     }
 
     use crate::parsed_image::pe_fixture::{

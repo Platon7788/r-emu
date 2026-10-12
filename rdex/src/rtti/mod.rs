@@ -590,6 +590,17 @@ pub enum VTableEnd {
         /// Where.
         at: u64,
     },
+    /// A word the module's source does not hold — a page a dump did not
+    /// capture, on the memory door or on the file door over an image read
+    /// back out of it (task ARCH-AUDIT-3d). The run is a prefix and what
+    /// follows is not known; before, the word read as zero and the run ended
+    /// [`NotCode`](Self::NotCode) with a value nobody read. The range is
+    /// named in a `PE0046` `Degraded` entry. Last among the variants, as
+    /// [`Referenced`](Self::Referenced) says.
+    NotRead {
+        /// Where: the word's first byte.
+        at: u64,
+    },
 }
 
 /// The MSVC `RTTICompleteObjectLocator` before a vftable, as the bytes say.
