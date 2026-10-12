@@ -355,21 +355,25 @@ impl ByteSource for MemoryBytes<'_> {
         self.bytes.byte_len()
     }
 
+    /// The region the memory lends at `at`, asked first: one call answers
+    /// the common case — held, lent, and its rights with it (a region has
+    /// one permission) — where `ModuleBytes` asks `stretch_at` and then
+    /// `find_region`. Where no region is lent, `ModuleBytes` answers: its
+    /// stretch, or a piece copied through `read`, which checks the rights.
     fn chunk_at(&self, at: u64, max: u64) -> Chunk<'_> {
-        let chunk = self.bytes.chunk_at(at, max);
-        // A lent region is one region, so one permission covers it; a copied
-        // piece came through `read`, which checked it.
-        if let Chunk::Held(Cow::Borrowed(bytes)) = &chunk {
-            let address = self.bytes.base().saturating_add(at);
-            let readable = self
-                .memory
-                .permissions(address)
-                .is_ok_and(|rights| rights.contains(Permission::READ));
-            if !readable {
-                return Chunk::Absent(bytes.len() as u64);
+        let max = max.min(self.byte_len().saturating_sub(at)).max(1);
+        let address = self.bytes.base().saturating_add(at);
+        if let Some(region) = self.memory.find_region(address)
+            && region.contains(address)
+        {
+            let lent = &region.data[region.offset(address)..];
+            let n = (lent.len() as u64).min(max).max(1);
+            if !region.permissions.contains(Permission::READ) {
+                return Chunk::Absent(n);
             }
+            return Chunk::Held(Cow::Borrowed(&lent[..n as usize]));
         }
-        chunk
+        self.bytes.chunk_at(at, max)
     }
 
     fn slice(&self, at: u64, len: u64) -> std::result::Result<&[u8], SliceGap> {
@@ -506,7 +510,7 @@ impl ModuleSource for MappedModule<'_> {
                 format!("reading SizeOfOptionalHeader of the module mapped at {base:#x}")
             })?;
         let table = self.headers.optional_header_rva + u32::from(optional_size);
-        let mut sections = Vec::with_capacity(usize::from(self.headers.section_count).min(96));
+        let mut sections = Vec::new();
         for index in 0..u32::from(self.headers.section_count) {
             let mut header = [0u8; 40];
             let rva = table + index * 40;

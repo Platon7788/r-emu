@@ -638,7 +638,7 @@ fn read_directory<S: RvaBytes + ?Sized>(
                 rva,
                 size,
             };
-            match read_payload(source, at, size_of_image) {
+            match read_payload(source, who, at, size_of_image) {
                 Ok(bytes) => decode_payload(kind, bytes),
                 Err(refusal) => DebugPayload::NotRead { size, refusal },
             }
@@ -670,6 +670,7 @@ struct PayloadAt {
 /// image, then the read.
 fn read_payload<S: RvaBytes + ?Sized>(
     source: &S,
+    who: &str,
     at: PayloadAt,
     size_of_image: u32,
 ) -> std::result::Result<Vec<u8>, PeDebugError> {
@@ -681,7 +682,7 @@ fn read_payload<S: RvaBytes + ?Sized>(
     } = at;
     if size > MAX_DEBUG_PAYLOAD_SIZE {
         return Err(PeDebugError::PayloadAboveCeiling {
-            image: source.who().into_owned(),
+            image: who.to_string(),
             index,
             kind,
             rva,
@@ -690,7 +691,7 @@ fn read_payload<S: RvaBytes + ?Sized>(
         });
     }
     let range = DebugRange::Payload { index, kind };
-    check_inside(&source.who(), range, rva, size, size_of_image)?;
+    check_inside(who, range, rva, size, size_of_image)?;
     let mut bytes = vec![0u8; size as usize];
     read_range(source, range, rva, &mut bytes)?;
     Ok(bytes)

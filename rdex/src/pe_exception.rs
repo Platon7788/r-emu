@@ -561,21 +561,27 @@ fn decode_entries(
     table: &mut Vec<PeRuntimeFunction>,
     directory_rva: u32,
 ) -> Option<PeExceptionError> {
-    for entry in bytes.as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
-        let entry = PeRuntimeFunction::from_bytes(entry);
-        if let Some(previous) = table.last()
-            && entry.begin <= previous.begin
-        {
-            return Some(PeExceptionError::NotSorted {
-                rva: directory_rva,
-                first_unsorted: table.len(),
-                begin: entry.begin,
-                previous_begin: previous.begin,
-            });
-        }
-        table.push(entry);
-    }
-    None
+    // Every entry `bytes` holds — bytes the source holds, not a size the
+    // file declares — appended in one exact-size step (the file body's
+    // `collect`), then the order checked across the seam with what was
+    // there; entries after the first out of order are dropped again.
+    let from = table.len().max(1);
+    table.extend(
+        bytes
+            .as_chunks::<RUNTIME_FUNCTION_SIZE>()
+            .0
+            .iter()
+            .map(PeRuntimeFunction::from_bytes),
+    );
+    let index = (from..table.len()).find(|&index| table[index].begin <= table[index - 1].begin)?;
+    let unsorted = PeExceptionError::NotSorted {
+        rva: directory_rva,
+        first_unsorted: index,
+        begin: table[index].begin,
+        previous_begin: table[index - 1].begin,
+    };
+    table.truncate(index);
+    Some(unsorted)
 }
 
 /// The entry whose `[begin, end)` contains `rva`, by binary search — the table is
