@@ -1842,8 +1842,10 @@ fn a_moved_image_reads_as_map_into_maps_it() {
 /// `Absent` — never `Zero` — through `chunks`, `read_into` and `slice`, as
 /// `ModuleBytes` over the same memory does. The two agree byte by byte:
 /// held bytes are equal, a byte the image calls zero fill reads zero from
-/// the memory, and every byte the memory does not hold is one the image
-/// does not either (`Absent`, or `Unmapped` where no section claims it).
+/// the memory, and every byte the memory does not hold is `Absent` in the
+/// image too — also where no section claims it (the page between `.text`
+/// and `.data` here), which the image answered `Unmapped` until task
+/// ARCH-AUDIT-3b (O2): an uncaptured page is absent wherever it lies.
 #[test]
 fn a_dumps_hole_is_absent_through_the_image_and_through_the_memory() {
     use rdex::byte_source::{ByteSource, Chunk, GapKind, ModuleBytes};
@@ -1903,7 +1905,6 @@ fn a_dumps_hole_is_absent_through_the_image_and_through_the_memory() {
             (State::Zero, State::Byte(0) | State::Zero) => true,
             (State::Byte(0), State::Zero) => true,
             (State::Absent, State::Absent) => true,
-            (State::Unmapped, State::Absent) => true,
             _ => false,
         };
         assert!(
