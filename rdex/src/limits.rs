@@ -53,16 +53,17 @@
 /// Enforced by `pe_image.rs` (`PeImage::load_at`).
 pub const MAX_IMAGE_SIZE: u64 = 1 << 30;
 
-/// The largest exception directory the memory reader will allocate for:
-/// 16 MiB, which is 1,398,101 `RUNTIME_FUNCTION`s.
+/// The largest exception directory either reader will read: 16 MiB, which
+/// is 1,398,101 `RUNTIME_FUNCTION`s. The memory reader's alone until task
+/// ARCH-AUDIT-3a (E1); both doors since they are one body.
 ///
 /// `SizeOfImage` bounds the directory to the image, and [`MAX_IMAGE_SIZE`]
 /// bounds the image to 1 GiB — which is still a 1 GiB `vec!` for a directory
 /// that fills a hostile image. The largest table in the four-module oracle
 /// sample (`esent.dll`) is under 200 KiB.
 ///
-/// Enforced by `pe_exception.rs` (`mapped_exception_directory`,
-/// `read_pe_exception_directory_from_memory`).
+/// Enforced by `pe_exception.rs` (`read_table`, the body of
+/// `read_pe_exception_directory` and `read_pe_exception_directory_from_memory`).
 pub const MAX_EXCEPTION_DIRECTORY_SIZE: u32 = 16 << 20;
 
 /// The most name-table entries either export reader will read: 1,000,000.

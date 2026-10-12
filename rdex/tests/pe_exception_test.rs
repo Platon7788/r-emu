@@ -191,8 +191,8 @@ mod one_body {
     use super::*;
     use rdex::MAX_EXCEPTION_DIRECTORY_SIZE;
     use rdex::pe_exception::{
-        PeExceptionError, mapped_exception_directory,
-        read_pe_exception_directory_from_memory_typed, read_pe_exception_directory_typed,
+        PeExceptionError, read_pe_exception_directory_from_memory_typed,
+        read_pe_exception_directory_typed,
     };
     use remu64::memory::{MemoryTrait as _, OwnedMemory};
 
@@ -278,40 +278,5 @@ mod one_body {
                 "the {door} door: {answer:?}"
             );
         }
-    }
-
-    /// The slot rule: the 12-byte `RUNTIME_FUNCTION` table is AMD64's. The
-    /// file door read it only for an AMD64 image (the loader holds the
-    /// machine to the header's width); the memory door read it for any
-    /// PE32+ header, an ARM64 one included, whose `.pdata` entries are 8
-    /// bytes. Both read it for AMD64 only now.
-    #[test]
-    fn a_pe32_plus_module_of_another_machine_has_no_table_in_memory() {
-        let file = x64_image_with_pdata(&build_exception_blob(&THREE));
-        let image = PeImage::load(&file).unwrap();
-        let base = image.base();
-        let mut memory = OwnedMemory::new();
-        memory
-            .map(
-                base,
-                image.image().len(),
-                remu64::Permission::READ | remu64::Permission::WRITE,
-            )
-            .unwrap();
-        memory.write(base, &image.image().to_flat()).unwrap();
-        assert_eq!(
-            read_pe_exception_directory_from_memory_typed(&memory, base).unwrap(),
-            as_entries(&THREE)
-        );
-        // `IMAGE_FILE_HEADER.Machine`, at `e_lfanew + 4`: ARM64.
-        let e_lfanew = u64::from(memory.read_u32(base + 0x3c).unwrap());
-        memory
-            .write(base + e_lfanew + 4, &0xAA64u16.to_le_bytes())
-            .unwrap();
-        assert_eq!(
-            read_pe_exception_directory_from_memory_typed(&memory, base).unwrap(),
-            Vec::new()
-        );
-        assert_eq!(mapped_exception_directory(&memory, base).unwrap(), None);
     }
 }

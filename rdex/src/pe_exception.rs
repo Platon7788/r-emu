@@ -31,6 +31,14 @@
 //! `RUNTIME_FUNCTION_INDIRECT` — because the host's `RtlLookupFunctionEntry`
 //! does; the rest of it is [`read_unwind_info`]'s.
 //!
+//! Since task ARCH-AUDIT-3a the file reader and the memory reader are **one
+//! body** over a module source (`crate::module_source`): the same slot rule
+//! (a PE32+ module's slot 3), the same bounds, the same ceiling
+//! ([`MAX_EXCEPTION_DIRECTORY_SIZE`] on both doors), the same decoder, and
+//! one rule for a byte nobody holds — a refusal, never zeros, through
+//! either door. `tests/module_source_parity_oracle.rs` holds the doors to
+//! each other over the coverage samples, whole and with a page removed.
+//!
 //! This is the file-side counterpart of [`crate::pe_exports`]: same directory
 //! bounds rules, same error shape, an absent directory is an empty `Vec` and a
 //! present but malformed one is an error rather than a silent empty.
@@ -41,7 +49,10 @@ use anyhow::{Context, Result, bail};
 use object::pe;
 use remu64::memory::MemoryTrait;
 
-use crate::pe_image::{PeImage, directory_slot, mapped_headers};
+use crate::module_source::{
+    HoleKind, MappedModule, MemoryBytes, ModuleSource, RvaBytes, first_absent, read_rva,
+};
+use crate::pe_image::PeImage;
 
 /// `sizeof(RUNTIME_FUNCTION)` on x64: three `u32` RVAs.
 pub(crate) const RUNTIME_FUNCTION_SIZE: usize = 12;
@@ -60,7 +71,7 @@ pub(crate) const RUNTIME_FUNCTION_SIZE: usize = 12;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeExceptionError {
     /// The headers of a module in guest memory could not be read as a PE's,
-    /// or its directory slot could not be read — [`mapped_headers`]'s
+    /// or its directory slot could not be read — [`crate::pe_image::mapped_headers`]'s
     /// sentence.
     Headers {
         /// The sentence.
@@ -96,7 +107,7 @@ pub enum PeExceptionError {
         size_of_image: u32,
     },
     /// The directory's size is above [`MAX_EXCEPTION_DIRECTORY_SIZE`] (the
-    /// memory reader's allocation cap).
+    /// readers' ceiling, both doors since task ARCH-AUDIT-3a).
     AboveCeiling {
         /// Which image.
         image: String,
@@ -227,13 +238,20 @@ impl PeRuntimeFunction {
 ///
 /// A PE32 image has no such table (x86 unwinds through the stack, not `.pdata`):
 /// `Ok(Vec::new())`, as for an absent directory. A present directory whose size
-/// is not a multiple of 12, or that runs past the image, is an error.
+/// is not a multiple of 12, or above [`MAX_EXCEPTION_DIRECTORY_SIZE`], is an
+/// error.
 ///
 /// The table is checked to be sorted by `begin`, strictly — every linker emits
 /// it that way, `RtlLookupFunctionEntry` binary-searches it on that assumption,
 /// and so does [`lookup_runtime_function`]. A table that is not is refused
 /// here, naming the first out-of-order index, so that the lookup can never
 /// return a wrong entry from a table it was never allowed to see.
+///
+/// Since task ARCH-AUDIT-3a this and
+/// [`read_pe_exception_directory_from_memory`] are one body over a module
+/// source: an image read back out of a memory that did not hold a page of
+/// the table ([`PeImage::from_mapped_memory`]) refuses it as `Unreadable`, as
+/// the memory door does — never the zeros the image stores there.
 pub fn read_pe_exception_directory(image: &PeImage) -> Result<Vec<PeRuntimeFunction>> {
     read_pe_exception_directory_typed(image).map_err(anyhow::Error::from)
 }
@@ -245,79 +263,10 @@ pub fn read_pe_exception_directory_typed(
 ) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
     #[cfg(test)]
     crate::parsed_image::reads::exception_directory();
-    if !image.is_64_bit() {
-        return Ok(Vec::new());
-    }
-    let Some((directory_rva, directory_size)) =
-        image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
-    else {
+    let Some(directory) = exception_slot(image)? else {
         return Ok(Vec::new());
     };
-    check_directory_size(directory_rva, directory_size)?;
-
-    let bytes = image.image();
-    let size_of_image = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    let end = directory_rva
-        .checked_add(directory_size)
-        .ok_or(PeExceptionError::OverflowsRva {
-            image: "this image".to_string(),
-            rva: directory_rva,
-            size: directory_size,
-        })?;
-    if end > size_of_image {
-        return Err(PeExceptionError::OutsideImage {
-            image: "this image".to_string(),
-            rva: directory_rva,
-            size: directory_size,
-            size_of_image,
-        });
-    }
-
-    let range = directory_rva as usize..end as usize;
-    match bytes.lend(range.clone()) {
-        // A table in one run of the image's bytes — every real image's.
-        Some(table) => decode_table(table, directory_rva),
-        // A table that reaches into zero fill (task FUZZ-F1): decoded an
-        // entry at a time and refused at the first entry out of order, so
-        // what it holds is bounded by the bytes present — two entries in
-        // zero fill are never in order — and not by the size declared.
-        _ => decode_table_in_pieces(bytes, range, directory_rva),
-    }
-}
-
-/// [`decode_table`] over `range` of a sparse image, read a page of entries
-/// at a time: the same answer, the same refusal, and nothing held but the
-/// entries decoded before it.
-fn decode_table_in_pieces(
-    bytes: &crate::pe_image::SparseImage,
-    range: std::ops::Range<usize>,
-    directory_rva: u32,
-) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
-    const PAGE: usize = RUNTIME_FUNCTION_SIZE * 340;
-    let mut page = [0u8; PAGE];
-    let mut table: Vec<PeRuntimeFunction> = Vec::new();
-    let whole = (range.end - range.start) / RUNTIME_FUNCTION_SIZE * RUNTIME_FUNCTION_SIZE;
-    let mut at = range.start;
-    while at < range.start + whole {
-        let len = PAGE.min(range.start + whole - at);
-        bytes.copy_into(at, &mut page[..len]);
-        for entry in page[..len].as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
-            let entry = PeRuntimeFunction::from_bytes(entry);
-            if let Some(previous) = table.last()
-                && entry.begin <= previous.begin
-            {
-                return Err(PeExceptionError::NotSorted {
-                    rva: directory_rva,
-                    first_unsorted: table.len(),
-                    begin: entry.begin,
-                    previous_begin: previous.begin,
-                });
-            }
-            table.push(entry);
-        }
-        at += len;
-    }
-    Ok(table)
+    read_table(image, directory)
 }
 
 /// The `IMAGE_DIRECTORY_ENTRY_EXCEPTION` slot of a module **mapped in guest
@@ -325,21 +274,24 @@ fn decode_table_in_pieces(
 ///
 /// `None` when the module has no such table: a PE32 image (x86 unwinds
 /// through the stack, not `.pdata`), an optional header too short to have
-/// slot 3, or a slot that is zero. An error when the headers at `base` are
-/// not a PE's — no `MZ`, no `PE\0\0`, an optional-header magic that is
-/// neither PE32 nor PE32+ — or cannot be read, which for a minidump means
-/// the dump did not capture them. The distinction matters to the caller:
-/// "this module has no table" is an answer, "this module's headers are not
-/// here" is not, and the `RtlLookupFunctionEntry` shim returns `NULL` for the
-/// first and fails naming the module for the second.
+/// slot 3, or a slot with a zero RVA or size. The width is the rule, not
+/// `Machine`: a file image's loader holds the two to each other, and a
+/// header built in memory may leave `Machine` zero (the unwinder oracle's
+/// synthetic module does). An error when the headers at `base` are not a PE's —
+/// no `MZ`, no `PE\0\0`, an optional-header magic that is neither PE32 nor
+/// PE32+ — or cannot be read, which for a minidump means the dump did not
+/// capture them. The distinction matters to the caller: "this module has no
+/// table" is an answer, "this module's headers are not here" is not, and the
+/// `RtlLookupFunctionEntry` shim returns `NULL` for the first and fails
+/// naming the module for the second.
 ///
-/// The walk is [`mapped_headers`]'s — the one PE header walk over guest
-/// memory this crate makes (hardening wave 5, task 7; until then this
-/// function, the `FindResource` shims and `pe_symbolizer::analyze_module`
-/// each restated it). It honours `NumberOfRvaAndSizes` through
-/// [`mapped_data_directory`]: an optional header declaring fewer than four
-/// directories has no slot 3 to read, and reading past the declared array
-/// would hand back whatever section header happens to follow it.
+/// The walk is [`crate::pe_image::mapped_headers`]'s — the one PE header
+/// walk over guest memory this crate makes (hardening wave 5, task 7) — and
+/// the slot is read by the module source's one slot rule
+/// (`crate::module_source`), which honours `NumberOfRvaAndSizes`: an
+/// optional header declaring fewer than four directories has no slot 3 to
+/// read, and reading past the declared array would hand back whatever
+/// section header happens to follow it.
 ///
 /// A slot that is present is **bounded before it is returned**: `SizeOfImage`
 /// must be one `PeImage::load` would map (`MAX_IMAGE_SIZE`, refused by
@@ -360,43 +312,54 @@ pub fn mapped_exception_directory_typed(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> std::result::Result<Option<(u32, u32)>, PeExceptionError> {
-    let headers = mapped_headers(memory, base).map_err(|error| PeExceptionError::Headers {
+    exception_slot(&mapped_module(memory, base)?)
+}
+
+/// The module at `base`, or its headers' refusal.
+fn mapped_module(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<MappedModule<'_>, PeExceptionError> {
+    MappedModule::new(memory, base).map_err(|error| PeExceptionError::Headers {
         reason: format!("{error:#}"),
-    })?;
-    if !headers.is_64_bit {
+    })
+}
+
+/// The slot both doors read the table at, by one rule (task ARCH-AUDIT-3a):
+/// a PE32+ module's slot 3 by the module source's slot rule, bounded
+/// to `SizeOfImage`. For a file image the loader has already refused or
+/// dropped a slot past the image, so the bounds can only refuse a memory's.
+fn exception_slot<S: ModuleSource + ?Sized>(
+    source: &S,
+) -> std::result::Result<Option<(u32, u32)>, PeExceptionError> {
+    let headers = |error: anyhow::Error| PeExceptionError::Headers {
+        reason: format!("{error:#}"),
+    };
+    if !source.is_pe32_plus() {
         return Ok(None);
     }
-    let Some((rva, size)) =
-        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION).map_err(
-            |error| PeExceptionError::Headers {
-                reason: format!("{error:#}"),
-            },
-        )?
+    let Some((rva, size)) = source
+        .directory(pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        .map_err(headers)?
     else {
         return Ok(None);
     };
-    if rva == 0 || size == 0 {
-        return Ok(None);
-    }
-
-    // Every number so far came out of guest memory, and the two just read are
-    // what the reader will allocate and read by. Bound them **before** either
-    // happens, the way `PeImage::load` bounds `SizeOfImage` before its own
-    // `vec!`: a hostile or corrupt image declaring a 4 GiB directory must be
-    // an `Err` naming the number, not a 4 GiB zeroed allocation and whatever
-    // the allocator does when it cannot honour one. `SizeOfImage` itself was
-    // bounded to `MAX_IMAGE_SIZE` by `mapped_headers`.
-    let size_of_image = headers.size_of_image;
+    // Every number so far may have come out of guest memory, and the two
+    // just read are what the reader will allocate and read by. Bound them
+    // **before** either happens, the way `PeImage::load` bounds
+    // `SizeOfImage` before its own `vec!`: a hostile or corrupt image
+    // declaring a 4 GiB directory must be an `Err` naming the number.
+    let size_of_image = source.size_of_image();
     let end = rva
         .checked_add(size)
-        .ok_or(PeExceptionError::OverflowsRva {
-            image: format!("the module mapped at {base:#x}"),
+        .ok_or_else(|| PeExceptionError::OverflowsRva {
+            image: source.who().into_owned(),
             rva,
             size,
         })?;
     if end > size_of_image {
         return Err(PeExceptionError::OutsideImage {
-            image: format!("the module mapped at {base:#x}"),
+            image: source.who().into_owned(),
             rva,
             size,
             size_of_image,
@@ -405,22 +368,24 @@ pub fn mapped_exception_directory_typed(
     Ok(Some((rva, size)))
 }
 
-/// The largest exception directory the memory reader will allocate for.
-/// Lives in the ceilings registry since wave 6 (D7); re-exported here because
-/// this is the path callers found it at.
+/// The largest exception directory either door will read. Lives in the
+/// ceilings registry since wave 6 (D7); re-exported here because this is the
+/// path callers found it at. Until task ARCH-AUDIT-3a only the memory door
+/// applied it (E1).
 pub use crate::limits::MAX_EXCEPTION_DIRECTORY_SIZE;
 
 /// The `IMAGE_DIRECTORY_ENTRY_EXCEPTION` table of a module **mapped in guest
 /// memory** at `base`, in file order — [`read_pe_exception_directory`] for a
 /// module that is in a dump or in an engine rather than in a file.
 ///
-/// Same contract: a module with no table (PE32, or no directory) is
-/// `Ok(Vec::new())`; a table whose size is not a multiple of 12 or that is not
-/// sorted by `begin` is an error naming the fault; and, the one case a file
-/// cannot have, a table that is not *readable* — the directory names pages
-/// the dump did not capture — is an error naming the range, never a shorter
-/// table. Headers that are not a PE's are an error too; see
-/// [`mapped_exception_directory`] for why that is not `None`.
+/// Same contract, the same body: a module with no table (PE32,
+/// or no directory) is `Ok(Vec::new())`; a table whose size is not a
+/// multiple of 12, above [`MAX_EXCEPTION_DIRECTORY_SIZE`], or not sorted by
+/// `begin` is an error naming the fault; and a table that is not *readable*
+/// — the directory names pages the dump did not capture — is an error
+/// naming the range, never a shorter table. Headers that are not a PE's are
+/// an error too; see [`mapped_exception_directory`] for why that is not
+/// `None`.
 pub fn read_pe_exception_directory_from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
@@ -433,10 +398,11 @@ pub fn read_pe_exception_directory_from_memory_typed(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
-    let Some(directory) = mapped_exception_directory_typed(memory, base)? else {
+    let module = mapped_module(memory, base)?;
+    let Some(directory) = exception_slot(&module)? else {
         return Ok(Vec::new());
     };
-    read_mapped_table(memory, base, directory)
+    read_table(&module, directory)
 }
 
 /// The table a directory slot names, out of guest memory — the second half of
@@ -447,90 +413,125 @@ pub fn read_pe_exception_directory_from_memory_typed(
 ///
 /// `directory` must be what `mapped_exception_directory` returned for the
 /// same `memory` and `base`: that is where the slot was bounded to the image.
-/// The allocation cap is applied here, at the one place the size becomes an
-/// allocation.
 pub(crate) fn read_mapped_table(
     memory: &dyn MemoryTrait,
     base: u64,
+    directory: (u32, u32),
+) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
+    let end = u64::from(directory.0) + u64::from(directory.1);
+    read_table(&MemoryBytes::new(memory, base, end), directory)
+}
+
+/// How many bytes of the table one read takes when the table is not one
+/// borrowed piece: the most whole entries a 4 KiB buffer holds (341, 4,092
+/// bytes). The two bodies used 340 (file) and 341 (memory); neither number
+/// changes an answer — the entries and the refusals are the same at any
+/// piece size, which the parity oracle compares — so the one kept is the
+/// memory body's, whose piece is the read a memory's sentence names.
+const PIECE: usize = RUNTIME_FUNCTION_SIZE * 341;
+
+/// The one body of the table (task ARCH-AUDIT-3a), over any source:
+///
+/// 1. the size is whole entries (`NotWholeEntries`), then at most
+///    [`MAX_EXCEPTION_DIRECTORY_SIZE`] (`AboveCeiling`, E1: both doors), then
+///    `base + rva` fits (`RvaAboveBase`);
+/// 2. a table the source lends as one piece — every real image's, and a
+///    memory's that holds it in one region — is decoded in place;
+/// 3. otherwise it is read [`PIECE`] bytes at a time through the one read
+///    rule, each piece decoded as it is read, so nothing is held but the
+///    entries decoded before a refusal: a declared size over zero fill
+///    holds two entries (two zero entries are never in order), not
+///    megabytes.
+///
+/// **Which refusal wins** when the table is both unsorted and has a byte
+/// the source does not hold: the hole, wherever it lies. Once an entry is
+/// out of order the answer is decided unless a later byte is absent, so the
+/// rest is walked by chunk without copying a byte (`first_absent`) — a
+/// stretch of zero fill is one step. The file body stopped at the first
+/// unsorted entry and the memory body preferred the hole; the hole wins
+/// because it is the answer that does not depend on where in the table the
+/// sort broke: "this table was not all there" is true of the module whatever
+/// its order, and "not sorted" is a statement about bytes of which some were
+/// never seen. It is also the memory body's answer, the door the unwinder's
+/// shim reads through.
+fn read_table<S: RvaBytes + ?Sized>(
+    source: &S,
     (directory_rva, directory_size): (u32, u32),
 ) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
     check_directory_size(directory_rva, directory_size)?;
     if directory_size > MAX_EXCEPTION_DIRECTORY_SIZE {
         return Err(PeExceptionError::AboveCeiling {
-            image: format!("the module mapped at {base:#x}"),
+            image: source.who().into_owned(),
             size: directory_size,
             cap: MAX_EXCEPTION_DIRECTORY_SIZE,
         });
     }
-
+    let base = source.base();
     let start =
         base.checked_add(u64::from(directory_rva))
             .ok_or(PeExceptionError::RvaAboveBase {
                 base,
                 rva: directory_rva,
             })?;
-    // A page of entries at a time, each decoded as it is read (task FUZZ-F1
-    // round 1): the table is not held as bytes beside its entries, and once
-    // an entry is out of order none after it is kept — the refusal is
-    // decided — so a declared size over the zero fill of a module (every
-    // entry zero, the second already out of order) holds two entries, not
-    // 9.4 MB of bytes and as many of entries. The rest of the table is still
-    // read, a stretch of zero fill stepped over (MemoryTrait::stretch_at),
-    // so an unreadable page is refused as it was: that refusal comes first.
-    const PAGE: usize = RUNTIME_FUNCTION_SIZE * 341;
-    let mut page = [0u8; PAGE];
+    if directory_rva.checked_add(directory_size).is_none() {
+        return Err(PeExceptionError::OverflowsRva {
+            image: source.who().into_owned(),
+            rva: directory_rva,
+            size: directory_size,
+        });
+    }
+    let unreadable = |reason: String| PeExceptionError::Unreadable {
+        base,
+        rva: directory_rva,
+        size: directory_size,
+        address: start,
+        reason,
+    };
+
     let mut table: Vec<PeRuntimeFunction> = Vec::new();
-    let mut unsorted: Option<PeExceptionError> = None;
+    if let Ok(bytes) = source.slice(u64::from(directory_rva), u64::from(directory_size)) {
+        return match decode_entries(bytes, &mut table, directory_rva) {
+            Some(unsorted) => Err(unsorted),
+            None => Ok(table),
+        };
+    }
+
+    let mut piece = [0u8; PIECE];
     let size = directory_size as usize;
     let mut at = 0usize;
     while at < size {
-        let address = start.saturating_add(at as u64);
-        if unsorted.is_some()
-            && let remu64::memory::Stretch::Zero { end } = memory.stretch_at(address)
-        {
-            let skip = usize::try_from(end.saturating_sub(address)).unwrap_or(usize::MAX);
-            let skip = skip.min(size - at) / RUNTIME_FUNCTION_SIZE * RUNTIME_FUNCTION_SIZE;
-            if skip > 0 {
-                at += skip;
-                continue;
-            }
-        }
-        let len = PAGE.min(size - at);
-        memory
-            .read(address, &mut page[..len])
-            .map_err(|error| PeExceptionError::Unreadable {
+        let len = PIECE.min(size - at);
+        // Below `directory_rva + directory_size`, which fits a u32.
+        let piece_rva = directory_rva + at as u32;
+        read_rva(source, piece_rva, &mut piece[..len]).map_err(|hole| match hole.kind {
+            HoleKind::AboveBase => PeExceptionError::RvaAboveBase {
                 base,
                 rva: directory_rva,
-                size: directory_size,
-                address: start,
-                reason: error.to_string(),
-            })?;
-        if unsorted.is_none() {
-            for entry in page[..len].as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
-                let entry = PeRuntimeFunction::from_bytes(entry);
-                if let Some(previous) = table.last()
-                    && entry.begin <= previous.begin
-                {
-                    unsorted = Some(PeExceptionError::NotSorted {
-                        rva: directory_rva,
-                        first_unsorted: table.len(),
-                        begin: entry.begin,
-                        previous_begin: previous.begin,
-                    });
-                    break;
-                }
-                table.push(entry);
+            },
+            HoleKind::Absent | HoleKind::End => unreadable(hole.reason),
+        })?;
+        if let Some(unsorted) = decode_entries(&piece[..len], &mut table, directory_rva) {
+            let rest = (size - at - len) as u64;
+            if let Some(absent) = first_absent(source, piece_rva + len as u32, rest) {
+                // The memory's sentence for the piece that holds the hole,
+                // as the read of that piece would have printed it.
+                let offset = (absent - u64::from(directory_rva)) as usize;
+                let piece_at = offset / PIECE * PIECE;
+                let piece_len = PIECE.min(size - piece_at);
+                return Err(unreadable(source.hole_reason(
+                    directory_rva + piece_at as u32,
+                    piece_len,
+                    absent,
+                )));
             }
+            return Err(unsorted);
         }
         at += len;
     }
-    match unsorted {
-        Some(error) => Err(error),
-        None => Ok(table),
-    }
+    Ok(table)
 }
 
-/// The size rule both readers share: a directory is a whole number of entries.
+/// The size rule: a directory is a whole number of entries.
 fn check_directory_size(
     directory_rva: u32,
     directory_size: u32,
@@ -545,35 +546,36 @@ fn check_directory_size(
     Ok(())
 }
 
-/// The directory's bytes as entries, refusing a table the lookup could not
-/// search. Shared by the file reader and the memory reader so the two cannot
-/// disagree about what a well-formed table is.
+/// Decode `bytes` — whole entries, continuing a table already holding
+/// `table` — onto `table`, and stop at the first entry whose `begin` is not
+/// above the one before it: that refusal, naming its index in the whole
+/// table. The one decoder of a well-formed table for both doors and for
+/// both of [`read_table`]'s paths (until task ARCH-AUDIT-3a its doc said it
+/// was shared by the two readers while only the file reader called it).
 ///
-/// `bytes.len()` is a multiple of the entry size by [`check_directory_size`],
-/// so the remainder `as_chunks` returns is empty by construction.
-fn decode_table(
+/// `bytes.len()` is a multiple of the entry size ([`check_directory_size`],
+/// and [`PIECE`] is whole entries), so the remainder `as_chunks` leaves is
+/// empty by construction.
+fn decode_entries(
     bytes: &[u8],
+    table: &mut Vec<PeRuntimeFunction>,
     directory_rva: u32,
-) -> std::result::Result<Vec<PeRuntimeFunction>, PeExceptionError> {
-    let table: Vec<PeRuntimeFunction> = bytes
-        .as_chunks::<RUNTIME_FUNCTION_SIZE>()
-        .0
-        .iter()
-        .map(PeRuntimeFunction::from_bytes)
-        .collect();
-
-    if let Some(index) =
-        (1..table.len()).find(|&index| table[index].begin <= table[index - 1].begin)
-    {
-        return Err(PeExceptionError::NotSorted {
-            rva: directory_rva,
-            first_unsorted: index,
-            begin: table[index].begin,
-            previous_begin: table[index - 1].begin,
-        });
+) -> Option<PeExceptionError> {
+    for entry in bytes.as_chunks::<RUNTIME_FUNCTION_SIZE>().0 {
+        let entry = PeRuntimeFunction::from_bytes(entry);
+        if let Some(previous) = table.last()
+            && entry.begin <= previous.begin
+        {
+            return Some(PeExceptionError::NotSorted {
+                rva: directory_rva,
+                first_unsorted: table.len(),
+                begin: entry.begin,
+                previous_begin: previous.begin,
+            });
+        }
+        table.push(entry);
     }
-
-    Ok(table)
+    None
 }
 
 /// The entry whose `[begin, end)` contains `rva`, by binary search — the table is
