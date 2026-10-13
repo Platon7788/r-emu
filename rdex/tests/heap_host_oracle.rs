@@ -26,6 +26,13 @@
 
 mod host_files;
 
+/// Builds that two builders can share (task FLAKE-ROOT).
+mod staged_build;
+
+/// The witness cache's root under `CARGO_TARGET_TMPDIR`: a name the in-place
+/// builds before `staged_build` never used, so nothing they left is found here.
+const HEAP_WITNESS_CACHE: &str = "heap-witness-staged";
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -126,7 +133,7 @@ fn build(
     debug_crt: bool,
 ) -> Result<PathBuf, String> {
     build_in(
-        &Path::new(env!("CARGO_TARGET_TMPDIR")).join("heap-witness"),
+        &Path::new(env!("CARGO_TARGET_TMPDIR")).join(HEAP_WITNESS_CACHE),
         target,
         label,
         segment_heap,
@@ -160,12 +167,14 @@ fn build_in(
     }
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let directory = root.join(format!("{label}-{key}"));
-    let exe = directory.join("heap_witness.exe");
-    if exe.is_file() {
-        return Ok(exe);
+    let cache = root.join(format!("{label}-{key}"));
+    if cache.join("heap_witness.exe").is_file() {
+        return Ok(cache.join("heap_witness.exe"));
     }
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    // Built in a directory of this builder's own and published whole
+    // (task FLAKE-ROOT): see `staged_build`.
+    let directory = staged_build::staging(&cache)?;
+    let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
         command.env(k, v);
@@ -215,7 +224,7 @@ fn build_in(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(exe)
+    staged_build::publish(&directory, &cache, "heap_witness.exe")
 }
 
 /// Run the witness: its walk and its dump, written by `writer` when given
@@ -929,14 +938,14 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
     hasher.update(tool.path().to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("heap-witness")
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(HEAP_WITNESS_CACHE)
         .join(format!("{label}-objects-{key}"));
-    let exe = directory.join("heap_witness.exe");
-    if exe.is_file() {
-        return Ok(exe);
+    if cache.join("heap_witness.exe").is_file() {
+        return Ok(cache.join("heap_witness.exe"));
     }
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let directory = staged_build::staging(&cache)?;
+    let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
         command.env(k, v);
@@ -964,7 +973,7 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(exe)
+    staged_build::publish(&directory, &cache, "heap_witness.exe")
 }
 
 /// The object witness builds for x64 and x86, parks, and on release writes
