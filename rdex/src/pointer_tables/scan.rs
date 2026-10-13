@@ -38,7 +38,7 @@ use super::{
 };
 use crate::cancel::{self, Checkpoint, Chunked};
 use crate::diagnostics::{self, Diagnostics};
-use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::limits::{MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
 use crate::module_source::{HoleKind, MappedModule, ModuleSource, read_rva};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
@@ -953,81 +953,6 @@ fn uncovered_code(
     Some(out)
 }
 
-/// The Guard CF function table's entries as VAs (the load config's
-/// `GuardCFFunctionTable`/`Count`, stride from `GuardFlags`): function
-/// starts the image declares. Read only where `Size` covers the fields.
-/// `stride` ticks once per entry read; `None` when it says the call is
-/// cancelled.
-fn guard_cf_starts(
-    module: &Module<'_>,
-    load_config: Option<(u64, u64)>,
-    stride: &mut cancel::Stride<'_, '_>,
-) -> Option<Vec<u64>> {
-    let Some((lc, _)) = load_config else {
-        return Some(Vec::new());
-    };
-    let Some(size) = module.read_u32(lc) else {
-        return Some(Vec::new());
-    };
-    let (table_at, count_at, flags_at, needed) = if module.is_64 {
-        (0x80u64, 0x88u64, 0x90u64, 0x94u32)
-    } else {
-        (0x50, 0x54, 0x58, 0x5C)
-    };
-    if size < needed {
-        return Some(Vec::new());
-    }
-    let read = |at: u64| {
-        if module.is_64 {
-            module.read_u64(lc + at)
-        } else {
-            module.read_u32(lc + at).map(u64::from)
-        }
-    };
-    let (Some(table), Some(count), Some(flags)) = (
-        read(table_at),
-        read(count_at),
-        module.read_u32(lc + flags_at),
-    ) else {
-        return Some(Vec::new());
-    };
-    if table == 0 || count == 0 {
-        return Some(Vec::new());
-    }
-    let step = 4 + u64::from(flags >> 28);
-    let count = count.min(MAX_GUARD_CF_ENTRIES);
-    // Sized once, since a growth would copy what is held in one piece — but
-    // by the entries the table's section holds from the table on, not by the
-    // count the file declares: sized by the count, a table declaring
-    // MAX_GUARD_CF_ENTRIES in a 16 KiB image reserved 8 MB for the four
-    // entries it held (task FUZZ, the `pointer_tables` target's first
-    // finding). The section's bytes are the module's, already held; entries
-    // that run on into the next section are read too, and grow the list.
-    let held = module
-        .rva_of(table)
-        .and_then(|rva| Some((rva, module.section_of_rva(rva)?)))
-        .map_or(0, |(rva, section)| {
-            let bytes = u64::from(section.end_rva() - rva);
-            if bytes < 4 { 0 } else { (bytes - 4) / step + 1 }
-        });
-    let mut out = Vec::with_capacity(usize::try_from(count.min(held)).unwrap_or(0));
-    for i in 0..count {
-        if stride.tick() {
-            return None;
-        }
-        let Some(rva) = table
-            .checked_add(i * step)
-            .and_then(|at| module.read_u32(at))
-        else {
-            break;
-        };
-        if let Some(va) = va_of(module, rva) {
-            out.push(va);
-        }
-    }
-    Some(out)
-}
-
 /// The nearest function starts around a site, from sorted boundary
 /// evidence, as `((begin, evidence), (end, evidence))`.
 fn between(
@@ -1270,18 +1195,21 @@ fn run<S: ModuleSource + ?Sized>(
         entries.push(entry);
         boundaries.push((entry, ExtentEvidence::EntryPoint));
     }
-    // Up to a million entries, read and pushed with the probe asked every
-    // `PER_ITEM` of each (fix round 4, N1: this stretch had no ask, and
-    // with the set it inserted into it was 36–122 ms on `msedge.dll`).
-    let Some(guard_cf) = guard_cf_starts(module, load_config, &mut stride) else {
-        return Err(PointerTablesError::Cancelled);
-    };
-    for start in guard_cf {
+    // The Guard CF function table's entries: function starts the image
+    // declares, as the module read them through the one Guard-table reader
+    // (`pe_load_config::guard_table_of`, task ARCH-AUDIT-3d fix round 1, O3:
+    // the scan read the table a second time by rules of its own — the count
+    // clamped rather than refused, a silent stop at an unreadable entry).
+    // Up to a million entries, pushed with the probe asked every `PER_ITEM`
+    // (fix round 4, N1: this stretch had no ask, 36–122 ms on `msedge.dll`).
+    for &rva in module.guard_fids.iter().flatten() {
         if stride.tick() {
             return Err(PointerTablesError::Cancelled);
         }
-        entries.push(start);
-        boundaries.push((start, ExtentEvidence::GuardCf));
+        if let Some(start) = va_of(module, rva) {
+            entries.push(start);
+            boundaries.push((start, ExtentEvidence::GuardCf));
+        }
     }
     checkpoint.check()?;
 
