@@ -142,7 +142,7 @@ pub mod work_meter;
 // is that oracle's test hook, not a supported item.
 mod loader_written;
 #[doc(hidden)]
-pub use loader_written::loader_written_ranges_for_oracle;
+pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,

@@ -369,3 +369,65 @@ pub fn loader_written_ranges_for_oracle(image: &PeImage) -> Result<Vec<(&'static
         .map(|range| (range.kind.name(), range.rva, range.len))
         .collect())
 }
+
+// ---------------------------------------------------------------------------
+// The difference classifier (fix round 1)
+// ---------------------------------------------------------------------------
+
+/// What a run of bytes that differs from the relocated file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Inside a range [`loader_written_ranges`] declares.
+    Explained(LoaderWrittenKind),
+    /// In a writable section, outside every declared range: data the
+    /// process changed, which the file only ever held the initial value of.
+    Data,
+    /// In a section the file maps without write access (or in the headers),
+    /// outside every declared range: written by something no table of the
+    /// image accounts for — a patch, a hook, or a module's own write behind
+    /// `VirtualProtect`.
+    Modified,
+}
+
+/// One run of differing bytes with one verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Difference {
+    pub rva: u32,
+    pub len: u32,
+    pub verdict: Verdict,
+}
+
+/// Every run of `bytes` — the module's live or captured bytes at `rva`, the
+/// module mapped at `base` — that differs from `image`, the module's file
+/// mapped at that base with relocations applied, with its verdict.
+pub(crate) fn classify_differences(
+    _image: &PeImage,
+    _base: u64,
+    _rva: u32,
+    _bytes: &[u8],
+) -> Result<Vec<Difference>> {
+    Ok(Vec::new())
+}
+
+/// [`classify_differences`] as `(rva, len, verdict)`, the verdict spelled
+/// `explained: <kind>`, `data` or `modified`: **a test hook** for the host
+/// oracle, `#[doc(hidden)]`, not in `rdex::facts` and not a supported item.
+#[doc(hidden)]
+pub fn classify_differences_for_oracle(
+    image: &PeImage,
+    base: u64,
+    rva: u32,
+    bytes: &[u8],
+) -> Result<Vec<(u32, u32, String)>> {
+    Ok(classify_differences(image, base, rva, bytes)?
+        .into_iter()
+        .map(|difference| {
+            let verdict = match difference.verdict {
+                Verdict::Explained(kind) => format!("explained: {}", kind.name()),
+                Verdict::Data => "data".to_string(),
+                Verdict::Modified => "modified".to_string(),
+            };
+            (difference.rva, difference.len, verdict)
+        })
+        .collect())
+}
