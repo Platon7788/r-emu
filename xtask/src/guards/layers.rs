@@ -60,6 +60,9 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // and the one read rule for holes (task ARCH-AUDIT-3a). Implements its
     // trait for `PeImage` here, so `pe_image` does not reference it.
     ("module_source", 1),
+    // The ranges of a mapped module the loader writes after mapping it,
+    // from the image's own tables (task ARCH-AUDIT-2a0).
+    ("loader_written", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
     // The process a reader answers for: a minidump (`minidump_loader`) implements
