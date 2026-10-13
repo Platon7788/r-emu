@@ -709,6 +709,50 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   - `rdex::rebuild_delay_imports_from_memory(..)` — the delay-load
     descriptors are still in the image; each slot by address when the
     helper snapped it, from the descriptor's own name table when not.
+  - **Since task ARCH-AUDIT-3c (2026-10-13; no signature changed, one new
+    variant): the rebuild reads the delay-load directory through
+    `read_pe_delay_imports_from_memory`'s own walk**, and every byte through
+    the module source, so the two can no longer disagree about a directory.
+    What moves for `rebuild_delay_imports_from_memory*`:
+    - **`PeImportsRebuildError::DelayDirectory(PeImportsError)`** (new;
+      the enum is `#[non_exhaustive]`): a directory the walk refuses is
+      refused with the walk's own refusal, whose `Display` it is. It
+      replaces what the rebuild said itself about the directory:
+      `DelayNotRvaBased`, `DelayDescriptorIncomplete`,
+      `TooManyDescriptors` and `StringTooLong` are no longer produced
+      (match the walk's `PeImportsError` variants of those names, and
+      `NameTooLong`, inside `DelayDirectory`), nor is `Unreadable` for a
+      descriptor, a name or a name table (`DelayDirectory(Unreadable)`).
+      `Unreadable` stays for a delay-load IAT slot, which only the rebuild
+      reads.
+    - **Refused where they were read**: a descriptor, library name,
+      hint/name entry or string past `SizeOfImage` (the rebuild read the
+      memory beyond it); a string that reaches `SizeOfImage` without its
+      NUL (`StringUnterminated`); an empty import name (`EmptyImportName`;
+      it was `Named("")`); a named thunk whose hint/name RVA is past
+      `SizeOfImage` (`OutsideImage`) or wider than 32 bits (`ThunkNotAnRva`)
+      — the rebuild resolved such a slot by address alone.
+    - **The chain ends at an all-zero descriptor only**, the walk's rule:
+      a descriptor with its name, IAT and name table zero but another field
+      set was the end of the chain for the rebuild and is now read (and,
+      naming no library, refused: below).
+    - **Ceilings**: `MAX_IAT_SLOTS` counts the slots of the whole
+      directory, not of each descriptor — a directory of many descriptors
+      over long tables is refused `DelayDirectory(TooManySlots)` where it
+      was read whole (work descriptors × slots: 402.9 MB and 6.1 s for
+      2,048 × 1,024, now 70.3 MB and 0.74 s, debug build). A chain of
+      exactly `MAX_IMPORT_DESCRIPTORS` descriptors and its terminator is
+      read; the rebuild refused it.
+    - **Order**: the descriptors, names and tables are all read before any
+      IAT slot, so a directory refusal now comes before a missing IAT page
+      of an earlier descriptor.
+  - **`PeImportsError::NoLibraryName { image, which, descriptor }`** (new,
+    ARCH-AUDIT-3c; the enum is `#[non_exhaustive]`), from every import and
+    delay-load reader, file and memory doors: a descriptor (not the
+    terminator) whose name RVA is zero names no library. Before, the walk
+    read the DOS header there as the library's name (`MZ…`) and the rebuild
+    answered `""`. A name RVA that points at an empty string is still read
+    as `""`.
   - `rdex::ImportDirectoryBuilder::from_imports(&imports, ThunkWidth::of(&image)).build(rva)`
     → `RebuiltImportDirectory { rva, bytes, directory_size, .. }` — the
     bytes to append as a new section at `rva` and to point directory 1 at;
