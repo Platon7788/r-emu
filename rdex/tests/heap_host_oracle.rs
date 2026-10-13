@@ -26,11 +26,12 @@
 
 mod host_files;
 
-/// Builds that two builders can share (task FLAKE-ROOT).
-mod staged_build;
+/// Builds two builders can share, and run directories of this process (task
+/// FLAKE-ROOT).
+mod shared_tmp;
 
 /// The witness cache's root under `CARGO_TARGET_TMPDIR`: a name the in-place
-/// builds before `staged_build` never used, so nothing they left is found here.
+/// builds before `shared_tmp` never used, so nothing they left is found here.
 const HEAP_WITNESS_CACHE: &str = "heap-witness-staged";
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,8 +173,8 @@ fn build_in(
         return Ok(cache.join("heap_witness.exe"));
     }
     // Built in a directory of this builder's own and published whole
-    // (task FLAKE-ROOT): see `staged_build`.
-    let directory = staged_build::staging(&cache)?;
+    // (task FLAKE-ROOT): see `shared_tmp`.
+    let directory = shared_tmp::staging(&cache)?;
     let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
@@ -224,15 +225,15 @@ fn build_in(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    staged_build::publish(&directory, &cache, "heap_witness.exe")
+    shared_tmp::publish(&directory, &cache, "heap_witness.exe")
 }
 
 /// Run the witness: its walk and its dump, written by `writer` when given
 /// (another build of the witness), else by a copy of the witness itself.
 fn run(exe: &Path, label: &str, writer: Option<&Path>) -> (Witness, PathBuf) {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("heap-oracle")
-        .join(label);
+    // This process's own directory (task FLAKE-ROOT; see peb_teb_host_oracle's
+    // `two_processes_of_this_binary_at_once_each_get_their_own_legs`).
+    let directory = shared_tmp::process_directory("heap-oracle-").join(label);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("walk.tsv");
@@ -944,7 +945,7 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
     if cache.join("heap_witness.exe").is_file() {
         return Ok(cache.join("heap_witness.exe"));
     }
-    let directory = staged_build::staging(&cache)?;
+    let directory = shared_tmp::staging(&cache)?;
     let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
@@ -973,7 +974,7 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    staged_build::publish(&directory, &cache, "heap_witness.exe")
+    shared_tmp::publish(&directory, &cache, "heap_witness.exe")
 }
 
 /// The object witness builds for x64 and x86, parks, and on release writes
@@ -997,9 +998,7 @@ fn the_object_witness_builds_parks_and_writes_its_truth() {
                 return;
             }
         };
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join("heap-oracle")
-            .join(format!("{label}-objects"));
+        let dir = shared_tmp::process_directory("heap-oracle-").join(format!("{label}-objects"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let truth = dir.join("truth.json");

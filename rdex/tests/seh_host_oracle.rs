@@ -189,8 +189,7 @@ fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn every_case_passes_with_its_arena_away_from_its_preferred_address() {
-    if !host_can_run_the_oracle() || std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some()
-    {
+    if !host_can_run_the_oracle() || std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some() {
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().expect("this binary"))

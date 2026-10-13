@@ -1,4 +1,6 @@
-//! A build cache that two builders can share (task FLAKE-ROOT).
+//! What two test processes, or two tests of one, may share under the
+//! target's temp directory (task FLAKE-ROOT): a build cache published whole,
+//! and run directories of one process each.
 //!
 //! A host oracle that compiles a witness keeps it in a directory named by
 //! the source's digest, so the next run finds it built. The shape it
@@ -59,7 +61,7 @@ pub fn publish(staged: &Path, cache: &Path, output: &str) -> Result<PathBuf, Str
         // where it is, and the next builder tries the publish again.
         Err(error) if !cache.exists() => {
             eprintln!(
-                "staged_build: could not publish {} as {} ({error}); using the build where it is",
+                "shared_tmp: could not publish {} as {} ({error}); using the build where it is",
                 staged.display(),
                 cache.display()
             );
@@ -72,4 +74,40 @@ pub fn publish(staged: &Path, cache: &Path, output: &str) -> Result<PathBuf, Str
             cache.display()
         )),
     }
+}
+
+/// `CARGO_TARGET_TMPDIR/<prefix><pid>/`, created: a run directory no other
+/// process uses (task FLAKE-ROOT).
+///
+/// A fixed run directory, removed and re-created by every process of a
+/// binary, let two processes at once — two `cargo test` runs in one
+/// worktree — remove each other's files: `peb_teb_host_oracle`'s legs, run
+/// by two processes of the old binary at once, were red in 8 of 8 pairs.
+/// Directories of this prefix more than an hour old are removed on the way
+/// in (a file another run still holds simply refuses to go), which bounds
+/// how long a run's dumps outlive it, as `dump_fixture::dump_directory`
+/// does for the dump oracles.
+pub fn process_directory(prefix: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified < hour_ago);
+            if stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = root.join(format!("{prefix}{}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|e| panic!("creating the run directory {}: {e}", dir.display()));
+    dir
 }

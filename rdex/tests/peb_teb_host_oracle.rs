@@ -42,12 +42,9 @@
 //! WOW64 oracle's variable: this file's subject is the two worlds of a WOW64
 //! process).
 
-/// Builds that two builders can share (task FLAKE-ROOT).
-mod staged_build;
-
-/// The per-process run directory (task FLAKE-ROOT): `dump_directory`.
-#[allow(dead_code)]
-mod dump_fixture;
+/// Builds two builders can share, and run directories of this process (task
+/// FLAKE-ROOT).
+mod shared_tmp;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,7 +75,7 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
     hasher.update(tool.path().to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    // Published whole by one rename (task FLAKE-ROOT, `staged_build`): two
+    // Published whole by one rename (task FLAKE-ROOT, `shared_tmp`): two
     // processes of this binary on a cold cache each get a whole witness.
     // A new root name, so no build made in place before is found under it.
     let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -87,7 +84,7 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
     if cache.join("peb_teb_witness.exe").is_file() {
         return Ok(cache.join("peb_teb_witness.exe"));
     }
-    let directory = staged_build::staging(&cache)?;
+    let directory = shared_tmp::staging(&cache)?;
     let exe = directory.join("peb_teb_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
@@ -108,7 +105,7 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    staged_build::publish(&directory, &cache, "peb_teb_witness.exe")
+    shared_tmp::publish(&directory, &cache, "peb_teb_witness.exe")
 }
 
 /// What the OS said about the witness.
@@ -143,8 +140,8 @@ fn run(witness: &Path, writer: &Path, query: &Path, label: &str, kind: &str) -> 
     // This process's own directory (task FLAKE-ROOT): a fixed one was
     // removed and re-created by every process of this binary, so two at
     // once — two `cargo test` runs in one worktree — removed each other's
-    // dumps. `dump_directory` sweeps the ones an hour old.
-    let directory = dump_fixture::dump_directory("peb-teb-oracle-").join(label);
+    // dumps. `process_directory` sweeps the ones an hour old.
+    let directory = shared_tmp::process_directory("peb-teb-oracle-").join(label);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("report.tsv");
