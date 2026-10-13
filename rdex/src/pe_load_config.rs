@@ -575,6 +575,7 @@ fn read_rva_table<S: ModuleSource + ?Sized>(
             "{who}'s {what} at RVA {rva:#x} declares {count} entries of {stride} bytes ({length:#x} bytes), which runs past the mapped image ({len:#x} bytes)"
         );
     }
+    let end = start + length;
     // A byte of the table the source does not hold refuses the table: an
     // entry read from it would be zeros nobody saw (task ARCH-AUDIT-3d).
     if let Some(absent) = first_absent(image, rva, length as u64) {
@@ -600,13 +601,32 @@ fn read_rva_table<S: ModuleSource + ?Sized>(
     // memory's zero fill as entries again (the `pe_image` target's
     // `guard-cf-table-in-zero-fill`: 18.9 MB for a file of 1.5 KB).
     let real = |raw: &&[u8]| raw.iter().any(|&b| b != 0);
-    if let Ok(table) = image.slice(start as u64, length as u64) {
+    // Zero fill the source knows of is stepped over unread: a memory lends
+    // its zero fill as bytes (fix round 1: the `pe_image` target's input
+    // above then spent 43 ms filtering a megabyte of lent zeros, of the
+    // 53 ms its mapped-space slope allows).
+    let zero_fill_end = |at: usize| {
+        image
+            .zero_fill_end(at as u64)
+            .and_then(|end| usize::try_from(end).ok())
+            .filter(|&end| end > at)
+    };
+    if zero_fill_end(start).is_none()
+        && let Ok(table) = image.slice(start as u64, length as u64)
+    {
         return Ok(table.chunks_exact(stride).filter(real).map(entry).collect());
     }
     let mut out = Vec::new();
     let mut next = 0usize;
     let mut at = start;
-    for chunk in Chunks::new(image, start as u64, length as u64) {
+    while at < end {
+        if let Some(zero_end) = zero_fill_end(at) {
+            at = zero_end.min(end);
+            continue;
+        }
+        let Some(chunk) = Chunks::new(image, at as u64, (end - at) as u64).next() else {
+            break;
+        };
         let n = chunk.len() as usize;
         if let Chunk::Held(held) = &chunk {
             let first = ((at - start) / stride).max(next);

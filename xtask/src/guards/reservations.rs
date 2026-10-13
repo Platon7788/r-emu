@@ -381,12 +381,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "pointer_tables/scan.rs",
-        "usize::try_from(count.min(held)).unwrap_or(0)",
-        1,
-        "the Guard CF entries the table's section holds from the table on: the section's bytes are the module's, held (task FUZZ fixed this from the declared count; tests/fuzz_regressions/pointer_tables/ pins it)",
-    ),
-    (
-        "pointer_tables/scan.rs",
         "n",
         3,
         "a data-scan run's slots, already held",
