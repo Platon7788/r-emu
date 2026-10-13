@@ -229,6 +229,9 @@ pub(crate) enum HoleKind {
     AboveBase,
     /// The range runs past the end of the source.
     End,
+    /// Address space of a loaded file the host maps nothing in (fix
+    /// round 1 of task ARCH-AUDIT-2a0).
+    Unmapped,
 }
 
 /// A range [`read_rva`] stopped in, and the source's sentence for it.
@@ -839,6 +842,64 @@ mod tests {
         assert!(hole.reason.contains("0x1000..0x2000"), "{}", hole.reason);
     }
 
+    /// A file whose `SectionAlignment` is 64 KiB, as `SysWOW64\kernel32.dll`'s
+    /// is: two sections of 0x100 bytes at 0x10000 and 0x20000, and
+    /// `SizeOfImage` two alignments past the second.
+    fn sixty_four_k_fixture() -> Vec<u8> {
+        use crate::parsed_image::pe_fixture::*;
+        let mut file = Fixture::x64()
+            .size_of_image(0x40000)
+            .section(Section::new(
+                ".text",
+                0x10000,
+                0x6000_0020,
+                vec![0xC3; 0x100],
+            ))
+            .section(Section::new(
+                ".rdata",
+                0x20000,
+                0x4000_0040,
+                vec![0x5A; 0x100],
+            ))
+            .build();
+        let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+        let section_alignment = e_lfanew + 24 + 32;
+        file[section_alignment..section_alignment + 4].copy_from_slice(&0x10000u32.to_le_bytes());
+        file
+    }
+
+    /// What the host maps in a loaded file's address space that no
+    /// section's page-rounded size covers — past the last section, and in a
+    /// section's or the headers' extent past its page under an alignment
+    /// above a page — is nothing: reserved, unreadable
+    /// (`tests/loaded_image_host_oracle.rs`, `TAIL_ANSWER`, task
+    /// ARCH-AUDIT-2a0 fix round 1). The read rule refuses it as an
+    /// [`HoleKind::Unmapped`] hole, never zeros.
+    #[test]
+    fn a_loaded_files_tail_and_slack_are_unmapped_holes_never_zeros() {
+        let file = sixty_four_k_fixture();
+        let image = PeImage::load(&file).unwrap();
+        let mut buffer = [0xAAu8; 4];
+        // Inside the first page of `.text`: its bytes, then its zero fill.
+        assert_eq!(read_rva(&image, 0x10000, &mut buffer), Ok(Read::default()));
+        assert_eq!(buffer, [0xC3; 4]);
+        assert_eq!(read_rva(&image, 0x10FFC, &mut buffer), Ok(Read::default()));
+        assert_eq!(buffer, [0; 4]);
+        for (rva, what) in [
+            (0x1000, "the headers past their page"),
+            (0x11000, ".text past its page"),
+            (0x1FFFC, ".text's last slack bytes"),
+            (0x21000, ".rdata past its page"),
+            (0x30000, "the tail past the last section"),
+        ] {
+            let hole = read_rva(&image, rva, &mut buffer)
+                .map(|read| (read, buffer))
+                .expect_err(what);
+            assert_eq!(hole.kind, HoleKind::Unmapped, "{what}: {}", hole.reason);
+        }
+        assert_eq!(first_absent(&image, 0x10000, 0x2000), Some(0x11000));
+        assert_eq!(image.zero_fill_end(0x11000), None);
+    }
     /// Both sources answer the same header facts for the same module.
     #[test]
     fn both_sources_state_the_same_header_facts() {

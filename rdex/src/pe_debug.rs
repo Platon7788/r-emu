@@ -547,7 +547,7 @@ fn read_range<S: RvaBytes + ?Sized>(
             base: source.base(),
             rva,
         },
-        HoleKind::Absent | HoleKind::End => PeDebugError::Unreadable {
+        HoleKind::Absent | HoleKind::End | HoleKind::Unmapped => PeDebugError::Unreadable {
             image,
             range,
             rva,
