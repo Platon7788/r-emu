@@ -491,7 +491,7 @@ pub(crate) fn classify_differences(
     // one that starts first keeps the bytes they share.
     let mut declared = loader_written_ranges(image)?;
     declared.sort_by_key(|range| (range.rva, range.kind));
-    let mut disjoint: Vec<(u32, u32, LoaderWrittenKind)> = Vec::with_capacity(declared.len());
+    let mut disjoint: Vec<(u32, u32, LoaderWrittenKind)> = Vec::new();
     for range in declared {
         let from = disjoint
             .last()
