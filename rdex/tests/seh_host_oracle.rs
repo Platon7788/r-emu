@@ -178,6 +178,44 @@ fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
     );
 }
 
+/// **Every case passes with its arena away from its preferred address**
+/// (task FLAKE-ROOT): the fallback placement is held to the whole oracle,
+/// not to one arena. A re-run of this binary under
+/// [`seh_fixture::PREFERRED_TAKEN_ENV`] occupies the preferred span before
+/// any arena, so every case runs at an address the host chose. (The first
+/// fallback tried, one reservation for all arenas, passed the arena test
+/// above and ended this whole run with an access violation in
+/// `a_try_ending_on_the_faulting_call_is_not_caught_on_either_side`.)
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn every_case_passes_with_its_arena_away_from_its_preferred_address() {
+    if !host_can_run_the_oracle() || std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some()
+    {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args([
+            "--nocapture",
+            "--skip",
+            "every_case_passes_with_its_arena_away_from_its_preferred_address",
+            "--skip",
+            "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+        ])
+        .env(seh_fixture::PREFERRED_TAKEN_ENV, "1")
+        .output()
+        .expect("re-running this binary");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && text.contains(" 0 failed") && text.contains("it sits at"),
+        "with every arena away from its preferred address, the oracle did not pass ({}):\n{text}",
+        output.status
+    );
+}
+
 #[test]
 fn a_windows_host_short_circuits_before_the_strict_check() {
     assert!(oracle_check(true, true));

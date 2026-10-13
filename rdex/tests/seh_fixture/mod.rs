@@ -188,6 +188,7 @@ pub mod win32 {
 
     pub const MEM_COMMIT: u32 = 0x1000;
     pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_RELEASE: u32 = 0x8000;
     pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READWRITE: u32 = 0x04;
     pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
@@ -207,6 +208,7 @@ pub mod win32 {
             allocation_type: u32,
             protect: u32,
         ) -> *mut c_void;
+        pub fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
         pub fn RtlAddFunctionTable(table: *const u8, count: u32, base: u64) -> u8;
         pub fn AddVectoredExceptionHandler(first: u32, handler: VectoredHandler) -> *mut c_void;
         pub fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
@@ -287,9 +289,70 @@ pub const SYNTH_RESULTS: u32 = 0x6000;
 /// sides: the DEP case calls into it.
 pub const SYNTH_DATA_PAGE: u32 = 0x7000;
 
+/// Set (to anything) in a run whose arenas must all take the fallback
+/// placement: the first [`Arena::new`] then occupies the whole preferred
+/// span before placing any arena (task FLAKE-ROOT; see
+/// `every_case_passes_with_its_arena_away_from_its_preferred_address`).
+pub const PREFERRED_TAKEN_ENV: &str = "RDEX_SEH_ARENAS_PREFERRED_TAKEN";
+
+/// How many attempts the fallback placement makes before it gives up.
+const FALLBACK_ATTEMPTS: usize = 64;
+
 impl Arena {
     pub fn new(index: u64) -> Self {
-        let base = ARENA_FIRST + index * ARENA_STRIDE;
+        let preferred = ARENA_FIRST + index * ARENA_STRIDE;
+        occupy_the_preferred_span_if_asked();
+        if let Some(arena) = Self::place(preferred) {
+            return arena;
+        }
+        // The preferred address is taken (task FLAKE-ROOT): an allocation
+        // ASLR placed — a thread stack, measured in 2 of 4,000 twenty-thread
+        // processes inside `unwind_host_oracle`'s span — failed an arena
+        // with error 487. The arena then goes where the host finds a free
+        // stride; the guest maps it at the same address, and the host's own
+        // placement (above 0x100_0000_0000) is as far from every guest band
+        // as the preferred one. Each arena stays its own allocation with a
+        // separate reservation above it: one reservation holding both
+        // changed what the host does with a call into the reserved page
+        // (`a_try_ending_on_the_faulting_call_is_not_caught_on_either_side`
+        // ended the process).
+        let mut last_error = 0;
+        for _ in 0..FALLBACK_ATTEMPTS {
+            // SAFETY: a probe reservation, released at once; it only asks
+            // the host where a free stride is.
+            let probe = unsafe {
+                win32::VirtualAlloc(
+                    std::ptr::null_mut(),
+                    ARENA_STRIDE as usize,
+                    win32::MEM_RESERVE,
+                    win32::PAGE_NOACCESS,
+                )
+            };
+            if probe.is_null() {
+                // SAFETY: reading the calling thread's last error.
+                last_error = unsafe { win32::GetLastError() };
+                continue;
+            }
+            // SAFETY: releasing the probe just reserved, by its base.
+            unsafe { win32::VirtualFree(probe, 0, win32::MEM_RELEASE) };
+            if let Some(arena) = Self::place(probe as u64) {
+                eprintln!(
+                    "seh arena {index}: its preferred address {preferred:#x} is taken in this process; it sits at {:#x}",
+                    arena.base
+                );
+                return arena;
+            }
+            // SAFETY: reading the calling thread's last error.
+            last_error = unsafe { win32::GetLastError() };
+        }
+        panic!(
+            "VirtualAlloc could not place arena {index}: its preferred address {preferred:#x} is taken, and {FALLBACK_ATTEMPTS} free strides the host named were taken again before the arena could be placed (last GetLastError = {last_error})"
+        );
+    }
+
+    /// The arena at `base` and its reservation above it, or `None` (and
+    /// nothing left allocated) when either cannot be placed there.
+    fn place(base: u64) -> Option<Self> {
         // SAFETY: a fresh allocation at an address chosen clear of every
         // guest band and of every other case's arena.
         let address = unsafe {
@@ -300,12 +363,9 @@ impl Arena {
                 win32::PAGE_EXECUTE_READWRITE,
             )
         };
-        assert!(
-            address as u64 == base,
-            "VirtualAlloc could not place arena {index} at {base:#x} (got {address:?}, GetLastError = {})",
-            // SAFETY: reading the calling thread's last error.
-            unsafe { win32::GetLastError() }
-        );
+        if address as u64 != base {
+            return None;
+        }
         // SAFETY: a reservation right above it, never committed.
         let reserved = unsafe {
             win32::VirtualAlloc(
@@ -315,13 +375,12 @@ impl Arena {
                 win32::PAGE_NOACCESS,
             )
         };
-        assert!(
-            reserved as u64 == base + ARENA_SIZE as u64,
-            "VirtualAlloc could not reserve the faulting region above arena {index} (got {reserved:?}, GetLastError = {})",
-            // SAFETY: reading the calling thread's last error.
-            unsafe { win32::GetLastError() }
-        );
-        Arena { base }
+        if reserved as u64 != base + ARENA_SIZE as u64 {
+            // SAFETY: releasing the arena just allocated, by its base.
+            unsafe { win32::VirtualFree(address, 0, win32::MEM_RELEASE) };
+            return None;
+        }
+        Some(Arena { base })
     }
 
     pub fn at(&self, offset: u64) -> u64 {
@@ -362,6 +421,36 @@ impl Arena {
         u64::from_le_bytes(self.host_read(address, 8).try_into().unwrap())
     }
 }
+
+/// Under [`PREFERRED_TAKEN_ENV`]: reserve the whole preferred span once,
+/// before any arena, so every arena takes the fallback placement.
+fn occupy_the_preferred_span_if_asked() {
+    static OCCUPIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    OCCUPIED.get_or_init(|| {
+        if std::env::var_os(PREFERRED_TAKEN_ENV).is_none() {
+            return;
+        }
+        let size = (FALLBACK_SPAN_ARENAS * ARENA_STRIDE) as usize;
+        // SAFETY: a reservation at the preferred span, never freed; nothing
+        // in this process has placed an arena yet.
+        let taken = unsafe {
+            win32::VirtualAlloc(
+                ARENA_FIRST as *mut _,
+                size,
+                win32::MEM_RESERVE,
+                win32::PAGE_NOACCESS,
+            )
+        };
+        assert_eq!(
+            taken as u64, ARENA_FIRST,
+            "{PREFERRED_TAKEN_ENV} is set but the preferred span at {ARENA_FIRST:#x} could not be occupied"
+        );
+    });
+}
+
+/// How many strides [`occupy_the_preferred_span_if_asked`] covers: past
+/// every index a case uses.
+const FALLBACK_SPAN_ARENAS: u64 = 64;
 
 // ---------------------------------------------------------------------------
 // The guest
