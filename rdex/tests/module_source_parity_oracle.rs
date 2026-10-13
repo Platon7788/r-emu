@@ -100,6 +100,64 @@ fn the_file_and_memory_doors_agree_and_a_hole_is_never_zeros() {
 /// (`rdex::rtti`) and the pointer-table scan (`rdex::pointer_tables`), over
 /// the blind RTTI fixtures and the C++ DLLs of System32 and SysWOW64 — see
 /// [`cxx`].
+/// O1 (task ARCH-AUDIT-3d fix round 1): `msedge.dll`, whose `.text` is one
+/// segment of more than 256 MiB, keeps its vtables without RTTI through
+/// both doors. On `12af10f7` the file door found 2 (its code scan refused
+/// the segment whole) and the memory door 62,476 (it read the module page
+/// by page and decoded 256 MiB); after the one body, both found 2 until
+/// the scan decoded up to its ceiling. Measured 2026-10-13 on this host:
+/// 66,458 through each door; the floor sits a little under it, and above
+/// the old memory door's 62,476. Edge's own `msedge.dll` (EdgeCore or
+/// WebView2) is on every Windows 11 host; strict mode fails without it.
+#[test]
+fn msedge_keeps_its_vtables_without_rtti_through_both_doors() {
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        const FLOOR_RTTILESS: usize = 65_000;
+        let found = ["EdgeCore", "EdgeWebView/Application"]
+            .iter()
+            .filter_map(|dir| {
+                std::fs::read_dir(format!("C:/Program Files (x86)/Microsoft/{dir}")).ok()
+            })
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("msedge.dll"))
+            .find(|path| path.exists());
+        let Some(path) = found else {
+            assert!(
+                std::env::var("RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE").as_deref() != Ok("1"),
+                "RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE=1 and no msedge.dll under EdgeCore or EdgeWebView: the O1 pin did not run"
+            );
+            eprintln!("skipping: no msedge.dll on this host");
+            return;
+        };
+        let file = std::fs::read(&path).expect("msedge.dll readable");
+        let image = rdex::pe_image::PeImage::load(&file).expect("msedge.dll loads");
+        let mut memory = remu64::memory::OwnedMemory::new();
+        image.map_into(&mut memory).expect("maps");
+        let on_file = rdex::rtti::recover_types_typed(&image, None).expect("file door");
+        let in_memory = rdex::rtti::recover_types_from_memory_typed(&memory, image.base(), None)
+            .expect("memory door");
+        eprintln!(
+            "msedge.dll: {} / {} vtables without RTTI (file / memory)",
+            on_file.rttiless.len(),
+            in_memory.rttiless.len()
+        );
+        for (door, info) in [("file", &on_file), ("memory", &in_memory)] {
+            assert!(
+                info.rttiless.len() >= FLOOR_RTTILESS,
+                "msedge.dll, {door} door: {} vtables without RTTI, below the floor of {FLOOR_RTTILESS}",
+                info.rttiless.len()
+            );
+        }
+        assert_eq!(on_file.rttiless, in_memory.rttiless);
+        assert_eq!(on_file.vtables, in_memory.vtables);
+    }
+}
+
 #[test]
 fn the_type_recovery_and_pointer_table_doors_agree_and_a_hole_is_never_zeros() {
     if !host_can_run_the_oracle() {

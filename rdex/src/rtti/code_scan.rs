@@ -762,13 +762,12 @@ fn scan_with(
                 continue;
             }
             decoded_memory.insert(from, to);
-            // The ceiling, per segment, before it is decoded (as 12af10f7
-            // checked it): a segment that would pass it is refused whole.
-            if facts.decoded + bytes.len() as u64 > ceiling {
+            if facts.decoded >= ceiling {
                 facts.capped = Some("MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE");
                 return Ok(facts);
             }
-            let budget = bytes.len() as u64;
+            // What this segment may decode: all of it, or up to the ceiling.
+            let budget = (bytes.len() as u64).min(ceiling - facts.decoded);
             let before = facts.decoded;
             facts.decoded += budget;
             let mut decoder = Decoder::with_ip(bitness, &bytes[..], ip, DecoderOptions::NONE);
