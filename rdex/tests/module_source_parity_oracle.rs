@@ -35,6 +35,16 @@
 //!   not read (an import address table behind a lookup table) must leave the
 //!   answer what it was with the page there. Neither is ever an answer read
 //!   from zeros.
+//! * **The rebuild** (task ARCH-AUDIT-3c). `pe_imports_rebuild` has a
+//!   memory door only, so it is held to the import walk's memory door where
+//!   the two claim the same facts. (a) Its delay-load door, with no loaded
+//!   modules, gives the walk's imports slot for slot, or the walk's refusal
+//!   whole (`PeImportsRebuildError::DelayDirectory`); its IAT-range door over
+//!   directory 12 finds exactly the walk's import slots non-zero. (b) A page
+//!   under the delay-load descriptors, a delay name table or a delay
+//!   hint/name entry is refused with the walk's own refusal, value for
+//!   value; a page under a delay-load IAT or under the IAT range, which the
+//!   rebuild reads and the walk does not, is refused `Unreadable` by it.
 //! * **Floors** on what was compared, so the oracle cannot pass having
 //!   compared nothing: modules of each width, debug entries, `.pdata`
 //!   entries, export, import and delay-load directories and entries, and
@@ -718,9 +728,13 @@ mod host {
     };
     use rdex::pe_image::{PeImage, mapped_data_directory};
     use rdex::pe_imports::{
-        ImportNote, PeImport, PeImportsError, read_pe_delay_imports_from_memory_typed,
-        read_pe_delay_imports_typed, read_pe_imports_from_memory_with_notes_typed,
-        read_pe_imports_with_notes_typed,
+        ImportNote, PeImport, PeImportsError, iat_range_from_memory,
+        read_pe_delay_imports_from_memory_typed, read_pe_delay_imports_typed,
+        read_pe_imports_from_memory_with_notes_typed, read_pe_imports_with_notes_typed,
+    };
+    use rdex::pe_imports_rebuild::{
+        PeImportsRebuildError, RebuiltImports, rebuild_delay_imports_from_memory_typed,
+        rebuild_imports_from_memory_typed,
     };
     use rdex::pe_load_note::LoadNote;
     use remu64::memory::{MemoryTrait, OwnedMemory};
@@ -771,6 +785,23 @@ mod host {
     const FLOOR_IAT_HOLES: usize = 115;
     const FLOOR_DELAY_HOLES: usize = 130;
     const FLOOR_DELAY_STRING_HOLES: usize = 15;
+    // Task ARCH-AUDIT-3c, the rebuild (`pe_imports_rebuild`) held to the
+    // import walk's memory door where the two claim the same facts.
+    // Measured 2026-10-13 on this host over the same 96 modules: 72
+    // delay-load directories and 14,648 delay-load imports rebuilt, each
+    // the walk's; 94 IAT ranges whose 32,378 non-zero slots are exactly the
+    // walk's import slots; 144 holes under delay-load descriptors and name
+    // tables and 19 under a delay hint/name entry, each refused with the
+    // walk's refusal; 72 under a delay-load IAT and 94 under an IAT range,
+    // each refused `Unreadable` by the rebuild.
+    const FLOOR_REBUILD_DELAY_DIRECTORIES: usize = 65;
+    const FLOOR_REBUILD_DELAY_IMPORTS: usize = 13_000;
+    const FLOOR_REBUILD_IAT_RANGES: usize = 88;
+    const FLOOR_REBUILD_IAT_SLOTS: usize = 29_000;
+    const FLOOR_REBUILD_DELAY_HOLES: usize = 130;
+    const FLOOR_REBUILD_DELAY_STRING_HOLES: usize = 15;
+    const FLOOR_REBUILD_DELAY_IAT_HOLES: usize = 65;
+    const FLOOR_REBUILD_IAT_RANGE_HOLES: usize = 88;
 
     #[derive(Default, Debug)]
     struct Tally {
@@ -803,6 +834,23 @@ mod host {
         delay_holes: usize,
         /// Holes under a delay hint/name entry on a page of its own.
         delay_string_holes: usize,
+        /// Delay-load directories the rebuild and the walk both read.
+        rebuild_delay_directories: usize,
+        /// Delay-load imports the rebuild gave, each equal to the walk's.
+        rebuild_delay_imports: usize,
+        /// IAT ranges (directory 12) the rebuild read.
+        rebuild_iat_ranges: usize,
+        /// Non-zero IAT slots the rebuild read, each the slot of one of the
+        /// walk's imports.
+        rebuild_iat_slots: usize,
+        /// Holes under delay-load descriptors and name tables, rebuilt.
+        rebuild_delay_holes: usize,
+        /// Holes under a delay hint/name entry, rebuilt.
+        rebuild_delay_string_holes: usize,
+        /// Holes under a delay-load IAT, which the rebuild reads.
+        rebuild_delay_iat_holes: usize,
+        /// Holes under an IAT range the rebuild reads.
+        rebuild_iat_range_holes: usize,
     }
 
     /// The sample: every path of both coverage lists present on this host.
@@ -1020,6 +1068,46 @@ mod host {
                 tally.delay_string_holes,
                 FLOOR_DELAY_STRING_HOLES,
             ),
+            (
+                "delay-load directories rebuilt",
+                tally.rebuild_delay_directories,
+                FLOOR_REBUILD_DELAY_DIRECTORIES,
+            ),
+            (
+                "delay-load imports rebuilt",
+                tally.rebuild_delay_imports,
+                FLOOR_REBUILD_DELAY_IMPORTS,
+            ),
+            (
+                "IAT ranges rebuilt",
+                tally.rebuild_iat_ranges,
+                FLOOR_REBUILD_IAT_RANGES,
+            ),
+            (
+                "IAT slots rebuilt",
+                tally.rebuild_iat_slots,
+                FLOOR_REBUILD_IAT_SLOTS,
+            ),
+            (
+                "delay-load holes rebuilt",
+                tally.rebuild_delay_holes,
+                FLOOR_REBUILD_DELAY_HOLES,
+            ),
+            (
+                "delay-load hint/name holes rebuilt",
+                tally.rebuild_delay_string_holes,
+                FLOOR_REBUILD_DELAY_STRING_HOLES,
+            ),
+            (
+                "delay-load IAT holes rebuilt",
+                tally.rebuild_delay_iat_holes,
+                FLOOR_REBUILD_DELAY_IAT_HOLES,
+            ),
+            (
+                "IAT range holes rebuilt",
+                tally.rebuild_iat_range_holes,
+                FLOOR_REBUILD_IAT_RANGE_HOLES,
+            ),
         ];
         for (what, compared, floor) in floors {
             assert!(
@@ -1076,6 +1164,7 @@ mod host {
             ));
         }
         compare_name_readers(name, image, &read_back, &memory, tally, failures);
+        compare_rebuild(name, image, &memory, tally, failures);
         if let Ok(entries) = &debug_file {
             tally.debug_entries += entries.len();
         }
@@ -1165,6 +1254,7 @@ mod host {
         }
 
         holes_under_name_readers(name, image, &mut memory, tally, failures);
+        holes_under_rebuild(name, image, &mut memory, tally, failures);
 
         // (b) A hole in the middle of the `.pdata` table.
         if let (Some((directory_rva, directory_size)), Ok(table)) =
@@ -1638,6 +1728,240 @@ mod host {
                     import_unreadable,
                     failures,
                 );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The rebuild (task ARCH-AUDIT-3c)
+    // -----------------------------------------------------------------------
+
+    type Rebuilt = Result<RebuiltImports, PeImportsRebuildError>;
+
+    /// The rebuild's delay-load door with no loaded modules: every slot's
+    /// import comes from its descriptor's own table, so the answer claims
+    /// what the walk claims.
+    fn rebuild_delay(memory: &OwnedMemory, base: u64) -> Rebuilt {
+        let exports_of = |_: u64| None;
+        rebuild_delay_imports_from_memory_typed(memory, base, &[], &exports_of)
+    }
+
+    /// The rebuild's IAT-range door over directory 12, when the module
+    /// declares one.
+    fn rebuild_range(memory: &OwnedMemory, base: u64) -> Option<Rebuilt> {
+        let range = iat_range_from_memory(memory, base).ok().flatten()?;
+        let exports_of = |_: u64| None;
+        Some(rebuild_imports_from_memory_typed(
+            memory,
+            base,
+            range,
+            &[],
+            &exports_of,
+        ))
+    }
+
+    /// The walk's imports as the rebuild lists them: one per slot (the
+    /// last listing of a slot wins, as the rebuild's table does), by slot.
+    fn per_slot(imports: &[PeImport]) -> Vec<PeImport> {
+        let by_slot: std::collections::BTreeMap<u32, &PeImport> = imports
+            .iter()
+            .map(|import| (import.iat_rva, import))
+            .collect();
+        by_slot.into_values().cloned().collect()
+    }
+
+    /// (a) for the rebuild: its delay-load door against the walk's memory
+    /// door — the same imports, slot for slot, or the walk's refusal carried
+    /// whole — and its IAT-range door against the walk's import list: the
+    /// range's non-zero slots are exactly the walk's import slots.
+    fn compare_rebuild(
+        name: &str,
+        image: &PeImage,
+        memory: &OwnedMemory,
+        tally: &mut Tally,
+        failures: &mut Vec<String>,
+    ) {
+        let base = image.base();
+        let walked = read_pe_delay_imports_from_memory_typed(memory, base);
+        match (&walked, rebuild_delay(memory, base)) {
+            (Ok(walked), Ok(rebuilt)) => {
+                let expected = per_slot(walked);
+                if rebuilt.imports != expected || !rebuilt.unresolved.is_empty() {
+                    failures.push(format!(
+                        "{name}: the rebuild's delay-load imports differ from the walk's: {} imports and {} unresolved, against {} slots",
+                        rebuilt.imports.len(),
+                        rebuilt.unresolved.len(),
+                        expected.len()
+                    ));
+                } else if image.data_directory_rva(DELAY_IMPORT).is_some() {
+                    tally.rebuild_delay_directories += 1;
+                    tally.rebuild_delay_imports += rebuilt.imports.len();
+                }
+            }
+            (Err(walked), Err(PeImportsRebuildError::DelayDirectory(rebuilt)))
+                if walked == &rebuilt => {}
+            (walked, rebuilt) => failures.push(format!(
+                "{name}: delay-load imports: the walk {:?}, the rebuild {:?}",
+                walked.as_ref().map(Vec::len),
+                rebuilt.as_ref().map(|r| r.imports.len())
+            )),
+        }
+
+        let Some(range) = rebuild_range(memory, base) else {
+            return;
+        };
+        let Ok((imports, notes)) = read_pe_imports_from_memory_with_notes_typed(memory, base)
+        else {
+            return;
+        };
+        if !notes.is_empty() {
+            return;
+        }
+        match range {
+            Ok(rebuilt) => {
+                let mut slots: Vec<u32> = rebuilt.unresolved_rvas();
+                slots.extend(rebuilt.imports.iter().map(|import| import.iat_rva));
+                slots.sort_unstable();
+                let mut expected: Vec<u32> = imports.iter().map(|import| import.iat_rva).collect();
+                expected.sort_unstable();
+                expected.dedup();
+                if slots != expected {
+                    failures.push(format!(
+                        "{name}: the IAT range's non-zero slots are not the walk's import slots: {} against {}",
+                        slots.len(),
+                        expected.len()
+                    ));
+                } else {
+                    tally.rebuild_iat_ranges += 1;
+                    tally.rebuild_iat_slots += slots.len();
+                }
+            }
+            Err(error) => failures.push(format!(
+                "{name}: the walk reads the imports and the rebuild refuses their IAT range: {error}"
+            )),
+        }
+    }
+
+    /// (b) for the rebuild: a page under its delay-load descriptors, a
+    /// delay name table or a delay hint/name entry is refused with the
+    /// walk's refusal (the walk's memory door's, value for value); a page
+    /// under a delay-load IAT or under the IAT range — which the rebuild
+    /// reads and the walk does not — is refused `Unreadable` by the
+    /// rebuild. Never an answer read from zeros.
+    fn holes_under_rebuild(
+        name: &str,
+        image: &PeImage,
+        memory: &mut OwnedMemory,
+        tally: &mut Tally,
+        failures: &mut Vec<String>,
+    ) {
+        let base = image.base();
+        let size_of_image = image.size_of_image();
+        let usable =
+            |page: u64, taken: &[u64]| page != 0 && page < size_of_image && !taken.contains(&page);
+        let width: u32 = if image.is_64_bit() { 8 } else { 4 };
+        let ordinal_flag: u64 = if image.is_64_bit() { 1 << 63 } else { 1 << 31 };
+        let unreadable =
+            |answer: &Rebuilt| matches!(answer, Err(PeImportsRebuildError::Unreadable { .. }));
+
+        // The delay-load directory.
+        if let (Some(directory), Ok(walked)) = (
+            image.data_directory_rva(DELAY_IMPORT),
+            read_pe_delay_imports_from_memory_typed(memory, base),
+        ) && !walked.is_empty()
+        {
+            let iat = u32_at(memory, base, directory + 12);
+            let table = u32_at(memory, base, directory + 16);
+            let mut pages = vec![
+                (
+                    "the delay-load descriptors",
+                    page_of(u64::from(directory)),
+                    true,
+                ),
+                ("a delay-load name table", page_of(u64::from(table)), true),
+            ];
+            let taken: Vec<u64> = pages.iter().map(|&(_, page, _)| page).collect();
+            let thunk = |rva: u32| -> u64 {
+                if width == 8 {
+                    memory.read_u64(base + u64::from(rva)).unwrap_or(0)
+                } else {
+                    u64::from(u32_at(memory, base, rva))
+                }
+            };
+            if let Some(page) = (0..256u32)
+                .map(|index| thunk(table + index * width))
+                .take_while(|&value| value != 0)
+                .filter(|&value| value & ordinal_flag == 0)
+                .map(|value| page_of(value & 0xFFFF_FFFF))
+                .find(|&page| usable(page, &taken))
+            {
+                pages.push(("a delay-load hint/name entry", page, true));
+            }
+            let taken: Vec<u64> = pages.iter().map(|&(_, page, _)| page).collect();
+            let iat = page_of(u64::from(iat));
+            if usable(iat, &taken) {
+                pages.push(("a delay-load import address table", iat, false));
+            }
+            for (kind, page, walked_reads_it) in pages {
+                if !usable(page, &[]) {
+                    continue;
+                }
+                let (walk, rebuilt) = with_hole(memory, base, page, |memory| {
+                    (
+                        read_pe_delay_imports_from_memory_typed(memory, base),
+                        rebuild_delay(memory, base),
+                    )
+                });
+                let ok = if walked_reads_it {
+                    match (&walk, &rebuilt) {
+                        (
+                            Err(walk @ PeImportsError::Unreadable { .. }),
+                            Err(PeImportsRebuildError::DelayDirectory(rebuilt)),
+                        ) => walk == rebuilt,
+                        _ => false,
+                    }
+                } else {
+                    // The walk reads no IAT, the rebuild every slot. When
+                    // the page holds something the walk reads too, the walk
+                    // refuses it first, and the rebuild with it.
+                    match (&walk, &rebuilt) {
+                        (Ok(_), rebuilt) => unreadable(rebuilt),
+                        (
+                            Err(walk @ PeImportsError::Unreadable { .. }),
+                            Err(PeImportsRebuildError::DelayDirectory(rebuilt)),
+                        ) => walk == rebuilt,
+                        _ => false,
+                    }
+                };
+                match (kind, walked_reads_it) {
+                    (_, false) => tally.rebuild_delay_iat_holes += 1,
+                    ("a delay-load hint/name entry", _) => tally.rebuild_delay_string_holes += 1,
+                    _ => tally.rebuild_delay_holes += 1,
+                }
+                if !ok {
+                    failures.push(format!(
+                        "{name}: the page at RVA {page:#x} under {kind} removed: the walk {:?}, the rebuild {:?}",
+                        walk.as_ref().map(Vec::len),
+                        rebuilt.as_ref().map(|r| r.imports.len())
+                    ));
+                }
+            }
+        }
+
+        // The IAT range.
+        if let Some(Ok(_)) = rebuild_range(memory, base)
+            && let Ok(Some((rva, _))) = iat_range_from_memory(memory, base)
+        {
+            let page = page_of(u64::from(rva));
+            if usable(page, &[]) {
+                let rebuilt = with_hole(memory, base, page, |memory| rebuild_range(memory, base));
+                tally.rebuild_iat_range_holes += 1;
+                if !rebuilt.as_ref().is_some_and(unreadable) {
+                    failures.push(format!(
+                        "{name}: the page at RVA {page:#x} under the IAT range removed: the rebuild {:?}",
+                        rebuilt.map(|r| r.map(|r| r.unresolved.len()))
+                    ));
+                }
             }
         }
     }
