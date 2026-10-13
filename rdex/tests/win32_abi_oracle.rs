@@ -88,6 +88,8 @@
 //! CPU is the point of this file, as JITting an instruction is the point of
 //! `remu64/tests/differential/`.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many cases have skipped. Nothing reads it at runtime; it exists so a
@@ -222,6 +224,8 @@ mod counts {
         decorated: HashMap<String, BTreeSet<u32>>,
         undecorated: HashSet<String>,
         libraries: usize,
+        /// The libraries that could not be read (task HOSTREAD).
+        unread: crate::host_files::HostFiles,
     }
 
     /// The index, read once per test binary.
@@ -247,6 +251,7 @@ mod counts {
         let mut decorated: HashMap<String, BTreeSet<u32>> = HashMap::new();
         let mut undecorated: HashSet<String> = HashSet::new();
         let mut libraries = 0;
+        let mut unread = crate::host_files::HostFiles::new();
 
         for directory in directories {
             let Ok(entries) = std::fs::read_dir(directory) else {
@@ -260,7 +265,7 @@ mod counts {
                 {
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(&path) else {
+                let Some(bytes) = unread.read(&path) else {
                     continue;
                 };
                 libraries += 1;
@@ -274,6 +279,7 @@ mod counts {
             decorated,
             undecorated,
             libraries,
+            unread,
         }
     }
 
@@ -395,9 +401,10 @@ mod counts {
         assert!(
             decorations.libraries >= 100,
             "only {} import libraries were readable under {:?}; the SDK directory exists but is \
-             empty enough that an agreement below would mean nothing",
+             empty enough that an agreement below would mean nothing; {}",
             decorations.libraries,
-            directories
+            directories,
+            decorations.unread.report()
         );
 
         let shims = registered();
@@ -551,8 +558,9 @@ mod counts {
         );
 
         eprintln!(
-            "win32 argument counts: {confirmed_stdcall} __stdcall and {confirmed_cdecl} __cdecl registrations confirmed against {} import libraries, {confirmed_x64_only} 64-bit-only registrations confirmed absent from them; {} unresolved",
+            "win32 argument counts: {confirmed_stdcall} __stdcall and {confirmed_cdecl} __cdecl registrations confirmed against {} import libraries ({}), {confirmed_x64_only} 64-bit-only registrations confirmed absent from them; {} unresolved",
             decorations.libraries,
+            decorations.unread.summary(),
             unresolved.len()
         );
     }

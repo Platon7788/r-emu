@@ -81,6 +81,7 @@
 //! process-wide lock because dbghelp is not thread-safe.
 
 mod cxx_fixture;
+mod host_files;
 mod pe_fixture;
 mod rtti_fixture;
 #[path = "demangle_oracle/spelling.rs"]
@@ -785,14 +786,15 @@ mod compare {
         for path in SAMPLE_MODULES {
             // An absent sample is a different Windows build, not a red: it
             // is skipped by name and the floor below judges what is left.
-            let bytes = match std::fs::read(path) {
+            let bytes = match crate::host_files::read(path) {
                 Ok(bytes) => bytes,
-                Err(error) => {
+                Err(error) if error.is_absent() => {
                     eprintln!(
                         "skipping `{path}`: {error} (the floor decides whether enough remains)"
                     );
                     continue;
                 }
+                Err(error) => panic!("this host cannot read {error}"),
             };
             let names = type_descriptor_names(&bytes);
             eprintln!("{path}: {} type descriptors", names.len());

@@ -71,6 +71,7 @@
 //! `tests/` is a separate crate and is deliberately exempt: calling the host's
 //! loader and reading the image it mapped is the entire point of the file.
 
+mod host_files;
 mod pe_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -509,8 +510,7 @@ mod oracle {
         let mut patched_bytes = 0u64;
 
         for path in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let mapping = compare_mapping(path, &file).unwrap_or_else(|error| {
                 panic!(
                     "the host refused to map `{path}` as an image resource (GetLastError = {error}); this oracle's reference is that mapping, so there is nothing to compare against"
@@ -668,11 +668,12 @@ mod oracle {
         let mut differing = Vec::new();
         let mut notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut corpus_seen = Vec::new();
+        let mut unread = crate::host_files::HostFiles::new();
 
         for path in corpus() {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             seen += 1;
-            let Ok(file) = std::fs::read(&path) else {
+            let Some(file) = unread.read(&path) else {
                 continue;
             };
             let Some((_, time_date_stamp, subsystem)) = header_of(&file) else {
@@ -737,7 +738,8 @@ mod oracle {
             }
         }
         eprintln!(
-            "pe-load oracle (corpus): {seen} files seen, {not_a_pe} not a PE, {} the host would not map as an image ({} of them mapped as a flat datafile instead), {} already loaded in this process, {} .NET images refused by design, {compared} compared byte for byte ({compared_bytes} bytes, {relocated} relocated by the host with {applied} sites applied, {patched_bytes} hotpatched byte(s) excluded)",
+            "pe-load oracle (corpus): {seen} files seen ({}), {not_a_pe} not a PE, {} the host would not map as an image ({} of them mapped as a flat datafile instead), {} already loaded in this process, {} .NET images refused by design, {compared} compared byte for byte ({compared_bytes} bytes, {relocated} relocated by the host with {applied} sites applied, {patched_bytes} hotpatched byte(s) excluded)",
+            unread.summary(),
             host_declined.values().map(Vec::len).sum::<usize>() + as_datafile.len(),
             as_datafile.len(),
             already_loaded.len(),
@@ -795,7 +797,8 @@ mod oracle {
         );
         assert!(
             compared >= 300,
-            "only {compared} corpus files were compared; the floor is 300"
+            "only {compared} corpus files were compared; the floor is 300; {}",
+            unread.report()
         );
         assert!(
             patched_bytes * 1000 < compared_bytes,
@@ -914,8 +917,9 @@ mod oracle {
         let mut only_lenient: Vec<String> = Vec::new();
         let mut notes: BTreeMap<String, usize> = BTreeMap::new();
         let mut failures = Vec::new();
+        let mut unread = crate::host_files::HostFiles::new();
         for path in &paths {
-            let Ok(file) = std::fs::read(path) else {
+            let Some(file) = unread.read(path) else {
                 continue;
             };
             if header_of(&file).is_none() {
@@ -1004,7 +1008,8 @@ mod oracle {
             }
         }
         eprintln!(
-            "pe-load oracle (lenient parity): {identical} files identical under load() and load_lenient() (bytes and diagnostics), {not_a_pe} not a PE, {} refused by both, {} accepted only leniently",
+            "pe-load oracle (lenient parity): {identical} files identical under load() and load_lenient() (bytes and diagnostics), {}, {not_a_pe} not a PE, {} refused by both, {} accepted only leniently",
+            unread.summary(),
             both_refused.values().sum::<usize>(),
             only_lenient.len()
         );
@@ -1028,7 +1033,8 @@ mod oracle {
         );
         assert!(
             identical >= 300,
-            "only {identical} corpus files were compared under both policies; the floor is 300"
+            "only {identical} corpus files were compared under both policies; the floor is 300; {}",
+            unread.report()
         );
         assert!(
             notes.get("PE0014").copied().unwrap_or(0) >= 100,
@@ -1272,8 +1278,7 @@ mod oracle {
 
         let mut total_sites = 0u64;
         for path in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let first = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
             // A delta with bits set across several bytes. `0x1_0000_0000`
@@ -1408,8 +1413,7 @@ mod oracle {
         ];
         for dll in dlls {
             let path = format!("{root}\\{dll}");
-            let file =
-                std::fs::read(&path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+            let file = crate::host_files::read_or_panic(&path);
             files.push((dll.to_string(), file));
         }
 

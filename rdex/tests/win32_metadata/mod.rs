@@ -227,9 +227,7 @@ pub fn problems_of(
 }
 
 fn read_manifest(root: &std::path::Path) -> Result<String, String> {
-    std::fs::read(root.join(MANIFEST))
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+    crate::host_files::read_to_string(root.join(MANIFEST)).map_err(|failure| failure.to_string())
 }
 
 /// The bytes of pinned file `name`, only when it exists, its SHA-256 is the
@@ -250,7 +248,7 @@ pub fn open_in(root: &std::path::Path, name: &str) -> Result<Vec<u8>, Missing> {
             "{name} is not in PINNED, so no digest says what it should be"
         )]));
     };
-    let bytes = std::fs::read(root.join(name)).map_err(|e| e.to_string());
+    let bytes = crate::host_files::read(root.join(name)).map_err(|failure| failure.to_string());
     let problems = problems_of(root, name, pinned, &read_manifest(root), &bytes);
     match bytes {
         Ok(bytes) if problems.is_empty() => Ok(bytes),
@@ -264,7 +262,7 @@ pub fn verify_store(root: &std::path::Path) -> Result<Vec<&'static str>, Vec<Str
     let manifest = read_manifest(root);
     let mut problems = Vec::new();
     for (name, pinned, _) in PINNED {
-        let bytes = std::fs::read(root.join(name)).map_err(|e| e.to_string());
+        let bytes = crate::host_files::read(root.join(name)).map_err(|failure| failure.to_string());
         for problem in problems_of(root, name, pinned, &manifest, &bytes) {
             if !problems.contains(&problem) {
                 problems.push(problem);

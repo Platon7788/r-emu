@@ -31,6 +31,7 @@
 //! (fix round 1: every committed input passes in both).
 
 mod fuzz_oracles;
+mod host_files;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -454,11 +455,12 @@ fn every_saved_demangle_corpus_input_holds_to_its_oracle() {
     let dir = std::env::var_os("RDEX_FUZZ_CORPUS").expect("RDEX_FUZZ_CORPUS names the corpus");
     let mut inputs = 0usize;
     let mut findings = Vec::new();
+    let mut unread = host_files::HostFiles::new();
     for entry in std::fs::read_dir(&dir)
         .expect("the corpus directory")
         .flatten()
     {
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let Some(bytes) = unread.read(entry.path()) else {
             continue;
         };
         inputs += 1;
@@ -467,10 +469,11 @@ fn every_saved_demangle_corpus_input_holds_to_its_oracle() {
         }
     }
     eprintln!(
-        "demangle corpus: {inputs} inputs, {} findings",
+        "demangle corpus: {inputs} inputs ({}), {} findings",
+        unread.summary(),
         findings.len()
     );
-    assert!(inputs > 0, "the corpus is empty");
+    assert!(inputs > 0, "the corpus is empty; {}", unread.report());
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
@@ -495,8 +498,9 @@ fn measure_the_heap_work() {
     let mut inputs = 0usize;
     let mut per_byte_ns = 0f64;
     let mut small_max = std::time::Duration::ZERO;
+    let mut unread = host_files::HostFiles::new();
     for path in files {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = unread.read(&path) else {
             continue;
         };
         let Some((&which, stream)) = bytes.split_first() else {
@@ -517,9 +521,10 @@ fn measure_the_heap_work() {
         }
     }
     eprintln!(
-        "heap inputs: {inputs}; most per byte (inputs of 4 KiB or more): {per_byte_ns:.0} ns; most for an input under 4 KiB: {small_max:?}"
+        "heap inputs: {inputs} ({}); most per byte (inputs of 4 KiB or more): {per_byte_ns:.0} ns; most for an input under 4 KiB: {small_max:?}",
+        unread.summary()
     );
-    assert!(inputs > 0, "no heap input was found");
+    assert!(inputs > 0, "no heap input was found; {}", unread.report());
 }
 
 /// The bytes of the stream `want` in a metadata root, by its header.
@@ -854,8 +859,10 @@ fn calibrate_the_image_cpu_slope() {
         "windows.storage.dll",
         "mshtml.dll",
     ] {
-        if let Ok(file) = std::fs::read(format!("{root}\\System32\\{dll}")) {
-            inputs.push((dll.to_string(), true, file));
+        match host_files::read(format!("{root}\\System32\\{dll}")) {
+            Ok(file) => inputs.push((dll.to_string(), true, file)),
+            Err(failure) if failure.is_absent() => eprintln!("not measured: {failure}"),
+            Err(failure) => panic!("this host cannot read {failure}"),
         }
     }
     // (present, cpu in ns) per family: synthetic, real.
@@ -926,6 +933,7 @@ fn measure_the_aliasing_factor() {
         .collect();
     let mut factors: Vec<(f64, String)> = Vec::new();
     let (mut read, mut refused) = (0usize, 0usize);
+    let mut unread = host_files::HostFiles::new();
     while let Some(dir) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -942,7 +950,7 @@ fn measure_the_aliasing_factor() {
             {
                 continue;
             }
-            let Ok(file) = std::fs::read(&path) else {
+            let Some(file) = unread.read(&path) else {
                 continue;
             };
             read += 1;
@@ -956,12 +964,13 @@ fn measure_the_aliasing_factor() {
     }
     factors.sort_by(|a, b| a.0.total_cmp(&b.0));
     let n = factors.len();
-    assert!(n > 1000, "only {n} DLLs loaded");
+    assert!(n > 1000, "only {n} DLLs loaded; {}", unread.report());
     let p99 = &factors[(n * 99 / 100).min(n - 1)];
     let median = &factors[n / 2];
     let max = &factors[n - 1];
     eprintln!(
-        "aliasing factor over {n} DLLs ({read} read, {refused} refused): median {:.6}, p99 {:.6} ({}), max {:.6} ({}); {} above 1",
+        "aliasing factor over {n} DLLs ({read} read, {}, {refused} refused): median {:.6}, p99 {:.6} ({}), max {:.6} ({}); {} above 1",
+        unread.summary(),
         median.0,
         p99.0,
         p99.1,

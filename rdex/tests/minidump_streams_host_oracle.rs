@@ -123,6 +123,7 @@
 //! calling the host is the point of this file.
 
 mod dump_fixture;
+mod host_files;
 
 /// The strict-mode variable. `cargo xtask gate` sets it; `xtask` has a test
 /// that derives `ORACLE_STRICT_ENV` from the sources and fails if a name
@@ -536,8 +537,7 @@ mod oracle {
                 );
                 base
             };
-            let file = std::fs::read(UNLOADED_DLL_PATH)
-                .unwrap_or_else(|error| panic!("reading {UNLOADED_DLL_PATH}: {error}"));
+            let file = crate::host_files::read_or_panic(UNLOADED_DLL_PATH);
             let unloaded_size = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("PeImage::load({UNLOADED_DLL_PATH}): {error:#}"))
                 .size_of_image();

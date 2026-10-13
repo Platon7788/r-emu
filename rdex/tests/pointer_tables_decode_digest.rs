@@ -16,7 +16,8 @@
 //! # How to compare two revisions
 //!
 //! 1. Check the base out apart, e.g. `git worktree add --detach D:\base <rev>`.
-//! 2. Copy this file into it.
+//! 2. Copy this file and `rdex/tests/host_files/` (std only, task HOSTREAD)
+//!    into it.
 //! 3. In each tree, with a **separate target directory** per revision:
 //!    `R13_DIGEST_OUT=<file> cargo test --release -p rdex --test pointer_tables_decode_digest -- --ignored --nocapture`
 //!    and again with `--no-default-features --features serde`.
@@ -24,6 +25,8 @@
 //!
 //! The ratio column is the measurement behind
 //! `rdex::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE`.
+
+mod host_files;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -151,9 +154,13 @@ fn digest_of_the_pointer_tables_and_their_decode_work() {
     paths.extend(chromium());
     let mut out = String::new();
     for path in paths {
-        let Ok(file) = std::fs::read(&path) else {
-            eprintln!("not on this host: {}", path.display());
-            continue;
+        let file = match host_files::read(&path) {
+            Ok(file) => file,
+            Err(failure) if failure.is_absent() => {
+                eprintln!("not on this host: {failure}");
+                continue;
+            }
+            Err(failure) => panic!("this host cannot read {failure}"),
         };
         let image = PeImage::load(&file).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
         let pdata = rdex::read_pe_exception_directory(&image).unwrap_or_default();

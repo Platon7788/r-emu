@@ -73,6 +73,8 @@
 //! stream** only — never type information, whose `LF_FIELDLIST` recursion the
 //! `pdb` crate does not bound.
 
+mod host_files;
+
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 mod cxx_fixture;
 mod symbol_store;
@@ -1853,10 +1855,13 @@ fn the_map_is_measured_against_the_pdbs_it_does_not_need() {
     // one failure below rather than one per strict run.
     let mut not_compared: Vec<String> = Vec::new();
     for path in REFERENCE_MODULES {
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("not compared: {path} is not on this host");
-            not_compared.push(format!("{path} (not on this host)"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                eprintln!("not compared: {failure}");
+                not_compared.push(failure.to_string());
+                continue;
+            }
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
         let pdb_path = match store_pdb(&image) {
@@ -2161,10 +2166,13 @@ fn the_x86_map_is_measured_against_the_pdb_and_states_no_extent() {
     let mut eh_unmeasured: Vec<String> = Vec::new();
     let mut eh_thunks_measured = 0usize;
     for path in WOW64_MODULES {
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("not compared: {path} is not on this host");
-            not_compared.push(format!("{path} (not on this host)"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                eprintln!("not compared: {failure}");
+                not_compared.push(failure.to_string());
+                continue;
+            }
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
         assert!(!image.is_64_bit(), "{path} is a PE32 image");
@@ -2422,9 +2430,13 @@ fn rtti_data_symbols_sit_where_the_pdb_puts_them() {
     // smaller count.
     let mut not_compared: Vec<String> = Vec::new();
     for path in REFERENCE_MODULES {
-        let Ok(bytes) = std::fs::read(path) else {
-            not_compared.push(format!("{path} (not on this host)"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                eprintln!("not compared: {failure}");
+                not_compared.push(failure.to_string());
+                continue;
+            }
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
         let pdb_path = match store_pdb(&image) {
@@ -2960,10 +2972,13 @@ fn held_out_images_hold_every_discovery_source_at_zero_false_starts() {
     // Task HOS fix round 1: named at once in the one failure below.
     let mut not_compared: Vec<String> = Vec::new();
     for path in HELD_OUT_MODULES {
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("not compared: the held-out image {path} is not on this host");
-            not_compared.push(format!("{path} (not on this host)"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                eprintln!("not compared: {failure}");
+                not_compared.push(failure.to_string());
+                continue;
+            }
         };
         let label = path.rsplit('\\').next().unwrap_or(path);
         let image = rdex::PeImage::load(&bytes).unwrap();
@@ -3158,7 +3173,7 @@ fn a_module_read_out_of_memory_maps_as_its_file_does() {
         // SAFETY: a NUL-terminated name; a module handle needs no release.
         let host_base = unsafe { win32::LoadLibraryW(wide.as_ptr()) } as u64;
         assert_ne!(host_base, 0, "this host cannot load {name}");
-        let file = std::fs::read(format!("C:\\Windows\\System32\\{name}")).unwrap();
+        let file = crate::host_files::read_or_panic(format!("C:\\Windows\\System32\\{name}"));
         let from_file = rdex::PeImage::load_at(&file, GUEST_BASE).unwrap();
         let size = from_file.size_of_image();
         let mut memory = OwnedMemory::new();
@@ -3290,7 +3305,7 @@ fn clmods_resolves_its_entry_point_to_a_name_without_a_pdb() {
         skip(&format!("no clmods.dll under RDEX_PE_CORPUS ({value})"));
         return;
     };
-    let bytes = std::fs::read(&path).unwrap();
+    let bytes = crate::host_files::read_or_panic(&path);
     let image = rdex::PeImage::load(&bytes).unwrap();
     let map = rdex::FunctionMap::of(&image, None);
     let entry = image
@@ -3534,7 +3549,7 @@ fn a_pdb_name_wins_over_the_map_at_a_start_the_map_knows() {
         return;
     }
     let source = r"C:\Windows\System32\ntdll.dll";
-    let bytes = std::fs::read(source).unwrap();
+    let bytes = crate::host_files::read_or_panic(source);
     let image = rdex::PeImage::load(&bytes).unwrap();
     let pdb_path = match store_pdb(&image) {
         Ok(pdb) => pdb,

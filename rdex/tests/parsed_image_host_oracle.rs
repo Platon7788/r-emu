@@ -61,6 +61,7 @@
 //! `appverifUI.dll` is optional, as elsewhere) — into a failure; `cargo
 //! xtask gate` sets it.
 
+mod host_files;
 mod parsed_image_corpus;
 mod pe_fixture;
 
@@ -713,13 +714,14 @@ fn every_corpus_image_gives_the_same_seeds_tables_and_diagnostics_through_a_pars
     let mut missing = Vec::new();
     for path in CORPUS {
         let name = path.rsplit('\\').next().unwrap_or(path);
-        let file = match std::fs::read(path) {
+        let file = match host_files::read(path) {
             Ok(file) => file,
             Err(error) => {
-                if !OPTIONAL.contains(&name) {
-                    missing.push(format!("{path}: {error}"));
+                // An optional image excuses its absence only.
+                if !(OPTIONAL.contains(&name) && error.is_absent()) {
+                    missing.push(error.to_string());
                 }
-                eprintln!("not compared: {path}: {error}");
+                eprintln!("not compared: {error}");
                 continue;
             }
         };

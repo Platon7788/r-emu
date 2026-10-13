@@ -6,6 +6,7 @@
 
 mod census_quotes;
 mod eager_errors;
+mod host_reads;
 mod layers;
 mod reservations;
 mod strict_env_derivation;

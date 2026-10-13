@@ -56,6 +56,7 @@
 //! into a failure naming this variable; `cargo xtask gate` sets it.
 
 mod cxx_fixture;
+mod host_files;
 
 // Only the PDB-backed legs (the compiled fixtures, the MinGW image, this
 // binary's own vtables) use these; without `pdb-symbols` the crate still
@@ -865,13 +866,13 @@ mod msvc_shipped {
         }
         let mut table = Vec::new();
         for (path, name) in REFERENCE_MODULES.iter().chain(WOW64_MODULES) {
-            let bytes = match std::fs::read(path) {
+            let bytes = match crate::host_files::read(path) {
                 Ok(bytes) => bytes,
                 Err(error) if OPTIONAL_MODULES.contains(name) => {
                     skip(&format!("`{path}` is absent ({error})"));
                     continue;
                 }
-                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+                Err(error) => panic!("this host cannot read {error}"),
             };
             let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{path}: {e:#}"));
             let started = std::time::Instant::now();
@@ -978,7 +979,7 @@ mod msvc_shipped {
             return;
         }
         let path = "C:\\Windows\\System32\\d3d11.dll";
-        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let bytes = crate::host_files::read_or_panic(path);
         let image = PeImage::load(&bytes).unwrap();
         let from_file = rtti::recover_types(&image, None).unwrap();
         let from_memory =
@@ -1202,7 +1203,7 @@ mod itanium {
             );
             return;
         };
-        let bytes = std::fs::read(path).unwrap();
+        let bytes = crate::host_files::read_or_panic(path);
         let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{path}: {e:#}"));
         let started = std::time::Instant::now();
         let info = rtti::recover_types(&image, None).unwrap_or_else(|e| panic!("{path}: {e:#}"));

@@ -37,6 +37,7 @@
 //! does.
 
 mod dump_fixture;
+mod host_files;
 mod pe_fixture;
 
 use rdex::pe_imports::{ImportName, PeImport};
@@ -1215,7 +1216,7 @@ mod host {
             if !module.name.to_ascii_lowercase().starts_with(system32) {
                 continue;
             }
-            let file = std::fs::read(&module.name).unwrap();
+            let file = crate::host_files::read_or_panic(&module.name);
             let image =
                 PeImage::load(&file).unwrap_or_else(|error| panic!("{}: {error:#}", module.name));
             let imports = read_pe_imports(&image).unwrap();
@@ -1471,7 +1472,11 @@ mod host {
                 return Some(module.base_address);
             }
             let path = Path::new(r"C:\Windows\SysWOW64").join(&key);
-            let file = std::fs::read(&path).ok()?;
+            let file = match crate::host_files::read(&path) {
+                Ok(file) => file,
+                Err(failure) if failure.is_absent() => return None,
+                Err(failure) => panic!("this host cannot read {failure}"),
+            };
             let base = self.next_base;
             let image = PeImage::load_at(&file, base)
                 .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
@@ -1500,7 +1505,7 @@ mod host {
             return;
         }
         let Some(path) = clmods() else { return };
-        let file = std::fs::read(&path).unwrap();
+        let file = crate::host_files::read_or_panic(&path);
         let image =
             PeImage::load(&file).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
         assert!(
@@ -1530,9 +1535,9 @@ mod host {
             size: image.size_of_image(),
             path: None,
         });
-        let map = ApiSetMap::from_schema_file(
-            &std::fs::read(r"C:\Windows\System32\apisetschema.dll").unwrap(),
-        )
+        let map = ApiSetMap::from_schema_file(&crate::host_files::read_or_panic(
+            r"C:\Windows\System32\apisetschema.dll",
+        ))
         .unwrap();
 
         // Bind, the loader's way: contract to host, name to export,

@@ -23,12 +23,14 @@
 //! # How to compare two revisions
 //!
 //! 1. Check the base out apart, e.g. `git worktree add --detach D:\base <rev>`.
-//! 2. Copy this file and `rdex/tests/parsed_image_corpus/` into it.
+//! 2. Copy this file, `rdex/tests/parsed_image_corpus/` and
+//!    `rdex/tests/host_files/` (std only, task HOSTREAD) into it.
 //! 3. In each tree, with a **separate target directory** per revision:
 //!    `FUNCTION_MAP_DIGEST_OUT=<file> FUNCTION_MAP_DIGEST_DIRS=<dirs> cargo test --release -p rdex --test function_map_digest -- --ignored`
 //! 4. `diff` the two files: an identical line is an equal map (`==` is the
 //!    fingerprint, then every fact).
 
+mod host_files;
 mod parsed_image_corpus;
 
 use std::path::{Path, PathBuf};
@@ -70,8 +72,8 @@ fn digest_of_the_function_map() {
     }
     let mut out = String::new();
     for path in &paths {
-        let line = match std::fs::read(path) {
-            Err(error) => format!("{} not read: {error}\n", path.display()),
+        let line = match host_files::read(path) {
+            Err(failure) => format!("not read: {failure}\n"),
             Ok(file) => match PeImage::load(&file) {
                 Err(error) => format!("{} not loaded: {error:#}\n", path.display()),
                 Ok(image) => {

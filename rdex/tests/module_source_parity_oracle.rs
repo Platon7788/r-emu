@@ -57,6 +57,8 @@
 //! coverage` does. `RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE=1` turns the skip
 //! on any other host into a failure, and `cargo xtask gate` sets it.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many tests here skipped for want of a Windows x86-64 host.
@@ -144,7 +146,7 @@ fn msedge_keeps_its_vtables_without_rtti_through_both_doors() {
             eprintln!("skipping: no msedge.dll on this host");
             return;
         };
-        let file = std::fs::read(&path).expect("msedge.dll readable");
+        let file = crate::host_files::read_or_panic(&path);
         let image = rdex::pe_image::PeImage::load(&file).expect("msedge.dll loads");
         let mut memory = remu64::memory::OwnedMemory::new();
         image.map_into(&mut memory).expect("maps");
@@ -461,7 +463,7 @@ mod cxx {
                 assert!(optional, "{path} is not on this host");
                 continue;
             }
-            let file = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&file).unwrap_or_else(|error| panic!("{path}: {error:#}"));
             compare_module(path, &image, &mut tally, &mut failures);
         }
@@ -992,7 +994,7 @@ mod host {
         let mut failures: Vec<String> = Vec::new();
         for path in sample() {
             let name = path.display().to_string();
-            let file = std::fs::read(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let file = crate::host_files::read_or_panic(&path);
             let image = match PeImage::load(&file) {
                 Ok(image) => image,
                 Err(error) => panic!("{name}: a sample module does not load: {error:#}"),

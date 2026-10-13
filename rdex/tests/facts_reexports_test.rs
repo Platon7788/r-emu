@@ -21,6 +21,7 @@
 //! `RDEX_REQUIRE_FUNCTION_MAP_ORACLE=1` (which `cargo xtask gate` sets),
 //! where a missing image is a failure naming it.
 
+mod host_files;
 mod parsed_image_corpus;
 mod pe_fixture;
 
@@ -49,14 +50,14 @@ fn strict() -> bool {
 
 /// The bytes of `path`, or a skip — a failure under the strict variable.
 fn read(path: &str) -> Option<Vec<u8>> {
-    match std::fs::read(path) {
+    match host_files::read(path) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
             assert!(
                 !strict(),
-                "{REQUIRE}=1 but {path} could not be read ({error}); the leg for it did not run, so it verified nothing"
+                "{REQUIRE}=1 but this host cannot read {error}; the leg for it did not run, so it verified nothing"
             );
-            eprintln!("skipping {path}: {error}");
+            eprintln!("skipping: {error}");
             None
         }
     }
@@ -628,14 +629,14 @@ fn pdata_start_is_the_function_maps_start_on_the_shipped_x64_images() {
         let optional = parsed_image_corpus::OPTIONAL
             .iter()
             .any(|name| path.ends_with(name));
-        let bytes = match std::fs::read(path) {
+        let bytes = match host_files::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if optional || !strict() => {
-                eprintln!("skipping {path}: {error}");
+            Err(error) if (optional && error.is_absent()) || !strict() => {
+                eprintln!("skipping: {error}");
                 continue;
             }
             Err(error) => panic!(
-                "{REQUIRE}=1 but {path} could not be read ({error}); the leg for it did not run, so it verified nothing"
+                "{REQUIRE}=1 but this host cannot read {error}; the leg for it did not run, so it verified nothing"
             ),
         };
         let image = PeImage::load(&bytes).expect("a corpus image loads");
@@ -706,7 +707,7 @@ fn pdata_start_is_the_function_maps_start_on_a_chromium_image() {
         eprintln!("skipping the Chromium leg: this host has no msedge.dll or chrome.dll");
         return;
     };
-    let bytes = std::fs::read(&path).expect("the Chromium image reads");
+    let bytes = crate::host_files::read_or_panic(&path);
     let image = PeImage::load(&bytes).expect("the Chromium image loads");
     let map = FunctionMap::of(&image, None);
     let counts = pin(&path.display().to_string(), &image, &map);

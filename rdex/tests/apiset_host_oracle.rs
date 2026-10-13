@@ -23,6 +23,7 @@
 //! a failure; `cargo xtask gate` sets it.
 
 mod dump_fixture;
+mod host_files;
 
 /// The calling thread's CPU clock (task GATEFLAKE-A).
 mod thread_clock;
@@ -264,7 +265,7 @@ mod host {
     }
 
     fn schema_file_map() -> ApiSetMap {
-        let file = std::fs::read(SCHEMA).unwrap_or_else(|error| panic!("{SCHEMA}: {error}"));
+        let file = crate::host_files::read_or_panic(SCHEMA);
         ApiSetMap::from_schema_file(&file).unwrap_or_else(|error| panic!("{SCHEMA}: {error:#}"))
     }
 
@@ -369,7 +370,7 @@ mod host {
             return;
         }
         let _serial = serial();
-        let file = std::fs::read(SCHEMA).unwrap_or_else(|error| panic!("{SCHEMA}: {error}"));
+        let file = crate::host_files::read_or_panic(SCHEMA);
         // Warm the page cache and the allocator before the measured runs.
         let map = ApiSetMap::from_schema_file(&file).expect("the schema reads");
         let entries = map.entries.len();
@@ -537,7 +538,7 @@ mod host {
                 // SAFETY: a host call with a buffer of the stated length.
                 let len = unsafe { ffi::GetModuleFileNameW(handle, buffer.as_mut_ptr(), 1024) };
                 let path = String::from_utf16_lossy(&buffer[..len as usize]);
-                let file = std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+                let file = crate::host_files::read_or_panic(&path);
                 let image =
                     PeImage::load(&file).unwrap_or_else(|error| panic!("{path}: {error:#}"));
                 Some(read_pe_exports(&image).unwrap_or_else(|error| panic!("{path}: {error:#}")))
@@ -686,7 +687,7 @@ mod host {
         let mut stops: Vec<String> = Vec::new();
         let mut by_end: BTreeMap<String, usize> = BTreeMap::new();
         for path in FORWARDER_MODULES {
-            let file = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&file).unwrap_or_else(|error| panic!("{path}: {error:#}"));
             let exports = read_pe_exports(&image).unwrap();
             let dll = path.rsplit('\\').next().unwrap();

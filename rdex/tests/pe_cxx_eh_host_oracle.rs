@@ -74,6 +74,7 @@
 //! xtask gate` sets it.
 
 mod cxx_fixture;
+mod host_files;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1906,7 +1907,7 @@ mod host {
         }
         let mut totals: BTreeMap<(String, CxxHandlerKind), usize> = BTreeMap::new();
         for (path, name) in REFERENCE_MODULES {
-            let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let bytes = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
             let loaded = Loaded::load(path);
             let loaded_memory = loaded.memory();
@@ -2002,7 +2003,7 @@ mod host {
         if !crate::host_can_run_the_oracle() {
             return;
         }
-        let bytes = std::fs::read("C:\\Windows\\System32\\ucrtbase.dll").unwrap();
+        let bytes = crate::host_files::read_or_panic("C:\\Windows\\System32\\ucrtbase.dll");
         let image = PeImage::load(&bytes).unwrap();
         let imports = read_pe_imports(&image).unwrap();
         let exports = read_pe_exports(&image).unwrap();
