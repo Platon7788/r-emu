@@ -119,6 +119,65 @@ fn lenient_mode_skips_quietly() {
     assert!(!oracle_check(false, false));
 }
 
+/// Set in the child [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
+/// starts.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const OCCUPY_ROLE_ENV: &str = "RDEX_SEH_ARENA_OCCUPIED_CHILD";
+
+/// **An arena is placed whatever else holds its preferred address** (task
+/// FLAKE-ROOT): the same fixed-address arenas as `unwind_host_oracle`'s,
+/// whose arena 16 a thread stack took in the HOSTREAD gate (error 487).
+/// The child reserves arena 20's preferred address before any arena is
+/// placed, then asks for arena 20 and uses it.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
+    use seh_fixture::{ARENA_FIRST, ARENA_SIZE, ARENA_STRIDE, Arena, win32};
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    if std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
+        let preferred = ARENA_FIRST + 20 * ARENA_STRIDE;
+        // SAFETY: a fresh reservation at an address this process has not
+        // placed anything at yet; never freed.
+        let taken = unsafe {
+            win32::VirtualAlloc(
+                preferred as *mut _,
+                ARENA_SIZE,
+                win32::MEM_RESERVE,
+                win32::PAGE_NOACCESS,
+            )
+        };
+        assert_eq!(
+            taken as u64, preferred,
+            "the child could not occupy {preferred:#x} first"
+        );
+        let arena = Arena::new(20);
+        arena.host_fill(arena.base, 16, 0xc3);
+        assert_eq!(arena.host_read(arena.base, 1), vec![0xc3]);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args([
+            "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(OCCUPY_ROLE_ENV, "1")
+        .output()
+        .expect("re-running this binary");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "with arena 20's preferred address taken, the child could not place arena 20:\n{text}"
+    );
+}
+
 #[test]
 fn a_windows_host_short_circuits_before_the_strict_check() {
     assert!(oracle_check(true, true));
