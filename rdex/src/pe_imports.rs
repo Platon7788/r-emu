@@ -1438,16 +1438,6 @@ pub enum PeImportsError {
         /// The hint/name entry's RVA.
         rva: u32,
     },
-    /// A descriptor (not the terminator) whose name RVA is zero, so it
-    /// names no library (task ARCH-AUDIT-3c, E3).
-    NoLibraryName {
-        /// Which image.
-        image: String,
-        /// `import` or `delay-load`.
-        which: String,
-        /// The descriptor's index in the chain.
-        descriptor: u32,
-    },
     /// A named (not ordinal) thunk whose value does not fit a 32-bit RVA.
     ThunkNotAnRva {
         /// Which image.
@@ -1552,6 +1542,16 @@ pub enum PeImportsError {
         iat_rva: u32,
         /// `ImportNameTableRVA`.
         name_table_rva: u32,
+    },
+    /// A descriptor (not the terminator) whose name RVA is zero, so it
+    /// names no library (task ARCH-AUDIT-3c, E3).
+    NoLibraryName {
+        /// Which image.
+        image: String,
+        /// `import` or `delay-load`.
+        which: String,
+        /// The descriptor's index in the chain.
+        descriptor: u32,
     },
 }
 
