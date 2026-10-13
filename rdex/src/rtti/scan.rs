@@ -604,10 +604,27 @@ impl<S: ModuleSource + ?Sized> DirectoryBytes for SourceRelocations<'_, S> {
         }
     }
 
+    /// Held, or zero fill, to the end of the page `rva` lies in: a page of
+    /// zeros a memory lends is zero fill to the walk, as the image read back
+    /// from that memory stored none of it (the walk lists no entry in zero
+    /// fill — the `pe_image` target's `relocation-block-reaches-into-zero-fill`
+    /// held 134 MB when a lent page of zeros was "held").
     fn stretch(&self, rva: usize) -> Option<(bool, usize)> {
-        let chunk = self.0.chunk_at(rva as u64, u64::MAX);
+        if let Some(end) = self
+            .0
+            .zero_fill_end(rva as u64)
+            .filter(|&end| end > rva as u64)
+        {
+            return Some((false, usize::try_from(end).unwrap_or(usize::MAX)));
+        }
+        let page_end = (rva as u64 / ZERO_CHECK_PAGE + 1) * ZERO_CHECK_PAGE;
+        let chunk = self.0.chunk_at(rva as u64, page_end - rva as u64);
         let end = rva.saturating_add(usize::try_from(chunk.len()).unwrap_or(usize::MAX));
-        Some((matches!(chunk, Chunk::Held(_)), end))
+        let held = match &chunk {
+            Chunk::Held(bytes) => bytes.iter().any(|&b| b != 0),
+            _ => false,
+        };
+        Some((held, end))
     }
 
     fn cut_sites(&self) -> bool {
@@ -740,6 +757,63 @@ fn relocation_facts_of<S: ModuleSource + ?Sized>(
     })
 }
 
+/// The page a zero-fill check of [`push_held`] steps by.
+const ZERO_CHECK_PAGE: u64 = 0x1000;
+
+/// `bytes`, held at `at` of a section starting at `start`, as segments:
+/// only the pages (of the RVA space) that hold a byte other than zero, each
+/// run of them one segment, borrowed where `bytes` is (task ARCH-AUDIT-3d).
+///
+/// A page of zeros is zero fill to every scanner — a word scan of zero fill
+/// finds nothing, which is why [`SectionBytes`] does not store it — whether
+/// the source stores it (a file's raw data, a memory that lends a region of
+/// zeros, a dump's captured page of zeros) or not. The memory door kept no
+/// all-zero page before this task (it read page by page and dropped each);
+/// a source that lends a section's mapped extent whole — `ImageMemory`
+/// lends its zero fill, `OwnedMemory` the zero pages `map_into` mapped —
+/// would otherwise make the scans walk every byte of an extent the headers
+/// may declare at a gigabyte (the `pe_image` fuzz target's
+/// `size-of-image-1gib-section-claims-the-image`).
+fn push_held<'a>(
+    segments: &mut Vec<(usize, Segment<'a>)>,
+    start: u64,
+    at: u64,
+    bytes: Cow<'a, [u8]>,
+) {
+    let end = at + bytes.len() as u64;
+    // `[from, to)` of `bytes` as a segment.
+    let push = |segments: &mut Vec<(usize, Segment<'a>)>, from: u64, to: u64| {
+        let (i, j) = ((from - at) as usize, (to - at) as usize);
+        let piece = match &bytes {
+            Cow::Borrowed(all) => Cow::Borrowed(&all[i..j]),
+            Cow::Owned(all) => Cow::Owned(all[i..j].to_vec()),
+        };
+        segments.push(((from - start) as usize, Segment::Cow(piece)));
+    };
+    // The start of the run being kept.
+    let mut open: Option<u64> = None;
+    let mut page = at;
+    while page < end {
+        let next = (page / ZERO_CHECK_PAGE + 1)
+            .saturating_mul(ZERO_CHECK_PAGE)
+            .min(end);
+        let zero = bytes[(page - at) as usize..(next - at) as usize]
+            .iter()
+            .all(|&b| b == 0);
+        if zero {
+            if let Some(from) = open.take() {
+                push(segments, from, page);
+            }
+        } else if open.is_none() {
+            open = Some(page);
+        }
+        page = next;
+    }
+    if let Some(from) = open {
+        push(segments, from, end);
+    }
+}
+
 /// `(rva, end)` of each range of `missing`, sorted and joined.
 fn holes_of(missing: &[(String, u32, u32)]) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = missing
@@ -852,14 +926,22 @@ impl<'a> Module<'a> {
                 .min(len);
             let mut segments = Vec::new();
             let mut at = start;
-            for chunk in Chunks::new(source, start, end - start) {
+            while at < end {
                 if runs.tick() {
                     return Err(cancel::Cancelled.into());
                 }
+                // Zero fill the source knows of is stepped over unread.
+                if let Some(zero_end) = source.zero_fill_end(at).filter(|&z| z > at) {
+                    at = zero_end.min(end);
+                    continue;
+                }
+                let Some(chunk) = Chunks::new(source, at, end - at).next() else {
+                    break;
+                };
                 let n = chunk.len();
                 match chunk {
                     Chunk::Held(bytes) => {
-                        segments.push(((at - start) as usize, Segment::Cow(bytes)));
+                        push_held(&mut segments, start, at, bytes);
                     }
                     Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => {}
                     // `Absent`, and any state a later source measures.

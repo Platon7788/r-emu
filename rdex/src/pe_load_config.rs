@@ -591,8 +591,15 @@ fn read_rva_table<S: ModuleSource + ?Sized>(
     // held 18 MB for a file of 2 KB (the image oracle's finding). Every
     // table a linker writes lies in one run of the image's bytes, and is
     // read whole, as before.
+    // An entry of zero bytes is zero fill too, wherever it is held (task
+    // ARCH-AUDIT-3d): a memory lends its zero pages as bytes, where the image
+    // read back from it stored none, and RVA 0 — the headers — is no Guard
+    // table's entry. Without this a count the file declares reached into a
+    // memory's zero fill as entries again (the `pe_image` target's
+    // `guard-cf-table-in-zero-fill`: 18.9 MB for a file of 1.5 KB).
+    let real = |raw: &&[u8]| raw.iter().any(|&b| b != 0);
     if let Ok(table) = image.slice(start as u64, length as u64) {
-        return Ok(table.chunks_exact(stride).map(entry).collect());
+        return Ok(table.chunks_exact(stride).filter(real).map(entry).collect());
     }
     let mut out = Vec::new();
     let mut next = 0usize;
@@ -610,11 +617,16 @@ fn read_rva_table<S: ModuleSource + ?Sized>(
                 // split at every patched word: msedge.dll's 345,850 entries
                 // read one by one held a cancel off for half a second).
                 if from >= at && from + stride <= at + n {
-                    out.push(entry(&held[from - at..from - at + stride]));
+                    let raw = &held[from - at..from - at + stride];
+                    if real(&raw) {
+                        out.push(entry(raw));
+                    }
                 } else {
                     let mut raw = [0u8; 4 + 15];
                     let _ = read_rva(image, from as u32, &mut raw[..stride]);
-                    out.push(entry(&raw[..stride]));
+                    if real(&&raw[..stride]) {
+                        out.push(entry(&raw[..stride]));
+                    }
                 }
             }
             next = next.max(last);
