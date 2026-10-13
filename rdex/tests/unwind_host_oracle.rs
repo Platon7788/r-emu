@@ -876,6 +876,7 @@ mod shim_oracle {
         pub const MEM_COMMIT: u32 = 0x1000;
         pub const MEM_RESERVE: u32 = 0x2000;
         pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+        pub const PAGE_NOACCESS: u32 = 0x01;
 
         unsafe extern "system" {
             pub fn LoadLibraryW(name: *const u16) -> Handle;
@@ -1022,6 +1023,72 @@ mod shim_oracle {
         fn host_u64(&self, address: u64) -> u64 {
             u64::from_le_bytes(self.host_read(address, 8).try_into().unwrap())
         }
+    }
+
+    /// Set in the child [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
+    /// starts: the child occupies arena 16's preferred address before any
+    /// arena is placed.
+    const OCCUPY_ROLE_ENV: &str = "RDEX_UNWIND_ARENA_OCCUPIED_CHILD";
+
+    /// **An arena is placed whatever else holds its preferred address**
+    /// (task FLAKE-ROOT; the HOSTREAD gate of 2026-10-13 failed
+    /// `a_control_only_restore_loads_what_the_host_loads` with
+    /// "VirtualAlloc could not place arena 16 at 0x320000000 … 487").
+    ///
+    /// The arenas sat at fixed addresses inside a process whose own
+    /// allocations ASLR places. Thread stacks are placed bottom-up from a
+    /// random base anywhere in the low terabyte: in a probe of 4,000
+    /// processes with libtest's shape (twenty threads), every stack of the
+    /// process fell inside the arenas' span in 2 of them (at 0x3198ff700 and
+    /// 0x31df6f800) — about once in two thousand processes, so about once in
+    /// a thousand gates, which run this binary twice. Here the child makes
+    /// that state deterministically, by reserving arena 16's preferred
+    /// address before any arena exists, then asks for arena 16.
+    #[test]
+    fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        if std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
+            let preferred = ARENA_FIRST + 16 * ARENA_SIZE as u64;
+            // SAFETY: a fresh reservation at an address this process has
+            // not placed anything at yet; never freed.
+            let taken = unsafe {
+                win32::VirtualAlloc(
+                    preferred as *mut _,
+                    ARENA_SIZE,
+                    win32::MEM_RESERVE,
+                    win32::PAGE_NOACCESS,
+                )
+            };
+            assert_eq!(
+                taken as u64, preferred,
+                "the child could not occupy {preferred:#x} first"
+            );
+            let arena = Arena::new(16);
+            arena.host_fill(arena.at(CODE), 16, 0xc3);
+            assert_eq!(arena.host_read(arena.at(CODE), 1), vec![0xc3]);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "shim_oracle::an_arena_is_placed_whatever_else_holds_its_preferred_address",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(OCCUPY_ROLE_ENV, "1")
+            .output()
+            .expect("re-running this binary");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "with arena 16's preferred address taken, the child could not place arena 16:\n{text}"
+        );
     }
 
     /// The counting pattern: every 8-byte slot at address `a` holds `a`.
