@@ -972,22 +972,76 @@ mod shim_oracle {
     /// skipped rather than risk the host reading past the buffer.
     const REACH_ROOM: u64 = 8 << 20;
 
+    /// How many arenas the cases use (indices `0..ARENA_COUNT`).
+    const ARENA_COUNT: u64 = 23;
+
+    /// The one reservation every arena is committed inside (task
+    /// FLAKE-ROOT): taken once per process, at [`ARENA_FIRST`] when that
+    /// span is free and wherever the host places it when it is not.
+    ///
+    /// The arenas used to be committed at fixed addresses one by one, and a
+    /// thread stack ASLR had put inside the span made one of them fail with
+    /// error 487 (measured: about one process in two thousand). Once the
+    /// span is reserved nothing else in the process can be placed inside it,
+    /// so a case's arena cannot be taken from under it; and where the span
+    /// lies does not matter to the cases — each guest maps its arena at the
+    /// host's address, far from every guest band at either placement (the
+    /// host's own placement is above 0x100_0000_0000; the guest's images
+    /// sit at their preferred bases, its stack near 0x7000_0000_0000).
+    fn arena_span() -> u64 {
+        static SPAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *SPAN.get_or_init(|| {
+            let size = (ARENA_COUNT * ARENA_SIZE as u64) as usize;
+            let reserve = |at: u64| {
+                // SAFETY: a fresh reservation, never freed; no access until
+                // an arena commits part of it.
+                unsafe {
+                    win32::VirtualAlloc(
+                        at as *mut _,
+                        size,
+                        win32::MEM_RESERVE,
+                        win32::PAGE_NOACCESS,
+                    ) as u64
+                }
+            };
+            let preferred = reserve(ARENA_FIRST);
+            if preferred == ARENA_FIRST {
+                return preferred;
+            }
+            let anywhere = reserve(0);
+            assert!(
+                anywhere != 0,
+                "VirtualAlloc could not reserve {size:#x} bytes for the arenas anywhere (GetLastError = {})",
+                // SAFETY: reading the calling thread's last error.
+                unsafe { win32::GetLastError() }
+            );
+            eprintln!(
+                "the arenas' preferred span at {ARENA_FIRST:#x} is taken in this process; they sit at {anywhere:#x}"
+            );
+            anywhere
+        })
+    }
+
     impl Arena {
         fn new(index: u64) -> Self {
-            let base = ARENA_FIRST + index * ARENA_SIZE as u64;
-            // SAFETY: a fresh allocation at an address chosen clear of every
-            // guest band and of every other case's arena.
+            assert!(
+                index < ARENA_COUNT,
+                "arena {index} is past ARENA_COUNT ({ARENA_COUNT}): raise it"
+            );
+            let base = arena_span() + index * ARENA_SIZE as u64;
+            // SAFETY: commits one arena's part of this process's own
+            // reservation; each index is used by one case.
             let address = unsafe {
                 win32::VirtualAlloc(
                     base as *mut _,
                     ARENA_SIZE,
-                    win32::MEM_COMMIT | win32::MEM_RESERVE,
+                    win32::MEM_COMMIT,
                     win32::PAGE_EXECUTE_READWRITE,
                 )
             };
             assert!(
                 address as u64 == base,
-                "VirtualAlloc could not place arena {index} at {base:#x} (got {address:?}, GetLastError = {})",
+                "VirtualAlloc could not commit arena {index} at {base:#x} inside the arenas' reservation (got {address:?}, GetLastError = {})",
                 // SAFETY: reading the calling thread's last error.
                 unsafe { win32::GetLastError() }
             );
@@ -1065,9 +1119,16 @@ mod shim_oracle {
                 taken as u64, preferred,
                 "the child could not occupy {preferred:#x} first"
             );
-            let arena = Arena::new(16);
-            arena.host_fill(arena.at(CODE), 16, 0xc3);
-            assert_eq!(arena.host_read(arena.at(CODE), 1), vec![0xc3]);
+            // The failing case itself, host and guest, wherever its arena
+            // now lies.
+            let (theirs, ours) = restore_on_both_sides(16, CONTEXT_CONTROL_ONLY);
+            assert_eq!(theirs.rbx, GARBAGE, "the host leaves rbx alone");
+            assert_eq!(theirs.rax, 0, "the host lands with rax = 0");
+            assert_eq!(
+                (ours.rax, ours.rbx, ours.r15, ours.flags),
+                (theirs.rax, theirs.rbx, theirs.r15, theirs.flags),
+                "the shim lands where the host lands"
+            );
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
