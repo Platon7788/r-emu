@@ -964,6 +964,45 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     none of this is a break; `PtrTable` and the enums are
     `#[non_exhaustive]` and serde-derived under the feature.
 
+- **Type recovery and pointer tables over a module with holes** (task
+  ARCH-AUDIT-3d, additive). Both readers now have one body for the file door
+  and the memory door, so a module read back out of a dump answers the same
+  through either door. What you can now see, and what to match on:
+  - **`VTableEnd::NotRead { at }`** and **`TableEnd::NotRead { at }`** (new
+    variants; both enums were already `#[non_exhaustive]`): a slot run or a
+    data-scan run reached a word the module's source does not hold — a page
+    the dump did not capture — and ends there. Before, such a word read as
+    zero and the run ended `NotCode { value: 0 }` / `NonPointer { value: 0 }`,
+    a value nobody read. Treat the table as a prefix.
+  - **`PE0090` (`mapped-page-absent`, Degraded) from the pointer-table scan**:
+    one per range of a section the source does not hold ("… no table was read
+    in it …"), and one per jump table that lies over such a range ("jump table
+    not held": not read, so neither held nor refused — before, it was checked
+    from zeros and refused as `PE0060`).
+  - **`PE0066` from the pointer-table scan** for an `UNWIND_INFO` flag byte or
+    an indirect `RUNTIME_FUNCTION` the source does not hold: the chain is
+    named as refused, where it was "not chained" / "holds no entry" in
+    silence.
+  - **`PE0046` Degraded from type recovery**, on both doors: a missing page
+    ("… nothing in it was read … ends there (VTableEnd::NotRead)"; the file
+    door over an image read back out of memory named none before), and a fact
+    of the image that could not be read — "the Guard CF function table was
+    not read …", "the base relocations were not read …", "the Rich header's
+    window (to e_lfanew) was not read …", "the export directory was not read
+    …". These were lost in silence before (E6).
+  - **`pe_load_config::read_guard_table` and the other load-config readers
+    refuse** a structure or a Guard table whose bytes the image does not hold
+    (an image read back out of memory without that page), naming the range;
+    before they read the page as zeros (a Guard table then came back empty).
+    An entry of five zero bytes is no longer returned as an entry.
+  - **Type recovery's code scan decodes up to its ceiling** rather than
+    refusing a code segment that would pass it:
+    `limits::MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE` (new, 1 GiB =
+    `MAX_IMAGE_SIZE`). On `msedge.dll` (`.text` is one segment of 283 MB) both
+    doors now find 66,458 vtables without RTTI; the file door found 2 before.
+    If the ceiling is ever reached, `PE0046` names it and the answer is
+    partial, never empty.
+
 - **The symbol map without a PDB** (`rdex::function_map`, wave 6 task 11 —
   the owner's workload: samples, release builds and dumps, where there is
   no PDB). `FunctionMap::of(&image, types: Option<&TypeInfo>) -> FunctionMap`
