@@ -986,7 +986,11 @@ fn measure_the_aliasing_factor() {
 /// the code scan only).
 ///
 /// The peak bound is 128 bytes per slot the directory may hold
-/// (`MAX_IAT_SLOTS`) plus 8 MiB; the CPU bound is linear in the same count.
+/// (`MAX_IAT_SLOTS`) plus 8 MiB; the CPU bound is 2.5 µs per such slot plus
+/// 100 ms. Measured 2026-10-13 in the debug test build: at the base
+/// (`7aa71dcf`) 402.9 MB and 6.14 s, the whole input read and answered;
+/// now 70.3 MB and 0.74 s, refused at the ceiling — both bounds sit between
+/// the two, the CPU one 3.7 times above the measurement.
 #[test]
 fn a_delay_directory_of_many_descriptors_over_one_table_is_bounded_per_directory() {
     use fuzz_oracles::pe_fixture::{DIRECTORY_DELAY_IMPORT, Fixture};
@@ -1071,7 +1075,7 @@ fn a_delay_directory_of_many_descriptors_over_one_table_is_bounded_per_directory
         cpu,
         u64::from(MAX_IAT_SLOTS),
         fuzz_oracles::work::Linear {
-            per_unit: std::time::Duration::from_micros(10),
+            per_unit: std::time::Duration::from_nanos(2_500),
             base: std::time::Duration::from_millis(100),
         },
     )

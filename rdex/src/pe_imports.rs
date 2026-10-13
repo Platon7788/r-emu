@@ -1227,7 +1227,7 @@ fn walk_imports<S: ModuleSource + ?Sized>(
 /// descriptor's names from its own name table, each slot at
 /// `ImportAddressTableRVA + index * width`; with the reads answered in part
 /// with zero fill.
-fn walk_delay_imports<S: ModuleSource + ?Sized>(
+pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
     source: &S,
     width: ThunkWidth,
     directory_rva: u32,

@@ -522,25 +522,38 @@ pub const MAX_APISET_MAP_SIZE: u32 = 16 << 20;
 ///
 /// Enforced by `pe_exports.rs` (`resolve_forwarder`).
 pub const MAX_FORWARDER_DEPTH: usize = 16;
-
-/// The most import-address-table slots the rebuild readers will read out
-/// of one IAT range or one delay-load table: 1,048,576.
+/// The most import-address-table slots an import reader will read out of
+/// one IAT range or one directory — all of its descriptors' tables
+/// together: 1,048,576.
 ///
 /// A slot is a pointer, so this is an 8 MiB read at 64 bits; the largest
 /// linker-declared IAT on this host's `System32` is a few thousand slots
 /// and `clmods.dll`'s stub IAT is under a hundred. A range declaring more
 /// is refused naming the count.
 ///
-/// Enforced by `pe_imports_rebuild.rs` (`rebuild_imports_from_memory`,
-/// `rebuild_delay_imports_from_memory`) and, since wave 6 task 11 (GW-1),
-/// by `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`) over
-/// the whole directory's slots — the reader the symbolizer and the
-/// function map read imports through. Since task R2 the same count
-/// bounds `read_pe_imports_from_memory` and
-/// `read_pe_delay_imports_from_memory` (the one core both backings share),
-/// including the slots of a descriptor with no lookup table that the
-/// memory reader counts but cannot name — so it is the per-module thunk
-/// ceiling of every import reader, and no second one was added.
+/// Enforced by `pe_imports_rebuild.rs` (`rebuild_imports_from_memory`, per
+/// range) and, since wave 6 task 11 (GW-1), by `pe_imports.rs`
+/// (`read_pe_imports`, `read_pe_delay_imports`) over the whole directory's
+/// slots — the reader the symbolizer and the function map read imports
+/// through. Since task R2 the same count bounds
+/// `read_pe_imports_from_memory` and `read_pe_delay_imports_from_memory`
+/// (the one core both backings share), including the slots of a descriptor
+/// with no lookup table that the memory reader counts but cannot name — so
+/// it is the per-module thunk ceiling of every import reader, and no second
+/// one was added.
+///
+/// **Per directory, not per descriptor** (task ARCH-AUDIT-3c, E3).
+/// `rebuild_delay_imports_from_memory` bounded each delay-load descriptor's
+/// table by this count alone, so its work was [`MAX_IMPORT_DESCRIPTORS`] ×
+/// this: 2,048 descriptors over one table of 1,024 ordinals held 402.9 MB
+/// and took 6.1 s (debug build) to answer. It now reads the directory
+/// through the import walk, whose count runs over the whole directory, and
+/// reads one slot of the IAT per import the walk gave; so its work is
+/// linear in this count — the same input is refused at it, 70.3 MB and
+/// 0.74 s (`fuzz_regressions::a_delay_directory_of_many_descriptors_over_one_table_is_bounded_per_directory`).
+/// The count was kept rather than a second one added: the directory's
+/// slots are what the walk already counts, and a real delay-load directory
+/// holds a few hundred (14,648 over the 96 coverage samples together).
 pub const MAX_IAT_SLOTS: u32 = 1 << 20;
 
 /// The most candidate IAT runs `find_iat_candidates` will report: 65,536.
@@ -567,21 +580,27 @@ pub const MAX_IAT_CANDIDATES: usize = 0x1_0000;
 /// `ImportDirectoryBuilder::build`) and, since wave 6 task 11 (GW-1), by
 /// `pe_imports.rs` (`read_pe_imports`, `read_pe_delay_imports`). Since task
 /// R2 also by `read_pe_imports_from_memory` and
-/// `read_pe_delay_imports_from_memory`, the same core.
+/// `read_pe_delay_imports_from_memory`, the same core. Since task
+/// ARCH-AUDIT-3c `rebuild_delay_imports_from_memory` reads its chain
+/// through that core too, so one rule holds for all three: a chain of
+/// exactly this many descriptors and its terminator is read whole (the
+/// rebuild refused it before, counting the terminator as one more).
 pub const MAX_IMPORT_DESCRIPTORS: usize = 0x1_0000;
 
-/// The longest library or hint/name string the rebuild readers will read
-/// out of guest memory, in bytes, NUL excluded: 4096.
+/// The longest library or hint/name string an import reader will read, in
+/// bytes, NUL excluded: 4096.
 ///
 /// The same number as [`MAX_EXPORT_NAME_LENGTH`] for the same reason: a
 /// string that never ends is refused at this many bytes naming the
 /// address rather than read to the end of the mapping.
 ///
-/// Enforced by `pe_imports_rebuild.rs` (the C-string reader the delay-load
-/// walker uses) and, since task R2, by `pe_imports.rs` (`read_pe_imports`,
+/// Enforced by `pe_imports.rs` since task R2 (`read_pe_imports`,
 /// `read_pe_delay_imports` and their `_from_memory` twins — one core, and
 /// the file readers, which read names of any length through `object`
-/// until then, now refuse the same name for the same reason).
+/// until then, now refuse the same name for the same reason), and through
+/// that core by `pe_imports_rebuild.rs`, whose own C-string reader task
+/// ARCH-AUDIT-3c removed (it read past `SizeOfImage` and knew no
+/// unterminated string).
 pub const MAX_IMPORT_NAME_LENGTH: usize = 4096;
 // ---------------------------------------------------------------------------
 // Wave 6 task 6: type recovery (`rtti/`). The brief names the first four;

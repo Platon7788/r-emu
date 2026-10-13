@@ -638,6 +638,13 @@ fn refused_as_the_walk_refuses(
         walk.to_string(),
         "the rebuild refused it with another refusal than the walk's: {rebuilt:?}"
     );
+    assert!(
+        matches!(
+            &rebuilt,
+            rdex::pe_imports_rebuild::PeImportsRebuildError::DelayDirectory(inner) if inner == &walk
+        ),
+        "{rebuilt:?}"
+    );
 }
 
 /// E3: a descriptor that runs past `SizeOfImage` — where this memory still

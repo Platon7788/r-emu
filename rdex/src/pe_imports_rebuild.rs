@@ -54,10 +54,14 @@
 //!   [`crate::pe_imports::read_pe_imports`] and by the host loader snapping
 //!   a fixture DLL whose directory was replaced with the rebuilt one.
 //!
-//! Ceilings: [`MAX_IAT_SLOTS`] on any slot range read,
-//! [`MAX_IAT_CANDIDATES`] on the runs reported, [`MAX_IMPORT_DESCRIPTORS`]
-//! on the delay-load chain and the builder's descriptors,
-//! [`MAX_IMPORT_NAME_LENGTH`] on every string read out of guest memory;
+//! Ceilings: [`MAX_IAT_SLOTS`] on an IAT range read and on the slots of
+//! the whole delay-load directory (the import walk's, per directory, not
+//! per descriptor: task ARCH-AUDIT-3c), [`MAX_IAT_CANDIDATES`] on the runs
+//! reported, [`MAX_IMPORT_DESCRIPTORS`] on the delay-load chain and the
+//! builder's descriptors, `MAX_IMPORT_NAME_LENGTH` on every string the walk
+//! reads; every RVA held to `SizeOfImage`, and every byte read through the
+//! module source, so a byte the memory does not hold is refused, never read
+//! as zero;
 //! every address is `checked_add`ed and an overflow is refused naming the
 //! field.
 //!
@@ -72,20 +76,20 @@
 //! thread: `&dyn MemoryTrait` is not `Sync` and is not asked to be.
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use object::pe;
 use remu64::memory::MemoryTrait;
 
+use crate::byte_source::{Chunk, Chunks};
 use crate::cancel::{Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::limits::{
-    MAX_IAT_CANDIDATES, MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, MAX_IMPORT_NAME_LENGTH,
-};
+use crate::limits::{MAX_IAT_CANDIDATES, MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS};
+use crate::module_source::{MappedModule, ModuleSource, read_rva};
 use crate::pe_exports::{PeExport, PeExportTarget};
-use crate::pe_image::{MappedHeaders, directory_slot, mapped_headers};
-use crate::pe_imports::{ImportName, PeImport, ThunkWidth};
+use crate::pe_imports::{ImportName, PeImport, PeImportsError, ThunkWidth, walk_delay_imports};
 use crate::process_trait::ModuleInfo;
 
 /// The export tables of the loaded modules, by module base: `None` for a
@@ -168,13 +172,17 @@ pub enum PeImportsRebuildError {
         max: usize,
     },
     /// The delay-load chain runs past [`MAX_IMPORT_DESCRIPTORS`] descriptors.
+    /// Not produced since task ARCH-AUDIT-3c: the walk's own
+    /// `TooManyDescriptors`, inside [`DelayDirectory`](Self::DelayDirectory).
     TooManyDescriptors {
         /// The module base.
         base: u64,
         /// The ceiling.
         max: usize,
     },
-    /// A delay-load descriptor is not `IMAGE_DELAYLOAD_RVA_BASED`.
+    /// A delay-load descriptor is not `IMAGE_DELAYLOAD_RVA_BASED`. Not
+    /// produced since task ARCH-AUDIT-3c: the walk's own `DelayNotRvaBased`,
+    /// inside [`DelayDirectory`](Self::DelayDirectory).
     DelayNotRvaBased {
         /// The module base.
         base: u64,
@@ -183,7 +191,9 @@ pub enum PeImportsRebuildError {
         /// Its attributes.
         attributes: u32,
     },
-    /// A delay-load descriptor names no IAT or no name table.
+    /// A delay-load descriptor names no IAT or no name table. Not produced
+    /// since task ARCH-AUDIT-3c: the walk's own `DelayDescriptorIncomplete`,
+    /// inside [`DelayDirectory`](Self::DelayDirectory).
     DelayDescriptorIncomplete {
         /// The module base.
         base: u64,
@@ -193,7 +203,9 @@ pub enum PeImportsRebuildError {
         library: String,
     },
     /// A string read out of guest memory did not end within
-    /// [`MAX_IMPORT_NAME_LENGTH`] bytes.
+    /// [`MAX_IMPORT_NAME_LENGTH`](crate::limits::MAX_IMPORT_NAME_LENGTH)
+    /// bytes. Not produced since task ARCH-AUDIT-3c: the walk's own
+    /// `NameTooLong`, inside [`DelayDirectory`](Self::DelayDirectory).
     StringTooLong {
         /// What the string is.
         what: String,
@@ -219,6 +231,13 @@ pub enum PeImportsRebuildError {
     /// ([`crate::cancel::ReadOptions::with_cancel`], task R8): the scan
     /// returns no candidates.
     Cancelled,
+    /// The delay-load directory, refused by the import walk that reads it —
+    /// the refusal [`crate::pe_imports::read_pe_delay_imports_from_memory_typed`]
+    /// gives for the same module, sentence for sentence (task ARCH-AUDIT-3c,
+    /// E3). [`rebuild_delay_imports_from_memory`] refuses its directory only
+    /// this way; `TooManySlots`, `Unreadable` and `AddressOverflow` stay for
+    /// what the rebuild reads itself (an IAT range, a delay-load IAT slot).
+    DelayDirectory(PeImportsError),
 }
 
 impl fmt::Display for PeImportsRebuildError {
@@ -289,6 +308,7 @@ impl fmt::Display for PeImportsRebuildError {
                 "the rebuilt import directory laid out from RVA {rva:#x} does not fit: {what}"
             ),
             E::Cancelled => f.write_str("the IAT candidate scan was cancelled"),
+            E::DelayDirectory(error) => write!(f, "{error}"),
         }
     }
 }
@@ -553,8 +573,22 @@ fn fold(resolved: Vec<Resolved>) -> RebuiltImports {
 }
 
 // ===========================================================================
-// Reading guest memory, bounded
+// Reading the module, through the module source (task ARCH-AUDIT-3c)
 // ===========================================================================
+//
+// Every byte the rebuild reads goes through the crate's module source and its
+// one read rule ([`read_rva`]): a byte the memory does not hold — a page a
+// dump did not capture, a page mapped without read access — is the
+// `Unreadable` refusal carrying the memory's own sentence over the range
+// asked for, never zeros. The delay-load directory's descriptors, names and
+// name tables are the import walk's to read
+// ([`crate::pe_imports::walk_delay_imports`], one walk for the three
+// readers); what the walk does not read — the slots of an IAT range, the
+// delay-load IAT, the candidate scan — is read here, through the same
+// source. A memory answers no byte as zero fill it does not hold, so the
+// zero-filled mark of [`read_rva`] (the file door's `PE0016` taint) never
+// arises over one and is not carried, as the import walk's memory doors do
+// not carry it (E4, task ARCH-AUDIT-3b).
 
 fn checked_va(base: u64, offset: u64, what: &str) -> RebuildResult<u64> {
     base.checked_add(offset)
@@ -565,75 +599,52 @@ fn checked_va(base: u64, offset: u64, what: &str) -> RebuildResult<u64> {
         })
 }
 
-fn read_exact(memory: &dyn MemoryTrait, at: u64, into: &mut [u8], what: &str) -> RebuildResult<()> {
-    memory
-        .read(at, into)
-        .map_err(|error| PeImportsRebuildError::Unreadable {
-            what: what.to_string(),
-            at,
-            reason: error.to_string(),
-        })
-}
-
-fn read_slot(
-    memory: &dyn MemoryTrait,
-    at: u64,
-    width: ThunkWidth,
-    what: &str,
-) -> RebuildResult<u64> {
-    let mut buf = [0u8; 8];
-    read_exact(memory, at, &mut buf[..width.bytes()], what)?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-/// A NUL-terminated string at `at`, at most [`MAX_IMPORT_NAME_LENGTH`]
-/// bytes before the NUL, read in small pieces so a string near an
-/// uncaptured page fails on the piece rather than on the whole ceiling.
-fn read_c_string(memory: &dyn MemoryTrait, at: u64, what: &str) -> RebuildResult<String> {
-    let mut bytes = Vec::new();
-    let mut piece = [0u8; 64];
-    let mut cursor = at;
-    loop {
-        // The tail of a string may sit at the very end of a captured
-        // range; fall back to byte reads when the piece does not fit.
-        let got = if memory.read(cursor, &mut piece).is_ok() {
-            piece.len()
-        } else {
-            let mut one = [0u8; 1];
-            read_exact(memory, cursor, &mut one, what)?;
-            piece[0] = one[0];
-            1
-        };
-        for &byte in &piece[..got] {
-            if byte == 0 {
-                return Ok(String::from_utf8_lossy(&bytes).into_owned());
-            }
-            bytes.push(byte);
-            if bytes.len() > MAX_IMPORT_NAME_LENGTH {
-                return Err(PeImportsRebuildError::StringTooLong {
-                    what: what.to_string(),
-                    at,
-                    max: MAX_IMPORT_NAME_LENGTH,
-                });
-            }
-        }
-        cursor = checked_va(cursor, got as u64, what)?;
-    }
-}
-
-fn headers_of(memory: &dyn MemoryTrait, base: u64) -> RebuildResult<MappedHeaders> {
-    mapped_headers(memory, base).map_err(|error| PeImportsRebuildError::Headers {
+/// The module mapped at `base` in `memory`, as a module source: its headers
+/// walked once ([`crate::pe_image::mapped_headers`], whose sentence a
+/// refusal carries), its bytes read when asked.
+fn module_at(memory: &dyn MemoryTrait, base: u64) -> RebuildResult<MappedModule<'_>> {
+    MappedModule::new(memory, base).map_err(|error| PeImportsRebuildError::Headers {
         base,
         reason: format!("{error:#}"),
     })
 }
 
-fn width_of(headers: &MappedHeaders) -> ThunkWidth {
-    if headers.is_64_bit {
-        ThunkWidth::Bits64
-    } else {
-        ThunkWidth::Bits32
-    }
+/// `into.len()` bytes at `rva`, through the one read rule: a byte the source
+/// does not hold is [`PeImportsRebuildError::Unreadable`] naming `what` (built
+/// only for the refusal) and the address, with the source's own sentence.
+fn read_at<S: ModuleSource + ?Sized>(
+    source: &S,
+    rva: u32,
+    into: &mut [u8],
+    what: &dyn Fn() -> String,
+) -> RebuildResult<()> {
+    let base = source.base();
+    let Some(at) = base.checked_add(u64::from(rva)) else {
+        return Err(PeImportsRebuildError::AddressOverflow {
+            what: what(),
+            base,
+            offset: u64::from(rva),
+        });
+    };
+    read_rva(source, rva, into)
+        .map(drop)
+        .map_err(|hole| PeImportsRebuildError::Unreadable {
+            what: what(),
+            at,
+            reason: hole.reason,
+        })
+}
+
+/// A slot of `width` at `rva`, through [`read_at`].
+fn read_slot<S: ModuleSource + ?Sized>(
+    source: &S,
+    rva: u32,
+    width: ThunkWidth,
+    what: &dyn Fn() -> String,
+) -> RebuildResult<u64> {
+    let mut buf = [0u8; 8];
+    read_at(source, rva, &mut buf[..width.bytes()], what)?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 // ===========================================================================
@@ -672,9 +683,8 @@ pub fn rebuild_imports_from_memory_typed(
     modules: &[ModuleInfo],
     exports_of: &ExportsOf<'_>,
 ) -> RebuildResult<RebuiltImports> {
-    let headers = headers_of(memory, base)?;
-    let width = width_of(&headers);
-    let slots = read_iat_slots(memory, base, &headers, width, iat)?;
+    let module = module_at(memory, base)?;
+    let slots = read_iat_slots(&module, iat)?;
     let table = ModuleTable::new(modules);
     Ok(fold(resolve_slots(slots, &table, exports_of)))
 }
@@ -713,20 +723,20 @@ pub fn rebuild_imports_from_memory_with_diagnostics(
 
 /// Every non-zero slot of `iat` as `(rva, value)`, the range held to the
 /// image, the width and [`MAX_IAT_SLOTS`].
-fn read_iat_slots(
-    memory: &dyn MemoryTrait,
-    base: u64,
-    headers: &MappedHeaders,
-    width: ThunkWidth,
+fn read_iat_slots<S: ModuleSource + ?Sized>(
+    source: &S,
     (iat_rva, iat_size): (u32, u32),
 ) -> RebuildResult<Vec<(u32, u64)>> {
+    let base = source.base();
+    let size_of_image = source.size_of_image();
+    let width = ThunkWidth::of_source(source);
     let end = iat_rva.checked_add(iat_size);
-    if iat_size == 0 || end.is_none_or(|end| end > headers.size_of_image) {
+    if iat_size == 0 || end.is_none_or(|end| end > size_of_image) {
         return Err(PeImportsRebuildError::IatOutsideImage {
             base,
             rva: iat_rva,
             size: iat_size,
-            size_of_image: headers.size_of_image,
+            size_of_image,
         });
     }
     let width_bytes = width.bytes() as u32;
@@ -752,19 +762,17 @@ fn read_iat_slots(
             max: MAX_IAT_SLOTS,
         });
     }
-    let at = checked_va(base, u64::from(iat_rva), "the import address table")?;
+    checked_va(base, u64::from(iat_rva), "the import address table")?;
     // Read a page at a time, the buffer growing as each page arrives: the
     // size is the directory's (or a scan's) claim inside a `SizeOfImage` the
     // module declares, and reserving it whole before a slot was read held
     // 8 MiB for a module whose memory held its headers only (task FUZZ, the
     // structural guard's review).
     let bytes = crate::read_in_pieces::read_in_pieces(iat_size as usize, |done, into| {
-        read_exact(
-            memory,
-            checked_va(at, done as u64, "the import address table")?,
-            into,
-            "the import address table",
-        )
+        // `iat_rva + done` lies below the checked end.
+        read_at(source, iat_rva + done as u32, into, &|| {
+            "the import address table".to_string()
+        })
     })?;
     let mut out = Vec::new();
     for (index, chunk) in bytes.chunks_exact(width.bytes()).enumerate() {
@@ -842,8 +850,65 @@ fn candidates_under(
     exports_of: &ExportsOf<'_>,
     checkpoint: &Checkpoint<'_>,
 ) -> RebuildResult<Vec<(u64, u32)>> {
-    let headers = headers_of(memory, base)?;
-    let width = width_of(&headers);
+    let module = module_at(memory, base)?;
+    candidates_in(&module, modules, exports_of, checkpoint)
+}
+
+/// The scan's window: the `len` bytes at `rva` — the piece the source lends
+/// when one covers them all, read in place; otherwise copied chunk by chunk
+/// into `buffer`, every byte the source does not hold left zero and its
+/// range (offsets into the window) in `absent`, so no slot that touches one
+/// is taken for a pointer.
+fn window_at<'a, S: ModuleSource + ?Sized>(
+    source: &'a S,
+    rva: u32,
+    len: u32,
+    buffer: &'a mut [u8],
+    absent: &mut Vec<(usize, usize)>,
+) -> &'a [u8] {
+    absent.clear();
+    let at = u64::from(rva);
+    let len = len as usize;
+    if let Chunk::Held(Cow::Borrowed(view)) = source.chunk_at(at, len as u64)
+        && view.len() >= len
+    {
+        return &view[..len];
+    }
+    let buffer = &mut buffer[..len];
+    let mut done = 0usize;
+    for piece in Chunks::new(source, at, len as u64) {
+        let n = piece.len() as usize;
+        let into = &mut buffer[done..done + n];
+        match piece {
+            Chunk::Held(bytes) => into.copy_from_slice(&bytes),
+            Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => into.fill(0),
+            // `Absent`, and any state a later source measures: not bytes.
+            _ => {
+                into.fill(0);
+                absent.push((done, done + n));
+            }
+        }
+        done += n;
+    }
+    // The window lies inside `SizeOfImage`, the source's length, so the
+    // chunks covered it; anything short is not bytes either.
+    if done < len {
+        buffer[done..].fill(0);
+        absent.push((done, len));
+    }
+    buffer
+}
+
+/// The body of the candidate scan, over the module source.
+fn candidates_in<S: ModuleSource + ?Sized>(
+    source: &S,
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> RebuildResult<Vec<(u64, u32)>> {
+    let base = source.base();
+    let size_of_image = source.size_of_image();
+    let width = ThunkWidth::of_source(source);
     let width_bytes = width.bytes();
     let others: Vec<ModuleInfo> = modules
         .iter()
@@ -881,31 +946,18 @@ fn candidates_under(
     // Pass 1: the slots the needles mark whose values lie in a module.
     let mut hits: BTreeMap<u32, u64> = BTreeMap::new();
     const CHUNK: u32 = 0x1_0000;
-    const PAGE: u32 = 0x1000;
     let mut chunk = vec![0u8; CHUNK as usize];
+    let mut absent: Vec<(usize, usize)> = Vec::new();
     let mut rva = 0u32;
-    while rva < headers.size_of_image {
-        // One 64 KiB read and its needle searches: tens of microseconds.
+    while rva < size_of_image {
+        // One 64 KiB window and its needle searches: tens of microseconds.
         checkpoint.check()?;
-        let len = (headers.size_of_image - rva).min(CHUNK);
-        let at = checked_va(base, u64::from(rva), "the image scan")?;
-        let buffer = &mut chunk[..len as usize];
-        if memory.read(at, buffer).is_err() {
-            // A page the dump did not capture: read what it did, page by
-            // page, and leave the rest zero (zero never marks a slot).
-            buffer.fill(0);
-            let mut page = 0u32;
-            while page < len {
-                let page_len = (len - page).min(PAGE);
-                let page_at = checked_va(at, u64::from(page), "the image scan")?;
-                let _ = memory.read(
-                    page_at,
-                    &mut buffer[page as usize..(page + page_len) as usize],
-                );
-                page += page_len;
-            }
-        }
-        let buffer = &chunk[..len as usize];
+        let len = (size_of_image - rva).min(CHUNK);
+        checked_va(base, u64::from(rva), "the image scan")?;
+        // A page the dump did not capture holds no slot (task
+        // ARCH-AUDIT-3c: read through the module source, and a slot that
+        // touches such a page is never taken for a pointer).
+        let buffer = window_at(source, rva, len, &mut chunk, &mut absent);
         for finder in &finders {
             // `find_iter` yields **non-overlapping** matches: a needle found
             // at an unaligned offset consumes the next `needle_len - 1`
@@ -935,6 +987,9 @@ fn candidates_under(
                 };
                 if !(rva as usize + slot).is_multiple_of(width_bytes)
                     || slot + width_bytes > buffer.len()
+                    || absent
+                        .iter()
+                        .any(|&(from, to)| slot < to && from < slot + width_bytes)
                 {
                     continue;
                 }
@@ -960,15 +1015,13 @@ fn candidates_under(
         .collect();
     checkpoint.check()?;
 
-    // Pass 3: runs. One zero slot joins; anything else ends the run.
+    // Pass 3: runs. One zero slot joins; anything else ends the run — a
+    // gap slot the source does not hold among them.
     let width_u32 = width_bytes as u32;
     let mut runs: Vec<(u64, u32)> = Vec::new();
     let mut current: Option<(u32, u32, u32)> = None; // (first, last, resolving count)
     let zero_at = |slot_rva: u32| -> bool {
-        checked_va(base, u64::from(slot_rva), "the gap slot")
-            .ok()
-            .and_then(|at| read_slot(memory, at, width, "the gap slot").ok())
-            == Some(0)
+        read_slot(source, slot_rva, width, &|| "the gap slot".to_string()).ok() == Some(0)
     };
     for slot in resolving {
         match current {
@@ -1016,9 +1069,6 @@ const MIN_RUN: u32 = 4;
 // rebuild_delay_imports_from_memory
 // ===========================================================================
 
-/// `sizeof(IMAGE_DELAYLOAD_DESCRIPTOR)`.
-const DELAY_DESCRIPTOR_SIZE: u32 = 32;
-
 /// The delay-load imports of the module mapped at `base`, in the same
 /// shape as [`rebuild_imports_from_memory`]: the descriptors are read from
 /// the image's delay-load directory (still there — a dumper does not touch
@@ -1042,171 +1092,64 @@ pub fn rebuild_delay_imports_from_memory(
 }
 
 /// [`rebuild_delay_imports_from_memory`] with the refusal typed.
+///
+/// The directory is read by the import walk
+/// ([`crate::pe_imports::read_pe_delay_imports_from_memory_typed`]'s), so a
+/// directory the walk refuses is refused with its refusal,
+/// [`PeImportsRebuildError::DelayDirectory`] (task ARCH-AUDIT-3c, E3): every
+/// descriptor, name and table held to `SizeOfImage`, a string to its NUL
+/// within it, an empty import name and a descriptor naming no library
+/// refused, the chain ended at its all-zero descriptor, and the slots of the
+/// whole directory — not of each descriptor — held to [`MAX_IAT_SLOTS`].
 pub fn rebuild_delay_imports_from_memory_typed(
     memory: &dyn MemoryTrait,
     base: u64,
     modules: &[ModuleInfo],
     exports_of: &ExportsOf<'_>,
 ) -> RebuildResult<RebuiltImports> {
-    let headers = headers_of(memory, base)?;
-    let width = width_of(&headers);
-    let width_bytes = width.bytes() as u32;
-    let Some((directory_rva, _)) = directory_slot(
-        memory,
-        base,
-        &headers,
-        pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
-    )
-    .map_err(|error| PeImportsRebuildError::Headers {
-        base,
-        reason: format!("{error:#}"),
-    })?
+    let module = module_at(memory, base)?;
+    rebuild_delay_imports(&module, modules, exports_of)
+}
+
+/// The body of the delay-load doors, over the module source.
+fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
+    source: &S,
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+) -> RebuildResult<RebuiltImports> {
+    let base = source.base();
+    let Some(directory_rva) = source
+        .directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+        .map_err(|error| PeImportsRebuildError::Headers {
+            base,
+            reason: format!("{error:#}"),
+        })?
     else {
         return Ok(RebuiltImports::default());
     };
-    if directory_rva == 0 {
-        return Ok(RebuiltImports::default());
-    }
+    let width = ThunkWidth::of_source(source);
+    // The descriptors, the library names, the name tables and the hint/name
+    // entries: the import walk's. Its zero-filled reads are dropped, as its
+    // own memory door drops them — a memory answers none (E4).
+    let (walked, _) = walk_delay_imports(source, width, directory_rva)
+        .map_err(PeImportsRebuildError::DelayDirectory)?;
 
-    // Every slot with its value, and — for an unsnapped one — the name the
-    // descriptor's own table gives it.
+    // Every slot with its value, and the name the descriptor's own table
+    // gives it — the answer for a slot the helper has not snapped.
+    let image_end = checked_va(base, u64::from(source.size_of_image()), "SizeOfImage")?;
     let mut slots: Vec<(u32, u64)> = Vec::new();
     let mut fallback: BTreeMap<u32, PeImport> = BTreeMap::new();
-    let image_end = checked_va(base, u64::from(headers.size_of_image), "SizeOfImage")?;
-    for index in 0..=MAX_IMPORT_DESCRIPTORS {
-        if index == MAX_IMPORT_DESCRIPTORS {
-            return Err(PeImportsRebuildError::TooManyDescriptors {
-                base,
-                max: MAX_IMPORT_DESCRIPTORS,
-            });
+    for import in walked {
+        // The walk held the slot inside `SizeOfImage`.
+        let value = read_slot(source, import.iat_rva, width, &|| {
+            format!("`{}`'s delay-load IAT", import.library)
+        })?;
+        let inside_image = value >= base && value < image_end;
+        if value != 0 && !inside_image {
+            // Snapped: by address first.
+            slots.push((import.iat_rva, value));
         }
-        let descriptor_rva = directory_rva
-            .checked_add(
-                u32::try_from(index)
-                    .unwrap_or(u32::MAX)
-                    .saturating_mul(DELAY_DESCRIPTOR_SIZE),
-            )
-            .ok_or_else(|| PeImportsRebuildError::AddressOverflow {
-                what: format!("delay-load descriptor {index}"),
-                base: u64::from(directory_rva),
-                offset: index as u64 * u64::from(DELAY_DESCRIPTOR_SIZE),
-            })?;
-        let at = checked_va(base, u64::from(descriptor_rva), "a delay-load descriptor")?;
-        let mut raw = [0u8; DELAY_DESCRIPTOR_SIZE as usize];
-        read_exact(
-            memory,
-            at,
-            &mut raw,
-            &format!("delay-load descriptor {index}"),
-        )?;
-        let field = |i: usize| u32::from_le_bytes([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
-        let attributes = field(0);
-        let name_rva = field(4);
-        let iat_rva = field(12);
-        let int_rva = field(16);
-        if name_rva == 0 && iat_rva == 0 && int_rva == 0 {
-            break;
-        }
-        if attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
-            return Err(PeImportsRebuildError::DelayNotRvaBased {
-                base,
-                index,
-                attributes,
-            });
-        }
-        let library = if name_rva == 0 {
-            String::new()
-        } else {
-            read_c_string(
-                memory,
-                checked_va(base, u64::from(name_rva), "a delay-load library name")?,
-                &format!("delay-load descriptor {index}'s library name"),
-            )?
-        };
-        if iat_rva == 0 || int_rva == 0 {
-            return Err(PeImportsRebuildError::DelayDescriptorIncomplete {
-                base,
-                index,
-                library,
-            });
-        }
-        for entry in 0..=MAX_IAT_SLOTS {
-            if entry == MAX_IAT_SLOTS {
-                return Err(PeImportsRebuildError::TooManySlots {
-                    base,
-                    slots: u64::from(MAX_IAT_SLOTS) + 1,
-                    max: MAX_IAT_SLOTS,
-                });
-            }
-            let offset = u64::from(entry) * u64::from(width_bytes);
-            let int_at = checked_va(
-                base,
-                u64::from(int_rva) + offset,
-                "a delay-load name table entry",
-            )?;
-            let iat_at = checked_va(base, u64::from(iat_rva) + offset, "a delay-load IAT slot")?;
-            let name_thunk = read_slot(
-                memory,
-                int_at,
-                width,
-                &format!("`{library}`'s delay-load name table"),
-            )?;
-            if name_thunk == 0 {
-                break;
-            }
-            let slot_rva = u32::try_from(u64::from(iat_rva) + offset)
-                .ok()
-                .filter(|&rva| {
-                    u64::from(rva) + u64::from(width_bytes) <= u64::from(headers.size_of_image)
-                })
-                .ok_or_else(|| PeImportsRebuildError::IatOutsideImage {
-                    base,
-                    rva: iat_rva,
-                    size: (entry + 1) * width_bytes,
-                    size_of_image: headers.size_of_image,
-                })?;
-            let value = read_slot(
-                memory,
-                iat_at,
-                width,
-                &format!("`{library}`'s delay-load IAT"),
-            )?;
-            let name = if name_thunk & width.ordinal_flag() != 0 {
-                ImportName::Ordinal((name_thunk & 0xFFFF) as u16)
-            } else {
-                let hint_name_rva = u32::try_from(name_thunk)
-                    .ok()
-                    .filter(|&rva| rva < headers.size_of_image);
-                match hint_name_rva {
-                    Some(rva) => ImportName::Named(read_c_string(
-                        memory,
-                        checked_va(base, u64::from(rva) + 2, "a delay-load hint/name entry")?,
-                        &format!("`{library}`'s delay-load hint/name entry {entry}"),
-                    )?),
-                    None => {
-                        // A name pointer outside the image: the slot is
-                        // resolvable by address only.
-                        if value != 0 {
-                            slots.push((slot_rva, value));
-                        }
-                        continue;
-                    }
-                }
-            };
-            let from_table = PeImport {
-                library: library.clone(),
-                name,
-                iat_rva: slot_rva,
-            };
-            let inside_image = value >= base && value < image_end;
-            if value == 0 || inside_image {
-                // Unsnapped: the thunk. The table is the answer.
-                fallback.insert(slot_rva, from_table);
-            } else {
-                slots.push((slot_rva, value));
-                fallback.insert(slot_rva, from_table);
-            }
-        }
+        fallback.insert(import.iat_rva, import);
     }
 
     // Snapped slots by address; anything that does not resolve by address
