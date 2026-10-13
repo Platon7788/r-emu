@@ -578,6 +578,118 @@ fn a_stale_lock_is_taken_and_a_live_one_is_waited_on() {
     assert!(held.exists(), "the held lock was stolen");
 }
 
+/// A lock file whose name is still being deleted is waited on, not a panic
+/// (task FLAKE-ROOT, the 2026-10-14 solo gate: `create_new` on `live.lock`
+/// failed with os error 5).
+///
+/// On Windows a name whose file is delete-pending — its delete disposition
+/// set while a handle is still open — answers `CreateFile(CREATE_NEW)` with
+/// `ERROR_ACCESS_DENIED`, not `ERROR_ALREADY_EXISTS`. The holder's own
+/// `remove_file` makes that state for the moment between setting the
+/// disposition and closing its handle, so a waiter polling the name can
+/// meet it with no third process involved: measured with a holder thread
+/// removing the file while a waiter polled `create_new`, os error 5 came back
+/// in 108 of 3,000 hand-offs at the waiter's `metadata` pace and in nearly
+/// every hand-off at full speed. Any other handle (an indexer, a scanner)
+/// stretches the moment. Here the state is made deterministically: a
+/// delete-on-close handle closed while a second handle stays open holds the
+/// name delete-pending for 300 ms.
+#[cfg(windows)]
+#[test]
+fn a_lock_whose_name_is_still_being_deleted_is_waited_on() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::time::{Duration, Instant};
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const SHARE_ALL: u32 = 0x7;
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("rdex-fixture-lock-pending-{}", std::process::id())),
+    );
+    let dir = scratch.0.clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+
+    let pending = |path: &std::path::Path| {
+        std::fs::File::create(path).expect("the lock file");
+        let keeper = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .open(path)
+            .expect("the handle that keeps the name pending");
+        let deleter = std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)
+            .expect("the delete-on-close handle");
+        drop(deleter);
+        let refused = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .expect_err("a delete-pending name cannot be created");
+        assert_eq!(
+            refused.raw_os_error(),
+            Some(5),
+            "the state under test: create_new on a delete-pending name is os error 5 ({refused})"
+        );
+        keeper
+    };
+
+    // Released: the last handle closes after 300 ms and the name is free.
+    let lock_path = dir.join("pending.lock");
+    let keeper = pending(&lock_path);
+    let started = Instant::now();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(keeper);
+    });
+    let lock = cxx_fixture::ProcessLock::acquire_with(
+        &lock_path,
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "the name was pending for 300 ms, so the lock cannot have been taken before; taken after {:?}",
+        started.elapsed()
+    );
+    releaser.join().expect("releaser thread");
+    assert!(lock_path.exists(), "the lock is held: its file is there");
+    drop(lock);
+    assert!(!lock_path.exists(), "released on drop");
+
+    // Never released within give_up: a panic that names the state, not a
+    // takeover and not a bare "access denied".
+    let stuck = dir.join("stuck.lock");
+    let keeper = pending(&stuck);
+    let outcome = std::panic::catch_unwind(|| {
+        cxx_fixture::ProcessLock::acquire_with(
+            &stuck,
+            Duration::from_secs(60),
+            Duration::from_millis(300),
+        )
+    });
+    let message = match outcome {
+        Ok(_) => panic!("a name pending past give_up must not be taken"),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    };
+    assert!(
+        message.contains("being deleted") && message.contains("os error 5"),
+        "the give-up names the delete-pending state and the OS error: {message}"
+    );
+    drop(keeper);
+}
+
 /// The child half of [`two_processes_on_a_cold_cache_do_not_collide`]:
 /// inert unless spawned by it.
 #[test]
