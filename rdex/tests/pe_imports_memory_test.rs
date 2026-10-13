@@ -860,3 +860,69 @@ fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
         rdex::read_pe_delay_imports(&image).unwrap()
     );
 }
+
+/// Task ARCH-AUDIT-3c (E3, the empty DLL name): a descriptor whose name RVA
+/// is zero names no library. The walk read the DOS header there as the name
+/// (`MZ…`); it now refuses it, in both directories and both backings. A
+/// name RVA that points at an empty string is still read as `""` — both
+/// walks agreed on that, and a lenient load reads a library name in a
+/// zeroed tail so (see `library_name` in `pe_imports.rs`).
+#[test]
+fn a_descriptor_naming_no_library_is_refused_in_both_backings() {
+    for (directory, name_field) in [("import", 12usize), ("delay-load", 4)] {
+        for empty_string in [false, true] {
+            let mut regular = build_import_blob(RDATA_RVA, 8, &three_kinds());
+            let mut delay = build_delay_import_blob(DATA_RVA, 8, &three_kinds());
+            let blob = if directory == "import" {
+                &mut regular
+            } else {
+                &mut delay
+            };
+            let field = (blob.directory_rva - blob.rva) as usize + name_field;
+            let name_rva = u32::from_le_bytes(blob.bytes[field..field + 4].try_into().unwrap());
+            if empty_string {
+                blob.bytes[(name_rva - blob.rva) as usize] = 0;
+            } else {
+                blob.bytes[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+            }
+            let file = Fixture::x64()
+                .section(Section::text(vec![0xC3; 0x10]))
+                .imports(&regular)
+                .delay_imports(&delay)
+                .build();
+            let mut memory = Memory::new();
+            let image = map(&mut memory, &file, BASE_64);
+            let answers = if directory == "import" {
+                [
+                    read_pe_imports_typed(&image),
+                    read_pe_imports_from_memory_typed(&memory, BASE_64),
+                ]
+            } else {
+                [
+                    read_pe_delay_imports_typed(&image),
+                    read_pe_delay_imports_from_memory_typed(&memory, BASE_64),
+                ]
+            };
+            for answer in answers {
+                if empty_string {
+                    let imports = answer.expect("an empty name is read as one");
+                    assert_eq!(imports[0].library, "", "{directory}");
+                    continue;
+                }
+                let error = answer.expect_err("a zero name RVA is refused");
+                assert!(
+                    matches!(
+                        &error,
+                        PeImportsError::NoLibraryName { which, descriptor: 0, .. } if which == directory
+                    ),
+                    "{directory}: {error:?}"
+                );
+                let text = error.to_string();
+                assert!(
+                    text.contains("names no library") && text.contains(directory),
+                    "{directory}: {text}"
+                );
+            }
+        }
+    }
+}
