@@ -825,7 +825,8 @@ pub struct PeImage {
     source: ImageSource,
     /// The address space the headers and the sections claim, `(start, end)`
     /// ascending and disjoint: the headers' page (`SizeOfHeaders` rounded
-    /// to `SectionAlignment`) and each section's mapped extent. What no span
+    /// to a page) and each section's declared size rounded to a page, cut at
+    /// its mapped extent (`claimed_spans`). What no span
     /// covers is [`Chunk::Unmapped`](crate::byte_source::Chunk::Unmapped) to
     /// [`ByteSource`] — task FUZZ-F1 fix round 1.
     spans: Vec<(u32, u32)>,
@@ -1690,7 +1691,7 @@ impl PeImage {
             source: ImageSource::File,
             spans: Vec::new(),
         };
-        loaded.spans = claimed_spans(&loaded.sections, size_of_headers, section_alignment);
+        loaded.spans = claimed_spans(&loaded.sections, size_of_headers);
         loaded.code_pages = code_page_bitmap(&loaded.sections, loaded.image.len());
         let dropped =
             check_directories(&mut loaded.directories, size_of_image, options.directories)?;
@@ -3482,25 +3483,39 @@ fn code_page_bitmap(sections: &[MappedSection], image_len: usize) -> Vec<u64> {
     bits
 }
 
-/// The address space the headers and the sections claim, ascending: the
-/// headers' page — `SizeOfHeaders` rounded to `SectionAlignment`, cut at the
-/// first section — and each section's mapped extent (task FUZZ-F1 fix
-/// round 1). Sections do not overlap each other or the headers here: the
-/// loader refused that before.
-fn claimed_spans(
-    sections: &[MappedSection],
-    size_of_headers: u32,
-    section_alignment: u32,
-) -> Vec<(u32, u32)> {
+/// The address space the host commits for the headers and the sections,
+/// ascending: the headers' page — `SizeOfHeaders` rounded to a page, cut at
+/// the first section — and each section's declared size (`VirtualSize`, or
+/// `SizeOfRawData` when that is zero) rounded to a page and cut at its
+/// mapped extent (task FUZZ-F1 fix round 1; rounded to a page rather than
+/// to `SectionAlignment` since task ARCH-AUDIT-2a0 fix round 1). With an
+/// alignment above a page the rest of an extent is reserved and unreadable
+/// on the host — measured on `SysWOW64\kernel32.dll`'s 64 KiB, the six
+/// sections' slack and the headers' — so it is not claimed: it is
+/// `Unmapped`, like the space past the last section. Sections do not
+/// overlap each other or the headers here: the loader refused that before.
+fn claimed_spans(sections: &[MappedSection], size_of_headers: u32) -> Vec<(u32, u32)> {
+    let page = CODE_PAGE as u32;
     let first = sections.iter().map(|s| s.rva).min().unwrap_or(u32::MAX);
     let headers = size_of_headers
-        .checked_next_multiple_of(section_alignment.max(1))
+        .checked_next_multiple_of(page)
         .unwrap_or(u32::MAX)
         .min(first);
     let mut spans: Vec<(u32, u32)> = sections
         .iter()
         .filter(|s| s.mapped_size > 0)
-        .map(|s| (s.rva, s.end_rva()))
+        .map(|s| {
+            let declared = if s.virtual_size == 0 {
+                s.raw_size
+            } else {
+                s.virtual_size
+            };
+            let committed = declared
+                .checked_next_multiple_of(page)
+                .unwrap_or(u32::MAX)
+                .min(s.mapped_size);
+            (s.rva, s.rva + committed)
+        })
         .collect();
     if headers > 0 {
         spans.push((0, headers));

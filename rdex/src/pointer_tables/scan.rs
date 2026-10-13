@@ -694,7 +694,7 @@ fn chain_map<S: ModuleSource + ?Sized>(
                 Ok(_) => true,
                 // A page the source does not hold: the entry it names is
                 // not known (task ARCH-AUDIT-3d), not "no entry".
-                Err(hole) if hole.kind == HoleKind::Absent => {
+                Err(hole) if matches!(hole.kind, HoleKind::Absent | HoleKind::Unmapped) => {
                     refuse(
                         sink,
                         entry,
@@ -734,7 +734,7 @@ fn chain_map<S: ModuleSource + ?Sized>(
                 // Whether the entry is chained is not known where its
                 // UNWIND_INFO is not held (task ARCH-AUDIT-3d): named, and
                 // decoded as a function of its own, as a refused chain is.
-                Err(hole) if hole.kind == HoleKind::Absent => {
+                Err(hole) if matches!(hole.kind, HoleKind::Absent | HoleKind::Unmapped) => {
                     refuse(
                         sink,
                         entry,

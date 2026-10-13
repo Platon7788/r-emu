@@ -1147,6 +1147,36 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     *that* reads them as zeros. Read such an image through the file doors.
     This is open (item 2a).
 
+- **A loaded file's unmapped space: page-rounded, and a hole** (task
+  ARCH-AUDIT-2a0 fix round 1, 2026-10-13; no signature changed, no facts
+  version). The host commits a section only to its declared size rounded to
+  a **page**, not to `SectionAlignment`, and the headers only to
+  `SizeOfHeaders` rounded to a page: under an alignment above a page the
+  rest of each extent is reserved and unreadable, like the space past the
+  last section (measured on `SysWOW64\kernel32.dll`, 64 KiB alignment, in a
+  live WoW64 process: six section slacks and the headers';
+  `rdex/tests/loaded_image_host_oracle.rs`).
+  - **`ByteSource` over a `PeImage`**: that slack was `Chunk::Zero`
+    (`GapKind::Zero`) and is now `Chunk::Unmapped` (`GapKind::Unmapped`),
+    the state the space past the last section already had. `image()` (the
+    `SparseImage`), `as_memory()` and `map_into` are unchanged: they still
+    hold zeros there.
+  - **Which images**: of 34,028 `.dll`/`.exe` under System32 (recursively),
+    SysWOW64, Program Files, Program Files (x86) and ProgramData (four
+    app-execution aliases unreadable, OS error 1920), 15,584 have such
+    slack: `SysWOW64\kernel32.dll`, and 15,583 that `PeImage` refuses to
+    load (15,500 .NET assemblies, 83 ARM64 or ARMNT images). No image
+    on this host has space past its last section. Every reader's answer
+    over `SysWOW64\kernel32.dll` is unchanged (exports, imports, delay
+    imports, debug, exception, load config, resources, seeds, SEH, TLS,
+    type recovery, pointer tables, function map).
+  - **Inside rdex** the readers' common read rule now refuses that space,
+    and the space past the last section, as a hole instead of reading
+    zeros with the `PE0016` taint. So a directory or a string that lies
+    there is refused (`PeDebugError::Unreadable`,
+    `PeExceptionError::Unreadable`, `PeExportsError::Unreadable`,
+    `PeImportsError::Unreadable`, …) where it was read as zeros. No image
+    on this host has one.
 - **Function discovery II** (wave 6 task 11b): the map finds starts beyond
   its tables, each source shipped only where a rule keeps it free of false
   starts, measured against the PDBs it does not need

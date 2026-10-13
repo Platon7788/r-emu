@@ -108,6 +108,7 @@ mod host {
     use std::sync::{Mutex, MutexGuard};
 
     use rdex::PeImage;
+    use rdex::byte_source::{ByteSource as _, Chunk};
 
     use super::STRICT;
     use crate::cxx_fixture::{self, Target};
@@ -465,6 +466,8 @@ mod host {
         rva: u32,
         len: u32,
         answer: TailAnswer,
+        /// What `PeImage`'s `ByteSource` answers at the range's first byte.
+        rdex_chunk: String,
         detail: String,
     }
 
@@ -694,6 +697,7 @@ mod host {
             if len < extent {
                 measured.slacks.push(unmapped_range(
                     process,
+                    &image,
                     base,
                     section.rva + len,
                     extent - len,
@@ -719,6 +723,7 @@ mod host {
         if headers < first {
             measured.slacks.push(unmapped_range(
                 process,
+                &image,
                 base,
                 headers,
                 first - headers,
@@ -871,6 +876,7 @@ mod host {
         if last_end < live.size_of_image {
             let tail = unmapped_range(
                 process,
+                &image,
                 base,
                 last_end,
                 live.size_of_image - last_end,
@@ -885,6 +891,7 @@ mod host {
     /// page-rounded size covers.
     fn unmapped_range(
         process: &Process,
+        image: &PeImage,
         base: u64,
         rva: u32,
         len: u32,
@@ -908,6 +915,10 @@ mod host {
             rva,
             len,
             answer,
+            rdex_chunk: match image.chunk_at(u64::from(rva), u64::from(len)) {
+                Chunk::Unmapped(n) if n == u64::from(len) => "Unmapped".to_string(),
+                other => format!("{other:?}"),
+            },
             detail: format!(
                 "VirtualQueryEx: base {:#x} allocation base {:#x} region {:#x} state {:#x} protect {:#x} type {:#x}; read: {}",
                 info.base_address,
@@ -1045,6 +1056,11 @@ mod host {
                 tail.answer, TAIL_ANSWER,
                 "{label}: what the host maps in the tail of {} at RVA {:#x}+{:#x} — {}",
                 tail.module, tail.rva, tail.len, tail.detail
+            );
+            assert_eq!(
+                tail.rdex_chunk, "Unmapped",
+                "{label}: PeImage's ByteSource at the tail of {} at RVA {:#x}+{:#x}, which the host does not map (task ARCH-AUDIT-2a0 fix round 1)",
+                tail.module, tail.rva, tail.len
             );
         }
         assert!(
