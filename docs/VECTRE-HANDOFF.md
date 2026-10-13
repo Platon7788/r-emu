@@ -1022,6 +1022,47 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   `PeImage::entry_point_rva()` is new. Type recovery's import list comes
   from `read_pe_imports` now (its own walk is gone), so an import directory
   that reader refuses is a named `PE0046` degradation in `TypeInfo`.
+- **An image read back out of memory: holes are refused, never zeros**
+  (tasks ARCH-AUDIT-3a, 2026-10-12, and ARCH-AUDIT-3b, 2026-10-13; no
+  signature changed). These apply only to an image from
+  `PeImage::from_mapped_memory*`. A loaded file (`PeImage::load*`) has no
+  absent range and answers exactly as before.
+  - **`ByteSource` (3b, O2): `Unmapped` → `Absent`.** A page the memory did
+    not hold that lies **outside every section** (past the last section
+    inside `SizeOfImage`, or between two sections) was `Chunk::Unmapped`
+    through `chunk_at` / `chunks` / `read_into` / `slice`
+    (`GapKind::Unmapped`). It is now `Chunk::Absent` (`GapKind::Absent`),
+    as such a page inside a section already was. PE0090 always said "the
+    image's ByteSource answers it Absent"; now that is true everywhere. A
+    consumer that matched `Unmapped` on a read-back image to mean "no
+    section here" sees `Absent` for those pages: there are no bytes there,
+    not zero fill. `Unmapped` still means space no section claims in a
+    loaded file, and in a read-back image space no section claims that the
+    memory did hold.
+  - **`read_pe_exports*`, `read_pe_imports*`, `read_pe_delay_imports*` (3b,
+    D3).** The file door over a read-back image now refuses a page the
+    memory did not hold, under any directory, table or string the walk
+    reads: `PeExportsError::Unreadable` / `PeImportsError::Unreadable`, the
+    memory door's answer. It used to read zeros (a shorter or empty list,
+    or another refusal built from zeros).
+  - **`read_pe_debug_directory*`, `read_pe_exception_directory*` (3a, D3).**
+    The same rule. A debug entry's page that is absent is `Unreadable`; a
+    payload's page that is absent is that entry's `DebugPayload::NotRead`.
+    An absent `.pdata` page is `PeExceptionError::Unreadable`. This includes
+    a table that is also unsorted: the hole now wins over `NotSorted`.
+  - **`PeExceptionError::UnsupportedMachine { image, machine }` (3a fix
+    round 1, new variant, the enum is `#[non_exhaustive]`).** A PE32+ module
+    whose `IMAGE_FILE_HEADER.Machine` is not AMD64 (0x8664) and that
+    declares an exception directory is refused, through the memory doors
+    and the `RtlLookupFunctionEntry` shim. Before, its `.pdata` was read as
+    x64 entries; an ARM64 entry is 8 bytes, so that was wrong. A PE32
+    module, and a module with no exception directory, are still "no
+    table". A loaded `PeImage` is never PE32+ non-AMD64, because the loader
+    refuses it.
+  - **Still zeros:** `ImageMemory` (`image.as_memory()`) over a read-back
+    image lends zeros over its absent pages, so a memory door run over
+    *that* reads them as zeros. Read such an image through the file doors.
+    This is open (item 2a).
 
 - **Function discovery II** (wave 6 task 11b): the map finds starts beyond
   its tables, each source shipped only where a rule keeps it free of false
