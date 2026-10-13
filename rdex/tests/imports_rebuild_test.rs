@@ -555,6 +555,326 @@ fn the_rebuilt_import_directory_reads_back_as_the_list_it_was_built_from() {
 }
 
 // ===========================================================================
+// 1b. E3 (task ARCH-AUDIT-3c): the delay-load directory is read by the
+//     import walk, so it is refused where and as the walk refuses it
+// ===========================================================================
+
+/// Where the hostile modules below are mapped.
+const HOSTILE_BASE: u64 = 0x0005_0000_0000;
+/// Their `SizeOfImage`, unless a test needs more.
+const HOSTILE_SIZE: u32 = 0x5000;
+
+/// A 64-bit module at [`HOSTILE_BASE`] declaring `size_of_image` and its
+/// delay-load directory at `directory`, whose memory holds its headers and
+/// **two pages more than `SizeOfImage`** — so a read past `SizeOfImage` finds
+/// bytes, and only a reader that holds itself to `SizeOfImage` refuses it —
+/// with each `(rva, bytes)` of `writes` written in place.
+fn hostile_delay(size_of_image: u32, directory: u32, writes: &[(u32, Vec<u8>)]) -> Memory {
+    let file = Fixture::x64()
+        .image_base(HOSTILE_BASE)
+        .size_of_image(size_of_image)
+        .directory(pe_fixture::DIRECTORY_DELAY_IMPORT, directory, 32)
+        .build();
+    let mut memory = Memory::new();
+    let span = (size_of_image as usize).next_multiple_of(0x1000) + 0x2000;
+    memory
+        .map(
+            HOSTILE_BASE,
+            span,
+            remu64::Permission::READ | remu64::Permission::WRITE,
+        )
+        .expect("map the module and two pages past it");
+    memory
+        .write(HOSTILE_BASE, &file[..0x400])
+        .expect("write the headers");
+    for (rva, bytes) in writes {
+        memory
+            .write(HOSTILE_BASE + u64::from(*rva), bytes)
+            .expect("write inside the mapping");
+    }
+    memory
+}
+
+/// An `IMAGE_DELAYLOAD_DESCRIPTOR`: attributes, name, IAT and name table;
+/// the module handle, bound IAT, unload IAT and time stamp zero.
+fn delay_descriptor(attributes: u32, name: u32, iat: u32, int: u32) -> Vec<u8> {
+    let mut raw = vec![0u8; 32];
+    for (at, value) in [(0, attributes), (4, name), (12, iat), (16, int)] {
+        raw[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    raw
+}
+
+/// The delay-load directory of the module at [`HOSTILE_BASE`] through the
+/// import walk's memory door, and through the rebuild.
+fn both_delay_readers(
+    memory: &Memory,
+) -> (
+    Result<Vec<PeImport>, rdex::pe_imports::PeImportsError>,
+    Result<
+        rdex::pe_imports_rebuild::RebuiltImports,
+        rdex::pe_imports_rebuild::PeImportsRebuildError,
+    >,
+) {
+    let exports_of = |_: u64| None;
+    (
+        rdex::read_pe_delay_imports_from_memory_typed(memory, HOSTILE_BASE),
+        rebuild_delay_imports_from_memory_typed(memory, HOSTILE_BASE, &[], &exports_of),
+    )
+}
+
+/// The walk refuses the directory as `expected` says, and the rebuild
+/// refuses it with the walk's refusal — the same sentence.
+fn refused_as_the_walk_refuses(
+    memory: &Memory,
+    expected: impl Fn(&rdex::pe_imports::PeImportsError) -> bool,
+) {
+    let (walk, rebuilt) = both_delay_readers(memory);
+    let walk = walk.expect_err("the import walk refuses this directory");
+    assert!(expected(&walk), "the walk refused it otherwise: {walk:?}");
+    let rebuilt = rebuilt.expect_err("the rebuild refuses what the walk refuses");
+    assert_eq!(
+        rebuilt.to_string(),
+        walk.to_string(),
+        "the rebuild refused it with another refusal than the walk's: {rebuilt:?}"
+    );
+}
+
+/// E3: a descriptor that runs past `SizeOfImage` — where this memory still
+/// holds bytes — is the chain's missing terminator, as the walk says.
+#[test]
+fn a_delay_descriptor_past_size_of_image_is_refused_as_the_walk_refuses_it() {
+    let directory = HOSTILE_SIZE - 0x10;
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        directory,
+        &[
+            (directory, delay_descriptor(1, 0x3000, 0x3100, 0x3200)),
+            (0x3000, b"a.dll\0".to_vec()),
+        ],
+    );
+    refused_as_the_walk_refuses(&memory, |error| {
+        matches!(
+            error,
+            rdex::pe_imports::PeImportsError::ChainUnterminated { .. }
+        )
+    });
+}
+
+/// E3: a library name that reaches `SizeOfImage` without its NUL is
+/// `StringUnterminated`, though the memory past it holds the NUL.
+#[test]
+fn a_delay_library_name_running_past_size_of_image_is_refused_as_unterminated() {
+    let name = HOSTILE_SIZE - 4;
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        0x3000,
+        &[
+            (0x3000, delay_descriptor(1, name, 0x3100, 0x3200)),
+            (name, b"abcdefg\0".to_vec()),
+        ],
+    );
+    refused_as_the_walk_refuses(&memory, |error| {
+        matches!(
+            error,
+            rdex::pe_imports::PeImportsError::StringUnterminated { .. }
+        )
+    });
+}
+
+/// E3: a named thunk whose hint/name entry lies past `SizeOfImage` is
+/// refused as outside the image — the rebuild read such a slot "by address
+/// only" before.
+#[test]
+fn a_delay_hint_name_entry_past_size_of_image_is_refused_as_outside_the_image() {
+    let mut table = (u64::from(HOSTILE_SIZE) + 0x10).to_le_bytes().to_vec();
+    table.extend_from_slice(&[0; 8]);
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        0x3000,
+        &[
+            (0x3000, delay_descriptor(1, 0x3080, 0x3100, 0x3200)),
+            (0x3080, b"a.dll\0".to_vec()),
+            (0x3100, 0x0007_0000_0000u64.to_le_bytes().to_vec()),
+            (0x3200, table),
+            (HOSTILE_SIZE + 0x10, b"\0\0Far\0".to_vec()),
+        ],
+    );
+    refused_as_the_walk_refuses(&memory, |error| {
+        matches!(error, rdex::pe_imports::PeImportsError::OutsideImage { .. })
+    });
+}
+
+/// E3: a hint/name string that reaches `SizeOfImage` without its NUL is
+/// `StringUnterminated` — the rebuild had no such refusal.
+#[test]
+fn a_delay_import_name_running_past_size_of_image_is_refused_as_unterminated() {
+    let hint_name = HOSTILE_SIZE - 6;
+    let mut table = u64::from(hint_name).to_le_bytes().to_vec();
+    table.extend_from_slice(&[0; 8]);
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        0x3000,
+        &[
+            (0x3000, delay_descriptor(1, 0x3080, 0x3100, 0x3200)),
+            (0x3080, b"a.dll\0".to_vec()),
+            (0x3200, table),
+            (hint_name, b"\0\0abcdef\0".to_vec()),
+        ],
+    );
+    refused_as_the_walk_refuses(&memory, |error| {
+        matches!(
+            error,
+            rdex::pe_imports::PeImportsError::StringUnterminated { .. }
+        )
+    });
+}
+
+/// E3: an empty import name is `EmptyImportName`, never `Named("")`.
+#[test]
+fn an_empty_delay_import_name_is_refused_as_the_walk_refuses_it() {
+    let mut table = 0x3300u64.to_le_bytes().to_vec();
+    table.extend_from_slice(&[0; 8]);
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        0x3000,
+        &[
+            (0x3000, delay_descriptor(1, 0x3080, 0x3100, 0x3200)),
+            (0x3080, b"a.dll\0".to_vec()),
+            (0x3200, table),
+            (0x3300, b"\x07\0\0".to_vec()),
+        ],
+    );
+    refused_as_the_walk_refuses(&memory, |error| {
+        matches!(
+            error,
+            rdex::pe_imports::PeImportsError::EmptyImportName { .. }
+        )
+    });
+}
+
+/// E3, the work bound: two descriptors over one name table of
+/// `MAX_IAT_SLOTS / 2 + 1` ordinals read `MAX_IAT_SLOTS + 2` slots — past
+/// the one directory's ceiling, though each descriptor's table is under it.
+/// The rebuild bounded each descriptor alone, so its work was descriptors ×
+/// slots.
+#[test]
+fn the_delay_slots_are_bounded_per_directory_not_per_descriptor() {
+    use rdex::limits::MAX_IAT_SLOTS;
+    let per_descriptor = MAX_IAT_SLOTS / 2 + 1;
+    let table_rva = 0x4000u32;
+    let mut table: Vec<u8> = (0..per_descriptor)
+        .flat_map(|ordinal| ((1u64 << 63) | u64::from(ordinal % 0xFFFF + 1)).to_le_bytes())
+        .collect();
+    table.extend_from_slice(&[0; 8]);
+    let size_of_image = (table_rva + table.len() as u32).next_multiple_of(0x1000);
+    let mut descriptors = delay_descriptor(1, 0x3080, table_rva, table_rva);
+    descriptors.extend(delay_descriptor(1, 0x3080, table_rva, table_rva));
+    let memory = hostile_delay(
+        size_of_image,
+        0x3000,
+        &[
+            (0x3000, descriptors),
+            (0x3080, b"a.dll\0".to_vec()),
+            (table_rva, table),
+        ],
+    );
+    refused_as_the_walk_refuses(&memory, |error| {
+        matches!(error, rdex::pe_imports::PeImportsError::TooManySlots { .. })
+    });
+}
+
+/// One descriptor rule: a chain of exactly `MAX_IMPORT_DESCRIPTORS`
+/// descriptors and its terminator is read whole, as the walk reads it (the
+/// rebuild refused it, wanting to read the terminator as one more).
+#[test]
+fn a_chain_of_max_import_descriptors_and_its_terminator_is_read_as_the_walk_reads_it() {
+    use rdex::limits::MAX_IMPORT_DESCRIPTORS;
+    let directory = 0x4000u32;
+    let one = delay_descriptor(1, 0x3080, 0x3100, 0x3200);
+    let chain: Vec<u8> = (0..MAX_IMPORT_DESCRIPTORS)
+        .flat_map(|_| one.clone())
+        .collect();
+    let size_of_image = (directory + chain.len() as u32 + 32).next_multiple_of(0x1000);
+    let mut table = ((1u64 << 63) | 7).to_le_bytes().to_vec();
+    table.extend_from_slice(&[0; 8]);
+    let memory = hostile_delay(
+        size_of_image,
+        directory,
+        &[
+            (directory, chain),
+            (0x3080, b"a.dll\0".to_vec()),
+            (0x3200, table),
+        ],
+    );
+    let (walk, rebuilt) = both_delay_readers(&memory);
+    let walk = walk.expect("the walk reads the whole chain");
+    assert_eq!(walk.len(), MAX_IMPORT_DESCRIPTORS);
+    let rebuilt = rebuilt.expect("the rebuild reads the chain the walk reads");
+    // Every descriptor names the one slot; the rebuild answers once per slot.
+    assert_eq!(
+        rebuilt.imports,
+        vec![PeImport {
+            library: "a.dll".into(),
+            name: ImportName::Ordinal(7),
+            iat_rva: 0x3100,
+        }]
+    );
+}
+
+/// E3, the empty DLL name: a descriptor whose `DllNameRVA` is zero names no
+/// library. The walk read the DOS header there as the name (`MZ…`) and the
+/// rebuild answered `""`; neither is a library a loader can load, so both
+/// refuse it, with the walk's refusal.
+#[test]
+fn a_delay_descriptor_naming_no_library_is_refused_by_both_readers() {
+    let mut table = ((1u64 << 63) | 7).to_le_bytes().to_vec();
+    table.extend_from_slice(&[0; 8]);
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        0x3000,
+        &[
+            (0x3000, delay_descriptor(1, 0, 0x3100, 0x3200)),
+            (0x3200, table),
+        ],
+    );
+    let (walk, rebuilt) = both_delay_readers(&memory);
+    let walk = walk.expect_err("a descriptor with no library name is refused");
+    assert!(
+        walk.to_string().contains("names no library"),
+        "the walk refused it otherwise: {walk}"
+    );
+    let rebuilt = rebuilt.expect_err("the rebuild refuses what the walk refuses");
+    assert_eq!(rebuilt.to_string(), walk.to_string());
+}
+
+/// E3, the terminator: a descriptor whose name, IAT and name table are zero
+/// but whose attributes are not is **not** the chain's terminator — the walk
+/// ends the chain at an all-zero descriptor only, and the rebuild now reads
+/// the chain by that one rule. (This one names no library, so it is
+/// refused.)
+#[test]
+fn a_delay_descriptor_with_only_its_attributes_set_is_not_the_terminator() {
+    let mut descriptors = delay_descriptor(1, 0, 0, 0);
+    descriptors.extend(delay_descriptor(1, 0x3080, 0x3100, 0x3200));
+    let mut table = ((1u64 << 63) | 7).to_le_bytes().to_vec();
+    table.extend_from_slice(&[0; 8]);
+    let memory = hostile_delay(
+        HOSTILE_SIZE,
+        0x3000,
+        &[
+            (0x3000, descriptors),
+            (0x3080, b"a.dll\0".to_vec()),
+            (0x3200, table),
+        ],
+    );
+    let (walk, rebuilt) = both_delay_readers(&memory);
+    let walk = walk.expect_err("the first descriptor is read, and names no library");
+    let rebuilt = rebuilt.expect_err("the rebuild does not end the chain there either");
+    assert_eq!(rebuilt.to_string(), walk.to_string());
+}
+
+// ===========================================================================
 // 2–4. The host: the loader snaps the rebuilt directory; a full dump; the corpus
 // ===========================================================================
 

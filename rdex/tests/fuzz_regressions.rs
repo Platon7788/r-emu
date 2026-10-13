@@ -973,3 +973,107 @@ fn measure_the_aliasing_factor() {
         eprintln!("  {factor:.6}  {path}");
     }
 }
+
+/// Task ARCH-AUDIT-3c (E3, the work bound): a hostile delay-load directory
+/// of many descriptors over one long name table — 2,048 descriptors × 1,024
+/// slots, 2,097,152 slots declared in 72 KiB of tables. The rebuild bounded
+/// each descriptor's table by `MAX_IAT_SLOTS` alone, so its work and its
+/// memory were descriptors × slots; it now reads the directory through the
+/// import walk, whose ceiling is on the **directory's** slots, so both are
+/// linear in what one directory may hold. Held by the fuzz oracles' two
+/// measures, the counting allocator's peak and this thread's CPU time; the
+/// rebuild reaches no work meter (`rdex`'s meter is wired to `data_map` and
+/// the code scan only).
+///
+/// The peak bound is 128 bytes per slot the directory may hold
+/// (`MAX_IAT_SLOTS`) plus 8 MiB; the CPU bound is linear in the same count.
+#[test]
+fn a_delay_directory_of_many_descriptors_over_one_table_is_bounded_per_directory() {
+    use fuzz_oracles::pe_fixture::{DIRECTORY_DELAY_IMPORT, Fixture};
+    use rdex::limits::MAX_IAT_SLOTS;
+    use rdex::pe_imports_rebuild::rebuild_delay_imports_from_memory_typed;
+    use remu64::memory::{MemoryTrait, OwnedMemory};
+    const DESCRIPTORS: u32 = 2048;
+    const SLOTS: u32 = 1024;
+    const BASE: u64 = 0x0005_0000_0000;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::alloc::assert_installed("imports rebuild");
+
+    // The name table (also the IAT): ordinals, then the terminator; one
+    // library name; the descriptors, then theirs.
+    let (table, name, directory) = (0x1000u32, 0x0F00u32, 0x4000u32);
+    let mut thunks: Vec<u8> = (0..SLOTS)
+        .flat_map(|i| ((1u64 << 63) | u64::from(i + 1)).to_le_bytes())
+        .collect();
+    thunks.extend_from_slice(&[0; 8]);
+    let mut descriptor = [0u8; 32];
+    for (at, value) in [(0, 1u32), (4, name), (12, table), (16, table)] {
+        descriptor[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let chain: Vec<u8> = (0..DESCRIPTORS).flat_map(|_| descriptor).collect();
+    let size_of_image = (directory + chain.len() as u32 + 32).next_multiple_of(0x1000);
+    let file = Fixture::x64()
+        .image_base(BASE)
+        .size_of_image(size_of_image)
+        .directory(DIRECTORY_DELAY_IMPORT, directory, 32)
+        .build();
+    let mut memory: OwnedMemory = OwnedMemory::new();
+    memory
+        .map(
+            BASE,
+            size_of_image as usize,
+            remu64::Permission::READ | remu64::Permission::WRITE,
+        )
+        .expect("map the module");
+    for (rva, bytes) in [
+        (0u32, &file[..0x400]),
+        (name, b"hostile.dll\0".as_slice()),
+        (table, &thunks),
+        (directory, &chain),
+    ] {
+        memory
+            .write(BASE + u64::from(rva), bytes)
+            .expect("write inside the module");
+    }
+
+    let exports_of = |_: u64| None;
+    let ((rebuilt, usage), cpu) = fuzz_oracles::work::timed(|| {
+        fuzz_oracles::alloc::measure(|| {
+            rebuild_delay_imports_from_memory_typed(&memory, BASE, &[], &exports_of)
+        })
+    });
+    let declared = u64::from(DESCRIPTORS) * u64::from(SLOTS);
+    eprintln!(
+        "{DESCRIPTORS} descriptors × {SLOTS} slots ({declared} declared): peak {} bytes, {cpu:?}; {}",
+        usage.peak,
+        match &rebuilt {
+            Ok(rebuilt) => format!("{} imports", rebuilt.imports.len()),
+            Err(error) => error.to_string(),
+        }
+    );
+    assert!(
+        declared > u64::from(MAX_IAT_SLOTS),
+        "the input declares more slots than one directory may hold"
+    );
+    assert!(
+        rebuilt.is_err(),
+        "a directory of {declared} slots, above MAX_IAT_SLOTS ({MAX_IAT_SLOTS}), is refused"
+    );
+    let bound = 128 * u64::from(MAX_IAT_SLOTS) + (8 << 20);
+    assert!(
+        usage.peak as u64 <= bound,
+        "the rebuild held {} bytes at its peak over a directory of {DESCRIPTORS} descriptors × {SLOTS} slots, above the bound of {bound} (128 bytes per slot one directory may hold, plus 8 MiB): work per descriptor, not per directory",
+        usage.peak
+    );
+    fuzz_oracles::work::hold(
+        "imports rebuild",
+        "slots one directory may hold",
+        cpu,
+        u64::from(MAX_IAT_SLOTS),
+        fuzz_oracles::work::Linear {
+            per_unit: std::time::Duration::from_micros(10),
+            base: std::time::Duration::from_millis(100),
+        },
+    )
+    .unwrap_or_else(|finding| panic!("{finding}"));
+}

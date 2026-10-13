@@ -860,3 +860,55 @@ fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
         rdex::read_pe_delay_imports(&image).unwrap()
     );
 }
+
+/// Task ARCH-AUDIT-3c (E3, the empty DLL name): a descriptor whose name RVA
+/// is zero, or whose name is empty, names no library a loader could load.
+/// The walk read the DOS header as the name of the first (`MZ…`) and
+/// answered `""` for the second; it now refuses both, in both directories
+/// and both backings.
+#[test]
+fn a_descriptor_naming_no_library_is_refused_in_both_backings() {
+    for (directory, name_field) in [("import", 12usize), ("delay-load", 4)] {
+        for empty_string in [false, true] {
+            let mut regular = build_import_blob(RDATA_RVA, 8, &three_kinds());
+            let mut delay = build_delay_import_blob(DATA_RVA, 8, &three_kinds());
+            let blob = if directory == "import" {
+                &mut regular
+            } else {
+                &mut delay
+            };
+            let field = (blob.directory_rva - blob.rva) as usize + name_field;
+            let name_rva = u32::from_le_bytes(blob.bytes[field..field + 4].try_into().unwrap());
+            if empty_string {
+                blob.bytes[(name_rva - blob.rva) as usize] = 0;
+            } else {
+                blob.bytes[field..field + 4].copy_from_slice(&0u32.to_le_bytes());
+            }
+            let file = Fixture::x64()
+                .section(Section::text(vec![0xC3; 0x10]))
+                .imports(&regular)
+                .delay_imports(&delay)
+                .build();
+            let mut memory = Memory::new();
+            let image = map(&mut memory, &file, BASE_64);
+            let errors = if directory == "import" {
+                [
+                    read_pe_imports_typed(&image).unwrap_err(),
+                    read_pe_imports_from_memory_typed(&memory, BASE_64).unwrap_err(),
+                ]
+            } else {
+                [
+                    read_pe_delay_imports_typed(&image).unwrap_err(),
+                    read_pe_delay_imports_from_memory_typed(&memory, BASE_64).unwrap_err(),
+                ]
+            };
+            for error in errors {
+                let text = error.to_string();
+                assert!(
+                    text.contains("names no library") && text.contains(directory),
+                    "{directory}, empty string {empty_string}: {text}"
+                );
+            }
+        }
+    }
+}
