@@ -742,16 +742,41 @@ pub const MAX_HIERARCHY_PATH_STEPS: usize = 1_000_000;
 /// Enforced by `rtti/scan.rs` (`walk_slots`, through `SlotBudget`).
 pub const MAX_RTTI_SLOTS_PER_IMAGE: usize = 4_000_000;
 
-/// The most bytes type recovery's code scan decodes for one image (task P2,
-/// `rtti/code_scan.rs`): 256 MiB, the figure of every other whole-image
-/// decode here ([`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`]). The scan decodes
-/// each code section's bytes once, straight through, so the work is the
-/// image's code size; the ceiling bounds a hostile section header that
-/// claims more. Once reached the scan stops, what it found stands, and
-/// `PE0046` names the constant.
+/// The most bytes the data-reference scan of the code decodes for one
+/// image (`rtti/code_scan.rs`'s `scan_data_references`, which the data map
+/// asks) and the data map's CRT consumer search decodes: 256 MiB, the
+/// figure of every other whole-image decode here
+/// ([`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`]). Once reached the scan stops,
+/// what it found stands, and the reader names the constant. Type
+/// recovery's own code scan has its own, larger ceiling since task
+/// ARCH-AUDIT-3d fix round 1: [`MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE`].
 ///
 /// Enforced by `rtti/code_scan.rs`.
 pub const MAX_CODE_SCAN_BYTES_PER_IMAGE: u64 = 256 << 20;
+
+/// The most bytes type recovery's code scan (task P2, `rtti/code_scan.rs`'s
+/// `scan_code`) decodes for one image: 1 GiB, [`MAX_IMAGE_SIZE`].
+///
+/// The scan decodes each code section's bytes once, straight through, so
+/// its work is the image's code size, which no image can make larger than
+/// the image itself: a ceiling of `MAX_IMAGE_SIZE` refuses no real module
+/// (the largest measured, `msedge.dll` 154.0.4258.62, has 283,376,177 bytes
+/// of code in a 351,526,912-byte image, measured 2026-10-13) and still
+/// bounds a section table that claims the same bytes many times (an
+/// aliased segment is decoded once; the decode budget is spent per byte
+/// decoded). Until task ARCH-AUDIT-3d fix round 1 the scan ran under
+/// [`MAX_CODE_SCAN_BYTES_PER_IMAGE`] (256 MiB), checked per segment before
+/// it was decoded: `msedge.dll`'s one `.text` segment passed it, and the
+/// scan found nothing at all — the ceiling erased the answer rather than
+/// bounding the work. It is checked per instruction now: a segment that
+/// would pass it is decoded up to it, what was found stands, and `PE0046`
+/// names the constant in a `Degraded` entry. A segment's bytes are
+/// borrowed from the module source, so its size holds no memory; what the
+/// scan keeps is bounded by [`MAX_CODE_SCAN_STORES_PER_IMAGE`] and by the
+/// rule of one store per 16 bytes decoded.
+///
+/// Enforced by `rtti/code_scan.rs`.
+pub const MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE: u64 = MAX_IMAGE_SIZE;
 
 /// The most stores of an image address the code scan records for one image:
 /// 1,048,576. `measured:` 2026-09-29 — `mfc140u.dll` x64 records a few tens
@@ -2244,6 +2269,7 @@ mod tests {
             "MAX_HIERARCHY_PATH_STEPS",
             "MAX_RTTI_SLOTS_PER_IMAGE",
             "MAX_CODE_SCAN_BYTES_PER_IMAGE",
+            "MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE",
             "MAX_CODE_SCAN_STORES_PER_IMAGE",
             "MAX_DEMANGLED_LEN",
             // Wave 6 task 8 (dumps).
