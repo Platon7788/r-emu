@@ -83,6 +83,7 @@
 //! `tests/` is a separate crate and is deliberately exempt: asking the host's
 //! own unwinder for its answers is the entire point.
 
+mod host_files;
 mod unwind_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -445,8 +446,7 @@ mod oracle {
     /// The file's table, which is what both sides are being asked about, and
     /// the probes chosen from it.
     fn file_table(path: &str) -> Vec<PeRuntimeFunction> {
-        let file = std::fs::read(path)
-            .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+        let file = crate::host_files::read_or_panic(path);
         let image = rdex::PeImage::load(&file).unwrap_or_else(|error| {
             panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
         });
@@ -668,8 +668,8 @@ mod oracle {
 
         // One guest, two images: the first at its preferred base, the second
         // relocated above it, and both in the environment's module list.
-        let first = std::fs::read(first_path).unwrap();
-        let second = std::fs::read(second_path).unwrap();
+        let first = crate::host_files::read_or_panic(first_path);
+        let second = crate::host_files::read_or_panic(second_path);
         let first_process = PeProcess::from_bytes(first_name, &first).unwrap();
         let first_base = first_process.base();
         let second_base = 0x1_9000_0000u64;
@@ -3189,8 +3189,7 @@ mod shim_oracle {
 
         for (index, (path, module)) in REFERENCE_MODULES.iter().enumerate() {
             let arena = Arena::new(11 + index as u64);
-            let file =
-                std::fs::read(path).unwrap_or_else(|error| panic!("reading `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = rdex::PeImage::load(&file).unwrap();
             let table = read_pe_exception_directory(&image).unwrap();
             let directory_rva = image

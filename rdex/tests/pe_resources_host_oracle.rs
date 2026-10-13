@@ -81,6 +81,8 @@
 //! `tests/` is a separate crate and is deliberately exempt: asking the host's
 //! own loader for its `HRSRC`s is the entire point.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod pe_fixture;
@@ -359,8 +361,7 @@ mod oracle {
     }
 
     fn file_resources(path: &str) -> (PeImage, Vec<rdex::PeResource>) {
-        let file = std::fs::read(path)
-            .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+        let file = crate::host_files::read_or_panic(path);
         let image = PeImage::load(&file).unwrap_or_else(|error| {
             panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
         });
@@ -928,8 +929,7 @@ mod oracle {
         let mut data_bytes = 0usize;
 
         for (path, name) in WOW64_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let host = HostFile::map(Path::new(path), &file);
             assert!(
                 host.by_rva,
@@ -1707,8 +1707,10 @@ mod oracle {
                 .join("System32")
                 .join(&locale)
                 .join(format!("{name}.mui"));
-            let Ok(file) = std::fs::read(&path) else {
-                continue;
+            let file = match crate::host_files::read(&path) {
+                Ok(file) => file,
+                Err(failure) if failure.is_absent() => continue,
+                Err(failure) => panic!("this host cannot read {failure}"),
             };
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
@@ -1765,8 +1767,9 @@ mod oracle {
         let mut empties = 0usize;
         let mut absent_blocks = 0usize;
         let mut refused: Vec<String> = Vec::new();
+        let mut unread = crate::host_files::HostFiles::new();
         for path in mui_files() {
-            let Ok(file) = std::fs::read(&path) else {
+            let Some(file) = unread.read(&path) else {
                 continue;
             };
             let Ok(image) = PeImage::load(&file) else {
@@ -1967,10 +1970,12 @@ mod oracle {
         // with none is red.
         assert!(
             files >= 250 && strings >= 40_000,
-            "only {files} .mui files and {strings} strings were compared with LoadStringW"
+            "only {files} .mui files and {strings} strings were compared with LoadStringW; {}",
+            unread.report()
         );
         eprintln!(
-            "pe_resources oracle (LoadStringW): {files} .mui files, {blocks} RT_STRING blocks, {strings} strings equal to LoadStringW's unit for unit, {empties} empty slots 0 on both sides, {absent_blocks} absent blocks 0 on the host for every id; {modules} loaded reference modules, {compared_inside} ids compared inside the module, {} MUI-redirected blocks compared end to end through the companion ({redirected_compared} ids), {} redirected blocks with no companion (named, not compared):\n  {}\n  {}",
+            "pe_resources oracle (LoadStringW): {files} .mui files ({}), {blocks} RT_STRING blocks, {strings} strings equal to LoadStringW's unit for unit, {empties} empty slots 0 on both sides, {absent_blocks} absent blocks 0 on the host for every id; {modules} loaded reference modules, {compared_inside} ids compared inside the module, {} MUI-redirected blocks compared end to end through the companion ({redirected_compared} ids), {} redirected blocks with no companion (named, not compared):\n  {}\n  {}",
+            unread.summary(),
             redirected.len(),
             redirected_unmatched.len(),
             redirected.join("\n  "),

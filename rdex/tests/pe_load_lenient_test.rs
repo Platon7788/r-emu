@@ -15,6 +15,7 @@
 //! the lenient policies are for — is `pe_image_host_oracle.rs`
 //! (`RDEX_REQUIRE_PE_LOAD_ORACLE`).
 
+mod host_files;
 mod pe_fixture;
 
 use pe_fixture::{
@@ -860,7 +861,7 @@ fn a_dynamic_value_relocation_table_is_detected_and_named() {
 #[test]
 #[cfg(windows)]
 fn ntdll_declares_a_dynamic_value_relocation_table() {
-    let file = std::fs::read(r"C:\Windows\System32\ntdll.dll").expect("ntdll.dll readable");
+    let file = crate::host_files::read_or_panic(r"C:\Windows\System32\ntdll.dll");
     let (image, diagnostics) = PeImage::load_lenient(&file).expect("ntdll loads");
     let notes = diagnostics.by_code("PE0014");
     assert_eq!(notes.len(), 1, "{diagnostics}");

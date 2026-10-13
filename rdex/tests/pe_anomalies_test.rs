@@ -26,6 +26,8 @@
 //! is evidence. A rule that starts firing on a clean file, or stops firing
 //! on a protected one, is red here by name.
 
+mod host_files;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -1051,13 +1053,16 @@ const SYSTEM32_SAMPLE: &[&str] = &[
 fn every_system32_sample_reports_nothing() {
     let mut seen = 0usize;
     for path in SYSTEM32_SAMPLE {
-        let Ok(file) = std::fs::read(path) else {
-            assert!(
-                path.ends_with("appverifUI.dll"),
-                "{path} is a required sample and cannot be read"
-            );
-            eprintln!("pe_anomalies negative leg: {path} absent, skipped by name");
-            continue;
+        let file = match host_files::read(path) {
+            Ok(file) => file,
+            Err(failure) => {
+                assert!(
+                    path.ends_with("appverifUI.dll") && failure.is_absent(),
+                    "a required sample cannot be read: {failure}"
+                );
+                eprintln!("pe_anomalies negative leg: {path} absent, skipped by name ({failure})");
+                continue;
+            }
         };
         let found = anomalies_of(&file);
         assert!(found.is_empty(), "{path}: {found:#?}");
@@ -1185,8 +1190,9 @@ fn every_corpus_file_reports_exactly_what_was_measured() {
     let mut listing = Vec::new();
     let mut unexpected = Vec::new();
     let mut seen_expected = std::collections::BTreeSet::new();
+    let mut unread = host_files::HostFiles::new();
     for path in &files {
-        let Ok(file) = std::fs::read(path) else {
+        let Some(file) = unread.read(path) else {
             continue;
         };
         if PeInspect::from_bytes(&file).is_err() {
@@ -1227,7 +1233,8 @@ fn every_corpus_file_reports_exactly_what_was_measured() {
         }
     }
     eprintln!(
-        "pe_anomalies corpus leg: {pe_files} PE files, {clean} with no anomaly, {} with findings:\n  {}",
+        "pe_anomalies corpus leg: {pe_files} PE files ({}), {clean} with no anomaly, {} with findings:\n  {}",
+        unread.summary(),
         listing.len(),
         listing.join("\n  ")
     );
@@ -1235,7 +1242,8 @@ fn every_corpus_file_reports_exactly_what_was_measured() {
     for (name, _) in CORPUS_ANOMALIES {
         assert!(
             seen_expected.contains(*name),
-            "{name} is listed in CORPUS_ANOMALIES and was not seen in the corpus"
+            "{name} is listed in CORPUS_ANOMALIES and was not seen in the corpus; {}",
+            unread.report()
         );
     }
     assert!(pe_files >= 200, "only {pe_files} PE files in the corpus");
@@ -1679,9 +1687,17 @@ fn every_system32_sample_s_mui_string_tables_decode_and_no_sample_carries_an_emb
     let mut companions = 0usize;
     let mut own_blocks = 0usize;
     let mut modules = 0usize;
+    // Absent files (appverifUI.dll, a language not installed) are expected;
+    // every other failure is kept and shown.
+    let mut unread = host_files::HostFiles::new();
     for path in SYSTEM32_SAMPLE {
-        let Ok(file) = std::fs::read(path) else {
-            continue;
+        let file = match host_files::read(path) {
+            Ok(file) => file,
+            Err(failure) if failure.is_absent() => continue,
+            Err(failure) => {
+                unread.leave_out(failure);
+                continue;
+            }
         };
         let image = PeImage::load(&file).unwrap();
         let resources = read_pe_resources(&image).unwrap();
@@ -1695,8 +1711,13 @@ fn every_system32_sample_s_mui_string_tables_decode_and_no_sample_carries_an_emb
             .to_string_lossy();
         for language in ["en-US", "ru-RU", "de-DE"] {
             let mui = format!("C:\\Windows\\System32\\{language}\\{name}.mui");
-            let Ok(file) = std::fs::read(&mui) else {
-                continue;
+            let file = match host_files::read(&mui) {
+                Ok(file) => file,
+                Err(failure) if failure.is_absent() => continue,
+                Err(failure) => {
+                    unread.leave_out(failure);
+                    continue;
+                }
             };
             let image = PeImage::load(&file).unwrap_or_else(|e| panic!("{mui}: {e:#}"));
             let resources = read_pe_resources(&image).unwrap();
@@ -1712,7 +1733,10 @@ fn every_system32_sample_s_mui_string_tables_decode_and_no_sample_carries_an_emb
         }
     }
     if modules == 0 {
-        eprintln!("pe_anomalies strings: no System32 sample readable, skipped by name");
+        eprintln!(
+            "pe_anomalies strings: no System32 sample readable, skipped by name; {}",
+            unread.report()
+        );
         return;
     }
     assert_eq!(
@@ -1734,7 +1758,7 @@ fn every_system32_sample_s_mui_string_tables_decode_and_no_sample_carries_an_emb
             .collect();
         paths.sort();
         for path in paths {
-            let Ok(file) = std::fs::read(&path) else {
+            let Some(file) = unread.read(&path) else {
                 continue;
             };
             let Ok(image) = PeImage::load(&file) else {
@@ -1754,16 +1778,19 @@ fn every_system32_sample_s_mui_string_tables_decode_and_no_sample_carries_an_emb
         }
     }
     eprintln!(
-        "pe_anomalies strings: {modules} System32 samples with no RT_STRING of their own and no embedded image; {companions} MUI companions of theirs ({blocks} RT_STRING blocks, {strings} non-empty strings); {english} en-US .mui files decoded ({english_blocks} blocks, {english_strings} strings), {} with an embedded image:\n  {}",
+        "pe_anomalies strings: {modules} System32 samples with no RT_STRING of their own and no embedded image; {companions} MUI companions of theirs ({blocks} RT_STRING blocks, {strings} non-empty strings); {english} en-US .mui files decoded ({english_blocks} blocks, {english_strings} strings), {} with an embedded image ({}):\n  {}",
         with_embedded.len(),
+        unread.summary(),
         with_embedded.join("\n  ")
     );
     assert!(
         companions >= 2,
-        "only {companions} MUI companions found for {modules} samples"
+        "only {companions} MUI companions found for {modules} samples; {}",
+        unread.report()
     );
     assert!(
         english_blocks >= 4000,
-        "only {english_blocks} string blocks across {english} en-US .mui files"
+        "only {english_blocks} string blocks across {english} en-US .mui files; {}",
+        unread.report()
     );
 }

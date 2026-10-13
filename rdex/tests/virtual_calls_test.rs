@@ -11,6 +11,8 @@
 //! binaries that have them; and an image built `/GR-` is never answered
 //! `Closed`.
 
+mod host_files;
+
 #[path = "class_witness/eval.rs"]
 #[allow(dead_code)]
 mod eval;
@@ -478,7 +480,7 @@ fn rtti_name_and_mangled_member_give_one_key_on_x64_and_a_real_image() {
         there
     });
     for (label, path, floor) in inputs {
-        let bytes = std::fs::read(&path).expect("read");
+        let bytes = crate::host_files::read_or_panic(&path);
         let image = PeImage::load(&bytes).expect("loads");
         let types = rdex::rtti::recover_types(&image, None).expect("types");
         let compared = keys_agree(&label, &image, &types);

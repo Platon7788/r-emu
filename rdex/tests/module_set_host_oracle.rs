@@ -54,6 +54,7 @@
 //! failure.
 
 mod dump_fixture;
+mod host_files;
 
 /// This file's strict-mode variable, in `ORACLE_STRICT_ENV`.
 const REQUIRE_MODULE_SET_ORACLE: &str = "RDEX_REQUIRE_MODULE_SET_ORACLE";
@@ -253,14 +254,14 @@ mod oracle {
 
     fn build() -> Fixture {
         let directory = dump_fixture::dump_directory("rdex-module-set-");
-        let file = std::fs::read(COPIED_DLL).expect("the DLL to copy");
+        let file = crate::host_files::read_or_panic(COPIED_DLL);
         let image = PeImage::load(&file).expect("a PE this loader maps");
         let mapped = image.image().to_flat();
 
         let manual_base = copy_into_fresh_memory(&mapped, host::PAGE_EXECUTE_READWRITE);
         let file_in_code_base = copy_into_fresh_memory(&file, host::PAGE_EXECUTE_READWRITE);
 
-        let file32 = std::fs::read(COPIED_DLL_32).expect("the 32-bit DLL to copy");
+        let file32 = crate::host_files::read_or_panic(COPIED_DLL_32);
         let image32 = PeImage::load(&file32).expect("a PE32 this loader maps");
         let mapped32 = image32.image().to_flat();
         let manual32_base = copy_into_fresh_memory(&mapped32, host::PAGE_EXECUTE_READWRITE);

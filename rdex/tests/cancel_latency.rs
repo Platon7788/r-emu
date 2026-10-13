@@ -55,6 +55,8 @@
 //! a release build no Chromium image — into a failure naming what is
 //! missing.
 
+mod host_files;
+
 #[allow(dead_code)]
 mod dump_fixture;
 
@@ -1066,8 +1068,7 @@ fn inputs() -> &'static [Input] {
         paths
             .into_iter()
             .map(|(path, kind)| {
-                let file = std::fs::read(&path)
-                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                let file = crate::host_files::read_or_panic(&path);
                 let image = match kind {
                     Kind::Managed => None,
                     _ => Some(
@@ -1845,9 +1846,12 @@ fn virtual_calls_resolve_all() -> Vec<Door> {
         ("C:/Windows/System32/mfc140u.dll", "mfc140u.dll"),
         ("C:/Windows/SysWOW64/mfc140u.dll", "SysWOW64/mfc140u.dll"),
     ] {
-        let Ok(file) = std::fs::read(path) else {
-            missing(&format!("this host has no {path}"));
-            continue;
+        let file = match crate::host_files::read(path) {
+            Ok(file) => file,
+            Err(failure) => {
+                missing(&format!("this host cannot read {failure}"));
+                continue;
+            }
         };
         let image = PeImage::load(&file).unwrap_or_else(|e| panic!("{path}: {e:#}"));
         let types = rdex::rtti::recover_types(&image, None).expect("the input's types");

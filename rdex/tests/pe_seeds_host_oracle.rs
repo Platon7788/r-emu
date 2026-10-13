@@ -68,6 +68,7 @@
 //! every skip into a failure; `cargo xtask gate` sets it.
 
 mod cxx_fixture;
+mod host_files;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1301,7 +1302,7 @@ mod host {
         let mut compared_scopes = 0usize;
         let mut summary = Vec::new();
         for (path, module) in REFERENCE_MODULES {
-            let file = match std::fs::read(path) {
+            let file = match crate::host_files::read(path) {
                 Ok(file) => file,
                 Err(error) if crate::OPTIONAL_MODULES.contains(module) => {
                     // The XFG leg's image ships with Application Verifier's
@@ -1320,7 +1321,7 @@ mod host {
                     );
                     continue;
                 }
-                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+                Err(error) => panic!("this host cannot read {error}"),
             };
             let image = PeImage::load(&file).unwrap_or_else(|error| panic!("{module}: {error:#}"));
             let loaded = Loaded::load(Path::new(path));

@@ -15,6 +15,7 @@
 //! - a scratch store that is wrong in every way at once, to hold `open` to
 //!   naming each failure together.
 
+mod host_files;
 mod win32_metadata;
 
 use std::path::PathBuf;

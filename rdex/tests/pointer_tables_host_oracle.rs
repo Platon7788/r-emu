@@ -51,6 +51,7 @@
 //! naming this variable; `cargo xtask gate` sets it.
 
 mod cxx_fixture;
+mod host_files;
 #[cfg(feature = "pdb-symbols")]
 mod symbol_store;
 
@@ -1103,9 +1104,13 @@ fn every_known_interface_is_what_the_sdk_declares() {
         "winrt/activation.h",
         "um/restrictederrorinfo.h",
     ];
+    // A header that cannot be read is kept by name: a GUID it declares
+    // would otherwise read as missing from the SDK.
+    let mut unread = crate::host_files::HostFiles::new();
     let text: String = files
         .iter()
-        .filter_map(|f| std::fs::read_to_string(include.join(f)).ok())
+        .filter_map(|f| unread.read(include.join(f)))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .collect::<Vec<_>>()
         .join("\n");
     let lines: Vec<&str> = text.lines().collect();
@@ -1127,14 +1132,22 @@ fn every_known_interface_is_what_the_sdk_declares() {
         assert_eq!(
             guid,
             Some(known.iid),
-            "{}: the SDK's MIDL_INTERFACE GUID",
-            known.name
+            "{}: the SDK's MIDL_INTERFACE GUID; {}",
+            known.name,
+            unread.report()
         );
         // The C `Vtbl` struct lists every slot, inherited ones first.
         let start = lines
             .iter()
             .position(|l| l.trim() == format!("typedef struct {}Vtbl", known.name))
-            .unwrap_or_else(|| panic!("{}: no {}Vtbl in the SDK", known.name, known.name));
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: no {}Vtbl in the SDK; {}",
+                    known.name,
+                    known.name,
+                    unread.report()
+                )
+            });
         let methods: Vec<String> = lines[start..]
             .iter()
             .take_while(|l| !l.contains("END_INTERFACE"))
@@ -1277,10 +1290,13 @@ fn com_vtables_are_what_the_pdb_says_they_are() {
     // Task HOS: every DLL not compared, named in the strict failure.
     let mut not_compared: Vec<String> = Vec::new();
     for (path, floor) in COM_RECALL_FLOORS {
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("skipping {path}: not on this host");
-            not_compared.push(format!("{path} (not on this host)"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                eprintln!("not compared: {failure}");
+                not_compared.push(failure.to_string());
+                continue;
+            }
         };
         let image = PeImage::load(&bytes).unwrap();
         let pdb = match store_pdb(&image) {
@@ -1521,9 +1537,13 @@ fn a_binary_with_no_rust_in_it_has_no_rust_vtable() {
     }
     let mut read = 0;
     for path in &images {
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("skipping {}: not on this host", path.display());
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) if failure.is_absent() => {
+                eprintln!("skipping: {failure}");
+                continue;
+            }
+            Err(failure) => panic!("this host cannot read {failure}"),
         };
         let image = PeImage::load(&bytes).unwrap();
         let (tables, diagnostics) =
@@ -1570,9 +1590,13 @@ fn gcc_tables_end_where_their_function_s_next_table_begins() {
         return;
     }
     let path = "C:\\Program Files\\Git\\mingw64\\bin\\libstdc++-6.dll";
-    let Ok(bytes) = std::fs::read(path) else {
-        eprintln!("skipping: {path} is not on this host (Git for Windows ships it)");
-        return;
+    let bytes = match crate::host_files::read(path) {
+        Ok(bytes) => bytes,
+        Err(failure) if failure.is_absent() => {
+            eprintln!("skipping: {path} is not on this host (Git for Windows ships it): {failure}");
+            return;
+        }
+        Err(failure) => panic!("this host cannot read {failure}"),
     };
     let image = PeImage::load(&bytes).unwrap();
     let (tables, diagnostics) =
@@ -1634,9 +1658,12 @@ fn every_pdb_checked_jump_table_is_still_found() {
     let mut compared = 0;
     let mut not_compared: Vec<String> = Vec::new();
     for (path, floor) in RECALL_FLOORS {
-        let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("{path} is not on this host"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                skip(&format!("this host cannot read {failure}"));
+                continue;
+            }
         };
         let image = PeImage::load(&bytes).unwrap();
         let pdb = match store_pdb(&image) {
@@ -1760,9 +1787,12 @@ fn shipped_dlls_jump_tables_lie_inside_their_functions() {
         return;
     }
     for (path, floors) in DLL_FLOORS {
-        let Ok(bytes) = std::fs::read(path) else {
-            skip(&format!("{path} is not on this host"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                skip(&format!("this host cannot read {failure}"));
+                continue;
+            }
         };
         let image = PeImage::load(&bytes).unwrap();
         let started = std::time::Instant::now();

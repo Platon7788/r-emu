@@ -71,6 +71,8 @@
 //! `tests/` is a separate crate and is deliberately exempt: opening a file and
 //! asking `imagehlp` to walk its certificate table is the entire point.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod pe_fixture;
@@ -498,8 +500,7 @@ mod oracle {
         let mut signed = 0usize;
         let mut unsigned = Vec::new();
         for (path, module) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let compared = compare(&api, path, &file);
             entries += compared;
             if compared == 0 {

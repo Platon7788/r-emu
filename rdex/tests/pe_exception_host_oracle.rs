@@ -59,6 +59,8 @@
 //! `tests/` is a separate crate and is deliberately exempt: asking the host's
 //! own unwinder for its table and its answers is the entire point.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many tests here skipped for want of a Windows x86-64 host.
@@ -283,8 +285,7 @@ mod oracle {
     }
 
     fn file_table(path: &str) -> (PeImage, Vec<PeRuntimeFunction>) {
-        let file = std::fs::read(path)
-            .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+        let file = crate::host_files::read_or_panic(path);
         let image = PeImage::load(&file).unwrap_or_else(|error| {
             panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
         });

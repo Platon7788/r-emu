@@ -19,6 +19,8 @@
 //! a missing image into a failure naming it, as it does for
 //! `function_map_host_oracle.rs`.
 
+mod host_files;
+
 use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
@@ -64,14 +66,14 @@ fn corpus_sample() -> Vec<String> {
 
 /// The bytes of `path`, or a skip — a failure under the strict variable.
 fn read(path: &str) -> Option<Vec<u8>> {
-    match std::fs::read(path) {
+    match host_files::read(path) {
         Ok(bytes) => Some(bytes),
         Err(error) => {
             assert!(
                 !strict(),
-                "{REQUIRE}=1 but {path} could not be read ({error}); the determinism leg for it did not run, so it verified nothing"
+                "{REQUIRE}=1 but this host cannot read {error}; the determinism leg for it did not run, so it verified nothing"
             );
-            eprintln!("skipping {path}: {error}");
+            eprintln!("skipping: {error}");
             None
         }
     }

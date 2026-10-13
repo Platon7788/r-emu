@@ -27,6 +27,7 @@
 //! `pe_image_host_oracle.rs`, where a skip is countable and
 //! `RDEX_REQUIRE_PE_LOAD_ORACLE=1` turns it into a failure.
 
+mod host_files;
 mod pe_fixture;
 
 use pe_fixture::{Fixture, Section};
@@ -1346,11 +1347,13 @@ fn a_strings_scan_over_whole_sections_through_chunks_finds_what_the_flat_image_h
     )];
     for dll in ["kernelbase.dll", "ntdll.dll"] {
         let path = format!("C:/Windows/System32/{dll}");
-        if let Ok(file) = std::fs::read(&path) {
-            images.push((
+        match host_files::read(&path) {
+            Ok(file) => images.push((
                 dll.to_string(),
                 PeImage::load(&file).expect("a system DLL loads"),
-            ));
+            )),
+            Err(failure) if failure.is_absent() => {}
+            Err(failure) => panic!("this host cannot read {failure}"),
         }
     }
     for (name, image) in &images {
@@ -1410,8 +1413,10 @@ fn a_page_map_through_chunks_covers_every_page_once_with_its_state() {
     use rdex::byte_source::{ByteSource, Chunk, GapKind};
     const PAGE: u64 = 0x1000;
     let mut images = vec![PeImage::load(&sections_ending_in_zero_fill()).expect("loads")];
-    if let Ok(file) = std::fs::read("C:/Windows/System32/kernelbase.dll") {
-        images.push(PeImage::load(&file).expect("kernelbase.dll loads"));
+    match host_files::read("C:/Windows/System32/kernelbase.dll") {
+        Ok(file) => images.push(PeImage::load(&file).expect("kernelbase.dll loads")),
+        Err(failure) if failure.is_absent() => {}
+        Err(failure) => panic!("this host cannot read {failure}"),
     }
     for image in &images {
         let len = image.size_of_image();

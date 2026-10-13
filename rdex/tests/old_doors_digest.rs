@@ -13,8 +13,9 @@
 //! # How to compare two revisions
 //!
 //! 1. Check the base out apart, e.g. `git worktree add --detach D:\base <rev>`.
-//! 2. Copy `rdex/tests/old_doors_digest.rs` and
-//!    `rdex/tests/parsed_image_corpus/` into it.
+//! 2. Copy `rdex/tests/old_doors_digest.rs`,
+//!    `rdex/tests/parsed_image_corpus/` and `rdex/tests/host_files/` (std
+//!    only, task HOSTREAD) into it.
 //! 3. In each tree, with a **separate target directory** per revision (a
 //!    shared one can link one tree's `rdex` into the other's test, because
 //!    of the older-mtime trap):
@@ -24,6 +25,7 @@
 //! Done on 2026-09-24 for `36ac88f` against R1 (26 lines, identical; the
 //! review reproduced it in debug).
 
+mod host_files;
 mod parsed_image_corpus;
 
 use parsed_image_corpus::CORPUS;
@@ -47,9 +49,13 @@ fn fnv(text: &str) -> u64 {
 fn digest_of_the_old_doors() {
     let mut out = String::new();
     for path in CORPUS {
-        let Ok(file) = std::fs::read(path) else {
-            eprintln!("not on this host: {path}");
-            continue;
+        let file = match host_files::read(path) {
+            Ok(file) => file,
+            Err(failure) if failure.is_absent() => {
+                eprintln!("not on this host: {failure}");
+                continue;
+            }
+            Err(failure) => panic!("this host cannot read {failure}"),
         };
         let image = PeImage::load(&file).unwrap_or_else(|error| panic!("{path}: {error:#}"));
         let imports = rdex::pe_imports::read_pe_imports(&image).unwrap_or_default();

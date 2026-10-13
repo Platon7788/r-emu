@@ -152,6 +152,8 @@
 //! `tests/` is a separate crate and is deliberately exempt: asking the host's
 //! own loader to map an image and reading what it produced is the entire point.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many tests here skipped for want of a Windows x86-64 host.
@@ -917,8 +919,7 @@ mod oracle {
         let mut rights_seen: BTreeMap<String, u64> = BTreeMap::new();
 
         for (path, module) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let host = map_executable(path, module);
             let base = host.view;
             let size = mapped_size_of_image(base);
@@ -1201,8 +1202,7 @@ mod oracle {
         let mut changed_bytes_total = 0u64;
 
         for (path, module) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let host = map_executable(path, module);
             let base = host.view;
             let size = mapped_size_of_image(base);
@@ -1382,8 +1382,7 @@ mod oracle {
 
         let mut compared = 0usize;
         for (path, module) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
             let config = read_pe_load_config(&image)
@@ -1523,8 +1522,7 @@ mod oracle {
 
         let mut compared = 0usize;
         for (path, module) in WOW64_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
             assert!(!image.is_64_bit(), "`{path}` is meant to be PE32");
@@ -1647,8 +1645,7 @@ mod oracle {
 
         let mut total = 0usize;
         for (path, _) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
             let imports = read_pe_imports(&image)
@@ -1732,8 +1729,7 @@ mod oracle {
 
         let mut executable_sections = 0usize;
         for (path, _) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
             let host = map_image_resource(path);
@@ -1785,8 +1781,7 @@ mod oracle {
         let _guard = host_loader_lock();
 
         for (path, module) in REFERENCE_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let host = map_executable(path, module);
             let process = PeProcess::from_bytes_at(module, &file, host.view)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
@@ -1880,8 +1875,7 @@ mod oracle {
         let mut compared_bytes = 0u64;
         let mut high_low_sites = 0usize;
         for (path, _) in WOW64_MODULES {
-            let file = std::fs::read(path)
-                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let file = crate::host_files::read_or_panic(path);
             let host = map_image_resource(path);
             let view = host.view;
 
@@ -2085,10 +2079,10 @@ mod oracle {
         let mut without_directory: Vec<String> = Vec::new();
         let sample = deep32_sample();
         for (path, _, optional) in &sample {
-            let file = match std::fs::read(path) {
+            let file = match crate::host_files::read(path) {
                 Ok(file) => file,
-                Err(_) if *optional => continue,
-                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+                Err(error) if *optional && error.is_absent() => continue,
+                Err(error) => panic!("this host cannot read {error}"),
             };
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
@@ -2237,10 +2231,10 @@ mod oracle {
         let mut disagreed = 0usize;
         let sample = deep32_sample();
         for (path, _, optional) in &sample {
-            let file = match std::fs::read(path) {
+            let file = match crate::host_files::read(path) {
                 Ok(file) => file,
-                Err(_) if *optional => continue,
-                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+                Err(error) if *optional && error.is_absent() => continue,
+                Err(error) => panic!("this host cannot read {error}"),
             };
             let image = PeImage::load(&file)
                 .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
@@ -2428,14 +2422,14 @@ mod oracle {
         let mut optional_absent = 0usize;
 
         for (path, module, optional) in &sample {
-            let file = match std::fs::read(path) {
+            let file = match crate::host_files::read(path) {
                 Ok(file) => file,
-                Err(error) if *optional => {
+                Err(error) if *optional && error.is_absent() => {
                     optional_absent += 1;
                     eprintln!("  {path}: absent, and the sample marks it optional ({error})");
                     continue;
                 }
-                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+                Err(error) => panic!("this host cannot read {error}"),
             };
 
             let host = map_image_resource(path);

@@ -91,6 +91,8 @@
 //! `MiniDumpWriteDump` on this process is the point of the minidump half. The
 //! call itself is `dump_fixture/`, shared with `minidump_host_oracle.rs`.
 
+mod host_files;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -1671,15 +1673,15 @@ mod census {
             rva_only: [0; 16],
         };
         for (path, _) in PE_SAMPLE {
-            let file = match std::fs::read(path) {
+            let file = match crate::host_files::read(path) {
                 Ok(file) => file,
-                Err(error) if crate::PE_SAMPLE_OPTIONAL.contains(path) => {
+                Err(error) if crate::PE_SAMPLE_OPTIONAL.contains(path) && error.is_absent() => {
                     report(&format!(
                         "structure-census: `{path}` is not on this host ({error}); it is optional (the seeds oracle's XFG leg) and the presence counts run without it\n"
                     ));
                     continue;
                 }
-                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+                Err(error) => panic!("this host cannot read {error}"),
             };
             let image = PeImage::load(&file).unwrap_or_else(|error| {
                 panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
@@ -1713,6 +1715,8 @@ mod census {
     struct Leniencies {
         /// Real files read: the sample plus every file under `RDEX_PE_CORPUS`.
         files: usize,
+        /// The files of either that could not be read (task HOSTREAD).
+        unread: crate::host_files::HostFiles,
         /// Whether `RDEX_PE_CORPUS` was set.
         corpus: bool,
         real: BTreeMap<&'static str, Vec<String>>,
@@ -1745,6 +1749,7 @@ mod census {
     fn leniencies() -> Leniencies {
         let mut tally = Leniencies {
             files: 0,
+            unread: crate::host_files::HostFiles::new(),
             corpus: std::env::var("RDEX_PE_CORPUS").is_ok(),
             real: BTreeMap::new(),
             fixtures: BTreeMap::new(),
@@ -1768,7 +1773,7 @@ mod census {
             }
         }
         for path in paths {
-            let Ok(file) = std::fs::read(&path) else {
+            let Some(file) = tally.unread.read(&path) else {
                 continue;
             };
             if file.len() < 2 || &file[..2] != b"MZ" {
@@ -2126,8 +2131,9 @@ mod census {
         // --- leniencies ---
         let lenient = leniencies();
         text.push_str(&format!(
-            "[leniencies] LoadNote codes over {} real file(s) ({}) and {} fixture measurements:\n",
+            "[leniencies] LoadNote codes over {} real file(s) ({}; {}) and {} fixture measurements:\n",
             lenient.files,
+            lenient.unread.summary(),
             if lenient.corpus {
                 "the sample and RDEX_PE_CORPUS"
             } else {
@@ -2177,7 +2183,8 @@ mod census {
                         .real
                         .get(code)
                         .is_some_and(|files| !files.is_empty()),
-                    "{code}: RDEX_PE_CORPUS is set and no real file under it or the sample carried it; the corpus that produced this leniency has stopped exercising it"
+                    "{code}: RDEX_PE_CORPUS is set and no real file under it or the sample carried it; the corpus that produced this leniency has stopped exercising it; {}",
+                    lenient.unread.report()
                 );
             } else {
                 assert!(
