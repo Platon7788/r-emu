@@ -172,8 +172,11 @@ pub(crate) trait ModuleSource: RvaBytes {
     /// source does not hold — for a reader below this one that takes a
     /// memory (the unwinder's `chain_parent`, task ARCH-AUDIT-3d). A memory
     /// source hands its own memory; an image hands [`ChunkMemory`] over
-    /// itself, where `PeImage::as_memory` reads an absent byte as zero.
-    fn with_memory<R>(&self, f: impl FnOnce(&dyn MemoryTrait) -> R) -> R;
+    /// itself, where `PeImage::as_memory` reads an absent byte as zero —
+    /// the default, for any source that is not a memory.
+    fn with_memory<R>(&self, f: impl FnOnce(&dyn MemoryTrait) -> R) -> R {
+        f(&ChunkMemory { source: self })
+    }
 }
 
 /// One section header, as both sources state it.
@@ -387,10 +390,6 @@ impl ModuleSource for PeImage {
 
     fn entry_rva(&self) -> u32 {
         self.entry_point_rva().unwrap_or(0)
-    }
-
-    fn with_memory<R>(&self, f: impl FnOnce(&dyn MemoryTrait) -> R) -> R {
-        f(&ChunkMemory { source: self })
     }
 }
 

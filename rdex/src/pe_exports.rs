@@ -1776,6 +1776,9 @@ mod tests {
         fn sections(&self) -> Result<std::borrow::Cow<'_, [crate::module_source::ModuleSection]>> {
             Ok(std::borrow::Cow::Owned(Vec::new()))
         }
+        fn entry_rva(&self) -> u32 {
+            0
+        }
     }
 
     /// `NumberOfNames` may be exactly [`MAX_EXPORT_ENTRIES`]; one more is
