@@ -599,14 +599,23 @@ fn read_rva_table<S: ModuleSource + ?Sized>(
     let mut at = start;
     for chunk in Chunks::new(image, start as u64, length as u64) {
         let n = chunk.len() as usize;
-        if matches!(chunk, Chunk::Held(_)) {
+        if let Chunk::Held(held) = &chunk {
             let first = ((at - start) / stride).max(next);
             let last = (at + n - start).div_ceil(stride).min(count as usize);
             for index in first..last {
-                let mut raw = [0u8; 4 + 15];
-                // Inside the table, which holds no absent byte.
-                let _ = read_rva(image, rva + (index * stride) as u32, &mut raw[..stride]);
-                out.push(entry(&raw[..stride]));
+                let from = start + index * stride;
+                // An entry inside the chunk is read from it; one that
+                // straddles its edge through the source, inside the table,
+                // which holds no absent byte (a relocated image's runs are
+                // split at every patched word: msedge.dll's 345,850 entries
+                // read one by one held a cancel off for half a second).
+                if from >= at && from + stride <= at + n {
+                    out.push(entry(&held[from - at..from - at + stride]));
+                } else {
+                    let mut raw = [0u8; 4 + 15];
+                    let _ = read_rva(image, from as u32, &mut raw[..stride]);
+                    out.push(entry(&raw[..stride]));
+                }
             }
             next = next.max(last);
         }
