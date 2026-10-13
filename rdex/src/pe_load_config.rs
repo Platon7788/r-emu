@@ -442,13 +442,15 @@ fn structure_of<S: ModuleSource + ?Sized>(source: &S) -> Result<Option<Structure
             "{who}'s load config structure at RVA {directory_rva:#x} says it is {size:#x} bytes, which runs past the mapped image ({len:#x} bytes)"
         );
     }
-    let mut structure = vec![0u8; (size as usize).min(STRUCTURE_READ)];
-    read_rva(source, directory_rva, &mut structure).map_err(|hole| {
+    let mut buffer = [0u8; STRUCTURE_READ];
+    let structure = &mut buffer[..(size as usize).min(STRUCTURE_READ)];
+    read_rva(source, directory_rva, structure).map_err(|hole| {
         anyhow::anyhow!(
             "{who}'s load config structure at RVA {directory_rva:#x} is not all held: {}",
             hole.reason
         )
     })?;
+    let structure = structure.to_vec();
     let layout = if source.is_pe32_plus() {
         &LAYOUT_64
     } else {

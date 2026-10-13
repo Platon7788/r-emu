@@ -840,12 +840,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "LoadSource::share for a file: the file's own bytes up to the last one a section copies, clipped to the file's length — bytes present, copied once however many sections map them",
     ),
     (
-        "rtti/scan.rs",
-        "table_entries.len()",
-        1,
-        "the section views, one per section header already read from the memory (at most 65,535, a u16)",
-    ),
-    (
         "sparse_image.rs",
         "old.len() + fresh.len() + PATCH_SLACK",
         1,
@@ -943,6 +937,13 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "total as usize",
         1,
         "the TLS template's size, held under the sandbox's TLS block (IMPORTS_AT - TLS_BLOCK_AT, 896 KiB, a constant) on the line before",
+    ),
+    // --- rtti/ (task ARCH-AUDIT-3d): the one body's Rich window ---
+    (
+        "rtti/scan.rs",
+        "zeros as usize",
+        1,
+        "rich_verified_of assembling the Rich window where the source lends no single slice: one zero-fill chunk inside a window held to min(e_lfanew, the source's length, MAX_RICH_HEADER_SCAN = 1 MiB) on the lines before, once per module - the window pe_rich takes of a file, which the file door borrowed",
     ),
 ];
 

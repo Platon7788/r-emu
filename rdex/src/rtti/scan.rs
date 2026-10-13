@@ -120,9 +120,22 @@ fn rich_verified_of<S: ModuleSource + ?Sized>(source: &S) -> Result<bool, String
         .min(crate::limits::MAX_RICH_HEADER_SCAN as u64);
     let window = match source.slice(0, end) {
         Ok(window) => Cow::Borrowed(window),
+        // Grown as the source hands the bytes out: `e_lfanew` is a number
+        // the file declares (held to MAX_RICH_HEADER_SCAN above).
         Err(_) => {
-            let mut window = vec![0u8; end as usize];
-            read_rva(source, 0, &mut window).map_err(|hole| hole.reason)?;
+            let mut window = Vec::new();
+            for chunk in Chunks::new(source, 0, end) {
+                match chunk {
+                    Chunk::Held(bytes) => window.extend_from_slice(&bytes),
+                    Chunk::Zero(zeros) | Chunk::Unmapped(zeros) | Chunk::Truncated(zeros) => {
+                        window.extend(std::iter::repeat_n(0u8, zeros as usize));
+                    }
+                    _ => {
+                        let at = window.len() as u64;
+                        return Err(source.hole_reason(at as u32, 1, at));
+                    }
+                }
+            }
             Cow::Owned(window)
         }
     };
@@ -821,7 +834,7 @@ fn holes_of(missing: &[(String, u32, u32)]) -> Vec<(u32, u32)> {
         .map(|&(_, rva, len)| (rva, rva.saturating_add(len)))
         .collect();
     ranges.sort_unstable();
-    let mut holes: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    let mut holes: Vec<(u32, u32)> = Vec::new();
     for (from, to) in ranges {
         match holes.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
@@ -913,7 +926,7 @@ impl<'a> Module<'a> {
         let is_64 = source.is_pe32_plus();
         let listed = source.sections().map_err(headers)?;
         let len = source.byte_len();
-        let mut sections = Vec::with_capacity(listed.len());
+        let mut sections = Vec::new();
         let mut missing = Vec::new();
         // Asked per chunk (task K3h): a relocated image's runs are split at
         // every patched word, millions on a Chromium image mapped at its
