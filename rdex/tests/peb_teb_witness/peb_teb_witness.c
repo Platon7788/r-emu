@@ -97,7 +97,14 @@ static int dump_mode(int argc, char **argv) {
                              : (MINIDUMP_TYPE)(MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo |
                                                MiniDumpWithThreadInfo);
     BOOL ok = MiniDumpWriteDump(process, pid, file, type, NULL, NULL, NULL);
+    /* The reason, kept (task FLAKE-ROOT): the exit code alone said only that
+     * the call failed. MiniDumpWriteDump reports an HRESULT through
+     * GetLastError. */
+    DWORD why = ok ? 0 : GetLastError();
     CloseHandle(file);
+    if (!ok)
+        fprintf(stderr, "peb_teb_witness --dump: MiniDumpWriteDump(%s) of pid %lu failed, GetLastError 0x%08lx\n",
+                argv[5], pid, why);
     return ok ? 0 : 7;
 }
 

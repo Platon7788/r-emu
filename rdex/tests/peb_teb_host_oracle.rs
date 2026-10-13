@@ -42,6 +42,13 @@
 //! WOW64 oracle's variable: this file's subject is the two worlds of a WOW64
 //! process).
 
+/// Builds that two builders can share (task FLAKE-ROOT).
+mod staged_build;
+
+/// The per-process run directory (task FLAKE-ROOT): `dump_directory`.
+#[allow(dead_code)]
+mod dump_fixture;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,14 +78,17 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
     hasher.update(tool.path().to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("peb-teb-witness")
+    // Published whole by one rename (task FLAKE-ROOT, `staged_build`): two
+    // processes of this binary on a cold cache each get a whole witness.
+    // A new root name, so no build made in place before is found under it.
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("peb-teb-witness-staged")
         .join(format!("{label}-{key}"));
-    let exe = directory.join("peb_teb_witness.exe");
-    if exe.is_file() {
-        return Ok(exe);
+    if cache.join("peb_teb_witness.exe").is_file() {
+        return Ok(cache.join("peb_teb_witness.exe"));
     }
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let directory = staged_build::staging(&cache)?;
+    let exe = directory.join("peb_teb_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
         command.env(k, v);
@@ -98,7 +108,7 @@ fn build(target: &str, label: &str) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(exe)
+    staged_build::publish(&directory, &cache, "peb_teb_witness.exe")
 }
 
 /// What the OS said about the witness.
@@ -130,9 +140,11 @@ fn parse(tsv: &str) -> BTreeMap<String, u64> {
 
 /// Run the witness: its report and its dump.
 fn run(witness: &Path, writer: &Path, query: &Path, label: &str, kind: &str) -> (Truth, PathBuf) {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("peb-teb-oracle")
-        .join(label);
+    // This process's own directory (task FLAKE-ROOT): a fixed one was
+    // removed and re-created by every process of this binary, so two at
+    // once — two `cargo test` runs in one worktree — removed each other's
+    // dumps. `dump_directory` sweeps the ones an hour old.
+    let directory = dump_fixture::dump_directory("peb-teb-oracle-").join(label);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("report.tsv");
@@ -283,6 +295,60 @@ fn first_thread_is_main(loader: &MinidumpLoader<'_>, truth: &Truth, label: &str)
         loader.thread_ids().first().copied(),
         Some(truth.tid),
         "{label}: the dump's first thread is not the witness's main thread"
+    );
+}
+
+/// Set in the two children of
+/// [`two_processes_of_this_binary_at_once_each_get_their_own_legs`].
+const TWIN_ROLE_ENV: &str = "RDEX_PEB_TEB_TWIN_CHILD";
+
+/// **Two processes of this binary at once each get their own legs** (task
+/// FLAKE-ROOT). The legs ran in one fixed directory per label, removed and
+/// re-created by every process, so two processes at once — two `cargo test`
+/// runs in one worktree, as on 2026-10-13 in `D:\wa2a0` — removed each
+/// other's run: measured on the old binary, 8 of 8 concurrent pairs both red
+/// (the witness exited 26, its writer refused the dump file another process
+/// held, or 38, or `cl.exe` raced on the cold witness cache with C1083).
+/// Here two children start together and each takes all its legs.
+#[test]
+fn two_processes_of_this_binary_at_once_each_get_their_own_legs() {
+    if std::env::var_os(TWIN_ROLE_ENV).is_some() {
+        let _ = legs();
+        return;
+    }
+    if builds().is_none() {
+        return;
+    }
+    let spawn = || {
+        std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "two_processes_of_this_binary_at_once_each_get_their_own_legs",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(TWIN_ROLE_ENV, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("starting a twin")
+    };
+    let twins = [spawn(), spawn()];
+    let mut failures = Vec::new();
+    for (index, twin) in twins.into_iter().enumerate() {
+        let output = twin.wait_with_output().expect("waiting for a twin");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !(output.status.success() && text.contains("1 passed")) {
+            failures.push(format!("twin {index} ({}):\n{text}", output.status));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "two processes of this binary at once:\n{}",
+        failures.join("\n")
     );
 }
 
