@@ -975,6 +975,43 @@ mod shim_oracle {
     /// How many arenas the cases use (indices `0..ARENA_COUNT`).
     const ARENA_COUNT: u64 = 23;
 
+    /// Set (to anything) in a run whose arenas must all take the host's
+    /// placement: [`arena_span`] then occupies the preferred span itself
+    /// before it reserves.
+    const PREFERRED_TAKEN_ENV: &str = "RDEX_UNWIND_ARENAS_PREFERRED_TAKEN";
+
+    /// **Every case passes with its arenas away from their preferred span**
+    /// (task FLAKE-ROOT): the host's placement is held to the whole oracle,
+    /// not to one arena. A re-run of this binary under
+    /// [`PREFERRED_TAKEN_ENV`] puts every arena where the host chose.
+    #[test]
+    fn every_case_passes_with_its_arenas_away_from_their_preferred_span() {
+        if !super::host_can_run_the_oracle() || std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "--nocapture",
+                "--skip",
+                "every_case_passes_with_its_arenas_away_from_their_preferred_span",
+                "--skip",
+                "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+            ])
+            .env(PREFERRED_TAKEN_ENV, "1")
+            .output()
+            .expect("re-running this binary");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains(" 0 failed") && text.contains("they sit at"),
+            "with the arenas away from their preferred span, the oracle did not pass ({}):\n{text}",
+            output.status
+        );
+    }
+
     /// The one reservation every arena is committed inside (task
     /// FLAKE-ROOT): taken once per process, at [`ARENA_FIRST`] when that
     /// span is free and wherever the host places it when it is not.
@@ -1004,6 +1041,16 @@ mod shim_oracle {
                     ) as u64
                 }
             };
+            // Under PREFERRED_TAKEN_ENV the preferred span is occupied first,
+            // so the whole run takes the host's placement (held by
+            // `every_case_passes_with_its_arenas_away_from_their_preferred_span`).
+            if std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
+                assert_eq!(
+                    reserve(ARENA_FIRST),
+                    ARENA_FIRST,
+                    "{PREFERRED_TAKEN_ENV} is set but the preferred span could not be occupied"
+                );
+            }
             let preferred = reserve(ARENA_FIRST);
             if preferred == ARENA_FIRST {
                 return preferred;
