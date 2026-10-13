@@ -54,25 +54,33 @@
 //! section's extent (`SysWOW64\kernel32.dll`, 64 KiB). What the host maps in
 //! both is pinned ([`TAIL_ANSWER`]): reserved, unreadable.
 //!
-//! # What the host showed (2026-10-13): the falsifier
+//! # What the host showed (2026-10-13), and what the oracle holds since
 //!
-//! Every read-only difference in all three processes falls inside a declared
-//! range **except** these, which no loader table explains, and which this
-//! oracle therefore reports red (task ARCH-AUDIT-2a0's falsifier; nothing is
-//! declared to absorb them):
+//! The first run found read-only bytes no loader table explains — the
+//! falsifier the task pre-registered. The controller's ruling: a file byte
+//! is never *current*, only inferred, so a dump view's Current purpose takes
+//! captured bytes alone; and a captured byte that differs from the
+//! relocated file is classified (`classify_differences`): **Explained** by a
+//! declared kind, **Data** in a writable section, or **Modified**. This
+//! oracle holds the classifier to its own byte comparison over every
+//! section, and every `Modified` run to a row of [`EXPECTED_MODIFIED`]
+//! (module, section, evidence, writer). A run no row names fails, by name; a
+//! row no run matches is printed, not failed.
 //!
-//! * `.mrdata` sections the file marks read-only (`0x40000040`) and the
-//!   module's own code fills at run time behind `VirtualProtect`: `dbghelp`
-//!   x64 (a table of 93 `kernel32` function pointers, file zeros) and x86,
-//!   `imagehlp` x86, and the 64-bit `wow64.dll` of a WoW64 process;
-//! * `SysWOW64\msvcrt.dll` `.idata` RVA `0xC02B8`, four bytes, file zero:
-//!   msvcrt's own code resolves `GuardCheckLongJumpTarget` from
-//!   `api-ms-win-core-guard-l1-1-0.dll` and stores it there between two
-//!   `VirtualProtect` calls (`0x1005EB07` in the file's disassembly);
-//! * `SysWOW64\user32.dll`'s export address table: its four forwarders
-//!   (`DefDlgProcA/W`, `DefWindowProcA/W`, forwarded to `NTDLL`) hold RVAs
-//!   into the 32-bit `ntdll` live — rewritten by a writer this oracle has not
-//!   identified (the shim engine `AcLayers.dll` is loaded in that child).
+//! * `.mrdata` sections — `dbghelp` x64 (93 `kernel32` pointers, file
+//!   zeros) and x86, `imagehlp` x86, the 64-bit `wow64.dll` of a WoW64
+//!   process, all marked read-only (`0x40000040`) in the file, and `ntdll`'s,
+//!   marked writable — are a declared kind since fix round 1,
+//!   `MutableReadOnly`, by the section's name (see `loader_written.rs`).
+//! * The two rows left: `SysWOW64\msvcrt.dll`'s `.idata` slot at
+//!   `0xC02B8`, which msvcrt's own code fills with `GuardCheckLongJumpTarget`
+//!   between two `VirtualProtect` calls, and `SysWOW64\user32.dll`'s four
+//!   forwarder entries in its export address table (in `.text`), which hold
+//!   RVAs into the 32-bit `ntdll` live, writer not identified (the shim
+//!   engine `AcLayers.dll` is loaded in that child).
+//! * A positive control that needs no host behaviour: this test inverts
+//!   sixteen bytes of its own fixture's `.rdata` behind `VirtualProtect`,
+//!   and the classifier must report exactly that range `Modified`.
 //!
 //! Gate: `RDEX_REQUIRE_LOADED_IMAGE_ORACLE=1` turns every skip here — not
 //! Windows on x86-64, no `cl.exe` for a width — into a failure; `cargo xtask
@@ -1158,6 +1166,7 @@ mod host {
                     "SecurityCookie",
                     "TLS index",
                     "DVRT function override rel32",
+                    "MutableReadOnly (.mrdata)",
                 ],
                 modules_required: &[
                     "ntdll.dll",
@@ -1404,6 +1413,7 @@ mod host {
                     "GuardCFCheckFunctionPointer",
                     "TLS index",
                     "DVRT function override rel32",
+                    "MutableReadOnly (.mrdata)",
                 ],
                 modules_required: &[
                     "ntdll.dll",
@@ -1451,6 +1461,7 @@ mod host {
                     "GuardCFDispatchFunctionPointer",
                     "TLS index",
                     "DVRT function override rel32",
+                    "MutableReadOnly (.mrdata)",
                 ],
                 modules_required: &[
                     "ntdll.dll",

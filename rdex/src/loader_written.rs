@@ -1,10 +1,12 @@
-//! The byte ranges of a mapped module that the Windows loader writes after
-//! it maps the file (task ARCH-AUDIT-2a0), derived from the image's own
-//! directories and tables alone.
+//! The byte ranges of a mapped module that are written after the file is
+//! mapped (task ARCH-AUDIT-2a0), derived from the image's own directories,
+//! tables and section names alone — and the classifier of a module's
+//! captured bytes against its file (fix round 1).
 //!
-//! A dump view that serves an uncaptured module byte from the module's file
-//! mapped at its base (task 2a1) stands in for memory only where the two are
-//! byte-equal. These are the ranges where they are not, by structure:
+//! A dump view may serve an uncaptured module byte from the module's file
+//! mapped at its base (task 2a1) as an *inferred* byte, never a current one
+//! (the controller's ruling, 2026-10-13). These are the ranges where the
+//! file's byte is known not to be what the process holds, by structure:
 //!
 //! | kind | from |
 //! |---|---|
@@ -16,21 +18,50 @@
 //! | TLS index | the TLS directory's `AddressOfIndex` |
 //! | DVRT function override `rel32` | `IMAGE_FUNCTION_OVERRIDE_X64_REL32` sites of DVRT symbol 7 |
 //! | `Wow64Transition` export | a PE32 image's export of that name |
+//! | `MutableReadOnly` | a section named `.mrdata`, whole, to its page-rounded size |
+//!
+//! # `.mrdata`, by its name (fix round 1)
+//!
+//! `.mrdata` is the section Microsoft's own modules put **mutable read-only
+//! data** in: values the module writes while it initialises — function
+//! pointers it resolves, policy it reads — and then protects read-only, so a
+//! stray write faults (`ntdll` keeps its loader state there and toggles
+//! the protection itself; the others follow the convention with
+//! `VirtualProtect`). The
+//! name is the structure: no directory points into it, and what the
+//! section's characteristics say is only its *initial* protection, which
+//! the convention then changes. Measured 2026-10-13: `ntdll`'s is writable
+//! in the file (`0xC0000040`) and protected later; `dbghelp`'s (x64 and
+//! x86), `imagehlp`'s (x86) and the 64-bit `wow64.dll`'s are read-only in
+//! the file (`0x40000040`) and written behind `VirtualProtect` — the
+//! `dbghelp` x64 one holds 93 `kernel32` function pointers live over file
+//! zeros, on a page `PAGE_READONLY` when read. Either way the file's byte is
+//! the pre-initialisation value, so the kind is declared whatever the
+//! characteristics.
+//!
+//! # The classifier
+//!
+//! [`classify_differences`] takes the module's captured bytes at an RVA and
+//! the base they were captured at, and returns every run that differs from
+//! the image relocated to that base: [`Verdict::Explained`] by a kind above,
+//! [`Verdict::Data`] in a writable section, or [`Verdict::Modified`] —
+//! read-only, explained by nothing in the image: a patch, a hook, or a
+//! module's own write no convention names. That last verdict is patch and
+//! hook detection; the oracle's `EXPECTED_MODIFIED` table lists the two the
+//! host carries by itself (`SysWOW64\msvcrt.dll`'s `GuardCheckLongJumpTarget`
+//! slot, `SysWOW64\user32.dll`'s forwarder export entries), and a patch the
+//! oracle makes itself is its positive control.
 //!
 //! **Held to the host** by `tests/loaded_image_host_oracle.rs`: every module
 //! of three live processes (x64, x64 with CFG, WoW64 x86) is compared with
 //! its file mapped at its base, and each kind above is seen written there.
-//! The same oracle found read-only bytes **no** table explains — `.mrdata`
-//! and an `.idata` slot that modules fill themselves behind `VirtualProtect`,
-//! and `SysWOW64\user32.dll`'s forwarder export entries — and they are
-//! deliberately *not* declared here: see that file's "What the host showed".
 //!
 //! A DVRT symbol other than 7, and a function-override entry other than
 //! `X64_REL32`, are refused by name: what the user-mode loader writes for
 //! them is not measured (no user-mode image on this host carries one).
 //!
-//! Crate-private; [`loader_written_ranges_for_oracle`] is the oracle's test
-//! hook.
+//! Crate-private; [`loader_written_ranges_for_oracle`] and
+//! [`classify_differences_for_oracle`] are the oracle's test hooks.
 
 use anyhow::{Result, anyhow, bail};
 use object::pe;
@@ -126,6 +157,10 @@ pub(crate) enum LoaderWrittenKind {
     /// A PE32 image's export named `Wow64Transition`: the 32-bit loader
     /// stores the WoW64 transition's address there.
     Wow64Transition,
+    /// A section named `.mrdata`: "mutable read-only data", which the
+    /// module's own code writes after it initialises and then protects (see
+    /// the module documentation). Declared whole, to its page-rounded size.
+    MutableReadOnly,
 }
 
 impl LoaderWrittenKind {
@@ -140,6 +175,7 @@ impl LoaderWrittenKind {
             LoaderWrittenKind::TlsIndex => "TLS index",
             LoaderWrittenKind::FunctionOverrideRel32 => "DVRT function override rel32",
             LoaderWrittenKind::Wow64Transition => "Wow64Transition export",
+            LoaderWrittenKind::MutableReadOnly => "MutableReadOnly (.mrdata)",
         }
     }
 }
@@ -156,6 +192,12 @@ pub(crate) struct LoaderWritten {
 const FUNCTION_OVERRIDE: u64 = 7;
 /// `IMAGE_FUNCTION_OVERRIDE_X64_REL32`.
 const FUNCTION_OVERRIDE_X64_REL32: u16 = 1;
+/// The section name of mutable read-only data.
+const MUTABLE_READ_ONLY_SECTION: &str = ".mrdata";
+/// The page the host commits a section to.
+const PAGE: u32 = 0x1000;
+/// `IMAGE_SCN_MEM_WRITE`.
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 struct Reader<'a> {
     image: &'a PeImage,
@@ -264,6 +306,21 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
                 let table = u64::from(section.rva) + u64::from(offset);
                 function_overrides(&reader, table, &mut push)?;
             }
+        }
+    }
+
+    for section in image.sections() {
+        if section.name == MUTABLE_READ_ONLY_SECTION {
+            let declared = if section.virtual_size == 0 {
+                section.raw_size
+            } else {
+                section.virtual_size
+            };
+            let len = declared
+                .checked_next_multiple_of(PAGE)
+                .unwrap_or(u32::MAX)
+                .min(section.mapped_size);
+            push(LoaderWrittenKind::MutableReadOnly, section.rva, len);
         }
     }
 
@@ -401,12 +458,83 @@ pub(crate) struct Difference {
 /// module mapped at `base` — that differs from `image`, the module's file
 /// mapped at that base with relocations applied, with its verdict.
 pub(crate) fn classify_differences(
-    _image: &PeImage,
-    _base: u64,
-    _rva: u32,
-    _bytes: &[u8],
+    image: &PeImage,
+    base: u64,
+    rva: u32,
+    bytes: &[u8],
 ) -> Result<Vec<Difference>> {
-    Ok(Vec::new())
+    // The file stands in for the bytes only at the base it was relocated
+    // to: at any other, every relocation site would differ.
+    if base != image.base() {
+        bail!(
+            "the bytes are of a module mapped at {base:#x} and the image is relocated to {:#x}",
+            image.base()
+        );
+    }
+    let start = rva as usize;
+    let end = start
+        .checked_add(bytes.len())
+        .filter(|&end| end as u64 <= image.size_of_image())
+        .ok_or_else(|| {
+            anyhow!(
+                "{:#x} bytes at RVA {rva:#x} run past the image's {:#x}",
+                bytes.len(),
+                image.size_of_image()
+            )
+        })?;
+    let file = image
+        .image()
+        .get(start..end)
+        .ok_or_else(|| anyhow!("the image does not hold RVA {start:#x}..{end:#x}"))?;
+
+    // The declared ranges, sorted and made disjoint: where two overlap, the
+    // one that starts first keeps the bytes they share.
+    let mut declared = loader_written_ranges(image)?;
+    declared.sort_by_key(|range| (range.rva, range.kind));
+    let mut disjoint: Vec<(u32, u32, LoaderWrittenKind)> = Vec::with_capacity(declared.len());
+    for range in declared {
+        let from = disjoint
+            .last()
+            .map_or(range.rva, |&(_, end, _)| range.rva.max(end));
+        let to = range.rva.saturating_add(range.len);
+        if from < to {
+            disjoint.push((from, to, range.kind));
+        }
+    }
+    let kind_at = |at: u32| -> Option<LoaderWrittenKind> {
+        let after = disjoint.partition_point(|&(from, _, _)| from <= at);
+        let &(_, to, kind) = disjoint.get(after.checked_sub(1)?)?;
+        (at < to).then_some(kind)
+    };
+    let writable_at = |at: u32| {
+        image
+            .sections()
+            .iter()
+            .find(|section| section.rva <= at && at < section.end_rva())
+            .is_some_and(|section| section.characteristics & IMAGE_SCN_MEM_WRITE != 0)
+    };
+
+    let mut out: Vec<Difference> = Vec::new();
+    for (offset, (&live, &stored)) in bytes.iter().zip(file.iter()).enumerate() {
+        if live == stored {
+            continue;
+        }
+        let at = rva + offset as u32;
+        let verdict = match kind_at(at) {
+            Some(kind) => Verdict::Explained(kind),
+            None if writable_at(at) => Verdict::Data,
+            None => Verdict::Modified,
+        };
+        match out.last_mut() {
+            Some(run) if run.verdict == verdict && run.rva + run.len == at => run.len += 1,
+            _ => out.push(Difference {
+                rva: at,
+                len: 1,
+                verdict,
+            }),
+        }
+    }
+    Ok(out)
 }
 
 /// [`classify_differences`] as `(rva, len, verdict)`, the verdict spelled
