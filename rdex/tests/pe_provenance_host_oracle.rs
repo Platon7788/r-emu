@@ -39,6 +39,8 @@
 //! that. `tests/` is a separate crate and is deliberately exempt: asking
 //! `imagehlp`, `crypt32` and `wintrust` is the entire point.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod cxx_fixture;
@@ -340,7 +342,7 @@ mod oracle {
     }
 
     fn read(path: &str) -> Vec<u8> {
-        std::fs::read(path).unwrap_or_else(|error| panic!("reading `{path}`: {error}"))
+        crate::host_files::read_or_panic(path)
     }
 
     fn hex(bytes: &[u8]) -> String {

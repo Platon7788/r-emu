@@ -52,6 +52,7 @@
 //! two SEH oracles, as `RDEX_REQUIRE_APISET_ORACLE` is one for its two files.
 
 mod cxx_fixture;
+mod host_files;
 mod symbol_store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -323,9 +324,13 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
     // Task HOS fix round 1: every module not compared, named at once.
     let mut not_compared: Vec<String> = Vec::new();
     for path in REFERENCE_MODULES {
-        let Ok(bytes) = std::fs::read(path) else {
-            not_compared.push(format!("{path} (not on this host)"));
-            continue;
+        let bytes = match crate::host_files::read(path) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                eprintln!("not compared: {failure}");
+                not_compared.push(failure.to_string());
+                continue;
+            }
         };
         let image = rdex::PeImage::load(&bytes).unwrap();
         match store_pdb(&image) {
@@ -379,7 +384,7 @@ fn the_seh_reader_agrees_with_dumpbin_on_every_handler_and_scope_table() {
     let (mut tables_compared, mut groups_tested, mut by_shape, mut by_structure) =
         (0usize, 0usize, 0usize, 0usize);
     for (label, path, counted) in &subjects {
-        let image = rdex::PeImage::load(&std::fs::read(path).unwrap()).unwrap();
+        let image = rdex::PeImage::load(&crate::host_files::read_or_panic(path)).unwrap();
         let dumped = dump(&dumpbin, path);
         let targets = read_pe_seh_targets(&image).unwrap();
         let ours: BTreeMap<u32, &rdex::SehFunction> =

@@ -17,6 +17,7 @@
 //! `RDEX_REQUIRE_CLR_ORACLE=1` turns "no `csc.exe` here" into a failure.
 
 mod clr_fixture;
+mod host_files;
 
 /// This file's strict-mode variable — one gate for the task's two files, as
 /// `RDEX_REQUIRE_APISET_ORACLE` is for its two.
@@ -888,9 +889,13 @@ fn a_managed_image_maps_to_its_methods_and_says_it_is_managed() {
 #[test]
 fn a_native_image_maps_through_of_file_as_through_the_loader() {
     // Any native DLL the host has will do; kernel32 is on every Windows.
-    let Ok(bytes) = std::fs::read(r"C:\Windows\System32\kernel32.dll") else {
-        eprintln!("skipping: no kernel32.dll on this host");
-        return;
+    let bytes = match host_files::read(r"C:\Windows\System32\kernel32.dll") {
+        Ok(bytes) => bytes,
+        Err(failure) if failure.is_absent() => {
+            eprintln!("skipping: no kernel32.dll on this host ({failure})");
+            return;
+        }
+        Err(failure) => panic!("this host cannot read {failure}"),
     };
     assert!(FunctionMap::of_managed(&bytes).expect("reads").is_none());
     let map = FunctionMap::of_file(&bytes).expect("maps");

@@ -42,6 +42,7 @@
 //! `call_stack_host_oracle.rs` reads — one for the task's two files).
 
 mod dump_fixture;
+mod host_files;
 
 /// The strict-mode variable, shared with `call_stack_host_oracle.rs`.
 const REQUIRE_CALL_STACK_ORACLE: &str = "RDEX_REQUIRE_CALL_STACK_ORACLE";
@@ -329,7 +330,7 @@ mod oracle {
         );
 
         // --- 2. the manual map and the stray MZ ---
-        let file = std::fs::read(MAPPED_DLL).expect("the DLL to copy");
+        let file = crate::host_files::read_or_panic(MAPPED_DLL);
         let image = PeImage::load(&file).expect("a PE this loader maps");
         let mapped_size = image.size_of_image();
         let mapped_sections = image.sections().len() as u16;
@@ -371,9 +372,9 @@ mod oracle {
             assert!(!module.is_null(), "LoadLibraryW({UNLINKED_DLL})");
             module as u64
         };
-        let unlinked_size = PeImage::load(
-            &std::fs::read(format!(r"C:\Windows\System32\{UNLINKED_DLL}")).expect("the file"),
-        )
+        let unlinked_size = PeImage::load(&crate::host_files::read_or_panic(format!(
+            r"C:\Windows\System32\{UNLINKED_DLL}"
+        )))
         .expect("a PE")
         .size_of_image();
         let unlinked = directory.join("unlinked.dmp");

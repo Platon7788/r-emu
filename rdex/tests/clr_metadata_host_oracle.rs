@@ -150,6 +150,7 @@
 //! — into a failure by name; `cargo xtask gate` sets it.
 
 mod clr_fixture;
+mod host_files;
 mod win32_metadata;
 
 /// This file's strict-mode variable — one gate for the task's two files, as
@@ -597,7 +598,7 @@ fn measure(tally: &mut Tally, path: &str, image: &ManagedImage) {
 
 fn compare_one(tally: &mut Tally, path: &str, srm: Answer, keep: bool) {
     tally.files += 1;
-    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+    let bytes = crate::host_files::read_or_panic(path);
     let rdex = match read_managed_image(&bytes) {
         Ok(None) => Answer::Native,
         Ok(Some(image)) => {
@@ -1321,7 +1322,7 @@ impl SigTally {
 
 fn compare_signatures_one(tally: &mut SigTally, path: &str, srm: Answer) {
     tally.files += 1;
-    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+    let bytes = crate::host_files::read_or_panic(path);
     let mut maxima = std::mem::take(&mut tally.maxima);
     let rdex = rdex_signature_lines(&bytes, &mut maxima, path);
     tally.maxima = maxima;
@@ -2592,8 +2593,7 @@ fn merge_enums(into: &mut Enums, from: &Enums) {
 fn population_enums(paths: &[PathBuf]) -> Enums {
     let mut enums = Enums::new();
     for path in paths {
-        let bytes = std::fs::read(path)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        let bytes = crate::host_files::read_or_panic(path);
         if let Ok(Some(image)) = read_managed_image(&bytes) {
             merge_enums(&mut enums, LocalTypes::new(&image).enums());
         }
@@ -3142,7 +3142,7 @@ fn compare_interop_one(
     keep: bool,
 ) {
     tally.files += 1;
-    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+    let bytes = crate::host_files::read_or_panic(path);
     let mut stats = std::mem::take(&mut tally.stats);
     let rdex = rdex_interop_lines(&bytes, enums, &mut stats, path);
     tally.stats = stats;
@@ -5614,8 +5614,7 @@ fn every_clr_metadata_fuzz_input_reads_as_the_hosts_reader_does() {
         .iter()
         .enumerate()
         .map(|(index, source)| {
-            let root = std::fs::read(source)
-                .unwrap_or_else(|error| panic!("reading {}: {error}", source.display()));
+            let root = crate::host_files::read_or_panic(source);
             let wrapped = dir.join(format!("{index:06}.dll"));
             std::fs::write(&wrapped, fuzz_oracles::clr::wrap(&root))
                 .unwrap_or_else(|error| panic!("writing {}: {error}", wrapped.display()));

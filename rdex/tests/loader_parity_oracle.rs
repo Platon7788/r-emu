@@ -51,6 +51,7 @@
 //! `rdex/src` is `#![deny(unsafe_code)]` and this changes nothing about that.
 //! `tests/` is a separate crate: calling the host's loader is the point.
 
+mod host_files;
 mod pe_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -762,7 +763,8 @@ mod oracle {
         seen: usize,
         not_a_pe: usize,
         other_bitness: usize,
-        unreadable: usize,
+        /// The files that could not be read (task HOSTREAD).
+        unread: crate::host_files::HostFiles,
         /// The host refused, by `GetLastError`, with the file names.
         host_refused: BTreeMap<u32, Vec<String>>,
         /// **Ceiling 0.** The host refused a file we load and read.
@@ -830,11 +832,11 @@ mod oracle {
 
         fn print(&self, leg: &str) {
             eprintln!(
-                "loader-parity {leg}: {} files seen ({} not a PE, {} the other bitness, {} unreadable), {} mapped by the host and compared, {} refused by the host, {} .NET images refused by design, {} unrelocatable images the host mapped away from their base; {} ordinals and {} names compared with GetProcAddress, {} forwarders ({} the host left unresolved), {} zero entries, {} name misses on unsorted tables, {} entries past the image; most relocation blocks in one file {} (MAX_RELOCATION_BLOCKS {})",
+                "loader-parity {leg}: {} files seen ({} not a PE, {} the other bitness, {}), {} mapped by the host and compared, {} refused by the host, {} .NET images refused by design, {} unrelocatable images the host mapped away from their base; {} ordinals and {} names compared with GetProcAddress, {} forwarders ({} the host left unresolved), {} zero entries, {} name misses on unsorted tables, {} entries past the image; most relocation blocks in one file {} (MAX_RELOCATION_BLOCKS {})",
                 self.seen,
                 self.not_a_pe,
                 self.other_bitness,
-                self.unreadable,
+                self.unread.summary(),
                 self.mapped,
                 self.host_refused.values().map(Vec::len).sum::<usize>(),
                 self.managed.len(),
@@ -860,6 +862,9 @@ mod oracle {
                     files.len(),
                     files.join(", ")
                 );
+            }
+            if self.unread.count() > 0 || !self.unread.cured().is_empty() {
+                eprintln!("  {}", self.unread.report());
             }
             if !self.managed.is_empty() {
                 eprintln!("  .NET, refused by design: {}", self.managed.join(", "));
@@ -923,8 +928,7 @@ mod oracle {
         {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             tally.seen += 1;
-            let Ok(file) = std::fs::read(path) else {
-                tally.unreadable += 1;
+            let Some(file) = tally.unread.read(path) else {
                 continue;
             };
             match machine_of(&file) {
@@ -1051,8 +1055,9 @@ mod oracle {
         );
         assert!(
             tally.mapped >= floor,
-            "{leg}: only {} modules were mapped by the host and compared; the floor is {floor}",
-            tally.mapped
+            "{leg}: only {} modules were mapped by the host and compared; the floor is {floor}; {}",
+            tally.mapped,
+            tally.unread.report()
         );
         assert!(
             tally.max_blocks < rdex::MAX_RELOCATION_BLOCKS as usize / 2,
@@ -1207,12 +1212,13 @@ mod oracle {
         let mut with_notes = 0usize;
         let mut disagreements = Vec::new();
         let mut unmappable = Vec::new();
+        let mut unread = crate::host_files::HostFiles::new();
         for path in system_dlls("System32")
             .into_iter()
             .chain(system_dlls("SysWOW64"))
             .chain(corpus_files())
         {
-            let Ok(file) = std::fs::read(&path) else {
+            let Some(file) = unread.read(&path) else {
                 continue;
             };
             if machine_of(&file).is_none() {
@@ -1259,14 +1265,16 @@ mod oracle {
             }
         }
         eprintln!(
-            "loader-parity readers: {compared} images, {entries} export entries, {with_notes} images with notes — the file reader and the memory reader agree entry for entry and note for note; {} image(s) map_into could not place: {}",
+            "loader-parity readers: {compared} images, {entries} export entries, {with_notes} images with notes — the file reader and the memory reader agree entry for entry and note for note ({}); {} image(s) map_into could not place: {}",
+            unread.summary(),
             unmappable.len(),
             unmappable.join(", ")
         );
         assert!(disagreements.is_empty(), "{disagreements:?}");
         assert!(
             compared >= 600,
-            "only {compared} images compared; the floor is 600"
+            "only {compared} images compared; the floor is 600; {}",
+            unread.report()
         );
     }
 

@@ -110,6 +110,8 @@
 //! the host's loader, and reading the image it mapped, is the point of this
 //! file.
 
+mod host_files;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many tests in this binary have skipped for want of a Windows x86-64
@@ -509,7 +511,7 @@ mod oracle {
     /// fix round 2 restores the coverage and compares those names below.
     fn relocate_copy(memory: &mut OwnedMemory, host_base: u64, name: &str) {
         let path = format!("C:\\Windows\\System32\\{name}");
-        let file = std::fs::read(&path).unwrap();
+        let file = crate::host_files::read_or_panic(&path);
         let at_guest = rdex::PeImage::load_at(&file, GUEST_BASE).unwrap();
         let delta = GUEST_BASE.wrapping_sub(host_base);
         let mut fixed = 0usize;
@@ -1313,7 +1315,7 @@ mod oracle {
                     )
                 });
             let path = format!("C:\\Windows\\System32\\{module}");
-            let file = std::fs::read(&path).unwrap();
+            let file = crate::host_files::read_or_panic(&path);
             let image = rdex::PeImage::load_at(&file, GUEST_BASE).unwrap();
             let theirs = rdex::FunctionMap::of_with_type_recovery(&image);
             let key = |map: &rdex::FunctionMap| -> Vec<(u32, Vec<String>, String)> {
@@ -1364,8 +1366,7 @@ mod oracle {
     /// their files sit beside the images the loader mapped.
     fn file_image(name: &str) -> rdex::PeImage {
         let path = format!("C:\\Windows\\System32\\{name}");
-        let file = std::fs::read(&path)
-            .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+        let file = crate::host_files::read_or_panic(&path);
         rdex::PeImage::load(&file).unwrap_or_else(|error| {
             panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
         })

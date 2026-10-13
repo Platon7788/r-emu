@@ -24,6 +24,8 @@
 //! Skipped on a host that is not Windows x64 or has no MSVC; with
 //! `RDEX_REQUIRE_HEAP_ORACLE=1` the skip is a failure.
 
+mod host_files;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -661,7 +663,7 @@ fn the_heap_layout_tables_are_this_hosts_ntdll_pdbs() {
         ("C:\\Windows\\System32\\ntdll.dll", HeapWidth::Bits64),
         ("C:\\Windows\\SysWOW64\\ntdll.dll", HeapWidth::Bits32),
     ] {
-        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));
+        let bytes = crate::host_files::read_or_panic(path);
         let image = rdex::PeImage::load(&bytes).expect("ntdll parses");
         let pdb_path = match symbol_store::store_pdb(&image) {
             Ok(p) => p,
