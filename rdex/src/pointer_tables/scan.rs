@@ -38,7 +38,8 @@ use super::{
 };
 use crate::cancel::{self, Checkpoint, Chunked};
 use crate::diagnostics::{self, Diagnostics};
-use crate::limits::{MAX_GUARD_CF_ENTRIES, MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::limits::{MAX_POINTER_TABLE_SLOTS, MAX_TLS_CALLBACKS};
+use crate::module_source::{HoleKind, MappedModule, ModuleSource, read_rva};
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::{
     PeRuntimeFunction, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, chain_parent,
@@ -91,6 +92,8 @@ fn module_options(types: Option<&TypeInfo>) -> RecoverOptions {
     }
 }
 
+/// The file door: the module of `parsed`'s image, read by
+/// [`Module::from_source`], scanned by the one body ([`run`]).
 pub(crate) fn from_parsed(
     parsed: &ParsedImage<'_>,
     types: Option<&TypeInfo>,
@@ -102,10 +105,9 @@ pub(crate) fn from_parsed(
 ) -> Found {
     let module = Module::from_parsed_under(parsed, &module_options(types), checkpoint)
         .map_err(module_error)?;
-    let memory = parsed.image().as_memory();
     run(
         &module,
-        &memory,
+        parsed.image(),
         None,
         types,
         functions,
@@ -115,24 +117,39 @@ pub(crate) fn from_parsed(
     )
 }
 
+/// The memory door: the module mapped at `base`, read by
+/// [`Module::from_source`] through a [`MappedModule`], scanned by the one
+/// body ([`run`]) under the caller's budgets, as the file door is (task
+/// ARCH-AUDIT-3d, E5: the memory body ran under `DecodeBudget::new()` and
+/// `TableBudget::new()` whatever the caller passed). A pointer into another
+/// module the memory holds ends a run as [`TableEnd::Foreign`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scan's inputs, its two budgets and its checkpoint, as from_parsed"
+)]
 pub(crate) fn from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
     symbols: Option<&dyn SymbolLookup>,
+    decode_budget: &DecodeBudget,
+    table_budget: &TableBudget,
     checkpoint: &Checkpoint<'_>,
 ) -> Found {
-    let module = Module::from_memory(memory, base, &module_options(types), checkpoint)
+    let source = MappedModule::new(memory, base).map_err(|error| PointerTablesError::Headers {
+        reason: format!("{error:#}"),
+    })?;
+    let module = Module::from_mapped(&source, memory, &module_options(types), checkpoint)
         .map_err(module_error)?;
     let found = run(
         &module,
-        memory,
+        &source,
         Some(memory),
         types,
         functions,
         symbols,
-        (&DecodeBudget::new(), &TableBudget::new()),
+        (decode_budget, table_budget),
         checkpoint,
     );
     if checkpoint.was_cancelled() {
@@ -494,7 +511,6 @@ pub(crate) fn jump_tables_of_image_function(
 ) -> Found {
     let module = Module::from_image(image, &RecoverOptions::new().without_code_scan())
         .map_err(module_error)?;
-    let memory = image.as_memory();
     let mut sink = Sink::new();
     let budget = DecodeBudget::new().fitted_to(u64::from(module.size_of_image));
     let table_budget = TableBudget::new();
@@ -508,7 +524,7 @@ pub(crate) fn jump_tables_of_image_function(
                     end: function.end,
                 });
             }
-            let chains = chain_map(&module, &memory, &mut sink, &Checkpoint::never());
+            let chains = chain_map(&module, image, &mut sink, &Checkpoint::never());
             let never = Checkpoint::never();
             let Some(layout) = PdataLayout::of(&module, &mut sink, &never) else {
                 return Err(PointerTablesError::Cancelled);
@@ -644,9 +660,9 @@ impl Chains {
 /// Reads one `UNWIND_INFO` flag byte per entry, asking `checkpoint` every
 /// [`cancel::PER_READ`] entries (task R8: 95 ms over `msedge.dll`'s table
 /// in one piece); stopped, the map is partial and the scan refuses.
-fn chain_map(
+fn chain_map<S: ModuleSource + ?Sized>(
     module: &Module<'_>,
-    memory: &dyn MemoryTrait,
+    source: &S,
     sink: &mut Sink,
     checkpoint: &Checkpoint<'_>,
 ) -> Chains {
@@ -674,8 +690,23 @@ fn chain_map(
         let named = if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
             let mut raw = [0u8; 12];
-            let read =
-                va_of(module, target_rva).is_some_and(|va| memory.read(va, &mut raw).is_ok());
+            let read = match read_rva(source, target_rva, &mut raw) {
+                Ok(_) => true,
+                // A page the source does not hold: the entry it names is
+                // not known (task ARCH-AUDIT-3d), not "no entry".
+                Err(hole) if hole.kind == HoleKind::Absent => {
+                    refuse(
+                        sink,
+                        entry,
+                        format!(
+                            "its UnwindData is RUNTIME_FUNCTION_INDIRECT to RVA {target_rva:#x}, which the module's source does not hold: {}",
+                            hole.reason
+                        ),
+                    );
+                    continue;
+                }
+                Err(_) => false,
+            };
             let target = PeRuntimeFunction::from_bytes(&raw);
             match entry_at(module, target.begin).filter(|&i| read && module.functions[i] == target)
             {
@@ -698,11 +729,28 @@ fn chain_map(
         let mut flags = [0u8; 1];
         let from_entry = module.functions[from];
         let chained = from_entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
-            || (va_of(module, from_entry.unwind_info)
-                .is_some_and(|va| memory.read(va, &mut flags).is_ok())
-                && (flags[0] >> 3) & UNW_FLAG_CHAININFO != 0);
+            || match read_rva(source, from_entry.unwind_info, &mut flags) {
+                Ok(_) => (flags[0] >> 3) & UNW_FLAG_CHAININFO != 0,
+                // Whether the entry is chained is not known where its
+                // UNWIND_INFO is not held (task ARCH-AUDIT-3d): named, and
+                // decoded as a function of its own, as a refused chain is.
+                Err(hole) if hole.kind == HoleKind::Absent => {
+                    refuse(
+                        sink,
+                        entry,
+                        format!(
+                            "its UNWIND_INFO at RVA {:#x}, whose flags say whether it is chained, is not held by the module's source: {}",
+                            from_entry.unwind_info, hole.reason
+                        ),
+                    );
+                    continue;
+                }
+                Err(_) => false,
+            };
         let primary = if chained {
-            match chain_parent(&module.functions, memory, module.base, from) {
+            match source
+                .with_memory(|memory| chain_parent(&module.functions, memory, module.base, from))
+            {
                 Ok(parent) => parent.unwrap_or(from),
                 Err(error) => {
                     refuse(sink, entry, format!("{error:#}"));
@@ -905,81 +953,6 @@ fn uncovered_code(
     Some(out)
 }
 
-/// The Guard CF function table's entries as VAs (the load config's
-/// `GuardCFFunctionTable`/`Count`, stride from `GuardFlags`): function
-/// starts the image declares. Read only where `Size` covers the fields.
-/// `stride` ticks once per entry read; `None` when it says the call is
-/// cancelled.
-fn guard_cf_starts(
-    module: &Module<'_>,
-    load_config: Option<(u64, u64)>,
-    stride: &mut cancel::Stride<'_, '_>,
-) -> Option<Vec<u64>> {
-    let Some((lc, _)) = load_config else {
-        return Some(Vec::new());
-    };
-    let Some(size) = module.read_u32(lc) else {
-        return Some(Vec::new());
-    };
-    let (table_at, count_at, flags_at, needed) = if module.is_64 {
-        (0x80u64, 0x88u64, 0x90u64, 0x94u32)
-    } else {
-        (0x50, 0x54, 0x58, 0x5C)
-    };
-    if size < needed {
-        return Some(Vec::new());
-    }
-    let read = |at: u64| {
-        if module.is_64 {
-            module.read_u64(lc + at)
-        } else {
-            module.read_u32(lc + at).map(u64::from)
-        }
-    };
-    let (Some(table), Some(count), Some(flags)) = (
-        read(table_at),
-        read(count_at),
-        module.read_u32(lc + flags_at),
-    ) else {
-        return Some(Vec::new());
-    };
-    if table == 0 || count == 0 {
-        return Some(Vec::new());
-    }
-    let step = 4 + u64::from(flags >> 28);
-    let count = count.min(MAX_GUARD_CF_ENTRIES);
-    // Sized once, since a growth would copy what is held in one piece — but
-    // by the entries the table's section holds from the table on, not by the
-    // count the file declares: sized by the count, a table declaring
-    // MAX_GUARD_CF_ENTRIES in a 16 KiB image reserved 8 MB for the four
-    // entries it held (task FUZZ, the `pointer_tables` target's first
-    // finding). The section's bytes are the module's, already held; entries
-    // that run on into the next section are read too, and grow the list.
-    let held = module
-        .rva_of(table)
-        .and_then(|rva| Some((rva, module.section_of_rva(rva)?)))
-        .map_or(0, |(rva, section)| {
-            let bytes = u64::from(section.end_rva() - rva);
-            if bytes < 4 { 0 } else { (bytes - 4) / step + 1 }
-        });
-    let mut out = Vec::with_capacity(usize::try_from(count.min(held)).unwrap_or(0));
-    for i in 0..count {
-        if stride.tick() {
-            return None;
-        }
-        let Some(rva) = table
-            .checked_add(i * step)
-            .and_then(|at| module.read_u32(at))
-        else {
-            break;
-        };
-        if let Some(va) = va_of(module, rva) {
-            out.push(va);
-        }
-    }
-    Some(out)
-}
-
 /// The nearest function starts around a site, from sorted boundary
 /// evidence, as `((begin, evidence), (end, evidence))`.
 fn between(
@@ -1001,9 +974,9 @@ fn between(
     clippy::too_many_arguments,
     reason = "the scan's inputs, its two budgets and its checkpoint (task R8): each is a separate caller's choice"
 )]
-fn run(
+fn run<S: ModuleSource + ?Sized>(
     module: &Module<'_>,
-    memory: &dyn MemoryTrait,
+    source: &S,
     foreign: Option<&dyn MemoryTrait>,
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
@@ -1019,6 +992,23 @@ fn run(
     let decode_budget = &decode_budget.fitted_to(u64::from(module.size_of_image));
     let mut sink = Sink::new();
     let w = module.width() as u64;
+    // Every range the source does not hold, named (task ARCH-AUDIT-3d: the
+    // scan read such a page as zeros on both doors and said nothing), asked
+    // every `PER_ITEM` as type recovery asks over the same list.
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    for (section, rva, len) in &module.missing {
+        if stride.tick() {
+            return Err(PointerTablesError::Cancelled);
+        }
+        sink.degraded(
+            diagnostics::MAPPED_PAGE_ABSENT,
+            "missing page",
+            format!("section {section}"),
+            format!(
+                "RVA {rva:#x}+{len:#x} of section `{section}` is not held by the module's source: no table was read in it, and a table that reaches it ends there (TableEnd::NotRead)"
+            ),
+        );
+    }
 
     // 1. Vtables, VTTs and RTTI objects.
     // A private type recovery is buried on a cancel, not freed here: its
@@ -1139,10 +1129,10 @@ fn run(
 
     // Directories the image names.
     let directory = |index: usize| {
-        crate::pe_image::mapped_data_directory(memory, module.base, index)
+        source
+            .directory(index)
             .ok()
             .flatten()
-            .filter(|&(rva, size)| rva != 0 && size != 0)
             .and_then(|(rva, size)| {
                 let start = va_of(module, rva)?;
                 Some((start, start.checked_add(u64::from(size))?))
@@ -1198,25 +1188,28 @@ fn run(
         boundaries.push((export, ExtentEvidence::Export));
     }
     checkpoint.check()?;
-    if let Ok(headers) = crate::pe_image::mapped_headers(memory, module.base)
-        && headers.entry_rva != 0
-        && let Some(entry) = va_of(module, headers.entry_rva)
+    let entry_rva = source.entry_rva();
+    if entry_rva != 0
+        && let Some(entry) = va_of(module, entry_rva)
     {
         entries.push(entry);
         boundaries.push((entry, ExtentEvidence::EntryPoint));
     }
-    // Up to a million entries, read and pushed with the probe asked every
-    // `PER_ITEM` of each (fix round 4, N1: this stretch had no ask, and
-    // with the set it inserted into it was 36–122 ms on `msedge.dll`).
-    let Some(guard_cf) = guard_cf_starts(module, load_config, &mut stride) else {
-        return Err(PointerTablesError::Cancelled);
-    };
-    for start in guard_cf {
+    // The Guard CF function table's entries: function starts the image
+    // declares, as the module read them through the one Guard-table reader
+    // (`pe_load_config::guard_table_of`, task ARCH-AUDIT-3d fix round 1, O3:
+    // the scan read the table a second time by rules of its own — the count
+    // clamped rather than refused, a silent stop at an unreadable entry).
+    // Up to a million entries, pushed with the probe asked every `PER_ITEM`
+    // (fix round 4, N1: this stretch had no ask, 36–122 ms on `msedge.dll`).
+    for &rva in module.guard_fids.iter().flatten() {
         if stride.tick() {
             return Err(PointerTablesError::Cancelled);
         }
-        entries.push(start);
-        boundaries.push((start, ExtentEvidence::GuardCf));
+        if let Some(start) = va_of(module, rva) {
+            entries.push(start);
+            boundaries.push((start, ExtentEvidence::GuardCf));
+        }
     }
     checkpoint.check()?;
 
@@ -1262,7 +1255,7 @@ fn run(
         // The chain map is buried on a cancel, not freed here: its fragment
         // lists for `msedge.dll` took 11–40 ms to free on the caller's
         // thread, most of a cancel's 50–65 ms (fix round 2, measured).
-        let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
+        let chains = checkpoint.heavy(chain_map(module, source, &mut sink, checkpoint));
         checkpoint.check()?;
         let Some(fold) = Fold::of(module, &layout, &chains, &mut sink, checkpoint) else {
             return Err(PointerTablesError::Cancelled);
@@ -1420,7 +1413,7 @@ fn run(
     } else {
         // Only the branch above looks between boundaries.
         drop(boundaries);
-        let chains = checkpoint.heavy(chain_map(module, memory, &mut sink, checkpoint));
+        let chains = checkpoint.heavy(chain_map(module, source, &mut sink, checkpoint));
         checkpoint.check()?;
         let Some(fold) = Fold::of(module, &layout, &chains, &mut sink, checkpoint) else {
             return Err(PointerTablesError::Cancelled);
@@ -1967,6 +1960,7 @@ fn vtable_table(module: &Module<'_>, vtable: &VTable, ids: bool) -> PtrTable {
         VTableEnd::SectionEnd => TableEnd::SectionEnd,
         VTableEnd::Ceiling { slots } => TableEnd::Ceiling { slots },
         VTableEnd::ImageBudget { slots } => TableEnd::ImageBudget { slots },
+        VTableEnd::NotRead { at } => TableEnd::NotRead { at },
     };
     PtrTable {
         va: vtable.va,
@@ -1983,6 +1977,9 @@ fn vtable_table(module: &Module<'_>, vtable: &VTable, ids: bool) -> PtrTable {
 fn end_after(module: &Module<'_>, at: u64, starts: &HashSet<u64>) -> TableEnd {
     if starts.contains(&at) {
         return TableEnd::NextTable { at };
+    }
+    if !module.held(at, module.width() as u64) {
+        return TableEnd::NotRead { at };
     }
     match module.read_ptr(at) {
         Some(value) => TableEnd::NonPointer { at, value },
@@ -2032,15 +2029,28 @@ fn scan_section(
             return Err(PointerTablesError::Cancelled);
         }
         if let Some(claim_end) = claims.end_of_claim_at(at) {
-            let value = module.read_ptr(at).unwrap_or(0);
             let ended_by = if starts.contains(&at) {
                 TableEnd::NextTable { at }
+            } else if !module.held(at, width as u64) {
+                TableEnd::NotRead { at }
             } else {
-                TableEnd::NonPointer { at, value }
+                TableEnd::NonPointer {
+                    at,
+                    value: module.read_ptr(at).unwrap_or(0),
+                }
             };
             finish(&mut current, &mut runs, ended_by);
             let skip = claim_end.saturating_sub(at).div_ceil(width as u64) * width as u64;
             at = at.saturating_add(skip.max(width as u64));
+            continue;
+        }
+        // A word the source does not hold ends the run there, and the scan
+        // resumes past the range (task ARCH-AUDIT-3d): its zeros were never
+        // the module's.
+        if let Some(resume) = module.hole_end(at, width as u64) {
+            finish(&mut current, &mut runs, TableEnd::NotRead { at });
+            let resume = (resume.max(at + 1) - base).div_ceil(width as u64) * width as u64;
+            at = base.saturating_add(resume);
             continue;
         }
         let Some(raw) = module.read_ptr(at) else {
@@ -2078,4 +2088,123 @@ fn scan_section(
     }
     finish(&mut current, &mut runs, TableEnd::SectionEnd);
     Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsed_image::pe_fixture::{Fixture, PREFERRED_BASE_64, Section, TEXT_RVA};
+    use remu64::memory::OwnedMemory;
+
+    /// An x64 image whose `.data` holds a run of four code pointers into
+    /// `.text`: one data-scan table of four slots.
+    fn image_with_a_table() -> Vec<u8> {
+        let mut data = vec![0u8; 0x40];
+        for (index, offset) in [0u64, 0x10, 0x20, 0x30].iter().enumerate() {
+            let va = PREFERRED_BASE_64 + u64::from(TEXT_RVA) + offset;
+            data[index * 8..index * 8 + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x40]))
+            .section(Section::data(data))
+            .build()
+    }
+
+    /// E5 (task ARCH-AUDIT-3d): the caller's budgets reach the memory door
+    /// as they reach the file door — one slot allowed, and a table of four
+    /// refused whole on both.
+    #[test]
+    fn the_callers_budgets_reach_both_doors() {
+        let file = image_with_a_table();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let never = Checkpoint::never();
+        let (decode, table) = (DecodeBudget::new(), TableBudget::with_slot_cap(1));
+        let on_file = from_parsed(
+            &ParsedImage::new(&image),
+            None,
+            &[],
+            None,
+            &decode,
+            &table,
+            &never,
+        );
+        assert!(
+            matches!(
+                on_file,
+                Err(PointerTablesError::TooManySlots { cap: 1, .. })
+            ),
+            "{on_file:?}"
+        );
+        let (decode, table) = (DecodeBudget::new(), TableBudget::with_slot_cap(1));
+        let in_memory = from_memory(
+            &memory,
+            image.base(),
+            None,
+            &[],
+            None,
+            &decode,
+            &table,
+            &never,
+        );
+        assert!(
+            matches!(
+                in_memory,
+                Err(PointerTablesError::TooManySlots { cap: 1, .. })
+            ),
+            "the memory door ran with its own budgets: {in_memory:?}"
+        );
+    }
+
+    /// Task ARCH-AUDIT-3d: both doors give a section the loader's extent.
+    /// `.rdata` declares `VirtualSize` 0x100 over 0x1200 bytes of raw data:
+    /// the loader maps one page of it, and `.data` follows at 0x3000. The
+    /// memory door took `max(VirtualSize, SizeOfRawData)` rounded to a page
+    /// — two pages, over `.data` — and scanned `.data`'s table a second
+    /// time as `.rdata`'s.
+    #[test]
+    fn both_doors_give_a_section_the_loaders_extent() {
+        use crate::parsed_image::pe_fixture::{DATA_RVA, RDATA_RVA};
+        let mut data = vec![0u8; 0x40];
+        for (index, offset) in [0u64, 0x10, 0x20, 0x30].iter().enumerate() {
+            let va = PREFERRED_BASE_64 + u64::from(TEXT_RVA) + offset;
+            data[index * 8..index * 8 + 8].copy_from_slice(&va.to_le_bytes());
+        }
+        let mut rdata = Section::rdata(vec![0x11; 0x1200]);
+        rdata.virtual_size = 0x100;
+        assert_eq!((RDATA_RVA, DATA_RVA), (0x2000, 0x3000));
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x40]))
+            .section(rdata)
+            .section(Section::data(data))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let never = Checkpoint::never();
+        let tables = |found: Found| found.map(|(tables, _)| tables).unwrap();
+        let on_file = tables(from_parsed(
+            &ParsedImage::new(&image),
+            None,
+            &[],
+            None,
+            &DecodeBudget::new(),
+            &TableBudget::new(),
+            &never,
+        ));
+        let in_memory = tables(from_memory(
+            &memory,
+            image.base(),
+            None,
+            &[],
+            None,
+            &DecodeBudget::new(),
+            &TableBudget::new(),
+            &never,
+        ));
+        assert_eq!(on_file.len(), 1, "{on_file:?}");
+        assert_eq!(on_file[0].section, ".data");
+        assert_eq!(in_memory, on_file);
+    }
 }

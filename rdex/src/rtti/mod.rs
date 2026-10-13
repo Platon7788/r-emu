@@ -590,6 +590,17 @@ pub enum VTableEnd {
         /// Where.
         at: u64,
     },
+    /// A word the module's source does not hold — a page a dump did not
+    /// capture, on the memory door or on the file door over an image read
+    /// back out of it (task ARCH-AUDIT-3d). The run is a prefix and what
+    /// follows is not known; before, the word read as zero and the run ended
+    /// [`NotCode`](Self::NotCode) with a value nobody read. The range is
+    /// named in a `PE0046` `Degraded` entry. Last among the variants, as
+    /// [`Referenced`](Self::Referenced) says.
+    NotRead {
+        /// Where: the word's first byte.
+        at: u64,
+    },
 }
 
 /// The MSVC `RTTICompleteObjectLocator` before a vftable, as the bytes say.
@@ -1835,20 +1846,18 @@ pub(crate) fn recover_types_under(
 }
 
 /// Recover every ABI's types from the module **mapped in guest memory** at
-/// `base` — a dump's module. The section table is read from the mapped
-/// headers; a page the memory does not hold is zero in the scan and named
-/// in a `PE0046` entry.
-///
-/// **Cost.** Since wave 6 task 11 fix round 1 the import list is read by
-/// [`crate::pe_imports::read_pe_imports`] — the crate's one import reader,
-/// with its ceilings — over the module's pages read as an image
-/// ([`crate::pe_image::PeImage::from_mapped_memory`]): one extra copy of
-/// `SizeOfImage` bytes and one load per call, bounded by
-/// [`crate::limits::MAX_IMAGE_SIZE`] (twice that at the peak, the copy and
-/// the loaded image). A module those pages cannot be loaded as (headers
-/// the loader refuses) loses its imports, and the refusal is named in a
-/// `PE0046` `Degraded` entry — an Itanium typeinfo is then not resolved
-/// through an import.
+/// `base` — a dump's module — by the same body as [`recover_types`]
+/// (task ARCH-AUDIT-3d): the section table from the mapped headers, the
+/// bytes as the memory lends them (no copy where it lends a region), and a
+/// page the memory does not hold named in a `PE0046` entry. The exception
+/// directory, the exports and the imports are read by those readers'
+/// memory doors; the Guard CF table, the base relocations and the Rich
+/// header through the module, and a fact that could not be read is a
+/// `PE0046` `Degraded` entry naming why. Until this task the module's pages
+/// were also loaded a second time as an image
+/// ([`crate::pe_image::PeImage::from_mapped_memory`]) for the imports, the
+/// Guard CF table and the relocations: one more copy of `SizeOfImage`
+/// bytes per call, and a load whose refusal lost the last two in silence.
 pub fn recover_types_from_memory(
     memory: &dyn MemoryTrait,
     base: u64,
@@ -1877,17 +1886,22 @@ pub fn recover_types_from_memory_with(
     options: &RecoverOptions,
 ) -> std::result::Result<TypeInfo, PeRttiError> {
     let checkpoint = options.checkpoint();
-    let recovered =
-        scan::Module::from_memory(memory, base, options, &checkpoint).and_then(|module| {
-            let recovered = scan::recover(&module, symbols, options, Some(memory), &checkpoint);
-            if checkpoint.was_cancelled() {
-                module.bury(&checkpoint);
-            } else {
-                // The copies this read made are freed on the reaper, not
-                // between two asks of the probe (task K2 stage GREEN part 2).
-                module.release(&checkpoint);
-            }
-            recovered
-        });
+    let mapped = crate::module_source::MappedModule::new(memory, base).map_err(|error| {
+        PeRttiError::Headers {
+            reason: format!("{error:#}"),
+        }
+    });
+    let recovered = mapped.and_then(|mapped| {
+        let module = scan::Module::from_mapped(&mapped, memory, options, &checkpoint)?;
+        let recovered = scan::recover(&module, symbols, options, Some(memory), &checkpoint);
+        if checkpoint.was_cancelled() {
+            module.bury(&checkpoint);
+        } else {
+            // The copies this read made are freed on the reaper, not
+            // between two asks of the probe (task K2 stage GREEN part 2).
+            module.release(&checkpoint);
+        }
+        recovered
+    });
     checkpoint.settle(recovered)
 }

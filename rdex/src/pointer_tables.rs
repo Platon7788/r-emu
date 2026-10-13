@@ -637,6 +637,16 @@ pub enum TableEnd {
         /// Entries read.
         entries: u32,
     },
+    /// A word the module's source does not hold — a page a dump did not
+    /// capture, on the memory door or on the file door over an image read
+    /// back out of it (task ARCH-AUDIT-3d): the table is a prefix and what
+    /// follows is not known. Before, the word read as zero and the run ended
+    /// [`NonPointer`](Self::NonPointer) with a value nobody read. The range
+    /// is named in a `PE0090` `Degraded` entry.
+    NotRead {
+        /// Where: the word's first byte.
+        at: u64,
+    },
 }
 
 /// One table.
@@ -1013,7 +1023,16 @@ pub fn pointer_tables_from_memory_with_diagnostics(
     types: Option<&TypeInfo>,
     functions: &[PeRuntimeFunction],
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
-    scan::from_memory(memory, base, types, functions, None, &Checkpoint::never())
+    scan::from_memory(
+        memory,
+        base,
+        types,
+        functions,
+        None,
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
+        &Checkpoint::never(),
+    )
 }
 
 /// [`pointer_tables_from_memory_with_diagnostics`] (or, given `symbols`,
@@ -1030,7 +1049,16 @@ pub fn pointer_tables_from_memory_with(
     options: &PointerTableOptions,
 ) -> std::result::Result<(Vec<PtrTable>, Diagnostics), PointerTablesError> {
     let checkpoint = options.checkpoint();
-    let found = scan::from_memory(memory, base, types, functions, symbols, &checkpoint);
+    let found = scan::from_memory(
+        memory,
+        base,
+        types,
+        functions,
+        symbols,
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
+        &checkpoint,
+    );
     checkpoint.settle(found)
 }
 
@@ -1049,6 +1077,8 @@ pub fn pointer_tables_from_memory_with_symbols(
         types,
         functions,
         Some(symbols),
+        &jump::DecodeBudget::new(),
+        &jump::TableBudget::new(),
         &Checkpoint::never(),
     )
 }

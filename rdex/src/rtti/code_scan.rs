@@ -30,7 +30,10 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 
 use super::scan::Module;
 use crate::cancel::{self, Checkpoint};
-use crate::limits::{MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CODE_SCAN_STORES_PER_IMAGE};
+use crate::limits::{
+    MAX_CODE_SCAN_BYTES_PER_IMAGE, MAX_CODE_SCAN_STORES_PER_IMAGE,
+    MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE,
+};
 
 /// How the pointer a store writes through relates to the function's `this`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -485,7 +488,14 @@ pub(crate) fn scan_code(
 ) -> Result<CodeFacts, cancel::Cancelled> {
     let sites = module.code_relocations.as_deref();
     let sections = Sections::of(module);
-    let mut facts = scan_with(module, &sections, sites, stores, checkpoint)?;
+    let mut facts = scan_with(
+        module,
+        &sections,
+        sites,
+        stores,
+        MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE,
+        checkpoint,
+    )?;
     settle(module, &sections, &mut facts);
     let keep_unvouched = match sites {
         None => true,
@@ -693,12 +703,26 @@ impl Sections {
 }
 
 /// [`scan_code`]'s one pass, with `sites` as the code's relocation sites, or
-/// none.
+/// none, decoding at most `ceiling` bytes
+/// ([`MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE`], or a test's small one).
+///
+/// **The ceiling bounds the work; it never erases the answer** (task
+/// ARCH-AUDIT-3d fix round 1, O1). Each segment is decoded straight
+/// through by one decoder over its bytes — borrowed from the source, so a
+/// segment of any size holds no memory of its own — and the ceiling is
+/// checked per instruction: a segment that would pass it is decoded up to
+/// it, what was found before it stands, and [`CodeFacts::capped`] names the
+/// constant (a `PE0046` `Degraded` entry). Until fix round 1 the check was
+/// per segment, before decoding it: `msedge.dll`'s `.text`, one segment of
+/// more than 256 MiB in a file image, was refused whole and the scan found
+/// nothing, where the same bytes read page by page from a memory decoded
+/// 256 MiB and found 62,476 vtables without RTTI.
 fn scan_with(
     module: &Module<'_>,
     sections: &Sections,
     sites: Option<&[u32]>,
     stores: bool,
+    ceiling: u64,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<CodeFacts, cancel::Cancelled> {
     let mut facts = CodeFacts::default();
@@ -738,12 +762,14 @@ fn scan_with(
                 continue;
             }
             decoded_memory.insert(from, to);
-            if facts.decoded + bytes.len() as u64 > MAX_CODE_SCAN_BYTES_PER_IMAGE {
-                facts.capped = Some("MAX_CODE_SCAN_BYTES_PER_IMAGE");
+            if facts.decoded >= ceiling {
+                facts.capped = Some("MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE");
                 return Ok(facts);
             }
+            // What this segment may decode: all of it, or up to the ceiling.
+            let budget = (bytes.len() as u64).min(ceiling - facts.decoded);
             let before = facts.decoded;
-            facts.decoded += bytes.len() as u64;
+            facts.decoded += budget;
             let mut decoder = Decoder::with_ip(bitness, &bytes[..], ip, DecoderOptions::NONE);
             let mut instruction = Instruction::default();
             let mut next_start = starts.partition_point(|s| *s < ip);
@@ -756,6 +782,14 @@ fn scan_with(
             let mut after_end = *offset == 0;
             let mut filler = *offset == 0;
             while decoder.can_decode() {
+                let next = decoder.ip();
+                // The ceiling, per instruction: an instruction that would
+                // begin at or past it is not decoded, and the answer so far
+                // stands, named.
+                if next - ip >= budget {
+                    facts.capped = Some("MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE");
+                    return Ok(facts);
+                }
                 crate::work_meter::decode_out(&mut decoder, &mut instruction);
                 let at = instruction.ip();
                 // A tick per KiB passed, with no division on the common path.
@@ -1575,12 +1609,67 @@ mod tests {
             imports_refused: None,
             imports_unnamed: Vec::new(),
             missing: Vec::new(),
+            holes: Vec::new(),
+            facts_refused: Vec::new(),
             source: "test",
             rich_verified: false,
             guard_fids: None,
             code_relocations: None,
             data_pointers: Vec::new(),
         }
+    }
+
+    /// O1 (task ARCH-AUDIT-3d fix round 1): a code segment larger than what
+    /// is left of the ceiling is decoded up to the ceiling — what lies
+    /// before it is found, what lies past it is not, and the ceiling is
+    /// named — rather than refused whole. One `.text` segment of 0x3000
+    /// bytes under a ceiling of 0x2000: a `lea` of a word holding a code
+    /// address at 0x100 (before the ceiling) and one at 0x2800 (past it).
+    #[test]
+    fn a_segment_past_the_ceiling_is_decoded_up_to_it() {
+        let base = 0x1_4000_0000u64;
+        let mut text = vec![0x90u8; 0x3000];
+        for (offset, target) in [(0x100usize, 0x4000u64), (0x2800, 0x4008)] {
+            let next = base + 0x1000 + offset as u64 + 7;
+            let disp = (base + target).wrapping_sub(next) as i32;
+            text[offset..offset + 3].copy_from_slice(&[0x48, 0x8D, 0x05]);
+            text[offset + 3..offset + 7].copy_from_slice(&disp.to_le_bytes());
+        }
+        let mut module = module(true, Vec::new());
+        module.size_of_image = 0x5000;
+        module.sections[0].bytes = SectionBytes::whole(Cow::Owned(text));
+        module.sections[1].rva = 0x4000;
+        let names_code = |facts: &CodeFacts, target: u64| {
+            facts
+                .settled
+                .get(&(base + target))
+                .is_some_and(|bits| bits & 1 != 0)
+        };
+        let sections = Sections::of(&module);
+        let mut facts =
+            scan_with(&module, &sections, None, true, 0x2000, &Checkpoint::never()).unwrap();
+        settle(&module, &sections, &mut facts);
+        assert_eq!(facts.capped, Some("MAX_TYPE_CODE_SCAN_BYTES_PER_IMAGE"));
+        assert!(
+            (0x2000 - 15..=0x2000).contains(&facts.decoded),
+            "decoded {:#x}",
+            facts.decoded
+        );
+        assert!(
+            names_code(&facts, 0x4000),
+            "the lea before the ceiling is found"
+        );
+        assert!(
+            !names_code(&facts, 0x4008),
+            "the lea past the ceiling is not"
+        );
+        // Under a ceiling the segment fits in, both, and nothing is named.
+        let mut facts =
+            scan_with(&module, &sections, None, true, 0x3000, &Checkpoint::never()).unwrap();
+        settle(&module, &sections, &mut facts);
+        assert_eq!(facts.capped, None);
+        assert_eq!(facts.decoded, 0x3000);
+        assert!(names_code(&facts, 0x4000) && names_code(&facts, 0x4008));
     }
 
     fn scan(module: &Module<'_>) -> CodeFacts {
