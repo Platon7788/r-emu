@@ -159,7 +159,7 @@ fn notes_the_walk_takes() -> Vec<(String, String)> {
     let root = env!("CARGO_MANIFEST_DIR");
     let exports = std::fs::read_to_string(format!("{root}/src/pe_exports.rs")).unwrap();
     let walk = exports
-        .split("pub(crate) fn walk_exports(")
+        .split("pub(crate) fn walk_exports")
         .nth(1)
         .expect("the walk")
         .split("\n}\n")

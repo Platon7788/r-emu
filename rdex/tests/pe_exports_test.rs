@@ -1003,3 +1003,55 @@ fn equal_adjacent_names_are_not_an_unsorted_table() {
     assert_eq!(exports[1].name.as_deref(), Some("Alpha"));
     assert!(notes.is_empty(), "{notes:?}");
 }
+
+/// O2 (task ARCH-AUDIT-3b): an image read back out of a memory that does
+/// not hold a page past its last section, inside `SizeOfImage`, holds no
+/// bytes there — the page is `Absent`, as any other page the memory did not
+/// hold. A directory placed there is refused `Unreadable` by the file door
+/// over the image read back, as the memory door refuses it; until then the
+/// image answered the page `Unmapped` and the walk read it as zeros (no
+/// exports, no imports). No linker puts a directory there; the rule is
+/// what an uncaptured page is, wherever it lies.
+#[test]
+fn a_directory_past_the_last_section_of_an_image_read_back_is_refused_as_the_memory_refuses_it() {
+    use rdex::pe_exports::{
+        PeExportsError, read_pe_exports_from_memory_typed, read_pe_exports_typed,
+    };
+    use rdex::pe_imports::{
+        PeImportsError, read_pe_imports_from_memory_typed, read_pe_imports_typed,
+    };
+    let tail = SIZE_OF_IMAGE;
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x10]))
+        .size_of_image(tail + 0x1000)
+        .directory(DIRECTORY_EXPORT, tail, 40)
+        .directory(DIRECTORY_IMPORT, tail + 0x100, 20)
+        .build();
+    let image = PeImage::load(&file).expect("the fixture loads");
+    let base = image.base();
+    let mut memory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("maps");
+    let back = PeImage::from_mapped_memory(&memory, base).expect("reads back");
+
+    let from_memory = read_pe_exports_from_memory_typed(&memory, base);
+    assert!(
+        matches!(from_memory, Err(PeExportsError::Unreadable { .. })),
+        "{from_memory:?}"
+    );
+    let from_back = read_pe_exports_typed(&back);
+    assert!(
+        matches!(&from_back, Err(PeExportsError::Unreadable { rva, .. }) if *rva == tail),
+        "the export directory past the last section of the image read back: {from_back:?}"
+    );
+
+    let from_memory = read_pe_imports_from_memory_typed(&memory, base);
+    assert!(
+        matches!(from_memory, Err(PeImportsError::Unreadable { .. })),
+        "{from_memory:?}"
+    );
+    let from_back = read_pe_imports_typed(&back);
+    assert!(
+        matches!(&from_back, Err(PeImportsError::Unreadable { rva, .. }) if *rva == tail + 0x100),
+        "the import directory past the last section of the image read back: {from_back:?}"
+    );
+}
