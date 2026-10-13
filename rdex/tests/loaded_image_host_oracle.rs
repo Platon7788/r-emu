@@ -1115,14 +1115,22 @@ mod host {
         let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("loaded_image_oracle");
         std::fs::create_dir_all(&directory)
             .unwrap_or_else(|error| panic!("creating {}: {error}", directory.display()));
-        // One name per process: a copy a running process holds cannot be
-        // rewritten.
+        // One name per process, written once: a copy a running process (this
+        // one, or a child it started) holds cannot be rewritten, and two legs
+        // of this binary share it.
         let path = directory.join(format!(
             "loaded_image_tail_{label}_{}.dll",
             std::process::id()
         ));
-        std::fs::write(&path, &bytes)
-            .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+        static WRITTEN: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+        let mut written = WRITTEN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !written.contains(&path) {
+            std::fs::write(&path, &bytes)
+                .unwrap_or_else(|error| panic!("writing {}: {error}", path.display()));
+            written.insert(path.clone());
+        }
         path
     }
 

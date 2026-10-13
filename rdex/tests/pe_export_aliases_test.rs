@@ -314,6 +314,7 @@ fn both_export_readers_agree_on_the_interior_zero_fill_findings() {
     let dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_regressions/pe_image");
     let mut compared = 0;
+    let mut refused = 0;
     for entry in std::fs::read_dir(dir).expect("the findings").flatten() {
         let path = entry.path();
         if !path
@@ -325,18 +326,53 @@ fn both_export_readers_agree_on_the_interior_zero_fill_findings() {
         let bytes = std::fs::read(&path).unwrap();
         let (image, _) = PeImage::load_lenient(&bytes).expect("a lenient load");
         let from_file = read_pe_exports_with_notes_typed(&image);
+        // The memory holds what the host would map: every page the image
+        // claims, and not the space no section's page-rounded size claims
+        // (`Chunk::Unmapped`, reserved and unreadable on the host — task
+        // ARCH-AUDIT-2a0 fix round 1; this mapped the whole `SizeOfImage`
+        // as zeros before).
         let mut memory = OwnedMemory::new();
-        memory
-            .map(
-                image.base(),
-                image.image().len(),
-                Permission::READ | Permission::WRITE,
-            )
-            .unwrap();
-        memory
-            .write(image.base(), &image.image().to_flat())
-            .unwrap();
+        let flat = image.image().to_flat();
+        for page in (0..flat.len()).step_by(0x1000) {
+            if matches!(
+                rdex::facts::ByteSource::chunk_at(&image, page as u64, 1),
+                rdex::facts::Chunk::Unmapped(_)
+            ) {
+                continue;
+            }
+            let len = 0x1000.min(flat.len() - page);
+            let at = image.base() + page as u64;
+            memory
+                .map(at, len, Permission::READ | Permission::WRITE)
+                .unwrap();
+            memory.write(at, &flat[page..page + len]).unwrap();
+        }
         let from_memory = read_pe_exports_from_memory_with_notes_typed(&memory, image.base());
+        // A table in unmapped space is refused by both doors; the image's
+        // name and the backing's sentence are each door's own.
+        if let (
+            Err(rdex::facts::PeExportsError::Unreadable {
+                what: file_what,
+                rva: file_rva,
+                ..
+            }),
+            Err(rdex::facts::PeExportsError::Unreadable {
+                what: memory_what,
+                rva: memory_rva,
+                ..
+            }),
+        ) = (&from_file, &from_memory)
+        {
+            assert_eq!(
+                (file_what, file_rva),
+                (memory_what, memory_rva),
+                "{}",
+                path.display()
+            );
+            refused += 1;
+            compared += 1;
+            continue;
+        }
         assert_eq!(from_file, from_memory, "{}", path.display());
         // R25 review item 9: what the walk gives follows the bytes the
         // tables hold plus one a run, in both readers, however many names
@@ -356,6 +392,15 @@ fn both_export_readers_agree_on_the_interior_zero_fill_findings() {
         compared += 1;
     }
     assert_eq!(compared, 10, "the nine findings and the 983K-name input");
+    // Every one of the ten reads its tables into space past the last section
+    // (`256c469e`: the name pointer table, RVA 0x2000..0x2300), where the host
+    // maps nothing: since task ARCH-AUDIT-2a0 fix round 1 both doors refuse
+    // them `Unreadable` there, as the host would fault, where they walked
+    // zeros before. The bound below is then held by the refusal.
+    assert_eq!(
+        refused, 10,
+        "the findings whose tables lie in unmapped space"
+    );
 }
 
 /// R25 review item 4: an export directory kept with a size past the image
