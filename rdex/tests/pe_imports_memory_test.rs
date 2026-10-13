@@ -862,10 +862,11 @@ fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
 }
 
 /// Task ARCH-AUDIT-3c (E3, the empty DLL name): a descriptor whose name RVA
-/// is zero, or whose name is empty, names no library a loader could load.
-/// The walk read the DOS header as the name of the first (`MZ…`) and
-/// answered `""` for the second; it now refuses both, in both directories
-/// and both backings.
+/// is zero names no library. The walk read the DOS header there as the name
+/// (`MZ…`); it now refuses it, in both directories and both backings. A
+/// name RVA that points at an empty string is still read as `""` — both
+/// walks agreed on that, and a lenient load reads a library name in a
+/// zeroed tail so (see `library_name` in `pe_imports.rs`).
 #[test]
 fn a_descriptor_naming_no_library_is_refused_in_both_backings() {
     for (directory, name_field) in [("import", 12usize), ("delay-load", 4)] {
@@ -891,22 +892,35 @@ fn a_descriptor_naming_no_library_is_refused_in_both_backings() {
                 .build();
             let mut memory = Memory::new();
             let image = map(&mut memory, &file, BASE_64);
-            let errors = if directory == "import" {
+            let answers = if directory == "import" {
                 [
-                    read_pe_imports_typed(&image).unwrap_err(),
-                    read_pe_imports_from_memory_typed(&memory, BASE_64).unwrap_err(),
+                    read_pe_imports_typed(&image),
+                    read_pe_imports_from_memory_typed(&memory, BASE_64),
                 ]
             } else {
                 [
-                    read_pe_delay_imports_typed(&image).unwrap_err(),
-                    read_pe_delay_imports_from_memory_typed(&memory, BASE_64).unwrap_err(),
+                    read_pe_delay_imports_typed(&image),
+                    read_pe_delay_imports_from_memory_typed(&memory, BASE_64),
                 ]
             };
-            for error in errors {
+            for answer in answers {
+                if empty_string {
+                    let imports = answer.expect("an empty name is read as one");
+                    assert_eq!(imports[0].library, "", "{directory}");
+                    continue;
+                }
+                let error = answer.expect_err("a zero name RVA is refused");
+                assert!(
+                    matches!(
+                        &error,
+                        PeImportsError::NoLibraryName { which, descriptor: 0, .. } if which == directory
+                    ),
+                    "{directory}: {error:?}"
+                );
                 let text = error.to_string();
                 assert!(
                     text.contains("names no library") && text.contains(directory),
-                    "{directory}, empty string {empty_string}: {text}"
+                    "{directory}: {text}"
                 );
             }
         }

@@ -1261,6 +1261,7 @@ mod host {
             | PeImportsError::StringUnterminated { image, .. }
             | PeImportsError::NameTooLong { image, .. }
             | PeImportsError::EmptyImportName { image, .. }
+            | PeImportsError::NoLibraryName { image, .. }
             | PeImportsError::ThunkNotAnRva { image, .. }
             | PeImportsError::BoundWithoutLookupTable { image, .. }
             | PeImportsError::NullFirstThunk { image, .. }

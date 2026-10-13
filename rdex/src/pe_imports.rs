@@ -1041,6 +1041,41 @@ fn thunk_name<S: ModuleSource + ?Sized>(
     ))
 }
 
+/// The library a descriptor of the `which` chain names at `rva`, refused
+/// when the name RVA is zero (task ARCH-AUDIT-3c, E3).
+///
+/// A name RVA of zero names no library. Read as one, it is the DOS header
+/// (`MZ…`) — what this walk answered — while the rebuild of the delay-load
+/// directory answered `""`. Neither is a module: a loader that followed the
+/// RVA would look for a module named by the header's bytes, and the delay
+/// helper (`delayhlp.cpp`) ends its own descriptor search at a zero name.
+/// So it is [`PeImportsError::NoLibraryName`].
+///
+/// An **empty** string at a non-zero RVA is still read as `""`, as both
+/// walks read it: under `TruncatedFilePolicy::MapWhatIsThere` a library
+/// name in the zeroed tail is that, and the walk answers it with the
+/// `PE0016` taint rather than refusing the directory
+/// (`pe_imports_memory_test::import_tables_read_from_a_zeroed_tail_are_named_pe0016`).
+fn library_name<S: ModuleSource + ?Sized>(
+    reader: &Reader<'_, S>,
+    which: &str,
+    descriptor: u32,
+    rva: u32,
+) -> Walk<String> {
+    if rva == 0 {
+        return Err(PeImportsError::NoLibraryName {
+            image: reader.who.clone(),
+            which: which.to_string(),
+            descriptor,
+        });
+    }
+    let name = reader.c_string(
+        &|| format!("the library name of {which} descriptor {descriptor}"),
+        rva,
+    )?;
+    Ok(String::from_utf8_lossy(&name).into_owned())
+}
+
 /// **The import core.** The descriptor chain at `directory_rva`, each
 /// descriptor's names from its lookup table — or, with none, from
 /// `FirstThunk` on a [`Backing::File`] whose descriptor is not bound, and
@@ -1083,11 +1118,7 @@ fn walk_imports<S: ModuleSource + ?Sized>(
         let time_date_stamp = field(4);
         let library_rva = field(12);
         let first_thunk = field(16);
-        let library = String::from_utf8_lossy(&reader.c_string(
-            &|| format!("the library name of import descriptor {descriptor}"),
-            library_rva,
-        )?)
-        .into_owned();
+        let library = library_name(&reader, "import", descriptor, library_rva)?;
         if first_thunk == 0 {
             return Err(PeImportsError::NullFirstThunk {
                 image: reader.who.clone(),
@@ -1232,11 +1263,7 @@ fn walk_delay_imports<S: ModuleSource + ?Sized>(
                 attributes,
             });
         }
-        let library = String::from_utf8_lossy(&reader.c_string(
-            &|| format!("the library name of delay-load descriptor {descriptor}"),
-            field(4),
-        )?)
-        .into_owned();
+        let library = library_name(&reader, "delay-load", descriptor, field(4))?;
         let iat_rva = field(12);
         let name_thunks_rva = field(16);
         if iat_rva == 0 || name_thunks_rva == 0 {
@@ -1410,6 +1437,16 @@ pub enum PeImportsError {
         library: String,
         /// The hint/name entry's RVA.
         rva: u32,
+    },
+    /// A descriptor (not the terminator) whose name RVA is zero, so it
+    /// names no library (task ARCH-AUDIT-3c, E3).
+    NoLibraryName {
+        /// Which image.
+        image: String,
+        /// `import` or `delay-load`.
+        which: String,
+        /// The descriptor's index in the chain.
+        descriptor: u32,
     },
     /// A named (not ordinal) thunk whose value does not fit a 32-bit RVA.
     ThunkNotAnRva {
@@ -1592,6 +1629,14 @@ impl fmt::Display for PeImportsError {
             } => write!(
                 f,
                 "an import of `{library}` in {image} names its hint/name entry at RVA {rva:#x}, whose name is empty"
+            ),
+            PeImportsError::NoLibraryName {
+                image,
+                which,
+                descriptor,
+            } => write!(
+                f,
+                "{which} descriptor {descriptor} of {image} names no library: its name RVA is zero, which would read the DOS header as a module name. It is refused rather than read as one"
             ),
             PeImportsError::ThunkNotAnRva {
                 image,
