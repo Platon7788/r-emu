@@ -2671,6 +2671,109 @@ fn vectre_tail_floor(image: &rdex::PeImage) -> Result<usize, String> {
         .ok_or_else(|| format!("not enforced: build {guid}/{age} is not a measured one"))
 }
 
+/// `exe` and its PDB as one build, or why not (task FLAKE-ROOT).
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn paired_build(
+    exe: &std::path::Path,
+    pdb: &std::path::Path,
+) -> Result<(rdex::PeImage, std::path::PathBuf), String> {
+    let bytes = std::fs::read(exe).map_err(|e| format!("reading {}: {e}", exe.display()))?;
+    let image = rdex::PeImage::load(&bytes)
+        .map_err(|e| format!("{} is not a whole image: {e}", exe.display()))?;
+    let (guid, age) = pdb_key(&image)
+        .ok_or_else(|| format!("{} has no RSDS record to pair a PDB by", exe.display()))?;
+    let file = std::fs::File::open(pdb).map_err(|e| format!("opening {}: {e}", pdb.display()))?;
+    let mut opened =
+        pdb::PDB::open(file).map_err(|e| format!("{} is not a whole PDB: {e}", pdb.display()))?;
+    let info = opened
+        .pdb_information()
+        .map_err(|e| format!("{}: its information stream: {e}", pdb.display()))?;
+    // The age a PE's RSDS record carries is the DBI stream's; the
+    // information stream's may be higher after an incremental link.
+    let pdb_age = opened
+        .debug_information()
+        .ok()
+        .and_then(|dbi| dbi.age())
+        .unwrap_or(info.age);
+    let pdb_guid = info.guid.to_string();
+    if !pdb_guid.eq_ignore_ascii_case(&guid) || pdb_age != age {
+        return Err(format!(
+            "{} (RSDS {guid}/{age}) and {} ({pdb_guid}/{pdb_age}) are of another build each: a build in progress, or a rebuild between the two reads",
+            exe.display(),
+            pdb.display()
+        ));
+    }
+    Ok((image, pdb.to_path_buf()))
+}
+
+/// `vectre.exe` and the PDB beside it, copied together into a directory of
+/// this process and held to one build ([`paired_build`]), so a VectRE build
+/// that runs during the measurement changes neither file under it.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn vectre_snapshot(
+    exe: &std::path::Path,
+    into: &std::path::Path,
+) -> Result<(rdex::PeImage, std::path::PathBuf), String> {
+    let pdb = exe.with_extension("pdb");
+    if !pdb.is_file() {
+        return Err(format!("{} has no PDB beside it", exe.display()));
+    }
+    std::fs::create_dir_all(into).map_err(|e| format!("creating {}: {e}", into.display()))?;
+    let (exe_copy, pdb_copy) = (into.join("vectre.exe"), into.join("vectre.pdb"));
+    std::fs::copy(exe, &exe_copy).map_err(|e| format!("copying {}: {e}", exe.display()))?;
+    std::fs::copy(&pdb, &pdb_copy).map_err(|e| format!("copying {}: {e}", pdb.display()))?;
+    paired_build(&exe_copy, &pdb_copy)
+}
+
+/// **An executable whose PDB is another build's is not measured** (task
+/// FLAKE-ROOT). `vectre.exe` is another repository's build output, read
+/// live: on 2026-10-09 a VectRE rebuild between the two reads made the
+/// leg red ("5 functions match, below floor 8"), and VectRE rebuilt it again
+/// at 00:42 on 2026-10-14 while this task ran. An exe and a PDB of two
+/// builds give a measurement of nothing. Here the Rust fixture's DLL is
+/// paired with the clang fixture's PDB.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn an_executable_whose_pdb_is_another_builds_is_not_measured() {
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let (dll, own_pdb) = match rust_fixture::build() {
+        Ok(built) => (built.dll, built.pdb),
+        Err(why) => return skip(&format!("the Rust fixture could not be built: {why}")),
+    };
+    // Its own PDB pairs, through the snapshot the vectre.exe leg takes.
+    let into = std::env::temp_dir().join(format!("rdex-pair-check-{}", std::process::id()));
+    let snapshot = vectre_snapshot(&dll, &into);
+    let _ = std::fs::remove_dir_all(&into);
+    if let Err(why) = snapshot {
+        panic!(
+            "{} and its own PDB {}: {why}",
+            dll.display(),
+            own_pdb.display()
+        );
+    }
+    let other_pdb = match cxx_fixture::build("itanium_rtti.cpp", cxx_fixture::Target::CLANG_GNU_X64)
+    {
+        Ok(built) => match built.pdb.clone().filter(|p| p.is_file()) {
+            Some(pdb) => pdb,
+            None => return skip("clang wrote no PDB"),
+        },
+        Err(why) => return why.require(REQUIRE_FUNCTION_MAP_ORACLE),
+    };
+    match paired_build(&dll, &other_pdb) {
+        Ok(_) => panic!(
+            "{} was paired with {}, a PDB of another build, and would have been measured against it",
+            dll.display(),
+            other_pdb.display()
+        ),
+        Err(why) => assert!(
+            why.contains("another build"),
+            "the refusal names the mismatch: {why}"
+        ),
+    }
+}
+
 /// The map measured on images no MSVC compiler built, each against its
 /// **full** PDB (every function of a module with debug records a procedure
 /// record): `itanium_rtti.cpp` by clang for the gnu target at `-O0` and
@@ -2725,21 +2828,25 @@ fn images_beyond_msvc_are_measured_against_their_full_pdbs() {
         Err(why) => skip(&format!("the Rust fixture could not be built: {why}")),
     }
     let vectre_required = std::env::var_os("RDEX_VECTRE_EXE").is_some();
-    match vectre_exe() {
-        Some(exe) => {
-            let pdb = exe.with_extension("pdb");
-            if pdb.is_file() {
-                let image = rdex::PeImage::load(&std::fs::read(&exe).unwrap()).unwrap();
-                subjects.push(("vectre.exe".to_string(), image, pdb));
-            } else {
-                assert!(
-                    !vectre_required,
-                    "RDEX_VECTRE_EXE is set and {} has no PDB beside it",
-                    exe.display()
-                );
-                eprintln!("not measured: {} has no PDB beside it", exe.display());
-            }
+    // A snapshot of this process's own (task FLAKE-ROOT): the leg reads the
+    // copies, never VectRE's live build output, and they are removed when
+    // the test ends.
+    struct Snapshot(std::path::PathBuf);
+    impl Drop for Snapshot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    let snapshot =
+        Snapshot(std::env::temp_dir().join(format!("rdex-vectre-snapshot-{}", std::process::id())));
+    match vectre_exe() {
+        Some(exe) => match vectre_snapshot(&exe, &snapshot.0) {
+            Ok((image, pdb)) => subjects.push(("vectre.exe".to_string(), image, pdb)),
+            Err(why) => {
+                assert!(!vectre_required, "RDEX_VECTRE_EXE is set and {why}");
+                eprintln!("not measured: {why}");
+            }
+        },
         None => eprintln!(
             "not measured: VectRE's release binary is not on this host (RDEX_VECTRE_EXE unset, no VectRE/target/release/vectre.exe above this crate)"
         ),

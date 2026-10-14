@@ -119,6 +119,102 @@ fn lenient_mode_skips_quietly() {
     assert!(!oracle_check(false, false));
 }
 
+/// Set in the child [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
+/// starts.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const OCCUPY_ROLE_ENV: &str = "RDEX_SEH_ARENA_OCCUPIED_CHILD";
+
+/// **An arena is placed whatever else holds its preferred address** (task
+/// FLAKE-ROOT): the same fixed-address arenas as `unwind_host_oracle`'s,
+/// whose arena 16 a thread stack took in the HOSTREAD gate (error 487).
+/// The child reserves arena 20's preferred address before any arena is
+/// placed, then asks for arena 20 and uses it.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
+    use seh_fixture::{ARENA_FIRST, ARENA_SIZE, ARENA_STRIDE, Arena, win32};
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    if std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
+        let preferred = ARENA_FIRST + 20 * ARENA_STRIDE;
+        // SAFETY: a fresh reservation at an address this process has not
+        // placed anything at yet; never freed.
+        let taken = unsafe {
+            win32::VirtualAlloc(
+                preferred as *mut _,
+                ARENA_SIZE,
+                win32::MEM_RESERVE,
+                win32::PAGE_NOACCESS,
+            )
+        };
+        assert_eq!(
+            taken as u64, preferred,
+            "the child could not occupy {preferred:#x} first"
+        );
+        let arena = Arena::new(20);
+        arena.host_fill(arena.base, 16, 0xc3);
+        assert_eq!(arena.host_read(arena.base, 1), vec![0xc3]);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args([
+            "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(OCCUPY_ROLE_ENV, "1")
+        .output()
+        .expect("re-running this binary");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "with arena 20's preferred address taken, the child could not place arena 20:\n{text}"
+    );
+}
+
+/// **Every case passes with its arena away from its preferred address**
+/// (task FLAKE-ROOT): the fallback placement is held to the whole oracle,
+/// not to one arena. A re-run of this binary under
+/// [`seh_fixture::PREFERRED_TAKEN_ENV`] occupies the preferred span before
+/// any arena, so every case runs at an address the host chose. (The first
+/// fallback tried, one reservation for all arenas, passed the arena test
+/// above and ended this whole run with an access violation in
+/// `a_try_ending_on_the_faulting_call_is_not_caught_on_either_side`.)
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn every_case_passes_with_its_arena_away_from_its_preferred_address() {
+    if !host_can_run_the_oracle() || std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some() {
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args([
+            "--nocapture",
+            "--skip",
+            "every_case_passes_with_its_arena_away_from_its_preferred_address",
+            "--skip",
+            "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+        ])
+        .env(seh_fixture::PREFERRED_TAKEN_ENV, "1")
+        .output()
+        .expect("re-running this binary");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && text.contains(" 0 failed") && text.contains("it sits at"),
+        "with every arena away from its preferred address, the oracle did not pass ({}):\n{text}",
+        output.status
+    );
+}
+
 #[test]
 fn a_windows_host_short_circuits_before_the_strict_check() {
     assert!(oracle_check(true, true));
