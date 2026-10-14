@@ -2774,6 +2774,61 @@ fn an_executable_whose_pdb_is_another_builds_is_not_measured() {
     }
 }
 
+/// **Builders of the Rust fixture that meet on a cold cache each get a whole
+/// build** (task FLAKE-ROOT-2). Two tests of this binary build it on
+/// libtest's threads; they shared one scratch directory, named by the
+/// process alone, so one compiler wrote into the directory while the other
+/// builder tried to rename it into place (Windows refuses to rename a
+/// directory with a handle open inside it): "could not move
+/// `<key>.<pid>` to `<key>`" in the 2a0 solo gate's census run, 37 of 40
+/// cold runs of the two tests red here. Four builders start together on a
+/// cache of their own; each must come back with a DLL and a PDB that load.
+#[cfg(windows)]
+#[test]
+fn builders_of_the_rust_fixture_that_meet_on_a_cold_cache_each_get_a_whole_build() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("rust-fixture-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    const BUILDERS: usize = 4;
+    let start = std::sync::Barrier::new(BUILDERS);
+    let answers: Vec<std::thread::Result<Result<rust_fixture::Built, String>>> =
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..BUILDERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        rust_fixture::build_in(&root)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join()).collect()
+        });
+    let mut failures = Vec::new();
+    for (index, answer) in answers.into_iter().enumerate() {
+        match answer {
+            Ok(Ok(built)) => {
+                let dll = std::fs::read(&built.dll).map(|bytes| rdex::PeImage::load(&bytes));
+                if !matches!(dll, Ok(Ok(_))) {
+                    failures.push(format!(
+                        "builder {index}: {} is not a whole DLL",
+                        built.dll.display()
+                    ));
+                }
+                if !built.pdb.is_file() {
+                    failures.push(format!(
+                        "builder {index}: {} is missing",
+                        built.pdb.display()
+                    ));
+                }
+            }
+            Ok(Err(why)) => failures.push(format!("builder {index}: {why}")),
+            Err(_) => failures.push(format!("builder {index} panicked")),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The map measured on images no MSVC compiler built, each against its
 /// **full** PDB (every function of a module with debug records a procedure
 /// record): `itanium_rtti.cpp` by clang for the gnu target at `-O0` and

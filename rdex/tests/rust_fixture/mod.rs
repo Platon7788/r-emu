@@ -41,6 +41,16 @@ pub struct Built {
 /// Build (or find in the cache) the fixture; `Err` names why this host
 /// cannot.
 pub fn build() -> Result<Built, String> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .map(|p| p.join("rust-fixtures"))
+        .ok_or("CARGO_TARGET_TMPDIR has no parent")?;
+    build_in(&root)
+}
+
+/// [`build`] with its cache under `root`, so a test can start builders on a
+/// cache of their own.
+pub fn build_in(root: &Path) -> Result<Built, String> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("rust_fixture")
@@ -63,10 +73,6 @@ pub fn build() -> Result<Built, String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .parent()
-        .map(|p| p.join("rust-fixtures"))
-        .ok_or("CARGO_TARGET_TMPDIR has no parent")?;
     let dir = root.join(&key);
     let dll = dir.join("rdex_rust_fixture.dll");
     let pdb = dir.join("rdex_rust_fixture.pdb");
