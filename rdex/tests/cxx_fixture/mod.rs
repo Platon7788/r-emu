@@ -776,6 +776,25 @@ impl ProcessLock {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
+                // A name whose file is still being deleted (task FLAKE-ROOT).
+                // On Windows `CreateFile(CREATE_NEW)` of a delete-pending name
+                // answers ERROR_ACCESS_DENIED, not ERROR_ALREADY_EXISTS, and
+                // the holder's own `remove_file` in `Drop` makes that state
+                // for the moment between setting the delete disposition and
+                // closing its handle (any other open handle stretches it). It
+                // is the lock being released, so it is waited on under the
+                // same `give_up` as a held lock, at a short pace because the
+                // moment is short; a denial that lasts past `give_up` is
+                // named as what it then is.
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    assert!(
+                        started.elapsed() <= give_up,
+                        "waited {:?} on the fixture lock {} while creating it was refused ({error}): the name is still being deleted (a handle to the old file is open), or this directory refuses the creation",
+                        started.elapsed(),
+                        path.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 Err(error) => panic!("creating the lock file {}: {error}", path.display()),
             }
         }

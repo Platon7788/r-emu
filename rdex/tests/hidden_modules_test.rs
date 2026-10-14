@@ -275,8 +275,10 @@ mod oracle {
                     continue;
                 }
                 let headers = image.size_of_headers() as usize;
-                let flat = image.image().to_flat();
+                let mut flat = image.image().to_flat();
                 std::ptr::copy_nonoverlapping(flat.as_ptr(), header, headers);
+                flat.fill(0);
+                std::hint::black_box(&flat);
                 // SizeOfImage (optional header + 56) = two allocations' worth.
                 let lfanew = *(header.add(0x3c) as *const u32) as usize;
                 *(header.add(lfanew + 24 + 56) as *mut u32) = (2 * SPAN) as u32;
@@ -330,37 +332,61 @@ mod oracle {
         );
 
         // --- 2. the manual map and the stray MZ ---
-        let file = crate::host_files::read_or_panic(MAPPED_DLL);
-        let image = PeImage::load(&file).expect("a PE this loader maps");
-        let mapped_size = image.size_of_image();
-        let mapped_sections = image.sections().len() as u16;
-        // SAFETY: fresh RWX allocations, written within their size and never
-        // freed (the dump is of a process that still has them).
-        let (mapped_base, stray_base) = unsafe {
-            let mapped = host::VirtualAlloc(
-                std::ptr::null_mut(),
-                mapped_size as usize,
-                host::MEM_COMMIT_RESERVE,
-                host::PAGE_EXECUTE_READWRITE,
-            ) as *mut u8;
-            assert!(!mapped.is_null());
-            let flat = image.image().to_flat();
-            std::ptr::copy_nonoverlapping(flat.as_ptr(), mapped, flat.len());
-            let stray = host::VirtualAlloc(
-                std::ptr::null_mut(),
-                0x1000,
-                host::MEM_COMMIT_RESERVE,
-                host::PAGE_EXECUTE_READWRITE,
-            ) as *mut u8;
-            assert!(!stray.is_null());
-            // `MZ`, `e_lfanew` = 0x80, and at 0x80 anything but `PE\0\0`.
-            *stray = b'M';
-            *stray.add(1) = b'Z';
-            *(stray.add(0x3c) as *mut u32) = 0x80;
-            std::ptr::copy_nonoverlapping([b'P', b'X', 0, 0].as_ptr(), stray.add(0x80), 4);
-            (mapped as u64, stray as u64)
+        // No live copy of the DLL's header stays in this process's heap when
+        // the dumps are written (task FLAKE-ROOT). The file's bytes, the
+        // image built from them and its flat copy are heap buffers; one whose
+        // data happened to start on a page boundary was a second PE header in
+        // private memory no module covers — the sweep reported it, correctly
+        // by its rule, beside the manual map (1 run in 150 of this binary:
+        // two tests red, the extra 0xb000 bytes and 7 sections of
+        // version.dll; a deliberately page-aligned copy reproduces it every
+        // time). So the buffers this test owns are zeroed, and the image is
+        // dropped, before the first dump that follows.
+        let (mapped_size, mapped_sections, mapped_base, stray_base, data_header_base) = {
+            let mut file = crate::host_files::read_or_panic(MAPPED_DLL);
+            let image = PeImage::load(&file).expect("a PE this loader maps");
+            let mapped_size = image.size_of_image();
+            let mapped_sections = image.sections().len() as u16;
+            // SAFETY: fresh RWX allocations, written within their size and
+            // never freed (the dump is of a process that still has them).
+            let (mapped_base, stray_base) = unsafe {
+                let mapped = host::VirtualAlloc(
+                    std::ptr::null_mut(),
+                    mapped_size as usize,
+                    host::MEM_COMMIT_RESERVE,
+                    host::PAGE_EXECUTE_READWRITE,
+                ) as *mut u8;
+                assert!(!mapped.is_null());
+                let mut flat = image.image().to_flat();
+                std::ptr::copy_nonoverlapping(flat.as_ptr(), mapped, flat.len());
+                flat.fill(0);
+                std::hint::black_box(&flat);
+                let stray = host::VirtualAlloc(
+                    std::ptr::null_mut(),
+                    0x1000,
+                    host::MEM_COMMIT_RESERVE,
+                    host::PAGE_EXECUTE_READWRITE,
+                ) as *mut u8;
+                assert!(!stray.is_null());
+                // `MZ`, `e_lfanew` = 0x80, and at 0x80 anything but `PE\0\0`.
+                *stray = b'M';
+                *stray.add(1) = b'Z';
+                *(stray.add(0x3c) as *mut u32) = 0x80;
+                std::ptr::copy_nonoverlapping([b'P', b'X', 0, 0].as_ptr(), stray.add(0x80), 4);
+                (mapped as u64, stray as u64)
+            };
+            let data_header_base = data_header_beside_code(&image);
+            drop(image);
+            file.fill(0);
+            std::hint::black_box(&file);
+            (
+                mapped_size,
+                mapped_sections,
+                mapped_base,
+                stray_base,
+                data_header_base,
+            )
         };
-        let data_header_base = data_header_beside_code(&image);
         let manual = directory.join("manual.dmp");
         write_dump(&manual, DUMP_TYPE, Vec::new());
 

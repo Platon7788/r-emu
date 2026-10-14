@@ -876,6 +876,7 @@ mod shim_oracle {
         pub const MEM_COMMIT: u32 = 0x1000;
         pub const MEM_RESERVE: u32 = 0x2000;
         pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+        pub const PAGE_NOACCESS: u32 = 0x01;
 
         unsafe extern "system" {
             pub fn LoadLibraryW(name: *const u16) -> Handle;
@@ -971,22 +972,123 @@ mod shim_oracle {
     /// skipped rather than risk the host reading past the buffer.
     const REACH_ROOM: u64 = 8 << 20;
 
+    /// How many arenas the cases use (indices `0..ARENA_COUNT`).
+    const ARENA_COUNT: u64 = 23;
+
+    /// Set (to anything) in a run whose arenas must all take the host's
+    /// placement: [`arena_span`] then occupies the preferred span itself
+    /// before it reserves.
+    const PREFERRED_TAKEN_ENV: &str = "RDEX_UNWIND_ARENAS_PREFERRED_TAKEN";
+
+    /// **Every case passes with its arenas away from their preferred span**
+    /// (task FLAKE-ROOT): the host's placement is held to the whole oracle,
+    /// not to one arena. A re-run of this binary under
+    /// [`PREFERRED_TAKEN_ENV`] puts every arena where the host chose.
+    #[test]
+    fn every_case_passes_with_its_arenas_away_from_their_preferred_span() {
+        if !super::host_can_run_the_oracle() || std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "--nocapture",
+                "--skip",
+                "every_case_passes_with_its_arenas_away_from_their_preferred_span",
+                "--skip",
+                "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+            ])
+            .env(PREFERRED_TAKEN_ENV, "1")
+            .output()
+            .expect("re-running this binary");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains(" 0 failed") && text.contains("they sit at"),
+            "with the arenas away from their preferred span, the oracle did not pass ({}):\n{text}",
+            output.status
+        );
+    }
+
+    /// The one reservation every arena is committed inside (task
+    /// FLAKE-ROOT): taken once per process, at [`ARENA_FIRST`] when that
+    /// span is free and wherever the host places it when it is not.
+    ///
+    /// The arenas used to be committed at fixed addresses one by one, and a
+    /// thread stack ASLR had put inside the span made one of them fail with
+    /// error 487 (measured: about one process in two thousand). Once the
+    /// span is reserved nothing else in the process can be placed inside it,
+    /// so a case's arena cannot be taken from under it; and where the span
+    /// lies does not matter to the cases — each guest maps its arena at the
+    /// host's address, far from every guest band at either placement (the
+    /// host's own placement is above 0x100_0000_0000; the guest's images
+    /// sit at their preferred bases, its stack near 0x7000_0000_0000).
+    fn arena_span() -> u64 {
+        static SPAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *SPAN.get_or_init(|| {
+            let size = (ARENA_COUNT * ARENA_SIZE as u64) as usize;
+            let reserve = |at: u64| {
+                // SAFETY: a fresh reservation, never freed; no access until
+                // an arena commits part of it.
+                unsafe {
+                    win32::VirtualAlloc(
+                        at as *mut _,
+                        size,
+                        win32::MEM_RESERVE,
+                        win32::PAGE_NOACCESS,
+                    ) as u64
+                }
+            };
+            // Under PREFERRED_TAKEN_ENV the preferred span is occupied first,
+            // so the whole run takes the host's placement (held by
+            // `every_case_passes_with_its_arenas_away_from_their_preferred_span`).
+            if std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
+                assert_eq!(
+                    reserve(ARENA_FIRST),
+                    ARENA_FIRST,
+                    "{PREFERRED_TAKEN_ENV} is set but the preferred span could not be occupied"
+                );
+            }
+            let preferred = reserve(ARENA_FIRST);
+            if preferred == ARENA_FIRST {
+                return preferred;
+            }
+            let anywhere = reserve(0);
+            assert!(
+                anywhere != 0,
+                "VirtualAlloc could not reserve {size:#x} bytes for the arenas anywhere (GetLastError = {})",
+                // SAFETY: reading the calling thread's last error.
+                unsafe { win32::GetLastError() }
+            );
+            eprintln!(
+                "the arenas' preferred span at {ARENA_FIRST:#x} is taken in this process; they sit at {anywhere:#x}"
+            );
+            anywhere
+        })
+    }
+
     impl Arena {
         fn new(index: u64) -> Self {
-            let base = ARENA_FIRST + index * ARENA_SIZE as u64;
-            // SAFETY: a fresh allocation at an address chosen clear of every
-            // guest band and of every other case's arena.
+            assert!(
+                index < ARENA_COUNT,
+                "arena {index} is past ARENA_COUNT ({ARENA_COUNT}): raise it"
+            );
+            let base = arena_span() + index * ARENA_SIZE as u64;
+            // SAFETY: commits one arena's part of this process's own
+            // reservation; each index is used by one case.
             let address = unsafe {
                 win32::VirtualAlloc(
                     base as *mut _,
                     ARENA_SIZE,
-                    win32::MEM_COMMIT | win32::MEM_RESERVE,
+                    win32::MEM_COMMIT,
                     win32::PAGE_EXECUTE_READWRITE,
                 )
             };
             assert!(
                 address as u64 == base,
-                "VirtualAlloc could not place arena {index} at {base:#x} (got {address:?}, GetLastError = {})",
+                "VirtualAlloc could not commit arena {index} at {base:#x} inside the arenas' reservation (got {address:?}, GetLastError = {})",
                 // SAFETY: reading the calling thread's last error.
                 unsafe { win32::GetLastError() }
             );
@@ -1022,6 +1124,79 @@ mod shim_oracle {
         fn host_u64(&self, address: u64) -> u64 {
             u64::from_le_bytes(self.host_read(address, 8).try_into().unwrap())
         }
+    }
+
+    /// Set in the child [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
+    /// starts: the child occupies arena 16's preferred address before any
+    /// arena is placed.
+    const OCCUPY_ROLE_ENV: &str = "RDEX_UNWIND_ARENA_OCCUPIED_CHILD";
+
+    /// **An arena is placed whatever else holds its preferred address**
+    /// (task FLAKE-ROOT; the HOSTREAD gate of 2026-10-13 failed
+    /// `a_control_only_restore_loads_what_the_host_loads` with
+    /// "VirtualAlloc could not place arena 16 at 0x320000000 … 487").
+    ///
+    /// The arenas sat at fixed addresses inside a process whose own
+    /// allocations ASLR places. Thread stacks are placed bottom-up from a
+    /// random base anywhere in the low terabyte: in a probe of 4,000
+    /// processes with libtest's shape (twenty threads), every stack of the
+    /// process fell inside the arenas' span in 2 of them (at 0x3198ff700 and
+    /// 0x31df6f800) — about once in two thousand processes, so about once in
+    /// a thousand gates, which run this binary twice. Here the child makes
+    /// that state deterministically, by reserving arena 16's preferred
+    /// address before any arena exists, then asks for arena 16.
+    #[test]
+    fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        if std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
+            let preferred = ARENA_FIRST + 16 * ARENA_SIZE as u64;
+            // SAFETY: a fresh reservation at an address this process has
+            // not placed anything at yet; never freed.
+            let taken = unsafe {
+                win32::VirtualAlloc(
+                    preferred as *mut _,
+                    ARENA_SIZE,
+                    win32::MEM_RESERVE,
+                    win32::PAGE_NOACCESS,
+                )
+            };
+            assert_eq!(
+                taken as u64, preferred,
+                "the child could not occupy {preferred:#x} first"
+            );
+            // The failing case itself, host and guest, wherever its arena
+            // now lies.
+            let (theirs, ours) = restore_on_both_sides(16, CONTEXT_CONTROL_ONLY);
+            assert_eq!(theirs.rbx, GARBAGE, "the host leaves rbx alone");
+            assert_eq!(theirs.rax, 0, "the host lands with rax = 0");
+            assert_eq!(
+                (ours.rax, ours.rbx, ours.r15, ours.flags),
+                (theirs.rax, theirs.rbx, theirs.r15, theirs.flags),
+                "the shim lands where the host lands"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+            .args([
+                "shim_oracle::an_arena_is_placed_whatever_else_holds_its_preferred_address",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(OCCUPY_ROLE_ENV, "1")
+            .output()
+            .expect("re-running this binary");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "with arena 16's preferred address taken, the child could not place arena 16:\n{text}"
+        );
     }
 
     /// The counting pattern: every 8-byte slot at address `a` holds `a`.

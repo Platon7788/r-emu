@@ -26,6 +26,14 @@
 
 mod host_files;
 
+/// Builds two builders can share, and run directories of this process (task
+/// FLAKE-ROOT).
+mod shared_tmp;
+
+/// The witness cache's root under `CARGO_TARGET_TMPDIR`: a name the in-place
+/// builds before `shared_tmp` never used, so nothing they left is found here.
+const HEAP_WITNESS_CACHE: &str = "heap-witness-staged";
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -125,6 +133,24 @@ fn build(
     segment_heap: bool,
     debug_crt: bool,
 ) -> Result<PathBuf, String> {
+    build_in(
+        &Path::new(env!("CARGO_TARGET_TMPDIR")).join(HEAP_WITNESS_CACHE),
+        target,
+        label,
+        segment_heap,
+        debug_crt,
+    )
+}
+
+/// [`build`] with the cache's root as an argument, so a test can race
+/// builders on a cold cache of its own.
+fn build_in(
+    root: &Path,
+    target: &str,
+    label: &str,
+    segment_heap: bool,
+    debug_crt: bool,
+) -> Result<PathBuf, String> {
     let tool = cc::windows_registry::find_tool(target, "cl.exe")
         .ok_or_else(|| format!("no cl.exe for {target}"))?;
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/heap_witness/heap_witness.c");
@@ -142,14 +168,14 @@ fn build(
     }
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("heap-witness")
-        .join(format!("{label}-{key}"));
-    let exe = directory.join("heap_witness.exe");
-    if exe.is_file() {
-        return Ok(exe);
+    let cache = root.join(format!("{label}-{key}"));
+    if cache.join("heap_witness.exe").is_file() {
+        return Ok(cache.join("heap_witness.exe"));
     }
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    // Built in a directory of this builder's own and published whole
+    // (task FLAKE-ROOT): see `shared_tmp`.
+    let directory = shared_tmp::staging(&cache)?;
+    let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
         command.env(k, v);
@@ -199,15 +225,15 @@ fn build(
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(exe)
+    shared_tmp::publish(&directory, &cache, "heap_witness.exe")
 }
 
 /// Run the witness: its walk and its dump, written by `writer` when given
 /// (another build of the witness), else by a copy of the witness itself.
 fn run(exe: &Path, label: &str, writer: Option<&Path>) -> (Witness, PathBuf) {
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("heap-oracle")
-        .join(label);
+    // This process's own directory (task FLAKE-ROOT; see peb_teb_host_oracle's
+    // `two_processes_of_this_binary_at_once_each_get_their_own_legs`).
+    let directory = shared_tmp::process_directory("heap-oracle-").join(label);
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("creating the run directory");
     let tsv = directory.join("walk.tsv");
@@ -646,6 +672,76 @@ fn leg(
     );
 }
 
+/// Builders that meet on a cold cache each get a whole witness (task
+/// FLAKE-ROOT). Two tests of this binary build the x64 witness — its own leg
+/// and the 64-bit writer of the WOW64 leg — on libtest's threads, and on the
+/// first run after the source changed (in the gate, `api_census`'s re-run of
+/// this binary) both found the cache empty and linked into one path: the
+/// 2026-10-09 gate's `LNK1104`, reproduced in 1 of 12 cold runs. Here four
+/// builders start together on a cache of their own; each must come back
+/// with a witness that runs.
+#[test]
+fn builders_that_meet_on_a_cold_cache_each_get_a_whole_witness() {
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        skip("not a Windows x86-64 host");
+        return;
+    }
+    if cc::windows_registry::find_tool("x86_64-pc-windows-msvc", "cl.exe").is_none() {
+        skip("no cl.exe for x86_64-pc-windows-msvc");
+        return;
+    }
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("heap-witness-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    const BUILDERS: usize = 4;
+    let start = std::sync::Barrier::new(BUILDERS);
+    let answers: Vec<std::thread::Result<Result<PathBuf, String>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..BUILDERS)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    build_in(&root, "x86_64-pc-windows-msvc", "x64", false, false)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join()).collect()
+    });
+    let mut failures = Vec::new();
+    for (index, answer) in answers.into_iter().enumerate() {
+        match answer {
+            Ok(Ok(exe)) => {
+                // Run with no arguments: the witness answers its usage
+                // error (2), which only a whole executable can do.
+                match Command::new(&exe).output() {
+                    Ok(out) if out.status.code() == Some(2) => {}
+                    other => failures.push(format!(
+                        "builder {index}: {} did not run as a whole witness: {other:?}",
+                        exe.display()
+                    )),
+                }
+            }
+            Ok(Err(why)) => failures.push(format!("builder {index}: {why}")),
+            Err(panic) => failures.push(format!(
+                "builder {index} panicked: {}",
+                panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|line| line.contains("LNK") || line.contains("did not build"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            )),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        failures.is_empty(),
+        "{BUILDERS} builders on a cold cache:\n{}",
+        failures.join("\n")
+    );
+}
+
 /// The walker's layout tables against this host's own `ntdll` PDBs (x64
 /// `System32`, x86 `SysWOW64`), field by field: a monthly update that moves
 /// a field the walker reads is caught here, by name, before a dump of that
@@ -843,14 +939,14 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
     hasher.update(tool.path().to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let directory = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("heap-witness")
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(HEAP_WITNESS_CACHE)
         .join(format!("{label}-objects-{key}"));
-    let exe = directory.join("heap_witness.exe");
-    if exe.is_file() {
-        return Ok(exe);
+    if cache.join("heap_witness.exe").is_file() {
+        return Ok(cache.join("heap_witness.exe"));
     }
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let directory = shared_tmp::staging(&cache)?;
+    let exe = directory.join("heap_witness.exe");
     let mut command = Command::new(tool.path());
     for (k, v) in tool.env() {
         command.env(k, v);
@@ -878,7 +974,7 @@ fn build_objects(target: &str, label: &str) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(exe)
+    shared_tmp::publish(&directory, &cache, "heap_witness.exe")
 }
 
 /// The object witness builds for x64 and x86, parks, and on release writes
@@ -902,9 +998,7 @@ fn the_object_witness_builds_parks_and_writes_its_truth() {
                 return;
             }
         };
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join("heap-oracle")
-            .join(format!("{label}-objects"));
+        let dir = shared_tmp::process_directory("heap-oracle-").join(format!("{label}-objects"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let truth = dir.join("truth.json");
