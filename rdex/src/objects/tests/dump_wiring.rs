@@ -267,6 +267,17 @@ struct DumpFile(PathBuf);
 
 impl DumpFile {
     fn write(tag: &str, spec: &Spec) -> Self {
+        Self::write_with(tag, &build(spec), |path, bytes| std::fs::write(path, bytes))
+            .expect("the fixture dump is written")
+    }
+
+    /// [`write`](Self::write) with the bytes and the writer as arguments, so
+    /// a test can make the write fail.
+    fn write_with(
+        tag: &str,
+        bytes: &[u8],
+        write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!(
             "rdex-census-dump-{tag}-{}-{}.dmp",
             std::process::id(),
@@ -274,8 +285,8 @@ impl DumpFile {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        std::fs::write(&path, build(spec)).expect("the fixture dump is written");
-        Self(path)
+        write(&path, bytes)?;
+        Ok(Self(path))
     }
 
     fn load(&self) -> MinidumpLoader<'static> {
@@ -1495,4 +1506,27 @@ fn an_image_whose_tail_is_reserved_has_its_extent_proven() {
         .map(ToString::to_string)
         .collect();
     assert!(named.is_empty(), "{named:?}");
+}
+
+/// **A fixture dump whose write fails leaves no file behind** (task
+/// FLAKE-ROOT). `D:\w8t` held `rdex-census-dump-info-max-*.dmp` files of
+/// 0 bytes from 2026-10-10 17:56: `std::fs::write` had created the file,
+/// the write failed (the drive was full), and the panic came before the
+/// `DumpFile` guard existed, so nothing removed it. Here the writer creates
+/// the file and then fails.
+#[test]
+fn a_fixture_dump_whose_write_fails_leaves_no_file_behind() {
+    let mut written = None;
+    let outcome = DumpFile::write_with("write-fails", b"MDMP", |path, _| {
+        std::fs::write(path, b"")?;
+        written = Some(path.to_path_buf());
+        Err(std::io::Error::other("the drive is full"))
+    });
+    assert!(outcome.is_err(), "the failed write is an error");
+    let path = written.expect("the writer ran");
+    assert!(
+        !path.exists(),
+        "{} was left behind by a write that failed",
+        path.display()
+    );
 }
