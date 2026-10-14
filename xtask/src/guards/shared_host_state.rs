@@ -216,11 +216,15 @@ fn the_address_argument_of_each_call_is_found() {
 
 /// What publishes a cache whole, or serialises its builders across
 /// processes: one of these in the function that answers from the cache.
-const WHOLE: &[&str] = &[
-    "shared_tmp::publish(",
-    "ProcessLock::acquire",
-    "std::fs::rename(",
-];
+///
+/// A bare `std::fs::rename(` was on this list until task FLAKE-ROOT-2, and
+/// it let through the defect it was meant to stop: `rust_fixture` renamed a
+/// staging directory named by the process alone, which the two tests that
+/// build it on libtest's threads shared (37 of 40 cold runs red). A rename
+/// is only as good as its staging name and its answer to a refused rename
+/// (Windows refuses one while any handle is open inside the directory), and
+/// `shared_tmp` is where both are decided once.
+const WHOLE: &[&str] = &["shared_tmp::publish(", "ProcessLock::acquire"];
 
 /// Every cache hit in `source`: a line `if <…>.is_file()… {` whose block
 /// begins with `return Ok(`, as `(line, the enclosing function's text from
@@ -263,8 +267,8 @@ fn cache_hits(source: &str) -> Vec<(usize, String)> {
 /// two processes — both found the output absent and both linked into it:
 /// `heap_host_oracle`'s `LNK1104` in the 2026-10-09 gate (1 cold run in 12).
 /// A function that returns the cached output must publish it whole
-/// (`shared_tmp::staging` + `publish`, or a staging directory renamed into
-/// place) or hold `cxx_fixture::ProcessLock` while it builds.
+/// (`shared_tmp::staging` + `publish`) or hold `cxx_fixture::ProcessLock`
+/// while it builds. A rename of its own is not enough (see [`WHOLE`]).
 #[test]
 fn no_rdex_test_answers_a_build_from_a_cache_filled_in_place() {
     let mut offences = Vec::new();
@@ -277,7 +281,7 @@ fn no_rdex_test_answers_a_build_from_a_cache_filled_in_place() {
     }
     assert!(
         offences.is_empty(),
-        "{} cache hit(s) in rdex/tests answer from a directory their builders fill in place, so two builders on a cold cache link into one path (heap_host_oracle's LNK1104) and a late one can run a half-linked file. Build in shared_tmp::staging(&cache) and return shared_tmp::publish(&staged, &cache, output), or hold cxx_fixture::ProcessLock while building:\n{}",
+        "{} cache hit(s) in rdex/tests answer from a directory their builders fill in place or publish with a rename of their own, so two builders on a cold cache link into one path (heap_host_oracle's LNK1104) and a late one can run a half-linked file; a hand-rolled rename shared its staging name between two tests of one process (rust_fixture, 37 of 40 cold runs red). Build in shared_tmp::staging(&cache) and return shared_tmp::publish(&staged, &cache, output), or hold cxx_fixture::ProcessLock while building:\n{}",
         offences.len(),
         offences.join("\n")
     );
@@ -291,11 +295,120 @@ fn a_cache_hit_and_how_it_is_filled_are_found() {
     let in_place = "fn build() -> Result<PathBuf, String> {\n    if exe.is_file() {\n        return Ok(exe);\n    }\n    cl(&exe);\n    Ok(exe)\n}\n";
     let staged = "fn build() -> Result<PathBuf, String> {\n    if cache.join(\"a.exe\").is_file() {\n        return Ok(cache.join(\"a.exe\"));\n    }\n    let d = shared_tmp::staging(&cache)?;\n    shared_tmp::publish(&d, &cache, \"a.exe\")\n}\n";
     let lookup = "fn find() -> Option<PathBuf> {\n    if path.is_file() {\n        return Some(path);\n    }\n    None\n}\n";
+    // rust_fixture's shape before task FLAKE-ROOT-2: a rename of its own.
+    let renamed = "pub fn build_in(root: &Path) -> Result<Built, String> {\n    if dll.is_file() && pdb.is_file() {\n        return Ok(Built { dll, pdb, command });\n    }\n    let scratch = root.join(format!(\"{key}.{}\", std::process::id()));\n    if std::fs::rename(&scratch, &dir).is_err() {\n        return Err(String::new());\n    }\n    Ok(Built { dll, pdb, command })\n}\n";
     let hits = cache_hits(in_place);
+    assert_eq!(hits.len(), 1);
+    assert!(!WHOLE.iter().any(|n| hits[0].1.contains(n)), "{hits:?}");
+    let hits = cache_hits(renamed);
     assert_eq!(hits.len(), 1);
     assert!(!WHOLE.iter().any(|n| hits[0].1.contains(n)), "{hits:?}");
     let hits = cache_hits(staged);
     assert_eq!(hits.len(), 1);
     assert!(WHOLE.iter().any(|n| hits[0].1.contains(n)), "{hits:?}");
     assert!(cache_hits(lookup).is_empty());
+}
+
+// ===========================================================================
+// PE copies on the heap of a process that sweeps its own dump
+// ===========================================================================
+
+/// The `dump_fixture` helpers that write a dump of the calling process.
+const SELF_DUMPS: &[&str] = &[
+    "write_dump(",
+    "write_dump_with_exception(",
+    "write_dump_with_user_streams(",
+    "write_dump_stalled(",
+    "write_helper_self_dump(",
+];
+
+/// The doors that run the header sweep over a dump.
+const SWEEPS: &[&str] = &[".hidden_modules", ".module_set("];
+
+/// Test binaries that dump themselves and sweep the dump but assert nothing
+/// on what the sweep finds: `(file, why)`.
+const SWEEPS_WITHOUT_FINDINGS: &[(&str, &str)] = &[(
+    "rdex/tests/cancel_latency.rs",
+    "measures how soon each door stops when cancelled; which images the sweep reports is not asserted",
+)];
+
+/// **A test binary that dumps its own process and sweeps that dump keeps
+/// its heap blocks off page starts** (task FLAKE-ROOT-2). The header sweep
+/// reads a candidate at every page start of private memory; a PE copy the
+/// process holds on its heap — a file it read, a flat image, a `PeImage`'s
+/// own copy — lands on one when the allocator happens to put it there, and
+/// the sweep reports it. `module_set_host_oracle` was red that way in 3 of
+/// 100 runs; `hidden_modules_test` in 1 of 150 (FLAKE-ROOT). `mod
+/// heap_off_page;` installs an allocator that never begins a block below a
+/// page's alignment on one. Only the top-level files are read: each is a
+/// test binary, and a shared module that dumped and swept would make every
+/// binary including it subject to the rule, which none is today.
+#[test]
+fn no_rdex_test_sweeps_its_own_dump_with_heap_blocks_on_page_starts() {
+    let mut offences = Vec::new();
+    let mut seen = vec![false; SWEEPS_WITHOUT_FINDINGS.len()];
+    for (rel, text) in rdex_test_sources() {
+        let top_level = rel.matches('/').count() == 2;
+        if !top_level || !dumps_itself_and_sweeps(&text) {
+            continue;
+        }
+        if let Some(index) = SWEEPS_WITHOUT_FINDINGS
+            .iter()
+            .position(|(file, _)| *file == rel)
+        {
+            seen[index] = true;
+            continue;
+        }
+        if !text.lines().any(|line| line.trim() == "mod heap_off_page;") {
+            offences.push(rel);
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "{} test binary(ies) in rdex/tests dump their own process and run the header sweep over the dump, with the system allocator free to put a PE copy they hold at a page start, where the sweep reads (module_set_host_oracle: 3 of 100 runs red). Add `mod heap_off_page;`, or, if the binary asserts nothing on what the sweep finds, list it in SWEEPS_WITHOUT_FINDINGS in xtask/src/guards/shared_host_state.rs with why:\n{}",
+        offences.len(),
+        offences.join("\n")
+    );
+    let stale: Vec<&str> = SWEEPS_WITHOUT_FINDINGS
+        .iter()
+        .zip(&seen)
+        .filter(|(_, seen)| !**seen)
+        .map(|((file, _), _)| *file)
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "SWEEPS_WITHOUT_FINDINGS names file(s) that no longer dump themselves and sweep; remove them: {stale:?}"
+    );
+}
+
+/// Whether `source` calls a self-dump helper and a sweeping door, outside
+/// comments.
+fn dumps_itself_and_sweeps(source: &str) -> bool {
+    let code: Vec<&str> = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect();
+    let calls = |needles: &[&str]| {
+        code.iter()
+            .any(|line| needles.iter().any(|needle| line.contains(needle)))
+    };
+    calls(SELF_DUMPS) && calls(SWEEPS)
+}
+
+/// The shapes are found: a self-dump and a sweep is one, a sweep of another
+/// process's dump is not, and neither is a mention in a comment.
+#[test]
+fn a_binary_that_dumps_itself_and_sweeps_is_found() {
+    assert!(dumps_itself_and_sweeps(
+        "dump_fixture::write_dump(&p, T, Vec::new());\nlet h = loader.hidden_modules_with_diagnostics();\n"
+    ));
+    assert!(dumps_itself_and_sweeps(
+        "write_helper_self_dump(&p, T);\nlet s = l.module_set().unwrap();\n"
+    ));
+    assert!(!dumps_itself_and_sweeps(
+        "write_dump_of(h, pid, &p, T);\nlet s = l.module_set().unwrap();\n"
+    ));
+    assert!(!dumps_itself_and_sweeps(
+        "// write_dump(&p, T, v) then .hidden_modules()\nlet x = 1;\n"
+    ));
 }
