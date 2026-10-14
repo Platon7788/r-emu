@@ -54,6 +54,9 @@
 //! failure.
 
 mod dump_fixture;
+/// No heap block of this process begins a page, so no PE copy the fixture
+/// holds is where the header sweep of its own dump reads (task FLAKE-ROOT-2).
+mod heap_off_page;
 mod host_files;
 
 /// This file's strict-mode variable, in `ORACLE_STRICT_ENV`.
@@ -2264,6 +2267,41 @@ mod oracle {
             .expect("the dump loads")
             .hidden_modules_with_diagnostics()
             .expect("the lenient door answers")
+    }
+
+    /// **A PE file this process holds on its heap while it dumps itself is
+    /// not in its own dump's header sweep** (task FLAKE-ROOT-2). The three
+    /// tests that read the fixture's one undecided heap buffer were red in 3
+    /// of 100 runs on main: a `Vec` of the fixture's — `file32`, `mapped32`,
+    /// or a copy inside a `PeImage` — had landed on a page start, where the
+    /// sweep reads. Here a heap copy of the 32-bit `version.dll` is asked
+    /// for until one lands on a page start, if the allocator ever puts one
+    /// there, and held while this process dumps itself.
+    #[test]
+    fn a_pe_file_this_process_holds_on_its_heap_is_not_in_its_own_sweep() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        // The fixture's dumps first, so the copy below is in none of them.
+        let _ = fixture();
+        let file32 = crate::host_files::read_or_panic(COPIED_DLL_32);
+        let copy = crate::heap_off_page::copy_at_a_page_start_if_any(&file32);
+        let start = copy.as_ptr() as u64;
+        let end = start + copy.len() as u64;
+        let path = dump_fixture::dump_directory("rdex-module-set-")
+            .join(format!("heap-copy-{start:x}.dmp"));
+        write_dump(&path, DUMP_TYPE, Vec::new());
+        std::hint::black_box(&copy);
+        let (found, _) = hidden_of(&path);
+        let _ = std::fs::remove_file(&path);
+        let inside: Vec<_> = found
+            .iter()
+            .filter(|module| (start..end).contains(&module.base))
+            .collect();
+        assert!(
+            inside.is_empty(),
+            "the heap copy of {COPIED_DLL_32} at {start:#x} is reported by this process's own sweep: {inside:x?}"
+        );
     }
 
     /// The security review of `81442119`, finding 1, on a real dump: **one**
