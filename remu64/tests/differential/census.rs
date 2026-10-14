@@ -2782,6 +2782,7 @@ fn the_oracle_covers_what_it_claims_to() {
     // Unlike the census file it is **not** deleted afterwards: it is the
     // artefact a reader is being pointed at, and deleting it would leave the
     // path in the report naming nothing.
+    sweep_old_reports(&std::env::temp_dir(), "remu64-oracle-gaps-");
     let gaps = std::env::temp_dir().join(format!("remu64-oracle-gaps-{}.txt", process::id()));
     let _ = std::fs::remove_file(&gaps);
     let mut dump = String::from(GAP_LIST_HEADER);
@@ -4151,6 +4152,7 @@ fn the_population_nothing_checks() {
     // The list itself, per-pid and rewritten every run, for the same reason
     // the gap list is a file: it is two thousand lines and it is the artefact
     // the next wave works from.
+    sweep_old_reports(&std::env::temp_dir(), "remu64-nothing-checks-");
     let list = std::env::temp_dir().join(format!("remu64-nothing-checks-{}.txt", process::id()));
     let _ = std::fs::remove_file(&list);
     if std::fs::write(&list, &dump).is_ok() {
@@ -4937,4 +4939,65 @@ thread 'x' panicked at CODE64 Nothing
             );
         }
     }
+}
+
+/// How long a report this file leaves in `TEMP` is kept for a reader before
+/// a later run removes it (task FLAKE-ROOT): a day.
+const REPORT_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Remove the reports named `<prefix><pid>.txt` in `dir` older than
+/// [`REPORT_KEPT`] (task FLAKE-ROOT). The gap list and the nothing-checks
+/// list are left in `TEMP` on purpose, one per process, and nothing ever
+/// removed them: `D:\w8t` held 78 and 77 of them from 2026-09-25 on.
+fn sweep_old_reports(dir: &Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".txt"))
+        else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age > REPORT_KEPT)
+            });
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// A day-old report of this file's goes; a fresh one and a file whose name
+/// only starts the same stay (task FLAKE-ROOT).
+#[test]
+fn a_day_old_report_is_removed_and_a_fresh_one_kept() {
+    let dir = std::env::temp_dir().join(format!("remu64-report-sweep-{}", process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let file = |name: &str, hours: u64| {
+        let path = dir.join(name);
+        let f = std::fs::File::create(&path).expect("a scratch file");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600))
+            .expect("set its mtime");
+        path
+    };
+    let old = file("remu64-oracle-gaps-123.txt", 30);
+    let fresh = file("remu64-oracle-gaps-456.txt", 1);
+    let other = file("remu64-oracle-gaps-notes.txt", 30);
+    sweep_old_reports(&dir, "remu64-oracle-gaps-");
+    let left = (old.exists(), fresh.exists(), other.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(left, (false, true, true), "(old, fresh, other) still there");
 }
