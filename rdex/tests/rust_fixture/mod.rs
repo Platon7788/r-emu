@@ -86,10 +86,15 @@ pub fn build_in(root: &Path) -> Result<Built, String> {
     if dll.is_file() && pdb.is_file() {
         return Ok(Built { dll, pdb, command });
     }
-    // Build in a private directory and move it into place, so two test
-    // processes racing on a cold cache never read a half-written DLL.
-    let scratch = root.join(format!("{key}.{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    // Build in a directory of this builder alone and publish it whole
+    // (`shared_tmp`), so two builders on a cold cache — two processes, or
+    // two tests of this binary on libtest's threads — never write into one
+    // directory or read a half-written DLL. Until task FLAKE-ROOT-2 the
+    // scratch directory was named by the process only, and the two tests
+    // that build this fixture shared it: one compiler wrote into it while
+    // the other builder's rename of it was refused.
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let scratch = super::shared_tmp::staging(&dir)?;
     let output = Command::new(&rustc)
         .args(FLAGS)
         .arg(&source)
@@ -103,20 +108,23 @@ pub fn build_in(root: &Path) -> Result<Built, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    if std::fs::rename(&scratch, &dir).is_err() && !(dll.is_file() && pdb.is_file()) {
-        return Err(format!(
-            "could not move {} to {}",
-            scratch.display(),
-            dir.display()
-        ));
+    // Published only whole: a directory without the PDB would be found by
+    // every later builder and never replaced.
+    for name in ["rdex_rust_fixture.dll", "rdex_rust_fixture.pdb"] {
+        if !scratch.join(name).is_file() {
+            let _ = std::fs::remove_dir_all(&scratch);
+            return Err(format!("{command} wrote no {name}"));
+        }
     }
-    let _ = std::fs::remove_dir_all(&scratch);
-    if dll.is_file() && pdb.is_file() {
+    let dll = super::shared_tmp::publish(&scratch, &dir, "rdex_rust_fixture.dll")?;
+    let pdb = dll.with_file_name("rdex_rust_fixture.pdb");
+    if pdb.is_file() {
         Ok(Built { dll, pdb, command })
     } else {
         Err(format!(
-            "{command} wrote no DLL and PDB in {}",
-            dir.display()
+            "{} holds no {}, so it is not a build this cache published",
+            dll.parent().unwrap_or(&dir).display(),
+            pdb.display()
         ))
     }
 }

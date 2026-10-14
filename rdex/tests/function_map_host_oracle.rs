@@ -75,6 +75,10 @@
 
 mod host_files;
 
+/// The Rust fixture's build, published whole (task FLAKE-ROOT-2).
+#[allow(dead_code)]
+mod shared_tmp;
+
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 mod cxx_fixture;
 mod symbol_store;
