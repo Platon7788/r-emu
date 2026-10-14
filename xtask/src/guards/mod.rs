@@ -9,6 +9,7 @@ mod eager_errors;
 mod host_reads;
 mod layers;
 mod reservations;
+mod shared_host_state;
 mod strict_env_derivation;
 pub(crate) mod strict_env_prose;
 pub(crate) mod string_literal_indentation;
