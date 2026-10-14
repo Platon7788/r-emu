@@ -278,17 +278,65 @@ impl DumpFile {
         bytes: &[u8],
         write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
+        sweep_stale_fixture_dumps();
         let path = std::env::temp_dir().join(format!(
-            "rdex-census-dump-{tag}-{}-{}.dmp",
+            "{FIXTURE_PREFIX}{tag}-{}-{}.dmp",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        write(&path, bytes)?;
-        Ok(Self(path))
+        // The guard exists before the file does (task FLAKE-ROOT), so a write
+        // that fails half-way removes what it created.
+        let guard = Self(path);
+        write(&guard.0, bytes)?;
+        Ok(guard)
     }
+}
 
+/// The fixture dumps' name prefix in `TEMP`.
+const FIXTURE_PREFIX: &str = "rdex-census-dump-";
+
+/// How old a fixture dump of this prefix must be before any process removes
+/// it: older than any run of this suite, so it is one whose process ended
+/// without unwinding (killed), which no `Drop` could remove.
+const STALE_FIXTURE_DUMP: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove, once per process, the fixture dumps of killed runs (task
+/// FLAKE-ROOT: four complete 50 MB ones from 2026-10-10 were still in
+/// `D:\w8t` four days later). A file another run still has open refuses to
+/// go, which is fine.
+fn sweep_stale_fixture_dumps() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| sweep_stale_fixture_dumps_in(&std::env::temp_dir()));
+}
+
+/// [`sweep_stale_fixture_dumps`] over `dir`, every time it is called.
+fn sweep_stale_fixture_dumps_in(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(FIXTURE_PREFIX) && name.ends_with(".dmp")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age > STALE_FIXTURE_DUMP)
+            });
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+impl DumpFile {
     fn load(&self) -> MinidumpLoader<'static> {
         MinidumpLoader::load(&self.0).expect("the fixture dump loads")
     }
@@ -1528,5 +1576,41 @@ fn a_fixture_dump_whose_write_fails_leaves_no_file_behind() {
         !path.exists(),
         "{} was left behind by a write that failed",
         path.display()
+    );
+}
+
+/// **The fixture dump of a killed run is removed by a later one** (task
+/// FLAKE-ROOT): no `Drop` runs in a process that is killed, and four
+/// complete fixture dumps of 2026-10-10 were still in `D:\w8t` on 10-14.
+/// An hour-old file of the prefix goes; a fresh one (another run's, in use)
+/// and a file of another name stay.
+#[test]
+fn the_fixture_dump_of_a_killed_run_is_removed_by_a_later_one() {
+    let dir = std::env::temp_dir().join(format!("rdex-census-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let file = |name: &str, age: std::time::Duration| {
+        let path = dir.join(name);
+        let f = std::fs::File::create(&path).expect("a scratch file");
+        f.set_modified(std::time::SystemTime::now() - age)
+            .expect("set its mtime");
+        path
+    };
+    let killed = file(
+        &format!("{FIXTURE_PREFIX}info-max-1-2.dmp"),
+        std::time::Duration::from_secs(2 * 3600),
+    );
+    let fresh = file(
+        &format!("{FIXTURE_PREFIX}info-max-3-4.dmp"),
+        std::time::Duration::from_secs(60),
+    );
+    let other = file("someone-else.dmp", std::time::Duration::from_secs(2 * 3600));
+    sweep_stale_fixture_dumps_in(&dir);
+    let left = (killed.exists(), fresh.exists(), other.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        left,
+        (false, true, true),
+        "(killed, fresh, other) still there"
     );
 }
