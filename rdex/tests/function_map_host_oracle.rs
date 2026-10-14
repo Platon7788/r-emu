@@ -2671,6 +2671,56 @@ fn vectre_tail_floor(image: &rdex::PeImage) -> Result<usize, String> {
         .ok_or_else(|| format!("not enforced: build {guid}/{age} is not a measured one"))
 }
 
+/// `exe` and its PDB as one build, or why not (task FLAKE-ROOT).
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn paired_build(
+    exe: &std::path::Path,
+    pdb: &std::path::Path,
+) -> Result<(rdex::PeImage, std::path::PathBuf), String> {
+    let bytes = std::fs::read(exe).map_err(|e| format!("reading {}: {e}", exe.display()))?;
+    let image = rdex::PeImage::load(&bytes)
+        .map_err(|e| format!("{} is not a whole image: {e}", exe.display()))?;
+    Ok((image, pdb.to_path_buf()))
+}
+
+/// **An executable whose PDB is another build's is not measured** (task
+/// FLAKE-ROOT). `vectre.exe` is another repository's build output, read
+/// live: on 2026-10-09 a VectRE rebuild between the two reads made the
+/// leg red ("5 functions match, below floor 8"), and VectRE rebuilt it again
+/// at 00:42 on 2026-10-14 while this task ran. An exe and a PDB of two
+/// builds give a measurement of nothing. Here the Rust fixture's DLL is
+/// paired with the clang fixture's PDB.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn an_executable_whose_pdb_is_another_builds_is_not_measured() {
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let dll = match rust_fixture::build() {
+        Ok(built) => built.dll,
+        Err(why) => return skip(&format!("the Rust fixture could not be built: {why}")),
+    };
+    let other_pdb = match cxx_fixture::build("itanium_rtti.cpp", cxx_fixture::Target::CLANG_GNU_X64)
+    {
+        Ok(built) => match built.pdb.clone().filter(|p| p.is_file()) {
+            Some(pdb) => pdb,
+            None => return skip("clang wrote no PDB"),
+        },
+        Err(why) => return why.require(REQUIRE_FUNCTION_MAP_ORACLE),
+    };
+    match paired_build(&dll, &other_pdb) {
+        Ok(_) => panic!(
+            "{} was paired with {}, a PDB of another build, and would have been measured against it",
+            dll.display(),
+            other_pdb.display()
+        ),
+        Err(why) => assert!(
+            why.contains("another build"),
+            "the refusal names the mismatch: {why}"
+        ),
+    }
+}
+
 /// The map measured on images no MSVC compiler built, each against its
 /// **full** PDB (every function of a module with debug records a procedure
 /// record): `itanium_rtti.cpp` by clang for the gnu target at `-O0` and
