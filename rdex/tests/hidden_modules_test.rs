@@ -42,6 +42,10 @@
 //! `call_stack_host_oracle.rs` reads — one for the task's two files).
 
 mod dump_fixture;
+/// No heap block of this process begins a page, so no PE copy the fixture
+/// holds — its own or one inside a `PeImage`, live or freed — is where the
+/// header sweep of its own dump reads (task FLAKE-ROOT-2).
+mod heap_off_page;
 mod host_files;
 
 /// The strict-mode variable, shared with `call_stack_host_oracle.rs`.
