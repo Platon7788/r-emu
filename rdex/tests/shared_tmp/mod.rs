@@ -41,14 +41,34 @@ pub fn staging(cache: &Path) -> Result<PathBuf, String> {
 /// Publish `staged` as `cache`, whose complete build holds `output` (a file
 /// name inside it); return the path of `output` in `cache`.
 ///
-/// The rename succeeds for one builder. A builder whose rename fails because
-/// another published first uses that build and removes its own. Nothing here
-/// removes a `cache` directory: one that exists without `output` cannot come
-/// from a publish, and removing it could remove another builder's publish
-/// made a moment later, so it is an error naming it. (The callers' cache
-/// roots are new names, so no build made in place before this module is
-/// found under them.)
+/// What Windows does to the rename, measured on this host (task
+/// FLAKE-ROOT-2): it moves the directory whole when nothing is at `cache` or
+/// an empty directory is; it refuses with os error 145 when a non-empty
+/// directory is there, so a published build is never replaced; and it
+/// refuses with os error 5 while any handle is open on a file inside
+/// `staged` (`mspdbsrv`, an antivirus scan), whatever its sharing mode.
+///
+/// So every builder ends with a whole build:
+/// - the rename succeeds: the cache is this build;
+/// - it fails and the cache holds `output`: another builder published
+///   first, and this one uses that build and removes its own;
+/// - it fails and the cache holds no `output`: either nothing is published
+///   yet and the rename was refused (the next builder tries again), or a
+///   directory is there that no publish made (only a whole directory is
+///   ever renamed in). This builder uses its own build where it is, and
+///   says so. Nothing here removes a `cache` directory: removing one could
+///   remove another builder's publish made a moment later.
+///
+/// `staged` without `output` is an error and is not published.
 pub fn publish(staged: &Path, cache: &Path, output: &str) -> Result<PathBuf, String> {
+    let own = staged.join(output);
+    if !own.is_file() {
+        let _ = std::fs::remove_dir_all(staged);
+        return Err(format!(
+            "{} holds no {output}, so it is not a build to publish",
+            staged.display()
+        ));
+    }
     let built = cache.join(output);
     match std::fs::rename(staged, cache) {
         Ok(()) => Ok(built),
@@ -56,23 +76,22 @@ pub fn publish(staged: &Path, cache: &Path, output: &str) -> Result<PathBuf, Str
             let _ = std::fs::remove_dir_all(staged);
             Ok(built)
         }
-        // Nothing published and the rename refused (a handle still open on
-        // a file inside, say): this builder's own complete build is used
-        // where it is, and the next builder tries the publish again.
-        Err(error) if !cache.exists() => {
+        Err(error) => {
+            let why = if cache.exists() {
+                format!(
+                    "{} is there without {output}, which no publish leaves; remove it",
+                    cache.display()
+                )
+            } else {
+                "nothing is published yet".to_string()
+            };
             eprintln!(
-                "shared_tmp: could not publish {} as {} ({error}); using the build where it is",
+                "shared_tmp: could not publish {} as {} ({error}; {why}); using the build where it is",
                 staged.display(),
                 cache.display()
             );
-            Ok(staged.join(output))
+            Ok(own)
         }
-        Err(error) => Err(format!(
-            "publishing {} as {}: {error}; {} has no {output}, so it is not a build this cache published",
-            staged.display(),
-            cache.display(),
-            cache.display()
-        )),
     }
 }
 
