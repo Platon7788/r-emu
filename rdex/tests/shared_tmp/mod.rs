@@ -116,8 +116,8 @@ pub fn process_directory(prefix: &str) -> PathBuf {
 /// FLAKE-ROOT-2, measured): a handle open on a file inside the staged
 /// directory refuses the rename (error 5, even with `FILE_SHARE_DELETE`); an
 /// empty directory at the destination is replaced; a non-empty one refuses
-/// it (error 145). Each case is answered with a whole build or a named
-/// error, never a missing file.
+/// it (error 145). Each case is answered with a whole build, never a
+/// missing file or an error that every later builder would meet too.
 #[cfg(windows)]
 #[test]
 fn publish_answers_a_held_handle_and_a_stale_destination_with_a_whole_build() {
@@ -162,13 +162,26 @@ fn publish_answers_a_held_handle_and_a_stale_destination_with_a_whole_build() {
     );
     assert!(!staged.exists());
 
-    // A non-empty directory without the output is named, not used.
+    // A non-empty directory without the output is not used and not
+    // removed; every builder uses its own build where it is, so the key is
+    // never stuck on an error (task FLAKE-ROOT-2).
     let cache = root.join("stale-partial");
     std::fs::create_dir_all(&cache).unwrap();
     std::fs::write(cache.join("other"), b"").unwrap();
-    let staged = staged_with(&cache);
+    for _ in 0..2 {
+        let staged = staged_with(&cache);
+        assert_eq!(
+            publish(&staged, &cache, "out.bin").unwrap(),
+            staged.join("out.bin")
+        );
+        assert!(cache.join("other").is_file());
+    }
+
+    // A staged directory without the output is never answered with.
+    let cache = root.join("unbuilt");
+    let staged = staging(&cache).unwrap();
     let refused = publish(&staged, &cache, "out.bin").unwrap_err();
-    assert!(refused.contains("has no out.bin"), "{refused}");
+    assert!(refused.contains("out.bin"), "{refused}");
 
     let _ = std::fs::remove_dir_all(&root);
 }
