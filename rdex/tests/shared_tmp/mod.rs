@@ -111,3 +111,64 @@ pub fn process_directory(prefix: &str) -> PathBuf {
         .unwrap_or_else(|e| panic!("creating the run directory {}: {e}", dir.display()));
     dir
 }
+
+/// `publish` against what Windows does to a directory rename (task
+/// FLAKE-ROOT-2, measured): a handle open on a file inside the staged
+/// directory refuses the rename (error 5, even with `FILE_SHARE_DELETE`); an
+/// empty directory at the destination is replaced; a non-empty one refuses
+/// it (error 145). Each case is answered with a whole build or a named
+/// error, never a missing file.
+#[cfg(windows)]
+#[test]
+fn publish_answers_a_held_handle_and_a_stale_destination_with_a_whole_build() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("shared-tmp-publish-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let staged_with = |cache: &Path| {
+        let staged = staging(cache).unwrap();
+        std::fs::write(staged.join("out.bin"), b"built").unwrap();
+        staged
+    };
+
+    // A handle open inside, nothing published: this builder's own build.
+    let cache = root.join("held");
+    let staged = staged_with(&cache);
+    let handle = std::fs::File::open(staged.join("out.bin")).unwrap();
+    let built = publish(&staged, &cache, "out.bin").unwrap();
+    assert_eq!(built, staged.join("out.bin"));
+    assert!(!cache.exists());
+    drop(handle);
+
+    // A handle open inside, another builder published first: its build.
+    let cache = root.join("held-lost");
+    let winner = staged_with(&cache);
+    publish(&winner, &cache, "out.bin").unwrap();
+    let staged = staged_with(&cache);
+    let handle = std::fs::File::open(staged.join("out.bin")).unwrap();
+    assert_eq!(
+        publish(&staged, &cache, "out.bin").unwrap(),
+        cache.join("out.bin")
+    );
+    drop(handle);
+
+    // An empty directory at the destination is replaced.
+    let cache = root.join("stale-empty");
+    std::fs::create_dir_all(&cache).unwrap();
+    let staged = staged_with(&cache);
+    assert_eq!(
+        publish(&staged, &cache, "out.bin").unwrap(),
+        cache.join("out.bin")
+    );
+    assert!(!staged.exists());
+
+    // A non-empty directory without the output is named, not used.
+    let cache = root.join("stale-partial");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("other"), b"").unwrap();
+    let staged = staged_with(&cache);
+    let refused = publish(&staged, &cache, "out.bin").unwrap_err();
+    assert!(refused.contains("has no out.bin"), "{refused}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
