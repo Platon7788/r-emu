@@ -486,6 +486,9 @@ mod host {
         unexplained: Vec<String>,
         /// Runs per row of [`EXPECTED_MODIFIED`] this measurement saw.
         expected_hits: Vec<usize>,
+        /// Bytes per row of [`EXPECTED_MODIFIED`] and module, each held to
+        /// the row's `cap_bytes` (review 2a1 fix 1 m3).
+        expected_bytes: BTreeMap<(usize, String), u64>,
         /// Where the classifier and this oracle's own comparison disagree.
         disagreements: Vec<String>,
         /// Modules, sections or pages not compared, each with its reason.
@@ -973,7 +976,13 @@ mod host {
                         }
                 });
                 match row {
-                    Some(row) => measured.expected_hits[row] += 1,
+                    Some(row) => {
+                        measured.expected_hits[row] += 1;
+                        *measured
+                            .expected_bytes
+                            .entry((row, who.clone()))
+                            .or_default() += u64::from(len);
+                    }
                     None => measured.unexplained.push(evidence),
                 }
             }
@@ -1239,6 +1248,24 @@ mod host {
             "{label}: the classifier and this oracle's own comparison disagree in {} places:\n{}",
             measured.disagreements.len(),
             measured.disagreements.join("\n")
+        );
+        let over: Vec<String> = measured
+            .expected_bytes
+            .iter()
+            .filter(|((row, _), bytes)| **bytes > EXPECTED_MODIFIED[*row].cap_bytes)
+            .map(|((row, who), bytes)| {
+                format!(
+                    "{who}: the row {} {} excused {bytes} bytes, cap {}",
+                    EXPECTED_MODIFIED[*row].module,
+                    EXPECTED_MODIFIED[*row].section,
+                    EXPECTED_MODIFIED[*row].cap_bytes
+                )
+            })
+            .collect();
+        assert!(
+            over.is_empty(),
+            "{label}: EXPECTED_MODIFIED rows excused more bytes than their caps:\n{}",
+            over.join("\n")
         );
         assert!(
             measured.unexplained.is_empty(),

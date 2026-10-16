@@ -232,6 +232,8 @@ mod host {
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_GUARD: u32 = 0x100;
     const PAGE: u64 = 0x1000;
+    /// `GetMappedFileNameW`'s answer for a view of no file.
+    const ERROR_FILE_INVALID: u32 = 1006;
     /// `KUSER_SHARED_DATA`, mapped at one address in every process.
     const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
     /// The 2a0 set of system DLLs the witness loads.
@@ -666,8 +668,19 @@ mod host {
                         1024,
                     )
                 };
+                // Only "this view is of no file" (ERROR_FILE_INVALID, 1006)
+                // makes it unnamed (review 2a1 fix 1 m12); any other failure
+                // fails the capture, named.
                 if len == 0 {
-                    unnamed_mapped.push((info.base_address, end));
+                    match last_error() {
+                        ERROR_FILE_INVALID => unnamed_mapped.push((info.base_address, end)),
+                        error => {
+                            return Err(format!(
+                                "GetMappedFileNameW of the mapped view at {:#x} failed with OS error {error}, not ERROR_FILE_INVALID",
+                                info.base_address
+                            ));
+                        }
+                    }
                 }
             }
             regions.push(row);
@@ -1002,8 +1015,28 @@ mod host {
         modules: usize,
         threads: usize,
         control_found: bool,
+        /// A6 reader answers equal on both sides and saying something: an
+        /// answer with at least one item (review 2a1 fix 1 m1: what the
+        /// floor holds).
         readers_equal: usize,
+        /// A6 reader answers equal and empty (`Ok([])`) or both refused:
+        /// agreement on nothing, counted apart and capped, never floored.
+        readers_equal_trivial: usize,
+        /// Of those, both refused (cap: [`Floors::readers_both_refused_cap`]).
+        readers_both_refused: usize,
+        /// A6 C3 refusals naming an address IMAGE does not accept (cap 0,
+        /// review 2a1 fix 1 m1: measured 0 on both legs).
         readers_refused_by_origin: usize,
+        /// A6 PEB comparisons made (review 2a1 fix 1 m2), floored.
+        peb_comparisons: usize,
+        /// A3: per module whose file was found, the captured bytes C3's
+        /// origin table calls `NoFile`, which A3 cannot compare (review 2a1
+        /// fix 1 N1): the file stands in for nothing there. Cap 0 per
+        /// module.
+        a3_no_file_under_a_file: BTreeMap<String, u64>,
+        /// A3: differing bytes each EXPECTED_MODIFIED row excused (review
+        /// 2a1 fix 1 m3), capped per row.
+        a3_expected_modified_bytes: Vec<u64>,
         /// The readers' time, all modules, both captures.
         readers_time: std::time::Duration,
         /// A3 runs `Modified` that an `EXPECTED_MODIFIED` row excused.
@@ -1238,8 +1271,14 @@ mod host {
     /// read on either side is counted as "could not compare", cap 0. A C3
     /// module with no file is counted and named, cap 0 (review B I3: the
     /// x86 leg's were the WoW64 `System32` paths, searched under `SysWOW64`
-    /// by the snapshot since fix round 1).
+    /// by the snapshot since fix round 1). A module whose file is found and
+    /// whose table calls captured bytes `NoFile` (its loader-written ranges
+    /// could not be derived, or a chunk the file does not hold) has those
+    /// bytes counted per module, cap 0 (review 2a1 fix 1 N1: they were
+    /// skipped). The bytes each `EXPECTED_MODIFIED` row excuses are summed
+    /// and held to the row's `cap_bytes` (m3).
     fn a3_a4(c: &Captures, leg: Leg, report: &mut Report) {
+        report.a3_expected_modified_bytes = vec![0; EXPECTED_MODIFIED.len()];
         let captured2 = c.c2.captured_ranges().to_vec();
         for module in c.c3.modules() {
             let base = module.base;
@@ -1258,6 +1297,18 @@ mod host {
             let name = module.name.to_ascii_lowercase();
             for span in spans(&c.c3, base, base + module.size) {
                 for (start, end) in intersect(&[(span.start, span.end)], &captured2) {
+                    // A file was found and its table stands it in for none
+                    // of these bytes (its loader-written ranges could not be
+                    // derived, or a chunk the file does not hold): A3 cannot
+                    // compare them, so they are counted, never skipped
+                    // (review 2a1 fix 1 N1).
+                    if span.origin == Origin::NoFile {
+                        *report
+                            .a3_no_file_under_a_file
+                            .entry(name.clone())
+                            .or_default() += end - start;
+                        continue;
+                    }
                     let bearing = matches!(
                         span.origin,
                         Origin::FileInferred | Origin::ZeroFill | Origin::FileInitial(_)
@@ -1327,7 +1378,7 @@ mod host {
                                     continue;
                                 }
                                 let eat = export_address_table(image);
-                                let named = EXPECTED_MODIFIED.iter().find(|row| {
+                                let named = EXPECTED_MODIFIED.iter().position(|row| {
                                     row.is_64_bit != leg.x86
                                         && row.module == name
                                         && row.section == section
@@ -1341,8 +1392,10 @@ mod host {
                                             }
                                         }
                                 });
-                                if let Some(row) = named {
+                                if let Some(index) = named {
+                                    let row = &EXPECTED_MODIFIED[index];
                                     report.a3_expected_modified += 1;
+                                    report.a3_expected_modified_bytes[index] += u64::from(len);
                                     if matches!(row.within, Within::ExportAddressTable) {
                                         report.eat_modified.insert(base);
                                     }
@@ -1594,9 +1647,12 @@ mod host {
                         module.name
                     )),
                     None => {
+                        // The note must be about the entry point, not any
+                        // PE0278 of the module (review 2a1 fix 1 m1).
                         let noted = other.diagnostics().by_code("PE0278").iter().any(|n| {
-                            n.subject.eq_ignore_ascii_case(&module.name)
-                                || n.subject == "loader entry points"
+                            (n.subject.eq_ignore_ascii_case(&module.name)
+                                || n.subject == "loader entry points")
+                                && n.message.contains("SnapshotModule::entry_point is None")
                         });
                         if noted {
                             *report
@@ -1666,18 +1722,39 @@ mod host {
             c.c2.environment_blocks(),
             c.c3.environment_blocks(),
         );
+        // C1 and C2 prove every world the leg has (review 2a1 fix 1 m2): the
+        // 64-bit one on both legs, the 32-bit one on x86.
+        for (what, blocks) in [("C1", b1), ("C2", b2)] {
+            let mut wanted = vec![("64", blocks.peb64())];
+            if leg.x86 {
+                wanted.push(("32", blocks.peb32()));
+            }
+            for (width, peb) in wanted {
+                if peb.is_none() {
+                    report.failures.push(format!(
+                        "A6: {what} does not prove the {width}-bit PEB: {:?}",
+                        if width == "64" {
+                            format!("{:?}", blocks.bits64)
+                        } else {
+                            format!("{:?}", blocks.bits32)
+                        }
+                    ));
+                }
+            }
+        }
         for (what, a, b) in [
             ("C1/C2 32", b1.peb32(), b2.peb32()),
             ("C1/C2 64", b1.peb64(), b2.peb64()),
             ("C2/C3 32", b2.peb32(), b3.peb32()),
             ("C2/C3 64", b2.peb64(), b3.peb64()),
         ] {
-            if let (Some(a), Some(b)) = (a, b)
-                && a != b
-            {
-                report
-                    .failures
-                    .push(format!("A6: the PEBs {what} differ: {a:#x} against {b:#x}"));
+            if let (Some(a), Some(b)) = (a, b) {
+                report.peb_comparisons += 1;
+                if a != b {
+                    report
+                        .failures
+                        .push(format!("A6: the PEBs {what} differ: {a:#x} against {b:#x}"));
+                }
             }
         }
         // Call stacks, the old door, C2 against C3 (review B I4): equal walks
@@ -1750,6 +1827,13 @@ mod host {
             report.readers_time += started.elapsed();
             for (reader, a, b) in answers {
                 match (&a, &b) {
+                    // Agreement on nothing (review 2a1 fix 1 m1): both
+                    // refused, or both answered an empty list.
+                    (Err(_), Err(_)) if a == b => {
+                        report.readers_equal_trivial += 1;
+                        report.readers_both_refused += 1;
+                    }
+                    (Ok(text), _) if a == b && text == "[]" => report.readers_equal_trivial += 1,
                     (a, b) if a == b => report.readers_equal += 1,
                     // The process rewrote the module's export address table,
                     // an EXPECTED_MODIFIED row A3 excused here: C2's exports
@@ -1831,6 +1915,81 @@ mod host {
                 ));
             }
         }
+        // A module whose file is found and stands in for none of some of its
+        // bytes (review 2a1 fix 1 N1): `module_file` answers `Some`, so the
+        // zero-caps above and A3's do not see it. Every capture, cap 0 per
+        // module, with the module's own PE0278 as the reason.
+        for (what, snapshot) in [
+            ("C1", &captures.c1),
+            ("C2", &captures.c2),
+            ("C3", &captures.c3),
+        ] {
+            for module in snapshot.modules() {
+                let found = snapshot
+                    .module_file(module.base, &rdex::cancel::ReadOptions::new())
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !found {
+                    continue;
+                }
+                let bytes: u64 = spans(snapshot, module.base, module.base + module.size)
+                    .iter()
+                    .filter(|span| span.origin == Origin::NoFile)
+                    .map(|span| span.end - span.start)
+                    .sum();
+                if bytes > 0 {
+                    let why: Vec<String> = snapshot
+                        .module_diagnostics(module.base)
+                        .map(|d| d.by_code("PE0278").iter().map(|n| n.message.clone()).collect())
+                        .unwrap_or_default();
+                    report.failures.push(format!(
+                        "{what}: {} at {:#x} has a file and {bytes:#x} bytes of it are NoFile, the file standing in for none of them (cap 0): {why:?}",
+                        module.name, module.base
+                    ));
+                }
+            }
+        }
+        for (module, bytes) in &report.a3_no_file_under_a_file {
+            report.failures.push(format!(
+                "A3: {bytes:#x} captured bytes of {module} are NoFile under a found file and could not be compared (cap 0)"
+            ));
+        }
+        for (row, &bytes) in EXPECTED_MODIFIED
+            .iter()
+            .zip(&report.a3_expected_modified_bytes)
+        {
+            if bytes > row.cap_bytes {
+                report.failures.push(format!(
+                    "A3: the EXPECTED_MODIFIED row {} {} excused {bytes} bytes, cap {} (review 2a1 fix 1 m3)",
+                    row.module, row.section, row.cap_bytes
+                ));
+            }
+        }
+        if report.readers_refused_by_origin > 0 {
+            report.failures.push(format!(
+                "A6: {} reader refusals named an address IMAGE does not accept, cap 0 (measured 0 on both legs at fix round 1)",
+                report.readers_refused_by_origin
+            ));
+        }
+        let floors = Floors::of(leg);
+        if report.readers_both_refused > floors.readers_both_refused_cap {
+            report.failures.push(format!(
+                "A6: {} reader answers refused on both sides, cap {}",
+                report.readers_both_refused, floors.readers_both_refused_cap
+            ));
+        }
+        for (what, cap) in [
+            ("C2", floors.entry_points_unknown_c2_cap),
+            ("C3", report.modules),
+        ] {
+            let unknown = report.entry_points_unknown.get(what).copied().unwrap_or(0);
+            if unknown > cap {
+                report.failures.push(format!(
+                    "A6: {unknown} loader entry points {what} does not know, cap {cap}"
+                ));
+            }
+        }
         // The VOLATILE rows' caps, in bytes (review B I6).
         for (row, &bytes) in VOLATILE.iter().zip(&report.a1_volatile_bytes) {
             if bytes > row.cap_bytes {
@@ -1857,7 +2016,7 @@ mod host {
             ));
         }
         eprintln!(
-            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes; A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}, not measurable (x86 refuses) {}; readers equal {}, refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); witness {}",
+            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes; A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}, not measurable (x86 refuses) {}; PEB comparisons {}; readers equal {} (and on nothing {}, of them both refused {}), refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); A3 bytes excused per EXPECTED_MODIFIED row {:?}, NoFile under a found file {:?}; witness {}",
             leg.label,
             report.a1_bytes,
             report.a1_volatile_hits,
@@ -1875,10 +2034,15 @@ mod host {
             report.stack_low_bounds_held,
             report.walks_with_frames,
             report.walks_not_measurable_x86,
+            report.peb_comparisons,
             report.readers_equal,
+            report.readers_equal_trivial,
+            report.readers_both_refused,
             report.readers_refused_by_origin,
             report.readers_excused,
             report.readers_time,
+            report.a3_expected_modified_bytes,
+            report.a3_no_file_under_a_file,
             captures.witness_dll.display()
         );
         for (row, &hits) in VOLATILE.iter().zip(&report.a1_volatile_hits) {
@@ -1904,8 +2068,12 @@ mod host {
             report.failures.len(),
             report.failures.join("\n")
         );
-        let floors = Floors::of(leg);
         let held = [
+            (
+                "PEB comparisons",
+                report.peb_comparisons as u64,
+                floors.peb_comparisons,
+            ),
             ("A1 bytes compared", report.a1_bytes, floors.a1_bytes),
             (
                 "A3 inferred bytes compared",
@@ -1958,6 +2126,11 @@ mod host {
         stack_low_bounds_held: u64,
         walks_with_frames: u64,
         readers_equal: u64,
+        peb_comparisons: u64,
+        /// A cap, not a floor: reader answers refused by both C2 and C3.
+        readers_both_refused_cap: usize,
+        /// A cap: modules whose loader entry point C2 does not know.
+        entry_points_unknown_c2_cap: usize,
     }
 
     impl Floors {
@@ -1976,6 +2149,16 @@ mod host {
         /// answers equal 215 x64, 234 x86 (five readers per module). Each
         /// floor sits below its figure by what a Windows update or a thread
         /// pool worker leaving can move.
+        ///
+        /// Fix round 2 (2026-10-16, review 2a1 fix 1 m1, m2): reader answers
+        /// equal now count only answers that say something; equal and empty
+        /// (`Ok([])`) or both refused are counted apart. Measured: x64 205
+        /// saying something, 10 on nothing, 0 both refused; x86 177, 57, 0.
+        /// The floor sits about 7% below; both-refused is capped at its 0.
+        /// PEB comparisons: x64 1 (C1/C2 64; C3's Normal dump proves no
+        /// PEB), x86 2 (C1/C2 32 and 64), each the worlds the leg has, so
+        /// the floor is the figure. C2's unknown loader entry points: x64 0,
+        /// x86 1 (the 64-bit module of the WoW64 process), capped there.
         fn of(leg: Leg) -> Floors {
             if leg.x86 {
                 Floors {
@@ -1986,7 +2169,10 @@ mod host {
                     entry_points_equal: 42,
                     stack_low_bounds_held: 4,
                     walks_with_frames: 0,
-                    readers_equal: 210,
+                    readers_equal: 165,
+                    peb_comparisons: 2,
+                    readers_both_refused_cap: 0,
+                    entry_points_unknown_c2_cap: 1,
                 }
             } else {
                 Floors {
@@ -1998,6 +2184,9 @@ mod host {
                     stack_low_bounds_held: 4,
                     walks_with_frames: 2,
                     readers_equal: 190,
+                    peb_comparisons: 1,
+                    readers_both_refused_cap: 0,
+                    entry_points_unknown_c2_cap: 0,
                 }
             }
         }

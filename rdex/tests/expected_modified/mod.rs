@@ -30,6 +30,10 @@ pub struct ExpectedModified {
     pub evidence: &'static str,
     /// Who writes it.
     pub written_by: &'static str,
+    /// The most differing bytes the row may excuse in one module of one
+    /// process, near what its evidence names (review 2a1 fix 1 m3: a row
+    /// that names a section was otherwise an excuse for the whole of it).
+    pub cap_bytes: u64,
 }
 
 /// Every `Modified` run must match a row here, or the oracle fails and
@@ -44,6 +48,8 @@ pub const EXPECTED_MODIFIED: &[ExpectedModified] = &[
         within: Within::Section,
         evidence: "the file's code (dumpbin /disasm and /rawdata, SysWOW64\\msvcrt.dll at 0x1005EB07): GetModuleHandleW(\"api-ms-win-core-guard-l1-1-0.dll\"), GetProcAddress(\"GuardCheckLongJumpTarget\"), VirtualProtect(0x100C02B8, 4, PAGE_READWRITE), the store, VirtualProtect back; the slot follows the load config's GuardCFCheckFunctionPointer and CastGuard slots and no field names it; measured 2026-10-13: file 00 00 00 00, live KERNELBASE+0x24bcc0",
         written_by: "msvcrt's own initialisation, behind VirtualProtect",
+        // One 4-byte slot.
+        cap_bytes: 4,
     },
     ExpectedModified {
         is_64_bit: false,
@@ -52,6 +58,8 @@ pub const EXPECTED_MODIFIED: &[ExpectedModified] = &[
         within: Within::ExportAddressTable,
         evidence: "the export address table entries of user32's four forwarders (ordinals 1669, 1670, 1676, 1677: DefDlgProcA/W and DefWindowProcA/W, forwarded to NTDLL) hold RVAs into the 32-bit ntdll live instead of the forwarder strings' RVAs; seen in the SysWOW64 rundll32 child, where the shim engine AcLayers.DLL is loaded; the x64 user32 of both x64 processes is not rewritten",
         written_by: "not identified: in a WoW64 process with AcLayers.DLL loaded",
+        // Four 4-byte export address table entries.
+        cap_bytes: 16,
     },
 ];
 
