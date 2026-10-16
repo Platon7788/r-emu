@@ -1205,6 +1205,12 @@ impl ProcessSnapshot {
     /// would, and that search reads the module's captured header page once
     /// (its section table, for the layout check) when the producer captured
     /// it (review 2a1 A M1). Every later answer for the module reads nothing.
+    ///
+    /// A captured byte is `Captured` only while its backing holds it: a
+    /// piece a read of which has failed (a file on a share changed under
+    /// it) is answered as not captured from then on, as its reads are (fix
+    /// round 2, review m4). Before any read of it fails it is `Captured`:
+    /// the failure is found by reading, which this answer does not do.
     pub fn origin_at(&self, addr: u64) -> OriginSpan {
         self.resolve(addr, Search::Yes).span
     }
@@ -2044,6 +2050,20 @@ impl ProcessSnapshot {
             .checked_sub(1)
             .map_or(0, |i| inner.captured[i].1.min(addr));
         let next_captured = inner.captured.get(at).map_or(u64::MAX, |&(start, _)| start);
+        // Origin and read agree (review 2a1 fix 1 m4): a captured range is
+        // `Captured` only as far as its backing holds it. A piece a read of
+        // which failed is `Absent` there, and is then not captured to its
+        // end; a held stretch ends the span where the backing's stretch does.
+        let (captured, prev_captured_end, next_captured) = match captured {
+            Some((start, end)) => match inner.captured_memory.stretch_at(addr) {
+                Stretch::Absent { end: absent } => (None, addr, absent.min(end).max(addr + 1)),
+                Stretch::Held { end: held } if held > addr => {
+                    (Some((start, end.min(held))), prev_captured_end, next_captured)
+                }
+                _ => (captured, prev_captured_end, next_captured),
+            },
+            None => (None, prev_captured_end, next_captured),
+        };
         let module = self.module_index(addr);
         let next_module = {
             let i = inner.modules.partition_point(|m| m.base <= addr);
