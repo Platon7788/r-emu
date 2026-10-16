@@ -14,4 +14,5 @@ mod shared_host_state;
 mod strict_env_derivation;
 pub(crate) mod strict_env_prose;
 pub(crate) mod string_literal_indentation;
+mod variant_non_exhaustive;
 mod vendor;
