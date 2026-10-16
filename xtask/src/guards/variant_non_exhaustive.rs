@@ -112,6 +112,23 @@ fn every_struct_variant_of_the_snapshots_public_enums_is_non_exhaustive() {
     );
 }
 
+/// Review 2a1 fix 1 m10: a one-line struct variant (rustfmt keeps one when
+/// its field has no doc) and an enum inside an inline `mod` are read too.
+#[test]
+fn a_one_line_struct_variant_and_an_enum_in_an_inline_mod_are_found() {
+    let source = "pub enum E {\n    #[non_exhaustive]\n    A { x: u8 },\n    B { y: u8 },\n    C(u8),\n}\nmod inner {\n    pub enum F {\n        D {\n            z: u8,\n        },\n        G { w: u8 },\n    }\n}\n";
+    let found = struct_variants(source);
+    assert_eq!(
+        found,
+        vec![
+            (3, "E".to_string(), "A".to_string(), true),
+            (4, "E".to_string(), "B".to_string(), false),
+            (9, "F".to_string(), "D".to_string(), false),
+            (12, "F".to_string(), "G".to_string(), false),
+        ]
+    );
+}
+
 #[test]
 fn a_struct_variant_without_the_attribute_is_found_and_a_tuple_variant_is_not() {
     let source = "pub enum E {\n    /// Doc.\n    #[non_exhaustive]\n    A {\n        x: u8,\n    },\n    /// Doc.\n    B {\n        y: u8,\n    },\n    C(u8),\n}\n";
