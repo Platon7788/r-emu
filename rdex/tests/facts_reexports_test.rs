@@ -863,3 +863,91 @@ fn every_type_recovery_type_is_named_through_the_facade() {
         let _: &Vtt = vtt;
     }
 }
+
+/// Task R38 fix round 1, review I3: every variant **that carries fields**
+/// of every enum `rdex::facts` re-exports from `crate::rtti` is
+/// `#[non_exhaustive]` itself. The enum-level attribute lets a variant be
+/// added; it does not let a field be added to one, because a consumer can
+/// still build `BaseOffset::Fixed(0)` or match `VTableEnd::NotCode { at,
+/// value }` without `..`. Read from the sources: `facts.rs`'s `pub use
+/// crate::rtti::…` lines, and each enum's body in `rtti/mod.rs`.
+#[test]
+fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let facts = std::fs::read_to_string(src.join("facts.rs")).unwrap();
+    let rtti = std::fs::read_to_string(src.join("rtti/mod.rs")).unwrap();
+    // The names re-exported from crate::rtti, single or braced.
+    let mut exported = Vec::new();
+    for (at, _) in facts.match_indices("pub use crate::rtti::") {
+        let rest = &facts[at + "pub use crate::rtti::".len()..];
+        let list = rest.split(';').next().unwrap();
+        let list = list.trim().trim_start_matches('{').trim_end_matches('}');
+        exported.extend(
+            list.split(',')
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty()),
+        );
+    }
+    assert!(exported.len() >= 26, "{exported:?}");
+    // Not this rule's: `PeRttiError`, the refusal, in the facade since
+    // version 10 (published). VectRE matches `UnsupportedMachine { machine }`
+    // without `..` (vect-image/src/pe/types.rs, 2026-10-16), so marking its
+    // variants is a break of its own, for the owner to rule on.
+    exported.retain(|name| name != "PeRttiError");
+    // Nor `VTableHeader`'s three tuple variants: each one's one payload is a
+    // `#[non_exhaustive]` struct (`MsvcHeader`, `ItaniumHeader`,
+    // `RustHeader`), so a field grows there without a break, and a
+    // non-exhaustive tuple variant could be matched outside rdex only as
+    // `Msvc { 0: header, .. }`.
+    exported.retain(|name| name != "VTableHeader");
+    let lines: Vec<&str> = rtti.lines().collect();
+    let mut enums = 0;
+    let mut checked = 0;
+    let mut missing = Vec::new();
+    for name in &exported {
+        let header = format!("pub enum {name} {{");
+        let Some(start) = lines.iter().position(|l| l.trim() == header) else {
+            continue;
+        };
+        enums += 1;
+        let mut depth = 0i32;
+        for i in start..lines.len() {
+            let line = lines[i].trim();
+            if depth == 1 && !line.starts_with("///") && !line.starts_with('#') {
+                let variant = line
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let carries = line.contains('{') || line.contains('(');
+                if !variant.is_empty() && carries {
+                    checked += 1;
+                    let marked = lines[..i]
+                        .iter()
+                        .rev()
+                        .map(|l| l.trim())
+                        .take_while(|l| l.starts_with("///") || l.starts_with('#'))
+                        .any(|l| l == "#[non_exhaustive]");
+                    if !marked {
+                        missing.push(format!("{name}::{variant}"));
+                    }
+                }
+            }
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if depth == 0 && i > start {
+                break;
+            }
+        }
+    }
+    assert!(
+        enums >= 10,
+        "found {enums} exported rtti enums: the scan no longer reads rtti/mod.rs"
+    );
+    assert!(
+        checked >= 16,
+        "checked {checked} field-carrying variants: the scan no longer sees them"
+    );
+    assert!(
+        missing.is_empty(),
+        "field-carrying variants of exported rtti enums without #[non_exhaustive]: {missing:?}"
+    );
+}
