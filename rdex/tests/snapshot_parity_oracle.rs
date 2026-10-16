@@ -1394,6 +1394,24 @@ mod oracle {
                         && peb.teb.address == 0 => {}
                 other => wrong.push(format!("{what}: {other:?}")),
             }
+            // Review 2a1 fix 1 N2: the sentinel is said in a coded note, not
+            // only in the docs: a PE0278 Note names the declaration and that
+            // `teb` names no TEB.
+            let said = snapshot
+                .diagnostics()
+                .by_code("PE0278")
+                .iter()
+                .any(|finding| {
+                    finding.severity == rdex::Severity::Note
+                        && finding.message.contains("declare")
+                        && finding.message.contains("no TEB")
+                });
+            if !said {
+                wrong.push(format!(
+                    "{what}: the declaration was taken and no PE0278 note says its `teb` names no TEB: {}",
+                    snapshot.diagnostics()
+                ));
+            }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
