@@ -251,18 +251,65 @@ impl Reader<'_> {
     }
 }
 
+/// How many ranges [`loader_written_ranges_with`] derives from one image at
+/// most (review 2a1 A I9). Sized 2026-10-16: a module's ranges are its IAT
+/// and delay-IAT slots (each held to `MAX_IAT_SLOTS`, 2^20, already), a
+/// handful of load-config slots, and one per DVRT `rel32` site, which no other
+/// ceiling bounds (2 bytes of file each, so a 1 GiB image could declare 5 x
+/// 10^8). The Q1 corpus (124 dumps, 4,112 modules) had 1,660 `rel32` sites in
+/// all, and its largest IAT a few thousand slots; 2^21 is two IATs at their
+/// own ceiling. Cost: 12 bytes a range, 24 MiB at the ceiling, plus the
+/// origin table's spans (one per range at most). Crate-private: it bounds an
+/// internal table, and a module past it is named by its `PE0278` note.
+const MAX_LOADER_WRITTEN_RANGES: usize = 1 << 21;
+
+/// Where [`loader_written_ranges_with`] puts the ranges: the ceiling and the
+/// cancel probe are asked on every one.
+struct Sink<'c, 'p> {
+    out: Vec<LoaderWritten>,
+    stride: crate::cancel::Stride<'c, 'p>,
+}
+
+impl Sink<'_, '_> {
+    fn push(&mut self, kind: LoaderWrittenKind, rva: u32, len: u32) -> Result<()> {
+        if self.out.len() == MAX_LOADER_WRITTEN_RANGES {
+            bail!(
+                "the image declares more than MAX_LOADER_WRITTEN_RANGES ({MAX_LOADER_WRITTEN_RANGES}) ranges the loader writes"
+            );
+        }
+        if self.stride.tick() {
+            return Err(anyhow::Error::new(crate::cancel::Cancelled));
+        }
+        self.out.push(LoaderWritten { kind, rva, len });
+        Ok(())
+    }
+}
+
 /// Every range of `image` the loader writes after mapping it.
 pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten>> {
+    loader_written_ranges_with(image, &crate::cancel::Checkpoint::never())
+}
+
+/// [`loader_written_ranges`] under `checkpoint`'s probe and held to
+/// [`MAX_LOADER_WRITTEN_RANGES`]: a cancel is an error carrying
+/// [`Cancelled`](crate::cancel::Cancelled) (`cancel::is_cancelled`).
+pub(crate) fn loader_written_ranges_with(
+    image: &PeImage,
+    checkpoint: &crate::cancel::Checkpoint<'_>,
+) -> Result<Vec<LoaderWritten>> {
     let reader = Reader { image };
     let width: u32 = if image.is_64_bit() { 8 } else { 4 };
-    let mut out = Vec::new();
-    let mut push = |kind, rva, len| out.push(LoaderWritten { kind, rva, len });
+    let mut sink = Sink {
+        out: Vec::new(),
+        stride: checkpoint.stride(4096),
+    };
+    let mut push = |kind, rva, len| sink.push(kind, rva, len);
 
     for import in read_pe_imports(image)? {
-        push(LoaderWrittenKind::Iat, import.iat_rva, width);
+        push(LoaderWrittenKind::Iat, import.iat_rva, width)?;
     }
     for import in read_pe_delay_imports(image)? {
-        push(LoaderWrittenKind::DelayIat, import.iat_rva, width);
+        push(LoaderWrittenKind::DelayIat, import.iat_rva, width)?;
     }
     if let Some(directory) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
         let mut at = u64::from(directory);
@@ -273,7 +320,7 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
             }
             let handle = reader.u32(at + 8, "a delay-load descriptor's ModuleHandleRVA")?;
             if handle != 0 {
-                push(LoaderWrittenKind::DelayModuleHandle, handle, width);
+                push(LoaderWrittenKind::DelayModuleHandle, handle, width)?;
             }
             at += 32;
         }
@@ -295,7 +342,7 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
                 LoaderWrittenKind::SecurityCookie,
                 reader.rva_of(va, width, "SecurityCookie")?,
                 width,
-            );
+            )?;
         }
         for slot in LoadConfigSlot::ALL {
             if let Some(va) = field(slot.offset(is_64), slot.name())?.filter(|&va| va != 0) {
@@ -303,7 +350,7 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
                     LoaderWrittenKind::LoadConfig(slot),
                     reader.rva_of(va, width, slot.name())?,
                     width,
-                );
+                )?;
             }
         }
         // The dynamic value relocation table: its section (1-based) and
@@ -333,7 +380,7 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
                 .checked_next_multiple_of(PAGE)
                 .unwrap_or(u32::MAX)
                 .min(section.mapped_size);
-            push(LoaderWrittenKind::MutableReadOnly, section.rva, len);
+            push(LoaderWrittenKind::MutableReadOnly, section.rva, len)?;
         }
     }
 
@@ -342,7 +389,7 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
             if let PeExportTarget::Address { rva } = export.target
                 && export.names().any(|name| name == "Wow64Transition")
             {
-                push(LoaderWrittenKind::Wow64Transition, rva, 4);
+                push(LoaderWrittenKind::Wow64Transition, rva, 4)?;
             }
         }
     }
@@ -354,16 +401,16 @@ pub(crate) fn loader_written_ranges(image: &PeImage) -> Result<Vec<LoaderWritten
             LoaderWrittenKind::TlsIndex,
             reader.rva_of(tls.index_address, 4, "AddressOfIndex")?,
             4,
-        );
+        )?;
     }
-    Ok(out)
+    Ok(sink.out)
 }
 
 /// The `rel32` sites of the table's function overrides.
 fn function_overrides(
     reader: &Reader<'_>,
     table: u64,
-    push: &mut impl FnMut(LoaderWrittenKind, u32, u32),
+    push: &mut impl FnMut(LoaderWrittenKind, u32, u32) -> Result<()>,
 ) -> Result<()> {
     let version = reader.u32(table, "the DVRT's Version")?;
     if version != 1 {
@@ -406,7 +453,7 @@ fn function_overrides(
                         match kind {
                             0 => {}
                             FUNCTION_OVERRIDE_X64_REL32 => {
-                                push(LoaderWrittenKind::FunctionOverrideRel32, page + offset, 4)
+                                push(LoaderWrittenKind::FunctionOverrideRel32, page + offset, 4)?
                             }
                             other => bail!(
                                 "a function-override entry of type {other} at RVA {:#x}: only IMAGE_FUNCTION_OVERRIDE_X64_REL32 is measured",

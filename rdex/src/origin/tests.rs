@@ -129,7 +129,8 @@ fn well_formed(table: &OriginTable, size: u32) {
 #[test]
 fn every_class_of_the_rule_is_where_the_fixture_put_it() {
     let layout = layout();
-    let table = OriginTable::with_file(&layout.image, SIZE, &[]).expect("the table");
+    let table =
+        OriginTable::with_file(&layout.image, SIZE, &Checkpoint::never()).expect("the table");
     well_formed(&table, SIZE);
     let size_of_headers = layout.image.size_of_headers();
     let expect = [
@@ -226,50 +227,11 @@ fn a_relocated_headers_image_base_is_inferred_because_the_mapping_already_holds_
         "the premise: PeImage rewrites ImageBase as the loader does"
     );
     let size = image.size_of_image() as u32;
-    let table = OriginTable::with_file(&image, size, &[]).unwrap();
+    let table = OriginTable::with_file(&image, size, &Checkpoint::never()).unwrap();
     assert_eq!(origin(&table, image_base_field), Origin::FileInferred);
     assert_eq!(origin(&table, image_base_field + 7), Origin::FileInferred);
     assert_eq!(origin(&table, image.size_of_headers()), Origin::ZeroFill);
     assert_eq!(origin(&table, 0xfff), Origin::ZeroFill);
-}
-
-#[test]
-fn a_producer_edit_is_its_own_origin_over_any_file_class() {
-    let layout = layout();
-    let edits = [
-        ProducerEdit::new(0x40, 8, ProducerEditKind::ImageBase),
-        ProducerEdit::new(0x6200, 4, ProducerEditKind::ImportDirectory),
-    ];
-    let table = OriginTable::with_file(&layout.image, SIZE, &edits).expect("the table");
-    well_formed(&table, SIZE);
-    assert_eq!(
-        origin(&table, 0x40),
-        Origin::ProducerEdit(ProducerEditKind::ImageBase)
-    );
-    assert_eq!(
-        origin(&table, 0x47),
-        Origin::ProducerEdit(ProducerEditKind::ImageBase)
-    );
-    assert_eq!(origin(&table, 0x48), Origin::FileInferred);
-    assert_eq!(
-        origin(&table, 0x6203),
-        Origin::ProducerEdit(ProducerEditKind::ImportDirectory)
-    );
-    assert_eq!(origin(&table, 0x6204), Origin::ZeroFill);
-}
-
-#[test]
-fn without_a_file_every_byte_is_no_file_but_the_edits() {
-    let edits = [ProducerEdit::new(0x50, 4, ProducerEditKind::SizeOfImage)];
-    let table = OriginTable::without_file(0x3000, Origin::NoFile, &edits);
-    well_formed(&table, 0x3000);
-    assert_eq!(origin(&table, 0), Origin::NoFile);
-    assert_eq!(
-        origin(&table, 0x52),
-        Origin::ProducerEdit(ProducerEditKind::SizeOfImage)
-    );
-    assert_eq!(origin(&table, 0x2fff), Origin::NoFile);
-    assert_eq!(table.span_at(0x3000), None);
 }
 
 /// A loaded file's slack under a 64 KiB `SectionAlignment` is `Reserved`, as
@@ -285,7 +247,7 @@ fn slack_under_a_large_section_alignment_is_reserved() {
     let alignment = e_lfanew + 24 + 32;
     file[alignment..alignment + 4].copy_from_slice(&0x10000u32.to_le_bytes());
     let image = PeImage::load(&file).unwrap();
-    let table = OriginTable::with_file(&image, 0x40000, &[]).unwrap();
+    let table = OriginTable::with_file(&image, 0x40000, &Checkpoint::never()).unwrap();
     well_formed(&table, 0x40000);
     for (rva, want) in [
         (0x10, Origin::FileInferred),
@@ -316,7 +278,7 @@ fn syswow64_kernel32s_slack_is_reserved() {
     };
     let image = PeImage::load(&file).unwrap();
     let size = image.size_of_image() as u32;
-    let table = OriginTable::with_file(&image, size, &[]).unwrap();
+    let table = OriginTable::with_file(&image, size, &Checkpoint::never()).unwrap();
     well_formed(&table, size);
     let text = image
         .sections()
@@ -399,19 +361,19 @@ fn the_presets_accept_what_their_documentation_says() {
 /// producer edit is `ProducerEdit` where the producer captured it, which the
 /// snapshot decides over its captured ranges; an uncaptured edit byte is
 /// whatever the file (or no file) makes it, because the edit's bytes are not
-/// there to serve.
+/// there to serve. The table is built without them (its constructors take
+/// none), so the bytes an edit would cover are the file's classes; the
+/// snapshot's side is `snapshot_parity_oracle`'s
+/// `an_uncaptured_edit_is_the_files_origin_and_a_straddling_one_splits`.
 #[test]
 fn the_producers_edits_are_not_in_the_table() {
     let layout = layout();
-    let edits = [
-        ProducerEdit::new(0x40, 8, ProducerEditKind::ImageBase),
-        ProducerEdit::new(0x6200, 4, ProducerEditKind::ImportDirectory),
-    ];
-    let table = OriginTable::with_file(&layout.image, SIZE, &edits).expect("the table");
+    let table =
+        OriginTable::with_file(&layout.image, SIZE, &Checkpoint::never()).expect("the table");
     well_formed(&table, SIZE);
     assert_eq!(origin(&table, 0x40), Origin::FileInferred);
     assert_eq!(origin(&table, 0x6203), Origin::ZeroFill);
-    let table = OriginTable::without_file(0x3000, Origin::NoFile, &edits);
+    let table = OriginTable::without_file(0x3000, Origin::NoFile);
     well_formed(&table, 0x3000);
     assert_eq!(origin(&table, 0x40), Origin::NoFile);
     assert_eq!(table.spans().len(), 1, "{:x?}", table.spans());
@@ -445,7 +407,7 @@ fn thirty_thousand_loader_written_ranges_are_laid_down_in_one_sweep() {
     let image = many_iat_ranges(30_000);
     let size = image.size_of_image() as u32;
     let started = std::time::Instant::now();
-    let table = OriginTable::with_file(&image, size, &[]).expect("the table");
+    let table = OriginTable::with_file(&image, size, &Checkpoint::never()).expect("the table");
     let took = started.elapsed();
     well_formed(&table, size);
     let iat = table
@@ -477,7 +439,7 @@ fn a_truncated_sections_missing_raw_data_bears_no_bytes() {
     let cut = &file[..raw + 0x100];
     let (image, _) = PeImage::load_lenient(cut).expect("a lenient load of a short file");
     let size = image.size_of_image() as u32;
-    let table = OriginTable::with_file(&image, size, &[]).expect("the table");
+    let table = OriginTable::with_file(&image, size, &Checkpoint::never()).expect("the table");
     assert_eq!(
         origin(&table, 0x2010),
         Origin::FileInferred,
@@ -490,4 +452,18 @@ fn a_truncated_sections_missing_raw_data_bears_no_bytes() {
         "{:x?}",
         table.spans()
     );
+}
+
+/// Review A I9: the build asks the caller's probe; a cancel is `Cancelled`,
+/// never a table built in part or a module set aside as underivable.
+#[test]
+fn the_build_answers_a_cancel_as_cancelled() {
+    let image = many_iat_ranges(10_000);
+    let size = image.size_of_image() as u32;
+    let probe: crate::cancel::CancelProbe = std::sync::Arc::new(|| true);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    assert!(matches!(
+        OriginTable::with_file(&image, size, &checkpoint),
+        Err(TableRefusal::Cancelled(_))
+    ));
 }

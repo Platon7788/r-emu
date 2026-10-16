@@ -43,7 +43,9 @@ use crate::disk_image::{
 use crate::limits::{MAX_MEMORY_INFO_ROWS, MAX_SNAPSHOT_MODULES, MAX_SNAPSHOT_THREADS};
 use crate::minidump_loader::MinidumpLoader;
 use crate::module_source::{MappedModule, ModuleSource};
-use crate::origin::{Origin, OriginSet, OriginSpan, OriginTable, ProducerEdit, ProducerEditKind};
+use crate::origin::{
+    Origin, OriginSet, OriginSpan, OriginTable, ProducerEdit, ProducerEditKind, TableRefusal,
+};
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
 use crate::pe_image::{PeImage, characteristics_to_permission};
 pub use crate::piece_memory::AddressWidth;
@@ -1311,11 +1313,7 @@ impl ProcessSnapshot {
             image: None,
             outcome,
             layout,
-            table: Arc::new(OriginTable::without_file(
-                size,
-                Origin::NoFile,
-                &module.edits,
-            )),
+            table: Arc::new(OriginTable::without_file(size, Origin::NoFile)),
             diagnostics,
         };
         let Some(identity) = &module.identity else {
@@ -1366,9 +1364,13 @@ impl ProcessSnapshot {
                 ));
             }
         };
-        let table = match OriginTable::with_file(&image, size, &module.edits) {
+        let table = match OriginTable::with_file(&image, size, checkpoint) {
             Ok(table) => table,
-            Err(error) => {
+            Err(TableRefusal::Cancelled(cancelled)) => {
+                checkpoint.release(image);
+                return Err(cancelled);
+            }
+            Err(TableRefusal::Underivable(error)) => {
                 diagnostics.push(Refusal::degraded(
                     module.name.clone(),
                     format!(
@@ -1377,7 +1379,7 @@ impl ProcessSnapshot {
                     ),
                     SNAPSHOT_FACT_UNSETTLED,
                 ));
-                OriginTable::without_file(size, Origin::NoFile, &module.edits)
+                OriginTable::without_file(size, Origin::NoFile)
             }
         };
         Ok(ModuleFile {

@@ -28,15 +28,18 @@
 //! [`Origin::NoFile`].
 //!
 //! The table is computed once per module, from the file's chunks, its
-//! sections, `loader_written_ranges` and the producer's edits, as sorted
-//! RVA spans; an origin is asked per chunk, by binary search, never per byte.
+//! sections and `loader_written_ranges`, as sorted RVA spans; an origin is
+//! asked per chunk, by binary search, never per byte. The producer's edits
+//! are not in it: a byte of an edit is `ProducerEdit` only where the producer
+//! captured it, and an uncaptured one is whatever the file (or no file)
+//! makes it, with a `PE0278` note that the edit was declared and not captured
+//! (review 2a1 A I1).
 
 use std::fmt;
 
-use anyhow::Result;
-
 use crate::byte_source::{ByteSource, Chunk};
-use crate::loader_written::loader_written_ranges;
+use crate::cancel::{Cancelled, Checkpoint};
+use crate::loader_written::loader_written_ranges_with;
 pub use crate::loader_written::{LoadConfigSlot, LoaderWrittenKind};
 use crate::pe_image::PeImage;
 
@@ -292,59 +295,86 @@ pub enum ProducerEditKind {
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 /// One module's origins for its uncaptured bytes, as sorted RVA spans that
-/// cover `[0, size)` without a gap: `(start, end, origin)`.
+/// cover `[0, size)` without a gap: `(start, end, origin)`. The file's (or no
+/// file's) origins only: a producer's edit is the snapshot's to answer over
+/// its captured ranges (review 2a1 A I1), because an edit that was not
+/// captured has no bytes to serve as the producer's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OriginTable {
     spans: Vec<(u32, u32, Origin)>,
 }
 
+/// Why [`OriginTable::with_file`] built no table.
+#[derive(Debug)]
+pub(crate) enum TableRefusal {
+    /// The caller's cancel probe answered `true`.
+    Cancelled(Cancelled),
+    /// The ranges the loader writes cannot be derived from the file.
+    Underivable(anyhow::Error),
+}
+
 impl OriginTable {
     /// The table of a module of `size` bytes with **no** file standing in:
-    /// every byte `NoFile` (or `fill`), except the producer's edits.
-    pub(crate) fn without_file(size: u32, fill: Origin, edits: &[ProducerEdit]) -> Self {
-        let mut painter = Painter::new(size, fill);
-        for edit in edits {
-            painter.paint(edit.rva, edit.rva.saturating_add(edit.len), |_| {
-                Some(Origin::ProducerEdit(edit.kind))
-            });
-        }
+    /// every byte `fill` (`NoFile`).
+    pub(crate) fn without_file(size: u32, fill: Origin) -> Self {
         OriginTable {
-            spans: painter.finish(),
+            spans: if size == 0 {
+                Vec::new()
+            } else {
+                vec![(0, size, fill)]
+            },
         }
     }
 
     /// The table of a module of `size` bytes whose file `image` (identity
     /// and layout checked, relocated to the module's base) stands in for
-    /// its uncaptured bytes, with the producer's `edits`. `Err` when the
-    /// ranges the loader writes cannot be derived from the file: then no
-    /// file byte can be told inferred from initial, and the caller treats
-    /// the module as having no file.
-    pub(crate) fn with_file(image: &PeImage, size: u32, edits: &[ProducerEdit]) -> Result<Self> {
-        let written = loader_written_ranges(image)?;
-        let mut painter = Painter::new(size, Origin::Reserved);
-        // The file's chunks: bytes, zero fill, unmapped.
+    /// its uncaptured bytes. `Underivable` when the ranges the loader writes
+    /// cannot be derived from the file (then no file byte can be told
+    /// inferred from initial); `Cancelled` when `checkpoint`'s probe asked.
+    ///
+    /// Built in one pass per layer (review 2a1 A I9): the file's chunks in
+    /// order, the writable sections over them, then the loader's ranges,
+    /// sorted and disjoint, laid down in one merge with the spans: O((R + S)
+    /// log R) for R ranges and S spans. The ranges themselves are held to
+    /// `MAX_LOADER_WRITTEN_RANGES` by [`loader_written_ranges_with`].
+    pub(crate) fn with_file(
+        image: &PeImage,
+        size: u32,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<Self, TableRefusal> {
+        let written = loader_written_ranges_with(image, checkpoint).map_err(|error| {
+            if crate::cancel::is_cancelled(&error) {
+                TableRefusal::Cancelled(Cancelled)
+            } else {
+                TableRefusal::Underivable(error)
+            }
+        })?;
+        let mut stride = checkpoint.stride(4096);
+        // The file's chunks, in order: bytes, zero fill, no bytes. A chunk
+        // the file does not hold (raw data past its end, `Truncated`; a page
+        // no source holds, `Absent`) bears no bytes (review 2a1 A M8).
+        let mut spans: Vec<(u32, u32, Origin)> = Vec::new();
         let len = image.byte_len().min(u64::from(size));
         let mut at = 0u64;
         while at < len {
+            if stride.tick() {
+                return Err(TableRefusal::Cancelled(Cancelled));
+            }
             let chunk = image.chunk_at(at, len - at);
             let n = chunk.len().max(1).min(len - at);
-            let state = match chunk {
-                Chunk::Held(_) | Chunk::Truncated(_) => Some(true),
-                Chunk::Zero(_) => Some(false),
-                _ => None,
+            let origin = match chunk {
+                Chunk::Held(_) => Origin::FileInferred,
+                Chunk::Zero(_) => Origin::ZeroFill,
+                Chunk::Truncated(_) | Chunk::Absent(_) => Origin::NoFile,
+                _ => Origin::Reserved,
             };
-            if let Some(bytes) = state {
-                let (from, to) = (at as u32, (at + n) as u32);
-                painter.paint(from, to, |_| {
-                    Some(if bytes {
-                        Origin::FileInferred
-                    } else {
-                        Origin::ZeroFill
-                    })
-                });
-            }
+            push_merged(&mut spans, (at as u32, (at + n) as u32, origin));
             at += n;
         }
+        if (len as u32) < size {
+            push_merged(&mut spans, (len as u32, size, Origin::Reserved));
+        }
+        let mut painter = Painter { spans };
         // A writable section's bytes and zero fill are its initial values.
         for section in image.sections() {
             if section.characteristics & IMAGE_SCN_MEM_WRITE == 0 {
@@ -364,6 +394,9 @@ impl OriginTable {
         written.sort_by_key(|range| (range.rva, range.kind));
         let mut disjoint: Vec<(u32, u32, LoaderWrittenKind)> = Vec::new();
         for range in written {
+            if stride.tick() {
+                return Err(TableRefusal::Cancelled(Cancelled));
+            }
             let from = disjoint
                 .last()
                 .map_or(range.rva, |&(_, end, _)| range.rva.max(end));
@@ -377,18 +410,11 @@ impl OriginTable {
                 _ => disjoint.push((from, to, range.kind)),
             }
         }
-        for (from, to, kind) in disjoint {
-            painter.paint(from, to, |origin| {
-                origin
-                    .has_bytes()
-                    .then_some(Origin::FileInitial(InitialKind::LoaderWritten(kind)))
-            });
-        }
-        for edit in edits {
-            painter.paint(edit.rva, edit.rva.saturating_add(edit.len), |_| {
-                Some(Origin::ProducerEdit(edit.kind))
-            });
-        }
+        painter.paint_sorted(&disjoint, |origin, kind| {
+            origin
+                .has_bytes()
+                .then_some(Origin::FileInitial(InitialKind::LoaderWritten(kind)))
+        });
         Ok(OriginTable {
             spans: painter.finish(),
         })
@@ -412,45 +438,71 @@ impl OriginTable {
     }
 }
 
-/// Paints origins over `[0, size)`: a sorted, gapless list of spans, each
-/// `paint` rewriting the part of a range its closure answers `Some` for.
+/// `span` appended to `spans`, merged into the last one when it continues it
+/// with the same origin.
+fn push_merged(spans: &mut Vec<(u32, u32, Origin)>, span: (u32, u32, Origin)) {
+    if span.0 >= span.1 {
+        return;
+    }
+    match spans.last_mut() {
+        Some(last) if last.2 == span.2 && last.1 == span.0 => last.1 = span.1,
+        _ => spans.push(span),
+    }
+}
+
+/// Paints origins over `[0, size)`: a sorted, gapless list of spans.
 struct Painter {
     spans: Vec<(u32, u32, Origin)>,
 }
 
 impl Painter {
-    fn new(size: u32, fill: Origin) -> Self {
-        Painter {
-            spans: if size == 0 {
-                Vec::new()
-            } else {
-                vec![(0, size, fill)]
-            },
-        }
+    /// Over `[from, to)`, replace each span's origin by `f(origin)` where it
+    /// answers `Some`. One pass over the spans: for the few ranges a layer
+    /// has one of per section.
+    fn paint(&mut self, from: u32, to: u32, f: impl Fn(Origin) -> Option<Origin>) {
+        self.paint_sorted(&[(from, to, ())], |origin, ()| f(origin));
     }
 
-    /// Over `[from, to)`, replace each span's origin by `f(origin)` where it
-    /// answers `Some`.
-    fn paint(&mut self, from: u32, to: u32, f: impl Fn(Origin) -> Option<Origin>) {
-        let end = self.spans.last().map_or(0, |span| span.1);
-        let to = to.min(end);
-        if from >= to {
-            return;
-        }
-        let mut out = Vec::new();
+    /// Over each of `ranges` — sorted by start and disjoint — replace each
+    /// span's origin by `f(origin, value)` where it answers `Some`: one merge
+    /// of the spans with the ranges, O(spans + ranges).
+    fn paint_sorted<T: Copy>(
+        &mut self,
+        ranges: &[(u32, u32, T)],
+        f: impl Fn(Origin, T) -> Option<Origin>,
+    ) {
+        let mut out: Vec<(u32, u32, Origin)> = Vec::with_capacity(self.spans.len());
+        let mut next = 0usize;
         for &(start, stop, origin) in &self.spans {
-            if stop <= from || to <= start {
-                out.push((start, stop, origin));
-                continue;
+            let mut at = start;
+            // Skip the ranges that end before this span.
+            while next < ranges.len() && ranges[next].1 <= at {
+                next += 1;
             }
-            if start < from {
-                out.push((start, from, origin));
+            let mut index = next;
+            while at < stop {
+                match ranges.get(index) {
+                    Some(&(from, to, value)) if from < stop => {
+                        if at < from {
+                            push_merged(&mut out, (at, from, origin));
+                            at = from;
+                        }
+                        let end = to.min(stop);
+                        if at < end {
+                            push_merged(&mut out, (at, end, f(origin, value).unwrap_or(origin)));
+                            at = end;
+                        }
+                        if to <= stop {
+                            index += 1;
+                        }
+                    }
+                    _ => {
+                        push_merged(&mut out, (at, stop, origin));
+                        at = stop;
+                    }
+                }
             }
-            let (a, b) = (start.max(from), stop.min(to));
-            out.push((a, b, f(origin).unwrap_or(origin)));
-            if to < stop {
-                out.push((to, stop, origin));
-            }
+            next = index;
         }
         self.spans = out;
     }
@@ -459,10 +511,7 @@ impl Painter {
     fn finish(self) -> Vec<(u32, u32, Origin)> {
         let mut merged: Vec<(u32, u32, Origin)> = Vec::new();
         for span in self.spans {
-            match merged.last_mut() {
-                Some(last) if last.2 == span.2 && last.1 == span.0 => last.1 = span.1,
-                _ => merged.push(span),
-            }
+            push_merged(&mut merged, span);
         }
         merged
     }
