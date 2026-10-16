@@ -205,6 +205,13 @@ fn pieces_answer_their_bytes_and_the_space_between_them_is_absent() {
     );
 }
 
+/// `MAX_SNAPSHOT_PIECES`' documentation states a `Piece` is 64 bytes on x64.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_piece_is_the_size_the_ceilings_documentation_states() {
+    assert_eq!(std::mem::size_of::<Piece>(), 64);
+}
+
 #[test]
 fn piece_memory_is_send_and_sync_and_static() {
     fn holds<T: Send + Sync + 'static>() {}

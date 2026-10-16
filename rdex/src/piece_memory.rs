@@ -275,10 +275,6 @@ impl PieceMemory {
     /// another handle writes it), long enough for every piece it holds,
     /// mapped.
     pub fn map(pieces: Vec<Piece>, width: AddressWidth) -> Result<PieceMemory, PieceRefusal> {
-        if usize::MAX > 0 {
-            // RED STUB (step 4): every list refused the same way.
-            return Err(PieceRefusal::TooMany { count: usize::MAX, limit: 0 });
-        }
         if pieces.len() > MAX_SNAPSHOT_PIECES {
             return Err(PieceRefusal::TooMany {
                 count: pieces.len(),

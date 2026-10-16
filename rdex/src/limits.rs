@@ -2068,7 +2068,7 @@ pub const MAX_ONEXIT_ENTRIES: u64 = 1 << 16;
 /// 10^5 memory regions, each a piece; the ceiling is 2.6 times that. A
 /// dumper folder seen so far (AdenLand, 3,930 regions and 154 modules) is
 /// 1.5% of it. Cost per piece before any is opened: the `Piece` the caller
-/// built (size_of::<Piece>() is 56 bytes on x64, plus its path's heap bytes)
+/// built (`size_of::<Piece>()` is 64 bytes on x64, plus its path's heap bytes)
 /// and 16 bytes of index; at the ceiling about 30 MB with 40-byte paths. Per distinct file, one
 /// open handle and one mapped view, whose bytes are page cache, not this
 /// process's. The count comes from the caller, so it is held to the ceiling
