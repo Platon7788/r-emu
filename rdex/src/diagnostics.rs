@@ -70,11 +70,11 @@
 //! | `PE0031` | `cxx-func-info-refused` | Degraded | a function's C++ `FuncInfo` was refused by `crate::pe_cxx_eh` (a magic outside the three, a count above its ceiling, an unwind offset landing on no entry, an unreadable map); `cxx_seeds` names the function and the refusal and leaves that function's funclets out of the list, so the list is complete for every function it does not name (wave 6 task 3) |
 //! | `PE0040` | `rtti-candidate-rejected` | Note | type recovery (wave 6 task 6) examined a structure-shaped candidate and refused it by its own self-check: a `TypeDescriptor` whose `pVFTable` is not `type_info`'s vftable, a COL whose `pSelf` is not its own RVA or whose `pClassDescriptor` is not a CHD, a typeinfo-shaped word whose `vptr` names no `__cxxabiv1` vtable, a Rust-shaped header whose `align` is not a power of two or is above 4096 or whose `size` is 1 GiB or more, a name the demangler refused. Capped per code by `MAX_RTTI_DIAGNOSTICS_PER_CODE` with a final exact count |
 //! | `PE0041` | `base-class-array-inconsistent` | Degraded | an MSVC base-class array whose `numContainedBases` values do not fit `numBaseClasses` (a subtree that overruns the array, a self entry claiming more than follows it), a CHD chain deeper than `MAX_RTTI_TREE_DEPTH`, a base entry naming a descriptor that is not a class, an Itanium `__base_type` that is not a class typeinfo: the class is emitted with the bases read so far and `HierarchyStatus::Degraded`, and the entry names the class and the count that did not fit |
-//! | `PE0042` | `rtti-ceiling` | Degraded | a type-recovery ceiling reached below the whole-image refusal: `MAX_RTTI_BASES_PER_CLASS`, `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`, `MAX_RTTI_CANDIDATES`, `MAX_RTTI_NAME_LENGTH` — the object is emitted with what was read and the entry names the constant and the number |
+//! | `PE0042` | `rtti-ceiling` | Degraded / Note | a type-recovery ceiling reached below the whole-image refusal: `MAX_RTTI_BASES_PER_CLASS`, `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`, `MAX_RTTI_CANDIDATES`, `MAX_RTTI_NAME_LENGTH`, a base chain reaching `MAX_HIERARCHY_PATH_DEPTH` — the object is emitted with what was read and the `Degraded` entry names the constant and the number; the one `Note` is the count of classes whose base chain reached `MAX_HIERARCHY_PATH_DEPTH`, a summary of the `Degraded` entries before it (task R38.1: it was written `Note` and registered `Degraded` only) |
 //! | `PE0043` | `type-descriptor-duplicate-name` | Note | two type descriptors in one image carry one raw name (`/OPT:NOICF`, a hand-crafted image): both are in `type_descriptors`, one `Class` is built (the first by address) and the other descriptor's `class` points at it — never a silent first-wins |
 //! | `PE0044` | `typeinfo-vptr-outside-module` | Degraded | an Itanium typeinfo-shaped word whose `vptr` points outside the module (a dump of a MinGW image whose `__cxxabiv1` vtables live in `libstdc++-6.dll` after `_pei386_runtime_relocator` ran, and the IAT slot could not be read to confirm it): counted and skipped; pass the vtables through `RecoverOptions::known_cxxabi_vtables` |
 //! | `PE0045` | `vtable-kind-ambiguous` | Note | two Itanium vtables claim one `(class, subobject_offset)` and no VTT lists either as a construction vtable: both are `VTableKind::Ambiguous`, neither is silently the class's own |
-//! | `PE0046` | `rtti-scan-summary` | Note | what type recovery read and counted: the sections scanned (and any page a dump did not hold), per ABI the candidates examined and accepted, vftable-shaped runs with no COL before them (an image built `/GR-`?), typeinfo-shaped words with an unknown `vptr`, scanners not run and why (the Rust shape scanner on a PE32 image) |
+//! | `PE0046` | `rtti-scan-summary` | Degraded / Note | `Degraded` when type recovery read less than the image declares, naming what: a page of a section the memory does not hold (a slot run that reaches it ends `VTableEnd::NotRead`), an image fact not read, the import directory refused by `read_pe_imports`, the code scan stopped at its ceiling (task R38.1: written so since wave 6 task 11, P2 and ARCH-AUDIT-3d, registered `Note` only until R38). `Note` for the rest — what type recovery read and counted: the sections scanned (and any page a dump did not hold), per ABI the candidates examined and accepted, vftable-shaped runs with no COL before them (an image built `/GR-`?), typeinfo-shaped words with an unknown `vptr`, scanners not run and why (the Rust shape scanner on a PE32 image) |
 //! | `PE0047` | `virtual-base-offset-unresolved` | Note | a virtual base whose offset in the complete object the image alone does not settle: MSVC when no vftable of the class lies in that virtual base or the vfptr-to-COL pairing is ambiguous; Itanium when the class's primary vtable was not found. `resolved_in_complete_object` is `None` |
 //! | `PE0048` | `abi-scanner-skipped` | Note | an ABI's scanner did not run on this image and why: the Rust shape scanner is x64-only (PE32 images are named, not scanned); no non-code initialised section to scan |
 //! | `PE0049` | `vtable-name-not-derived` | Note | an MSVC vftable whose `??_7` path the RTTI does not settle (a vfptr inside a virtual base the pairing could not place, a class whose base-class array was degraded) and no PDB named it: `symbol` is `None`, `symbol_source` is `SymbolSource::None` |
@@ -1257,7 +1257,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: RTTI_CEILING,
         name: "rtti-ceiling",
-        severities: &[Severity::Degraded],
+        severities: &[Severity::Degraded, Severity::Note],
     },
     CodeEntry {
         code: TYPE_DESCRIPTOR_DUPLICATE_NAME,
@@ -1277,7 +1277,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: RTTI_SCAN_SUMMARY,
         name: "rtti-scan-summary",
-        severities: &[Severity::Note],
+        severities: &[Severity::Degraded, Severity::Note],
     },
     CodeEntry {
         code: VIRTUAL_BASE_OFFSET_UNRESOLVED,
