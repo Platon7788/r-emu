@@ -1209,12 +1209,16 @@ mod oracle {
         );
         let site = base + 0x2040;
         assert_eq!(snapshot.origin_at(site).origin, Origin::FileInferred);
-        let mut word = [0u8; 8];
-        snapshot
-            .memory(OriginSet::IMAGE_STATIC)
-            .read(site, &mut word)
-            .unwrap();
-        assert_eq!(u64::from_le_bytes(word), pointer - preferred + base);
+        // Served under both sets the amendment names (review A M10).
+        for set in [OriginSet::IMAGE_STATIC, OriginSet::IMAGE] {
+            let mut word = [0u8; 8];
+            snapshot.memory(set).read(site, &mut word).unwrap();
+            assert_eq!(
+                u64::from_le_bytes(word),
+                pointer - preferred + base,
+                "{set:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
