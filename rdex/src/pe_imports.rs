@@ -1279,18 +1279,15 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
             ])
         };
         let attributes = field(0);
-        if attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
-            return Err(PeImportsError::DelayNotRvaBased {
-                image: reader.who.clone(),
-                attributes,
-            });
-        }
         let name_rva = field(4);
         let iat_rva = field(12);
         if name_rva == 0 || iat_rva == 0 {
             // No slot of it resolves, and each other descriptor resolves on
             // its own (task R38.2, measured): left out, said, and the chain
-            // read on.
+            // read on. Tested before the attributes (fix round 1, review
+            // M7, measured at both widths): a nameless descriptor without
+            // the `RVA_BASED` bit is resolved around the same way, so it
+            // does not refuse the directory.
             let library = (name_rva != 0)
                 .then(|| library_name(&reader, "delay-load", descriptor, name_rva).ok())
                 .flatten();
@@ -1301,6 +1298,12 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
                 iat_rva,
             });
             continue;
+        }
+        if attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
+            return Err(PeImportsError::DelayNotRvaBased {
+                image: reader.who.clone(),
+                attributes,
+            });
         }
         let library = library_name(&reader, "delay-load", descriptor, name_rva)?;
         let name_thunks_rva = field(16);
@@ -1571,7 +1574,10 @@ pub enum PeImportsError {
         /// [`MAX_IAT_SLOTS`].
         cap: u32,
     },
-    /// A delay-load descriptor without `IMAGE_DELAYLOAD_RVA_BASED`.
+    /// A delay-load descriptor without `IMAGE_DELAYLOAD_RVA_BASED` that names
+    /// a library and has an IAT. (One with no name or no IAT is left out
+    /// first, whatever its attributes: [`ImportNote::DelayDescriptorSkipped`],
+    /// task R38 fix round 1, review M7.)
     DelayNotRvaBased {
         /// Which image.
         image: String,
@@ -1796,7 +1802,8 @@ pub enum ImportNote {
     /// terminator but names no library (`Name == 0`) or has no import
     /// address table (`FirstThunk == 0`), or both (task R38.2). The Windows
     /// loader ends the chain there — measured by
-    /// `rdex/tests/import_terminator_host_oracle.rs`: it binds the
+    /// `rdex/tests/import_terminator_host_oracle.rs` on PE32+ and PE32 images
+    /// (ntdll 10.0.26200; PE32 in a WoW64 process, task R38 fix round 1): it binds the
     /// descriptors before it, and neither binds nor loads the library of any
     /// after it — so the walk ends there too, and the list is the loader's.
     /// The descriptor and every one after it are what the file declared and
@@ -1823,7 +1830,13 @@ pub enum ImportNote {
     /// resolver is handed the image's DOS header as one). A walk of the chain
     /// by library name (`ResolveDelayLoadsFromDll`, MSVC's
     /// `__HrLoadAllImportsForDll`) stops at a descriptor with no name. Both
-    /// measured by `rdex/tests/import_terminator_host_oracle.rs`.
+    /// measured by `rdex/tests/import_terminator_host_oracle.rs` on PE32+ and
+    /// PE32 images (ntdll 10.0.26200). A nameless descriptor is left out
+    /// whatever its `Attributes` (one without `RVA_BASED` measured the same,
+    /// review M7; one with a name, no IAT and no `RVA_BASED` is left out by
+    /// the same test, unmeasured), although the walk by name stops there; one with a name
+    /// and an IAT and no `RVA_BASED` still refuses the directory
+    /// ([`PeImportsError::DelayNotRvaBased`]).
     DelayDescriptorSkipped {
         /// The descriptor's index in the chain.
         descriptor: usize,
