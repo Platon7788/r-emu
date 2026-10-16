@@ -2283,8 +2283,58 @@ fn section_permissions(image: &PeImage, rva: u32) -> Permission {
 }
 
 impl MemoryTrait for SnapshotMemory {
+    /// Lends what can be lent: a file's bytes, and captured bytes whose
+    /// backing lends them (a mapped piece, a dump's range). A piece read
+    /// through windows lends nothing (`None`); `read` copies it.
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         self.region(addr)
+    }
+
+    /// Span by span: captured bytes through the captured memory's own
+    /// `read` (so a backing that lends nothing is read by copy, fix round
+    /// 2), a file's through its image. Fails as unmapped at the first byte
+    /// whose origin the set does not accept, or that the backing cannot
+    /// read; as denied at a file byte whose section is not readable.
+    fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::Result<()> {
+        let inner = &*self.snapshot.inner;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = addr.wrapping_add(done as u64);
+            let rest = buf.len() - done;
+            let unmapped = || EmulatorError::UnmappedMemory {
+                address: at,
+                size: rest,
+                kind: AccessKind::Read,
+            };
+            let resolved = self.snapshot.resolve(at, Search::Yes);
+            let span = resolved.span;
+            if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) || span.end <= at {
+                return Err(unmapped());
+            }
+            let n = usize::try_from(span.end - at).unwrap_or(usize::MAX).min(rest);
+            match resolved.file_module {
+                None => inner.captured_memory.read(at, &mut buf[done..done + n])?,
+                Some(_) => {
+                    let region = self.region(at).ok_or_else(unmapped)?;
+                    if !region.permissions.contains(Permission::READ) {
+                        return Err(EmulatorError::PermissionDenied {
+                            address: at,
+                            size: rest,
+                            kind: AccessKind::Read,
+                        });
+                    }
+                    let n = n.min(region.data.len());
+                    if n == 0 {
+                        return Err(unmapped());
+                    }
+                    buf[done..done + n].copy_from_slice(&region.data[..n]);
+                    done += n;
+                    continue;
+                }
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     fn stretch_at(&self, addr: u64) -> Stretch {
@@ -2304,14 +2354,25 @@ impl MemoryTrait for SnapshotMemory {
         None
     }
 
+    /// A captured byte's rights are its backing's (asked, not lent: fix
+    /// round 2); a file byte's its section's.
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
-        match self.region(addr) {
-            Some(region) => Ok(region.permissions),
-            None => Err(EmulatorError::UnmappedMemory {
-                address: addr,
-                size: 1,
-                kind: AccessKind::Read,
-            }),
+        let unmapped = || EmulatorError::UnmappedMemory {
+            address: addr,
+            size: 1,
+            kind: AccessKind::Read,
+        };
+        let resolved = self.snapshot.resolve(addr, Search::Yes);
+        let span = resolved.span;
+        if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
+            return Err(unmapped());
+        }
+        match resolved.file_module {
+            None => self.snapshot.inner.captured_memory.permissions(addr),
+            Some(_) => self
+                .region(addr)
+                .map(|region| region.permissions)
+                .ok_or_else(unmapped),
         }
     }
 

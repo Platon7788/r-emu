@@ -35,14 +35,28 @@
 //!
 //! A file on a share, on removable media, on a volume the query cannot
 //! place, and every file on a host that is not Windows (the owner's ruling
-//! Q7, 2026-10-16: share modes are a Windows facility) is read safely: a
-//! piece is read whole into this process's memory on its first touch, by a
-//! positioned read, and kept, at the cost the mapping avoids. A piece whose
-//! read fails is unreadable from then on, by `read` and `stretch_at` alike.
+//! Q7, 2026-10-16: share modes are a Windows facility) is read safely,
+//! through a bounded cache of windows of the file ([`window`], fix round 2):
+//! every read is a copy out of a window read by a positioned read, at most
+//! [`WINDOW_COUNT`] windows of [`WINDOW_PAGE`] bytes are held at once, so
+//! the private memory it costs is bounded whatever the size of the files.
+//! Such a piece lends no region (`find_region` is `None` over it, which
+//! `MemoryTrait` allows; callers read). A piece a read of which failed is
+//! unreadable from then on, by `read`, `stretch_at` and `permissions` alike,
+//! with the reason kept.
+
+mod window;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// The bytes of one window of the safe backing (fix round 2): a measured
+/// shape, see the task report's Part 1 table.
+const WINDOW_PAGE: u64 = 64 << 10;
+/// The most windows the safe backing holds at once: with [`WINDOW_PAGE`],
+/// 32 MiB, half of R37's 64 MiB growth threshold.
+const WINDOW_COUNT: usize = 512;
 
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
@@ -262,8 +276,8 @@ impl std::error::Error for PieceRefusal {}
 /// Pieces of files as one read-only `MemoryTrait + Send + Sync`. Between
 /// pieces, `Stretch::Absent`. A piece of a file on a local fixed disk is
 /// mapped, and its bytes live in the OS page cache, not in this process's
-/// private memory; any other piece is read whole into this process on its
-/// first touch (see the module documentation).
+/// private memory; any other piece is read through a bounded cache of
+/// windows of its file (see the module documentation).
 pub struct PieceMemory {
     /// Sorted by base, not overlapping.
     pieces: Vec<Piece>,
@@ -271,11 +285,12 @@ pub struct PieceMemory {
     mapping_of: Vec<usize>,
     /// One per distinct file.
     mappings: Vec<Mapping>,
+    /// The windows of every file that is read rather than mapped.
+    windows: window::Windows,
     /// Per piece (same order), for a piece whose file is read rather than
-    /// mapped: its bytes once first touched, or why they could not be read.
-    /// The failure is kept, so every later read and `stretch_at` answer the
-    /// same.
-    cells: Vec<OnceLock<Result<Vec<u8>, String>>>,
+    /// mapped: why a read of it failed, once one has. The failure is kept,
+    /// so every later read, `stretch_at` and `permissions` answer the same.
+    failed: Vec<OnceLock<String>>,
 }
 
 impl std::fmt::Debug for PieceMemory {
@@ -299,7 +314,7 @@ impl PieceMemory {
     /// another handle writes it), long enough for every piece it holds,
     /// mapped when its volume is a local fixed disk. A file elsewhere (a
     /// share, removable media, any volume whose share access this host does
-    /// not enforce) is not mapped: its pieces are read on their first touch.
+    /// not enforce) is not mapped: its pieces are read through the windows.
     pub fn map(pieces: Vec<Piece>, width: AddressWidth) -> Result<PieceMemory, PieceRefusal> {
         if pieces.len() > MAX_SNAPSHOT_PIECES {
             return Err(PieceRefusal::TooMany {
@@ -373,7 +388,8 @@ impl PieceMemory {
             .map(|&index| slots[index].take().expect("each piece is taken once"))
             .collect();
         Ok(PieceMemory {
-            cells: (0..order.len()).map(|_| OnceLock::new()).collect(),
+            failed: (0..order.len()).map(|_| OnceLock::new()).collect(),
+            windows: window::Windows::new(WINDOW_PAGE, WINDOW_COUNT),
             pieces: sorted,
             mapping_of,
             mappings,
@@ -401,30 +417,63 @@ impl PieceMemory {
         (addr < self.pieces[index].end()).then_some(index)
     }
 
-    /// The bytes of piece `index`: the mapped view, or the bytes read on the
-    /// piece's first touch; `None` when that read failed (and it stays
-    /// failed).
-    fn bytes_of(&self, index: usize) -> Option<&[u8]> {
-        let piece = &self.pieces[index];
-        let mapping = &self.mappings[self.mapping_of[index]];
+    /// The mapped view of piece `index`; `None` for a piece the windows
+    /// read.
+    fn mapped(&self, index: usize) -> Option<&[u8]> {
         #[cfg(windows)]
-        if let Some(map) = &mapping.map {
+        {
+            let piece = &self.pieces[index];
+            let map = self.mappings[self.mapping_of[index]].map.as_ref()?;
             let from = usize::try_from(piece.offset).ok()?;
             let to = usize::try_from(piece.offset.checked_add(piece.len)?).ok()?;
-            return map.get(from..to);
+            map.get(from..to)
         }
-        self.cells[index]
-            .get_or_init(|| mapping.read(piece.offset, piece.len))
-            .as_deref()
-            .ok()
+        #[cfg(not(windows))]
+        {
+            let _ = index;
+            None
+        }
+    }
+
+    /// Whether a read of piece `index` has failed (and so it stays).
+    fn has_failed(&self, index: usize) -> bool {
+        self.failed[index].get().is_some()
+    }
+
+    /// Fill `out` from `offset` bytes into piece `index`, which `out` does
+    /// not run past: a copy out of the map, or out of the windows. A failed
+    /// window read is kept as the piece's failure.
+    fn read_piece(&self, index: usize, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        if let Some(reason) = self.failed[index].get() {
+            return Err(reason.clone());
+        }
+        if let Some(bytes) = self.mapped(index) {
+            let from = usize::try_from(offset).map_err(|_| "offset past usize".to_string())?;
+            out.copy_from_slice(&bytes[from..from + out.len()]);
+            return Ok(());
+        }
+        let piece = &self.pieces[index];
+        let file = self.mapping_of[index];
+        let mapping = &self.mappings[file];
+        let fill = |at: u64, window: &mut [u8]| mapping.read_exact_at(at, window);
+        let read = self
+            .windows
+            .read(file, mapping.len, piece.offset + offset, out, &fill);
+        if let Err(reason) = &read {
+            let _ = self.failed[index].set(reason.clone());
+        }
+        read
     }
 }
 
 impl MemoryTrait for PieceMemory {
+    /// Lends a mapped piece's bytes; `None` over a piece the windows read
+    /// (a window can be evicted while a lent slice would live), which
+    /// `MemoryTrait` allows: callers read.
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let index = self.piece_at(addr)?;
         let piece = &self.pieces[index];
-        let bytes = self.bytes_of(index)?;
+        let bytes = self.mapped(index)?;
         let from = usize::try_from(addr - piece.base).ok()?;
         Some(MemoryRegionRef {
             address: addr,
@@ -437,20 +486,49 @@ impl MemoryTrait for PieceMemory {
         None
     }
 
+    /// Piece by piece: a copy out of the map, or out of the windows. Fails
+    /// as unmapped at the first byte no piece holds, or whose piece's read
+    /// failed, naming it; a piece without read rights fails as denied.
+    fn read(&self, addr: u64, buf: &mut [u8]) -> remu64::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = addr.wrapping_add(done as u64);
+            let rest = buf.len() - done;
+            let unmapped = || EmulatorError::UnmappedMemory {
+                address: at,
+                size: rest,
+                kind: AccessKind::Read,
+            };
+            let index = self.piece_at(at).ok_or_else(unmapped)?;
+            let piece = &self.pieces[index];
+            if !piece.permissions.contains(Permission::READ) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: at,
+                    size: rest,
+                    kind: AccessKind::Read,
+                });
+            }
+            let n = ((piece.end() - at) as usize).min(rest);
+            self.read_piece(index, at - piece.base, &mut buf[done..done + n])
+                .map_err(|_| unmapped())?;
+            done += n;
+        }
+        Ok(())
+    }
+
     /// `Held` to the piece's end over a piece, `Absent` to the next piece's
-    /// base between pieces. Reads nothing over a mapped piece; over a piece
-    /// the fallback reads, it makes the piece's first touch, and a piece
-    /// whose read failed is `Absent` to its end, as its reads are.
+    /// base between pieces. Reads nothing; a piece a read of which failed is
+    /// `Absent` to its end, as its reads are.
     fn stretch_at(&self, addr: u64) -> Stretch {
         let next = self.pieces.partition_point(|piece| piece.base <= addr);
         if let Some(index) = next.checked_sub(1)
             && addr < self.pieces[index].end()
         {
             let end = self.pieces[index].end();
-            return if self.bytes_of(index).is_some() {
-                Stretch::Held { end }
-            } else {
+            return if self.has_failed(index) {
                 Stretch::Absent { end }
+            } else {
+                Stretch::Held { end }
             };
         }
         Stretch::Absent {
@@ -461,7 +539,7 @@ impl MemoryTrait for PieceMemory {
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
         match self
             .piece_at(addr)
-            .filter(|&index| self.bytes_of(index).is_some())
+            .filter(|&index| !self.has_failed(index))
         {
             Some(index) => Ok(self.pieces[index].permissions),
             None => Err(EmulatorError::UnmappedMemory {
@@ -494,8 +572,8 @@ impl MemoryTrait for PieceMemory {
 }
 
 /// One file, open, and mapped when it is on a local fixed disk (Windows);
-/// otherwise each of its pieces is read on its first touch
-/// ([`PieceMemory`]'s cells). The map is declared before the file, so it is
+/// otherwise its pieces are read through [`PieceMemory`]'s windows. The map
+/// is declared before the file, so it is
 /// dropped first: the handle outlives the view (point 2 of the argument in
 /// [`Mapping::open`]).
 struct Mapping {
@@ -506,7 +584,7 @@ struct Mapping {
     map: Option<memmap2::Mmap>,
     /// Kept open for the mapping's life: on Windows the share mode it was
     /// opened with is what excludes every writer of a mapped file; for a
-    /// file the fallback reads, it is what each first touch reads.
+    /// file the windows read, it is what each window is read from.
     file: std::fs::File,
     len: u64,
 }
@@ -618,29 +696,25 @@ impl Mapping {
         Ok(Mapping { file, len })
     }
 
-    /// `len` bytes at `offset` of the file, read now by positioned reads
-    /// (no file cursor is shared between two first touches, review 2a1 A
-    /// I7); `Err` with the reason when a read fails or comes up short (the
-    /// file changed under a volume that does not hold writers off). The
-    /// buffer grows by what was read, a mebibyte at a time.
-    fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
-        const STEP: usize = 1 << 20;
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut chunk = vec![0u8; STEP];
-        while (bytes.len() as u64) < len {
-            let want = (len - bytes.len() as u64).min(STEP as u64) as usize;
-            let at = offset + bytes.len() as u64;
-            let n = read_at(&self.file, &mut chunk[..want], at)
+    /// Fill `out` from `offset` of the file, now, by positioned reads (no
+    /// file cursor is shared between two threads, review 2a1 A I7); `Err`
+    /// with the reason when a read fails or comes up short (the file changed
+    /// under a volume that does not hold writers off).
+    fn read_exact_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        let mut filled = 0usize;
+        while filled < out.len() {
+            let at = offset + filled as u64;
+            let n = read_at(&self.file, &mut out[filled..], at)
                 .map_err(|error| format!("reading at offset {at:#x}: {error}"))?;
             if n == 0 {
                 return Err(format!(
-                    "{len:#x} bytes at offset {offset:#x} were asked and the file ends after {:#x}",
-                    bytes.len()
+                    "{:#x} bytes at offset {offset:#x} were asked and the file ends after {filled:#x}",
+                    out.len()
                 ));
             }
-            bytes.extend_from_slice(&chunk[..n]);
+            filled += n;
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 
@@ -778,6 +852,28 @@ mod tests {
         (path, dir)
     }
 
+    /// `pieces` (sorted) of the one file `path`, said to be `len` bytes
+    /// long, read through `windows` and never mapped: the safe backing,
+    /// built directly so that no share is needed (review 2a1 fix 1 N4).
+    fn fallback(
+        pieces: Vec<Piece>,
+        path: &Path,
+        len: u64,
+        windows: window::Windows,
+    ) -> PieceMemory {
+        PieceMemory {
+            mapping_of: vec![0; pieces.len()],
+            failed: (0..pieces.len()).map(|_| OnceLock::new()).collect(),
+            pieces,
+            mappings: vec![Mapping {
+                map: None,
+                file: std::fs::File::open(path).unwrap(),
+                len,
+            }],
+            windows,
+        }
+    }
+
     /// `path` (on a drive letter) through the administrative share of its
     /// drive on this host: `\\localhost\D$\...`.
     fn through_the_share(path: &Path) -> Option<PathBuf> {
@@ -862,8 +958,10 @@ mod tests {
         let base = 0x10_0000u64;
         let wrong = std::sync::Mutex::new(Vec::new());
         for round in 0..20 {
-            let memory = PieceMemory {
-                pieces: (0..PAGES)
+            // Windows of three pages, four of them: a window straddles
+            // pieces, and windows are evicted while threads read.
+            let memory = fallback(
+                (0..PAGES)
                     .map(|i| {
                         Piece::new(
                             base + i * 0x1000,
@@ -874,14 +972,10 @@ mod tests {
                         )
                     })
                     .collect(),
-                mapping_of: vec![0; PAGES as usize],
-                mappings: vec![Mapping {
-                    map: None,
-                    file: std::fs::File::open(&path).unwrap(),
-                    len: PAGES * 0x1000,
-                }],
-                cells: (0..PAGES).map(|_| OnceLock::new()).collect(),
-            };
+                &path,
+                PAGES * 0x1000,
+                window::Windows::new(0x3000, 4),
+            );
             assert_eq!(memory.mapped_files(), 0, "the fallback mapped the file");
             std::thread::scope(|scope| {
                 for thread in 0..8u64 {
@@ -913,24 +1007,54 @@ mod tests {
         );
     }
 
+    /// Fix round 2: a piece the windows read lends nothing, and a snapshot
+    /// over it still reads it (`SnapshotMemory::read` asks the backing's
+    /// `read`, not its `find_region`), with the piece's rights.
+    #[test]
+    fn a_snapshot_reads_a_windowed_piece_that_lends_nothing() {
+        let (path, dir) = file("lends-nothing.bin", 0x3000);
+        let base = 0x30_0000u64;
+        let memory = fallback(
+            vec![Piece::new(base, 0x3000, &path, 0, Permission::READ)],
+            &path,
+            0x3000,
+            window::Windows::new(0x1000, 2),
+        );
+        assert!(memory.find_region(base).is_none(), "a windowed piece lent");
+        let snapshot = crate::process_snapshot::ProcessSnapshot::from_parts(
+            crate::process_snapshot::SnapshotParts::new(
+                crate::ProcessArchitecture::X64,
+                AddressWidth::Bits64,
+            )
+            .memory(memory),
+        )
+        .unwrap();
+        let current = snapshot.memory(crate::origin::OriginSet::CURRENT);
+        let mut got = vec![0u8; 0x2ff0];
+        current.read(base + 0x8, &mut got).unwrap();
+        let want: Vec<u8> = (0x8..0x2ff8usize).map(|i| (i as u8) ^ 0x5A).collect();
+        assert!(got == want, "the snapshot's bytes are not the file's");
+        assert_eq!(current.permissions(base + 0x2fff).unwrap().bits(), Permission::READ.bits());
+        assert!(current.is_mapped(base));
+        drop(current);
+        drop(snapshot);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Review 2a1 A I7: a fallback piece whose read fails (here: the file
     /// ends before the piece does, as it would after a writer the volume did
     /// not hold off truncated it) is unreadable for good, and `stretch_at`
-    /// and `permissions` say so with `read`; the reason is kept in its cell.
+    /// and `permissions` say so with `read`; the reason is kept.
     #[test]
     fn a_fallback_piece_whose_read_failed_is_absent_to_read_and_stretch_alike() {
         let (path, dir) = file("short.bin", 0x800);
         let base = 0x20_0000u64;
-        let memory = PieceMemory {
-            pieces: vec![Piece::new(base, 0x1000, &path, 0, Permission::READ)],
-            mapping_of: vec![0],
-            mappings: vec![Mapping {
-                map: None,
-                file: std::fs::File::open(&path).unwrap(),
-                len: 0x1000,
-            }],
-            cells: vec![OnceLock::new()],
-        };
+        let memory = fallback(
+            vec![Piece::new(base, 0x1000, &path, 0, Permission::READ)],
+            &path,
+            0x1000,
+            window::Windows::new(WINDOW_PAGE, WINDOW_COUNT),
+        );
         let mut byte = [0u8; 1];
         assert!(memory.read(base, &mut byte).is_err());
         assert_eq!(
@@ -939,7 +1063,7 @@ mod tests {
         );
         assert!(memory.permissions(base).is_err());
         assert!(memory.find_region(base + 0x10).is_none());
-        let reason = memory.cells[0].get().cloned().unwrap().unwrap_err();
+        let reason = memory.failed[0].get().cloned().unwrap();
         assert!(reason.contains("file ends"), "{reason}");
         drop(memory);
         let _ = std::fs::remove_dir_all(dir);
