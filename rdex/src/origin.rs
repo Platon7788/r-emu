@@ -166,6 +166,7 @@ pub struct OriginSpan {
 /// The byte-bearing classes an [`OriginSet`] is made of. Each
 /// `FileInitial` kind belongs to one of the two `FileInitial*` classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum OriginClass {
     /// [`Origin::FileInferred`].

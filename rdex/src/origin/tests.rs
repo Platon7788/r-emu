@@ -387,7 +387,7 @@ fn many_iat_ranges(libraries: usize) -> PeImage {
         .map(|i| &*Box::leak(format!("l{i}.dll").into_boxed_str()))
         .collect();
     let wanted = [Wanted::Name("F")];
-    let list: Vec<Library> = names.iter().map(|n| Library::new(*n, &wanted)).collect();
+    let list: Vec<Library> = names.iter().map(|n| Library::new(n, &wanted)).collect();
     let imports = build_import_blob(0x2000, 8, &list);
     let size = (0x2000 + imports.bytes.len() as u32).next_multiple_of(0x1000) + 0x1000;
     let file = Fixture::x64()

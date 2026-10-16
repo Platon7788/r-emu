@@ -63,6 +63,7 @@ use crate::thread_context::{ProcessArchitecture, ThreadContext};
 
 /// Which producer made a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum SnapshotProducer {
     /// [`ProcessSnapshot::of_minidump`].
@@ -75,6 +76,7 @@ pub enum SnapshotProducer {
 
 /// The identity a producer read of a module **before its own edits**.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct DeclaredIdentity {
     /// `TimeDateStamp`.
@@ -87,6 +89,7 @@ pub struct DeclaredIdentity {
 
 /// How a module's file was held to its layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum LayoutCheck {
     /// The producer captured the module's headers, and the section table
@@ -249,6 +252,7 @@ impl ThreadPart {
 
 /// What a memory-map row says of its range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum RegionState {
     /// `MEM_COMMIT`.
@@ -261,6 +265,7 @@ pub enum RegionState {
 
 /// What backs a memory-map row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum RegionKind {
     /// `MEM_IMAGE`.
@@ -273,6 +278,7 @@ pub enum RegionKind {
 
 /// One row of the process's memory map.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct SnapshotRegion {
     /// Its first address.
