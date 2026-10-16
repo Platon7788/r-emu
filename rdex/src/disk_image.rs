@@ -135,7 +135,8 @@ pub enum IdentityCheck {
     /// The producer edited the module's `SizeOfImage` and did not say the
     /// original, so the size was not compared: `TimeDateStamp` matched, and
     /// the `RSDS` GUID and age, which both sides carry, matched (task
-    /// ARCH-AUDIT-2a1; answered by the process snapshot only).
+    /// ARCH-AUDIT-2a1; never answered by `memory_with_disk_images`, whose
+    /// modules carry no edits).
     RsdsMatchedSizeOfImageEdited,
 }
 
@@ -277,8 +278,9 @@ pub enum DiskImageRefusal {
     /// The file at `path` could be the module, but whether it is cannot be
     /// decided: the producer edited a field the identity rests on (`edit`,
     /// `SizeOfImage`) without saying its original, and the two sides do not
-    /// both carry an `RSDS` record to decide by (task ARCH-AUDIT-2a1;
-    /// answered by the process snapshot only).
+    /// both carry an `RSDS` record to decide by (task ARCH-AUDIT-2a1; never
+    /// answered by `memory_with_disk_images`, whose modules carry no edits).
+    #[non_exhaustive]
     IdentityUndecidable {
         /// The file.
         path: PathBuf,
@@ -380,9 +382,11 @@ pub enum DiskImageOutcome {
     /// The file at `path` passed the identity check, and the section table
     /// the producer captured for the module differs from the file's
     /// (`difference`, the first difference as `PE0262` names it): the file is
-    /// not the image the process had, so it stands in for nothing. Answered
-    /// by the process snapshot only (task ARCH-AUDIT-2a1); the old view does
-    /// not check layout.
+    /// not the image the process had, so it stands in for nothing (task
+    /// ARCH-AUDIT-2a1). Answered by the process snapshot, and inside rdex by
+    /// the layout check the census and the call stacks walk; never by
+    /// `memory_with_disk_images`, which does not check layout.
+    #[non_exhaustive]
     SetAsideByLayout {
         /// The file.
         path: PathBuf,
@@ -392,6 +396,12 @@ pub enum DiskImageOutcome {
         /// file's.
         difference: String,
     },
+    /// The module has nothing to hold a file to — the producer declared no
+    /// identity and did not capture the module's headers — so no file was
+    /// searched for, and none stands in (task ARCH-AUDIT-2a1 fix round 1,
+    /// review A M7; a `PE0278` names it). Answered by the process snapshot
+    /// only.
+    NoIdentity,
 }
 
 /// [`DiskImageOutcome::NotSearchedYet`], lent by the view.

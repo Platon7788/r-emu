@@ -38,6 +38,7 @@ use remu64::{Engine, Flags, Register};
 
 /// Supported process architectures
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ProcessArchitecture {
     /// 32-bit x86. Runs, in [`remu64::EngineMode::Mode32`], with the 32-bit
     /// address-space layout and `FS` carrying the TEB.

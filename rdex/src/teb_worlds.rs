@@ -305,7 +305,13 @@ pub enum TebProof {
     /// TEB proves the world either way (task ARCH-AUDIT-2a1). The weakest
     /// tier, below [`Unverified`](Self::Unverified) in trust: nothing in the
     /// capture checked it. A captured TEB that proves the world wins over a
-    /// declaration, and a disagreement is a `PE0278` finding.
+    /// declaration, and a disagreement is a `PE0278` finding. The declaration
+    /// stands only where the capture neither proves nor refuses the world
+    /// (no thread, a TEB or PEB word not captured, a sibling not proven, an
+    /// ambiguous TEB); a proof that refuses it (`NoSuchWorld`, `PebZero`,
+    /// `NotATeb`, `ListedWidthsDisagree`) keeps its refusal. No TEB proved
+    /// it, so the [`ProvenTeb`] it comes in names none: its `thread_id` and
+    /// `address` are 0 for this tier and carry no meaning.
     DeclaredByProducer,
 }
 
