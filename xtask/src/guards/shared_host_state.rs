@@ -557,14 +557,16 @@ fn unreadable_sweeps(sources: &[(String, String)]) -> Vec<String> {
 }
 
 /// The first path component each build cache in `source` is put under: for
-/// every `env!("CARGO_TARGET_TMPDIR")` in a file that stages a build
-/// (`shared_tmp::staging(`), the argument of the first `.join(` after it,
-/// past closing parentheses, blanks and `//` comment lines. `Ok(name)` when
-/// the name can be read (a literal, a `format!` literal's text up to its
-/// first `{`, or a `const` of the same file); `Err(argument)` when it cannot
-/// (a variable: a digest as the root, which no rule can tell from a swept
-/// prefix). A `.parent()` first is the target directory, not its tmp, and
-/// is not a cache under the sweeps.
+/// every `env!("CARGO_TARGET_TMPDIR")` (in any file: review 2a1 fix 1 m11,
+/// it was only files that call `shared_tmp::staging(`), the argument of the
+/// first `.join(` after it, past closing parentheses, blanks and `//`
+/// comment lines. `Ok(name)` when the name can be read (a literal, a
+/// `format!` literal's text up to its first `{`, or a `const` of the same
+/// file); `Err(argument)` when it cannot (a variable: a digest as the root,
+/// which no rule can tell from a swept prefix). A `.parent()` first is the
+/// target directory, not its tmp, and is not a cache under the sweeps;
+/// neither is a name built with `std::process::id()`, a per-process run
+/// directory.
 fn cache_roots(source: &str) -> Vec<(usize, Result<String, String>)> {
     const ROOT: &str = "env!(\"CARGO_TARGET_TMPDIR\")";
     let mut found = Vec::new();
