@@ -390,3 +390,104 @@ fn the_presets_accept_what_their_documentation_says() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (review 2a1 A I1, I9, M8)
+// ---------------------------------------------------------------------------
+
+/// Review A I1: the table holds the file's (or no file's) origins only. A
+/// producer edit is `ProducerEdit` where the producer captured it, which the
+/// snapshot decides over its captured ranges; an uncaptured edit byte is
+/// whatever the file (or no file) makes it, because the edit's bytes are not
+/// there to serve.
+#[test]
+fn the_producers_edits_are_not_in_the_table() {
+    let layout = layout();
+    let edits = [
+        ProducerEdit::new(0x40, 8, ProducerEditKind::ImageBase),
+        ProducerEdit::new(0x6200, 4, ProducerEditKind::ImportDirectory),
+    ];
+    let table = OriginTable::with_file(&layout.image, SIZE, &edits).expect("the table");
+    well_formed(&table, SIZE);
+    assert_eq!(origin(&table, 0x40), Origin::FileInferred);
+    assert_eq!(origin(&table, 0x6203), Origin::ZeroFill);
+    let table = OriginTable::without_file(0x3000, Origin::NoFile, &edits);
+    well_formed(&table, 0x3000);
+    assert_eq!(origin(&table, 0x40), Origin::NoFile);
+    assert_eq!(table.spans().len(), 1, "{:x?}", table.spans());
+}
+
+/// An x64 image with `libraries` import descriptors of one import each: one
+/// IAT slot per library, each a loader-written range of its own (the null
+/// terminator between two slots keeps them apart).
+fn many_iat_ranges(libraries: usize) -> PeImage {
+    let names: Vec<&'static str> = (0..libraries)
+        .map(|i| &*Box::leak(format!("l{i}.dll").into_boxed_str()))
+        .collect();
+    let wanted = [Wanted::Name("F")];
+    let list: Vec<Library> = names.iter().map(|n| Library::new(*n, &wanted)).collect();
+    let imports = build_import_blob(0x2000, 8, &list);
+    let size = (0x2000 + imports.bytes.len() as u32).next_multiple_of(0x1000) + 0x1000;
+    let file = Fixture::x64()
+        .size_of_image(size)
+        .section(Section::text(vec![0xC3; 0x100]))
+        .section(Section::new(".idata", 0x2000, R, imports.bytes.clone()))
+        .directory(1, imports.directory_rva, imports.directory_size)
+        .build();
+    PeImage::load(&file).expect("the fixture loads")
+}
+
+/// Review A I9: the table is built in one sweep, not one rebuild of every
+/// span per loader-written range. 30,000 ranges took tens of seconds in the
+/// quadratic build; the bound is far above what one sweep needs.
+#[test]
+fn thirty_thousand_loader_written_ranges_are_laid_down_in_one_sweep() {
+    let image = many_iat_ranges(30_000);
+    let size = image.size_of_image() as u32;
+    let started = std::time::Instant::now();
+    let table = OriginTable::with_file(&image, size, &[]).expect("the table");
+    let took = started.elapsed();
+    well_formed(&table, size);
+    let iat = table
+        .spans()
+        .iter()
+        .filter(|span| span.2 == lw(LoaderWrittenKind::Iat))
+        .count();
+    assert_eq!(iat, 30_000, "one IAT span per library");
+    assert!(
+        took < std::time::Duration::from_secs(3),
+        "the table of 30,000 loader-written ranges took {took:?}: the build is not one sweep"
+    );
+}
+
+/// Review A M8: raw data a lenient load says the file does not hold
+/// (`Chunk::Truncated`) bears no bytes; it was `FileInferred`, which served
+/// zeros as the file's.
+#[test]
+fn a_truncated_sections_missing_raw_data_bears_no_bytes() {
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x100]))
+        .section(Section::new(".rdata", 0x2000, R, vec![0x5A; 0x400]))
+        .build();
+    let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+    let optional_size =
+        u16::from_le_bytes(file[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let rdata = e_lfanew + 24 + optional_size + 40;
+    let raw = u32::from_le_bytes(file[rdata + 20..rdata + 24].try_into().unwrap()) as usize;
+    let cut = &file[..raw + 0x100];
+    let (image, _) = PeImage::load_lenient(cut).expect("a lenient load of a short file");
+    let size = image.size_of_image() as u32;
+    let table = OriginTable::with_file(&image, size, &[]).expect("the table");
+    assert_eq!(
+        origin(&table, 0x2010),
+        Origin::FileInferred,
+        "{:x?}",
+        table.spans()
+    );
+    assert_eq!(
+        origin(&table, 0x2200),
+        Origin::NoFile,
+        "{:x?}",
+        table.spans()
+    );
+}
