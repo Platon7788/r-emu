@@ -357,7 +357,7 @@
 //!   with [`TypeKind`]; [`Vtt`]; [`Abi`]; and [`ClassHierarchy`] with its
 //!   path search's refusal [`PathSearchTruncated`] and [`PathSearchCap`].
 //!   Every enum and every struct with public fields among them is
-//!   `#[non_exhaustive]`, and so is **every variant that carries fields**
+//!   `#[non_exhaustive]`, and so is **every variant that carries fields** — and, by the same break, every field-carrying variant of [`PeRttiError`] (in the facade since version 10)
 //!   (task R38 fix round 1, review I3: the enum-level attribute alone lets a
 //!   consumer build `BaseOffset::Fixed(0)` or match `VTableEnd::NotCode { at,
 //!   value }` without `..`, so a field added to a variant would break it);

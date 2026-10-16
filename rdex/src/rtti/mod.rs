@@ -1727,17 +1727,20 @@ impl Eq for RecoverOptions {}
 #[non_exhaustive]
 pub enum PeRttiError {
     /// The module's headers could not be read or are not a PE's.
+    #[non_exhaustive]
     Headers {
         /// The header walk's own sentence.
         reason: String,
     },
     /// The machine is neither AMD64 nor I386.
+    #[non_exhaustive]
     UnsupportedMachine {
         /// `IMAGE_FILE_HEADER.Machine`.
         machine: u16,
     },
     /// A section's bytes could not be read from the memory (a dump that
     /// did not capture the page the section header is on).
+    #[non_exhaustive]
     SectionUnreadable {
         /// The section's name.
         section: String,
@@ -1748,6 +1751,7 @@ pub enum PeRttiError {
     },
     /// [`crate::limits::MAX_RTTI_CLASSES`] exceeded — the image names more
     /// class-like descriptors than the reader will model.
+    #[non_exhaustive]
     TooManyClasses {
         /// How many it found.
         count: usize,
@@ -1755,6 +1759,7 @@ pub enum PeRttiError {
         cap: usize,
     },
     /// [`crate::limits::MAX_RTTI_VTABLES`] exceeded.
+    #[non_exhaustive]
     TooManyVTables {
         /// How many it found.
         count: usize,
