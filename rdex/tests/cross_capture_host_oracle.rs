@@ -284,6 +284,11 @@ mod host {
         /// three pairs (review B I6: counted in bytes, capped near the
         /// measured figure).
         cap_bytes: u64,
+        /// The longest single run of differing bytes the row may excuse
+        /// (fix round 2: the defect a row must not hide, an offset error in
+        /// serving a region, differs in long runs, whole pages; what the
+        /// writers outside the process change is a few bytes at a time).
+        max_run_bytes: u64,
     }
 
     const VOLATILE: &[Volatile] = &[
@@ -292,18 +297,21 @@ mod host {
             evidence: "KUSER_SHARED_DATA: InterruptTime, SystemTime, TickCount and their kin, updated by the kernel every clock tick whatever the process's threads do (18 runs x64, 20 x86 on the first run)",
             written_by: "the kernel's clock interrupt",
             cap_bytes: VOLATILE_CAP_KUSER,
+            max_run_bytes: VOLATILE_CAP_KUSER,
         },
         Volatile {
             rule: Rule::UnnamedMappedReadOnly,
             evidence: "views of pagefile-backed shared sections mapped PAGE_READONLY into the process change while every thread of the process is suspended: the process cannot write them, so their writer is outside it. Measured (2a1 and its fix round 1): regions of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs (win32k's and csrss's shared GUI state, mapped read-only into every GUI process), and on x64 one 0x5d000 row of the allocation at 0x7df5... (the CFG bitmap, which the kernel writes when any process maps an image that shares it). A view of a file (GetMappedFileNameW names one: the *.nls tables, the locale data) is not in this row",
             written_by: "another process or the kernel, through the shared section",
             cap_bytes: VOLATILE_CAP_MAPPED,
+            max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
         },
         Volatile {
             rule: Rule::Wow64CpuArea,
             evidence: "x86 leg only, the first run: in each WoW64 thread, between its 64-bit stack base (TEB64.NtTib.StackBase, e.g. 0x2faf4c0) and the page boundary above it, a flag word goes 02 to 03 and context words appear between the live read and the full dump; the WoW64 CPU area (WOW64_CPURESERVED) sits there, and both the live capture and the 32-bit writer read every thread's context, which goes through it",
             written_by: "the thread-context reads of the captures themselves (Wow64GetThreadContext, the writer's GetThreadContext), through WoW64",
             cap_bytes: VOLATILE_CAP_WOW64_CPU,
+            max_run_bytes: VOLATILE_CAP_WOW64_CPU,
         },
     ];
 
@@ -314,8 +322,17 @@ mod host {
     /// GUI state move with what the rest of the machine does, and a defect in
     /// how a mapped region is served (an offset error) differs in whole
     /// pages, far past these.
+    ///
+    /// Fix round 2: the shared sections' total moves with the load on the
+    /// rest of the machine: 2,472 bytes on the x86 leg of the merged gate's
+    /// run (2026-10-16), beside the other census siblings and VectRE's
+    /// gates, against a cap of 2,048. So that row's total is raised to four
+    /// pages, and what keeps an offset error out is the longest run: at most
+    /// 256 bytes, a sixteenth of a page (every measured run so far is a few
+    /// bytes: 283 runs held 629 bytes).
     const VOLATILE_CAP_KUSER: u64 = 256;
-    const VOLATILE_CAP_MAPPED: u64 = 2048;
+    const VOLATILE_CAP_MAPPED: u64 = 16 * 1024;
+    const VOLATILE_MAX_RUN_MAPPED: u64 = 256;
     const VOLATILE_CAP_WOW64_CPU: u64 = 128;
 
     /// The `VOLATILE` row covering `address`, if any.
@@ -1009,6 +1026,8 @@ mod host {
         a1_volatile_hits: Vec<usize>,
         /// Differing bytes each VOLATILE row excused.
         a1_volatile_bytes: Vec<u64>,
+        /// The longest run each VOLATILE row excused (fix round 2).
+        a1_volatile_longest: Vec<u64>,
         a3_bytes: u64,
         a4_differing: BTreeMap<String, u64>,
         a5_spans: BTreeMap<String, usize>,
@@ -1136,6 +1155,7 @@ mod host {
     fn a1(c: &Captures, report: &mut Report) {
         report.a1_volatile_hits = vec![0; VOLATILE.len()];
         report.a1_volatile_bytes = vec![0; VOLATILE.len()];
+        report.a1_volatile_longest = vec![0; VOLATILE.len()];
         let named = [("C1", &c.c1), ("C2", &c.c2), ("C3", &c.c3)];
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
             let both = intersect(named[i].1.captured_ranges(), named[j].1.captured_ranges());
@@ -1168,8 +1188,21 @@ mod host {
                         let address = at + run_start as u64;
                         match volatile_row(c, address) {
                             Some(row) => {
+                                let run = (k - run_start) as u64;
                                 report.a1_volatile_hits[row] += 1;
-                                report.a1_volatile_bytes[row] += (k - run_start) as u64;
+                                report.a1_volatile_bytes[row] += run;
+                                report.a1_volatile_longest[row] =
+                                    report.a1_volatile_longest[row].max(run);
+                                if run > VOLATILE[row].max_run_bytes {
+                                    report.failures.push(format!(
+                                        "A1: {} and {} differ in one run of {run} bytes at {address:#x} ({}), longer than the VOLATILE row's {} for one run: {}",
+                                        named[i].0,
+                                        named[j].0,
+                                        region_of(&c.c2, address),
+                                        VOLATILE[row].max_run_bytes,
+                                        VOLATILE[row].evidence
+                                    ));
+                                }
                             }
                             None => report.failures.push(format!(
                                 "A1: {} and {} differ at [{address:#x}, {:#x}) ({}): {:02x?} against {:02x?}",
@@ -2027,11 +2060,12 @@ mod host {
             ));
         }
         eprintln!(
-            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes; A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}, not measurable (x86 refuses) {}; PEB comparisons {}; readers equal {} (and on nothing {}, of them both refused {}), refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); A3 bytes excused per EXPECTED_MODIFIED row {:?}, NoFile under a found file {:?}; witness {}",
+            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes (longest run {:?}); A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}, not measurable (x86 refuses) {}; PEB comparisons {}; readers equal {} (and on nothing {}, of them both refused {}), refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); A3 bytes excused per EXPECTED_MODIFIED row {:?}, NoFile under a found file {:?}; witness {}",
             leg.label,
             report.a1_bytes,
             report.a1_volatile_hits,
             report.a1_volatile_bytes,
+            report.a1_volatile_longest,
             report.a3_bytes,
             report.a3_expected_modified,
             report.control_found,
