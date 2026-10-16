@@ -10,7 +10,9 @@
 //! round 1: a file is mapped only on a local fixed disk). Each is marked with
 //! an explicit `#[expect(unsafe_code)]` at the site — `expect` rather than
 //! `allow`, so the attribute is also red if the `unsafe` it covers goes away.
-//! That is the spelling to grep for; there are exactly four.
+//! Grep for `unsafe_code` inside `#[expect(` (most are written over several
+//! lines, `#[expect(` then `unsafe_code,` then the reason); there are
+//! exactly four.
 //!
 //! The difference matters: `deny` means the next `unsafe` block here is a
 //! compile error until someone writes an `allow` or an `expect` for it, and

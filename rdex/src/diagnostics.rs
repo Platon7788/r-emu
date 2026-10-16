@@ -241,7 +241,7 @@
 //! | `PE0275` | `piece-file-held-for-writing` | Refused | a piece's file is open for writing elsewhere, so it is not mapped: a mapped file that changes is undefined behaviour |
 //! | `PE0276` | `too-many-pieces` | Refused | more pieces than `MAX_SNAPSHOT_PIECES`, refused before any is opened |
 //! | `PE0277` | `snapshot-refused` | Refused | a process snapshot's parts refused as a whole: modules overlapping, a module or stack past the address width, a thread id twice, more modules or threads than their ceilings, or the pieces' own refusal |
-//! | `PE0278` | `snapshot-fact-unsettled` | Degraded / Note | a fact of a snapshot's module or process its producer's data could not settle: the loader's ranges of a file not derivable (the file is not used), no identity to check a file against, the loader's entry point not captured, a declared PEB the TEBs contradict (the proof wins) |
+//! | `PE0278` | `snapshot-fact-unsettled` | Degraded / Note | a fact of a snapshot's module or process its producer's data could not settle: the loader's ranges of a file not derivable (the file is not used), no identity to check a file against, the loader's entry point not captured, a declared PEB the TEBs contradict (the proof wins), a declared PEB used where no TEB proves or refuses it (its `teb` names none: a Note), a producer edit not wholly captured, overlapping modules or modules past the width, duplicate thread ids |
 //! | `PE0279` | `structure-on-absent-page` | Degraded / Note | a structure a reader dropped because a page it lies on is not held by the memory it read (task ARCH-AUDIT-2a1, item (c)) |
 //!
 //! The table is in code order and the registry is asserted to be in the
@@ -1123,7 +1123,10 @@ pub const SNAPSHOT_REFUSED: &str = "PE0277";
 /// `PE0278`. A fact of a snapshot's module or process the producer's data
 /// could not settle: the loader's ranges of a file not derivable (the file is
 /// not used), no identity to check a file against, the loader's entry point
-/// not captured, a declared PEB the TEBs contradict.
+/// not captured, a declared PEB the TEBs contradict, a declared PEB used
+/// where no TEB proves or refuses it (its `teb` names none), a producer edit
+/// not wholly captured, overlapping modules or modules past the width,
+/// duplicate thread ids.
 pub const SNAPSHOT_FACT_UNSETTLED: &str = "PE0278";
 /// `PE0279`. A structure a reader dropped because a page it lies on is not
 /// held by the memory it read (task ARCH-AUDIT-2a1, item (c)).

@@ -1432,7 +1432,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // measured 43 on the merged tree over 40):** `RDEX_REQUIRE_OLD_DISK_VIEW_PIN`
     // (the pin of the deprecated old disk view),
     // `RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE` (the process snapshot's dump leg)
-    // and `RDEX_REQUIRE_CROSS_CAPTURE_ORACLE` (ORC-1a).
+    // and `RDEX_REQUIRE_CROSS_CAPTURE_ORACLE` (ORC-1a). The crate reads a
+    // forty-fourth, `RDEX_REQUIRE_ADMIN_SHARE` (fix round 2), in a unit test
+    // under `src/` (`piece_memory`), outside this census's scan of `tests/`;
+    // `ORACLE_STRICT_ENV` carries it, and xtask's strict-env derivation, which
+    // walks `src/` too, holds it there.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {

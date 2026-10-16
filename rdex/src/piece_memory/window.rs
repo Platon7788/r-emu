@@ -272,13 +272,22 @@ mod tests {
                 .read(0, bytes.len() as u64, at, &mut got[..len], &fill)
                 .unwrap();
         }
-        let held: usize = windows
+        let (held, bytes): (usize, u64) = windows
             .shards
             .iter()
-            .map(|shard| shard.lock().unwrap().slots.len())
-            .sum();
-        assert!(held <= 32, "{held} windows held");
-        assert!(windows.bound() <= 64 * 32);
+            .map(|shard| {
+                let shard = shard.lock().unwrap();
+                let bytes: u64 = shard.slots.iter().map(|s| s.bytes.len() as u64).sum();
+                (shard.slots.len(), bytes)
+            })
+            .fold((0, 0), |(n, b), (m, c)| (n + m, b + c));
+        // A scan of 1,024 windows fills the cache to its count exactly,
+        // never past it, and the bytes held are within the bound.
+        assert_eq!(held, 32, "{held} windows held");
+        assert!(bytes <= windows.bound(), "{bytes} bytes held");
+        assert_eq!(windows.bound(), 64 * 32);
+        // A count the shards do not divide is rounded down, never up.
+        assert!(Windows::new(64, 33).bound() <= 64 * 33);
     }
 
     /// A read past the file's length, and a fill that fails, are errors

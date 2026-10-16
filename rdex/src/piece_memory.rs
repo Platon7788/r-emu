@@ -60,13 +60,16 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// The bytes of one window of the safe backing (fix round 2): the fastest
-/// shape measured on AdenLand's scattered reads (4 KiB: 2.1 to 2.3 times the
-/// mapping's time on the pointer chase; 16 KiB 3.2, 64 KiB 6.3 to 7.6, 256
-/// KiB 22), see the task report's Part 1 table.
+/// shape measured on AdenLand's scattered reads (4 KiB: 2.13 to 2.30 times
+/// the mapping's time on the pointer chase over three rounds, 2.04 and 2.22
+/// in single rounds; 8 KiB 2.57, 16 KiB 3.2, 64 KiB 5.5 to 7.6, 256 KiB
+/// 19.5), see the task report's Part 1 table.
 const WINDOW_PAGE: u64 = 4 << 10;
 /// The most windows the safe backing holds at once: with [`WINDOW_PAGE`],
-/// 32 MiB, half of R37's 64 MiB growth threshold (measured: 37 to 48 MiB of
-/// growth over the mapping's at most, the windows and their index).
+/// 32 MiB, half of R37's 64 MiB growth threshold. Measured, the windowed
+/// backing grew at most 48 MiB more than the mapping, of which the windows
+/// are at most 32 MiB; the rest was not attributed (the allocator's
+/// retention of the per-miss buffers is the likely share, not measured).
 const WINDOW_COUNT: usize = 8192;
 
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
@@ -453,7 +456,11 @@ impl PieceMemory {
 
     /// Fill `out` from `offset` bytes into piece `index`, which `out` does
     /// not run past: a copy out of the map, or out of the windows. A failed
-    /// window read is kept as the piece's failure.
+    /// window read is kept as the failure of the piece that asked for it,
+    /// and of that piece only: a window may also hold a neighbouring piece's
+    /// bytes (a 4 KiB window spans small pieces), so a file truncated in a
+    /// neighbour's range can fail this piece although its own bytes would
+    /// still read. That is conservative (an error, never wrong bytes).
     fn read_piece(&self, index: usize, offset: u64, out: &mut [u8]) -> Result<(), String> {
         if let Some(reason) = self.failed[index].get() {
             return Err(reason.clone());
@@ -672,7 +679,7 @@ impl Mapping {
         //    point 1 already excludes the writer that would try. The OS
         //    upholds it.
         // 4. No `&'static [u8]` escapes: the map's bytes are reached only
-        //    through `bytes_of`, whose slice is tied to `&self`, and
+        //    through `mapped`, whose slice is tied to `&self`, and
         //    `MemoryTrait::find_region` returns `MemoryRegionRef<'_>`, tied to
         //    `&self` by the trait's own signature.
         // Not an invariant of soundness, stated so no one reads it as handled:
@@ -1061,6 +1068,35 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    /// Review 2a1 fix 2 m-f: one `read` across two adjacent windowed pieces,
+    /// whose bytes lie out of order in the file (the second piece's first),
+    /// windows smaller than a piece and only two of them: each byte is its
+    /// own piece's file byte.
+    #[test]
+    fn one_read_across_two_adjacent_windowed_pieces_reads_each_its_own_bytes() {
+        let (path, dir) = file("adjacent.bin", 0x4000);
+        let base = 0x40_0000u64;
+        let memory = fallback(
+            vec![
+                Piece::new(base, 0x1000, &path, 0x3000, Permission::READ),
+                Piece::new(base + 0x1000, 0x1000, &path, 0, Permission::READ),
+            ],
+            &path,
+            0x4000,
+            window::Windows::new(0x800, 2),
+        );
+        let mut got = vec![0u8; 0x200];
+        memory.read(base + 0xf00, &mut got).unwrap();
+        let byte = |at: usize| (at as u8) ^ 0x5A;
+        let want: Vec<u8> = (0x3f00..0x4000).chain(0..0x100).map(byte).collect();
+        assert!(
+            got == want,
+            "a read across the two pieces is not their bytes"
+        );
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Review 2a1 A I7: a fallback piece whose read fails (here: the file
