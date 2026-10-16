@@ -940,7 +940,8 @@ impl ProcessSnapshot {
                 environment_blocks,
                 regions,
                 diagnostics,
-                plan: SearchPlan::of(files),
+                plan: SearchPlan::of(files)
+                    .redirecting_wow64(architecture == ProcessArchitecture::X86),
             }),
         })
     }
@@ -1160,7 +1161,8 @@ impl ProcessSnapshot {
                 environment_blocks,
                 regions,
                 diagnostics,
-                plan: SearchPlan::of(&files),
+                plan: SearchPlan::of(&files)
+                    .redirecting_wow64(architecture == ProcessArchitecture::X86),
             }),
         })
     }

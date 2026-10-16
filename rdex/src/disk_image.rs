@@ -803,9 +803,53 @@ pub(crate) struct SearchPlan {
     pub(crate) stores: Vec<PathBuf>,
     pub(crate) skipped: Vec<PathBuf>,
     pub(crate) allow_any_recorded_path: bool,
+    /// A 32-bit process's recorded `\Windows\System32\` path is looked for
+    /// under `\Windows\SysWOW64\` first ([`wow64_redirected`]). Set by the
+    /// process snapshot of a 32-bit process only (task ARCH-AUDIT-2a1 fix
+    /// round 1, review B I3); the old view's search is pinned and does not.
+    pub(crate) wow64_redirect: bool,
+}
+
+/// `path` with its `\Windows\System32\` directory replaced by
+/// `\Windows\SysWOW64\`, matched without regard to case: where the WoW64
+/// file-system redirector sent a 32-bit process that opened the recorded
+/// path. A 32-bit writer records the path the process saw, and the same path
+/// opened from a 64-bit process is the 64-bit file. `None` for any other path.
+pub(crate) fn wow64_redirected(path: &str) -> Option<PathBuf> {
+    const WINDOWS: &str = "\\windows\\";
+    const SYSTEM32: &str = "system32\\";
+    let lower = path.to_ascii_lowercase();
+    let at = lower.find("\\windows\\system32\\")? + WINDOWS.len();
+    Some(PathBuf::from(format!(
+        "{}SysWOW64\\{}",
+        &path[..at],
+        &path[at + SYSTEM32.len()..]
+    )))
+}
+
+#[cfg(test)]
+#[test]
+fn a_system32_path_is_redirected_to_syswow64_and_no_other_path_is() {
+    assert_eq!(
+        wow64_redirected(r"C:\WINDOWS\System32\mshtml.dll"),
+        Some(PathBuf::from(r"C:\WINDOWS\SysWOW64\mshtml.dll"))
+    );
+    assert_eq!(
+        wow64_redirected(r"D:\Windows\system32\drivers\x.sys"),
+        Some(PathBuf::from(r"D:\Windows\SysWOW64\drivers\x.sys"))
+    );
+    assert_eq!(wow64_redirected(r"C:\Program Files\x\System32\a.dll"), None);
+    assert_eq!(wow64_redirected(r"C:\Windows\SysWOW64\a.dll"), None);
 }
 
 impl SearchPlan {
+    /// This plan, looking for a 32-bit process's `System32` paths under
+    /// `SysWOW64` first when `on`.
+    pub(crate) fn redirecting_wow64(mut self, on: bool) -> Self {
+        self.wow64_redirect = on;
+        self
+    }
+
     /// `options` with `_NT_SYMBOL_PATH` read from this process's
     /// environment when they ask for it.
     pub(crate) fn of(options: &DiskImageOptions) -> Self {
@@ -830,6 +874,7 @@ impl SearchPlan {
             stores,
             skipped,
             allow_any_recorded_path: options.allow_any_recorded_path,
+            wow64_redirect: false,
         }
     }
 }
@@ -947,7 +992,14 @@ pub(crate) fn search_for_identity(
                 looked.push(format!("{:?}: refused, {}", identity.path, shape.why()));
                 first_refusal.get_or_insert(refusal);
             }
-            _ => candidates.push(PathBuf::from(&identity.path)),
+            _ => {
+                if plan.wow64_redirect
+                    && let Some(redirected) = wow64_redirected(&identity.path)
+                {
+                    candidates.push(redirected);
+                }
+                candidates.push(PathBuf::from(&identity.path));
+            }
         }
         if usable_file_name(&identity.file_name) {
             candidates.extend(identity.candidates(stores));
