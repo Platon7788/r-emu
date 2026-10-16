@@ -716,6 +716,10 @@ mod oracle {
         use remu64::memory::Stretch;
         let captured = fixture();
         let loader = load(&captured.normal);
+        #[expect(
+            deprecated,
+            reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+        )]
         let view = loader.memory_with_disk_images();
         let (mut held_bytes, mut absent_bytes, mut stretches) = (0u64, 0u64, 0usize);
         for module in loader.get_modules() {
@@ -910,6 +914,10 @@ mod oracle {
         let captured = fixture();
         let address = PROCESS_STATE.as_ptr() as u64;
         let normal = load(&captured.normal);
+        #[expect(
+            deprecated,
+            reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+        )]
         let view = normal.memory_with_disk_images();
         assert!(
             view.dump().read_u64(address).is_err(),
@@ -946,10 +954,12 @@ mod oracle {
             "the IAT slot at {slot:#x} must not read the file's value"
         );
         let full = load(&captured.full);
-        assert_eq!(
-            full.memory_with_disk_images().read_u64(address).unwrap(),
-            PROCESS_VALUE
-        );
+        #[expect(
+            deprecated,
+            reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+        )]
+        let full_view = full.memory_with_disk_images();
+        assert_eq!(full_view.read_u64(address).unwrap(), PROCESS_VALUE);
     }
 
     #[test]

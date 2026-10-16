@@ -92,10 +92,14 @@ static int dump_mode(int argc, char **argv) {
     if (WaitForSingleObject(go, 120000) != WAIT_OBJECT_0) return 5;
     HANDLE file = CreateFileA(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return 6;
+    /* `normal-info`: MiniDumpNormal with the memory map, the cross-capture
+     * oracle's C3 (task ARCH-AUDIT-2a1). */
     MINIDUMP_TYPE type = strcmp(argv[5], "normal") == 0
                              ? MiniDumpNormal
-                             : (MINIDUMP_TYPE)(MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo |
-                                               MiniDumpWithThreadInfo);
+                             : strcmp(argv[5], "normal-info") == 0
+                                   ? (MINIDUMP_TYPE)(MiniDumpNormal | MiniDumpWithFullMemoryInfo)
+                                   : (MINIDUMP_TYPE)(MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo |
+                                                     MiniDumpWithThreadInfo);
     BOOL ok = MiniDumpWriteDump(process, pid, file, type, NULL, NULL, NULL);
     /* The reason, kept (task FLAKE-ROOT): the exit code alone said only that
      * the call failed. MiniDumpWriteDump reports an HRESULT through

@@ -399,8 +399,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 21);`.
-pub const FACTS_VERSION: u32 = 21;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 22);`.
+pub const FACTS_VERSION: u32 = 22;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -632,4 +632,17 @@ pub use crate::limits::{MAX_MODULE_SET_NAME, MAX_MODULE_SET_NAMES_PER_BASE};
 pub use crate::minidump_modules::{
     HeaderLayout, HeaderVerdict, ModuleCapture, ModuleExtent, ModuleName, ModuleNameSource,
     ModuleProvenance, ModuleSet, SetModule, TypedRun,
+};
+
+// ── One process, as captured, every byte with its origin (ARCH-AUDIT-2a1) ───────
+pub use crate::limits::{MAX_SNAPSHOT_MODULES, MAX_SNAPSHOT_PIECES, MAX_SNAPSHOT_THREADS};
+pub use crate::loader_written::{LoadConfigSlot, LoaderWrittenKind};
+pub use crate::origin::{
+    InitialKind, Origin, OriginClass, OriginSet, OriginSpan, ProducerEdit, ProducerEditKind,
+};
+pub use crate::piece_memory::{AddressWidth, Piece, PieceMemory, PieceRefusal};
+pub use crate::process_snapshot::{
+    DeclaredIdentity, LayoutCheck, ModulePart, PieceRef, ProcessSnapshot, RegionKind, RegionState,
+    SnapshotMemory, SnapshotModule, SnapshotParts, SnapshotProducer, SnapshotRefusal,
+    SnapshotRegion, SnapshotThread, ThreadPart,
 };

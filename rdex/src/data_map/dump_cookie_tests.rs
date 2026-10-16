@@ -42,7 +42,8 @@ fn fixture(altered: bool) -> (std::path::PathBuf, u64) {
     let path = dir.join("cookie_fixture.dll");
     std::fs::write(&path, &file).unwrap();
     let image = PeImage::load_at(&file, base).unwrap();
-    let bytes = image.image().get(0..0x5000).unwrap().into_owned();
+    let mut bytes = vec![0u8; 0x5000];
+    image.as_memory().read(base, &mut bytes).unwrap();
     let mut header = bytes[..0x1000].to_vec();
     if altered {
         let e_lfanew = u32::from_le_bytes(header[0x3c..0x40].try_into().unwrap()) as usize;

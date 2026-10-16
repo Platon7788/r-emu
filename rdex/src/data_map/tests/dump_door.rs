@@ -215,7 +215,7 @@ fn door(tag: &str, file: &[u8], ranges: &[(u64, Vec<u8>)]) -> DataMap {
         .iter()
         .find(|m| m.base == image.base())
         .expect("the witness is listed");
-    let memory = loader.memory_with_disk_images();
+    let memory = crate::minidump_modules::DumpWithDiskImages::new(&loader);
     assert!(
         memory.disk_image(image.base()).is_some(),
         "the fixture's file passes the identity check: {:?}",

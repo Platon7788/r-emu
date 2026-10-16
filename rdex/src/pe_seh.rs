@@ -706,8 +706,29 @@ pub(crate) fn primaries(
         };
         let from_entry = table[from];
         let chained = from_entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0
-            || read_unwind_info(memory, base, from_entry.unwind_info)
-                .is_ok_and(|info| info.flags & UNW_FLAG_CHAININFO != 0);
+            || match read_unwind_info(memory, base, from_entry.unwind_info) {
+                Ok(info) => info.flags & UNW_FLAG_CHAININFO != 0,
+                // A structure dropped because a page is not held is named
+                // (task ARCH-AUDIT-2a1, item (c)): its chain is not known,
+                // and the entry stays a function of its own, as before.
+                Err(error) => {
+                    let at = base.saturating_add(u64::from(from_entry.unwind_info));
+                    if matches!(
+                        memory.stretch_at(at),
+                        remu64::memory::Stretch::Absent { .. }
+                    ) {
+                        diagnostics.push(Refusal::note(
+                            format!("RUNTIME_FUNCTION at RVA {:#x}", entry.begin),
+                            format!(
+                                "the entry's UNWIND_INFO at RVA {:#x} lies on a page the memory does not hold, so whether it chains to a primary is not known; it is listed as a function of its own: {error:#}",
+                                from_entry.unwind_info
+                            ),
+                            diagnostics::STRUCTURE_ON_ABSENT_PAGE,
+                        ));
+                    }
+                    false
+                }
+            };
         let primary = if chained {
             match chain_parent(table, memory, base, from) {
                 Ok(parent) => parent.unwrap_or(from),

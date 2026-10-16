@@ -372,7 +372,7 @@ mod host {
             .candidates(&stores)
         };
 
-        let view = loader.memory_with_disk_images();
+        let view = DumpWithDiskImages::new(&loader);
         PROBES.with(|probes| probes.set(0));
 
         // Nothing has searched yet, and asking without searching does not.

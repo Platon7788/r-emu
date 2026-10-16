@@ -370,6 +370,13 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // honour. Windows x86-64 only; unset elsewhere it would skip and the gate
     // would still be green.
     ("RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE", "1"),
+    // `rdex/tests/cross_capture_host_oracle.rs`'s gate — task ARCH-AUDIT-2a1's
+    // acceptance (ORC-1a). Its reference is one parked process captured three
+    // ways (live reads as pieces, a full dump, a normal dump), at both widths:
+    // the x86 leg needs the 32-bit writer built by the x86 `cl.exe`. Windows
+    // x86-64 with the compilers; unset elsewhere it would skip and the gate
+    // would still be green.
+    ("RDEX_REQUIRE_CROSS_CAPTURE_ORACLE", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the

@@ -282,7 +282,7 @@ pub(super) fn of_module(
     options: &DataMapOptions,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<DataMap, Cancelled> {
-    let memory = loader.memory_with_disk_images();
+    let memory = DumpWithDiskImages::new(loader);
     let ceilings = Ceilings::default();
     let base = module.base;
     // The disk-image search reads and maps the module's file (348 MB for a

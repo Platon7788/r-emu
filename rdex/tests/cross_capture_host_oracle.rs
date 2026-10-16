@@ -1,0 +1,1601 @@
+//! ORC-1a, the cross-capture oracle: task ARCH-AUDIT-2a1's acceptance.
+//!
+//! One parked witness process is captured three ways while every one of its
+//! threads is suspended, and the three process snapshots must agree:
+//!
+//! * **C1, live**: `VirtualQueryEx` over the whole address space, every
+//!   committed page without `PAGE_GUARD` or `PAGE_NOACCESS` read through
+//!   `ReadProcessMemory` a page at a time (an unreadable page is a hole, named
+//!   by page and OS error, never zeros) and written to a piece file; modules
+//!   from `K32EnumProcessModulesEx`, threads with their TEBs, stacks and
+//!   contexts, both PEBs from `NtQueryInformationProcess` — then
+//!   `PieceMemory::map` → `SnapshotParts` → `ProcessSnapshot::from_parts`.
+//!   The live capture is a piece list: it goes through R37.1's own door.
+//! * **C2**: `MiniDumpWithFullMemory | MiniDumpWithFullMemoryInfo |
+//!   MiniDumpWithThreadInfo`, then `of_minidump`.
+//! * **C3**: `MiniDumpNormal | MiniDumpWithFullMemoryInfo`, then
+//!   `of_minidump` with default `DiskImageOptions` (this host's own files).
+//!
+//! The witness is `cxx_fixture/src/loaded_image.c`'s `rdex_park` in a
+//! `rundll32.exe` child: an IAT, a delay import resolved by a call, TLS,
+//! `/GS`, `/guard:cf`, 2a0's set of system DLLs loaded, a few heap objects,
+//! and sixteen bytes of its own `.rdata` inverted behind `VirtualProtect` (the
+//! positive control). Two legs: **x64** (`System32\rundll32.exe`, the 64-bit
+//! writer: `dump_fixture::write_dump_of`), and **x86** (the WoW64 child,
+//! dumped by a **32-bit** writer — `peb_teb_witness.exe` built for x86 — so
+//! the dump is the 32-bit view).
+//!
+//! The criteria A1..A6 are in the brief (`task-arch-audit-2a1-brief-v2.md`,
+//! "ORC-1a"); each is a function below, its floors and zero-caps beside it.
+//!
+//! Gate: `RDEX_REQUIRE_CROSS_CAPTURE_ORACLE=1`; Windows x86-64 with the
+//! compilers for both widths. The x86 leg not built is a failure under it,
+//! not a skip.
+
+mod cxx_fixture;
+#[allow(unused_imports)]
+mod dump_fixture;
+mod expected_modified;
+mod shared_tmp;
+
+const STRICT: &str = "RDEX_REQUIRE_CROSS_CAPTURE_ORACLE";
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[test]
+fn the_cross_capture_oracle_needs_a_windows_x86_64_host() {
+    assert!(dump_fixture::skip_unless_windows_x64(STRICT));
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod host {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use rdex::origin::{InitialKind, LoaderWrittenKind, Origin, OriginSet, OriginSpan};
+    use rdex::piece_memory::{AddressWidth, Piece, PieceMemory};
+    use rdex::process_snapshot::{
+        ModulePart, ProcessSnapshot, RegionKind, RegionState, SnapshotParts, SnapshotRegion,
+        ThreadPart,
+    };
+    use rdex::{DiskImageOptions, MinidumpLoader, PeImage, ProcessArchitecture};
+    use remu64::Permission;
+    use remu64::memory::{MemoryTrait, Stretch};
+    use sha2::{Digest, Sha256};
+
+    use super::STRICT;
+    use crate::cxx_fixture::{self, Target};
+    use crate::dump_fixture::{
+        self, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY, MINIDUMP_WITH_FULL_MEMORY_INFO,
+        MINIDUMP_WITH_THREAD_INFO,
+    };
+    use crate::expected_modified::{EXPECTED_MODIFIED, Within, export_address_table};
+    use crate::shared_tmp;
+
+    type Handle = *mut c_void;
+
+    #[allow(non_snake_case, dead_code)]
+    mod ffi {
+        use super::Handle;
+        use std::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        pub struct MemoryBasicInformation {
+            pub base_address: u64,
+            pub allocation_base: u64,
+            pub allocation_protect: u32,
+            pub partition_id: u16,
+            pub _pad: u16,
+            pub region_size: u64,
+            pub state: u32,
+            pub protect: u32,
+            pub kind: u32,
+            pub _pad2: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        pub struct ModuleInfo {
+            pub base: u64,
+            pub size: u32,
+            pub entry: u64,
+        }
+
+        #[repr(C)]
+        pub struct ThreadEntry32 {
+            pub size: u32,
+            pub usage: u32,
+            pub thread_id: u32,
+            pub owner_process_id: u32,
+            pub base_priority: i32,
+            pub delta_priority: i32,
+            pub flags: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        pub struct ThreadBasicInformation {
+            pub exit_status: i32,
+            pub teb: u64,
+            pub process: u64,
+            pub thread: u64,
+            pub affinity: u64,
+            pub priority: i32,
+            pub base_priority: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        pub struct ProcessBasicInformation {
+            pub exit_status: i64,
+            pub peb: u64,
+            pub affinity: u64,
+            pub base_priority: u64,
+            pub unique_process_id: u64,
+            pub parent: u64,
+        }
+
+        /// `CONTEXT` (x64): 0x4d0 bytes, 16-aligned.
+        #[repr(C, align(16))]
+        pub struct Context(pub [u8; 0x4d0]);
+
+        unsafe extern "system" {
+            pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+            pub fn OpenThread(access: u32, inherit: i32, tid: u32) -> Handle;
+            pub fn CloseHandle(handle: Handle) -> i32;
+            pub fn GetLastError() -> u32;
+            pub fn CreateEventW(
+                attributes: *mut c_void,
+                manual: i32,
+                initial: i32,
+                name: *const u16,
+            ) -> Handle;
+            pub fn SetEvent(event: Handle) -> i32;
+            pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+            pub fn ReadProcessMemory(
+                process: Handle,
+                address: *const c_void,
+                buffer: *mut c_void,
+                size: usize,
+                read: *mut usize,
+            ) -> i32;
+            pub fn VirtualQueryEx(
+                process: Handle,
+                address: *const c_void,
+                info: *mut MemoryBasicInformation,
+                length: usize,
+            ) -> usize;
+            pub fn K32EnumProcessModulesEx(
+                process: Handle,
+                modules: *mut Handle,
+                size: u32,
+                needed: *mut u32,
+                filter: u32,
+            ) -> i32;
+            pub fn K32GetModuleInformation(
+                process: Handle,
+                module: Handle,
+                info: *mut ModuleInfo,
+                size: u32,
+            ) -> i32;
+            pub fn K32GetModuleFileNameExW(
+                process: Handle,
+                module: Handle,
+                name: *mut u16,
+                size: u32,
+            ) -> u32;
+            pub fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> Handle;
+            pub fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+            pub fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
+            pub fn SuspendThread(thread: Handle) -> u32;
+            pub fn ResumeThread(thread: Handle) -> u32;
+            pub fn GetThreadContext(thread: Handle, context: *mut Context) -> i32;
+            pub fn Wow64GetThreadContext(thread: Handle, context: *mut u8) -> i32;
+            pub fn TerminateProcess(process: Handle, code: u32) -> i32;
+        }
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            pub fn NtQueryInformationThread(
+                thread: Handle,
+                class: u32,
+                info: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+            pub fn NtQueryInformationProcess(
+                process: Handle,
+                class: u32,
+                info: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+    }
+
+    const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+    const THREAD_ACCESS: u32 = 0x0002 | 0x0008 | 0x0040;
+    const TH32CS_SNAPTHREAD: u32 = 0x4;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_FREE: u32 = 0x1_0000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_GUARD: u32 = 0x100;
+    const PAGE: u64 = 0x1000;
+    /// `KUSER_SHARED_DATA`, mapped at one address in every process.
+    const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
+    /// The 2a0 set of system DLLs the witness loads.
+    const WIDENING: [&str; 4] = ["mshtml.dll", "dbghelp.dll", "winhttp.dll", "d3d11.dll"];
+    const FIXTURE_LINK: &[&str] = &["/DELAYLOAD:version.dll", "version.lib", "delayimp.lib"];
+    /// The positive control: `rdex_rdata_mark[16..32]`, inverted by the witness.
+    const CONTROL_OFFSET: u32 = 16;
+    const CONTROL_LEN: u32 = 16;
+
+    fn last_error() -> u32 {
+        // SAFETY: no arguments.
+        unsafe { ffi::GetLastError() }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // =======================================================================
+    // A1: captured bytes agree, but where a VOLATILE row says otherwise
+    // =======================================================================
+
+    /// Which addresses a [`Volatile`] row covers.
+    #[derive(Clone, Copy)]
+    enum Rule {
+        /// A fixed range.
+        Range(u64, u64),
+        /// A region the full dump's memory map says is `MEM_MAPPED` and
+        /// `PAGE_READONLY`.
+        MappedReadOnly,
+        /// From a WoW64 thread's 64-bit stack base (`TEB64.NtTib.StackBase`,
+        /// read live by C1) to the next page boundary: the thread's
+        /// `WOW64_CPURESERVED` area, which WoW64 keeps above the 64-bit stack.
+        Wow64CpuArea,
+    }
+
+    /// A range two captures may disagree in, with why (measured 2026-10-16;
+    /// each row's runs are counted and printed, a row no run matches is
+    /// printed, not failed).
+    struct Volatile {
+        rule: Rule,
+        evidence: &'static str,
+        written_by: &'static str,
+    }
+
+    const VOLATILE: &[Volatile] = &[
+        Volatile {
+            rule: Rule::Range(KUSER_SHARED_DATA, KUSER_SHARED_DATA + PAGE),
+            evidence: "KUSER_SHARED_DATA: InterruptTime, SystemTime, TickCount and their kin, updated by the kernel every clock tick whatever the process's threads do (18 runs x64, 20 x86 on the first run)",
+            written_by: "the kernel's clock interrupt",
+        },
+        Volatile {
+            rule: Rule::MappedReadOnly,
+            evidence: "views of shared sections mapped PAGE_READONLY into the process (the first run: allocations of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs, 179 runs) change while every thread of the process is suspended: the process cannot write them, so their writer is outside it (win32k's and csrss's shared GUI state is mapped read-only into every GUI process)",
+            written_by: "another process or the kernel, through the shared section",
+        },
+        Volatile {
+            rule: Rule::Wow64CpuArea,
+            evidence: "x86 leg only, the first run: in each WoW64 thread, between its 64-bit stack base (TEB64.NtTib.StackBase, e.g. 0x2faf4c0) and the page boundary above it, a flag word goes 02 to 03 and context words appear between the live read and the full dump; the WoW64 CPU area (WOW64_CPURESERVED) sits there, and both the live capture and the 32-bit writer read every thread's context, which goes through it",
+            written_by: "the thread-context reads of the captures themselves (Wow64GetThreadContext, the writer's GetThreadContext), through WoW64",
+        },
+    ];
+
+    /// The `VOLATILE` row covering `address`, if any.
+    fn volatile_row(c: &Captures, address: u64) -> Option<usize> {
+        VOLATILE.iter().position(|row| match row.rule {
+            Rule::Range(start, end) => start <= address && address < end,
+            Rule::MappedReadOnly => c.c2.regions().is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r.base <= address
+                        && address < r.base + r.size
+                        && r.kind == Some(RegionKind::Mapped)
+                        && r.protect == Some(0x02)
+                })
+            }),
+            Rule::Wow64CpuArea => c
+                .stack64_bases
+                .iter()
+                .any(|&base| base <= address && address < base.next_multiple_of(PAGE)),
+        })
+    }
+
+    // =======================================================================
+    // The witness and its captures
+    // =======================================================================
+
+    /// One leg: which width, and where its rundll32 and system DLLs live.
+    #[derive(Clone, Copy)]
+    struct Leg {
+        label: &'static str,
+        x86: bool,
+    }
+
+    impl Leg {
+        fn system(self) -> &'static str {
+            if self.x86 {
+                r"C:\Windows\SysWOW64"
+            } else {
+                r"C:\Windows\System32"
+            }
+        }
+        fn width(self) -> AddressWidth {
+            if self.x86 {
+                AddressWidth::Bits32
+            } else {
+                AddressWidth::Bits64
+            }
+        }
+        fn architecture(self) -> ProcessArchitecture {
+            if self.x86 {
+                ProcessArchitecture::X86
+            } else {
+                ProcessArchitecture::X64
+            }
+        }
+        /// One past the highest address C1 walks.
+        fn top(self) -> u64 {
+            if self.x86 { 1 << 32 } else { 0x7fff_ffff_0000 }
+        }
+    }
+
+    /// What one leg captured, and what could not be.
+    struct Captures {
+        c1: ProcessSnapshot,
+        c2: ProcessSnapshot,
+        c3: ProcessSnapshot,
+        loader2: MinidumpLoader<'static>,
+        loader3: MinidumpLoader<'static>,
+        /// The thread ids the child had, suspended.
+        threads: Vec<u32>,
+        /// Live pages C1 could not read: `(page, OS error)`.
+        unreadable: Vec<(u64, u32)>,
+        /// Threads whose context could not be read, named.
+        contexts_failed: Vec<String>,
+        /// The witness DLL's base and the control's RVA.
+        witness_base: u64,
+        control_rva: u32,
+        witness_dll: PathBuf,
+        /// x86 leg: each thread's 64-bit stack base (`TEB64.NtTib.StackBase`).
+        stack64_bases: Vec<u64>,
+    }
+
+    fn fixture(target: Target) -> Result<PathBuf, String> {
+        cxx_fixture::build("loaded_image.c", target.with_flags(&[], FIXTURE_LINK))
+            .map(|built| built.dll)
+            .map_err(|skip| {
+                skip.require(STRICT);
+                "the witness DLL could not be built here".to_string()
+            })
+    }
+
+    /// `peb_teb_witness.exe` built for x86: the 32-bit writer.
+    fn writer32() -> Result<PathBuf, String> {
+        let tool = cc::windows_registry::find_tool("i686-pc-windows-msvc", "cl.exe")
+            .ok_or("no cl.exe for i686")?;
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peb_teb_witness/peb_teb_witness.c");
+        let bytes = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        hasher.update(tool.path().to_string_lossy().as_bytes());
+        let key: String = hasher.finalize()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join("cross-capture-writer32")
+            .join(key);
+        if cache.join("peb_teb_witness.exe").is_file() {
+            return Ok(cache.join("peb_teb_witness.exe"));
+        }
+        let directory = shared_tmp::staging(&cache)?;
+        let exe = directory.join("peb_teb_witness.exe");
+        let mut command = Command::new(tool.path());
+        for (k, v) in tool.env() {
+            command.env(k, v);
+        }
+        command.current_dir(&directory);
+        command.args(["/nologo", "/W3", "/MD", "/O1"]);
+        command.arg(format!("/Fo{}\\", directory.display()));
+        command.arg(format!("/Fe{}", exe.display()));
+        command.arg(&source);
+        let output = command.output().map_err(|e| format!("cl.exe: {e}"))?;
+        if !output.status.success() || !exe.is_file() {
+            return Err(format!(
+                "the 32-bit writer did not build: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        shared_tmp::publish(&directory, &cache, "peb_teb_witness.exe")
+    }
+
+    /// The child, released and killed on drop.
+    struct Child {
+        child: std::process::Child,
+        process: Handle,
+        done: Handle,
+        threads: Vec<Handle>,
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            // SAFETY: handles this test opened, each closed once here.
+            unsafe {
+                for &thread in &self.threads {
+                    ffi::ResumeThread(thread);
+                    ffi::CloseHandle(thread);
+                }
+                ffi::SetEvent(self.done);
+                ffi::TerminateProcess(self.process, 0);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            // SAFETY: as above.
+            unsafe {
+                ffi::CloseHandle(self.process);
+                ffi::CloseHandle(self.done);
+            }
+        }
+    }
+
+    fn event(name: &str) -> Handle {
+        let name = wide(name);
+        // SAFETY: a NUL-terminated name; manual reset, not signalled.
+        let event = unsafe { ffi::CreateEventW(std::ptr::null_mut(), 1, 0, name.as_ptr()) };
+        assert!(!event.is_null(), "CreateEventW: OS error {}", last_error());
+        event
+    }
+
+    fn read_live(process: Handle, address: u64, buffer: &mut [u8]) -> Result<(), u32> {
+        let mut read = 0usize;
+        // SAFETY: a live process handle and a buffer of the length passed.
+        let ok = unsafe {
+            ffi::ReadProcessMemory(
+                process,
+                address as usize as *const c_void,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut read,
+            )
+        };
+        if ok != 0 && read == buffer.len() {
+            Ok(())
+        } else {
+            Err(last_error())
+        }
+    }
+
+    /// The module paths a 64-bit querier gets for a WoW64 process's 32-bit
+    /// system modules are under `System32` (the redirector's rule, applied
+    /// by hand: `loaded_image_host_oracle.rs`'s `mapped_file`).
+    fn mapped_file(path: &str, x86: bool) -> String {
+        let system = r"c:\windows\system32\";
+        if x86 && path.len() > system.len() && path[..system.len()].eq_ignore_ascii_case(system) {
+            format!(r"C:\Windows\SysWOW64\{}", &path[system.len()..])
+        } else {
+            path.to_string()
+        }
+    }
+
+    fn capture(leg: Leg) -> Result<Captures, String> {
+        let dll = fixture(if leg.x86 {
+            Target::MSVC_X86
+        } else {
+            Target::MSVC_X64
+        })?;
+        let writer32 = if leg.x86 { Some(writer32()?) } else { None };
+        let dir = shared_tmp::process_directory("cross-capture-").join(leg.label);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let tag = format!("rdex-cross-capture-{}-{}", leg.label, std::process::id());
+        let ready = event(&format!("{tag}-ready"));
+        let done = event(&format!("{tag}-done"));
+        let mut arguments = vec![format!("{tag}-ready"), format!("{tag}-done")];
+        arguments.extend(
+            WIDENING
+                .iter()
+                .map(|name| format!(r"{}\{name}", leg.system())),
+        );
+        let rundll32 = format!(r"{}\rundll32.exe", leg.system());
+        let child = Command::new(&rundll32)
+            .arg(format!("{},rdex_park", dll.display()))
+            .args(&arguments)
+            .spawn()
+            .map_err(|e| format!("starting {rundll32}: {e}"))?;
+        let pid = child.id();
+        // SAFETY: a pid this test just started.
+        let process = unsafe { ffi::OpenProcess(PROCESS_ALL_ACCESS, 0, pid) };
+        assert!(
+            !process.is_null(),
+            "OpenProcess({pid}): OS error {}",
+            last_error()
+        );
+        let mut child = Child {
+            child,
+            process,
+            done,
+            threads: Vec::new(),
+        };
+        // SAFETY: an event this test created.
+        let waited = unsafe { ffi::WaitForSingleObject(ready, 120_000) };
+        // SAFETY: as above, closed once.
+        unsafe { ffi::CloseHandle(ready) };
+        if waited != 0 {
+            return Err(format!(
+                "the {} child never signalled ready (wait {waited:#x}, status {:?}; exit 2..7 is rdex_park's own refusal)",
+                leg.label,
+                child.child.try_wait()
+            ));
+        }
+
+        // Every thread suspended (a toolhelp snapshot of the child's).
+        // SAFETY: a snapshot of every thread of the system.
+        let snapshot = unsafe { ffi::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        let mut entry = ffi::ThreadEntry32 {
+            size: std::mem::size_of::<ffi::ThreadEntry32>() as u32,
+            usage: 0,
+            thread_id: 0,
+            owner_process_id: 0,
+            base_priority: 0,
+            delta_priority: 0,
+            flags: 0,
+        };
+        let mut tids = Vec::new();
+        // SAFETY: the snapshot and an entry of the declared size.
+        let mut more = unsafe { ffi::Thread32First(snapshot, &mut entry) } != 0;
+        while more {
+            if entry.owner_process_id == pid {
+                tids.push(entry.thread_id);
+            }
+            // SAFETY: as above.
+            more = unsafe { ffi::Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: the snapshot, closed once.
+        unsafe { ffi::CloseHandle(snapshot) };
+        tids.sort_unstable();
+        for &tid in &tids {
+            // SAFETY: a thread of the child.
+            let thread = unsafe { ffi::OpenThread(THREAD_ACCESS, 0, tid) };
+            assert!(
+                !thread.is_null(),
+                "OpenThread({tid}): OS error {}",
+                last_error()
+            );
+            // SAFETY: as above.
+            let count = unsafe { ffi::SuspendThread(thread) };
+            assert_ne!(
+                count,
+                u32::MAX,
+                "SuspendThread({tid}): OS error {}",
+                last_error()
+            );
+            child.threads.push(thread);
+        }
+
+        let files = DiskImageOptions::new().nt_symbol_path(false);
+        // ---- C1, live ----
+        let pieces_path = dir.join("live.pieces");
+        let mut pieces_file = std::fs::File::create(&pieces_path).map_err(|e| e.to_string())?;
+        let mut pieces = Vec::new();
+        let mut regions = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut offset = 0u64;
+        let mut at = 0u64;
+        while at < leg.top() {
+            let mut info = ffi::MemoryBasicInformation::default();
+            // SAFETY: a live process handle and an out-parameter of the size passed.
+            let got = unsafe {
+                ffi::VirtualQueryEx(
+                    process,
+                    at as usize as *const c_void,
+                    &mut info,
+                    std::mem::size_of::<ffi::MemoryBasicInformation>(),
+                )
+            };
+            if got == 0 || info.region_size == 0 {
+                break;
+            }
+            let end = info
+                .base_address
+                .saturating_add(info.region_size)
+                .min(leg.top());
+            let state = match info.state {
+                MEM_COMMIT => RegionState::Committed,
+                MEM_RESERVE => RegionState::Reserved,
+                _ => RegionState::Free,
+            };
+            let mut row = SnapshotRegion::new(info.base_address, end - info.base_address, state);
+            if info.state != MEM_FREE {
+                row = row
+                    .protect(info.protect)
+                    .allocation_base(info.allocation_base);
+                row = match info.kind {
+                    0x100_0000 => row.kind(RegionKind::Image),
+                    0x4_0000 => row.kind(RegionKind::Mapped),
+                    0x2_0000 => row.kind(RegionKind::Private),
+                    _ => row,
+                };
+            }
+            regions.push(row);
+            if info.state == MEM_COMMIT
+                && info.protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+                && info.protect != 0
+            {
+                let mut page = info.base_address;
+                let mut run: Option<(u64, u64)> = None;
+                let mut buffer = vec![0u8; PAGE as usize];
+                while page < end {
+                    match read_live(process, page, &mut buffer) {
+                        Ok(()) => {
+                            pieces_file.write_all(&buffer).map_err(|e| e.to_string())?;
+                            run = Some(match run {
+                                Some((start, file_at)) => (start, file_at),
+                                None => (page, offset),
+                            });
+                            offset += PAGE;
+                        }
+                        Err(error) => {
+                            unreadable.push((page, error));
+                            if let Some((start, file_at)) = run.take() {
+                                pieces.push(Piece::new(
+                                    start,
+                                    page - start,
+                                    &pieces_path,
+                                    file_at,
+                                    Permission::READ,
+                                ));
+                            }
+                        }
+                    }
+                    page += PAGE;
+                }
+                if let Some((start, file_at)) = run {
+                    pieces.push(Piece::new(
+                        start,
+                        end - start,
+                        &pieces_path,
+                        file_at,
+                        Permission::READ,
+                    ));
+                }
+            }
+            at = end;
+        }
+        drop(pieces_file);
+        let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
+            .memory(PieceMemory::map(pieces, leg.width()).map_err(|e| e.to_string())?)
+            .regions(regions)
+            .files(files.clone());
+        // Modules.
+        let mut handles = vec![std::ptr::null_mut::<c_void>(); 1024];
+        let mut needed = 0u32;
+        let filter = 3;
+        // SAFETY: a buffer of the size passed.
+        let ok = unsafe {
+            ffi::K32EnumProcessModulesEx(
+                process,
+                handles.as_mut_ptr(),
+                (handles.len() * 8) as u32,
+                &mut needed,
+                filter,
+            )
+        };
+        assert!(
+            ok != 0,
+            "K32EnumProcessModulesEx: OS error {}",
+            last_error()
+        );
+        handles.truncate((needed / 8) as usize);
+        let mut witness_base = 0;
+        for &module in &handles {
+            let mut info = ffi::ModuleInfo::default();
+            // SAFETY: a module handle of the child and an out-parameter of the size passed.
+            let ok = unsafe {
+                ffi::K32GetModuleInformation(
+                    process,
+                    module,
+                    &mut info,
+                    std::mem::size_of::<ffi::ModuleInfo>() as u32,
+                )
+            };
+            assert!(
+                ok != 0,
+                "K32GetModuleInformation: OS error {}",
+                last_error()
+            );
+            let mut name = vec![0u16; 1024];
+            // SAFETY: a buffer of the length passed.
+            let len =
+                unsafe { ffi::K32GetModuleFileNameExW(process, module, name.as_mut_ptr(), 1024) };
+            // The redirector's rule applies to a 32-bit image only (wow64cpu.dll,
+            // 64-bit, is listed below 4 GiB too).
+            let mut header = [0u8; 0x400];
+            let is_pe32 = read_live(process, info.base, &mut header).is_ok() && {
+                let e_lfanew = u32::from_le_bytes(header[0x3c..0x40].try_into().unwrap()) as usize;
+                header.get(e_lfanew + 4..e_lfanew + 6) == Some(&[0x4c, 0x01][..])
+            };
+            let path = mapped_file(
+                &String::from_utf16_lossy(&name[..len as usize]),
+                leg.x86 && is_pe32,
+            );
+            let file_name = path.rsplit('\\').next().unwrap_or(&path).to_string();
+            // The x86 leg is the 32-bit view: every module below 4 GiB, as the
+            // 32-bit writer lists them (wow64cpu.dll, 64-bit, among them).
+            if leg.x86 && info.base + u64::from(info.size) > leg.top() {
+                continue;
+            }
+            if file_name.eq_ignore_ascii_case("loaded_image.dll") {
+                witness_base = info.base;
+            }
+            parts = parts.module(
+                ModulePart::new(info.base, u64::from(info.size), file_name).recorded_path(path),
+            );
+        }
+        // Threads: TEBs, stacks, contexts.
+        let mut contexts_failed = Vec::new();
+        let mut stack64_bases = Vec::new();
+        for (index, &tid) in tids.iter().enumerate() {
+            let thread = child.threads[index];
+            let mut basic = ffi::ThreadBasicInformation::default();
+            // SAFETY: a thread handle and an out-parameter of the size passed.
+            let status = unsafe {
+                ffi::NtQueryInformationThread(
+                    thread,
+                    0,
+                    (&mut basic as *mut ffi::ThreadBasicInformation).cast(),
+                    std::mem::size_of::<ffi::ThreadBasicInformation>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(status, 0, "NtQueryInformationThread({tid})");
+            let teb64 = basic.teb;
+            if leg.x86 {
+                let mut base64 = [0u8; 8];
+                if read_live(process, teb64 + 8, &mut base64).is_ok() {
+                    stack64_bases.push(u64::from_le_bytes(base64));
+                }
+            }
+            let (teb, base_at, limit_at, word) = if leg.x86 {
+                (
+                    teb64 + 0x2000,
+                    teb64 + 0x2000 + 4,
+                    teb64 + 0x2000 + 8,
+                    4usize,
+                )
+            } else {
+                (teb64, teb64 + 8, teb64 + 0x10, 8usize)
+            };
+            let mut word_bytes = [0u8; 8];
+            let read_word = |at: u64, bytes: &mut [u8; 8]| -> Option<u64> {
+                read_live(process, at, &mut bytes[..word]).ok()?;
+                Some(u64::from_le_bytes(*bytes) & if word == 4 { 0xffff_ffff } else { u64::MAX })
+            };
+            let high = read_word(base_at, &mut word_bytes);
+            let low = read_word(limit_at, &mut word_bytes);
+            let mut part = ThreadPart::new(tid).teb(teb);
+            if leg.x86 {
+                part = part.teb64(teb64);
+            }
+            if let (Some(low), Some(high)) = (low, high) {
+                part = part.stack(low, high);
+            }
+            let context_ok = if leg.x86 {
+                let mut context = vec![0u8; 0x2cc];
+                context[..4].copy_from_slice(&0x0001_0007u32.to_le_bytes());
+                // SAFETY: a WoW64 thread handle and a WOW64_CONTEXT-sized buffer.
+                unsafe { ffi::Wow64GetThreadContext(thread, context.as_mut_ptr()) != 0 }
+            } else {
+                let mut context = ffi::Context([0; 0x4d0]);
+                context.0[0x30..0x34].copy_from_slice(&0x0010_000Bu32.to_le_bytes());
+                // SAFETY: a thread handle and a live 16-aligned CONTEXT.
+                unsafe { ffi::GetThreadContext(thread, &mut context) != 0 }
+            };
+            if !context_ok {
+                contexts_failed.push(format!("thread {tid}: OS error {}", last_error()));
+            }
+            parts = parts.thread(part);
+        }
+        // PEBs.
+        let mut basic = ffi::ProcessBasicInformation::default();
+        // SAFETY: the child's handle and an out-parameter of the size passed.
+        let status = unsafe {
+            ffi::NtQueryInformationProcess(
+                process,
+                0,
+                (&mut basic as *mut ffi::ProcessBasicInformation).cast(),
+                std::mem::size_of::<ffi::ProcessBasicInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            status, 0,
+            "NtQueryInformationProcess(ProcessBasicInformation)"
+        );
+        let mut peb32 = 0u64;
+        // SAFETY: as above.
+        let status = unsafe {
+            ffi::NtQueryInformationProcess(
+                process,
+                26,
+                (&mut peb32 as *mut u64).cast(),
+                8,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(
+            status, 0,
+            "NtQueryInformationProcess(ProcessWow64Information)"
+        );
+        parts = parts.declared_environment_blocks((peb32 != 0).then_some(peb32), Some(basic.peb));
+        let c1 = ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())?;
+
+        // ---- C2 and C3 ----
+        let full = dir.join("full.dmp");
+        let normal = dir.join("normal.dmp");
+        match &writer32 {
+            None => {
+                dump_fixture::write_dump_of(
+                    process,
+                    pid,
+                    &full,
+                    MINIDUMP_WITH_FULL_MEMORY
+                        | MINIDUMP_WITH_FULL_MEMORY_INFO
+                        | MINIDUMP_WITH_THREAD_INFO,
+                );
+                dump_fixture::write_dump_of(
+                    process,
+                    pid,
+                    &normal,
+                    MINIDUMP_NORMAL | MINIDUMP_WITH_FULL_MEMORY_INFO,
+                );
+            }
+            Some(writer) => {
+                for (path, kind) in [(&full, "full"), (&normal, "normal-info")] {
+                    let go_name = format!("Local\\{tag}-go-{kind}");
+                    let go = event(&go_name);
+                    // SAFETY: an event this test created.
+                    unsafe { ffi::SetEvent(go) };
+                    let status = Command::new(writer)
+                        .arg("--dump")
+                        .arg(pid.to_string())
+                        .arg(path)
+                        .arg(&go_name)
+                        .arg(kind)
+                        .status()
+                        .map_err(|e| format!("the 32-bit writer: {e}"))?;
+                    // SAFETY: as above, closed once.
+                    unsafe { ffi::CloseHandle(go) };
+                    if !status.success() {
+                        return Err(format!("the 32-bit writer exited {status} writing {kind}"));
+                    }
+                }
+            }
+        }
+        let loader2 = MinidumpLoader::load(&full).map_err(|e| format!("{e:#}"))?;
+        let loader3 = MinidumpLoader::load(&normal).map_err(|e| format!("{e:#}"))?;
+        let c2 = loader2.snapshot(&files).map_err(|e| e.to_string())?;
+        let c3 = loader3
+            .snapshot(&DiskImageOptions::default())
+            .map_err(|e| e.to_string())?;
+        drop(child);
+
+        let image = PeImage::load_at(
+            &std::fs::read(&dll).map_err(|e| e.to_string())?,
+            witness_base,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        let mark = rdex::read_pe_exports(&image)
+            .map_err(|e| format!("{e:#}"))?
+            .into_iter()
+            .find(|export| export.names().any(|name| name == "rdex_rdata_mark"))
+            .ok_or("the witness exports rdex_rdata_mark")?;
+        let control_rva = match mark.target {
+            rdex::PeExportTarget::Address { rva } => rva + CONTROL_OFFSET,
+            other => return Err(format!("rdex_rdata_mark is {other:?}")),
+        };
+        Ok(Captures {
+            c1,
+            c2,
+            c3,
+            loader2,
+            loader3,
+            threads: tids,
+            unreadable,
+            contexts_failed,
+            witness_base,
+            control_rva,
+            witness_dll: dll,
+            stack64_bases,
+        })
+    }
+
+    // =======================================================================
+    // The criteria
+    // =======================================================================
+
+    /// What a leg found, for the floors, the caps and the print.
+    #[derive(Default)]
+    struct Report {
+        failures: Vec<String>,
+        notes: Vec<String>,
+        a1_bytes: u64,
+        a1_volatile_hits: Vec<usize>,
+        a3_bytes: u64,
+        a4_differing: BTreeMap<String, u64>,
+        a5_spans: BTreeMap<String, usize>,
+        modules: usize,
+        threads: usize,
+        control_found: bool,
+        readers_equal: usize,
+        readers_refused_by_origin: usize,
+    }
+
+    /// `[start, end)` of `a` and `b`, intersected.
+    fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let (mut i, mut j) = (0, 0);
+        let mut out = Vec::new();
+        while i < a.len() && j < b.len() {
+            let start = a[i].0.max(b[j].0);
+            let end = a[i].1.min(b[j].1);
+            if start < end {
+                out.push((start, end));
+            }
+            if a[i].1 < b[j].1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        out
+    }
+
+    /// `a` minus `b`.
+    fn subtract(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for &(start, end) in a {
+            let mut at = start;
+            for &(s, e) in b.iter().filter(|&&(s, e)| s < end && start < e) {
+                if at < s {
+                    out.push((at, s));
+                }
+                at = at.max(e);
+            }
+            if at < end {
+                out.push((at, end));
+            }
+        }
+        out
+    }
+
+    fn read_all(
+        snapshot: &ProcessSnapshot,
+        set: OriginSet,
+        start: u64,
+        end: u64,
+    ) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; (end - start) as usize];
+        snapshot.memory(set).read(start, &mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// The memory-map row of `snapshot` holding `address`, as a phrase.
+    fn region_of(snapshot: &ProcessSnapshot, address: u64) -> String {
+        let row = snapshot.regions().and_then(|rows| {
+            rows.iter()
+                .find(|r| r.base <= address && address < r.base + r.size)
+        });
+        let module = snapshot
+            .modules()
+            .iter()
+            .find(|m| m.base <= address && address < m.base + m.size)
+            .map(|m| m.name.clone());
+        match row {
+            Some(row) => format!(
+                "region {:#x}+{:#x} {:?} {:?} protect {:x?} allocation {:x?} module {module:?}",
+                row.base, row.size, row.state, row.kind, row.protect, row.allocation_base
+            ),
+            None => format!("no region; module {module:?}"),
+        }
+    }
+
+    /// A1: wherever two captures both hold bytes, the bytes are equal, but in
+    /// a [`VOLATILE`] row.
+    fn a1(c: &Captures, report: &mut Report) {
+        report.a1_volatile_hits = vec![0; VOLATILE.len()];
+        let named = [("C1", &c.c1), ("C2", &c.c2), ("C3", &c.c3)];
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let both = intersect(named[i].1.captured_ranges(), named[j].1.captured_ranges());
+            for (start, end) in both {
+                let mut at = start;
+                while at < end {
+                    let stop = (at + 0x10_0000).min(end);
+                    let (Some(x), Some(y)) = (
+                        read_all(named[i].1, OriginSet::CURRENT, at, stop),
+                        read_all(named[j].1, OriginSet::CURRENT, at, stop),
+                    ) else {
+                        report.failures.push(format!(
+                            "A1: [{at:#x}, {stop:#x}) is captured by {} and {} and a CURRENT read of it failed",
+                            named[i].0, named[j].0
+                        ));
+                        at = stop;
+                        continue;
+                    };
+                    report.a1_bytes += x.len() as u64;
+                    let mut k = 0;
+                    while k < x.len() {
+                        if x[k] == y[k] {
+                            k += 1;
+                            continue;
+                        }
+                        let run_start = k;
+                        while k < x.len() && x[k] != y[k] {
+                            k += 1;
+                        }
+                        let address = at + run_start as u64;
+                        match volatile_row(c, address) {
+                            Some(row) => report.a1_volatile_hits[row] += 1,
+                            None => report.failures.push(format!(
+                                "A1: {} and {} differ at [{address:#x}, {:#x}) ({}): {:02x?} against {:02x?}",
+                                named[i].0,
+                                named[j].0,
+                                at + k as u64,
+                                region_of(&c.c2, address),
+                                &x[run_start..k.min(run_start + 16)],
+                                &y[run_start..k.min(run_start + 16)]
+                            )),
+                        }
+                    }
+                    at = stop;
+                }
+            }
+        }
+    }
+
+    /// A2: C3's captured bytes are C2's; C1's and C2's are the same set.
+    fn a2(c: &Captures, report: &mut Report) {
+        let outside = subtract(c.c3.captured_ranges(), c.c2.captured_ranges());
+        for (start, end) in outside {
+            report.failures.push(format!(
+                "A2: C3 captured [{start:#x}, {end:#x}), which C2 did not"
+            ));
+        }
+        for (what, a, b) in [
+            ("C1 not C2", c.c1.captured_ranges(), c.c2.captured_ranges()),
+            ("C2 not C1", c.c2.captured_ranges(), c.c1.captured_ranges()),
+        ] {
+            for (start, end) in subtract(a, b) {
+                report.failures.push(format!(
+                    "A2: [{start:#x}, {end:#x}) is captured by {what}: {:?} in C2's map",
+                    c.c2.origin_at(start)
+                ));
+            }
+        }
+        // A live page C1 could not read that the full dump holds (cap 0).
+        for &(page, error) in &c.unreadable {
+            if c.c2.origin_at(page).origin == Origin::Captured {
+                report.failures.push(format!(
+                    "A2: the live page {page:#x} was unreadable (OS error {error}) and the full dump holds it"
+                ));
+            }
+        }
+    }
+
+    /// Every origin span of `[start, end)` in `snapshot`.
+    fn spans(snapshot: &ProcessSnapshot, start: u64, end: u64) -> Vec<OriginSpan> {
+        let mut out = Vec::new();
+        let mut at = start;
+        while at < end {
+            let span = snapshot.origin_at(at);
+            if span.end <= at {
+                break;
+            }
+            out.push(span);
+            at = span.end;
+        }
+        out
+    }
+
+    /// A3 and A4: C3's inferred bytes are C2's but where 2a0's classifier
+    /// says `Modified` and a row of `EXPECTED_MODIFIED` names it (or it is
+    /// the positive control); C3's initial bytes may differ, counted per kind.
+    fn a3_a4(c: &Captures, leg: Leg, report: &mut Report) {
+        let captured2 = c.c2.captured_ranges().to_vec();
+        for module in c.c3.modules() {
+            let base = module.base;
+            let image =
+                c.c3.module_file(base, &rdex::cancel::ReadOptions::new())
+                    .ok()
+                    .flatten();
+            let Some(image) = image else {
+                report.notes.push(format!(
+                    "A3: {} at {base:#x} has no file in C3: {:?}",
+                    module.name,
+                    module.file_outcome_if_searched()
+                ));
+                continue;
+            };
+            let name = module.name.to_ascii_lowercase();
+            for span in spans(&c.c3, base, base + module.size) {
+                for (start, end) in intersect(&[(span.start, span.end)], &captured2) {
+                    let (Some(c3_bytes), Some(c2_bytes)) = (
+                        read_all(&c.c3, OriginSet::IMAGE, start, end),
+                        read_all(&c.c2, OriginSet::CURRENT, start, end),
+                    ) else {
+                        continue;
+                    };
+                    match span.origin {
+                        Origin::FileInferred | Origin::ZeroFill => {
+                            report.a3_bytes += c3_bytes.len() as u64;
+                            if c3_bytes == c2_bytes {
+                                continue;
+                            }
+                            let rva = (start - base) as u32;
+                            let runs =
+                                rdex::classify_differences_for_oracle(image, base, rva, &c2_bytes)
+                                    .unwrap_or_default();
+                            for (run_rva, len, verdict) in runs {
+                                if verdict != "modified" {
+                                    continue;
+                                }
+                                let is_control = base == c.witness_base
+                                    && run_rva >= c.control_rva
+                                    && run_rva + len <= c.control_rva + CONTROL_LEN;
+                                if is_control {
+                                    report.control_found = true;
+                                    continue;
+                                }
+                                let section = image
+                                    .sections()
+                                    .iter()
+                                    .find(|s| s.rva <= run_rva && run_rva < s.rva + s.mapped_size)
+                                    .map(|s| s.name.clone())
+                                    .unwrap_or_default();
+                                let eat = export_address_table(image);
+                                let named = EXPECTED_MODIFIED.iter().any(|row| {
+                                    row.is_64_bit != leg.x86
+                                        && row.module == name
+                                        && row.section == section
+                                        && match row.within {
+                                            Within::Section => true,
+                                            Within::ExportAddressTable => {
+                                                eat.as_ref().is_some_and(|eat| {
+                                                    eat.start <= run_rva as usize
+                                                        && (run_rva + len) as usize <= eat.end
+                                                })
+                                            }
+                                        }
+                                });
+                                if !named {
+                                    report.failures.push(format!(
+                                        "A3: C3 infers {name} RVA {run_rva:#x}+{len:#x} ({section}) from the file, and C2 holds other bytes there that no EXPECTED_MODIFIED row names"
+                                    ));
+                                }
+                            }
+                        }
+                        Origin::FileInitial(kind) => {
+                            let differing = c3_bytes
+                                .iter()
+                                .zip(&c2_bytes)
+                                .filter(|(a, b)| a != b)
+                                .count() as u64;
+                            let key = match kind {
+                                InitialKind::Writable => "Writable".to_string(),
+                                InitialKind::LoaderWritten(lw) => {
+                                    format!("LoaderWritten({})", lw.name())
+                                }
+                                other => format!("{other:?}"),
+                            };
+                            *report.a4_differing.entry(key).or_default() += differing;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !report.control_found {
+            report.failures.push(format!(
+                "A3: the positive control (loaded_image.dll RVA {:#x}+16, inverted by the witness) was not found Modified",
+                c.control_rva
+            ));
+        }
+        let iat = report
+            .a4_differing
+            .get(&format!("LoaderWritten({})", LoaderWrittenKind::Iat.name()))
+            .copied()
+            .unwrap_or(0);
+        let writable = report.a4_differing.get("Writable").copied().unwrap_or(0);
+        if iat == 0 || writable == 0 {
+            report.failures.push(format!(
+                "A4 floor: {iat} differing IAT bytes and {writable} differing writable bytes; at least one of each"
+            ));
+        }
+    }
+
+    const PRESETS: [(&str, OriginSet); 3] = [
+        ("CURRENT", OriginSet::CURRENT),
+        ("IMAGE_STATIC", OriginSet::IMAGE_STATIC),
+        ("IMAGE", OriginSet::IMAGE),
+    ];
+
+    fn class(origin: Origin) -> String {
+        match origin {
+            Origin::FileInitial(InitialKind::LoaderWritten(_)) => {
+                "FileInitial(LoaderWritten)".into()
+            }
+            Origin::ProducerEdit(_) => "ProducerEdit".into(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// A5: in every module and across the whole memory map, a read succeeds
+    /// exactly when the set accepts the span's origin, and `stretch_at` says
+    /// the same.
+    fn a5(c: &Captures, leg: Leg, report: &mut Report) {
+        for (label, snapshot) in [("C1", &c.c1), ("C2", &c.c2), ("C3", &c.c3)] {
+            let mut ranges: Vec<(u64, u64)> = snapshot
+                .modules()
+                .iter()
+                .map(|m| (m.base, m.base + m.size))
+                .collect();
+            if let Some(rows) = snapshot.regions() {
+                ranges.extend(
+                    rows.iter()
+                        .map(|r| (r.base, (r.base + r.size).min(leg.top()))),
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for (start, end) in ranges {
+                for span in spans(snapshot, start, end) {
+                    if !seen.insert((span.start, span.end)) {
+                        continue;
+                    }
+                    *report.a5_spans.entry(class(span.origin)).or_default() += 1;
+                    let stop = span.end.min(span.start + (4 << 20));
+                    for (name, set) in PRESETS {
+                        let accepted = set.accepts(span.origin);
+                        let memory = snapshot.memory(set);
+                        let mut byte = [0u8; 1];
+                        let first = memory.read(span.start, &mut byte).is_ok();
+                        let last = memory.read(stop - 1, &mut byte).is_ok();
+                        let mut whole = vec![0u8; (stop - span.start) as usize];
+                        let all = memory.read(span.start, &mut whole).is_ok();
+                        let (held, stretch_end) = match memory.stretch_at(span.start) {
+                            Stretch::Held { end } | Stretch::Zero { end } => (true, end),
+                            Stretch::Absent { end } => (false, end),
+                            _ => (false, u64::MAX),
+                        };
+                        if first != accepted
+                            || last != accepted
+                            || all != accepted
+                            || held != accepted
+                            || stretch_end > span.end
+                        {
+                            report.failures.push(format!(
+                                "A5 {label}: [{:#x}, {:#x}) is {:?}; {name} reads {first}/{last}/{all}, stretch {held} to {stretch_end:#x}",
+                                span.start, span.end, span.origin
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for class in [
+            "Captured",
+            "FileInferred",
+            "FileInitial(Writable)",
+            "FileInitial(LoaderWritten)",
+            "ZeroFill",
+            "Reserved",
+            "NotCaptured",
+            "Free",
+        ] {
+            if report.a5_spans.get(class).copied().unwrap_or(0) == 0 {
+                report
+                    .failures
+                    .push(format!("A5 floor: no span of {class}"));
+            }
+        }
+    }
+
+    /// A6: modules, threads, PEBs, call stacks and readers agree.
+    fn a6(c: &Captures, report: &mut Report) {
+        let modules = |s: &ProcessSnapshot| -> BTreeSet<(u64, u64, String)> {
+            s.modules()
+                .iter()
+                .map(|m| (m.base, m.size, m.name.to_ascii_lowercase()))
+                .collect()
+        };
+        let (m1, m2, m3) = (modules(&c.c1), modules(&c.c2), modules(&c.c3));
+        report.modules = m1.len();
+        for (what, a, b) in [("C1/C2", &m1, &m2), ("C2/C3", &m2, &m3)] {
+            for missing in a.symmetric_difference(b) {
+                let side = if a.contains(missing) {
+                    "the first only"
+                } else {
+                    "the second only"
+                };
+                report.failures.push(format!(
+                    "A6: the module lists {what} differ in {missing:x?} ({side})"
+                ));
+            }
+        }
+        let threads = |s: &ProcessSnapshot| -> BTreeMap<u32, (Option<u64>, Option<u64>)> {
+            s.threads()
+                .iter()
+                .map(|t| (t.id, (t.teb, t.stack.map(|(_, high)| high))))
+                .collect()
+        };
+        let (t1, t2, t3) = (threads(&c.c1), threads(&c.c2), threads(&c.c3));
+        report.threads = t1.len();
+        let ids =
+            |t: &BTreeMap<u32, (Option<u64>, Option<u64>)>| t.keys().copied().collect::<Vec<_>>();
+        if ids(&t1) != c.threads || ids(&t2) != c.threads || ids(&t3) != c.threads {
+            report.failures.push(format!(
+                "A6: thread ids C1 {:?} C2 {:?} C3 {:?}, suspended {:?}",
+                ids(&t1),
+                ids(&t2),
+                ids(&t3),
+                c.threads
+            ));
+        }
+        for (id, (teb, high)) in &t1 {
+            for (what, other) in [("C2", &t2), ("C3", &t3)] {
+                if let Some((teb_other, high_other)) = other.get(id)
+                    && (teb != teb_other || high != high_other)
+                {
+                    report.failures.push(format!(
+                        "A6: thread {id}: C1 TEB {teb:x?} stack top {high:x?}, {what} TEB {teb_other:x?} stack top {high_other:x?}"
+                    ));
+                }
+            }
+        }
+        // PEBs where proven.
+        let (b1, b2, b3) = (
+            c.c1.environment_blocks(),
+            c.c2.environment_blocks(),
+            c.c3.environment_blocks(),
+        );
+        for (what, a, b) in [
+            ("C1/C2 32", b1.peb32(), b2.peb32()),
+            ("C1/C2 64", b1.peb64(), b2.peb64()),
+            ("C2/C3 32", b2.peb32(), b3.peb32()),
+            ("C2/C3 64", b2.peb64(), b3.peb64()),
+        ] {
+            if let (Some(a), Some(b)) = (a, b)
+                && a != b
+            {
+                report
+                    .failures
+                    .push(format!("A6: the PEBs {what} differ: {a:#x} against {b:#x}"));
+            }
+        }
+        // Call stacks, the old door, C2 against C3.
+        for &tid in &c.threads {
+            let walk = |loader: &MinidumpLoader<'static>| -> Option<Vec<(u64, u64)>> {
+                loader
+                    .call_stack_of(tid, 64)
+                    .ok()
+                    .map(|frames| frames.iter().map(|f| (f.rip, f.rsp)).collect())
+            };
+            let (s2, s3) = (walk(&c.loader2), walk(&c.loader3));
+            if s2 != s3 {
+                report.failures.push(format!(
+                    "A6: thread {tid}'s call stack: C2 {s2:x?}, C3 {s3:x?}"
+                ));
+            }
+        }
+        // Readers over IMAGE, C3 against C2.
+        for module in c.c2.modules() {
+            let base = module.base;
+            let refused_by_origin = || {
+                spans(&c.c3, base, base + module.size)
+                    .iter()
+                    .any(|span| !OriginSet::IMAGE.accepts(span.origin))
+            };
+            let (m2, m3) = (c.c2.memory(OriginSet::IMAGE), c.c3.memory(OriginSet::IMAGE));
+            let answers: Vec<(&str, String, String)> = vec![
+                (
+                    "exports",
+                    format!("{:?}", rdex::read_pe_exports_from_memory(&m2, base).ok()),
+                    format!("{:?}", rdex::read_pe_exports_from_memory(&m3, base).ok()),
+                ),
+                (
+                    "imports",
+                    format!("{:?}", rdex::read_pe_imports_from_memory(&m2, base).ok()),
+                    format!("{:?}", rdex::read_pe_imports_from_memory(&m3, base).ok()),
+                ),
+                (
+                    "delay imports",
+                    format!(
+                        "{:?}",
+                        rdex::read_pe_delay_imports_from_memory(&m2, base).ok()
+                    ),
+                    format!(
+                        "{:?}",
+                        rdex::read_pe_delay_imports_from_memory(&m3, base).ok()
+                    ),
+                ),
+                (
+                    ".pdata",
+                    format!(
+                        "{:?}",
+                        rdex::read_pe_exception_directory_from_memory(&m2, base).ok()
+                    ),
+                    format!(
+                        "{:?}",
+                        rdex::read_pe_exception_directory_from_memory(&m3, base).ok()
+                    ),
+                ),
+            ];
+            for (reader, a, b) in answers {
+                if a == b {
+                    report.readers_equal += 1;
+                } else if b == "None" && refused_by_origin() {
+                    report.readers_refused_by_origin += 1;
+                } else {
+                    report.failures.push(format!(
+                        "A6: the {reader} of {} at {base:#x} differ, C2 against C3 over IMAGE",
+                        module.name
+                    ));
+                }
+            }
+        }
+    }
+
+    fn run_leg(leg: Leg) {
+        if dump_fixture::skip_unless_windows_x64(STRICT) {
+            return;
+        }
+        let captures = match capture(leg) {
+            Ok(captures) => captures,
+            Err(why) => {
+                // Captures that failed (cap 0): a failure, named, under the
+                // strict variable; a skip otherwise.
+                if std::env::var(STRICT).as_deref() == Ok("1") {
+                    panic!("{}: the captures failed: {why}", leg.label);
+                }
+                eprintln!("skipping the {} leg: {why}", leg.label);
+                return;
+            }
+        };
+        let mut report = Report::default();
+        a1(&captures, &mut report);
+        a2(&captures, &mut report);
+        a3_a4(&captures, leg, &mut report);
+        a5(&captures, leg, &mut report);
+        a6(&captures, &mut report);
+        if !captures.contexts_failed.is_empty() {
+            report.failures.push(format!(
+                "threads whose context could not be read (cap 0): {:?}",
+                captures.contexts_failed
+            ));
+        }
+        for module in captures.c1.modules() {
+            if captures
+                .c1
+                .module_file(module.base, &rdex::cancel::ReadOptions::new())
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                report.failures.push(format!(
+                    "a module whose file could not be read (cap 0): {} at {:#x}: {:?}",
+                    module.name,
+                    module.base,
+                    module.file_outcome_if_searched()
+                ));
+            }
+        }
+        eprintln!(
+            "{}: A1 {} bytes compared, volatile rows hit {:?}; A3 {} inferred bytes compared, control {}; A4 differing initial bytes {:?}; A5 spans {:?}; modules {}, threads {}; readers equal {}, refused by origin {}; witness {}",
+            leg.label,
+            report.a1_bytes,
+            report.a1_volatile_hits,
+            report.a3_bytes,
+            report.control_found,
+            report.a4_differing,
+            report.a5_spans,
+            report.modules,
+            report.threads,
+            report.readers_equal,
+            report.readers_refused_by_origin,
+            captures.witness_dll.display()
+        );
+        for (row, &hits) in VOLATILE.iter().zip(&report.a1_volatile_hits) {
+            let rule = match row.rule {
+                Rule::Range(start, end) => format!("[{start:#x}, {end:#x})"),
+                Rule::MappedReadOnly => "MEM_MAPPED PAGE_READONLY".to_string(),
+                Rule::Wow64CpuArea => "the WoW64 CPU area".to_string(),
+            };
+            eprintln!(
+                "{}: VOLATILE {rule}: {hits} runs ({}; written by {})",
+                leg.label, row.evidence, row.written_by
+            );
+        }
+        for note in &report.notes {
+            eprintln!("{}: NOTE {note}", leg.label);
+        }
+        assert!(
+            report.failures.is_empty(),
+            "{}: {} failures:\n{}",
+            leg.label,
+            report.failures.len(),
+            report.failures.join("\n")
+        );
+        let floors = Floors::of(leg);
+        assert!(
+            report.a1_bytes >= floors.a1_bytes,
+            "{}: A1 compared {} bytes, floor {}",
+            leg.label,
+            report.a1_bytes,
+            floors.a1_bytes
+        );
+        assert!(
+            report.modules >= floors.modules,
+            "{}: {} modules, floor {}",
+            leg.label,
+            report.modules,
+            floors.modules
+        );
+        assert!(
+            report.threads >= floors.threads,
+            "{}: {} threads, floor {}",
+            leg.label,
+            report.threads,
+            floors.threads
+        );
+    }
+
+    /// Floors, each the measured number at the first green, held below it.
+    struct Floors {
+        a1_bytes: u64,
+        modules: usize,
+        threads: usize,
+    }
+
+    impl Floors {
+        /// Measured 2026-10-16 at the first green: x64 94,988,896 bytes in A1,
+        /// 43 modules, 4 threads; x86 82,784,720 bytes, 47 modules, 4 threads.
+        /// The floors sit a little below: the system DLLs' sizes move with
+        /// Windows updates, the thread count with the loader's thread pool.
+        fn of(leg: Leg) -> Floors {
+            if leg.x86 {
+                Floors {
+                    a1_bytes: 70_000_000,
+                    modules: 44,
+                    threads: 4,
+                }
+            } else {
+                Floors {
+                    a1_bytes: 80_000_000,
+                    modules: 40,
+                    threads: 4,
+                }
+            }
+        }
+    }
+    #[test]
+    fn x64_three_captures_of_one_parked_process_agree() {
+        run_leg(Leg {
+            label: "x64",
+            x86: false,
+        });
+    }
+
+    #[test]
+    fn x86_three_captures_of_one_parked_wow64_process_agree() {
+        run_leg(Leg {
+            label: "x86",
+            x86: true,
+        });
+    }
+}

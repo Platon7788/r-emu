@@ -26,6 +26,9 @@
 //!    without `IMAGE_SCN_MEM_WRITE`, minus the IAT directory, are the file's;
 //!    everything else is absent.
 //!
+//! Gate: `RDEX_REQUIRE_OLD_DISK_VIEW_PIN=1` turns the skip on a host that is
+//! not Windows x86-64 into a failure; `cargo xtask gate` sets it.
+//!
 //! Floors: dumps and modules compared, at least what the pin commit measured.
 //! Zero-cap: modules that could not be walked (a stretch `Unknown`, a read of
 //! a held stretch failing) — each named.
@@ -350,6 +353,10 @@ mod pin {
         }
     }
 
+    #[expect(
+        deprecated,
+        reason = "the pin holds the deprecated old view to what it answered (task ARCH-AUDIT-2a1)"
+    )]
     fn view_of<'l>(loader: &'l MinidumpLoader<'_>) -> DumpWithDiskImages<'l> {
         loader.memory_with_disk_images()
     }

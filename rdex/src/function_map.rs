@@ -3643,6 +3643,38 @@ mod tests {
         )
     }
 
+    /// Item (c) of task ARCH-AUDIT-2a1: a `.pdata` entry whose `UNWIND_INFO`
+    /// lies on a page the memory did not hold has a chain nobody can read;
+    /// the map lists it as a function of its own (as it did) and says why,
+    /// by `PE0279` — it said nothing before.
+    #[test]
+    fn an_unwind_info_on_an_absent_page_is_named_not_silently_unchained() {
+        use crate::parsed_image::pe_fixture::{Fixture, Section, build_exception_blob};
+        use remu64::memory::{MemoryTrait as _, OwnedMemory};
+        let mut rdata = vec![0u8; 0x100];
+        rdata[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x100]))
+            .section(Section::rdata(rdata))
+            .exception_directory(0x4000, &build_exception_blob(&[(0x1000, 0x1010, 0x2000)]))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let base = image.base();
+        memory.unmap(base + 0x2000, 0x1000).unwrap();
+        let read_back = PeImage::from_mapped_memory(&memory, base).unwrap();
+        let map = FunctionMap::of(&read_back, None);
+        let notes = map.diagnostics().by_code("PE0279");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.message.contains("UNWIND_INFO")),
+            "no PE0279 for the UNWIND_INFO on the absent page: {}",
+            map.diagnostics()
+        );
+    }
+
     /// Review I2: the decode work is bounded by the image's own executable
     /// bytes — `4 × code + 1 MiB` — not only by the 256 MiB ceiling, and
     /// reaching it is named. The review's image (4,096 × 1 MiB) decoded

@@ -82,6 +82,9 @@ impl MinidumpLoader<'_> {
     /// A memory view of this dump that answers every page the dump did not
     /// capture inside a listed module out of the module's image on disk —
     /// [`DumpWithDiskImages`]. The dump's own bytes always win.
+    #[deprecated(
+        note = "use MinidumpLoader::snapshot(..)?.memory(OriginSet::IMAGE_STATIC): the old view serves loader-written ranges other than the IAT as the file's and does not check layout (task ARCH-AUDIT-2a1)"
+    )]
     pub fn memory_with_disk_images(&self) -> DumpWithDiskImages<'_> {
         DumpWithDiskImages::new(self)
     }

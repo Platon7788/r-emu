@@ -389,11 +389,12 @@ fn check(spec: &Spec) -> Outcome {
     // absent up to the next captured range elsewhere, since a dump with no
     // module list has no disk image to serve anything (task R26.3; it was
     // `Unknown` there, task FUZZ-F1 fix round 1, M7).
-    stretches_follow_the_regions(
-        "DumpWithDiskImages",
-        &loader.memory_with_disk_images(),
-        &view_regions,
-    );
+    #[expect(
+        deprecated,
+        reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+    )]
+    let old_view = loader.memory_with_disk_images();
+    stretches_follow_the_regions("DumpWithDiskImages", &old_view, &view_regions);
 
     let regions: Vec<_> = loader.captured_regions().collect();
     assert_eq!(

@@ -65,6 +65,65 @@ static char *next_word(char **cursor)
     return start;
 }
 
+/* Task ARCH-AUDIT-2a1, the cross-capture oracle (`cross_capture_host_oracle.rs`):
+ * sixty-four bytes of `.rdata` whose middle sixteen `rdex_park` inverts behind
+ * `VirtualProtect` — the positive control, a read-only change no loader table
+ * explains — exported so the oracle finds their RVA. */
+__declspec(dllexport) const unsigned char rdex_rdata_mark[64] = {
+    0x52, 0x44, 0x45, 0x58, 0x2d, 0x32, 0x61, 0x31, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+    0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+};
+
+/* Heap objects the snapshot's heaps legs (task 2b) will find. */
+static void *rdex_heap_objects[8];
+
+#ifdef _M_IX86
+#pragma comment(linker, "/EXPORT:rdex_park=_rdex_park@16")
+#endif
+
+/* The cross-capture oracle's entry: `rundll32 loaded_image.dll,rdex_park
+ * <ready> <done> <dll>...` does what `rdex_hold` does, then allocates a few
+ * heap objects, inverts `rdex_rdata_mark[16..32]` behind `VirtualProtect`,
+ * sets `<ready>` and waits at most two minutes for `<done>`. */
+__declspec(dllexport) void CALLBACK rdex_park(HWND window, HINSTANCE instance, LPSTR line, int show)
+{
+    (void)window;
+    (void)instance;
+    (void)show;
+    char *cursor = line;
+    char *ready_name = next_word(&cursor);
+    char *done_name = next_word(&cursor);
+    if (ready_name == NULL || done_name == NULL)
+        ExitProcess(2);
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ready_name);
+    HANDLE done = OpenEventA(SYNCHRONIZE, FALSE, done_name);
+    if (ready == NULL || done == NULL)
+        ExitProcess(3);
+    if (rdex_call_delay() == 0)
+        ExitProcess(4);
+    char *dll;
+    while ((dll = next_word(&cursor)) != NULL) {
+        if (LoadLibraryA(dll) == NULL)
+            ExitProcess(5);
+    }
+    for (int i = 0; i < 8; i++) {
+        rdex_heap_objects[i] = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x40 + 0x10 * i);
+        if (rdex_heap_objects[i] == NULL)
+            ExitProcess(6);
+    }
+    DWORD old = 0;
+    unsigned char *mark = (unsigned char *)rdex_rdata_mark;
+    if (!VirtualProtect(mark + 16, 16, PAGE_READWRITE, &old))
+        ExitProcess(7);
+    for (int i = 16; i < 32; i++)
+        mark[i] = (unsigned char)~mark[i];
+    VirtualProtect(mark + 16, 16, old, &old);
+    SetEvent(ready);
+    WaitForSingleObject(done, 120000);
+}
+
 __declspec(dllexport) void CALLBACK rdex_hold(HWND window, HINSTANCE instance, LPSTR line, int show)
 {
     (void)window;

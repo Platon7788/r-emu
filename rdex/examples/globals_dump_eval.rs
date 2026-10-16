@@ -176,6 +176,10 @@ fn evaluate(
     let map = data_map_of_dump_module(&loader, set_module, Some(&census), &options)
         .map_err(|_| "cancelled".to_string())?;
     let base = set_module.base;
+    #[expect(
+        deprecated,
+        reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+    )]
     let disk = loader.memory_with_disk_images();
     let width = match disk.disk_image(base) {
         Some(image) if !image.is_64_bit() => 4,

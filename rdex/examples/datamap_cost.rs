@@ -261,6 +261,10 @@ fn main() {
     let mut by_size: Vec<_> = set.modules.iter().collect();
     by_size.sort_by_key(|m| std::cmp::Reverse(m.size));
     if door == "list" {
+        #[expect(
+            deprecated,
+            reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+        )]
         let memory = loader.memory_with_disk_images();
         for m in &by_size {
             let file = memory.disk_image(m.base).map(|i| i.image().len());
@@ -332,6 +336,10 @@ fn main() {
                 }
             }
             "file" => {
+                #[expect(
+                    deprecated,
+                    reason = "the deprecated old view, held to what it answered (task ARCH-AUDIT-2a1)"
+                )]
                 let memory = loader.memory_with_disk_images();
                 let Some(image) = memory.disk_image(module.base) else {
                     println!("{label}: this host has no file for it; skipped");

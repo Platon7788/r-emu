@@ -549,3 +549,55 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # MAX_DATA_PROOFS_PER_ITEM; PE0262 (the dump door's captured module
 # disagrees with its file) is a code, not an item
 + limits::MAX_DATA_PROOFS_PER_RULE
+
+version 22 additive 2026-10-16 (task ARCH-AUDIT-2a1, the process-snapshot door VectRE signed off on 2026-10-16 (vectre-41); written as 22 on the task branch, renumbered 23 by the controller when it merges after task R38's 22; unpublished until then)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# One process as captured, by any producer: a minidump (ProcessSnapshot::of_minidump,
+# MinidumpLoader::snapshot, a method, not an item) or file pieces (from_parts); memory
+# asked by the origins a question accepts; origin_at reads no byte
++ process_snapshot::ProcessSnapshot
++ process_snapshot::SnapshotMemory
++ process_snapshot::SnapshotParts
++ process_snapshot::ModulePart
++ process_snapshot::ThreadPart
++ process_snapshot::PieceRef
++ process_snapshot::SnapshotModule
++ process_snapshot::SnapshotThread
++ process_snapshot::SnapshotRegion
++ process_snapshot::RegionState
++ process_snapshot::RegionKind
++ process_snapshot::SnapshotProducer
++ process_snapshot::SnapshotRefusal
++ process_snapshot::LayoutCheck
++ process_snapshot::DeclaredIdentity
+# Where a byte comes from, and the sets of origins a memory accepts
++ origin::Origin
++ origin::InitialKind
++ origin::OriginSpan
++ origin::OriginSet
++ origin::OriginClass
++ origin::ProducerEdit
++ origin::ProducerEditKind
+# The ranges the loader writes (task ARCH-AUDIT-2a0's, crate-private until now)
++ loader_written::LoaderWrittenKind
++ loader_written::LoadConfigSlot
+# R37.1: captured memory as pieces of files, mapped (rdex's second argued unsafe)
++ piece_memory::Piece
++ piece_memory::PieceMemory
++ piece_memory::PieceRefusal
++ piece_memory::AddressWidth
+# The ceilings, sized from VectRE's big-dump track
++ limits::MAX_SNAPSHOT_PIECES
++ limits::MAX_SNAPSHOT_MODULES
++ limits::MAX_SNAPSHOT_THREADS
+# Not items of their own: DiskImageOutcome::SetAsideByLayout, IdentityCheck::
+# RsdsMatchedSizeOfImageEdited, DiskImageRefusal::IdentityUndecidable and
+# TebProof::DeclaredByProducer, each added at the end of its non_exhaustive enum (the
+# first three answered by the snapshot only; the disk-image search and its vocabulary
+# moved down to a crate-private module, every item at its old path through a pub use);
+# MinidumpLoader::memory_with_disk_images deprecated (kept exact, pinned by
+# tests/old_disk_view.recorded); the behaviour changes O3 (ImageMemory refuses a page a
+# read-back image does not hold), D1 (the census and the call stacks hold a file to the
+# captured section table, PE0262), D2 (the data map's cookie read holds the CRT module's
+# file to it), and the new doors' CURRENT refusing every file byte: docs/VECTRE-HANDOFF.md
+# section 1 has a row for each; codes PE0270..PE0279
