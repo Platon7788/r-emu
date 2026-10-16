@@ -903,16 +903,64 @@ fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
     // non-exhaustive tuple variant could be matched outside rdex only as
     // `Msvc { 0: header, .. }`.
     exported.retain(|name| name != "VTableHeader");
-    let lines: Vec<&str> = rtti.lines().collect();
-    let mut enums = 0;
+    // Every source file of `rtti`, so an exported name is found where it is
+    // defined, enum or not.
+    let mut sources = rtti.clone();
+    let mut stack = vec![src.join("rtti")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path
+                    .file_name()
+                    .is_some_and(|n| n != "mod.rs" || dir != src.join("rtti"))
+            {
+                sources.push('\n');
+                sources.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let lines: Vec<&str> = sources.lines().collect();
+    // A name that is defined as something other than an enum: a struct, a
+    // function, a constant, a type alias, or a trait.
+    let defined_otherwise = |name: &str| {
+        lines.iter().any(|l| {
+            let l = l.trim();
+            [
+                "pub struct ",
+                "pub fn ",
+                "pub const ",
+                "pub type ",
+                "pub trait ",
+            ]
+            .iter()
+            .any(|kw| {
+                l.strip_prefix(kw).is_some_and(|rest| {
+                    rest.strip_prefix(name)
+                        .is_some_and(|after| after.starts_with([' ', '(', '{', '<', ':', ';']))
+                })
+            })
+        })
+    };
+    // Re-exported by `rtti` from a module of its own, not defined in it:
+    // `ClassId` and `VTableId` are `evidence`'s (task ARCH-AUDIT-1), both
+    // `pub u32` index newtypes, no enum among them.
+    const REEXPORTED_INTO_RTTI: &[&str] = &["ClassId", "VTableId"];
+    let mut enums: Vec<&str> = Vec::new();
+    let mut unseen: Vec<&str> = Vec::new();
     let mut checked = 0;
     let mut missing = Vec::new();
     for name in &exported {
         let header = format!("pub enum {name} {{");
         let Some(start) = lines.iter().position(|l| l.trim() == header) else {
+            if !defined_otherwise(name) && !REEXPORTED_INTO_RTTI.contains(&name.as_str()) {
+                unseen.push(name);
+            }
             continue;
         };
-        enums += 1;
+        enums.push(name);
         let mut depth = 0i32;
         for i in start..lines.len() {
             let line = lines[i].trim();
@@ -941,9 +989,34 @@ fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
             }
         }
     }
+    // The names the scan could neither read as an enum nor find defined as
+    // anything else: an enum it stopped seeing (a generic parameter, a
+    // `where` clause, a moved file) is a lost measurement, so the bucket is
+    // capped at zero (review of fix round 1, N4).
     assert!(
-        enums >= 10,
-        "found {enums} exported rtti enums: the scan no longer reads rtti/mod.rs"
+        unseen.is_empty(),
+        "exported rtti names the scan found neither as `pub enum X {{` nor as another item: {unseen:?}"
+    );
+    // The enums it read, by name: the 11 exported today (VTableHeader set
+    // aside above). A new exported enum is added here when it is exported.
+    let mut found = enums.clone();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "Abi",
+            "BaseOffset",
+            "HierarchyStatus",
+            "PathSearchCap",
+            "PeRttiError",
+            "RttiKind",
+            "SlotKind",
+            "SymbolSource",
+            "TypeKind",
+            "VTableEnd",
+            "VTableKind",
+        ],
+        "the exported rtti enums the scan read"
     );
     assert!(
         checked >= 21,
