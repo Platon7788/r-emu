@@ -753,7 +753,22 @@ impl DumpSource for LoaderSource<'_, '_, '_> {
             .map_err(|_| {
                 format!("the search for the image of the module at {base:#x} was cancelled")
             })? {
-            Some(image) => image,
+            Some(image) => {
+                // Task ARCH-AUDIT-2a1, D2: the CRT module's file says where
+                // the cookie is only when its layout is the captured one.
+                if let Ok(Some(difference)) = crate::process_snapshot::captured_layout_difference(
+                    self.memory.dump(),
+                    base,
+                    module.size(),
+                    false,
+                    image,
+                ) {
+                    return Err(format!(
+                        "{DUMP_IMAGE_DIFFERS_FROM_FILE}: the file of the module at {base:#x} is set aside, its section table differs from the one the dump captured ({difference}), so the cookie's address is not read from it"
+                    ));
+                }
+                image
+            }
             None => {
                 owned = PeImage::from_mapped_memory_under(self.memory, base, self.checkpoint)
                     .map_err(|e| format!("the module at {base:#x} was not read: {e:#}"))?;
