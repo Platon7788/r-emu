@@ -117,8 +117,9 @@ impl DiskImageOptions {
 }
 
 /// How a file found for a module was held to the dump's record of it. Every
-/// variant means `TimeDateStamp` and `SizeOfImage` matched; they differ in
-/// whether the `RSDS` record (the PDB's GUID and age) was compared too.
+/// variant but the last means `TimeDateStamp` and `SizeOfImage` matched;
+/// they differ in whether the `RSDS` record (the PDB's GUID and age) was
+/// compared too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -131,6 +132,11 @@ pub enum IdentityCheck {
     /// The dump carries an `RSDS` record and the file none, so there was
     /// nothing to compare it with.
     NoRsdsInFile,
+    /// The producer edited the module's `SizeOfImage` and did not say the
+    /// original, so the size was not compared: `TimeDateStamp` matched, and
+    /// the `RSDS` GUID and age, which both sides carry, matched (task
+    /// ARCH-AUDIT-2a1; answered by the process snapshot only).
+    RsdsMatchedSizeOfImageEdited,
 }
 
 /// The shape of a recorded path that is not opened by default (`PE0077`) —
@@ -268,6 +274,17 @@ pub enum DiskImageRefusal {
         /// The loader's refusal.
         error: String,
     },
+    /// The file at `path` could be the module, but whether it is cannot be
+    /// decided: the producer edited a field the identity rests on (`edit`,
+    /// `SizeOfImage`) without saying its original, and the two sides do not
+    /// both carry an `RSDS` record to decide by (task ARCH-AUDIT-2a1;
+    /// answered by the process snapshot only).
+    IdentityUndecidable {
+        /// The file.
+        path: PathBuf,
+        /// The producer's edit that left the identity undecided.
+        edit: crate::origin::ProducerEditKind,
+    },
 }
 
 impl std::fmt::Display for DiskImageRefusal {
@@ -310,6 +327,10 @@ impl std::fmt::Display for DiskImageRefusal {
             } => write!(
                 f,
                 "{path:?} is the image the dump recorded for {name} but cannot be mapped at its base {base:#x}: {error}"
+            ),
+            DiskImageRefusal::IdentityUndecidable { path, edit } => write!(
+                f,
+                "{path:?}: whether it is the module's image is undecidable: the producer edited the module's {edit:?} without saying its original, and the dump and the file do not both carry an RSDS record to decide by"
             ),
         }
     }
@@ -356,6 +377,21 @@ pub enum DiskImageOutcome {
     /// No read, stretch or query of the view has searched for this module
     /// yet ([`DumpWithDiskImages::disk_image_outcome_if_searched`](crate::minidump_modules::DumpWithDiskImages::disk_image_outcome_if_searched)).
     NotSearchedYet,
+    /// The file at `path` passed the identity check, and the section table
+    /// the producer captured for the module differs from the file's
+    /// (`difference`, the first difference as `PE0262` names it): the file is
+    /// not the image the process had, so it stands in for nothing. Answered
+    /// by the process snapshot only (task ARCH-AUDIT-2a1); the old view does
+    /// not check layout.
+    SetAsideByLayout {
+        /// The file.
+        path: PathBuf,
+        /// How its identity was held to the module.
+        identity_checked: IdentityCheck,
+        /// The first difference between the captured section table and the
+        /// file's.
+        difference: String,
+    },
 }
 
 /// [`DiskImageOutcome::NotSearchedYet`], lent by the view.
@@ -373,6 +409,19 @@ pub(crate) struct ModuleIdentity {
     /// `RSDS` GUID (file byte order) and age, when the dump carried a
     /// CodeView record.
     pub(crate) pdb: Option<([u8; 16], u32)>,
+    /// The producer edited `SizeOfImage` without saying its original
+    /// (task ARCH-AUDIT-2a1): the size is not compared, and the `RSDS`
+    /// record of both sides decides, or nothing does.
+    pub(crate) size_edited: Option<crate::origin::ProducerEditKind>,
+}
+
+/// Why a file is not, or cannot be shown to be, a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityFailure {
+    /// A field differs, with both values.
+    Mismatch(String),
+    /// The producer's edit leaves the identity undecided.
+    Undecidable(crate::origin::ProducerEditKind),
 }
 
 impl ModuleIdentity {
@@ -401,6 +450,7 @@ impl ModuleIdentity {
             size_of_image: module.raw.size_of_image,
             time_date_stamp: module.raw.time_date_stamp,
             pdb,
+            size_edited: None,
         }
     }
 
@@ -444,37 +494,59 @@ impl ModuleIdentity {
     }
 
     /// How `image` was held to this module when it is the module, or why it
-    /// is not.
+    /// is not (an undecidable identity reads as the reason it is not).
     pub(crate) fn check(&self, image: &PeImage) -> std::result::Result<IdentityCheck, String> {
+        self.check_full(image).map_err(|failure| match failure {
+            IdentityFailure::Mismatch(why) => why,
+            IdentityFailure::Undecidable(edit) => {
+                format!("undecidable: the producer edited {edit:?}")
+            }
+        })
+    }
+
+    /// [`check`](Self::check), the two ways of failing told apart.
+    pub(crate) fn check_full(
+        &self,
+        image: &PeImage,
+    ) -> std::result::Result<IdentityCheck, IdentityFailure> {
         if image.time_date_stamp() != self.time_date_stamp {
-            return Err(format!(
+            return Err(IdentityFailure::Mismatch(format!(
                 "TimeDateStamp {:#010x}, the dump recorded {:#010x}",
                 image.time_date_stamp(),
                 self.time_date_stamp
-            ));
+            )));
         }
-        if image.size_of_image() != u64::from(self.size_of_image) {
-            return Err(format!(
+        if self.size_edited.is_none() && image.size_of_image() != u64::from(self.size_of_image) {
+            return Err(IdentityFailure::Mismatch(format!(
                 "SizeOfImage {:#x}, the dump recorded {:#x}",
                 image.size_of_image(),
                 self.size_of_image
-            ));
+            )));
         }
-        let Some((guid, age)) = self.pdb else {
-            return Ok(IdentityCheck::NoRsdsInDump);
-        };
-        let file_pdb = read_pe_debug_directory(image).ok().and_then(|entries| {
-            entries.into_iter().find_map(|entry| match entry.payload {
-                DebugPayload::CodeView(info) => Some((info.guid, info.age)),
-                _ => None,
+        let file_pdb = || {
+            read_pe_debug_directory(image).ok().and_then(|entries| {
+                entries.into_iter().find_map(|entry| match entry.payload {
+                    DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                    _ => None,
+                })
             })
-        });
-        match file_pdb {
-            None => Ok(IdentityCheck::NoRsdsInFile),
-            Some((file_guid, file_age)) if file_guid != guid || file_age != age => Err(format!(
-                "RSDS {file_guid:02x?} age {file_age}, the dump recorded {guid:02x?} age {age}"
-            )),
-            Some(_) => Ok(IdentityCheck::RsdsMatched),
+        };
+        let Some((guid, age)) = self.pdb else {
+            return match self.size_edited {
+                Some(edit) => Err(IdentityFailure::Undecidable(edit)),
+                None => Ok(IdentityCheck::NoRsdsInDump),
+            };
+        };
+        match (file_pdb(), self.size_edited) {
+            (None, Some(edit)) => Err(IdentityFailure::Undecidable(edit)),
+            (None, None) => Ok(IdentityCheck::NoRsdsInFile),
+            (Some((file_guid, file_age)), _) if file_guid != guid || file_age != age => {
+                Err(IdentityFailure::Mismatch(format!(
+                    "RSDS {file_guid:02x?} age {file_age}, the dump recorded {guid:02x?} age {age}"
+                )))
+            }
+            (Some(_), Some(_)) => Ok(IdentityCheck::RsdsMatchedSizeOfImageEdited),
+            (Some(_), None) => Ok(IdentityCheck::RsdsMatched),
         }
     }
 }
@@ -808,26 +880,42 @@ impl MinidumpLoader<'_> {
         plan: &SearchPlan,
         checkpoint: &Checkpoint<'_>,
     ) -> std::result::Result<DiskSearch, cancel::Cancelled> {
+        let Some(record) = self
+            .get_modules()
+            .iter()
+            .find(|candidate| candidate.base_address() == module.base_address)
+        else {
+            let refusal = DiskImageRefusal::NotListed {
+                name: module.name.clone(),
+                base: module.base_address,
+            };
+            return Ok(DiskSearch {
+                outcome: DiskImageOutcome::Refused(refusal.clone()),
+                image: Err(refusal),
+                diagnostics: Diagnostics::new(),
+            });
+        };
+        search_for_identity(&ModuleIdentity::of(record), plan, checkpoint)
+    }
+}
+
+/// The one disk-image search for a module whose identity is `identity`
+/// (the dump's record of it, or a producer's declaration, task
+/// ARCH-AUDIT-2a1): [`MinidumpLoader::search_disk_image_under`]'s search,
+/// for any producer.
+pub(crate) fn search_for_identity(
+    identity: &ModuleIdentity,
+    plan: &SearchPlan,
+    checkpoint: &Checkpoint<'_>,
+) -> std::result::Result<DiskSearch, cancel::Cancelled> {
+    {
         let mut diagnostics = Diagnostics::new();
         let ended = |refusal: DiskImageRefusal, diagnostics: Diagnostics| DiskSearch {
             outcome: DiskImageOutcome::Refused(refusal.clone()),
             image: Err(refusal),
             diagnostics,
         };
-        let Some(record) = self
-            .get_modules()
-            .iter()
-            .find(|candidate| candidate.base_address() == module.base_address)
-        else {
-            return Ok(ended(
-                DiskImageRefusal::NotListed {
-                    name: module.name.clone(),
-                    base: module.base_address,
-                },
-                diagnostics,
-            ));
-        };
-        let identity = ModuleIdentity::of(record);
+        let identity = identity.clone();
         let mut looked = Vec::new();
         let mut searched = Vec::new();
         let mut first_refusal: Option<DiskImageRefusal> = None;
@@ -898,9 +986,17 @@ impl MinidumpLoader<'_> {
                     continue;
                 }
             };
-            let identity_checked = match identity.check(&probe) {
+            let identity_checked = match identity.check_full(&probe) {
                 Ok(checked) => checked,
-                Err(why) => {
+                Err(IdentityFailure::Undecidable(edit)) => {
+                    let refusal = DiskImageRefusal::IdentityUndecidable { path, edit };
+                    looked.push(refusal.to_string());
+                    first_refusal.get_or_insert(refusal);
+                    checkpoint.release(probe);
+                    checkpoint.release(file);
+                    continue;
+                }
+                Err(IdentityFailure::Mismatch(why)) => {
                     diagnostics.push(Refusal::note(
                         identity.file_name.clone(),
                         format!(

@@ -2317,6 +2317,7 @@ mod tests {
             size_of_image,
             time_date_stamp,
             pdb: None,
+            size_edited: None,
         }
     }
 

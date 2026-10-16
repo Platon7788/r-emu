@@ -367,6 +367,7 @@ mod host {
                 size_of_image: 0x1000,
                 time_date_stamp: 1,
                 pdb: None,
+                size_edited: None,
             }
             .candidates(&stores)
         };
