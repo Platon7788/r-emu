@@ -1881,12 +1881,15 @@ impl From<&ImportNote> for Refusal {
     }
 }
 
-/// The library a skipped or ending descriptor names, said for a person:
-/// `` `name` `` or "no library".
-fn named(library: &Option<String>) -> String {
+/// What a skipped or ending descriptor says of its library, for a person:
+/// "names `` `name` ``", "names no library" (a zero name RVA), or "has a
+/// name at RVA … that does not read" (review M3: a name RVA that is not
+/// zero is a name, read or not).
+fn named(name_rva: u32, library: &Option<String>) -> String {
     match library {
-        Some(library) => format!("`{library}`"),
-        None => "no library".to_string(),
+        Some(library) => format!("names `{library}`"),
+        None if name_rva == 0 => "names no library".to_string(),
+        None => format!("has a name at RVA {name_rva:#x} that does not read"),
     }
 }
 
@@ -1911,8 +1914,8 @@ impl fmt::Display for ImportNote {
                 first_thunk,
             } => write!(
                 f,
-                "import descriptor {descriptor} names {} (Name {name_rva:#x}, FirstThunk {first_thunk:#x}) and is not the all-zero terminator: the Windows loader ends the import chain there, binding the descriptors before it and none from it on, so the list ends there too. Descriptor {descriptor} and any after it are declared by the file and not listed",
-                named(library)
+                "import descriptor {descriptor} {} (Name {name_rva:#x}, FirstThunk {first_thunk:#x}) and is not the all-zero terminator: the Windows loader ends the import chain there, binding the descriptors before it and none from it on, so the list ends there too. Descriptor {descriptor} and any after it are declared by the file and not listed",
+                named(*name_rva, library)
             ),
             ImportNote::DelayDescriptorSkipped {
                 descriptor,
@@ -1921,8 +1924,8 @@ impl fmt::Display for ImportNote {
                 iat_rva,
             } => write!(
                 f,
-                "delay-load descriptor {descriptor} names {} (DllNameRVA {name_rva:#x}, ImportAddressTableRVA {iat_rva:#x}): no slot of it resolves, so it is not listed; the descriptors after it are, as each resolves through its own descriptor when called. A walk of the chain by library name (ResolveDelayLoadsFromDll, __HrLoadAllImportsForDll) stops at a descriptor that names no library",
-                named(library)
+                "delay-load descriptor {descriptor} {} (DllNameRVA {name_rva:#x}, ImportAddressTableRVA {iat_rva:#x}): no slot of it resolves, so it is not listed; the descriptors after it are, as each resolves through its own descriptor when called. A walk of the chain by library name (ResolveDelayLoadsFromDll, __HrLoadAllImportsForDll) stops at a descriptor that names no library",
+                named(*name_rva, library)
             ),
         }
     }
@@ -2036,5 +2039,50 @@ mod tests {
             "a named import is keyed by the API name alone, because that is what a shim is \
              registered under and what GetProcAddress is asked for"
         );
+    }
+
+    /// Review M3 (task R38 fix round 1): a descriptor whose name RVA is not
+    /// zero but whose string does not read is not said to name no library.
+    #[test]
+    fn a_name_that_does_not_read_is_not_said_to_be_no_name() {
+        let unread = ImportNote::ChainEnded {
+            descriptor: 2,
+            library: None,
+            name_rva: 0x3040,
+            first_thunk: 0,
+        }
+        .to_string();
+        assert!(!unread.contains("no library"), "{unread}");
+        assert!(
+            unread.contains("a name at RVA 0x3040 that does not read"),
+            "{unread}"
+        );
+        let unread = ImportNote::DelayDescriptorSkipped {
+            descriptor: 1,
+            library: None,
+            name_rva: 0x3050,
+            iat_rva: 0,
+        }
+        .to_string();
+        assert!(
+            unread.contains("a name at RVA 0x3050 that does not read"),
+            "{unread}"
+        );
+        let none = ImportNote::ChainEnded {
+            descriptor: 2,
+            library: None,
+            name_rva: 0,
+            first_thunk: 0x2000,
+        }
+        .to_string();
+        assert!(none.contains("names no library"), "{none}");
+        let named = ImportNote::DelayDescriptorSkipped {
+            descriptor: 1,
+            library: Some("b.dll".to_string()),
+            name_rva: 0x3050,
+            iat_rva: 0,
+        }
+        .to_string();
+        assert!(named.contains("names `b.dll`"), "{named}");
     }
 }
