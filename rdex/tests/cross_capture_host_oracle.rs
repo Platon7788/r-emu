@@ -182,6 +182,12 @@ mod host {
                 info: *mut ModuleInfo,
                 size: u32,
             ) -> i32;
+            pub fn K32GetMappedFileNameW(
+                process: Handle,
+                address: *const c_void,
+                name: *mut u16,
+                size: u32,
+            ) -> u32;
             pub fn K32GetModuleFileNameExW(
                 process: Handle,
                 module: Handle,
@@ -254,8 +260,11 @@ mod host {
         /// A fixed range.
         Range(u64, u64),
         /// A region the full dump's memory map says is `MEM_MAPPED` and
-        /// `PAGE_READONLY`.
-        MappedReadOnly,
+        /// `PAGE_READONLY`, and that has **no backing file**: the live
+        /// process's `GetMappedFileNameW` names none, so it is a view of a
+        /// pagefile-backed shared section, not of a file (review B I6: the
+        /// row covered every read-only view, `*.nls` included).
+        UnnamedMappedReadOnly,
         /// From a WoW64 thread's 64-bit stack base (`TEB64.NtTib.StackBase`,
         /// read live by C1) to the next page boundary: the thread's
         /// `WOW64_CPURESERVED` area, which WoW64 keeps above the 64-bit stack.
@@ -269,6 +278,10 @@ mod host {
         rule: Rule,
         evidence: &'static str,
         written_by: &'static str,
+        /// The most differing bytes the row may excuse in one leg, over the
+        /// three pairs (review B I6: counted in bytes, capped near the
+        /// measured figure).
+        cap_bytes: u64,
     }
 
     const VOLATILE: &[Volatile] = &[
@@ -276,31 +289,50 @@ mod host {
             rule: Rule::Range(KUSER_SHARED_DATA, KUSER_SHARED_DATA + PAGE),
             evidence: "KUSER_SHARED_DATA: InterruptTime, SystemTime, TickCount and their kin, updated by the kernel every clock tick whatever the process's threads do (18 runs x64, 20 x86 on the first run)",
             written_by: "the kernel's clock interrupt",
+            cap_bytes: VOLATILE_CAP_KUSER,
         },
         Volatile {
-            rule: Rule::MappedReadOnly,
-            evidence: "views of shared sections mapped PAGE_READONLY into the process (the first run: allocations of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs, 179 runs) change while every thread of the process is suspended: the process cannot write them, so their writer is outside it (win32k's and csrss's shared GUI state is mapped read-only into every GUI process)",
+            rule: Rule::UnnamedMappedReadOnly,
+            evidence: "views of pagefile-backed shared sections mapped PAGE_READONLY into the process change while every thread of the process is suspended: the process cannot write them, so their writer is outside it. Measured (2a1 and its fix round 1): regions of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs (win32k's and csrss's shared GUI state, mapped read-only into every GUI process), and on x64 one 0x5d000 row of the allocation at 0x7df5... (the CFG bitmap, which the kernel writes when any process maps an image that shares it). A view of a file (GetMappedFileNameW names one: the *.nls tables, the locale data) is not in this row",
             written_by: "another process or the kernel, through the shared section",
+            cap_bytes: VOLATILE_CAP_MAPPED,
         },
         Volatile {
             rule: Rule::Wow64CpuArea,
             evidence: "x86 leg only, the first run: in each WoW64 thread, between its 64-bit stack base (TEB64.NtTib.StackBase, e.g. 0x2faf4c0) and the page boundary above it, a flag word goes 02 to 03 and context words appear between the live read and the full dump; the WoW64 CPU area (WOW64_CPURESERVED) sits there, and both the live capture and the 32-bit writer read every thread's context, which goes through it",
             written_by: "the thread-context reads of the captures themselves (Wow64GetThreadContext, the writer's GetThreadContext), through WoW64",
+            cap_bytes: VOLATILE_CAP_WOW64_CPU,
         },
     ];
+
+    /// The caps, in differing bytes per leg over the three pairs, set at fix
+    /// round 1 from its runs of 2026-10-16: `KUSER_SHARED_DATA` 45 to 56
+    /// bytes; the shared sections 519 (x86) and 647 (x64); the WoW64 CPU
+    /// area 24 (x86). Each cap is a few times the figure: the clock and the
+    /// GUI state move with what the rest of the machine does, and a defect in
+    /// how a mapped region is served (an offset error) differs in whole
+    /// pages, far past these.
+    const VOLATILE_CAP_KUSER: u64 = 256;
+    const VOLATILE_CAP_MAPPED: u64 = 2048;
+    const VOLATILE_CAP_WOW64_CPU: u64 = 128;
 
     /// The `VOLATILE` row covering `address`, if any.
     fn volatile_row(c: &Captures, address: u64) -> Option<usize> {
         VOLATILE.iter().position(|row| match row.rule {
             Rule::Range(start, end) => start <= address && address < end,
-            Rule::MappedReadOnly => c.c2.regions().is_some_and(|rows| {
-                rows.iter().any(|r| {
-                    r.base <= address
-                        && address < r.base + r.size
-                        && r.kind == Some(RegionKind::Mapped)
-                        && r.protect == Some(0x02)
-                })
-            }),
+            Rule::UnnamedMappedReadOnly => {
+                c.unnamed_mapped
+                    .iter()
+                    .any(|&(start, end)| start <= address && address < end)
+                    && c.c2.regions().is_some_and(|rows| {
+                        rows.iter().any(|r| {
+                            r.base <= address
+                                && address < r.base + r.size
+                                && r.kind == Some(RegionKind::Mapped)
+                                && r.protect == Some(0x02)
+                        })
+                    })
+            }
             Rule::Wow64CpuArea => c
                 .stack64_bases
                 .iter()
@@ -366,6 +398,9 @@ mod host {
         witness_dll: PathBuf,
         /// x86 leg: each thread's 64-bit stack base (`TEB64.NtTib.StackBase`).
         stack64_bases: Vec<u64>,
+        /// The live process's `MEM_MAPPED` regions with no backing file
+        /// (`GetMappedFileNameW` names none): views of shared sections.
+        unnamed_mapped: Vec<(u64, u64)>,
     }
 
     fn fixture(target: Target) -> Result<PathBuf, String> {
@@ -452,6 +487,34 @@ mod host {
         }
     }
 
+    /// The ids of process `pid`'s threads, by a toolhelp snapshot.
+    fn child_threads(pid: u32) -> Vec<u32> {
+        // SAFETY: a snapshot of every thread of the system.
+        let snapshot = unsafe { ffi::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        let mut entry = ffi::ThreadEntry32 {
+            size: std::mem::size_of::<ffi::ThreadEntry32>() as u32,
+            usage: 0,
+            thread_id: 0,
+            owner_process_id: 0,
+            base_priority: 0,
+            delta_priority: 0,
+            flags: 0,
+        };
+        let mut tids = Vec::new();
+        // SAFETY: the snapshot and an entry of the declared size.
+        let mut more = unsafe { ffi::Thread32First(snapshot, &mut entry) } != 0;
+        while more {
+            if entry.owner_process_id == pid {
+                tids.push(entry.thread_id);
+            }
+            // SAFETY: as above.
+            more = unsafe { ffi::Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: the snapshot, closed once.
+        unsafe { ffi::CloseHandle(snapshot) };
+        tids
+    }
+
     fn capture(leg: Leg) -> Result<Captures, String> {
         let dll = fixture(if leg.x86 {
             Target::MSVC_X86
@@ -503,49 +566,49 @@ mod host {
             ));
         }
 
-        // Every thread suspended (a toolhelp snapshot of the child's).
-        // SAFETY: a snapshot of every thread of the system.
-        let snapshot = unsafe { ffi::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        let mut entry = ffi::ThreadEntry32 {
-            size: std::mem::size_of::<ffi::ThreadEntry32>() as u32,
-            usage: 0,
-            thread_id: 0,
-            owner_process_id: 0,
-            base_priority: 0,
-            delta_priority: 0,
-            flags: 0,
-        };
-        let mut tids = Vec::new();
-        // SAFETY: the snapshot and an entry of the declared size.
-        let mut more = unsafe { ffi::Thread32First(snapshot, &mut entry) } != 0;
-        while more {
-            if entry.owner_process_id == pid {
-                tids.push(entry.thread_id);
+        // Every thread suspended: toolhelp snapshots of the child's threads,
+        // repeated until one finds no thread that is not suspended yet
+        // (review B M4: a thread the loader's pool starts after the first
+        // snapshot would run on through the captures). A thread that exits
+        // between a snapshot and its OpenThread is passed over.
+        let mut suspended: Vec<(u32, Handle)> = Vec::new();
+        let mut settled = false;
+        for _ in 0..16 {
+            let new: Vec<u32> = child_threads(pid)
+                .into_iter()
+                .filter(|tid| !suspended.iter().any(|(t, _)| t == tid))
+                .collect();
+            if new.is_empty() {
+                settled = true;
+                break;
             }
-            // SAFETY: as above.
-            more = unsafe { ffi::Thread32Next(snapshot, &mut entry) } != 0;
+            for tid in new {
+                // SAFETY: a thread of the child.
+                let thread = unsafe { ffi::OpenThread(THREAD_ACCESS, 0, tid) };
+                if thread.is_null() {
+                    continue;
+                }
+                // SAFETY: as above.
+                let count = unsafe { ffi::SuspendThread(thread) };
+                assert_ne!(
+                    count,
+                    u32::MAX,
+                    "SuspendThread({tid}): OS error {}",
+                    last_error()
+                );
+                child.threads.push(thread);
+                suspended.push((tid, thread));
+            }
         }
-        // SAFETY: the snapshot, closed once.
-        unsafe { ffi::CloseHandle(snapshot) };
-        tids.sort_unstable();
-        for &tid in &tids {
-            // SAFETY: a thread of the child.
-            let thread = unsafe { ffi::OpenThread(THREAD_ACCESS, 0, tid) };
-            assert!(
-                !thread.is_null(),
-                "OpenThread({tid}): OS error {}",
-                last_error()
-            );
-            // SAFETY: as above.
-            let count = unsafe { ffi::SuspendThread(thread) };
-            assert_ne!(
-                count,
-                u32::MAX,
-                "SuspendThread({tid}): OS error {}",
-                last_error()
-            );
-            child.threads.push(thread);
+        if !settled {
+            return Err(format!(
+                "the {} child kept starting threads through 16 snapshots",
+                leg.label
+            ));
         }
+        suspended.sort_unstable_by_key(|(tid, _)| *tid);
+        let tids: Vec<u32> = suspended.iter().map(|(tid, _)| *tid).collect();
+        let thread_handles: Vec<Handle> = suspended.iter().map(|(_, h)| *h).collect();
 
         let files = DiskImageOptions::new().nt_symbol_path(false);
         // ---- C1, live ----
@@ -554,6 +617,7 @@ mod host {
         let mut pieces = Vec::new();
         let mut regions = Vec::new();
         let mut unreadable = Vec::new();
+        let mut unnamed_mapped = Vec::new();
         let mut offset = 0u64;
         let mut at = 0u64;
         while at < leg.top() {
@@ -590,6 +654,21 @@ mod host {
                     0x2_0000 => row.kind(RegionKind::Private),
                     _ => row,
                 };
+            }
+            if info.state == MEM_COMMIT && info.kind == 0x4_0000 {
+                let mut name = vec![0u16; 1024];
+                // SAFETY: a live process handle and a buffer of the length passed.
+                let len = unsafe {
+                    ffi::K32GetMappedFileNameW(
+                        process,
+                        info.base_address as usize as *const c_void,
+                        name.as_mut_ptr(),
+                        1024,
+                    )
+                };
+                if len == 0 {
+                    unnamed_mapped.push((info.base_address, end));
+                }
             }
             regions.push(row);
             if info.state == MEM_COMMIT
@@ -702,15 +781,20 @@ mod host {
             if file_name.eq_ignore_ascii_case("loaded_image.dll") {
                 witness_base = info.base;
             }
+            // MODULEINFO.EntryPoint is the loader entry's own EntryPoint: the
+            // independent truth A6 holds C2's loader-list read to (VectRE's
+            // amendment 1, review A I8).
             parts = parts.module(
-                ModulePart::new(info.base, u64::from(info.size), file_name).recorded_path(path),
+                ModulePart::new(info.base, u64::from(info.size), file_name)
+                    .recorded_path(path)
+                    .entry_point(info.entry),
             );
         }
         // Threads: TEBs, stacks, contexts.
         let mut contexts_failed = Vec::new();
         let mut stack64_bases = Vec::new();
         for (index, &tid) in tids.iter().enumerate() {
-            let thread = child.threads[index];
+            let thread = thread_handles[index];
             let mut basic = ffi::ThreadBasicInformation::default();
             // SAFETY: a thread handle and an out-parameter of the size passed.
             let status = unsafe {
@@ -852,6 +936,20 @@ mod host {
         let c3 = loader3
             .snapshot(&DiskImageOptions::default())
             .map_err(|e| e.to_string())?;
+        // Review B M10: each dump is the leg's view (the x86 leg's writer is
+        // 32-bit, so its dumps are X86 at Bits32).
+        for (what, snapshot) in [("C2", &c2), ("C3", &c3)] {
+            if snapshot.architecture() != leg.architecture()
+                || snapshot.address_width() != leg.width()
+            {
+                return Err(format!(
+                    "{what} of the {} leg is a {:?} dump at {:?}",
+                    leg.label,
+                    snapshot.architecture(),
+                    snapshot.address_width()
+                ));
+            }
+        }
         drop(child);
 
         let image = PeImage::load_at(
@@ -881,6 +979,7 @@ mod host {
             control_rva,
             witness_dll: dll,
             stack64_bases,
+            unnamed_mapped,
         })
     }
 
@@ -895,6 +994,8 @@ mod host {
         notes: Vec<String>,
         a1_bytes: u64,
         a1_volatile_hits: Vec<usize>,
+        /// Differing bytes each VOLATILE row excused.
+        a1_volatile_bytes: Vec<u64>,
         a3_bytes: u64,
         a4_differing: BTreeMap<String, u64>,
         a5_spans: BTreeMap<String, usize>,
@@ -903,6 +1004,30 @@ mod host {
         control_found: bool,
         readers_equal: usize,
         readers_refused_by_origin: usize,
+        /// The readers' time, all modules, both captures.
+        readers_time: std::time::Duration,
+        /// A3 runs `Modified` that an `EXPECTED_MODIFIED` row excused.
+        a3_expected_modified: usize,
+        /// Modules whose export address table A3 found rewritten where an
+        /// EXPECTED_MODIFIED row says so, by base.
+        eat_modified: BTreeSet<u64>,
+        /// A6 reader answers that differ where an EXPECTED_MODIFIED row
+        /// names the rewrite (cap: one per module in `eat_modified`).
+        readers_excused: usize,
+        /// A5: C3 `Captured` spans checked against the dump's own memory
+        /// lists (review B M1).
+        a5_c3_raw_held: usize,
+        /// A6: loader entry points C2 or C3 gave equal to C1's.
+        entry_points_equal: usize,
+        /// A6: modules whose entry point C2 or C3 does not know, with a
+        /// PE0278 naming why, by capture.
+        entry_points_unknown: BTreeMap<String, usize>,
+        /// A6: thread stacks whose captured low bound lies inside C1's.
+        stack_low_bounds_held: usize,
+        /// A6: call stacks equal on C2 and C3 with at least one frame.
+        walks_with_frames: usize,
+        /// A6: call stacks `call_stack_of` refuses on 32-bit, on both.
+        walks_not_measurable_x86: usize,
     }
 
     /// `[start, end)` of `a` and `b`, intersected.
@@ -977,6 +1102,7 @@ mod host {
     /// a [`VOLATILE`] row.
     fn a1(c: &Captures, report: &mut Report) {
         report.a1_volatile_hits = vec![0; VOLATILE.len()];
+        report.a1_volatile_bytes = vec![0; VOLATILE.len()];
         let named = [("C1", &c.c1), ("C2", &c.c2), ("C3", &c.c3)];
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
             let both = intersect(named[i].1.captured_ranges(), named[j].1.captured_ranges());
@@ -1008,7 +1134,10 @@ mod host {
                         }
                         let address = at + run_start as u64;
                         match volatile_row(c, address) {
-                            Some(row) => report.a1_volatile_hits[row] += 1,
+                            Some(row) => {
+                                report.a1_volatile_hits[row] += 1;
+                                report.a1_volatile_bytes[row] += (k - run_start) as u64;
+                            }
                             None => report.failures.push(format!(
                                 "A1: {} and {} differ at [{address:#x}, {:#x}) ({}): {:02x?} against {:02x?}",
                                 named[i].0,
@@ -1055,6 +1184,34 @@ mod host {
         }
     }
 
+    /// The ranges a dump's `MemoryListStream` and `Memory64ListStream` hold,
+    /// read through the `minidump` crate, sorted and merged.
+    fn dump_memory_lists(loader: &MinidumpLoader<'static>) -> Vec<(u64, u64)> {
+        let dump = loader.get_dump();
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        if let Ok(list) = dump.get_stream::<minidump::MinidumpMemoryList>() {
+            ranges.extend(
+                list.iter()
+                    .map(|m| (m.base_address, m.base_address + m.size)),
+            );
+        }
+        if let Ok(list) = dump.get_stream::<minidump::MinidumpMemory64List>() {
+            ranges.extend(
+                list.iter()
+                    .map(|m| (m.base_address, m.base_address + m.size)),
+            );
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
     /// Every origin span of `[start, end)` in `snapshot`.
     fn spans(snapshot: &ProcessSnapshot, start: u64, end: u64) -> Vec<OriginSpan> {
         let mut out = Vec::new();
@@ -1073,6 +1230,15 @@ mod host {
     /// A3 and A4: C3's inferred bytes are C2's but where 2a0's classifier
     /// says `Modified` and a row of `EXPECTED_MODIFIED` names it (or it is
     /// the positive control); C3's initial bytes may differ, counted per kind.
+    ///
+    /// Nothing passes silently (review B I2): a classifier error is a
+    /// failure; a run the classifier calls anything but `modified` over a
+    /// span the origin table calls `FileInferred` or `ZeroFill` is a
+    /// disagreement between the two, a failure; a span that could not be
+    /// read on either side is counted as "could not compare", cap 0. A C3
+    /// module with no file is counted and named, cap 0 (review B I3: the
+    /// x86 leg's were the WoW64 `System32` paths, searched under `SysWOW64`
+    /// by the snapshot since fix round 1).
     fn a3_a4(c: &Captures, leg: Leg, report: &mut Report) {
         let captured2 = c.c2.captured_ranges().to_vec();
         for module in c.c3.modules() {
@@ -1082,8 +1248,8 @@ mod host {
                     .ok()
                     .flatten();
             let Some(image) = image else {
-                report.notes.push(format!(
-                    "A3: {} at {base:#x} has no file in C3: {:?}",
+                report.failures.push(format!(
+                    "A3: {} at {base:#x} has no file in C3 (cap 0): {:?}",
                     module.name,
                     module.file_outcome_if_searched()
                 ));
@@ -1092,11 +1258,27 @@ mod host {
             let name = module.name.to_ascii_lowercase();
             for span in spans(&c.c3, base, base + module.size) {
                 for (start, end) in intersect(&[(span.start, span.end)], &captured2) {
-                    let (Some(c3_bytes), Some(c2_bytes)) = (
+                    let bearing = matches!(
+                        span.origin,
+                        Origin::FileInferred | Origin::ZeroFill | Origin::FileInitial(_)
+                    );
+                    if !bearing {
+                        continue;
+                    }
+                    let (c3_bytes, c2_bytes) = match (
                         read_all(&c.c3, OriginSet::IMAGE, start, end),
                         read_all(&c.c2, OriginSet::CURRENT, start, end),
-                    ) else {
-                        continue;
+                    ) {
+                        (Some(c3_bytes), Some(c2_bytes)) => (c3_bytes, c2_bytes),
+                        (c3_read, c2_read) => {
+                            report.failures.push(format!(
+                                "A3: could not compare {name} [{start:#x}, {end:#x}) ({:?}; cap 0): C3 IMAGE read {}, C2 CURRENT read {}",
+                                span.origin,
+                                if c3_read.is_some() { "ok" } else { "failed" },
+                                if c2_read.is_some() { "ok" } else { "failed" }
+                            ));
+                            continue;
+                        }
                     };
                     match span.origin {
                         Origin::FileInferred | Origin::ZeroFill => {
@@ -1105,11 +1287,36 @@ mod host {
                                 continue;
                             }
                             let rva = (start - base) as u32;
-                            let runs =
-                                rdex::classify_differences_for_oracle(image, base, rva, &c2_bytes)
-                                    .unwrap_or_default();
+                            let runs = match rdex::classify_differences_for_oracle(
+                                image, base, rva, &c2_bytes,
+                            ) {
+                                Ok(runs) => runs,
+                                Err(error) => {
+                                    report.failures.push(format!(
+                                        "A3: the classifier refused {name} RVA {rva:#x}+{:#x}, whose bytes differ: {error:#}",
+                                        c3_bytes.len()
+                                    ));
+                                    continue;
+                                }
+                            };
+                            if runs.is_empty() {
+                                report.failures.push(format!(
+                                    "A3: {name} RVA {rva:#x}+{:#x} differs between C3 and C2 and the classifier found no run",
+                                    c3_bytes.len()
+                                ));
+                            }
                             for (run_rva, len, verdict) in runs {
+                                let section = image
+                                    .sections()
+                                    .iter()
+                                    .find(|s| s.rva <= run_rva && run_rva < s.rva + s.mapped_size)
+                                    .map(|s| s.name.clone())
+                                    .unwrap_or_default();
                                 if verdict != "modified" {
+                                    report.failures.push(format!(
+                                        "A3: C3's origin table calls {name} RVA {run_rva:#x}+{len:#x} ({section}) {:?} and the classifier calls its difference from C2 \"{verdict}\": the two disagree",
+                                        span.origin
+                                    ));
                                     continue;
                                 }
                                 let is_control = base == c.witness_base
@@ -1119,14 +1326,8 @@ mod host {
                                     report.control_found = true;
                                     continue;
                                 }
-                                let section = image
-                                    .sections()
-                                    .iter()
-                                    .find(|s| s.rva <= run_rva && run_rva < s.rva + s.mapped_size)
-                                    .map(|s| s.name.clone())
-                                    .unwrap_or_default();
                                 let eat = export_address_table(image);
-                                let named = EXPECTED_MODIFIED.iter().any(|row| {
+                                let named = EXPECTED_MODIFIED.iter().find(|row| {
                                     row.is_64_bit != leg.x86
                                         && row.module == name
                                         && row.section == section
@@ -1140,7 +1341,12 @@ mod host {
                                             }
                                         }
                                 });
-                                if !named {
+                                if let Some(row) = named {
+                                    report.a3_expected_modified += 1;
+                                    if matches!(row.within, Within::ExportAddressTable) {
+                                        report.eat_modified.insert(base);
+                                    }
+                                } else {
                                     report.failures.push(format!(
                                         "A3: C3 infers {name} RVA {run_rva:#x}+{len:#x} ({section}) from the file, and C2 holds other bytes there that no EXPECTED_MODIFIED row names"
                                     ));
@@ -1254,6 +1460,41 @@ mod host {
                 }
             }
         }
+        // CURRENT on C3 answers no byte outside C3's captured ranges, held
+        // to the dump's own memory lists read here, not to the snapshot's
+        // `captured_ranges` (review B M1: that check agreed with itself).
+        let raw = dump_memory_lists(&c.loader3);
+        let mut seen = BTreeSet::new();
+        let mut ranges: Vec<(u64, u64)> =
+            c.c3.modules()
+                .iter()
+                .map(|m| (m.base, m.base + m.size))
+                .collect();
+        if let Some(rows) = c.c3.regions() {
+            ranges.extend(
+                rows.iter()
+                    .map(|r| (r.base, (r.base + r.size).min(leg.top()))),
+            );
+        }
+        for (start, end) in ranges {
+            for span in spans(&c.c3, start, end) {
+                if !OriginSet::CURRENT.accepts(span.origin) || !seen.insert(span.start) {
+                    continue;
+                }
+                report.a5_c3_raw_held += 1;
+                if !subtract(&[(span.start, span.end)], &raw).is_empty() {
+                    report.failures.push(format!(
+                        "A5 C3: CURRENT answers [{:#x}, {:#x}) ({:?}), which the dump's memory lists do not hold",
+                        span.start, span.end, span.origin
+                    ));
+                }
+            }
+        }
+        if report.a5_c3_raw_held == 0 {
+            report.failures.push(
+                "A5 C3: no span CURRENT answers was checked against the dump's memory lists".into(),
+            );
+        }
         for class in [
             "Captured",
             "FileInferred",
@@ -1272,8 +1513,39 @@ mod host {
         }
     }
 
-    /// A6: modules, threads, PEBs, call stacks and readers agree.
-    fn a6(c: &Captures, report: &mut Report) {
+    /// Every `0x…` number in `text`.
+    fn hex_numbers(text: &str) -> Vec<u64> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at + 2 < bytes.len() {
+            if bytes[at] == b'0' && bytes[at + 1] == b'x' {
+                let digits: String = text[at + 2..]
+                    .chars()
+                    .take_while(char::is_ascii_hexdigit)
+                    .collect();
+                if let Ok(value) = u64::from_str_radix(&digits, 16) {
+                    out.push(value);
+                }
+                at += 2 + digits.len();
+            } else {
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// A reader's answer as text: its `Debug` when it answered, its error
+    /// chain when it refused.
+    fn answer<T: std::fmt::Debug>(result: anyhow::Result<T>) -> Result<String, String> {
+        result
+            .map(|value| format!("{value:?}"))
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// A6: modules (and their loader entry points), threads (ids, TEBs and
+    /// both stack bounds), PEBs, call stacks and readers agree.
+    fn a6(c: &Captures, leg: Leg, report: &mut Report) {
         let modules = |s: &ProcessSnapshot| -> BTreeSet<(u64, u64, String)> {
             s.modules()
                 .iter()
@@ -1294,16 +1566,58 @@ mod host {
                 ));
             }
         }
-        let threads = |s: &ProcessSnapshot| -> BTreeMap<u32, (Option<u64>, Option<u64>)> {
+        // The loader's entry point (VectRE's amendment 1, review A I8): C1's
+        // is MODULEINFO.EntryPoint, the loader entry's own; C2 and C3 read the
+        // captured loader list. Equal where both know it; where C2 or C3 does
+        // not, a PE0278 names the module (a 64-bit module of a WoW64 process
+        // is in the 64-bit list only; a Normal dump does not capture the
+        // list).
+        for module in c.c1.modules() {
+            let Some(truth) = module.entry_point else {
+                report.failures.push(format!(
+                    "A6: C1 has no entry point for {} (MODULEINFO gives one)",
+                    module.name
+                ));
+                continue;
+            };
+            for (what, other) in [("C2", &c.c2), ("C3", &c.c3)] {
+                match other.module_at(module.base).and_then(|m| m.entry_point) {
+                    Some(point) if point == truth => report.entry_points_equal += 1,
+                    Some(point) => report.failures.push(format!(
+                        "A6: {}'s loader entry point: C1 {truth:#x}, {what} {point:#x}",
+                        module.name
+                    )),
+                    None => {
+                        let noted = other.diagnostics().by_code("PE0278").iter().any(|n| {
+                            n.subject.eq_ignore_ascii_case(&module.name)
+                                || n.subject == "loader entry points"
+                        });
+                        if noted {
+                            *report
+                                .entry_points_unknown
+                                .entry(what.to_string())
+                                .or_default() += 1;
+                        } else {
+                            report.failures.push(format!(
+                                "A6: {what} has no entry point for {} and no PE0278 says why",
+                                module.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let threads = |s: &ProcessSnapshot| -> BTreeMap<u32, (Option<u64>, Option<(u64, u64)>)> {
             s.threads()
                 .iter()
-                .map(|t| (t.id, (t.teb, t.stack.map(|(_, high)| high))))
+                .map(|t| (t.id, (t.teb, t.stack)))
                 .collect()
         };
         let (t1, t2, t3) = (threads(&c.c1), threads(&c.c2), threads(&c.c3));
         report.threads = t1.len();
-        let ids =
-            |t: &BTreeMap<u32, (Option<u64>, Option<u64>)>| t.keys().copied().collect::<Vec<_>>();
+        let ids = |t: &BTreeMap<u32, (Option<u64>, Option<(u64, u64)>)>| {
+            t.keys().copied().collect::<Vec<_>>()
+        };
         if ids(&t1) != c.threads || ids(&t2) != c.threads || ids(&t3) != c.threads {
             report.failures.push(format!(
                 "A6: thread ids C1 {:?} C2 {:?} C3 {:?}, suspended {:?}",
@@ -1313,14 +1627,32 @@ mod host {
                 c.threads
             ));
         }
-        for (id, (teb, high)) in &t1 {
+        // Both stack bounds (review B I5): C1's from the TEB's NtTib, the
+        // dumps' from the thread list's stack descriptor, which a writer
+        // takes from the thread's current stack pointer up to the TEB's
+        // StackBase. So the high bounds are equal; a dump's low bound is the
+        // captured stack's start, at or above the TEB's StackLimit and below
+        // the high bound.
+        for (id, (teb, stack)) in &t1 {
             for (what, other) in [("C2", &t2), ("C3", &t3)] {
-                if let Some((teb_other, high_other)) = other.get(id)
-                    && (teb != teb_other || high != high_other)
-                {
+                let Some((teb_other, stack_other)) = other.get(id) else {
+                    continue;
+                };
+                let high = stack.map(|(_, high)| high);
+                let high_other = stack_other.map(|(_, high)| high);
+                if teb != teb_other || high != high_other {
                     report.failures.push(format!(
-                        "A6: thread {id}: C1 TEB {teb:x?} stack top {high:x?}, {what} TEB {teb_other:x?} stack top {high_other:x?}"
+                        "A6: thread {id}: C1 TEB {teb:x?} stack {stack:x?}, {what} TEB {teb_other:x?} stack {stack_other:x?}"
                     ));
+                    continue;
+                }
+                match (stack, stack_other) {
+                    (Some((limit, high)), Some((low, _))) if *limit <= *low && low < high => {
+                        report.stack_low_bounds_held += 1
+                    }
+                    _ => report.failures.push(format!(
+                        "A6: thread {id}: C1 stack {stack:x?} (TEB StackLimit to StackBase), {what} stack {stack_other:x?}: the captured stack does not start inside the TEB's"
+                    )),
                 }
             }
         }
@@ -1344,74 +1676,108 @@ mod host {
                     .push(format!("A6: the PEBs {what} differ: {a:#x} against {b:#x}"));
             }
         }
-        // Call stacks, the old door, C2 against C3.
+        // Call stacks, the old door, C2 against C3 (review B I4): equal walks
+        // with at least one frame are counted and floored; on the x86 leg
+        // `call_stack_of` refuses 32-bit, which is counted as "not
+        // measurable", never as agreement; any other refusal is a failure.
         for &tid in &c.threads {
-            let walk = |loader: &MinidumpLoader<'static>| -> Option<Vec<(u64, u64)>> {
+            let walk = |loader: &MinidumpLoader<'static>| -> Result<Vec<(u64, u64)>, String> {
                 loader
                     .call_stack_of(tid, 64)
-                    .ok()
                     .map(|frames| frames.iter().map(|f| (f.rip, f.rsp)).collect())
+                    .map_err(|error| format!("{error:#}"))
             };
-            let (s2, s3) = (walk(&c.loader2), walk(&c.loader3));
-            if s2 != s3 {
-                report.failures.push(format!(
+            match (walk(&c.loader2), walk(&c.loader3)) {
+                (Ok(s2), Ok(s3)) if s2 == s3 && !s2.is_empty() => report.walks_with_frames += 1,
+                (Ok(s2), Ok(s3)) if s2 == s3 => report.failures.push(format!(
+                    "A6: thread {tid}'s call stack is empty on both captures"
+                )),
+                (Err(e2), Err(e3))
+                    if leg.x86
+                        && e2.contains("x86 has no .pdata")
+                        && e3.contains("x86 has no .pdata") =>
+                {
+                    report.walks_not_measurable_x86 += 1
+                }
+                (s2, s3) => report.failures.push(format!(
                     "A6: thread {tid}'s call stack: C2 {s2:x?}, C3 {s3:x?}"
-                ));
+                )),
             }
         }
-        // Readers over IMAGE, C3 against C2.
+        // Readers over IMAGE, C3 against C2: equal, or C3 refuses naming an
+        // address of the module whose origin IMAGE does not accept (review B
+        // I3: the error is kept and read, not thrown away).
         for module in c.c2.modules() {
             let base = module.base;
-            let refused_by_origin = || {
-                spans(&c.c3, base, base + module.size)
-                    .iter()
-                    .any(|span| !OriginSet::IMAGE.accepts(span.origin))
-            };
             let (m2, m3) = (c.c2.memory(OriginSet::IMAGE), c.c3.memory(OriginSet::IMAGE));
-            let answers: Vec<(&str, String, String)> = vec![
+            let started = std::time::Instant::now();
+            let fingerprint = |m: &dyn MemoryTrait| {
+                answer(
+                    rdex::FunctionMap::of_mapped_memory(m, base, None).map(|map| map.fingerprint()),
+                )
+            };
+            let answers: Vec<(&str, Result<String, String>, Result<String, String>)> = vec![
                 (
                     "exports",
-                    format!("{:?}", rdex::read_pe_exports_from_memory(&m2, base).ok()),
-                    format!("{:?}", rdex::read_pe_exports_from_memory(&m3, base).ok()),
+                    answer(rdex::read_pe_exports_from_memory(&m2, base)),
+                    answer(rdex::read_pe_exports_from_memory(&m3, base)),
                 ),
                 (
                     "imports",
-                    format!("{:?}", rdex::read_pe_imports_from_memory(&m2, base).ok()),
-                    format!("{:?}", rdex::read_pe_imports_from_memory(&m3, base).ok()),
+                    answer(rdex::read_pe_imports_from_memory(&m2, base)),
+                    answer(rdex::read_pe_imports_from_memory(&m3, base)),
                 ),
                 (
                     "delay imports",
-                    format!(
-                        "{:?}",
-                        rdex::read_pe_delay_imports_from_memory(&m2, base).ok()
-                    ),
-                    format!(
-                        "{:?}",
-                        rdex::read_pe_delay_imports_from_memory(&m3, base).ok()
-                    ),
+                    answer(rdex::read_pe_delay_imports_from_memory(&m2, base)),
+                    answer(rdex::read_pe_delay_imports_from_memory(&m3, base)),
                 ),
                 (
                     ".pdata",
-                    format!(
-                        "{:?}",
-                        rdex::read_pe_exception_directory_from_memory(&m2, base).ok()
-                    ),
-                    format!(
-                        "{:?}",
-                        rdex::read_pe_exception_directory_from_memory(&m3, base).ok()
-                    ),
+                    answer(rdex::read_pe_exception_directory_from_memory(&m2, base)),
+                    answer(rdex::read_pe_exception_directory_from_memory(&m3, base)),
+                ),
+                (
+                    "function-map fingerprint",
+                    fingerprint(&m2),
+                    fingerprint(&m3),
                 ),
             ];
+            report.readers_time += started.elapsed();
             for (reader, a, b) in answers {
-                if a == b {
-                    report.readers_equal += 1;
-                } else if b == "None" && refused_by_origin() {
-                    report.readers_refused_by_origin += 1;
-                } else {
-                    report.failures.push(format!(
+                match (&a, &b) {
+                    (a, b) if a == b => report.readers_equal += 1,
+                    // The process rewrote the module's export address table,
+                    // an EXPECTED_MODIFIED row A3 excused here: C2's exports
+                    // read the rewritten slots, C3's the file's.
+                    (Ok(_), Ok(_))
+                        if reader == "exports" && report.eat_modified.contains(&base) =>
+                    {
+                        report.notes.push(format!(
+                            "A6: the exports of {} differ where EXPECTED_MODIFIED names its export address table rewritten",
+                            module.name
+                        ));
+                        report.readers_excused += 1;
+                    }
+                    (_, Err(refusal)) => {
+                        let names_a_refused_origin = hex_numbers(refusal).into_iter().any(|at| {
+                            base <= at
+                                && at < base + module.size
+                                && !OriginSet::IMAGE.accepts(c.c3.origin_at(at).origin)
+                        });
+                        if names_a_refused_origin {
+                            report.readers_refused_by_origin += 1;
+                        } else {
+                            report.failures.push(format!(
+                                "A6: C3's {reader} of {} at {base:#x} refused without naming an address IMAGE does not accept: {refusal}",
+                                module.name
+                            ));
+                        }
+                    }
+                    _ => report.failures.push(format!(
                         "A6: the {reader} of {} at {base:#x} differ, C2 against C3 over IMAGE",
                         module.name
-                    ));
+                    )),
                 }
             }
         }
@@ -1438,7 +1804,7 @@ mod host {
         a2(&captures, &mut report);
         a3_a4(&captures, leg, &mut report);
         a5(&captures, leg, &mut report);
-        a6(&captures, &mut report);
+        a6(&captures, leg, &mut report);
         if !captures.contexts_failed.is_empty() {
             report.failures.push(format!(
                 "threads whose context could not be read (cap 0): {:?}",
@@ -1461,25 +1827,62 @@ mod host {
                 ));
             }
         }
+        // The VOLATILE rows' caps, in bytes (review B I6).
+        for (row, &bytes) in VOLATILE.iter().zip(&report.a1_volatile_bytes) {
+            if bytes > row.cap_bytes {
+                report.failures.push(format!(
+                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}: {}",
+                    row.cap_bytes, row.evidence
+                ));
+            }
+        }
+        // The x86 call stacks not measurable: at most every thread, and none
+        // on the x64 leg (review B I4).
+        if report.readers_excused > report.eat_modified.len() {
+            report.failures.push(format!(
+                "A6: {} reader answers excused by EXPECTED_MODIFIED, cap {} (one per module whose EAT A3 found rewritten)",
+                report.readers_excused,
+                report.eat_modified.len()
+            ));
+        }
+        let cap = if leg.x86 { captures.threads.len() } else { 0 };
+        if report.walks_not_measurable_x86 > cap {
+            report.failures.push(format!(
+                "A6: {} call stacks not measurable, cap {cap}",
+                report.walks_not_measurable_x86
+            ));
+        }
         eprintln!(
-            "{}: A1 {} bytes compared, volatile rows hit {:?}; A3 {} inferred bytes compared, control {}; A4 differing initial bytes {:?}; A5 spans {:?}; modules {}, threads {}; readers equal {}, refused by origin {}; witness {}",
+            "{}: A1 {} bytes compared, volatile rows hit {:?} runs / {:?} bytes; A3 {} inferred bytes compared, {} runs excused by EXPECTED_MODIFIED, control {}; A4 differing initial bytes {:?}; A5 spans {:?}, C3 captured spans held to the dump's own memory lists {}; A6 modules {}, threads {}, entry points equal {} (unknown, noted {:?}), stack low bounds held {}, walks with frames {}, not measurable (x86 refuses) {}; readers equal {}, refused by origin {}, excused by EXPECTED_MODIFIED {} ({:?}); witness {}",
             leg.label,
             report.a1_bytes,
             report.a1_volatile_hits,
+            report.a1_volatile_bytes,
             report.a3_bytes,
+            report.a3_expected_modified,
             report.control_found,
             report.a4_differing,
             report.a5_spans,
+            report.a5_c3_raw_held,
             report.modules,
             report.threads,
+            report.entry_points_equal,
+            report.entry_points_unknown,
+            report.stack_low_bounds_held,
+            report.walks_with_frames,
+            report.walks_not_measurable_x86,
             report.readers_equal,
             report.readers_refused_by_origin,
+            report.readers_excused,
+            report.readers_time,
             captures.witness_dll.display()
         );
         for (row, &hits) in VOLATILE.iter().zip(&report.a1_volatile_hits) {
             let rule = match row.rule {
                 Rule::Range(start, end) => format!("[{start:#x}, {end:#x})"),
-                Rule::MappedReadOnly => "MEM_MAPPED PAGE_READONLY".to_string(),
+                Rule::UnnamedMappedReadOnly => {
+                    "MEM_MAPPED PAGE_READONLY views with no backing file".to_string()
+                }
                 Rule::Wow64CpuArea => "the WoW64 CPU area".to_string(),
             };
             eprintln!(
@@ -1498,53 +1901,99 @@ mod host {
             report.failures.join("\n")
         );
         let floors = Floors::of(leg);
+        let held = [
+            ("A1 bytes compared", report.a1_bytes, floors.a1_bytes),
+            (
+                "A3 inferred bytes compared",
+                report.a3_bytes,
+                floors.a3_bytes,
+            ),
+            ("modules", report.modules as u64, floors.modules),
+            ("threads", report.threads as u64, floors.threads),
+            (
+                "loader entry points equal",
+                report.entry_points_equal as u64,
+                floors.entry_points_equal,
+            ),
+            (
+                "stack low bounds held",
+                report.stack_low_bounds_held as u64,
+                floors.stack_low_bounds_held,
+            ),
+            (
+                "call stacks with frames",
+                report.walks_with_frames as u64,
+                floors.walks_with_frames,
+            ),
+            (
+                "reader answers equal",
+                report.readers_equal as u64,
+                floors.readers_equal,
+            ),
+        ];
+        let under: Vec<String> = held
+            .iter()
+            .filter(|(_, got, floor)| got < floor)
+            .map(|(what, got, floor)| format!("{what}: {got}, floor {floor}"))
+            .collect();
         assert!(
-            report.a1_bytes >= floors.a1_bytes,
-            "{}: A1 compared {} bytes, floor {}",
+            under.is_empty(),
+            "{}: under the floors:\n{}",
             leg.label,
-            report.a1_bytes,
-            floors.a1_bytes
-        );
-        assert!(
-            report.modules >= floors.modules,
-            "{}: {} modules, floor {}",
-            leg.label,
-            report.modules,
-            floors.modules
-        );
-        assert!(
-            report.threads >= floors.threads,
-            "{}: {} threads, floor {}",
-            leg.label,
-            report.threads,
-            floors.threads
+            under.join("\n")
         );
     }
 
     /// Floors, each the measured number at the first green, held below it.
     struct Floors {
         a1_bytes: u64,
-        modules: usize,
-        threads: usize,
+        a3_bytes: u64,
+        modules: u64,
+        threads: u64,
+        entry_points_equal: u64,
+        stack_low_bounds_held: u64,
+        walks_with_frames: u64,
+        readers_equal: u64,
     }
 
     impl Floors {
         /// Measured 2026-10-16 at the first green: x64 94,988,896 bytes in A1,
         /// 43 modules, 4 threads; x86 82,784,720 bytes, 47 modules, 4 threads.
         /// The floors sit a little below: the system DLLs' sizes move with
-        /// Windows updates, the thread count with the loader's thread pool.
+        /// Windows updates. Threads (review B M4): the four were rundll32's
+        /// main thread parked in `rdex_park` and the loader's thread-pool
+        /// workers, which exit on an idle timeout, so the floor is the main
+        /// thread and one worker. Fix round 1 (2026-10-16, two runs): A3
+        /// compared 79,833,464 bytes x64 and 64,694,044 x86 (126,016 before
+        /// the SysWOW64 search); loader entry points equal 43 x64, 46 x86 (C1
+        /// against C2; C3's Normal dump holds no loader list); stack low
+        /// bounds held 8 each (4 threads, C2 and C3); call stacks with frames
+        /// 4 x64 (x86: `call_stack_of` refuses 32-bit, counted apart); reader
+        /// answers equal 215 x64, 234 x86 (five readers per module). Each
+        /// floor sits below its figure by what a Windows update or a thread
+        /// pool worker leaving can move.
         fn of(leg: Leg) -> Floors {
             if leg.x86 {
                 Floors {
                     a1_bytes: 70_000_000,
+                    a3_bytes: 55_000_000,
                     modules: 44,
-                    threads: 4,
+                    threads: 2,
+                    entry_points_equal: 42,
+                    stack_low_bounds_held: 4,
+                    walks_with_frames: 0,
+                    readers_equal: 210,
                 }
             } else {
                 Floors {
                     a1_bytes: 80_000_000,
+                    a3_bytes: 70_000_000,
                     modules: 40,
-                    threads: 4,
+                    threads: 2,
+                    entry_points_equal: 40,
+                    stack_low_bounds_held: 4,
+                    walks_with_frames: 2,
+                    readers_equal: 190,
                 }
             }
         }
