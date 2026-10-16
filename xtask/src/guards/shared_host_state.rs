@@ -489,21 +489,59 @@ fn a_binary_that_dumps_itself_and_sweeps_is_found() {
 /// The sweeps that remove hour-old directories of a prefix under
 /// `CARGO_TARGET_TMPDIR`: `shared_tmp::process_directory` and
 /// `dump_fixture::dump_directory`.
-const DIRECTORY_SWEEPS: &[&str] = &["process_directory(\"", "dump_directory(\""];
+const DIRECTORY_SWEEPS: &[&str] = &["process_directory(", "dump_directory("];
 
-/// Every prefix a sweep in `sources` is called with.
-fn swept_prefixes(sources: &[(String, String)]) -> Vec<String> {
-    let mut prefixes = Vec::new();
-    for (_, text) in sources {
+/// The value of `const <ident>: &str = "<value>";` in `source`.
+fn const_str<'a>(source: &'a str, ident: &str) -> Option<&'a str> {
+    let declaration = format!("const {ident}: &str = \"");
+    let at = source.find(&declaration)?;
+    let value = &source[at + declaration.len()..];
+    value.find('"').map(|end| &value[..end])
+}
+
+/// Every sweep call in `sources` (`file`, line, its prefix when it can be
+/// read: a literal, or a `const` of the same file; review 2a1 fix 1 m11). A
+/// definition (`fn dump_directory(`) and a call with no argument (a
+/// wrapper of the same file, whose body is itself a call read here) are
+/// not calls of a sweep with a prefix.
+fn sweep_calls(sources: &[(String, String)]) -> Vec<(String, usize, Result<String, String>)> {
+    let mut calls = Vec::new();
+    for (rel, text) in sources {
         for sweep in DIRECTORY_SWEEPS {
             for (at, _) in text.match_indices(sweep) {
-                let rest = &text[at + sweep.len()..];
-                if let Some(end) = rest.find('"') {
-                    prefixes.push(rest[..end].to_string());
+                let before = text[..at].trim_end();
+                let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+                if text[line_start..at].trim_start().starts_with("//") || before.ends_with("fn") {
+                    continue;
                 }
+                let rest = text[at + sweep.len()..].trim_start();
+                if rest.starts_with(')') {
+                    continue;
+                }
+                let line = text[..at].matches('\n').count() + 1;
+                let prefix = if let Some(literal) = rest.strip_prefix('"') {
+                    literal.find('"').map(|end| literal[..end].to_string())
+                } else {
+                    let ident: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    const_str(text, &ident).map(str::to_string)
+                };
+                let shown: String = rest.chars().take_while(|c| *c != ')').collect();
+                calls.push((rel.clone(), line, prefix.ok_or(format!("{sweep}{shown})"))));
             }
         }
     }
+    calls
+}
+
+/// Every prefix a sweep in `sources` is called with.
+fn swept_prefixes(sources: &[(String, String)]) -> Vec<String> {
+    let mut prefixes: Vec<String> = sweep_calls(sources)
+        .into_iter()
+        .filter_map(|(_, _, prefix)| prefix.ok())
+        .collect();
     prefixes.sort();
     prefixes.dedup();
     prefixes
@@ -511,8 +549,11 @@ fn swept_prefixes(sources: &[(String, String)]) -> Vec<String> {
 
 /// The sweep calls in `sources` whose prefix cannot be read, as
 /// `file:line: call`.
-fn unreadable_sweeps(_sources: &[(String, String)]) -> Vec<String> {
-    Vec::new()
+fn unreadable_sweeps(sources: &[(String, String)]) -> Vec<String> {
+    sweep_calls(sources)
+        .into_iter()
+        .filter_map(|(rel, line, prefix)| prefix.err().map(|call| format!("{rel}:{line}: {call}")))
+        .collect()
 }
 
 /// The first path component each build cache in `source` is put under: for
@@ -526,9 +567,6 @@ fn unreadable_sweeps(_sources: &[(String, String)]) -> Vec<String> {
 /// is not a cache under the sweeps.
 fn cache_roots(source: &str) -> Vec<(usize, Result<String, String>)> {
     const ROOT: &str = "env!(\"CARGO_TARGET_TMPDIR\")";
-    if !source.contains("shared_tmp::staging(") {
-        return Vec::new();
-    }
     let mut found = Vec::new();
     for (at, _) in source.match_indices(ROOT) {
         let line = source[..at].matches('\n').count() + 1;
@@ -546,6 +584,12 @@ fn cache_roots(source: &str) -> Vec<(usize, Result<String, String>)> {
             continue;
         };
         let argument = argument.trim_start();
+        // A per-process run directory, named with the process id, is the
+        // sweeps' own shape (what `process_directory` makes), not a cache.
+        let statement = argument.split(';').next().unwrap_or("");
+        if statement.contains("process::id()") {
+            continue;
+        }
         let name = if let Some(literal) = argument.strip_prefix('"') {
             literal.find('"').map(|end| literal[..end].to_string())
         } else if let Some(format) = argument.strip_prefix("format!(\"") {
@@ -558,11 +602,7 @@ fn cache_roots(source: &str) -> Vec<(usize, Result<String, String>)> {
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
-            let declaration = format!("const {ident}: &str = \"");
-            source.find(&declaration).and_then(|d| {
-                let value = &source[d + declaration.len()..];
-                value.find('"').map(|end| value[..end].to_string())
-            })
+            const_str(source, &ident).map(str::to_string)
         };
         let shown: String = argument.chars().take_while(|c| *c != '\n').collect();
         found.push((line, name.ok_or(shown)));
@@ -589,7 +629,10 @@ fn no_rdex_build_cache_sits_under_a_swept_prefix() {
         prefixes.len()
     );
     let mut roots = 0;
-    let mut offences = Vec::new();
+    let mut offences: Vec<String> = unreadable_sweeps(&sources)
+        .into_iter()
+        .map(|call| format!("{call}: a sweep whose prefix this guard cannot read (a literal or a `const` of the same file)"))
+        .collect();
     for (rel, text) in &sources {
         for (line, root) in cache_roots(text) {
             roots += 1;
@@ -642,8 +685,9 @@ fn a_cache_under_a_swept_prefix_or_an_unreadable_root_is_found() {
         "{staged}let r = Path::new(env!(\"CARGO_TARGET_TMPDIR\"))\n    .parent()\n    .join(\"x\");\n"
     );
     assert_eq!(cache_roots(&parent), Vec::new());
+    // Fix round 2 (m11): a file that stages nothing is read too.
     let unstaged = "let c = Path::new(env!(\"CARGO_TARGET_TMPDIR\")).join(key);\n";
-    assert_eq!(cache_roots(unstaged), Vec::new());
+    assert_eq!(cache_roots(unstaged), vec![(1, Err("key);".to_string()))]);
     let sources = vec![(
         "a.rs".to_string(),
         "shared_tmp::process_directory(\"cross-capture-\");\ndump_fixture::dump_directory(\"rdex-x-\");\n".to_string(),
