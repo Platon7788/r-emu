@@ -2131,6 +2131,39 @@ mod tests {
         }
     }
 
+    /// The doc table's severity column says what the registry line says, in
+    /// its order (task R38.1: `PE0046`'s row said `Note` while rdex wrote
+    /// it `Degraded`, and a consumer reads either).
+    #[test]
+    fn the_module_doc_table_states_each_codes_registry_severities() {
+        let source = include_str!("diagnostics.rs");
+        let mut wrong = Vec::new();
+        for entry in REGISTRY {
+            let row = format!("//! | `{}` | `{}` | ", entry.code, entry.name);
+            let Some(at) = source.find(&row) else {
+                continue; // the test above names a missing row
+            };
+            let rest = &source[at + row.len()..];
+            let column = rest.split(" | ").next().unwrap_or("");
+            let words: Vec<String> = entry
+                .severities
+                .iter()
+                .map(|s| {
+                    let w = s.word();
+                    w[..1].to_uppercase() + &w[1..]
+                })
+                .collect();
+            if column != words.join(" / ") {
+                wrong.push(format!(
+                    "{}: the doc row says `{column}`, REGISTRY says `{}`",
+                    entry.code,
+                    words.join(" / ")
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Since task R30.2 a payload range's refusal is that entry's
     /// `DebugPayload::NotRead`, while a refusal about the directory itself
     /// still refuses the whole directory: the rows of the codes that can be
