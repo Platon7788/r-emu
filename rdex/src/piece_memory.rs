@@ -1065,7 +1065,27 @@ mod tests {
         assert!(memory.find_region(base + 0x10).is_none());
         let reason = memory.failed[0].get().cloned().unwrap();
         assert!(reason.contains("file ends"), "{reason}");
-        drop(memory);
+        // Review 2a1 fix 1 m4: the snapshot over it agrees, origin with
+        // read: the piece whose read failed is not `Captured`.
+        let snapshot = crate::process_snapshot::ProcessSnapshot::from_parts(
+            crate::process_snapshot::SnapshotParts::new(
+                crate::ProcessArchitecture::X64,
+                AddressWidth::Bits64,
+            )
+            .memory(memory),
+        )
+        .unwrap();
+        let span = snapshot.origin_at(base);
+        assert_ne!(
+            span.origin,
+            crate::origin::Origin::Captured,
+            "{span:x?}: origin says Captured where every read fails"
+        );
+        let current = snapshot.memory(crate::origin::OriginSet::CURRENT);
+        assert!(current.read(base, &mut byte).is_err());
+        assert!(matches!(current.stretch_at(base), Stretch::Absent { .. }));
+        drop(current);
+        drop(snapshot);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
