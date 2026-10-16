@@ -4,7 +4,7 @@
 sources-digest: 21148e96ebe0892a63db4fe6971422c94fee661bb59fa381450ac50f88d759a0
 input mshtml.dll: 24055808 bytes, sha256 fb55c42faf7e8ba9
 input SysWOW64/mshtml.dll: 18688000 bytes, sha256 c5d55311b668c263
-input mscorlib.dll: 5445432 bytes, sha256 5bffb20e1217bad3
+input mscorlib.dll: 5445432 bytes, sha256 11ac114c43ecf699
 FunctionMap::of_with on mshtml.dll: 6881 asks
 FunctionMap::of_with on SysWOW64/mshtml.dll: 14655 asks
 FunctionMap::of_parsed_with on mshtml.dll: 6881 asks

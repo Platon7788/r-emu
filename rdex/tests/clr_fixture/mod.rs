@@ -64,6 +64,12 @@ use sha2::{Digest, Sha256};
 #[path = "../child_run/mod.rs"]
 mod child_run;
 
+// A build is made in a staging directory and published whole by
+// `shared_tmp` (task FLAKE-ROOT-2).
+#[path = "../shared_tmp/mod.rs"]
+#[allow(dead_code)]
+mod shared_tmp;
+
 /// The stall window of a child here: no CPU and no output for this long.
 /// The slowest child, the helper over the host's 555 assemblies, prints
 /// nothing until it ends but is never idle.
@@ -535,8 +541,8 @@ fn hash_key(parts: &[&[u8]]) -> String {
 
 /// Compile `sources` (written to `<dir>/<file name>`) with `csc` and `args`
 /// into `<dir>/<output>`, cached by the key: the build is made in a staging
-/// directory and renamed into place, so an interrupted or concurrent build
-/// never leaves a half-written output under the key.
+/// directory and published whole (`shared_tmp::publish`), so an interrupted
+/// or concurrent build never leaves a half-written output under the key.
 fn compile(
     key: &str,
     label: &str,
@@ -556,14 +562,7 @@ fn compile(
         let command = std::fs::read_to_string(&command_file).unwrap_or_default();
         return Ok((built, command));
     }
-    let staging = cache_root().join(format!(
-        "{key}-{label}.staging-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)
-        .unwrap_or_else(|error| panic!("creating {}: {error}", staging.display()));
+    let staging = shared_tmp::staging(&directory).unwrap_or_else(|error| panic!("{error}"));
     let source_path = staging.join(source_name);
     std::fs::write(&source_path, source)
         .unwrap_or_else(|error| panic!("writing {}: {error}", source_path.display()));
@@ -591,16 +590,13 @@ fn compile(
     }
     std::fs::write(staging.join("command.txt"), &command_line)
         .unwrap_or_else(|error| panic!("writing the command file: {error}"));
-    // Another process may have renamed its own build into place first; its
-    // output is the same key's, so either is the answer.
-    if std::fs::rename(&staging, &directory).is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
-        assert!(
-            built.is_file(),
-            "renaming the staged build to {} failed and no build is there",
-            directory.display()
-        );
-    }
+    // Another process may have published its own build first; its output
+    // is the same key's, so either is the answer. Until task FLAKE-ROOT-2 a
+    // rename refused while a handle was open inside the staged directory
+    // (os error 5) left nothing published and panicked here; `publish`
+    // answers it with this build where it is.
+    let built =
+        shared_tmp::publish(&staging, &directory, output).unwrap_or_else(|error| panic!("{error}"));
     Ok((built, command_line))
 }
 
