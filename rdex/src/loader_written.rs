@@ -440,14 +440,23 @@ fn function_overrides(
                         let word = reader.u16(entry, "a function-override entry")?;
                         let kind = word >> 12;
                         let offset = u32::from(word & 0xfff);
+                        if kind == 0 {
+                            entry += 2;
+                            continue;
+                        }
+                        // The file declares `page` (review 2a1 fix 1 m16):
+                        // an RVA past u32 is refused, never wrapped.
+                        let Some(site) = page.checked_add(offset) else {
+                            bail!(
+                                "a function-override block at RVA {block:#x} declares page {page:#x}, and its entry at offset {offset:#x} lies past the 32-bit RVA space"
+                            );
+                        };
                         match kind {
-                            0 => {}
                             FUNCTION_OVERRIDE_X64_REL32 => {
-                                push(LoaderWrittenKind::FunctionOverrideRel32, page + offset, 4)?
+                                push(LoaderWrittenKind::FunctionOverrideRel32, site, 4)?
                             }
                             other => bail!(
-                                "a function-override entry of type {other} at RVA {:#x}: only IMAGE_FUNCTION_OVERRIDE_X64_REL32 is measured",
-                                page + offset
+                                "a function-override entry of type {other} at RVA {site:#x}: only IMAGE_FUNCTION_OVERRIDE_X64_REL32 is measured"
                             ),
                         }
                         entry += 2;
