@@ -114,6 +114,10 @@ pub mod data_map;
 // comment and misc-info streams (one hunk, after task 6's).
 pub mod call_stack;
 pub mod minidump_modules;
+// Task ARCH-AUDIT-2a1: the disk-image search and its vocabulary, moved down
+// from `minidump_modules` (layer 2) to layer 1; every public item keeps its
+// path there through a `pub use`.
+mod disk_image;
 // Wave 6 task 6b: pointer tables with their shape, jump tables decoded from
 // the code, C-style COM vtables.
 pub mod pointer_tables;

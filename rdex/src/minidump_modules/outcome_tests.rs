@@ -14,29 +14,7 @@
 //! door's search.
 
 use super::*;
-
-thread_local! {
-    /// The filesystem probes `read_candidate_under` made on this thread.
-    pub(super) static PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-thread_local! {
-    /// Probes the test makes fail: `probe_metadata` answers the error kind
-    /// for the path instead of asking the filesystem.
-    static INJECTED: std::cell::RefCell<Vec<(PathBuf, std::io::ErrorKind)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// The error `probe_metadata` is to answer for `path` on this thread.
-pub(super) fn injected_probe_error(path: &Path) -> Option<std::io::ErrorKind> {
-    INJECTED.with(|injected| {
-        injected
-            .borrow()
-            .iter()
-            .find(|(at, _)| at == path)
-            .map(|&(_, kind)| kind)
-    })
-}
+use crate::disk_image::test_hooks::{INJECTED, PROBES};
 
 fn probes() -> u64 {
     PROBES.with(|probes| probes.get())

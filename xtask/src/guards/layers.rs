@@ -63,6 +63,10 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // The ranges of a mapped module the loader writes after mapping it,
     // from the image's own tables (task ARCH-AUDIT-2a0).
     ("loader_written", 1),
+    // The disk-image search and its vocabulary (task ARCH-AUDIT-2a1 moved it
+    // down from `minidump_modules`, which re-exports every item at its old
+    // path), so the process snapshot can name what a module's search found.
+    ("disk_image", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
     // The process a reader answers for: a minidump (`minidump_loader`) implements
