@@ -764,6 +764,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "the caller's piece list, held to MAX_SNAPSHOT_PIECES before this (PieceRefusal::TooMany, PE0276): one mapping index per piece (task ARCH-AUDIT-2a1)",
     ),
     (
+        "piece_memory/window.rs",
+        "len",
+        1,
+        "one window of a file the safe backing reads: at most the window's page (min with self.page on the line before), WINDOW_PAGE bytes in rdex (task ARCH-AUDIT-2a1 fix round 2)",
+    ),
+    (
         "process_snapshot.rs",
         "len",
         1,

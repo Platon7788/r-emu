@@ -2057,9 +2057,11 @@ impl ProcessSnapshot {
         let (captured, prev_captured_end, next_captured) = match captured {
             Some((start, end)) => match inner.captured_memory.stretch_at(addr) {
                 Stretch::Absent { end: absent } => (None, addr, absent.min(end).max(addr + 1)),
-                Stretch::Held { end: held } if held > addr => {
-                    (Some((start, end.min(held))), prev_captured_end, next_captured)
-                }
+                Stretch::Held { end: held } if held > addr => (
+                    Some((start, end.min(held))),
+                    prev_captured_end,
+                    next_captured,
+                ),
                 _ => (captured, prev_captured_end, next_captured),
             },
             None => (None, prev_captured_end, next_captured),
@@ -2331,7 +2333,9 @@ impl MemoryTrait for SnapshotMemory {
             if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) || span.end <= at {
                 return Err(unmapped());
             }
-            let n = usize::try_from(span.end - at).unwrap_or(usize::MAX).min(rest);
+            let n = usize::try_from(span.end - at)
+                .unwrap_or(usize::MAX)
+                .min(rest);
             match resolved.file_module {
                 None => inner.captured_memory.read(at, &mut buf[done..done + n])?,
                 Some(_) => {
@@ -2424,3 +2428,94 @@ const _: () = {
     assert_send_sync::<ProcessSnapshot>();
     assert_send_sync::<SnapshotMemory>();
 };
+
+/// The snapshot over pieces the safe backing reads (task ARCH-AUDIT-2a1 fix
+/// round 2): a backing that lends nothing, and one whose read failed.
+#[cfg(all(test, windows))]
+mod windowed_tests {
+    use super::*;
+    use crate::piece_memory::Piece;
+
+    /// A file of `len` bytes, byte `i` being `i ^ 0x5A`, in a directory of
+    /// its own under the host's temp directory, and the directory.
+    fn file(name: &str, len: usize) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "rdex-snapshot-windowed-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let bytes: Vec<u8> = (0..len).map(|i| (i as u8) ^ 0x5A).collect();
+        std::fs::write(&path, bytes).unwrap();
+        (path, dir)
+    }
+
+    fn snapshot_of(memory: PieceMemory) -> ProcessSnapshot {
+        ProcessSnapshot::from_parts(
+            SnapshotParts::new(ProcessArchitecture::X64, AddressWidth::Bits64).memory(memory),
+        )
+        .unwrap()
+    }
+
+    /// A piece the windows read lends nothing, and the snapshot over it still
+    /// reads it (`SnapshotMemory::read` asks the backing's `read`, not its
+    /// `find_region`), with the piece's rights.
+    #[test]
+    fn a_snapshot_reads_a_windowed_piece_that_lends_nothing() {
+        let (path, dir) = file("lends-nothing.bin", 0x3000);
+        let base = 0x30_0000u64;
+        let memory = PieceMemory::windowed_shape_for_tests(
+            vec![Piece::new(base, 0x3000, &path, 0, Permission::READ)],
+            &path,
+            0x3000,
+            0x1000,
+            2,
+        );
+        assert!(memory.find_region(base).is_none(), "a windowed piece lent");
+        let snapshot = snapshot_of(memory);
+        let current = snapshot.memory(OriginSet::CURRENT);
+        let mut got = vec![0u8; 0x2ff0];
+        current.read(base + 0x8, &mut got).unwrap();
+        let want: Vec<u8> = (0x8..0x2ff8usize).map(|i| (i as u8) ^ 0x5A).collect();
+        assert!(got == want, "the snapshot's bytes are not the file's");
+        assert_eq!(
+            current.permissions(base + 0x2fff).unwrap().bits(),
+            Permission::READ.bits()
+        );
+        assert!(current.is_mapped(base));
+        drop(current);
+        drop(snapshot);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review 2a1 fix 1 m4: origin agrees with read over a piece whose read
+    /// failed (the file ends before the piece does, as after a writer the
+    /// volume did not hold off truncated it): it is not `Captured`.
+    #[test]
+    fn origin_and_read_agree_over_a_piece_whose_read_failed() {
+        let (path, dir) = file("short.bin", 0x800);
+        let base = 0x20_0000u64;
+        let memory = PieceMemory::windowed_shape_for_tests(
+            vec![Piece::new(base, 0x1000, &path, 0, Permission::READ)],
+            &path,
+            0x1000,
+            0x1_0000,
+            4,
+        );
+        let mut byte = [0u8; 1];
+        assert!(memory.read(base, &mut byte).is_err());
+        let snapshot = snapshot_of(memory);
+        let span = snapshot.origin_at(base);
+        assert_ne!(
+            span.origin,
+            Origin::Captured,
+            "{span:x?}: origin says Captured where every read fails"
+        );
+        let current = snapshot.memory(OriginSet::CURRENT);
+        assert!(current.read(base, &mut byte).is_err());
+        assert!(matches!(current.stretch_at(base), Stretch::Absent { .. }));
+        drop(current);
+        drop(snapshot);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -22,6 +22,10 @@ use std::sync::Mutex;
 /// A window's key: the file's index and the window's index in the file.
 type Key = (usize, u64);
 
+/// How a window not held is read: fill the buffer from the file offset
+/// given, or say why not.
+pub(crate) type Fill<'a> = dyn Fn(u64, &mut [u8]) -> Result<(), String> + 'a;
+
 /// The multiply-shift hash of a [`Key`]: both halves are small integers, so
 /// SipHash's guard against chosen keys buys nothing here and costs a read
 /// that hits.
@@ -98,7 +102,9 @@ impl Windows {
         }
     }
 
-    /// The most bytes the windows hold at once.
+    /// The most bytes the windows hold at once (for the tests and the
+    /// measurement).
+    #[cfg(test)]
     pub(crate) fn bound(&self) -> u64 {
         self.page * (self.per_shard * self.shards.len()) as u64
     }
@@ -123,7 +129,7 @@ impl Windows {
         file_len: u64,
         offset: u64,
         buf: &mut [u8],
-        fill: &dyn Fn(u64, &mut [u8]) -> Result<(), String>,
+        fill: &Fill<'_>,
     ) -> Result<(), String> {
         let end = offset
             .checked_add(buf.len() as u64)
@@ -159,7 +165,9 @@ impl Windows {
     /// Copy `out.len()` bytes from `from` of the window `key` into `out`
     /// when the shard holds it, marking it read.
     fn copy_held(shard: &Mutex<Shard>, key: Key, from: usize, out: &mut [u8]) -> bool {
-        let mut shard = shard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut shard = shard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(&slot) = shard.index.get(&key) else {
             return false;
         };
@@ -172,7 +180,9 @@ impl Windows {
     /// Keep `bytes` as window `key`, evicting by the clock when the shard is
     /// full; a window another thread kept meanwhile is left as it is.
     fn keep(&self, shard: &Mutex<Shard>, key: Key, bytes: Vec<u8>) {
-        let mut shard = shard.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut shard = shard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if shard.index.contains_key(&key) {
             return;
         }
@@ -214,7 +224,9 @@ mod tests {
     use super::*;
 
     fn file(len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(7) ^ (i >> 8) as u8).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(7) ^ (i >> 8) as u8)
+            .collect()
     }
 
     fn filler(bytes: &[u8]) -> impl Fn(u64, &mut [u8]) -> Result<(), String> + '_ {
@@ -234,7 +246,9 @@ mod tests {
         let fill = filler(&bytes);
         let mut seed = 0x1234_5678u64;
         for _ in 0..5_000 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let at = (seed >> 33) as usize % bytes.len();
             let len = ((seed >> 20) as usize % 700).min(bytes.len() - at);
             let mut got = vec![0u8; len];

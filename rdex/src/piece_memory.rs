@@ -537,10 +537,7 @@ impl MemoryTrait for PieceMemory {
     }
 
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
-        match self
-            .piece_at(addr)
-            .filter(|&index| !self.has_failed(index))
-        {
+        match self.piece_at(addr).filter(|&index| !self.has_failed(index)) {
             Some(index) => Ok(self.pieces[index].permissions),
             None => Err(EmulatorError::UnmappedMemory {
                 address: addr,
@@ -837,6 +834,44 @@ const _: () = {
 };
 
 #[cfg(all(test, windows))]
+impl PieceMemory {
+    /// `pieces` (sorted) of the one file `path`, said to be `len` bytes
+    /// long, read through `windows` and never mapped: the safe backing
+    /// built directly, so that no share is needed (review 2a1 fix 1 N4);
+    /// also for the snapshot's tests.
+    pub(crate) fn windowed_for_tests(
+        pieces: Vec<Piece>,
+        path: &Path,
+        len: u64,
+        windows: window::Windows,
+    ) -> PieceMemory {
+        PieceMemory {
+            mapping_of: pieces.iter().map(|_| 0).collect(),
+            failed: pieces.iter().map(|_| OnceLock::new()).collect(),
+            pieces,
+            mappings: vec![Mapping {
+                map: None,
+                file: std::fs::File::open(path).unwrap(),
+                len,
+            }],
+            windows,
+        }
+    }
+
+    /// [`windowed_for_tests`](Self::windowed_for_tests) with windows of
+    /// `page` bytes, `count` of them.
+    pub(crate) fn windowed_shape_for_tests(
+        pieces: Vec<Piece>,
+        path: &Path,
+        len: u64,
+        page: u64,
+        count: usize,
+    ) -> PieceMemory {
+        Self::windowed_for_tests(pieces, path, len, window::Windows::new(page, count))
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -861,17 +896,7 @@ mod tests {
         len: u64,
         windows: window::Windows,
     ) -> PieceMemory {
-        PieceMemory {
-            mapping_of: vec![0; pieces.len()],
-            failed: (0..pieces.len()).map(|_| OnceLock::new()).collect(),
-            pieces,
-            mappings: vec![Mapping {
-                map: None,
-                file: std::fs::File::open(path).unwrap(),
-                len,
-            }],
-            windows,
-        }
+        PieceMemory::windowed_for_tests(pieces, path, len, windows)
     }
 
     /// `path` (on a drive letter) through the administrative share of its
@@ -1007,40 +1032,6 @@ mod tests {
         );
     }
 
-    /// Fix round 2: a piece the windows read lends nothing, and a snapshot
-    /// over it still reads it (`SnapshotMemory::read` asks the backing's
-    /// `read`, not its `find_region`), with the piece's rights.
-    #[test]
-    fn a_snapshot_reads_a_windowed_piece_that_lends_nothing() {
-        let (path, dir) = file("lends-nothing.bin", 0x3000);
-        let base = 0x30_0000u64;
-        let memory = fallback(
-            vec![Piece::new(base, 0x3000, &path, 0, Permission::READ)],
-            &path,
-            0x3000,
-            window::Windows::new(0x1000, 2),
-        );
-        assert!(memory.find_region(base).is_none(), "a windowed piece lent");
-        let snapshot = crate::process_snapshot::ProcessSnapshot::from_parts(
-            crate::process_snapshot::SnapshotParts::new(
-                crate::ProcessArchitecture::X64,
-                AddressWidth::Bits64,
-            )
-            .memory(memory),
-        )
-        .unwrap();
-        let current = snapshot.memory(crate::origin::OriginSet::CURRENT);
-        let mut got = vec![0u8; 0x2ff0];
-        current.read(base + 0x8, &mut got).unwrap();
-        let want: Vec<u8> = (0x8..0x2ff8usize).map(|i| (i as u8) ^ 0x5A).collect();
-        assert!(got == want, "the snapshot's bytes are not the file's");
-        assert_eq!(current.permissions(base + 0x2fff).unwrap().bits(), Permission::READ.bits());
-        assert!(current.is_mapped(base));
-        drop(current);
-        drop(snapshot);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     /// Review 2a1 A I7: a fallback piece whose read fails (here: the file
     /// ends before the piece does, as it would after a writer the volume did
     /// not hold off truncated it) is unreadable for good, and `stretch_at`
@@ -1065,27 +1056,7 @@ mod tests {
         assert!(memory.find_region(base + 0x10).is_none());
         let reason = memory.failed[0].get().cloned().unwrap();
         assert!(reason.contains("file ends"), "{reason}");
-        // Review 2a1 fix 1 m4: the snapshot over it agrees, origin with
-        // read: the piece whose read failed is not `Captured`.
-        let snapshot = crate::process_snapshot::ProcessSnapshot::from_parts(
-            crate::process_snapshot::SnapshotParts::new(
-                crate::ProcessArchitecture::X64,
-                AddressWidth::Bits64,
-            )
-            .memory(memory),
-        )
-        .unwrap();
-        let span = snapshot.origin_at(base);
-        assert_ne!(
-            span.origin,
-            crate::origin::Origin::Captured,
-            "{span:x?}: origin says Captured where every read fails"
-        );
-        let current = snapshot.memory(crate::origin::OriginSet::CURRENT);
-        assert!(current.read(base, &mut byte).is_err());
-        assert!(matches!(current.stretch_at(base), Stretch::Absent { .. }));
-        drop(current);
-        drop(snapshot);
+        drop(memory);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
