@@ -391,7 +391,7 @@ mod host {
             .map(|b| format!("{b:02x}"))
             .collect();
         let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join("cross-capture-writer32")
+            // Not under the run directories' prefix (`cross-capture-`): their`n            // sweep of directories an hour old would remove the cached writer.`n            .join("writer32-for-cross-capture")
             .join(key);
         if cache.join("peb_teb_witness.exe").is_file() {
             return Ok(cache.join("peb_teb_witness.exe"));
