@@ -1214,6 +1214,27 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     snapshot's width; `of_minidump` names by `PE0278` every module whose
     loader entry point it cannot read; every struct-like variant of the new
     enums is `#[non_exhaustive]` itself, so match them with `..`.
+  - **Fix round 2 of the task (2026-10-16), on the new doors only:**
+    - **A deviation from the door shape you signed (§3.4).** A writable
+      section's zero fill past its raw data is `Origin::FileInitial(Writable)`,
+      like the section's raw bytes, and `SnapshotMemory::stretch_at` answers
+      `Stretch::Held` over it, not `Stretch::Zero` as §3.4 said. The bytes
+      read as zeros under `IMAGE`; only the promise without reading is
+      weaker. (Review 2a1 A M5, fix-1 m17; not coded.)
+    - **A declared PEB that is used says so.** Where the producer's
+      declaration fills a world nothing in the capture proves or refuses, a
+      `PE0278` note names it and says its `ProvenTeb` names no TEB
+      (`thread_id` and `address` 0, documented on both fields).
+    - **A WoW64 process through `from_parts` is held to `Bits32`.** A pieces
+      list for a WoW64 process that holds any region at or above 4 GiB (the
+      64-bit `ntdll` view, the 64-bit PEB and TEBs) is refused whole
+      (`SnapshotRefusal::Pieces(BeyondAddressWidth)`) under
+      `ProcessArchitecture::X86` with `AddressWidth::Bits32`, and
+      `X86` with `Bits64` is `ArchitectureAndWidthDisagree`. Leave the
+      regions above 4 GiB out of the pieces for your 32-bit client (they are
+      not the 32-bit view); `of_minidump` notes the same condition in a
+      `PE0278` instead of refusing. (Review 2a1 fix-1 m18.)
+    - `SnapshotModule::edits` is sorted by RVA (it was the order handed in).
 
 - **A loaded file's unmapped space: page-rounded, and a hole** (task
   ARCH-AUDIT-2a0 fix round 1, 2026-10-13; no signature changed, no facts
