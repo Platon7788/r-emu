@@ -27,7 +27,13 @@
 //!   One whose severity or code is not spelled in the call is a place the
 //!   severity or the code is a variable, which the first pass cannot see:
 //!   each must be argued in [`FORWARDS`], with the exact count, saying
-//!   where its pairs come from.
+//!   where its pairs come from. So must every call of a code-taking
+//!   wrapper [`FORWARDS`] trusts its callers for ([`CODE_WRAPPERS`]:
+//!   rtti's `Sink::degraded`, `note`, `push`, `push_with`, the objects
+//!   module's `refused`) whose code argument is not a code constant —
+//!   `sink.degraded(code, ..)`, `refused(error.code(), ..)`: it names no
+//!   constant and is no primitive, so without this neither pass saw it
+//!   (review M6).
 //!
 //! The "could not measure" bucket — names and constructors the scan could
 //! not resolve and nobody argued — is capped at **zero**, and the checked
@@ -43,7 +49,10 @@
 //! the writer and is later written at another severity would be checked at
 //! the wrong one. `PE1xxx` codes (`LoadNote`) have no severity line in the
 //! registry and are outside this check; `From<LoadNote>` writes them
-//! `Note`.
+//! `Note`. A wrapper is known by its name and its argument count
+//! ([`CODE_WRAPPERS`]): a new code-taking wrapper of another name or shape
+//! is not one until a line is added there, and a call of it with a
+//! variable code is unseen until then.
 
 #![cfg(test)]
 
@@ -305,6 +314,10 @@ const FORWARDS: &[(&str, &str, usize, Source)] = &[
     ),
     ("rtti/scan.rs", "Sink::push", 1, Source::Callers),
     ("rtti/scan.rs", "Sink::push_with", 1, Source::Callers),
+    // `self.push(Severity::Note, code, ..)` and `Degraded`: the wrappers'
+    // own calls of `Sink::push`, seen since review M6 (`CODE_WRAPPERS`).
+    ("rtti/scan.rs", "Sink::note", 1, Source::Callers),
+    ("rtti/scan.rs", "Sink::degraded", 1, Source::Callers),
     // The overflow line of a capped code takes the severity of an entry
     // already pushed under that code, so it writes no new pair.
     ("rtti/scan.rs", "Sink::finish", 1, Source::Callers),
@@ -692,6 +705,27 @@ fn declaration_spans(code: &[char]) -> Vec<(usize, usize)> {
 
 const PRIMITIVES: [&str; 3] = ["Refusal::new(", "Refusal::degraded(", "Refusal::note("];
 
+/// The wrappers [`FORWARDS`] argues as [`Source::Callers`] that take a code
+/// from their caller: `(the callee's last segment, how many arguments a call
+/// of it has, which one is the code)`. A call of one whose code argument is
+/// not a code constant names no constant and is no primitive, so neither
+/// pass above would see it (review M6): it is a constructor whose code is a
+/// variable, and must be argued in [`FORWARDS`] like one. The argument
+/// count tells these apart from the other functions of the same name
+/// (`clr_metadata`'s `note`, `Diagnostics::push`, `Vec::push`).
+const CODE_WRAPPERS: [(&str, usize, usize); 5] = [
+    // rtti's `Sink::degraded(code, bucket, subject, message)`
+    ("degraded", 4, 0),
+    // rtti's `Sink::note(code, bucket, subject, message)`
+    ("note", 4, 0),
+    // `objects::refused(code, subject, message)`
+    ("refused", 3, 0),
+    // rtti's `Sink::push(severity, code, bucket, subject, message)`
+    ("push", 5, 1),
+    // rtti's `Sink::push_with(severity, code, bucket, entry)`
+    ("push_with", 4, 1),
+];
+
 /// Read one file's masked production `code` into `scan`.
 fn scan_file(file: &str, code: &str, constants: &BTreeMap<String, String>, scan: &mut Scan) {
     let chars: Vec<char> = code.chars().collect();
@@ -754,6 +788,36 @@ fn scan_file(file: &str, code: &str, constants: &BTreeMap<String, String>, scan:
                 .last()
                 .is_some_and(|c| constants.contains_key(last_segment(c)));
             if severity.is_none() || !code_named {
+                scan.forwards.push(Forward {
+                    file: file.to_string(),
+                    line: line_of(at),
+                    function: function_at(&functions, at),
+                });
+            }
+        }
+    }
+    // Every call of a code-taking wrapper whose code is not a constant.
+    for (name, arity, code_at) in CODE_WRAPPERS {
+        let call = format!("{name}(");
+        for (byte, _) in text.match_indices(&call) {
+            let at = char_at(byte);
+            if at > 0 && is_ident(chars[at - 1]) {
+                continue;
+            }
+            let before = text[..byte].trim_end();
+            if before.ends_with("fn") || before.ends_with("Refusal::") {
+                // Its definition, or a primitive the loop above read.
+                continue;
+            }
+            let open = at + name.chars().count();
+            let args = arguments(&chars, open);
+            // A `&mut` argument where the code goes is no `&'static str`:
+            // another function of the same name and arity (data_map's
+            // `refused(&mut diagnostics, source, why)` closure).
+            if args.len() != arity || args[code_at].starts_with("&mut ") {
+                continue;
+            }
+            if !constants.contains_key(last_segment(&args[code_at])) {
                 scan.forwards.push(Forward {
                     file: file.to_string(),
                     line: line_of(at),
@@ -1105,5 +1169,38 @@ fn a_name_in_a_comment_a_literal_or_a_use_is_not_a_site() {
     assert!(
         scan.resolved.is_empty() && scan.unresolved.is_empty(),
         "{scan:?}"
+    );
+}
+
+#[test]
+fn a_variable_code_handed_to_a_writer_wrapper_is_a_forward() {
+    // Review M6: a code that is not a constant, handed to a wrapper whose
+    // callers the first pass is trusted to check (`Sink::degraded`, the
+    // objects module's `refused`, `Sink::push_with`), names no constant and
+    // is no primitive, so neither pass saw it. Each is now a constructor
+    // whose code is a variable, and falls under the zero cap.
+    let scan = scan_of(
+        "fn recover(sink: &mut Sink, code: &'static str) {\n\
+         sink.degraded(code, \"b\", s, m);\n\
+         let r = refused(error.code(), s, m);\n\
+         sink.push_with(Severity::Note, code, \"b\", || (s, m));\n\
+         sink.push(Severity::Note, why.code, \"b\", s, m);\n\
+         sink.degraded(RTTI_CEILING, \"b\", s, m);\n\
+         self.note(Blob::Value, at, kind);\n\
+         out.push(entry);\n\
+         refused(&mut diagnostics, \"imports\", why);\n\
+         }\n\
+         pub(crate) fn refused(code: &'static str, s: S, m: M) -> Refusal { todo() }\n",
+    );
+    let mut lines: Vec<usize> = scan.forwards.iter().map(|f| f.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [2, 3, 4, 5], "{:?}", scan.forwards);
+    assert!(scan.forwards.iter().all(|f| f.function == "recover"));
+    let problems = verdict(&scan, &registry_for_tests(), &[], &[], &[]);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("(recover) builds 4 Refusal(s) whose severity or code is a variable"),
+        "{}",
+        problems[0]
     );
 }
