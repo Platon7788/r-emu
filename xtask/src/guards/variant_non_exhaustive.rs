@@ -28,14 +28,19 @@ const ADDED_VARIANTS: &[(&str, &str)] = &[
 ];
 
 /// Every struct-like variant of every `pub enum` in `source`, as
-/// `(line, enum, variant, non_exhaustive)`.
+/// `(line, enum, variant, non_exhaustive)`. An enum at any indentation (an
+/// inline `mod`'s too) ends at the `}` of its own indentation; a variant sits
+/// four spaces in from it and opens its fields with ` {`, at the end of its
+/// line or, for a one-line variant, before `}` or `},` on the same line
+/// (review 2a1 fix 1 m10).
 fn struct_variants(source: &str) -> Vec<(usize, String, String, bool)> {
     let lines: Vec<&str> = source.lines().collect();
     let mut found = Vec::new();
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        let Some(rest) = line.strip_prefix("pub enum ") else {
+        let indent = line.len() - line.trim_start().len();
+        let Some(rest) = line.trim_start().strip_prefix("pub enum ") else {
             index += 1;
             continue;
         };
@@ -43,13 +48,25 @@ fn struct_variants(source: &str) -> Vec<(usize, String, String, bool)> {
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_')
             .collect();
+        let close = format!("{}}}", " ".repeat(indent));
+        let variant_indent = " ".repeat(indent + 4);
         index += 1;
-        while index < lines.len() && lines[index] != "}" {
+        while index < lines.len() && lines[index] != close {
             let line = lines[index];
             let variant = line
-                .strip_prefix("    ")
-                .filter(|v| v.ends_with(" {") && v.chars().next().is_some_and(char::is_uppercase))
-                .map(|v| v.trim_end_matches(" {").to_string());
+                .strip_prefix(variant_indent.as_str())
+                .filter(|v| v.chars().next().is_some_and(char::is_uppercase))
+                .and_then(|v| {
+                    let multi_line = v.strip_suffix(" {");
+                    let one_line = v
+                        .strip_suffix(',')
+                        .unwrap_or(v)
+                        .strip_suffix('}')
+                        .and_then(|v| v.split_once(" { ").map(|(name, _)| name));
+                    multi_line.or(one_line)
+                })
+                .filter(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                .map(str::to_string);
             if let Some(variant) = variant {
                 let mut back = index;
                 let mut marked = false;
