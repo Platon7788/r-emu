@@ -20,7 +20,8 @@
 //! with one field of Z's descriptor zeroed: `Name`, `FirstThunk`, or both.
 //! The delay-load directory gets the same three-descriptor table with Z's
 //! `DllNameRVA` or `ImportAddressTableRVA` zeroed, or its `DllNameRVA` and
-//! its `Attributes` (no `RVA_BASED` bit: review M7). Every shape is built
+//! its `Attributes` (no `RVA_BASED` bit: review M7), or its IAT and its
+//! `Attributes` (the controller's fix-round-1 ruling). Every shape is built
 //! twice, as a PE32+ image and as a PE32 one.
 //!
 //! # What is observed
@@ -97,6 +98,9 @@ mod host {
         /// Delay-load only: `DllNameRVA` and `Attributes` (no `RVA_BASED`
         /// bit) zero, the IAT and name table intact — review M7.
         NameNoAttributes,
+        /// Delay-load only: `ImportAddressTableRVA` and `Attributes` zero, the
+        /// name and name table intact (fix round 1, the controller's ruling).
+        IatNoAttributes,
     }
 
     /// One fixture shape.
@@ -141,6 +145,7 @@ mod host {
                     let mut zeros = vec![Zero::None, Zero::Name, Zero::FirstThunk, Zero::Both];
                     if delay {
                         zeros.push(Zero::NameNoAttributes);
+                        zeros.push(Zero::IatNoAttributes);
                     }
                     for zero in zeros {
                         for position in [0, 1] {
@@ -265,10 +270,13 @@ mod host {
             if matches!(case.zero, Zero::Name | Zero::Both | Zero::NameNoAttributes) {
                 blob.bytes[at + 4..at + 8].fill(0);
             }
-            if matches!(case.zero, Zero::FirstThunk | Zero::Both) {
+            if matches!(
+                case.zero,
+                Zero::FirstThunk | Zero::Both | Zero::IatNoAttributes
+            ) {
                 blob.bytes[at + 12..at + 16].fill(0);
             }
-            if case.zero == Zero::NameNoAttributes {
+            if matches!(case.zero, Zero::NameNoAttributes | Zero::IatNoAttributes) {
                 blob.bytes[at..at + 4].fill(0);
             }
             let slots = slots_of(case, &blob.slots, &blob.bytes, blob.rva);
@@ -392,7 +400,10 @@ mod host {
         // Z's slot is called only when it has an IAT (a slot at RVA 0 is the
         // headers), and last, so a resolver that faulted on it would still
         // have answered A and B.
-        let z_iat_zeroed = matches!(case.zero, Zero::FirstThunk | Zero::Both);
+        let z_iat_zeroed = matches!(
+            case.zero,
+            Zero::FirstThunk | Zero::Both | Zero::IatNoAttributes
+        );
         let mut specs: Vec<(bool, String)> = slots
             .iter()
             .map(|(library, rva, value)| {
@@ -521,7 +532,7 @@ mod host {
             let z = match case.zero {
                 Zero::None => Some("true"),
                 Zero::Name | Zero::NameNoAttributes => Some("false"),
-                Zero::FirstThunk | Zero::Both => None,
+                Zero::FirstThunk | Zero::Both | Zero::IatNoAttributes => None,
             };
             assert_eq!(get("call_z_resolved"), z, "{name}: {stdout}");
         }

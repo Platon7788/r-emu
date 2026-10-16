@@ -1833,8 +1833,9 @@ pub enum ImportNote {
     /// measured by `rdex/tests/import_terminator_host_oracle.rs` on PE32+ and
     /// PE32 images (ntdll 10.0.26200). A nameless descriptor is left out
     /// whatever its `Attributes` (one without `RVA_BASED` measured the same,
-    /// review M7; one with a name, no IAT and no `RVA_BASED` is left out by
-    /// the same test, unmeasured), although the walk by name stops there; one with a name
+    /// review M7; one with a name, no IAT and no `RVA_BASED` was measured
+    /// the same as one with the bit, the walk by name passing over it), although
+    /// the walk by name stops at a nameless one; one with a name
     /// and an IAT and no `RVA_BASED` still refuses the directory
     /// ([`PeImportsError::DelayNotRvaBased`]).
     DelayDescriptorSkipped {
