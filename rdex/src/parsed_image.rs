@@ -69,8 +69,9 @@
 //! [`crate::function_map::FunctionMap::of_parsed`] builds the map over a
 //! context, so the same one serves the three readers above and the map: the
 //! map takes the exception directory, the exports, the imports **with their
-//! notes** (each a `PE0120` in the map's diagnostics) and the delay-load
-//! imports ([`ParsedImage::with_delay_imports`], [`ParsedImage::delay_imports`],
+//! notes** (each a `PE0120` or `PE0121` in the map's diagnostics) and the delay-load
+//! imports ([`ParsedImage::with_delay_imports`], with their diagnostics
+//! [`ParsedImage::with_delay_imports_and_diagnostics`], [`ParsedImage::delay_imports`],
 //! the one directory added for it) from here. Before FACADE2 its builder read
 //! `.pdata`, the exports and the imports itself and then called
 //! [`crate::pe_seeds::cxx_seeds`], which read `.pdata` a second time.
@@ -254,8 +255,32 @@ impl<'a> ParsedImage<'a> {
     /// this image — so they are not read again (task FACADE2). On `Err`, do
     /// not call this: leave them unset, and the context reads them and gives
     /// the same refusal. Not checked against the image.
+    ///
+    /// The table only: it carries **no diagnostics**, so a delay-load
+    /// descriptor the walk left out (`PE0122`, task R38.2) and the `PE0016`
+    /// entries of its reads from a zeroed tail are not in the function map
+    /// or the data map built over this context. To keep them, hand in what
+    /// [`crate::pe_imports::read_pe_delay_imports_with_diagnostics`] returned
+    /// through [`with_delay_imports_and_diagnostics`](Self::with_delay_imports_and_diagnostics).
     pub fn with_delay_imports(mut self, delay_imports: impl Into<Cow<'a, [PeImport]>>) -> Self {
         self.delay_imports = OnceLock::from(Ok((delay_imports.into(), Diagnostics::new())));
+        self
+    }
+
+    /// [`with_delay_imports`](Self::with_delay_imports) with what the reader
+    /// reported for the table — the pair
+    /// [`crate::pe_imports::read_pe_delay_imports_with_diagnostics`] returned
+    /// **`Ok`** for this image (task R38 fix round 1, review I1): a `PE0122`
+    /// per descriptor the walk left out, then the `PE0016` entries. The
+    /// function map and the data map built over this context say them as
+    /// they say a table the context read itself. Not checked against the
+    /// image.
+    pub fn with_delay_imports_and_diagnostics(
+        mut self,
+        delay_imports: impl Into<Cow<'a, [PeImport]>>,
+        diagnostics: Diagnostics,
+    ) -> Self {
+        self.delay_imports = OnceLock::from(Ok((delay_imports.into(), diagnostics)));
         self
     }
 
