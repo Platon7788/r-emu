@@ -609,3 +609,63 @@ pub fn classify_differences_for_oracle(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsed_image::pe_fixture::{
+        Fixture, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, Section,
+    };
+
+    /// Review 2a1 fix 1 m16: a function-override block whose
+    /// `VirtualAddress` the file declares near `u32::MAX` is refused by
+    /// name, not added past `u32` (a panic under overflow checks, a wrapped
+    /// RVA without them).
+    #[test]
+    fn a_function_override_block_past_u32_is_refused_not_wrapped() {
+        const TABLE: u32 = 0x2000;
+        let mut block = Vec::new();
+        block.extend_from_slice(&u32::MAX.to_le_bytes()); // VirtualAddress
+        block.extend_from_slice(&12u32.to_le_bytes()); // SizeOfBlock
+        block.extend_from_slice(&((FUNCTION_OVERRIDE_X64_REL32 << 12) | 1).to_le_bytes());
+        block.extend_from_slice(&0u16.to_le_bytes());
+        let mut record = Vec::new();
+        record.extend_from_slice(&0x1000u32.to_le_bytes()); // OriginalRva
+        record.extend_from_slice(&0u32.to_le_bytes()); // BDDOffset
+        record.extend_from_slice(&0u32.to_le_bytes()); // RvaSize
+        record.extend_from_slice(&(block.len() as u32).to_le_bytes()); // BaseRelocSize
+        record.extend_from_slice(&block);
+        let mut body = Vec::new();
+        body.extend_from_slice(&(record.len() as u32).to_le_bytes()); // FuncOverrideSize
+        body.extend_from_slice(&record);
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&FUNCTION_OVERRIDE.to_le_bytes()); // Symbol
+        entry.extend_from_slice(&(body.len() as u32).to_le_bytes()); // BaseRelocSize
+        entry.extend_from_slice(&body);
+        let mut table = Vec::new();
+        table.extend_from_slice(&1u32.to_le_bytes()); // Version
+        table.extend_from_slice(&(entry.len() as u32).to_le_bytes()); // Size
+        table.extend_from_slice(&entry);
+        let file = Fixture::x64()
+            .section(Section::new(
+                ".rdata",
+                TABLE,
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+                table,
+            ))
+            .build();
+        let image = PeImage::load(&file).expect("the fixture loads");
+        let mut pushed = Vec::new();
+        let result = function_overrides(
+            &Reader { image: &image },
+            u64::from(TABLE),
+            &mut |kind, rva, len| {
+                pushed.push((kind, rva, len));
+                Ok(())
+            },
+        );
+        let error = format!("{:#}", result.expect_err("an RVA past u32 is refused"));
+        assert!(error.contains("0xffffffff"), "{error}");
+        assert!(pushed.is_empty(), "{pushed:x?}");
+    }
+}
