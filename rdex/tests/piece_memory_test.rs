@@ -39,13 +39,17 @@ fn two_pieces_sharing_an_address_are_refused_by_index() {
         piece(0x10_0000, 0x2800, &path, 0),
     ];
     let refusal = PieceMemory::map(pieces, AddressWidth::Bits64).unwrap_err();
-    assert_eq!(
-        refusal,
-        PieceRefusal::Overlap {
-            first: 1,
-            second: 0,
-            at: 0x10_2000
-        }
+    assert!(
+        matches!(
+            refusal,
+            PieceRefusal::Overlap {
+                first: 1,
+                second: 0,
+                at: 0x10_2000,
+                ..
+            }
+        ),
+        "{refusal:?}"
     );
     assert_eq!(refusal.code(), "PE0270");
 }
@@ -58,13 +62,17 @@ fn a_piece_past_the_address_width_or_overflowing_is_refused() {
         AddressWidth::Bits32,
     )
     .unwrap_err();
-    assert_eq!(
-        refusal,
-        PieceRefusal::BeyondAddressWidth {
-            piece: 0,
-            end: 0x1_0000_1000,
-            width: AddressWidth::Bits32
-        }
+    assert!(
+        matches!(
+            refusal,
+            PieceRefusal::BeyondAddressWidth {
+                piece: 0,
+                end: 0x1_0000_1000,
+                width: AddressWidth::Bits32,
+                ..
+            }
+        ),
+        "{refusal:?}"
     );
     assert_eq!(refusal.code(), "PE0271");
     let overflowing = PieceMemory::map(
@@ -101,7 +109,10 @@ fn an_empty_piece_is_refused() {
         AddressWidth::Bits64,
     )
     .unwrap_err();
-    assert_eq!(refusal, PieceRefusal::Empty { piece: 1 });
+    assert!(
+        matches!(refusal, PieceRefusal::Empty { piece: 1, .. }),
+        "{refusal:?}"
+    );
     assert_eq!(refusal.code(), "PE0272");
 }
 
@@ -112,7 +123,7 @@ fn a_missing_file_is_refused_with_the_os_error() {
     let refusal =
         PieceMemory::map(vec![piece(0x1000, 0x10, &path, 0)], AddressWidth::Bits64).unwrap_err();
     assert!(
-        matches!(&refusal, PieceRefusal::FileMissing { piece: 0, path: at, error } if at == &path && !error.is_empty()),
+        matches!(&refusal, PieceRefusal::FileMissing { piece: 0, path: at, error, .. } if at == &path && !error.is_empty()),
         "{refusal:?}"
     );
     assert_eq!(refusal.code(), "PE0273");
@@ -126,14 +137,18 @@ fn a_piece_past_its_files_end_is_refused() {
         AddressWidth::Bits64,
     )
     .unwrap_err();
-    assert_eq!(
-        refusal,
-        PieceRefusal::FileShort {
-            piece: 0,
-            path: path.clone(),
-            file_len: 0x1000,
-            needed: 0x1100
-        }
+    assert!(
+        matches!(
+            &refusal,
+            PieceRefusal::FileShort {
+                piece: 0,
+                path: at,
+                file_len: 0x1000,
+                needed: 0x1100,
+                ..
+            } if at == &path
+        ),
+        "{refusal:?}"
     );
     assert_eq!(refusal.code(), "PE0274");
 }
@@ -148,12 +163,9 @@ fn more_pieces_than_the_ceiling_are_refused_before_any_is_opened() {
         .map(|i| piece(i * 0x1000, 0x1000, &path, 0))
         .collect();
     let refusal = PieceMemory::map(pieces, AddressWidth::Bits64).unwrap_err();
-    assert_eq!(
-        refusal,
-        PieceRefusal::TooMany {
-            count: limit + 1,
-            limit
-        }
+    assert!(
+        matches!(refusal, PieceRefusal::TooMany { count, limit: l, .. } if count == limit + 1 && l == limit),
+        "{refusal:?}"
     );
     assert_eq!(refusal.code(), "PE0276");
 }
@@ -278,12 +290,9 @@ mod windows {
         let writer = OpenOptions::new().write(true).open(&path).unwrap();
         let refusal = PieceMemory::map(vec![piece(0x1000, 0x100, &path, 0)], AddressWidth::Bits64)
             .unwrap_err();
-        assert_eq!(
-            refusal,
-            PieceRefusal::FileHeldForWriting {
-                piece: 0,
-                path: path.clone()
-            }
+        assert!(
+            matches!(&refusal, PieceRefusal::FileHeldForWriting { piece: 0, path: at, .. } if at == &path),
+            "{refusal:?}"
         );
         assert_eq!(refusal.code(), "PE0275");
         drop(writer);

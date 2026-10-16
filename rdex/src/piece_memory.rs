@@ -118,6 +118,7 @@ impl Piece {
 #[non_exhaustive]
 pub enum PieceRefusal {
     /// Two pieces share an address (`PE0270`).
+    #[non_exhaustive]
     Overlap {
         /// The piece that starts lower (index as handed in).
         first: usize,
@@ -127,6 +128,7 @@ pub enum PieceRefusal {
         at: u64,
     },
     /// `base + len` passes the address width, or overflows (`PE0271`).
+    #[non_exhaustive]
     BeyondAddressWidth {
         /// The piece.
         piece: usize,
@@ -136,11 +138,13 @@ pub enum PieceRefusal {
         width: AddressWidth,
     },
     /// A piece of no bytes (`PE0272`).
+    #[non_exhaustive]
     Empty {
         /// The piece.
         piece: usize,
     },
     /// The file is not there or cannot be opened (`PE0273`).
+    #[non_exhaustive]
     FileMissing {
         /// The first piece naming the file.
         piece: usize,
@@ -150,6 +154,7 @@ pub enum PieceRefusal {
         error: String,
     },
     /// `offset + len` passes the file's length (`PE0274`).
+    #[non_exhaustive]
     FileShort {
         /// The piece.
         piece: usize,
@@ -162,6 +167,7 @@ pub enum PieceRefusal {
     },
     /// Another handle holds the file open for writing (or for deletion), so
     /// it cannot be mapped soundly (`PE0275`).
+    #[non_exhaustive]
     FileHeldForWriting {
         /// The first piece naming the file.
         piece: usize,
@@ -170,6 +176,7 @@ pub enum PieceRefusal {
     },
     /// More pieces than [`MAX_SNAPSHOT_PIECES`], refused before any is
     /// opened (`PE0276`).
+    #[non_exhaustive]
     TooMany {
         /// How many were handed in.
         count: usize,
