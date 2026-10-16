@@ -580,3 +580,11 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + rtti::VTableKind
 + rtti::VptrWrite
 + rtti::Vtt
+# Task R38.2 folded in before publication (VectRE request R38.2,
+# IMPORT-TERMINATOR-HOSTORACLE): the import chain ends at a descriptor with
+# no Name or no FirstThunk and a delay-load descriptor with no name or no
+# IAT is left out, as the host does, each named Degraded (PE0121, PE0122;
+# ImportNote::ChainEnded and ::DelayDescriptorSkipped, two variants of the
+# non_exhaustive ImportNote, none an item of its own); the memory door of
+# the delay-load directory gains the diagnostics door the file door has
++ pe_imports::read_pe_delay_imports_from_memory_with_diagnostics

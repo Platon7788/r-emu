@@ -122,6 +122,8 @@
 //! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
 //! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the run of `int3` there ends on a 16-byte boundary more aligned than `BeginAddress`, so it is alignment filler: the start is the first byte after it, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is filler (`int3`, and any `nop`s) end to end, with the fact that it holds no instruction, and so belongs to no function here although the host's `RtlLookupFunctionEntry` still answers it; or a table naming a moved entry's own `BeginAddress`, joined to that function with any name it gives, and the name the function then has (wave 6 task PAD) |
 //! | `PE0120` | `import-descriptor-unnamed` | Degraded | an import descriptor with no lookup table (`OriginalFirstThunk == 0`) in an image read back out of memory: the loader overwrote its `FirstThunk`, the only table its names were in, so its slots are not listed; the entry names the library and the slot range `rebuild_imports_from_memory` resolves by address (`pe_imports::read_pe_imports_with_diagnostics`, and the function map and type recovery, which read imports through it; task R2 fix round 1) |
+//! | `PE0121` | `import-chain-ended` | Degraded | an import descriptor that is not the all-zero terminator but has `Name == 0` or `FirstThunk == 0` (or both): the Windows loader ends the import chain there — it binds the descriptors before it and neither binds nor loads the library of any after it (measured, `rdex/tests/import_terminator_host_oracle.rs`) — so `pe_imports` ends the list there too, and the entry names the descriptor; it and any after it are declared and not listed ([`ImportNote::ChainEnded`](crate::pe_imports::ImportNote::ChainEnded); task R38.2 — until then the whole directory was refused) |
+//! | `PE0122` | `delay-descriptor-skipped` | Degraded | a delay-load descriptor that is not the all-zero terminator but has `DllNameRVA == 0` or `ImportAddressTableRVA == 0` (or both): none of its slots resolves, and each other descriptor resolves through its own descriptor when called (`ResolveDelayLoadedAPI`, measured), so it is left out of the list and the chain read on; a walk by library name (`ResolveDelayLoadsFromDll`, MSVC's `__HrLoadAllImportsForDll`) stops at one with no name ([`ImportNote::DelayDescriptorSkipped`](crate::pe_imports::ImportNote::DelayDescriptorSkipped); task R38.2) |
 //! | `PE0130` | `clr-value-malformed` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one custom-attribute value blob (ECMA-335 II.23.3, read against its constructor's signature) or one `Constant` blob (II.22.9) is not what the grammar allows: no `0x0001` prolog, a constructor that is not a non-generic method returning `void`, a parameter or serialization type code no argument has, a type token that is nil or of no `TypeDef`/`TypeRef` table, an array of arrays, a string that is neither a length nor `0xFF`, a generic parameter the attribute type does not supply, a null-reference constant that is not four zero bytes, or the blob ends early; the decoder names the blob and the byte offset, and the refusal is that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0131` | `clr-value-ceiling` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one value blob is longer than `MAX_CLR_ATTR_BLOB_BYTES` (refused before it is read), nests boxed values past `MAX_CLR_ATTR_DEPTH`, or its constructor declares more than `MAX_CLR_SIG_PARAMS` parameters or a signature longer than `MAX_CLR_SIG_BYTES`; that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0132` | `clr-value-type-unresolved` | Refused | [`crate::clr_metadata::attributes::AttrError::Unresolved`] — an attribute argument's type is not `System.Type`, and the caller's [`crate::clr_metadata::attributes::AttributeTypes`] did not resolve it to an enum (a `TypeRef` into a file the caller did not supply, a serialized name no enum has): the value's width is unknown, so the value is not read; that value's only (task R9 slice T2; allocated at merge) |
@@ -808,6 +810,11 @@ pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
 // Task R2 fix round 1, in the block PE0120..PE0129 it takes.
 /// `PE0120`.
 pub const IMPORT_DESCRIPTOR_UNNAMED: &str = "PE0120";
+// Task R38.2, in the same block (IMPORT-TERMINATOR-HOSTORACLE).
+/// `PE0121`.
+pub const IMPORT_CHAIN_ENDED: &str = "PE0121";
+/// `PE0122`.
+pub const DELAY_DESCRIPTOR_SKIPPED: &str = "PE0122";
 // Task R9 slice T2 (custom-attribute and constant values, the interop
 // tables), in a block of its own: T2 needs four codes and the .NET block has
 // two left. Allocated at merge, renumbered then if taken.
@@ -1519,6 +1526,16 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: IMPORT_DESCRIPTOR_UNNAMED,
         name: "import-descriptor-unnamed",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: IMPORT_CHAIN_ENDED,
+        name: "import-chain-ended",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DELAY_DESCRIPTOR_SKIPPED,
+        name: "delay-descriptor-skipped",
         severities: &[Severity::Degraded],
     },
     // Task R9 slice T2 (PE0130..PE0133, allocated at merge).

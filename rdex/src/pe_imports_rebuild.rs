@@ -1130,9 +1130,13 @@ fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
     let width = ThunkWidth::of_source(source);
     // The descriptors, the library names, the name tables and the hint/name
     // entries: the import walk's. Its zero-filled reads are dropped, as its
-    // own memory door drops them — a memory answers none (E4).
-    let (walked, _) = walk_delay_imports(source, width, directory_rva)
-        .map_err(PeImportsRebuildError::DelayDirectory)?;
+    // own memory door drops them — a memory answers none (E4). A descriptor
+    // the walk leaves out (no library name or no IAT, task R38.2) has no
+    // slot here either; `read_pe_delay_imports_from_memory_with_diagnostics`
+    // is the door that names it (`PE0122`).
+    let walked = walk_delay_imports(source, width, directory_rva)
+        .map_err(PeImportsRebuildError::DelayDirectory)?
+        .imports;
 
     // Every slot with its value, and the name the descriptor's own table
     // gives it — the answer for a slot the helper has not snapped.

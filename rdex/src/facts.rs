@@ -453,6 +453,9 @@ pub use crate::pe_imports::{
     read_pe_imports_typed, read_pe_imports_with_diagnostics, read_pe_imports_with_notes,
     read_pe_imports_with_notes_typed,
 };
+// Task R38.2 (FACTS 22): the memory door of the delay-load directory with
+// the descriptors it leaves out named (PE0122), as the file door names them
+pub use crate::pe_imports::read_pe_delay_imports_from_memory_with_diagnostics;
 
 // ── Imports rebuilt out of a dump: the IAT read back by address (FACADE2) ──
 pub use crate::pe_imports::iat_range_from_memory;

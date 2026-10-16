@@ -517,12 +517,13 @@ pub(crate) fn read_pe_imports_with_notes_and_tainted(
     Ok((walk.imports, walk.notes, tainted))
 }
 
-/// What [`read_pe_imports_with_diagnostics`] reports for a walk: one `PE0120`
-/// per note, in note order, then the `PE0016` entries.
+/// What [`read_pe_imports_with_diagnostics`] reports for a walk: one
+/// `Degraded` entry per note (`PE0120`, `PE0121`), in note order, then the
+/// `PE0016` entries.
 pub(crate) fn imports_diagnostics(notes: &[ImportNote], tainted: Diagnostics) -> Diagnostics {
     let mut found = Diagnostics::new();
     for note in notes {
-        found.push(note_diagnostic(note));
+        found.push(Refusal::from(note));
     }
     found.entries.extend(tainted.entries);
     found
@@ -563,14 +564,16 @@ fn imports_of<S: ModuleSource + ?Sized>(source: &S, backing: Backing) -> Walk<Im
 
 /// The delay-load import directory of `source`, found by its RVA as the
 /// import directory is.
-fn delay_imports_of<S: ModuleSource + ?Sized>(
-    source: &S,
-) -> Walk<(Vec<PeImport>, Vec<ZeroFilledRead>)> {
+fn delay_imports_of<S: ModuleSource + ?Sized>(source: &S) -> Walk<ImportWalk> {
     let Some(directory_rva) = source
         .directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
         .map_err(headers)?
     else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ImportWalk {
+            imports: Vec::new(),
+            notes: Vec::new(),
+            zero_filled: Vec::new(),
+        });
     };
     walk_delay_imports(source, ThunkWidth::of_source(source), directory_rva)
 }
@@ -581,22 +584,6 @@ fn headers(error: anyhow::Error) -> PeImportsError {
     PeImportsError::Headers {
         reason: format!("{error:#}"),
     }
-}
-
-/// An [`ImportNote`] as a `Degraded` `PE0120` entry.
-fn note_diagnostic(note: &ImportNote) -> Refusal {
-    let subject = match note {
-        ImportNote::NoNameTable {
-            library,
-            descriptor,
-            ..
-        } => format!("import descriptor {descriptor} (`{library}`)"),
-    };
-    Refusal::degraded(
-        subject,
-        note.to_string(),
-        diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
-    )
 }
 
 /// One `Degraded` `PE0016` entry per read from a zeroed tail, naming the
@@ -645,21 +632,23 @@ pub fn read_pe_delay_imports_typed(
     read_pe_delay_imports_with_diagnostics(image).map(|(imports, _)| imports)
 }
 
-/// [`read_pe_delay_imports_typed`] with every read from a zeroed tail as a
-/// `Degraded` `PE0016` entry (R2 fix round 1, M3).
+/// [`read_pe_delay_imports_typed`] with every descriptor left out
+/// ([`ImportNote::DelayDescriptorSkipped`]) as a `Degraded` `PE0122` entry
+/// (task R38.2), then every read from a zeroed tail as a `Degraded`
+/// `PE0016` entry (R2 fix round 1, M3).
 pub fn read_pe_delay_imports_with_diagnostics(
     image: &PeImage,
 ) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
     #[cfg(test)]
     crate::parsed_image::reads::delay_imports();
-    let (imports, zero_filled) = delay_imports_of(image)?;
-    let mut found = Diagnostics::new();
+    let walk = delay_imports_of(image)?;
+    let mut tainted = Diagnostics::new();
     push_tainted(
-        &mut found,
+        &mut tainted,
         image,
-        &tainted_by_truncation(image, &zero_filled),
+        &tainted_by_truncation(image, &walk.zero_filled),
     );
-    Ok((imports, found))
+    Ok((walk.imports, imports_diagnostics(&walk.notes, tainted)))
 }
 
 /// The import directory of the module **mapped in guest memory** at `base`
@@ -778,8 +767,24 @@ pub fn read_pe_delay_imports_from_memory_typed(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> std::result::Result<Vec<PeImport>, PeImportsError> {
+    read_pe_delay_imports_from_memory_with_diagnostics(memory, base).map(|(imports, _)| imports)
+}
+
+/// [`read_pe_delay_imports_from_memory_typed`] with every descriptor left
+/// out ([`ImportNote::DelayDescriptorSkipped`]) as a `Degraded` `PE0122`
+/// entry — what [`read_pe_delay_imports_with_diagnostics`] says of the file
+/// (task R38.2). A memory has no zeroed tail, so there is no `PE0016` here
+/// (see the door above).
+pub fn read_pe_delay_imports_from_memory_with_diagnostics(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<(Vec<PeImport>, Diagnostics), PeImportsError> {
     let module = MappedModule::new(memory, base).map_err(headers)?;
-    delay_imports_of(&module).map(|(imports, _)| imports)
+    let walk = delay_imports_of(&module)?;
+    Ok((
+        walk.imports,
+        imports_diagnostics(&walk.notes, Diagnostics::new()),
+    ))
 }
 
 // ===========================================================================
@@ -833,12 +838,14 @@ type Walk<T> = std::result::Result<T, PeImportsError>;
 /// an error (or a read from a zeroed tail) to name it in (fix round 1, M5).
 type What<'w> = &'w dyn Fn() -> String;
 
-/// What the import walk produced: the imports, what memory could not name,
-/// and the reads answered in part with zero fill.
-struct ImportWalk {
-    imports: Vec<PeImport>,
-    notes: Vec<ImportNote>,
-    zero_filled: Vec<ZeroFilledRead>,
+/// What an import walk produced: the imports, the descriptors it said
+/// something about (what memory could not name, where the chain ended, a
+/// delay-load descriptor left out), and the reads answered in part with
+/// zero fill.
+pub(crate) struct ImportWalk {
+    pub(crate) imports: Vec<PeImport>,
+    pub(crate) notes: Vec<ImportNote>,
+    pub(crate) zero_filled: Vec<ZeroFilledRead>,
 }
 
 /// Bounds-checked reads by RVA over a [`ModuleSource`], every range checked
@@ -1049,7 +1056,10 @@ fn thunk_name<S: ModuleSource + ?Sized>(
 /// directory answered `""`. Neither is a module: a loader that followed the
 /// RVA would look for a module named by the header's bytes, and the delay
 /// helper (`delayhlp.cpp`) ends its own descriptor search at a zero name.
-/// So it is [`PeImportsError::NoLibraryName`].
+/// So it is [`PeImportsError::NoLibraryName`] — though since task R38.2 no
+/// walk asks: both test the name RVA first and end the chain
+/// ([`ImportNote::ChainEnded`]) or leave the descriptor out
+/// ([`ImportNote::DelayDescriptorSkipped`]), as the host does.
 ///
 /// An **empty** string at a non-zero RVA is still read as `""`, as both
 /// walks read it: under `TruncatedFilePolicy::MapWhatIsThere` a library
@@ -1118,13 +1128,22 @@ fn walk_imports<S: ModuleSource + ?Sized>(
         let time_date_stamp = field(4);
         let library_rva = field(12);
         let first_thunk = field(16);
-        let library = library_name(&reader, "import", descriptor, library_rva)?;
-        if first_thunk == 0 {
-            return Err(PeImportsError::NullFirstThunk {
-                image: reader.who.clone(),
+        if library_rva == 0 || first_thunk == 0 {
+            // The loader's chain ends here (task R38.2, measured): it
+            // tests both fields before it reads either, so neither is read
+            // as a refusal. The name, when there is one, is said if it reads.
+            let library = (library_rva != 0)
+                .then(|| library_name(&reader, "import", descriptor, library_rva).ok())
+                .flatten();
+            notes.push(ImportNote::ChainEnded {
+                descriptor: descriptor as usize,
                 library,
+                name_rva: library_rva,
+                first_thunk,
             });
+            break;
         }
+        let library = library_name(&reader, "import", descriptor, library_rva)?;
 
         if original == 0 && backing == Backing::Memory {
             // The loader wrote over the only table the names were in.
@@ -1231,10 +1250,11 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
     source: &S,
     width: ThunkWidth,
     directory_rva: u32,
-) -> Walk<(Vec<PeImport>, Vec<ZeroFilledRead>)> {
+) -> Walk<ImportWalk> {
     let reader = Reader::new(source);
     let stride = width.bytes() as u32;
     let mut imports = Vec::new();
+    let mut notes = Vec::new();
     let mut slots_read = 0u32;
     let mut descriptor_count = 0usize;
     for descriptor in 0u32.. {
@@ -1263,10 +1283,26 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
                 attributes,
             });
         }
-        let library = library_name(&reader, "delay-load", descriptor, field(4))?;
+        let name_rva = field(4);
         let iat_rva = field(12);
+        if name_rva == 0 || iat_rva == 0 {
+            // No slot of it resolves, and each other descriptor resolves on
+            // its own (task R38.2, measured): left out, said, and the chain
+            // read on.
+            let library = (name_rva != 0)
+                .then(|| library_name(&reader, "delay-load", descriptor, name_rva).ok())
+                .flatten();
+            notes.push(ImportNote::DelayDescriptorSkipped {
+                descriptor: descriptor as usize,
+                library,
+                name_rva,
+                iat_rva,
+            });
+            continue;
+        }
+        let library = library_name(&reader, "delay-load", descriptor, name_rva)?;
         let name_thunks_rva = field(16);
-        if iat_rva == 0 || name_thunks_rva == 0 {
+        if name_thunks_rva == 0 {
             return Err(PeImportsError::DelayDescriptorIncomplete {
                 image: reader.who.clone(),
                 library,
@@ -1306,7 +1342,11 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
             });
         }
     }
-    Ok((imports, reader.into_zero_filled()))
+    Ok(ImportWalk {
+        imports,
+        notes,
+        zero_filled: reader.into_zero_filled(),
+    })
 }
 
 /// Count one more descriptor of a chain, refusing the one past
@@ -1462,7 +1502,11 @@ pub enum PeImportsError {
         /// The descriptor's `TimeDateStamp`.
         time_date_stamp: u32,
     },
-    /// An import descriptor with a null `FirstThunk`.
+    /// An import descriptor with a null `FirstThunk`. **No reader produces
+    /// it since task R38.2**: the import chain ends at such a descriptor
+    /// ([`ImportNote::ChainEnded`]), as the Windows loader's does. Kept so
+    /// a consumer's match still compiles; it goes at the next declared
+    /// break.
     NullFirstThunk {
         /// Which image.
         image: String,
@@ -1532,7 +1576,10 @@ pub enum PeImportsError {
         /// The descriptor's `Attributes`.
         attributes: u32,
     },
-    /// A delay-load descriptor with no IAT or no name table.
+    /// A delay-load descriptor with no name table. (One with no IAT is
+    /// left out since task R38.2, [`ImportNote::DelayDescriptorSkipped`];
+    /// one with no name table was not measured against the host and is
+    /// still refused.)
     DelayDescriptorIncomplete {
         /// Which image.
         image: String,
@@ -1544,7 +1591,11 @@ pub enum PeImportsError {
         name_table_rva: u32,
     },
     /// A descriptor (not the terminator) whose name RVA is zero, so it
-    /// names no library (task ARCH-AUDIT-3c, E3).
+    /// names no library (task ARCH-AUDIT-3c, E3). **No reader produces it
+    /// since task R38.2**: the import chain ends at such a descriptor
+    /// ([`ImportNote::ChainEnded`]) and a delay-load one is left out
+    /// ([`ImportNote::DelayDescriptorSkipped`]), as the host does. Kept so a
+    /// consumer's match still compiles; it goes at the next declared break.
     NoLibraryName {
         /// Which image.
         image: String,
@@ -1739,11 +1790,55 @@ pub enum ImportNote {
         /// Bytes per slot: 4 or 8.
         slot_width: u32,
     },
+    /// The import chain ended at a descriptor that is not its all-zero
+    /// terminator but names no library (`Name == 0`) or has no import
+    /// address table (`FirstThunk == 0`), or both (task R38.2). The Windows
+    /// loader ends the chain there — measured by
+    /// `rdex/tests/import_terminator_host_oracle.rs`: it binds the
+    /// descriptors before it, and neither binds nor loads the library of any
+    /// after it — so the walk ends there too, and the list is the loader's.
+    /// The descriptor and every one after it are what the file declared and
+    /// the list does not hold. Before R38 the whole directory was refused
+    /// (`PeImportsError::NoLibraryName`, `PeImportsError::NullFirstThunk`).
+    ChainEnded {
+        /// The descriptor's index in the chain.
+        descriptor: usize,
+        /// The library it names, when `Name` is not zero and its string
+        /// reads; `None` otherwise (the loader reads neither).
+        library: Option<String>,
+        /// The descriptor's `Name` RVA.
+        name_rva: u32,
+        /// The descriptor's `FirstThunk`.
+        first_thunk: u32,
+    },
+    /// A delay-load descriptor that is not the all-zero terminator but names
+    /// no library (`DllNameRVA == 0`) or has no import address table
+    /// (`ImportAddressTableRVA == 0`), or both, left out of the list (task
+    /// R38.2). Each delay-load slot is resolved through its own descriptor
+    /// when it is first called (`ResolveDelayLoadedAPI`, which MSVC's
+    /// `__delayLoadHelper2` calls), so the descriptors after this one still
+    /// resolve and are listed; this one's slots do not (with no name, the
+    /// resolver is handed the image's DOS header as one). A walk of the chain
+    /// by library name (`ResolveDelayLoadsFromDll`, MSVC's
+    /// `__HrLoadAllImportsForDll`) stops at a descriptor with no name. Both
+    /// measured by `rdex/tests/import_terminator_host_oracle.rs`.
+    DelayDescriptorSkipped {
+        /// The descriptor's index in the chain.
+        descriptor: usize,
+        /// The library it names, when `DllNameRVA` is not zero and its
+        /// string reads; `None` otherwise.
+        library: Option<String>,
+        /// The descriptor's `DllNameRVA`.
+        name_rva: u32,
+        /// The descriptor's `ImportAddressTableRVA`.
+        iat_rva: u32,
+    },
 }
 
 impl ImportNote {
     /// `(rva, size)` of the slots the note is about — the range argument of
-    /// [`crate::pe_imports_rebuild::rebuild_imports_from_memory`].
+    /// [`crate::pe_imports_rebuild::rebuild_imports_from_memory`]; `None`
+    /// for a note about a descriptor with no slots to rebuild.
     pub fn iat_range(&self) -> Option<(u32, u32)> {
         match self {
             ImportNote::NoNameTable {
@@ -1752,7 +1847,46 @@ impl ImportNote {
                 slot_width,
                 ..
             } => Some((*first_thunk, slots.saturating_mul(*slot_width))),
+            ImportNote::ChainEnded { .. } | ImportNote::DelayDescriptorSkipped { .. } => None,
         }
+    }
+}
+
+impl From<&ImportNote> for Refusal {
+    /// The note as a `Degraded` entry: `PE0120` for a descriptor whose
+    /// names the loader overwrote, `PE0121` for the chain ended at a
+    /// descriptor, `PE0122` for a delay-load descriptor left out.
+    fn from(note: &ImportNote) -> Self {
+        match note {
+            ImportNote::NoNameTable {
+                library,
+                descriptor,
+                ..
+            } => Refusal::degraded(
+                format!("import descriptor {descriptor} (`{library}`)"),
+                note.to_string(),
+                diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+            ),
+            ImportNote::ChainEnded { descriptor, .. } => Refusal::degraded(
+                format!("import descriptor {descriptor}"),
+                note.to_string(),
+                diagnostics::IMPORT_CHAIN_ENDED,
+            ),
+            ImportNote::DelayDescriptorSkipped { descriptor, .. } => Refusal::degraded(
+                format!("delay-load descriptor {descriptor}"),
+                note.to_string(),
+                diagnostics::DELAY_DESCRIPTOR_SKIPPED,
+            ),
+        }
+    }
+}
+
+/// The library a skipped or ending descriptor names, said for a person:
+/// `` `name` `` or "no library".
+fn named(library: &Option<String>) -> String {
+    match library {
+        Some(library) => format!("`{library}`"),
+        None => "no library".to_string(),
     }
 }
 
@@ -1769,6 +1903,26 @@ impl fmt::Display for ImportNote {
                 f,
                 "import descriptor {descriptor} (`{library}`) has no OriginalFirstThunk, and in memory its FirstThunk table at RVA {first_thunk:#x} holds the {slots} addresses the loader bound, not names: those imports are not listed. rebuild_imports_from_memory over ({first_thunk:#x}, {:#x}) resolves them by address through the loaded modules' exports",
                 slots.saturating_mul(*slot_width)
+            ),
+            ImportNote::ChainEnded {
+                descriptor,
+                library,
+                name_rva,
+                first_thunk,
+            } => write!(
+                f,
+                "import descriptor {descriptor} names {} (Name {name_rva:#x}, FirstThunk {first_thunk:#x}) and is not the all-zero terminator: the Windows loader ends the import chain there, binding the descriptors before it and none from it on, so the list ends there too. Descriptor {descriptor} and any after it are declared by the file and not listed",
+                named(library)
+            ),
+            ImportNote::DelayDescriptorSkipped {
+                descriptor,
+                library,
+                name_rva,
+                iat_rva,
+            } => write!(
+                f,
+                "delay-load descriptor {descriptor} names {} (DllNameRVA {name_rva:#x}, ImportAddressTableRVA {iat_rva:#x}): no slot of it resolves, so it is not listed; the descriptors after it are, as each resolves through its own descriptor when called. A walk of the chain by library name (ResolveDelayLoadsFromDll, __HrLoadAllImportsForDll) stops at a descriptor that names no library",
+                named(library)
             ),
         }
     }

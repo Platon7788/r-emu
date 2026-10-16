@@ -243,13 +243,24 @@ pub(super) fn gather(
     // --- Imports: one claim per slot, the IAT directory as their parent.
     let mut import_slots: BTreeSet<u32> = BTreeSet::new();
     match parsed.imports_with_notes() {
-        Ok((imports, _)) => {
+        Ok((imports, notes)) => {
+            // A descriptor whose slots are not listed — names the loader
+            // overwrote (`PE0120`), the chain ended at it (`PE0121`, task
+            // R38.2) — is said, as a refused directory is.
+            for note in notes {
+                diagnostics.push(crate::diagnostics::Refusal::from(note));
+            }
             import_claims(&mut sink, imports, false, width, &mut import_slots)?;
         }
         Err(error) => refused(&mut diagnostics, "imports", error.to_string()),
     }
-    match parsed.delay_imports() {
-        Ok(imports) => import_claims(&mut sink, imports, true, width, &mut import_slots)?,
+    match parsed.delay_imports_with_diagnostics() {
+        Ok((imports, found)) => {
+            // A descriptor the walk left out is said, as a refused
+            // directory is (`PE0122`, task R38.2).
+            diagnostics.entries.extend(found.entries.iter().cloned());
+            import_claims(&mut sink, imports, true, width, &mut import_slots)?
+        }
         Err(error) => refused(&mut diagnostics, "delay imports", error.to_string()),
     }
     for (directory, kind) in [

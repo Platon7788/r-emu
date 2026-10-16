@@ -2867,8 +2867,12 @@ fn discover(
         for slot in load_config_pointer_slots(image) {
             loader_written.push((slot, slot.saturating_add(8)));
         }
-        match parsed.delay_imports() {
-            Ok(delay) => {
+        match parsed.delay_imports_with_diagnostics() {
+            Ok((delay, found)) => {
+                // A descriptor the walk left out (`PE0122`, task R38.2) and
+                // a table read from a zeroed tail (`PE0016`) are said here,
+                // where a refused directory is.
+                b.diagnostics.entries.extend(found.entries.iter().cloned());
                 loader_written.extend(
                     delay
                         .iter()

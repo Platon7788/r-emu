@@ -87,8 +87,8 @@ use crate::pe_exception::{
 use crate::pe_exports::{PeExport, PeExportsError, read_pe_exports_typed};
 use crate::pe_image::PeImage;
 use crate::pe_imports::{
-    ImportNote, PeImport, PeImportsError, imports_diagnostics, read_pe_delay_imports_typed,
-    read_pe_imports_with_notes_and_tainted,
+    ImportNote, PeImport, PeImportsError, imports_diagnostics,
+    read_pe_delay_imports_with_diagnostics, read_pe_imports_with_notes_and_tainted,
 };
 
 /// The imports as [`crate::pe_imports::read_pe_imports_with_notes_typed`]
@@ -114,7 +114,7 @@ pub struct ParsedImage<'a> {
     exception_directory: OnceLock<Result<Cow<'a, [PeRuntimeFunction]>, PeExceptionError>>,
     exports: OnceLock<Result<Cow<'a, [PeExport]>, PeExportsError>>,
     imports: OnceLock<Result<Imports<'a>, PeImportsError>>,
-    delay_imports: OnceLock<Result<Cow<'a, [PeImport]>, PeImportsError>>,
+    delay_imports: OnceLock<Result<(Cow<'a, [PeImport]>, Diagnostics), PeImportsError>>,
     discarded: Vec<String>,
 }
 
@@ -245,12 +245,12 @@ impl<'a> ParsedImage<'a> {
     }
 
     /// This context with the image's delay-load imports already read by the
-    /// caller — what [`read_pe_delay_imports_typed`] returned **`Ok`** for
+    /// caller — what [`crate::pe_imports::read_pe_delay_imports_typed`] returned **`Ok`** for
     /// this image — so they are not read again (task FACADE2). On `Err`, do
     /// not call this: leave them unset, and the context reads them and gives
     /// the same refusal. Not checked against the image.
     pub fn with_delay_imports(mut self, delay_imports: impl Into<Cow<'a, [PeImport]>>) -> Self {
-        self.delay_imports = OnceLock::from(Ok(delay_imports.into()));
+        self.delay_imports = OnceLock::from(Ok((delay_imports.into(), Diagnostics::new())));
         self
     }
 
@@ -317,14 +317,25 @@ impl<'a> ParsedImage<'a> {
         }
     }
 
-    /// The delay-load imports, as [`read_pe_delay_imports_typed`] reads them
+    /// The delay-load imports, as [`crate::pe_imports::read_pe_delay_imports_typed`] reads them
     /// (read now if nothing asked before), or their refusal (task FACADE2).
     pub fn delay_imports(&self) -> Result<&[PeImport], &PeImportsError> {
-        match self
-            .delay_imports
-            .get_or_init(|| read_pe_delay_imports_typed(self.image).map(Cow::Owned))
-        {
-            Ok(imports) => Ok(imports),
+        self.delay_imports_with_diagnostics()
+            .map(|(imports, _)| imports)
+    }
+
+    /// The delay-load imports and what
+    /// [`read_pe_delay_imports_with_diagnostics`] reports for them — a
+    /// `PE0122` per descriptor left out (task R38.2), then the `PE0016`
+    /// entries; none for a table handed in — or their refusal.
+    pub(crate) fn delay_imports_with_diagnostics(
+        &self,
+    ) -> Result<(&[PeImport], &Diagnostics), &PeImportsError> {
+        match self.delay_imports.get_or_init(|| {
+            read_pe_delay_imports_with_diagnostics(self.image)
+                .map(|(imports, found)| (Cow::Owned(imports), found))
+        }) {
+            Ok((imports, found)) => Ok((imports, found)),
             Err(error) => Err(error),
         }
     }

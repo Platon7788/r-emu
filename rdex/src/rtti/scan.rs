@@ -436,10 +436,11 @@ pub(crate) struct Module<'a> {
     /// `imports` then means "refused", not "none" (wave 6 task 11 fix
     /// round 1, I4).
     pub imports_refused: Option<String>,
-    /// Import descriptors of a module read back from memory whose names the
-    /// loader overwrote (no lookup table): their slots are not in `imports`,
-    /// and each sentence says which (R2 fix round 1, I1; `PE0120`).
-    pub imports_unnamed: Vec<String>,
+    /// Import descriptors whose slots are not in `imports`, as the walk's
+    /// notes: names the loader overwrote in a module read back from memory
+    /// (R2 fix round 1, I1; `PE0120`), and the descriptor the chain ended
+    /// at (task R38.2; `PE0121`).
+    pub imports_unnamed: Vec<ImportNote>,
     /// `(section, rva, length)` ranges the source does not hold — a page a
     /// dump did not capture, on either door (task ARCH-AUDIT-3d: the file
     /// door over an image read back out of memory named none). Nothing is
@@ -1425,12 +1426,12 @@ fn import_slots(
         String,
     >,
     value_at: impl Fn(u64) -> Option<u64>,
-) -> (Vec<ImportSlot>, Option<String>, Vec<String>) {
+) -> (Vec<ImportSlot>, Option<String>, Vec<ImportNote>) {
     let (list, notes) = match listed {
         Ok(listed) => listed,
         Err(error) => return (Vec::new(), Some(error), Vec::new()),
     };
-    let unnamed = notes.iter().map(ToString::to_string).collect();
+    let unnamed = notes.to_vec();
     let mut out = Vec::new();
     for import in list {
         let crate::pe_imports::ImportName::Named(name) = &import.name else {
@@ -1934,18 +1935,27 @@ pub(crate) fn recover(
             why.clone(),
         );
     }
-    for sentence in &module.imports_unnamed {
+    for note in &module.imports_unnamed {
         if stride.tick() {
             return Err(PeRttiError::Cancelled);
         }
-        sink.degraded(
-            diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
-            "import directory",
-            "import descriptor",
-            format!(
-                "no Itanium typeinfo is resolved through this descriptor's imports: {sentence}"
-            ),
+        let message = format!(
+            "no Itanium typeinfo is resolved through the imports this says are not listed: {note}"
         );
+        match note {
+            ImportNote::ChainEnded { .. } => sink.degraded(
+                diagnostics::IMPORT_CHAIN_ENDED,
+                "import directory",
+                "import descriptor",
+                message,
+            ),
+            _ => sink.degraded(
+                diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+                "import directory",
+                "import descriptor",
+                message,
+            ),
+        }
     }
     if let Some(why) = &module.imports_refused {
         sink.degraded(
