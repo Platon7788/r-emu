@@ -1510,12 +1510,22 @@ fn environment_blocks_of(
             // `address` are 0 for this tier, as `TebProof::DeclaredByProducer`
             // documents.
             Err(
-                TebRefusal::NoThreads
+                refusal @ (TebRefusal::NoThreads
                 | TebRefusal::NotCaptured { .. }
                 | TebRefusal::PebNotCaptured { .. }
                 | TebRefusal::SiblingNotProven { .. }
-                | TebRefusal::Ambiguous { .. },
+                | TebRefusal::Ambiguous { .. }),
             ) => {
+                // Review 2a1 fix 1 N2: the sentinel is said where it is
+                // used, not only in the docs.
+                diagnostics.push(Refusal::note(
+                    "environment blocks",
+                    format!(
+                        "the producer declares the {}-bit PEB at {declared:#x} and no captured TEB proves or refuses it ({refusal}): the declaration is used, and its `teb` names no TEB (thread id 0, address 0, TebProof::DeclaredByProducer)",
+                        width.bits(),
+                    ),
+                    SNAPSHOT_FACT_UNSETTLED,
+                ));
                 *world = Ok(ProvenPeb {
                     address: declared,
                     teb: ProvenTeb {

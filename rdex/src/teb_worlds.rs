@@ -320,11 +320,15 @@ pub enum TebProof {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct ProvenTeb {
-    /// The thread it is the TEB of, as the thread list names it.
+    /// The thread it is the TEB of, as the thread list names it. **0, and
+    /// meaningless, for [`TebProof::DeclaredByProducer`]**: no TEB proved
+    /// the world, so none is named (a `PE0278` note says so where the
+    /// declaration is used).
     pub thread_id: u32,
     /// Its width.
     pub width: TebWidth,
-    /// Its address.
+    /// Its address. **0, and meaningless, for
+    /// [`TebProof::DeclaredByProducer`]** (see `thread_id`).
     pub address: u64,
     /// How it was proven.
     pub proof: TebProof,
