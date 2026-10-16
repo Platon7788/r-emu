@@ -867,6 +867,46 @@ mod tests {
         assert!(hole.reason.contains("0x1000..0x2000"), "{}", hole.reason);
     }
 
+    /// O3 (task ARCH-AUDIT-2a1): `ImageMemory` over an image read back out of
+    /// a memory that did not hold a page refuses that page, naming it — it
+    /// lent zeros before — and says `Absent` there without reading; the
+    /// bytes around it still read.
+    #[test]
+    fn image_memory_over_a_read_back_image_refuses_an_absent_page() {
+        let file = fixture();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let base = image.base();
+        memory.unmap(base + 0x1000, 0x1000).unwrap();
+        let read_back = PeImage::from_mapped_memory(&memory, base).unwrap();
+        let view = read_back.as_memory();
+        let mut buffer = [0xAAu8; 4];
+        let error = view
+            .read(base + 0x1000, &mut buffer)
+            .expect_err("an absent page is refused, not read as zeros");
+        assert!(
+            error.to_string().contains(&format!("{:#x}", base + 0x1000)),
+            "the refusal names the page: {error}"
+        );
+        assert!(
+            view.read(base + 0xffe, &mut buffer).is_err(),
+            "a read into the hole fails"
+        );
+        assert_eq!(
+            view.stretch_at(base + 0x1000),
+            remu64::memory::Stretch::Absent { end: base + 0x2000 }
+        );
+        assert!(
+            view.read(base, &mut buffer).is_ok(),
+            "the header page still reads"
+        );
+        assert!(
+            view.read(base + 0x2000, &mut buffer).is_ok(),
+            "the page after still reads"
+        );
+    }
+
     /// A file whose `SectionAlignment` is 64 KiB, as `SysWOW64\kernel32.dll`'s
     /// is: two sections of 0x100 bytes at 0x10000 and 0x20000, and
     /// `SizeOfImage` two alignments past the second.
