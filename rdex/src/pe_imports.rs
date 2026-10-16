@@ -487,7 +487,9 @@ pub fn read_pe_imports_with_notes_typed(
 /// [`read_pe_imports_typed`] with everything the walk found as a
 /// [`Diagnostics`] (R2 fix round 1, I1 and M3): one `Degraded`
 /// [`diagnostics::IMPORT_DESCRIPTOR_UNNAMED`] (`PE0120`) entry per
-/// descriptor an image read back from memory could not name, and — over an
+/// descriptor an image read back from memory could not name, one `Degraded`
+/// `PE0121` for the descriptor the chain ended at short of its terminator
+/// (task R38.2), and — over an
 /// image loaded under `TruncatedFilePolicy::MapWhatIsThere` — one
 /// `Degraded` `PE0016` entry per table or string read from a zeroed tail,
 /// as [`crate::pe_exports::read_pe_exports_with_diagnostics`] reports its

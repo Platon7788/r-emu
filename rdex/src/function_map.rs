@@ -1248,8 +1248,11 @@ impl FunctionMap {
     /// directory's refusal, read or handed in, is named as `PE0091` exactly
     /// as [`of`](Self::of) names it. Handing in the imports **with their
     /// notes** matters for an image read back from memory
-    /// (`ImageSource::Mapped` or `Dump`): each note is a `PE0120` here, and
-    /// notes dropped on the way in are a `PE0120` lost. What a handed-in
+    /// (`ImageSource::Mapped` or `Dump`), and for any image whose import chain
+    /// ends at a descriptor short of its terminator: each note is a `PE0120`
+    /// (names the loader overwrote) or a `PE0121` (the chain ended, task
+    /// R38.2) here, and
+    /// notes dropped on the way in are entries lost. What a handed-in
     /// import table cannot carry: the `PE0016` entries of the walk's reads
     /// from a zeroed tail, over an image loaded under
     /// `TruncatedFilePolicy::MapWhatIsThere` ([`ParsedImage::with_imports`]).

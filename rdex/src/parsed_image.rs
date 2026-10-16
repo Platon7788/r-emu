@@ -227,11 +227,13 @@ impl<'a> ParsedImage<'a> {
     /// This context with the image's imports already read by the caller —
     /// what [`crate::pe_imports::read_pe_imports_with_notes_typed`] returned
     /// **`Ok`** for this image, the imports **and** their notes — so they are
-    /// not read again. The notes are empty for an image loaded from a file,
+    /// not read again. The notes are empty for an image loaded from a file
+    /// whose import chain reaches its all-zero terminator,
     /// but not for one whose `source()` is `ImageSource::Mapped` or
     /// `ImageSource::Dump`, where a descriptor the loader overwrote in memory
     /// is a note: hand in both as the reader returned them, or neither — the
-    /// function map says each note as a `PE0120`
+    /// function map says each note as a `PE0120`, or as a `PE0121` for the
+    /// descriptor the chain ended at (task R38.2; that note is a file's too)
     /// ([`crate::function_map::FunctionMap::of_parsed`]). On `Err`, do not
     /// call this. Not checked against the image.
     ///
@@ -334,7 +336,7 @@ impl<'a> ParsedImage<'a> {
 
     /// The imports and what
     /// [`crate::pe_imports::read_pe_imports_with_diagnostics`] reports for
-    /// them — a `PE0120` per note, then the `PE0016` entries this context
+    /// them — a `PE0120` or `PE0121` per note, then the `PE0016` entries this context
     /// read itself (none for a table handed in) — or their refusal.
     pub(crate) fn imports_with_diagnostics(
         &self,
