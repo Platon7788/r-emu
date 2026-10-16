@@ -1973,6 +1973,12 @@ mod host {
             ));
         }
         let floors = Floors::of(leg);
+        if report.readers_equal_trivial > floors.readers_on_nothing_cap {
+            report.failures.push(format!(
+                "A6: {} reader answers agree on nothing (both empty or both refused), cap {}",
+                report.readers_equal_trivial, floors.readers_on_nothing_cap
+            ));
+        }
         if report.readers_both_refused > floors.readers_both_refused_cap {
             report.failures.push(format!(
                 "A6: {} reader answers refused on both sides, cap {}",
@@ -2129,6 +2135,8 @@ mod host {
         peb_comparisons: u64,
         /// A cap, not a floor: reader answers refused by both C2 and C3.
         readers_both_refused_cap: usize,
+        /// A cap: reader answers equal on nothing (empty or both refused).
+        readers_on_nothing_cap: usize,
         /// A cap: modules whose loader entry point C2 does not know.
         entry_points_unknown_c2_cap: usize,
     }
@@ -2154,7 +2162,10 @@ mod host {
         /// equal now count only answers that say something; equal and empty
         /// (`Ok([])`) or both refused are counted apart. Measured: x64 205
         /// saying something, 10 on nothing, 0 both refused; x86 177, 57, 0.
-        /// The floor sits about 7% below; both-refused is capped at its 0.
+        /// The floor sits about 7% below; both-refused is capped at its 0;
+        /// agreement on nothing at x64 16, x86 64 (on x86, `.pdata` is empty
+        /// for every one of the 47 modules, and a few delay-import lists),
+        /// so that a reader that starts answering empty everywhere is seen.
         /// PEB comparisons: x64 1 (C1/C2 64; C3's Normal dump proves no
         /// PEB), x86 2 (C1/C2 32 and 64), each the worlds the leg has, so
         /// the floor is the figure. C2's unknown loader entry points: x64 0,
@@ -2172,6 +2183,7 @@ mod host {
                     readers_equal: 165,
                     peb_comparisons: 2,
                     readers_both_refused_cap: 0,
+                    readers_on_nothing_cap: 64,
                     entry_points_unknown_c2_cap: 1,
                 }
             } else {
@@ -2186,6 +2198,7 @@ mod host {
                     readers_equal: 190,
                     peb_comparisons: 1,
                     readers_both_refused_cap: 0,
+                    readers_on_nothing_cap: 16,
                     entry_points_unknown_c2_cap: 0,
                 }
             }
