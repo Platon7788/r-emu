@@ -6,9 +6,10 @@
 //! `src/lib.rs` is built as a `cdylib` at `-C opt-level=2 -C debuginfo=2`,
 //! which writes the PDB beside the DLL. The build lands under
 //! `target/rust-fixtures/<key>/`, `<key>` the SHA-256 of the source bytes,
-//! the flags and `rustc -vV` — a toolchain update is a different fixture,
-//! never a stale one. `rustc` is `RUSTC` when set, else the one on `PATH`
-//! (a host that runs `cargo test` has one).
+//! the flags, `rustc -vV` and a tag for how it is published — a toolchain
+//! update is a different fixture, never a stale one. `rustc` is `RUSTC`
+//! when set, else the one on `PATH` (a host that runs `cargo test` has
+//! one).
 
 #![allow(dead_code)]
 
@@ -69,6 +70,13 @@ pub fn build_in(root: &Path) -> Result<Built, String> {
         hasher.update(b"\0");
     }
     hasher.update(&version.stdout);
+    // Builds published by `shared_tmp` only (task FLAKE-ROOT-2). The cache
+    // root is not a new name, and before that task two builders of one
+    // process shared a scratch directory that one of them renamed into
+    // place whenever no handle was open inside it, so a directory there
+    // could hold one link's DLL beside the other's PDB, and every later run
+    // would have used it.
+    hasher.update(b"published by shared_tmp\0");
     let key: String = hasher.finalize()[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
