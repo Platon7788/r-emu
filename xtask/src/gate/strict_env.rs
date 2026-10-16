@@ -347,6 +347,14 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset elsewhere every comparison would skip and the gate would still be
     // green.
     ("RDEX_REQUIRE_MODULE_SOURCE_PARITY_ORACLE", "1"),
+    // `rdex/tests/loaded_image_host_oracle.rs`'s gate — task ARCH-AUDIT-2a0.
+    // Its reference is the live memory of three processes (this test process,
+    // a `System32\rundll32.exe` child and a `SysWOW64\rundll32.exe` child),
+    // every module compared byte for byte with its file mapped at the same
+    // base, and the oracle's own DLL built by `cl.exe` at both widths.
+    // Windows x86-64 with the compilers; unset elsewhere every comparison
+    // would skip and the gate would still be green.
+    ("RDEX_REQUIRE_LOADED_IMAGE_ORACLE", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the

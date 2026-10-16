@@ -537,7 +537,7 @@ fn read_table<S: RvaBytes + ?Sized>(
                 base,
                 rva: directory_rva,
             },
-            HoleKind::Absent | HoleKind::End => unreadable(hole.reason),
+            HoleKind::Absent | HoleKind::End | HoleKind::Unmapped => unreadable(hole.reason),
         })?;
         if let Some(unsorted) = decode_entries(&piece[..len], &mut table, directory_rva) {
             let rest = (size - at - len) as u64;

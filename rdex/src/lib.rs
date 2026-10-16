@@ -136,6 +136,14 @@ pub mod cancel;
 #[doc(hidden)]
 pub mod work_meter;
 
+// Task ARCH-AUDIT-2a0: the ranges of a mapped module the loader writes after
+// mapping the file, derived from the image's own tables and held to this
+// host by `tests/loaded_image_host_oracle.rs`. Crate-private; the re-export
+// is that oracle's test hook, not a supported item.
+mod loader_written;
+#[doc(hidden)]
+pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
+
 pub use address_space::{
     AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
     TYPICAL_IMAGE_BASE_32,

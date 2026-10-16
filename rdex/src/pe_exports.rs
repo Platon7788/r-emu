@@ -66,7 +66,9 @@ use remu64::memory::MemoryTrait;
 
 use crate::byte_source::{Chunk, Chunks};
 use crate::diagnostics::{self, Diagnostics, Refusal};
-use crate::module_source::{Hole, HoleKind, MappedModule, ModuleSource, RvaBytes, read_rva};
+use crate::module_source::{
+    Hole, HoleKind, MappedModule, ModuleSource, RvaBytes, read_rva, unmapped_hole,
+};
 use crate::pe_image::PeImage;
 use crate::pe_load_note::{ExportTable, LoadNote};
 
@@ -1217,8 +1219,7 @@ pub(crate) fn walk_exports<S: ModuleSource + ?Sized>(
 /// What [`name_bytes`] found at a string's RVA.
 enum NameBytes {
     /// The bytes before the NUL, and whether any byte up to and including
-    /// the NUL was zero fill the source does not hold (`Unmapped`,
-    /// `Truncated`).
+    /// the NUL was zero fill the source does not hold (`Truncated`).
     Terminated { bytes: Vec<u8>, zero_filled: bool },
     /// `SizeOfImage` came before a NUL.
     Unterminated,
@@ -1262,11 +1263,16 @@ fn name_bytes<S: RvaBytes + ?Sized>(source: &S, rva: u32, size_of_image: u32) ->
                         zero_filled: false,
                     };
                 }
-                Chunk::Unmapped(_) | Chunk::Truncated(_) => {
+                Chunk::Truncated(_) => {
                     return NameBytes::Terminated {
                         bytes,
                         zero_filled: true,
                     };
+                }
+                // The read rule's answer for space the host maps nothing
+                // in (task ARCH-AUDIT-2a0 fix round 1): a hole of its kind.
+                Chunk::Unmapped(n) => {
+                    return NameBytes::Hole(unmapped_hole(source, at, n));
                 }
                 _ => {
                     return NameBytes::Hole(Hole {

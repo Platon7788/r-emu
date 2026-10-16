@@ -59,11 +59,19 @@
 //!   sentence for a memory source — the `MemoryTrait::read` error over the
 //!   range the reader asked for, as the memory body printed it before — and
 //!   the ranges an image was read back without, for a [`PeImage`].
-//! * `Unmapped` (space no section claims) and `Truncated` (raw data past the
-//!   end of a short file) keep the file body's old answer: zeros, with the
-//!   read marked [`Read::zero_filled`] — the taint a reader with a channel
-//!   for it reports, and which the image's own `PE0016` already names. A
-//!   memory source never answers either state.
+//! * `Unmapped` — a loaded file's address space no section's page-rounded
+//!   size and no header page claims: past the last section, and the part of
+//!   an extent past its page under a `SectionAlignment` above a page — is a
+//!   [`HoleKind::Unmapped`] hole (task ARCH-AUDIT-2a0 fix round 1). The host
+//!   leaves that space reserved and unreadable (`loaded_image_host_oracle.rs`,
+//!   all three processes), so a file standing in for the module has no byte
+//!   there either: not `Absent`, which says a source could have held the
+//!   byte and did not (a page a dump did not capture), and not zeros, which
+//!   is what it read as until then, with a taint.
+//! * `Truncated` (raw data past the end of a short file) keeps the file
+//!   body's old answer: zeros, with the read marked [`Read::zero_filled`] —
+//!   the taint a reader with a channel for it reports, and which the image's
+//!   own `PE0016` already names. A memory source never answers it.
 //! * A range above the top of the address space at the source's base is a
 //!   [`HoleKind::AboveBase`] hole, and one past the source's end a
 //!   [`HoleKind::End`] hole; a reader bounds its ranges by `SizeOfImage`
@@ -128,7 +136,7 @@ pub(crate) trait RvaBytes: ByteSource {
     /// before it was ported. The default walks [`ByteSource::chunk_at`].
     fn zero_fill_end(&self, at: u64) -> Option<u64> {
         match self.chunk_at(at, u64::MAX) {
-            Chunk::Zero(n) | Chunk::Unmapped(n) | Chunk::Truncated(n) => Some(at + n),
+            Chunk::Zero(n) | Chunk::Truncated(n) => Some(at + n),
             _ => None,
         }
     }
@@ -229,6 +237,9 @@ pub(crate) enum HoleKind {
     AboveBase,
     /// The range runs past the end of the source.
     End,
+    /// Address space of a loaded file the host maps nothing in (fix
+    /// round 1 of task ARCH-AUDIT-2a0).
+    Unmapped,
 }
 
 /// A range [`read_rva`] stopped in, and the source's sentence for it.
@@ -244,8 +255,8 @@ pub(crate) struct Hole {
 /// What [`read_rva`] read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Read {
-    /// Some of the bytes are `Unmapped` or `Truncated` and were read as the
-    /// zeros the file body always read them as: the `PE0016` taint.
+    /// Some of the bytes are `Truncated` and were read as the zeros the file
+    /// body always read them as: the `PE0016` taint.
     pub zero_filled: bool,
 }
 
@@ -283,10 +294,13 @@ pub(crate) fn read_rva<S: RvaBytes + ?Sized>(
         match chunk {
             Chunk::Held(bytes) => to.copy_from_slice(&bytes),
             Chunk::Zero(_) => to.fill(0),
-            Chunk::Unmapped(_) | Chunk::Truncated(_) => {
+            Chunk::Truncated(_) => {
                 to.fill(0);
                 read.zero_filled = true;
             }
+            // Address space the host maps nothing in: a fault there, so a
+            // refusal here (task ARCH-AUDIT-2a0 fix round 1).
+            Chunk::Unmapped(n) => return Err(unmapped_hole(source, start + done as u64, n)),
             // `Absent`, and any state a later source measures: bytes this
             // read does not have.
             _ => {
@@ -301,6 +315,20 @@ pub(crate) fn read_rva<S: RvaBytes + ?Sized>(
     Ok(read)
 }
 
+/// The hole [`read_rva`] answers for `n` bytes at `at` that are
+/// [`Chunk::Unmapped`]: address space of a loaded file the host maps nothing
+/// in (task ARCH-AUDIT-2a0 fix round 1).
+pub(crate) fn unmapped_hole<S: RvaBytes + ?Sized>(source: &S, at: u64, n: u64) -> Hole {
+    Hole {
+        kind: HoleKind::Unmapped,
+        reason: format!(
+            "{} maps nothing at RVA {at:#x}..{:#x}: no section's page-rounded size and no header page claims it, and the host leaves such space reserved and unreadable",
+            source.who(),
+            at + n
+        ),
+    }
+}
+
 /// The first byte of the `len` bytes at `rva` that [`read_rva`] would stop
 /// at, found without copying a byte: a walk of the source's chunks. For a
 /// reader that has already decided its answer from earlier bytes and must
@@ -309,7 +337,7 @@ pub(crate) fn first_absent<S: RvaBytes + ?Sized>(source: &S, rva: u32, len: u64)
     let mut at = u64::from(rva);
     for chunk in Chunks::new(source, at, len) {
         match chunk {
-            Chunk::Held(_) | Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => {}
+            Chunk::Held(_) | Chunk::Zero(_) | Chunk::Truncated(_) => {}
             _ => return Some(at),
         }
         at += chunk.len();
@@ -418,7 +446,7 @@ impl<S: RvaBytes + ?Sized> MemoryTrait for ChunkMemory<'_, S> {
         }
         let data: &[u8] = match self.source.chunk_at(at, u64::MAX) {
             Chunk::Held(Cow::Borrowed(bytes)) => bytes,
-            Chunk::Zero(n) | Chunk::Unmapped(n) | Chunk::Truncated(n) => {
+            Chunk::Zero(n) | Chunk::Truncated(n) => {
                 &ZERO_PAGE[..usize::try_from(n)
                     .unwrap_or(usize::MAX)
                     .min(ZERO_PAGE.len())]
@@ -810,26 +838,26 @@ mod tests {
         );
     }
 
-    /// The image's side of the rule: `Unmapped` is zeros and tainted, and
-    /// an image read back out of a memory that did not hold a page holds a
+    /// The image's side of the rule: `Unmapped` is an `Unmapped` hole (task
+    /// ARCH-AUDIT-2a0 fix round 1; zeros and tainted before), and an image
+    /// read back out of a memory that did not hold a page holds an `Absent`
     /// hole there, never zeros.
     #[test]
-    fn an_image_read_back_without_a_page_has_a_hole_and_unmapped_space_is_tainted_zeros() {
+    fn an_image_read_back_without_a_page_has_a_hole_and_unmapped_space_is_a_hole_too() {
         let file = fixture();
         let image = PeImage::load(&file).unwrap();
         let mut memory = OwnedMemory::new();
         image.map_into(&mut memory).unwrap();
         let base = image.base();
         let last = PeImage::size_of_image(&image);
-        // Space past the last section is `Unmapped`: zeros, tainted.
+        // Space past the last section is `Unmapped`: a hole of its kind.
         if let Some(rva) = (0..last)
             .step_by(0x1000)
             .find(|&rva| matches!(image.chunk_at(rva, 1), Chunk::Unmapped(_)))
         {
             let mut buffer = [0xAAu8; 4];
-            let read = read_rva(&image, rva as u32, &mut buffer).unwrap();
-            assert!(read.zero_filled);
-            assert_eq!(buffer, [0; 4]);
+            let hole = read_rva(&image, rva as u32, &mut buffer).unwrap_err();
+            assert_eq!(hole.kind, HoleKind::Unmapped, "{}", hole.reason);
         }
         memory.unmap(base + 0x1000, 0x1000).unwrap();
         let read_back = PeImage::from_mapped_memory(&memory, base).unwrap();
@@ -839,6 +867,64 @@ mod tests {
         assert!(hole.reason.contains("0x1000..0x2000"), "{}", hole.reason);
     }
 
+    /// A file whose `SectionAlignment` is 64 KiB, as `SysWOW64\kernel32.dll`'s
+    /// is: two sections of 0x100 bytes at 0x10000 and 0x20000, and
+    /// `SizeOfImage` two alignments past the second.
+    fn sixty_four_k_fixture() -> Vec<u8> {
+        use crate::parsed_image::pe_fixture::*;
+        let mut file = Fixture::x64()
+            .size_of_image(0x40000)
+            .section(Section::new(
+                ".text",
+                0x10000,
+                0x6000_0020,
+                vec![0xC3; 0x100],
+            ))
+            .section(Section::new(
+                ".rdata",
+                0x20000,
+                0x4000_0040,
+                vec![0x5A; 0x100],
+            ))
+            .build();
+        let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+        let section_alignment = e_lfanew + 24 + 32;
+        file[section_alignment..section_alignment + 4].copy_from_slice(&0x10000u32.to_le_bytes());
+        file
+    }
+
+    /// What the host maps in a loaded file's address space that no
+    /// section's page-rounded size covers — past the last section, and in a
+    /// section's or the headers' extent past its page under an alignment
+    /// above a page — is nothing: reserved, unreadable
+    /// (`tests/loaded_image_host_oracle.rs`, `TAIL_ANSWER`, task
+    /// ARCH-AUDIT-2a0 fix round 1). The read rule refuses it as an
+    /// [`HoleKind::Unmapped`] hole, never zeros.
+    #[test]
+    fn a_loaded_files_tail_and_slack_are_unmapped_holes_never_zeros() {
+        let file = sixty_four_k_fixture();
+        let image = PeImage::load(&file).unwrap();
+        let mut buffer = [0xAAu8; 4];
+        // Inside the first page of `.text`: its bytes, then its zero fill.
+        assert_eq!(read_rva(&image, 0x10000, &mut buffer), Ok(Read::default()));
+        assert_eq!(buffer, [0xC3; 4]);
+        assert_eq!(read_rva(&image, 0x10FFC, &mut buffer), Ok(Read::default()));
+        assert_eq!(buffer, [0; 4]);
+        for (rva, what) in [
+            (0x1000, "the headers past their page"),
+            (0x11000, ".text past its page"),
+            (0x1FFFC, ".text's last slack bytes"),
+            (0x21000, ".rdata past its page"),
+            (0x30000, "the tail past the last section"),
+        ] {
+            let hole = read_rva(&image, rva, &mut buffer)
+                .map(|read| (read, buffer))
+                .expect_err(what);
+            assert_eq!(hole.kind, HoleKind::Unmapped, "{what}: {}", hole.reason);
+        }
+        assert_eq!(first_absent(&image, 0x10000, 0x2000), Some(0x11000));
+        assert_eq!(image.zero_fill_end(0x11000), None);
+    }
     /// Both sources answer the same header facts for the same module.
     #[test]
     fn both_sources_state_the_same_header_facts() {
