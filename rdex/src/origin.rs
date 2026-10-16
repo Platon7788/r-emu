@@ -302,12 +302,6 @@ impl OriginTable {
     /// The table of a module of `size` bytes with **no** file standing in:
     /// every byte `NoFile` (or `fill`), except the producer's edits.
     pub(crate) fn without_file(size: u32, fill: Origin, edits: &[ProducerEdit]) -> Self {
-        // RED STUB (step 2): Captured everywhere.
-        if size > 0 {
-            return OriginTable {
-                spans: vec![(0, size, Origin::Captured)],
-            };
-        }
         let mut painter = Painter::new(size, fill);
         for edit in edits {
             painter.paint(edit.rva, edit.rva.saturating_add(edit.len), |_| {
@@ -326,12 +320,6 @@ impl OriginTable {
     /// file byte can be told inferred from initial, and the caller treats
     /// the module as having no file.
     pub(crate) fn with_file(image: &PeImage, size: u32, edits: &[ProducerEdit]) -> Result<Self> {
-        // RED STUB (step 2): Captured everywhere.
-        if size > 0 {
-            return Ok(OriginTable {
-                spans: vec![(0, size, Origin::Captured)],
-            });
-        }
         let written = loader_written_ranges(image)?;
         let mut painter = Painter::new(size, Origin::Reserved);
         // The file's chunks: bytes, zero fill, unmapped.

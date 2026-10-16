@@ -10,7 +10,6 @@ use crate::parsed_image::pe_fixture::{
 };
 
 const R: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
-const RW: u32 = R | IMAGE_SCN_MEM_WRITE;
 const RX: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
 
 /// Where the fixture's pieces are.
