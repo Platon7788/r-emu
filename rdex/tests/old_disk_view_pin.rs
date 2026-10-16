@@ -168,7 +168,7 @@ mod pin {
                 1 => memory.push((base, pattern(tag, 0x1000))),
                 2 => {
                     let (rva, size) = section(file, CODE, CODE);
-                    let at = u64::from(rva + (size / 2 & !0xfff));
+                    let at = u64::from(rva + ((size / 2) & !0xfff));
                     memory.push((base + at, pattern(tag, 0x1000)));
                 }
                 3 => {
@@ -357,10 +357,13 @@ mod pin {
     /// The frozen rule over one dump, from public items only: the listed
     /// modules sorted by base (the first listed of a base), each one's file
     /// from the loader's own search, and the captured ranges.
+    /// A slot's file and the ranges of it the rule serves.
+    type Served = Option<(PeImage, Vec<(u64, u64)>)>;
+
     struct FrozenRule<'l> {
         slots: Vec<(u64, u64)>,
         /// Per slot: the file and the ranges of it the rule serves.
-        images: Vec<Option<(PeImage, Vec<(u64, u64)>)>>,
+        images: Vec<Served>,
         captured: Vec<(u64, u64)>,
         dump: MinidumpMemory<'l>,
     }

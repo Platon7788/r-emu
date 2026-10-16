@@ -1,0 +1,1934 @@
+//! One process, as captured (task ARCH-AUDIT-2a1): its memory, modules,
+//! threads and environment blocks, whichever producer captured it — a
+//! minidump ([`ProcessSnapshot::of_minidump`]), a list of file pieces
+//! ([`ProcessSnapshot::from_parts`] over [`PieceMemory`]), and in task 2a2 a
+//! dumper's folder. Every byte the snapshot answers carries an [`Origin`]
+//! (`crate::origin`), and a consumer asks for memory with the set of origins
+//! its question accepts ([`ProcessSnapshot::memory`]).
+//!
+//! # One rule, in one place
+//!
+//! [`ProcessSnapshot::origin_at`] is a function of the address over static
+//! tables: the captured ranges, the modules, each module's origin table
+//! (`origin::OriginTable`, built once from its file on first need) and the
+//! memory map. [`SnapshotMemory`]'s reads, its `stretch_at` and `origin_at`
+//! are all answered by the same private resolution, so a read succeeds
+//! exactly when the set accepts the origin `origin_at` names.
+//!
+//! # The module's file
+//!
+//! A module's file is searched for at most once, by whatever first needs it,
+//! and kept for the snapshot's life (the old view's rule). Identity is held
+//! as the old view holds it, through the producer's declared original when
+//! it gave one. Then **layout**: when the producer captured the module's
+//! headers, its section table (minus the sections the producer declares it
+//! appended) must be the file's, or the file is set aside
+//! ([`DiskImageOutcome::SetAsideByLayout`], `PE0262`) and stands in for
+//! nothing.
+
+use std::sync::{Arc, OnceLock};
+
+use minidump::{MinidumpMemoryInfoList, MinidumpThreadList, Module};
+use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
+use remu64::{AccessKind, EmulatorError, Permission};
+
+use crate::cancel::{Cancelled, Checkpoint, ReadOptions};
+use crate::diagnostics::{
+    DUMP_IMAGE_DIFFERS_FROM_FILE, Diagnostics, Refusal, SNAPSHOT_FACT_UNSETTLED, SNAPSHOT_REFUSED,
+};
+use crate::disk_image::{
+    DiskImageOptions, DiskImageOutcome, ModuleIdentity, NOT_SEARCHED_YET, SearchPlan,
+    search_for_identity,
+};
+use crate::limits::{MAX_MEMORY_INFO_ROWS, MAX_SNAPSHOT_MODULES, MAX_SNAPSHOT_THREADS};
+use crate::minidump_loader::MinidumpLoader;
+use crate::module_source::{MappedModule, ModuleSource};
+use crate::origin::{Origin, OriginSet, OriginSpan, OriginTable, ProducerEdit, ProducerEditKind};
+use crate::pe_debug::{DebugPayload, read_pe_debug_directory_from_memory};
+use crate::pe_image::{PeImage, characteristics_to_permission};
+pub use crate::piece_memory::AddressWidth;
+use crate::piece_memory::{PieceMemory, PieceRefusal};
+use crate::process_trait::{ProcessTrait, VmMemory};
+use crate::teb_worlds::{
+    self, MemoryWords, ProcessEnvironmentBlocks, ProvenPeb, ProvenTeb, TebProof, TebRefusal,
+    TebWidth,
+};
+use crate::thread_context::{ProcessArchitecture, ThreadContext};
+
+// ===========================================================================
+// The public vocabulary
+// ===========================================================================
+
+/// Which producer made a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SnapshotProducer {
+    /// [`ProcessSnapshot::of_minidump`].
+    Minidump,
+    /// [`ProcessSnapshot::from_parts`] over pieces.
+    Pieces,
+    /// A dumper's folder (task 2a2).
+    DumpFolder,
+}
+
+/// The identity a producer read of a module **before its own edits**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeclaredIdentity {
+    /// `TimeDateStamp`.
+    pub time_date_stamp: u32,
+    /// The original `SizeOfImage`, when the producer knows it.
+    pub size_of_image: Option<u32>,
+    /// The `RSDS` GUID (file byte order) and age.
+    pub rsds: Option<([u8; 16], u32)>,
+}
+
+/// How a module's file was held to its layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LayoutCheck {
+    /// The producer captured the module's headers, and the section table
+    /// they hold (minus declared appended sections) is the file's.
+    AgainstCapturedHeaders,
+    /// The headers are not captured (`MiniDumpNormal`): identity alone
+    /// decided, the weaker check, visibly.
+    NoCapturedHeaders,
+}
+
+/// Bytes a producer hands in beside its pieces: today, bytes in memory.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PieceRef {
+    bytes: Arc<[u8]>,
+}
+
+impl PieceRef {
+    /// The bytes themselves.
+    pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        PieceRef {
+            bytes: bytes.into(),
+        }
+    }
+}
+
+/// One module as a producer knows it. `base` and `size` are where the
+/// process mapped it and its `SizeOfImage` **before any producer edit**.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ModulePart {
+    base: u64,
+    size: u64,
+    name: String,
+    recorded_path: Option<String>,
+    identity: Option<DeclaredIdentity>,
+    edits: Vec<ProducerEdit>,
+    appendix: Option<(u32, PieceRef)>,
+    entry_point: Option<u64>,
+}
+
+impl ModulePart {
+    /// The module at `base`, `size` bytes (its original `SizeOfImage`).
+    pub fn new(base: u64, size: u64, name: impl Into<String>) -> Self {
+        ModulePart {
+            base,
+            size,
+            name: name.into(),
+            recorded_path: None,
+            identity: None,
+            edits: Vec::new(),
+            appendix: None,
+            entry_point: None,
+        }
+    }
+
+    /// The path the process loaded it from, for the disk-image search
+    /// (subject to `DiskImageOptions::any_recorded_path`, as today).
+    pub fn recorded_path(mut self, path: impl Into<String>) -> Self {
+        self.recorded_path = Some(path.into());
+        self
+    }
+
+    /// The identity the producer read **before its edits**. Without it the
+    /// identity is read from the captured header, minus the declared edits.
+    pub fn identity(
+        mut self,
+        time_date_stamp: u32,
+        size_of_image: Option<u32>,
+        rsds: Option<([u8; 16], u32)>,
+    ) -> Self {
+        self.identity = Some(DeclaredIdentity {
+            time_date_stamp,
+            size_of_image,
+            rsds,
+        });
+        self
+    }
+
+    /// A byte range inside `[base, base + size)` that the producer wrote, not
+    /// the process.
+    pub fn edit(mut self, edit: ProducerEdit) -> Self {
+        self.edits.push(edit);
+        self
+    }
+
+    /// Bytes the producer appended past the original `SizeOfImage`
+    /// (`.idata2`), at `rva`. Kept **outside** the address space and read
+    /// through [`SnapshotModule::producer_appendix`].
+    pub fn appendix(mut self, rva: u32, bytes: PieceRef) -> Self {
+        self.appendix = Some((rva, bytes));
+        self
+    }
+
+    /// The entry point the loader observed (`LDR_DATA_TABLE_ENTRY.EntryPoint`,
+    /// VectRE's amendment 1): distinct from the header's
+    /// `AddressOfEntryPoint`, and never replaced by it.
+    pub fn entry_point(mut self, entry_point: u64) -> Self {
+        self.entry_point = Some(entry_point);
+        self
+    }
+}
+
+/// One thread. Every field the producer may not have is an `Option`:
+/// "unknown" is never 0.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ThreadPart {
+    id: u32,
+    teb: Option<u64>,
+    teb64: Option<u64>,
+    stack: Option<(u64, u64)>,
+    start_address: Option<u64>,
+    context: Option<ThreadContext>,
+}
+
+impl ThreadPart {
+    /// Thread `id`.
+    pub fn new(id: u32) -> Self {
+        ThreadPart {
+            id,
+            teb: None,
+            teb64: None,
+            stack: None,
+            start_address: None,
+            context: None,
+        }
+    }
+
+    /// Its TEB in the snapshot's world (a TEB32 for a 32-bit snapshot).
+    pub fn teb(mut self, teb: u64) -> Self {
+        self.teb = Some(teb);
+        self
+    }
+
+    /// The 64-bit TEB of a WoW64 thread of a 32-bit snapshot.
+    pub fn teb64(mut self, teb64: u64) -> Self {
+        self.teb64 = Some(teb64);
+        self
+    }
+
+    /// Its stack, `[low, high)`.
+    pub fn stack(mut self, low: u64, high: u64) -> Self {
+        self.stack = Some((low, high));
+        self
+    }
+
+    /// Its Win32 start address.
+    pub fn start_address(mut self, start_address: u64) -> Self {
+        self.start_address = Some(start_address);
+        self
+    }
+
+    /// Its register context.
+    pub fn context(mut self, context: ThreadContext) -> Self {
+        self.context = Some(context);
+        self
+    }
+}
+
+/// What a memory-map row says of its range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegionState {
+    /// `MEM_COMMIT`.
+    Committed,
+    /// `MEM_RESERVE`.
+    Reserved,
+    /// `MEM_FREE`.
+    Free,
+}
+
+/// What backs a memory-map row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegionKind {
+    /// `MEM_IMAGE`.
+    Image,
+    /// `MEM_MAPPED`.
+    Mapped,
+    /// `MEM_PRIVATE`.
+    Private,
+}
+
+/// One row of the process's memory map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SnapshotRegion {
+    /// Its first address.
+    pub base: u64,
+    /// Its length.
+    pub size: u64,
+    /// Committed, reserved or free.
+    pub state: RegionState,
+    /// Image, mapped or private; `None` when unknown (and for a free row).
+    pub kind: Option<RegionKind>,
+    /// The raw `PAGE_*` protection, `PAGE_GUARD` and `PAGE_NOCACHE` included.
+    pub protect: Option<u32>,
+    /// The allocation it belongs to.
+    pub allocation_base: Option<u64>,
+}
+
+impl SnapshotRegion {
+    /// `size` bytes at `base` in `state`.
+    pub fn new(base: u64, size: u64, state: RegionState) -> Self {
+        SnapshotRegion {
+            base,
+            size,
+            state,
+            kind: None,
+            protect: None,
+            allocation_base: None,
+        }
+    }
+
+    /// What backs it.
+    pub fn kind(mut self, kind: RegionKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    /// Its raw `PAGE_*` protection.
+    pub fn protect(mut self, protect: u32) -> Self {
+        self.protect = Some(protect);
+        self
+    }
+
+    /// The allocation it belongs to.
+    pub fn allocation_base(mut self, allocation_base: u64) -> Self {
+        self.allocation_base = Some(allocation_base);
+        self
+    }
+
+    fn end(&self) -> u64 {
+        self.base.saturating_add(self.size)
+    }
+}
+
+/// What a producer hands [`ProcessSnapshot::from_parts`]. Built, not spelled
+/// out (private fields, builder methods), so it grows additively.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct SnapshotParts {
+    architecture: ProcessArchitecture,
+    width: AddressWidth,
+    memory: Option<PieceMemory>,
+    modules: Vec<ModulePart>,
+    threads: Vec<ThreadPart>,
+    declared_peb: (Option<u64>, Option<u64>),
+    regions: Option<Vec<SnapshotRegion>>,
+    files: DiskImageOptions,
+    diagnostics: Diagnostics,
+    producer: SnapshotProducer,
+}
+
+impl SnapshotParts {
+    /// The parts of a process of `architecture`, its addresses held to
+    /// `width`.
+    pub fn new(architecture: ProcessArchitecture, width: AddressWidth) -> Self {
+        SnapshotParts {
+            architecture,
+            width,
+            memory: None,
+            modules: Vec::new(),
+            threads: Vec::new(),
+            declared_peb: (None, None),
+            regions: None,
+            files: DiskImageOptions::default(),
+            diagnostics: Diagnostics::new(),
+            producer: SnapshotProducer::Pieces,
+        }
+    }
+
+    /// The captured bytes.
+    pub fn memory(mut self, memory: PieceMemory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// One module.
+    pub fn module(mut self, module: ModulePart) -> Self {
+        self.modules.push(module);
+        self
+    }
+
+    /// One thread.
+    pub fn thread(mut self, thread: ThreadPart) -> Self {
+        self.threads.push(thread);
+        self
+    }
+
+    /// PEB and PEB64 as the producer read them; checked against the TEBs.
+    pub fn declared_environment_blocks(mut self, peb32: Option<u64>, peb64: Option<u64>) -> Self {
+        self.declared_peb = (peb32, peb64);
+        self
+    }
+
+    /// The memory map.
+    pub fn regions(mut self, regions: Vec<SnapshotRegion>) -> Self {
+        self.regions = Some(regions);
+        self
+    }
+
+    /// The disk-image search every module uses.
+    pub fn files(mut self, options: DiskImageOptions) -> Self {
+        self.files = options;
+        self
+    }
+
+    /// What the producer found and refused on the way.
+    pub fn diagnostics(mut self, findings: Diagnostics) -> Self {
+        self.diagnostics = findings;
+        self
+    }
+}
+
+/// Why a snapshot's parts were refused as a whole. Every variant but
+/// `Pieces` is `PE0277`; `Pieces` carries the pieces' own code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SnapshotRefusal {
+    /// Two modules share an address.
+    ModulesOverlap {
+        /// The lower module's base.
+        first: u64,
+        /// The base of the module that starts inside it.
+        second: u64,
+    },
+    /// A module ends past the address width.
+    ModuleBeyondAddressWidth {
+        /// Its base.
+        base: u64,
+        /// One past its last byte.
+        end: u128,
+        /// The width.
+        width: AddressWidth,
+    },
+    /// A thread's stack ends past the address width, or is empty or inverted.
+    StackBeyondAddressWidth {
+        /// The thread.
+        thread: u32,
+        /// One past the stack's last byte.
+        end: u128,
+        /// The width.
+        width: AddressWidth,
+    },
+    /// Two threads have one id.
+    DuplicateThread {
+        /// The id.
+        id: u32,
+    },
+    /// More modules than [`MAX_SNAPSHOT_MODULES`].
+    TooManyModules {
+        /// How many were handed in.
+        count: usize,
+        /// The ceiling.
+        limit: usize,
+    },
+    /// More threads than [`MAX_SNAPSHOT_THREADS`].
+    TooManyThreads {
+        /// How many were handed in.
+        count: usize,
+        /// The ceiling.
+        limit: usize,
+    },
+    /// The pieces were refused.
+    Pieces(PieceRefusal),
+    /// The minidump's memory could not be had.
+    DumpMemory {
+        /// Why.
+        error: String,
+    },
+}
+
+impl SnapshotRefusal {
+    /// The diagnostics registry's code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SnapshotRefusal::Pieces(pieces) => pieces.code(),
+            _ => SNAPSHOT_REFUSED,
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = self.code();
+        match self {
+            SnapshotRefusal::ModulesOverlap { first, second } => write!(
+                f,
+                "{code}: the module at {second:#x} starts inside the module at {first:#x}"
+            ),
+            SnapshotRefusal::ModuleBeyondAddressWidth { base, end, width } => write!(
+                f,
+                "{code}: the module at {base:#x} ends at {end:#x}, past the {width:?} address width"
+            ),
+            SnapshotRefusal::StackBeyondAddressWidth { thread, end, width } => write!(
+                f,
+                "{code}: thread {thread}'s stack ends at {end:#x}, past the {width:?} address width, or is empty"
+            ),
+            SnapshotRefusal::DuplicateThread { id } => {
+                write!(f, "{code}: thread {id} is listed twice")
+            }
+            SnapshotRefusal::TooManyModules { count, limit } => write!(
+                f,
+                "{code}: {count} modules, above MAX_SNAPSHOT_MODULES ({limit})"
+            ),
+            SnapshotRefusal::TooManyThreads { count, limit } => write!(
+                f,
+                "{code}: {count} threads, above MAX_SNAPSHOT_THREADS ({limit})"
+            ),
+            SnapshotRefusal::Pieces(pieces) => write!(f, "{pieces}"),
+            SnapshotRefusal::DumpMemory { error } => {
+                write!(f, "{code}: the dump's memory could not be had: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotRefusal {}
+
+/// One module of a snapshot.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SnapshotModule {
+    /// Where the process mapped it.
+    pub base: u64,
+    /// The original `SizeOfImage` (before producer edits).
+    pub size: u64,
+    /// Its name.
+    pub name: String,
+    /// The path the process loaded it from.
+    pub recorded_path: Option<String>,
+    /// The ranges the producer wrote.
+    pub edits: Vec<ProducerEdit>,
+    /// `Some` when the producer gave its own pre-edit identity.
+    pub declared_identity: Option<DeclaredIdentity>,
+    /// The entry point the loader observed (`LDR_DATA_TABLE_ENTRY.EntryPoint`),
+    /// never the header's `AddressOfEntryPoint` (VectRE's amendment 1).
+    pub entry_point: Option<u64>,
+    /// What the search is held to; `None` when nothing gives an identity.
+    identity: Option<ModuleIdentity>,
+    appendix: Option<(u32, Arc<[u8]>)>,
+    file: OnceLock<ModuleFile>,
+}
+
+impl SnapshotModule {
+    /// What the module's disk-image search answered, without searching
+    /// (`NotSearchedYet` until something searched).
+    pub fn file_outcome_if_searched(&self) -> &DiskImageOutcome {
+        self.file
+            .get()
+            .map_or(&NOT_SEARCHED_YET, |file| &file.outcome)
+    }
+
+    /// The bytes the producer appended past the original `SizeOfImage`, and
+    /// the RVA they start at.
+    pub fn producer_appendix(&self) -> Option<(u32, &[u8])> {
+        self.appendix
+            .as_ref()
+            .map(|(rva, bytes)| (*rva, &bytes[..]))
+    }
+
+    /// Whether the layout check ran against captured headers, or identity
+    /// alone decided; `None` until searched, or when no file was found.
+    pub fn layout_checked(&self) -> Option<LayoutCheck> {
+        self.file.get().and_then(|file| file.layout)
+    }
+
+    fn end(&self) -> u64 {
+        self.base.saturating_add(self.size)
+    }
+}
+
+/// One thread of a snapshot.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SnapshotThread {
+    /// Its id.
+    pub id: u32,
+    /// Its TEB in the snapshot's world.
+    pub teb: Option<u64>,
+    /// The 64-bit TEB of a WoW64 thread of a 32-bit snapshot.
+    pub teb64: Option<u64>,
+    /// Its stack, `[low, high)`.
+    pub stack: Option<(u64, u64)>,
+    /// Its Win32 start address.
+    pub start_address: Option<u64>,
+    /// Its register context.
+    pub context: Option<ThreadContext>,
+}
+
+// ===========================================================================
+// The snapshot
+// ===========================================================================
+
+/// One process, as captured: see the module documentation. Owned and cheap
+/// to clone (one `Arc`); `Send + Sync + 'static`.
+#[derive(Clone)]
+pub struct ProcessSnapshot {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for ProcessSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessSnapshot")
+            .field("producer", &self.inner.producer)
+            .field("architecture", &self.inner.architecture)
+            .field("modules", &self.inner.modules.len())
+            .field("threads", &self.inner.threads.len())
+            .field("captured_ranges", &self.inner.captured.len())
+            .finish()
+    }
+}
+
+struct Inner {
+    producer: SnapshotProducer,
+    architecture: ProcessArchitecture,
+    width: AddressWidth,
+    /// The captured bytes.
+    captured_memory: VmMemory,
+    /// Captured ranges, sorted and merged.
+    captured: Vec<(u64, u64)>,
+    /// Sorted by base, one per base.
+    modules: Vec<SnapshotModule>,
+    threads: Vec<SnapshotThread>,
+    environment_blocks: ProcessEnvironmentBlocks,
+    /// Sorted by base.
+    regions: Option<Vec<SnapshotRegion>>,
+    diagnostics: Diagnostics,
+    plan: SearchPlan,
+}
+
+/// A module's file as the snapshot uses it, after identity and layout, and
+/// the origin table built from it.
+#[derive(Debug, Clone)]
+struct ModuleFile {
+    image: Option<Arc<PeImage>>,
+    outcome: DiskImageOutcome,
+    layout: Option<LayoutCheck>,
+    table: Arc<OriginTable>,
+    diagnostics: Diagnostics,
+}
+
+/// `ranges` sorted, with the overlapping and adjacent ones merged.
+fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|(start, end)| start < end);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// The file name of a recorded path.
+fn file_name_of(path: &str) -> String {
+    path.rsplit_once(['/', '\\'])
+        .map_or(path, |(_, name)| name)
+        .to_string()
+}
+
+impl ProcessSnapshot {
+    /// The minidump producer. The loader must own its mapping (or borrow one
+    /// that is `'static`), so the snapshot can outlive the borrow. `files` is
+    /// the disk-image search every module uses.
+    pub fn of_minidump(
+        loader: &MinidumpLoader<'static>,
+        files: &DiskImageOptions,
+    ) -> Result<ProcessSnapshot, SnapshotRefusal> {
+        let captured_memory =
+            ProcessTrait::create_memory(loader).map_err(|error| SnapshotRefusal::DumpMemory {
+                error: format!("{error:#}"),
+            })?;
+        let captured = merged(loader.captured_ranges());
+        let architecture = loader.architecture();
+        let width = match architecture {
+            ProcessArchitecture::X86 => AddressWidth::Bits32,
+            _ => AddressWidth::Bits64,
+        };
+        let mut diagnostics = Diagnostics::new();
+        if loader.get_modules().len() > MAX_SNAPSHOT_MODULES {
+            return Err(SnapshotRefusal::TooManyModules {
+                count: loader.get_modules().len(),
+                limit: MAX_SNAPSHOT_MODULES,
+            });
+        }
+        let environment_blocks = loader.process_environment_blocks();
+        let entry_points = loader_entry_points(
+            &*captured_memory,
+            &environment_blocks,
+            architecture,
+            &mut diagnostics,
+        );
+        let mut modules: Vec<SnapshotModule> = Vec::new();
+        for record in loader.get_modules() {
+            let identity = ModuleIdentity::of(record);
+            let base = record.base_address();
+            modules.push(SnapshotModule {
+                base,
+                size: record.size(),
+                name: identity.file_name.clone(),
+                recorded_path: Some(record.code_file().to_string()),
+                edits: Vec::new(),
+                declared_identity: None,
+                entry_point: entry_points
+                    .as_ref()
+                    .and_then(|points| points.iter().find(|p| p.0 == base).map(|p| p.1)),
+                identity: Some(identity),
+                appendix: None,
+                file: OnceLock::new(),
+            });
+        }
+        modules.sort_by_key(|module| module.base);
+        modules.dedup_by_key(|module| module.base);
+
+        let mut threads = Vec::new();
+        if let Ok(list) = loader.get_dump().get_stream::<MinidumpThreadList>() {
+            if list.threads.len() > MAX_SNAPSHOT_THREADS {
+                return Err(SnapshotRefusal::TooManyThreads {
+                    count: list.threads.len(),
+                    limit: MAX_SNAPSHOT_THREADS,
+                });
+            }
+            let infos = loader.thread_info();
+            for thread in &list.threads {
+                let id = thread.raw.thread_id;
+                let stack_start = thread.raw.stack.start_of_memory_range;
+                let stack_len = u64::from(thread.raw.stack.memory.data_size);
+                threads.push(SnapshotThread {
+                    id,
+                    teb: (thread.raw.teb != 0).then_some(thread.raw.teb),
+                    teb64: None,
+                    stack: (stack_len != 0)
+                        .then(|| (stack_start, stack_start.saturating_add(stack_len))),
+                    start_address: infos
+                        .iter()
+                        .find(|info| info.thread_id == id)
+                        .map(|info| info.start_address),
+                    context: loader.get_thread_context(id).ok(),
+                });
+            }
+        }
+        let regions = memory_map_of(loader, &mut diagnostics);
+        Ok(ProcessSnapshot {
+            inner: Arc::new(Inner {
+                producer: SnapshotProducer::Minidump,
+                architecture,
+                width,
+                captured_memory,
+                captured,
+                modules,
+                threads,
+                environment_blocks,
+                regions,
+                diagnostics,
+                plan: SearchPlan::of(files),
+            }),
+        })
+    }
+
+    /// Any other producer: pieces now, the dumper folder in task 2a2.
+    /// Validates the parts as a whole: the counts against their ceilings,
+    /// modules not overlapping each other and inside the address width,
+    /// threads unique by id with their stacks inside the width.
+    pub fn from_parts(parts: SnapshotParts) -> Result<ProcessSnapshot, SnapshotRefusal> {
+        let SnapshotParts {
+            architecture,
+            width,
+            memory,
+            mut modules,
+            threads,
+            declared_peb,
+            regions,
+            files,
+            mut diagnostics,
+            producer,
+        } = parts;
+        if modules.len() > MAX_SNAPSHOT_MODULES {
+            return Err(SnapshotRefusal::TooManyModules {
+                count: modules.len(),
+                limit: MAX_SNAPSHOT_MODULES,
+            });
+        }
+        if threads.len() > MAX_SNAPSHOT_THREADS {
+            return Err(SnapshotRefusal::TooManyThreads {
+                count: threads.len(),
+                limit: MAX_SNAPSHOT_THREADS,
+            });
+        }
+        for module in &modules {
+            let end = u128::from(module.base) + u128::from(module.size);
+            if end > width.limit() || module.size == 0 {
+                return Err(SnapshotRefusal::ModuleBeyondAddressWidth {
+                    base: module.base,
+                    end,
+                    width,
+                });
+            }
+        }
+        modules.sort_by_key(|module| module.base);
+        for pair in modules.windows(2) {
+            if pair[1].base < pair[0].base + pair[0].size {
+                return Err(SnapshotRefusal::ModulesOverlap {
+                    first: pair[0].base,
+                    second: pair[1].base,
+                });
+            }
+        }
+        let mut ids: Vec<u32> = threads.iter().map(|t| t.id).collect();
+        ids.sort_unstable();
+        if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(SnapshotRefusal::DuplicateThread { id: pair[0] });
+        }
+        for thread in &threads {
+            if let Some((low, high)) = thread.stack
+                && (low >= high || u128::from(high) > width.limit())
+            {
+                return Err(SnapshotRefusal::StackBeyondAddressWidth {
+                    thread: thread.id,
+                    end: u128::from(high),
+                    width,
+                });
+            }
+        }
+        let memory = match memory {
+            Some(memory) => memory,
+            None => PieceMemory::map(Vec::new(), width).map_err(SnapshotRefusal::Pieces)?,
+        };
+        let captured = merged(
+            memory
+                .pieces()
+                .iter()
+                .map(|p| (p.base, p.base + p.len))
+                .collect(),
+        );
+        let captured_memory: VmMemory = Arc::new(memory);
+
+        let listed: Vec<(u32, u64)> = threads
+            .iter()
+            .filter_map(|thread| Some((thread.id, thread.teb?)))
+            .collect();
+        let environment_blocks = environment_blocks_of(
+            &*captured_memory,
+            architecture,
+            &listed,
+            declared_peb,
+            &mut diagnostics,
+        );
+
+        let mut snapshot_modules = Vec::new();
+        for module in modules {
+            let identity = identity_of_part(&module, &*captured_memory, &mut diagnostics);
+            snapshot_modules.push(SnapshotModule {
+                base: module.base,
+                size: module.size,
+                name: module.name,
+                recorded_path: module.recorded_path,
+                edits: module.edits,
+                declared_identity: module.identity,
+                entry_point: module.entry_point,
+                identity,
+                appendix: module
+                    .appendix
+                    .map(|(rva, piece)| (rva, Arc::clone(&piece.bytes))),
+                file: OnceLock::new(),
+            });
+        }
+        let threads = threads
+            .into_iter()
+            .map(|thread| SnapshotThread {
+                id: thread.id,
+                teb: thread.teb,
+                teb64: thread.teb64,
+                stack: thread.stack,
+                start_address: thread.start_address,
+                context: thread.context,
+            })
+            .collect();
+        let regions = regions.map(|mut rows| {
+            rows.retain(|row| row.size != 0);
+            rows.sort_by_key(|row| row.base);
+            rows
+        });
+        Ok(ProcessSnapshot {
+            inner: Arc::new(Inner {
+                producer,
+                architecture,
+                width,
+                captured_memory,
+                captured,
+                modules: snapshot_modules,
+                threads,
+                environment_blocks,
+                regions,
+                diagnostics,
+                plan: SearchPlan::of(&files),
+            }),
+        })
+    }
+
+    /// Which producer made it.
+    pub fn producer(&self) -> SnapshotProducer {
+        self.inner.producer
+    }
+
+    /// The process's architecture.
+    pub fn architecture(&self) -> ProcessArchitecture {
+        self.inner.architecture
+    }
+
+    /// The address width the snapshot's addresses are held to.
+    pub fn address_width(&self) -> AddressWidth {
+        self.inner.width
+    }
+
+    /// Memory that answers a byte only when its origin is in `accept`,
+    /// refuses every other byte as unmapped, and says the same through
+    /// `stretch_at` without reading.
+    pub fn memory(&self, accept: OriginSet) -> SnapshotMemory {
+        SnapshotMemory {
+            snapshot: self.clone(),
+            accept,
+        }
+    }
+
+    /// [`memory`](Self::memory) as the executor's [`VmMemory`].
+    pub fn vm_memory(&self, accept: OriginSet) -> VmMemory {
+        Arc::new(self.memory(accept))
+    }
+
+    /// What lies at `addr` and how far it runs, by range tables alone,
+    /// **reading no byte of the snapshot's memory**. It may make the
+    /// module's one disk-image search, as the first read inside that module
+    /// would.
+    pub fn origin_at(&self, addr: u64) -> OriginSpan {
+        self.resolve(addr, Search::Yes).span
+    }
+
+    /// [`origin_at`](Self::origin_at) without searching: for an uncaptured
+    /// byte inside a module whose search has not run yet,
+    /// `Origin::FileNotSearchedYet`.
+    pub fn origin_at_if_searched(&self, addr: u64) -> OriginSpan {
+        self.resolve(addr, Search::No).span
+    }
+
+    /// Make every module's disk-image search now, under a cancel probe.
+    pub fn resolve_files(&self, options: &ReadOptions) -> Result<(), Cancelled> {
+        let checkpoint = options.checkpoint();
+        for index in 0..self.inner.modules.len() {
+            self.file_of(index, &checkpoint)?;
+        }
+        Ok(())
+    }
+
+    /// Modules as the producer listed them, sorted by base, one per base.
+    pub fn modules(&self) -> &[SnapshotModule] {
+        &self.inner.modules
+    }
+
+    /// The module whose base is `base`.
+    pub fn module_at(&self, base: u64) -> Option<&SnapshotModule> {
+        let index = self
+            .inner
+            .modules
+            .binary_search_by_key(&base, |module| module.base)
+            .ok()?;
+        Some(&self.inner.modules[index])
+    }
+
+    /// The module's file as the view uses it, after identity and layout,
+    /// searching if needed; `Ok(None)` with the reason in
+    /// [`SnapshotModule::file_outcome_if_searched`].
+    pub fn module_file(
+        &self,
+        base: u64,
+        options: &ReadOptions,
+    ) -> Result<Option<&PeImage>, Cancelled> {
+        let Ok(index) = self
+            .inner
+            .modules
+            .binary_search_by_key(&base, |module| module.base)
+        else {
+            return Ok(None);
+        };
+        let file = self.file_of(index, &options.checkpoint())?;
+        Ok(file.image.as_deref())
+    }
+
+    /// The snapshot's threads.
+    pub fn threads(&self) -> &[SnapshotThread] {
+        &self.inner.threads
+    }
+
+    /// The PEB of each world, proven by a captured TEB's self-pointer; a
+    /// producer's declaration stands only where no captured TEB proves either
+    /// way ([`TebProof::DeclaredByProducer`]).
+    pub fn environment_blocks(&self) -> &ProcessEnvironmentBlocks {
+        &self.inner.environment_blocks
+    }
+
+    /// The memory map, when the producer has one.
+    pub fn regions(&self) -> Option<&[SnapshotRegion]> {
+        self.inner.regions.as_deref()
+    }
+
+    /// The captured ranges, sorted and merged: `(start, end)`.
+    pub fn captured_ranges(&self) -> &[(u64, u64)] {
+        &self.inner.captured
+    }
+
+    /// What the producer found and refused on the way, by code. A module's
+    /// own findings (its search, its layout) are in
+    /// [`module_diagnostics`](Self::module_diagnostics).
+    pub fn diagnostics(&self) -> &Diagnostics {
+        &self.inner.diagnostics
+    }
+
+    /// The findings of the module at `base`'s search and layout check, once
+    /// searched.
+    pub fn module_diagnostics(&self, base: u64) -> Option<&Diagnostics> {
+        self.module_at(base)?
+            .file
+            .get()
+            .map(|file| &file.diagnostics)
+    }
+}
+
+impl MinidumpLoader<'static> {
+    /// [`ProcessSnapshot::of_minidump`] of this loader.
+    pub fn snapshot(&self, files: &DiskImageOptions) -> Result<ProcessSnapshot, SnapshotRefusal> {
+        ProcessSnapshot::of_minidump(self, files)
+    }
+}
+
+// ===========================================================================
+// Producer helpers
+// ===========================================================================
+
+/// The loader-observed entry point of every module the captured PEB's
+/// `InLoadOrder` list holds, `(DllBase, EntryPoint)`; `None` with a
+/// `PE0278` when the list is not captured.
+fn loader_entry_points(
+    memory: &dyn MemoryTrait,
+    blocks: &ProcessEnvironmentBlocks,
+    architecture: ProcessArchitecture,
+    diagnostics: &mut Diagnostics,
+) -> Option<Vec<(u64, u64)>> {
+    let (peb, entry_offset, wide) = match architecture {
+        ProcessArchitecture::X86 => (blocks.peb32(), 0x1C, false),
+        ProcessArchitecture::X64 => (blocks.peb64(), 0x38, true),
+        _ => (None, 0, true),
+    };
+    let unsettled = |why: String| {
+        Refusal::note(
+            "loader entry points",
+            format!(
+                "the loader's entry point of each module (LDR_DATA_TABLE_ENTRY.EntryPoint) is not known: {why}; SnapshotModule::entry_point is None, never the header's AddressOfEntryPoint"
+            ),
+            SNAPSHOT_FACT_UNSETTLED,
+        )
+    };
+    let Some(peb) = peb else {
+        diagnostics.push(unsettled("no captured TEB proves the PEB".into()));
+        return None;
+    };
+    let ldr = match crate::peb::ldr_pointer(memory, peb, architecture) {
+        Ok(ldr) => ldr,
+        Err(error) => {
+            diagnostics.push(unsettled(format!("{error:#}")));
+            return None;
+        }
+    };
+    let entries = match crate::peb::walk_ldr_list(
+        memory,
+        ldr,
+        architecture,
+        crate::peb::LdrList::InLoadOrder,
+    ) {
+        Ok(entries) => entries,
+        Err(error) => {
+            diagnostics.push(unsettled(format!("{error:#}")));
+            return None;
+        }
+    };
+    let mut points = Vec::new();
+    for entry in entries {
+        let at = entry.entry.saturating_add(entry_offset);
+        let point = if wide {
+            memory.read_u64(at).ok()
+        } else {
+            memory.read_u32(at).ok().map(u64::from)
+        };
+        if let Some(point) = point {
+            points.push((entry.base, point));
+        }
+    }
+    Some(points)
+}
+
+/// The memory map of a dump, when it carries one.
+fn memory_map_of(
+    loader: &MinidumpLoader<'_>,
+    diagnostics: &mut Diagnostics,
+) -> Option<Vec<SnapshotRegion>> {
+    let list = loader
+        .get_dump()
+        .get_stream::<MinidumpMemoryInfoList>()
+        .ok()?;
+    let mut rows = Vec::new();
+    for info in list.iter() {
+        if rows.len() == MAX_MEMORY_INFO_ROWS {
+            diagnostics.push(Refusal::degraded(
+                "memory map",
+                format!(
+                    "the dump's memory-info list has more than MAX_MEMORY_INFO_ROWS ({MAX_MEMORY_INFO_ROWS}) rows; the rest are left out, and their addresses read as Unknown"
+                ),
+                SNAPSHOT_FACT_UNSETTLED,
+            ));
+            break;
+        }
+        let raw = &info.raw;
+        let state = match raw.state {
+            0x1000 => RegionState::Committed,
+            0x2000 => RegionState::Reserved,
+            0x1_0000 => RegionState::Free,
+            _ => continue,
+        };
+        let kind = match raw._type {
+            0x100_0000 => Some(RegionKind::Image),
+            0x4_0000 => Some(RegionKind::Mapped),
+            0x2_0000 => Some(RegionKind::Private),
+            _ => None,
+        };
+        let mut row = SnapshotRegion::new(raw.base_address, raw.region_size, state);
+        row.kind = kind;
+        if state != RegionState::Free {
+            row.protect = Some(raw.protection);
+            row.allocation_base = Some(raw.allocation_base);
+        }
+        if row.size != 0 {
+            rows.push(row);
+        }
+    }
+    rows.sort_by_key(|row| row.base);
+    Some(rows)
+}
+
+/// The environment blocks of a pieces snapshot: proven by the listed TEBs
+/// over the captured bytes; a declaration stands only where nothing proves.
+fn environment_blocks_of(
+    memory: &dyn MemoryTrait,
+    architecture: ProcessArchitecture,
+    listed: &[(u32, u64)],
+    declared: (Option<u64>, Option<u64>),
+    diagnostics: &mut Diagnostics,
+) -> ProcessEnvironmentBlocks {
+    let mut blocks = if TebWidth::of(architecture).is_none() {
+        ProcessEnvironmentBlocks {
+            bits32: Err(TebRefusal::UnsupportedArchitecture),
+            bits64: Err(TebRefusal::UnsupportedArchitecture),
+        }
+    } else if listed.is_empty() {
+        ProcessEnvironmentBlocks {
+            bits32: Err(TebRefusal::NoThreads),
+            bits64: Err(TebRefusal::NoThreads),
+        }
+    } else {
+        teb_worlds::environment_blocks(&MemoryWords(memory), listed)
+    };
+    for (width, declared) in [
+        (TebWidth::Bits32, declared.0),
+        (TebWidth::Bits64, declared.1),
+    ] {
+        let Some(declared) = declared else {
+            continue;
+        };
+        let world = match width {
+            TebWidth::Bits32 => &mut blocks.bits32,
+            TebWidth::Bits64 => &mut blocks.bits64,
+        };
+        match world {
+            Ok(proven) if proven.address != declared => diagnostics.push(Refusal::degraded(
+                "environment blocks",
+                format!(
+                    "the producer declares the {}-bit PEB at {declared:#x}, and the captured TEB of thread {} proves it at {:#x}: the proof wins",
+                    width.bits(),
+                    proven.teb.thread_id,
+                    proven.address
+                ),
+                SNAPSHOT_FACT_UNSETTLED,
+            )),
+            Ok(_) => {}
+            Err(_) => {
+                *world = Ok(ProvenPeb {
+                    address: declared,
+                    teb: ProvenTeb {
+                        thread_id: listed.first().map_or(0, |t| t.0),
+                        width,
+                        address: listed.first().map_or(0, |t| t.1),
+                        proof: TebProof::DeclaredByProducer,
+                    },
+                });
+            }
+        }
+    }
+    blocks
+}
+
+/// What a pieces module's file search is held to: the producer's declared
+/// identity, or the captured header's, minus the producer's edits.
+fn identity_of_part(
+    module: &ModulePart,
+    captured: &dyn MemoryTrait,
+    diagnostics: &mut Diagnostics,
+) -> Option<ModuleIdentity> {
+    let path = module
+        .recorded_path
+        .clone()
+        .unwrap_or_else(|| module.name.clone());
+    let file_name = file_name_of(&path);
+    let size_edit = module
+        .edits
+        .iter()
+        .any(|edit| edit.kind == ProducerEditKind::SizeOfImage);
+    let size = u32::try_from(module.size).unwrap_or(u32::MAX);
+    if let Some(declared) = &module.identity {
+        return Some(ModuleIdentity {
+            path,
+            file_name,
+            base: module.base,
+            size_of_image: declared.size_of_image.unwrap_or(size),
+            time_date_stamp: declared.time_date_stamp,
+            pdb: declared.rsds,
+            size_edited: (size_edit && declared.size_of_image.is_none())
+                .then_some(ProducerEditKind::SizeOfImage),
+        });
+    }
+    // The captured header's identity.
+    let headers = match MappedModule::new(captured, module.base) {
+        Ok(headers) => headers,
+        Err(error) => {
+            diagnostics.push(Refusal::note(
+                module.name.clone(),
+                format!(
+                    "the module at {:#x} has no identity to check a file against: the producer declared none and its headers are not captured ({error:#}); no file stands in for it",
+                    module.base
+                ),
+                SNAPSHOT_FACT_UNSETTLED,
+            ));
+            return None;
+        }
+    };
+    let time_date_stamp = header_time_date_stamp(captured, module.base)?;
+    let pdb = read_pe_debug_directory_from_memory(captured, module.base)
+        .ok()
+        .and_then(|entries| {
+            entries.into_iter().find_map(|entry| match entry.payload {
+                DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                _ => None,
+            })
+        });
+    Some(ModuleIdentity {
+        path,
+        file_name,
+        base: module.base,
+        size_of_image: if size_edit {
+            size
+        } else {
+            ModuleSource::size_of_image(&headers)
+        },
+        time_date_stamp,
+        pdb,
+        size_edited: size_edit.then_some(ProducerEditKind::SizeOfImage),
+    })
+}
+
+/// `IMAGE_FILE_HEADER.TimeDateStamp` of the module whose headers are at
+/// `base` in `memory`.
+fn header_time_date_stamp(memory: &dyn MemoryTrait, base: u64) -> Option<u32> {
+    let e_lfanew = memory.read_u32(base.checked_add(0x3c)?).ok()?;
+    memory
+        .read_u32(base.checked_add(u64::from(e_lfanew))?.checked_add(8)?)
+        .ok()
+}
+
+// ===========================================================================
+// The module's file: search, layout, table
+// ===========================================================================
+
+/// Whether a resolution may make a module's search.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Search {
+    Yes,
+    No,
+}
+
+impl ProcessSnapshot {
+    /// The file of module `index`, searched and checked on first need.
+    fn file_of(&self, index: usize, checkpoint: &Checkpoint<'_>) -> Result<&ModuleFile, Cancelled> {
+        let module = &self.inner.modules[index];
+        if let Some(file) = module.file.get() {
+            return Ok(file);
+        }
+        let file = self.build_file(module, checkpoint)?;
+        // Another thread may have answered first: its answer is kept.
+        let _ = module.file.set(file);
+        Ok(module.file.get().expect("set above or by another thread"))
+    }
+
+    fn build_file(
+        &self,
+        module: &SnapshotModule,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Result<ModuleFile, Cancelled> {
+        let size = u32::try_from(module.size).unwrap_or(u32::MAX);
+        let mut diagnostics = Diagnostics::new();
+        let no_file = |outcome: DiskImageOutcome,
+                       layout: Option<LayoutCheck>,
+                       diagnostics: Diagnostics| ModuleFile {
+            image: None,
+            outcome,
+            layout,
+            table: Arc::new(OriginTable::without_file(
+                size,
+                Origin::NoFile,
+                &module.edits,
+            )),
+            diagnostics,
+        };
+        let Some(identity) = &module.identity else {
+            return Ok(no_file(
+                DiskImageOutcome::NoFileMatches {
+                    searched: Vec::new(),
+                    stores_not_searched: 0,
+                },
+                None,
+                diagnostics,
+            ));
+        };
+        let search = search_for_identity(identity, &self.inner.plan, checkpoint)?;
+        diagnostics = search.diagnostics;
+        let image = match search.image {
+            Ok(Some(image)) => image,
+            _ => return Ok(no_file(search.outcome, None, diagnostics)),
+        };
+        let (path, identity_checked) = match &search.outcome {
+            DiskImageOutcome::Found {
+                path,
+                identity_checked,
+            } => (path.clone(), *identity_checked),
+            other => return Ok(no_file(other.clone(), None, diagnostics)),
+        };
+        let layout = match self.layout_difference(module, &image) {
+            Ok(None) => LayoutCheck::AgainstCapturedHeaders,
+            Err(()) => LayoutCheck::NoCapturedHeaders,
+            Ok(Some(difference)) => {
+                diagnostics.push(Refusal::degraded(
+                    module.name.clone(),
+                    format!(
+                        "the section table the producer captured for the module at {:#x} differs from its file {} ({difference}): the file is not the image the process had, so it is set aside and stands in for nothing",
+                        module.base,
+                        path.display()
+                    ),
+                    DUMP_IMAGE_DIFFERS_FROM_FILE,
+                ));
+                checkpoint.release(image);
+                return Ok(no_file(
+                    DiskImageOutcome::SetAsideByLayout {
+                        path,
+                        identity_checked,
+                        difference,
+                    },
+                    None,
+                    diagnostics,
+                ));
+            }
+        };
+        let table = match OriginTable::with_file(&image, size, &module.edits) {
+            Ok(table) => table,
+            Err(error) => {
+                diagnostics.push(Refusal::degraded(
+                    module.name.clone(),
+                    format!(
+                        "the ranges the loader writes in {} cannot be derived from it ({error:#}): no byte of it can be told inferred from initial, so it stands in for nothing",
+                        path.display()
+                    ),
+                    SNAPSHOT_FACT_UNSETTLED,
+                ));
+                OriginTable::without_file(size, Origin::NoFile, &module.edits)
+            }
+        };
+        Ok(ModuleFile {
+            image: Some(Arc::new(image)),
+            outcome: search.outcome,
+            layout: Some(layout),
+            table: Arc::new(table),
+            diagnostics,
+        })
+    }
+
+    /// The first difference between the section table the producer captured
+    /// for `module` and `file`'s, by count, then per section by name, RVA,
+    /// virtual size and characteristics (the data map's `PE0262` rule); the
+    /// sections the producer declares it appended past the original
+    /// `SizeOfImage` are left out. `Err(())` when the headers are not
+    /// captured.
+    fn layout_difference(
+        &self,
+        module: &SnapshotModule,
+        file: &PeImage,
+    ) -> Result<Option<String>, ()> {
+        let captured =
+            MappedModule::new(&*self.inner.captured_memory, module.base).map_err(|_| ())?;
+        let mut ours: Vec<_> = captured.sections().map_err(|_| ())?.into_owned();
+        let appended = module
+            .edits
+            .iter()
+            .any(|edit| edit.kind == ProducerEditKind::AppendedSectionHeader);
+        if appended {
+            ours.retain(|section| u64::from(section.rva) < module.size);
+        }
+        let theirs = file.sections();
+        if ours.len() != theirs.len() {
+            return Ok(Some(format!(
+                "{} sections captured, {} in the file",
+                ours.len(),
+                theirs.len()
+            )));
+        }
+        Ok(ours.iter().zip(theirs).enumerate().find_map(|(index, (a, b))| {
+            let (what, captured, file) = if a.name != b.name {
+                ("name", format!("{:?}", a.name), format!("{:?}", b.name))
+            } else if a.rva != b.rva {
+                ("RVA", format!("{:#x}", a.rva), format!("{:#x}", b.rva))
+            } else if a.virtual_size != b.virtual_size {
+                (
+                    "virtual size",
+                    format!("{:#x}", a.virtual_size),
+                    format!("{:#x}", b.virtual_size),
+                )
+            } else if a.characteristics != b.characteristics {
+                (
+                    "characteristics",
+                    format!("{:#x}", a.characteristics),
+                    format!("{:#x}", b.characteristics),
+                )
+            } else {
+                return None;
+            };
+            Some(format!(
+                "section {index}, at RVA {:#x}: its {what} is {captured} captured and {file} in the file",
+                a.rva
+            ))
+        }))
+    }
+}
+
+// ===========================================================================
+// Differences: captured bytes against the module's file
+// ===========================================================================
+
+/// What a run of captured bytes that differs from the module's relocated
+/// file is (door-shape §3.6; crate-private in task 2a1, public in FACADE4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Inside a range the loader writes.
+    LoaderWritten(crate::origin::LoaderWrittenKind),
+    /// Inside a range the producer declares it wrote.
+    ProducerEdit(ProducerEditKind),
+    /// In a writable section that is not executable: data the process
+    /// changed.
+    Data,
+    /// Anywhere else — read-only bytes, the headers, or a section both
+    /// writable and executable (fix round 1 of task 2a0): a patch, a hook,
+    /// or a write no table of the image accounts for.
+    Modified,
+}
+
+/// One run of differing captured bytes, `[rva, rva + len)` of the module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Difference {
+    pub rva: u32,
+    pub len: u32,
+    pub verdict: Verdict,
+}
+
+/// `IMAGE_SCN_MEM_EXECUTE`.
+const SECTION_EXECUTE: u32 = 0x2000_0000;
+
+impl ProcessSnapshot {
+    /// Every run of captured bytes of the module at `base` that differs from
+    /// its file, with a verdict read off the module's origin table. Empty
+    /// when the module has no file. Reads, so takes a cancel probe.
+    pub(crate) fn differences(
+        &self,
+        base: u64,
+        options: &ReadOptions,
+    ) -> Result<Vec<Difference>, Cancelled> {
+        let Ok(index) = self
+            .inner
+            .modules
+            .binary_search_by_key(&base, |module| module.base)
+        else {
+            return Ok(Vec::new());
+        };
+        let checkpoint = options.checkpoint();
+        let file = self.file_of(index, &checkpoint)?;
+        let module = &self.inner.modules[index];
+        let Some(image) = file.image.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let mut out: Vec<Difference> = Vec::new();
+        let end = module.end();
+        for &(start, stop) in &self.inner.captured {
+            let (from, to) = (start.max(base), stop.min(end));
+            if from >= to {
+                continue;
+            }
+            let mut at = from;
+            while at < to {
+                checkpoint.check()?;
+                let len = (to - at).min(0x1_0000) as usize;
+                let mut live = vec![0u8; len];
+                if self.inner.captured_memory.read(at, &mut live).is_err() {
+                    at += len as u64;
+                    continue;
+                }
+                let rva = (at - base) as usize;
+                let Some(stored) = image.image().get(rva..rva + len) else {
+                    break;
+                };
+                for (offset, (&a, &b)) in live.iter().zip(stored.iter()).enumerate() {
+                    if a == b {
+                        continue;
+                    }
+                    let byte_rva = (rva + offset) as u32;
+                    let verdict = match file.table.span_at(byte_rva).map(|span| span.2) {
+                        Some(Origin::FileInitial(crate::origin::InitialKind::LoaderWritten(
+                            kind,
+                        ))) => Verdict::LoaderWritten(kind),
+                        Some(Origin::ProducerEdit(kind)) => Verdict::ProducerEdit(kind),
+                        Some(Origin::FileInitial(crate::origin::InitialKind::Writable)) => {
+                            let executable = image.sections().iter().any(|section| {
+                                section.rva <= byte_rva
+                                    && byte_rva < section.rva.saturating_add(section.mapped_size)
+                                    && section.characteristics & SECTION_EXECUTE != 0
+                            });
+                            if executable {
+                                Verdict::Modified
+                            } else {
+                                Verdict::Data
+                            }
+                        }
+                        _ => Verdict::Modified,
+                    };
+                    match out.last_mut() {
+                        Some(run) if run.verdict == verdict && run.rva + run.len == byte_rva => {
+                            run.len += 1
+                        }
+                        _ => out.push(Difference {
+                            rva: byte_rva,
+                            len: 1,
+                            verdict,
+                        }),
+                    }
+                }
+                at += len as u64;
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`differences`](Self::differences) as `(rva, len, verdict)`, the
+    /// verdict spelled `explained: <kind>`, `explained: producer edit
+    /// <kind>`, `data` or `modified`: **a test hook** for the parity and
+    /// cross-capture oracles, `#[doc(hidden)]`, not in `rdex::facts` and not
+    /// a supported item (the public shape is task FACADE4's).
+    #[doc(hidden)]
+    pub fn differences_for_oracle(&self, base: u64) -> Vec<(u32, u32, String)> {
+        crate::cancel::uncancelled(self.differences(base, &ReadOptions::new()))
+            .into_iter()
+            .map(|difference| {
+                let verdict = match difference.verdict {
+                    Verdict::LoaderWritten(kind) => format!("explained: {}", kind.name()),
+                    Verdict::ProducerEdit(kind) => format!("explained: producer edit {kind:?}"),
+                    Verdict::Data => "data".to_string(),
+                    Verdict::Modified => "modified".to_string(),
+                };
+                (difference.rva, difference.len, verdict)
+            })
+            .collect()
+    }
+}
+
+// ===========================================================================
+// The one resolution
+// ===========================================================================
+
+/// What [`ProcessSnapshot::resolve`] answers: the span, and the module the
+/// bytes come from when they are the file's.
+struct Resolved {
+    span: OriginSpan,
+    /// The module index, for a file origin.
+    file_module: Option<usize>,
+}
+
+impl ProcessSnapshot {
+    /// The module index holding `addr`: the one whose base is the highest at
+    /// or below it, when `addr` is below its end.
+    fn module_index(&self, addr: u64) -> Option<usize> {
+        let modules = &self.inner.modules;
+        let index = modules
+            .partition_point(|module| module.base <= addr)
+            .checked_sub(1)?;
+        (addr < modules[index].end()).then_some(index)
+    }
+
+    /// The memory-map row holding `addr`, and the bounds the map puts on a
+    /// span there: `(row, start, end)`.
+    fn row_at(&self, addr: u64) -> (Option<&SnapshotRegion>, u64, u64) {
+        let Some(rows) = &self.inner.regions else {
+            return (None, 0, u64::MAX);
+        };
+        let index = rows.partition_point(|row| row.base <= addr);
+        let next = rows.get(index).map_or(u64::MAX, |row| row.base);
+        match index.checked_sub(1).map(|i| &rows[i]) {
+            Some(row) if addr < row.end() => (Some(row), row.base, row.end().min(next)),
+            Some(row) => (None, row.end(), next),
+            None => (None, 0, next),
+        }
+    }
+
+    fn resolve(&self, addr: u64, search: Search) -> Resolved {
+        let inner = &*self.inner;
+        // The captured range at or after `addr`.
+        let at = inner.captured.partition_point(|&(start, _)| start <= addr);
+        let captured = at
+            .checked_sub(1)
+            .map(|i| inner.captured[i])
+            .filter(|&(_, end)| addr < end);
+        let prev_captured_end = at
+            .checked_sub(1)
+            .map_or(0, |i| inner.captured[i].1.min(addr));
+        let next_captured = inner.captured.get(at).map_or(u64::MAX, |&(start, _)| start);
+        let module = self.module_index(addr);
+        let next_module = {
+            let i = inner.modules.partition_point(|m| m.base <= addr);
+            inner.modules.get(i).map_or(u64::MAX, |m| m.base)
+        };
+        let span = |start: u64, end: u64, origin: Origin, module: Option<u64>| OriginSpan {
+            start,
+            end,
+            origin,
+            module,
+        };
+
+        let Some(index) = module else {
+            // Outside every module.
+            let prev_module_end = {
+                let i = inner.modules.partition_point(|m| m.base <= addr);
+                i.checked_sub(1)
+                    .map_or(0, |i| inner.modules[i].end().min(addr))
+            };
+            if let Some((start, end)) = captured {
+                return Resolved {
+                    span: span(
+                        start.max(prev_module_end),
+                        end.min(next_module),
+                        Origin::Captured,
+                        None,
+                    ),
+                    file_module: None,
+                };
+            }
+            let (row, row_start, row_end) = self.row_at(addr);
+            let origin = match row.map(|row| row.state) {
+                Some(RegionState::Committed) => Origin::NotCaptured,
+                Some(RegionState::Reserved) => Origin::Reserved,
+                Some(RegionState::Free) => Origin::Free,
+                None => Origin::Unknown,
+            };
+            let start = prev_captured_end.max(prev_module_end).max(row_start);
+            let end = next_captured.min(next_module).min(row_end);
+            return Resolved {
+                span: span(start, end, origin, None),
+                file_module: None,
+            };
+        };
+
+        let module = &inner.modules[index];
+        let (base, end) = (module.base, module.end());
+        let rva = addr - base;
+        // Producer edits over captured bytes.
+        let edit_at = module.edits.iter().find(|edit| {
+            u64::from(edit.rva) <= rva && rva < u64::from(edit.rva) + u64::from(edit.len)
+        });
+        if let (Some(edit), Some((cap_start, cap_end))) = (edit_at, captured) {
+            let edit_start = base + u64::from(edit.rva);
+            let edit_end = (edit_start + u64::from(edit.len)).min(end);
+            return Resolved {
+                span: span(
+                    edit_start.max(cap_start),
+                    edit_end.min(cap_end),
+                    Origin::ProducerEdit(edit.kind),
+                    Some(base),
+                ),
+                file_module: None,
+            };
+        }
+        // The edits' bounds around `addr`, for the spans that are not edits.
+        let mut left = base;
+        let mut right = end;
+        for edit in &module.edits {
+            let edit_start = base + u64::from(edit.rva);
+            let edit_end = edit_start.saturating_add(u64::from(edit.len)).min(end);
+            if edit_end <= addr {
+                left = left.max(edit_end);
+            } else if addr < edit_start {
+                right = right.min(edit_start);
+            }
+        }
+        if let Some((cap_start, cap_end)) = captured {
+            return Resolved {
+                span: span(
+                    cap_start.max(left),
+                    cap_end.min(right),
+                    Origin::Captured,
+                    Some(base),
+                ),
+                file_module: None,
+            };
+        }
+        let left = left.max(prev_captured_end);
+        let right = right.min(next_captured);
+        let (row, row_start, row_end) = self.row_at(addr);
+        match row.map(|row| row.state) {
+            Some(RegionState::Reserved) => {
+                return Resolved {
+                    span: span(
+                        left.max(row_start),
+                        right.min(row_end),
+                        Origin::Reserved,
+                        Some(base),
+                    ),
+                    file_module: None,
+                };
+            }
+            Some(RegionState::Free) => {
+                return Resolved {
+                    span: span(
+                        left.max(row_start),
+                        right.min(row_end),
+                        Origin::Free,
+                        Some(base),
+                    ),
+                    file_module: None,
+                };
+            }
+            _ => {}
+        }
+        let (left, right) = if row.is_some() {
+            (left.max(row_start), right.min(row_end))
+        } else {
+            (left, right)
+        };
+        let file = match search {
+            Search::Yes => self.file_of(index, &Checkpoint::never()).ok(),
+            Search::No => module.file.get(),
+        };
+        let Some(file) = file else {
+            return Resolved {
+                span: span(left, right, Origin::FileNotSearchedYet, Some(base)),
+                file_module: None,
+            };
+        };
+        let (table_start, table_end, origin) = file.table.span_at(rva as u32).unwrap_or((
+            rva as u32,
+            (end - base) as u32,
+            Origin::NoFile,
+        ));
+        let start = left.max(base + u64::from(table_start));
+        let stop = right.min(base + u64::from(table_end));
+        Resolved {
+            span: span(start, stop, origin, Some(base)),
+            file_module: (file.image.is_some() && origin.has_bytes()).then_some(index),
+        }
+    }
+}
+
+// ===========================================================================
+// The memory
+// ===========================================================================
+
+/// [`ProcessSnapshot::memory`]: the snapshot's bytes whose origin is in the
+/// set, read-only. A read is answered per chunk, by the snapshot's one
+/// resolution: the captured ranges, then the module's origin table, then the
+/// file or the zero fill when the origin is accepted. There is no work per
+/// byte.
+///
+/// * `read` of a byte whose origin is not accepted fails as unmapped, the
+///   way the engine faults; `origin_at` says why.
+/// * `stretch_at`: `Held` over accepted captured or file bytes, `Zero` over
+///   accepted `ZeroFill`, and `Absent` over the rest of the span. A walk
+///   steps over holes without reading.
+/// * `permissions`: a captured range's own; the section's for a file byte.
+/// * `map`, `unmap`, `protect`, `write` refused; `find_region_mut` is `None`.
+#[derive(Clone)]
+pub struct SnapshotMemory {
+    snapshot: ProcessSnapshot,
+    accept: OriginSet,
+}
+
+impl std::fmt::Debug for SnapshotMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotMemory")
+            .field("accept", &self.accept)
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
+}
+
+impl SnapshotMemory {
+    /// The origins this memory answers.
+    pub fn accepts(&self) -> OriginSet {
+        self.accept
+    }
+
+    /// The snapshot it reads.
+    pub fn snapshot(&self) -> &ProcessSnapshot {
+        &self.snapshot
+    }
+
+    /// The region at `addr` the set accepts, cut at its span's end.
+    fn region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        let resolved = self.snapshot.resolve(addr, Search::Yes);
+        let span = resolved.span;
+        if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
+            return None;
+        }
+        let limit = usize::try_from(span.end - addr).unwrap_or(usize::MAX);
+        let inner = &*self.snapshot.inner;
+        match resolved.file_module {
+            None => {
+                // Captured bytes (or a producer's edit over them).
+                let region = inner.captured_memory.find_region(addr)?;
+                let offset = region.offset(addr);
+                let data = &region.data[offset..];
+                Some(MemoryRegionRef {
+                    address: addr,
+                    data: &data[..data.len().min(limit)],
+                    permissions: region.permissions,
+                })
+            }
+            Some(index) => {
+                let module = &inner.modules[index];
+                let file = module.file.get()?;
+                let image = file.image.as_deref()?;
+                let offset = usize::try_from(addr - module.base).ok()?;
+                let chunk = image.image().view_at(offset)?;
+                let permissions = section_permissions(image, (addr - module.base) as u32);
+                Some(MemoryRegionRef {
+                    address: addr,
+                    data: &chunk[..chunk.len().min(limit)],
+                    permissions,
+                })
+            }
+        }
+    }
+}
+
+/// The permissions of the section holding `rva` of `image`; `READ` for the
+/// headers.
+fn section_permissions(image: &PeImage, rva: u32) -> Permission {
+    image
+        .sections()
+        .iter()
+        .find(|section| section.rva <= rva && rva < section.rva.saturating_add(section.mapped_size))
+        .map_or(Permission::READ, |section| {
+            characteristics_to_permission(section.characteristics)
+        })
+}
+
+impl MemoryTrait for SnapshotMemory {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        self.region(addr)
+    }
+
+    fn stretch_at(&self, addr: u64) -> Stretch {
+        let span = self.snapshot.resolve(addr, Search::Yes).span;
+        if span.origin.has_bytes() && self.accept.accepts(span.origin) {
+            if span.origin == Origin::ZeroFill {
+                Stretch::Zero { end: span.end }
+            } else {
+                Stretch::Held { end: span.end }
+            }
+        } else {
+            Stretch::Absent { end: span.end }
+        }
+    }
+
+    fn find_region_mut(&mut self, _addr: u64) -> Option<MemoryRegionMut<'_>> {
+        None
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        match self.region(addr) {
+            Some(region) => Ok(region.permissions),
+            None => Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            }),
+        }
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "SnapshotMemory is a read-only view of a process snapshot; nothing can be mapped into it".into(),
+        ))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument(
+            "SnapshotMemory is a read-only view of a process snapshot; nothing can be unmapped from it".into(),
+        ))
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::PermissionDenied {
+            address: addr,
+            size,
+            kind: AccessKind::Write,
+        })
+    }
+}
+
+/// The snapshot, and every view of it, cross threads and live in shared
+/// state: pinned here, at compile time.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<ProcessSnapshot>();
+    assert_send_sync::<SnapshotMemory>();
+};

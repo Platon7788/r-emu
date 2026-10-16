@@ -72,6 +72,9 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // Where a byte of a process snapshot comes from, and the per-module origin
     // table built from a file and loader_written's ranges (task ARCH-AUDIT-2a1).
     ("origin", 1),
+    // One process, as captured, by any producer; memory asked by origin (task
+    // ARCH-AUDIT-2a1).
+    ("process_snapshot", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
     // The process a reader answers for: a minidump (`minidump_loader`) implements

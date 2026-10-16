@@ -299,6 +299,14 @@ pub enum TebProof {
     /// ([`ProvenTeb::unverified_note`]), and any thread that proves the list
     /// holds the other world refuses instead.
     Unverified,
+    /// **Declared by the producer**, not proven: a process snapshot whose
+    /// producer read the PEB itself (a dumper folder's `process.peb`, the
+    /// cross-capture oracle's `NtQueryInformationProcess`) and no captured
+    /// TEB proves the world either way (task ARCH-AUDIT-2a1). The weakest
+    /// tier, below [`Unverified`](Self::Unverified) in trust: nothing in the
+    /// capture checked it. A captured TEB that proves the world wins over a
+    /// declaration, and a disagreement is a `PE0278` finding.
+    DeclaredByProducer,
 }
 
 /// A TEB proven to be of its width.

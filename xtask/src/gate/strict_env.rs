@@ -363,6 +363,13 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Windows x86-64 only; unset elsewhere it would skip and the gate would
     // still be green.
     ("RDEX_REQUIRE_OLD_DISK_VIEW_PIN", "1"),
+    // `rdex/tests/snapshot_parity_oracle.rs`'s gate — task ARCH-AUDIT-2a1, the
+    // process snapshot's dump leg. Its references are this host's System32 and
+    // SysWOW64 modules and synthetic ones, each captured as file pieces: what
+    // a byte of the file is, the snapshot's origin must say, and a read must
+    // honour. Windows x86-64 only; unset elsewhere it would skip and the gate
+    // would still be green.
+    ("RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the

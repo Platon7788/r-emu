@@ -184,7 +184,7 @@ fn pieces_answer_their_bytes_and_the_space_between_them_is_absent() {
     );
     let mut bytes = [0u8; 4];
     memory.read(0x1000, &mut bytes).unwrap();
-    assert_eq!(bytes, [0x10, 0x11, 0x12, 0x13].map(|b: u8| b ^ 0x00));
+    assert_eq!(bytes, [0x10, 0x11, 0x12, 0x13]);
     memory.read(0x1ffe, &mut bytes).unwrap();
     // 0x1ffe..0x2000 is piece 2 at offset 0x2ffe of a; 0x2000.. piece 3 at 0.
     assert_eq!(bytes, [0x10 ^ 0xfe, 0x10 ^ 0xff, 0x10, 0x10 ^ 1]);

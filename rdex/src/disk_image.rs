@@ -495,6 +495,7 @@ impl ModuleIdentity {
 
     /// How `image` was held to this module when it is the module, or why it
     /// is not (an undecidable identity reads as the reason it is not).
+    #[cfg(test)]
     pub(crate) fn check(&self, image: &PeImage) -> std::result::Result<IdentityCheck, String> {
         self.check_full(image).map_err(|failure| match failure {
             IdentityFailure::Mismatch(why) => why,

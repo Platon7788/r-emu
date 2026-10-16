@@ -758,6 +758,18 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "one answer per address the caller holds",
     ),
     (
+        "piece_memory.rs",
+        "pieces.len()",
+        1,
+        "the caller's piece list, held to MAX_SNAPSHOT_PIECES before this (PieceRefusal::TooMany, PE0276): one mapping index per piece (task ARCH-AUDIT-2a1)",
+    ),
+    (
+        "process_snapshot.rs",
+        "len",
+        1,
+        "a chunk of captured bytes the differences compare at once, at most 64 KiB (min with 0x1_0000 on the line before)",
+    ),
+    (
         "disk_image.rs",
         "expected",
         1,

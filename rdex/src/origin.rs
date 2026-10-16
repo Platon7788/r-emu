@@ -406,6 +406,7 @@ impl OriginTable {
     }
 
     /// The spans, sorted, covering the module.
+    #[cfg(test)]
     pub(crate) fn spans(&self) -> &[(u32, u32, Origin)] {
         &self.spans
     }
@@ -436,7 +437,7 @@ impl Painter {
         if from >= to {
             return;
         }
-        let mut out = Vec::with_capacity(self.spans.len() + 2);
+        let mut out = Vec::new();
         for &(start, stop, origin) in &self.spans {
             if stop <= from || to <= start {
                 out.push((start, stop, origin));
@@ -456,7 +457,7 @@ impl Painter {
 
     /// The spans with neighbours of one origin merged.
     fn finish(self) -> Vec<(u32, u32, Origin)> {
-        let mut merged: Vec<(u32, u32, Origin)> = Vec::with_capacity(self.spans.len());
+        let mut merged: Vec<(u32, u32, Origin)> = Vec::new();
         for span in self.spans {
             match merged.last_mut() {
                 Some(last) if last.2 == span.2 && last.1 == span.0 => last.1 = span.1,

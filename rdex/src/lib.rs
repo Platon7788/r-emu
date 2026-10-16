@@ -159,6 +159,9 @@ pub mod origin;
 // Task ARCH-AUDIT-2a1, VectRE request R37.1: captured memory as pieces of files,
 // mapped, with the crate's second argued `unsafe`.
 pub mod piece_memory;
+// Task ARCH-AUDIT-2a1: one process, as captured, from whichever producer, every
+// byte with its origin.
+pub mod process_snapshot;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 
