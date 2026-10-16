@@ -2070,8 +2070,8 @@ pub const MAX_ONEXIT_ENTRIES: u64 = 1 << 16;
 /// 1.5% of it. Cost per piece before any is opened: the `Piece` the caller
 /// built (`size_of::<Piece>()` is 64 bytes on x64, plus its path's heap bytes)
 /// and 16 bytes of index; at the ceiling about 30 MB with 40-byte paths. Per distinct file, two
-/// open handles (ours, and the one `memmap2` duplicates into the map) and one mapped view, whose bytes are page cache, not this
-/// process's. The count comes from the caller, so it is held to the ceiling
+/// open handles (ours, and the one `memmap2` duplicates into the map) and one mapped view on a local fixed disk, whose bytes are page cache, not this
+/// process's (a file elsewhere: one handle, and each piece copied into private memory on its first touch). The count comes from the caller, so it is held to the ceiling
 /// before anything is reserved or opened (`PieceRefusal::TooMany`, `PE0276`).
 pub const MAX_SNAPSHOT_PIECES: usize = 1 << 18;
 

@@ -618,27 +618,53 @@ impl Mapping {
         Ok(Mapping { file, len })
     }
 
-    /// `len` bytes at `offset` of the file, read now; `Err` with the reason
-    /// when the read fails or comes up short (the file changed under a
-    /// volume that does not hold writers off).
+    /// `len` bytes at `offset` of the file, read now by positioned reads
+    /// (no file cursor is shared between two first touches, review 2a1 A
+    /// I7); `Err` with the reason when a read fails or comes up short (the
+    /// file changed under a volume that does not hold writers off). The
+    /// buffer grows by what was read, a mebibyte at a time.
     fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = &self.file;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(len)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 == len {
-            Ok(bytes)
-        } else {
-            Err(format!(
-                "{len:#x} bytes at offset {offset:#x} were asked and {:#x} could be read",
-                bytes.len()
-            ))
+        const STEP: u64 = 1 << 20;
+        let mut bytes: Vec<u8> = Vec::new();
+        while (bytes.len() as u64) < len {
+            let start = bytes.len();
+            let step = (len - start as u64).min(STEP) as usize;
+            bytes.resize(start + step, 0);
+            let mut filled = 0;
+            while filled < step {
+                let at = offset + (start + filled) as u64;
+                let n = read_at(&self.file, &mut bytes[start + filled..start + step], at)
+                    .map_err(|error| format!("reading at offset {at:#x}: {error}"))?;
+                if n == 0 {
+                    return Err(format!(
+                        "{len:#x} bytes at offset {offset:#x} were asked and the file ends after {:#x}",
+                        start + filled
+                    ));
+                }
+                filled += n;
+            }
         }
+        Ok(bytes)
     }
+}
+
+/// One positioned read: `buf.len()` bytes at most at `at`, leaving no cursor
+/// another read depends on.
+#[cfg(windows)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buf, at)
+}
+
+/// One positioned read: `buf.len()` bytes at most at `at`.
+#[cfg(unix)]
+fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buf, at)
+}
+
+/// A host with neither: no positioned read, so no piece is read.
+#[cfg(not(any(windows, unix)))]
+fn read_at(_file: &std::fs::File, _buf: &mut [u8], _at: u64) -> std::io::Result<usize> {
+    Err(std::io::Error::other("no positioned read on this host"))
 }
 
 /// Which volume a file is on (Windows): the one question the mapping's
@@ -888,5 +914,37 @@ mod tests {
             wrong.len(),
             wrong.join("\n")
         );
+    }
+
+    /// Review 2a1 A I7: a fallback piece whose read fails (here: the file
+    /// ends before the piece does, as it would after a writer the volume did
+    /// not hold off truncated it) is unreadable for good, and `stretch_at`
+    /// and `permissions` say so with `read`; the reason is kept in its cell.
+    #[test]
+    fn a_fallback_piece_whose_read_failed_is_absent_to_read_and_stretch_alike() {
+        let (path, dir) = file("short.bin", 0x800);
+        let base = 0x20_0000u64;
+        let memory = PieceMemory {
+            pieces: vec![Piece::new(base, 0x1000, &path, 0, Permission::READ)],
+            mapping_of: vec![0],
+            mappings: vec![Mapping {
+                map: None,
+                file: std::fs::File::open(&path).unwrap(),
+                len: 0x1000,
+            }],
+            cells: vec![OnceLock::new()],
+        };
+        let mut byte = [0u8; 1];
+        assert!(memory.read(base, &mut byte).is_err());
+        assert_eq!(
+            memory.stretch_at(base),
+            Stretch::Absent { end: base + 0x1000 }
+        );
+        assert!(memory.permissions(base).is_err());
+        assert!(memory.find_region(base + 0x10).is_none());
+        let reason = memory.cells[0].get().cloned().unwrap().unwrap_err();
+        assert!(reason.contains("file ends"), "{reason}");
+        drop(memory);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
