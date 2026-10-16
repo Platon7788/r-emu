@@ -1015,6 +1015,117 @@ mod oracle {
     }
 
     // -----------------------------------------------------------------------
+    // D1: the old doors stop using a file whose section table differs
+    // -----------------------------------------------------------------------
+
+    /// A synthetic DLL on disk, and a dump listing it whose captured header
+    /// page says `.rdata`'s characteristics are not the file's; `.data` (the
+    /// cookie) and a stack are captured, and one thread's `rip` is in
+    /// `.text`, which is not. Its `.pdata` (in the file only) describes the
+    /// function at `rip`. Returns the dump, the module's base and the thread.
+    pub(super) fn layout_fixture(dir: &Path) -> (PathBuf, u64, u32) {
+        use super::pe_fixture::{
+            LOAD_CONFIG_64_THROUGH_GUARD_FLAGS, LoadConfig, build_exception_blob,
+            build_load_config_blob,
+        };
+        let base = Fixture::x64().image_base;
+        let mut config = build_load_config_blob(
+            true,
+            &LoadConfig {
+                size: LOAD_CONFIG_64_THROUGH_GUARD_FLAGS,
+                security_cookie: base + 0x3010,
+                se_handler_table: (0, 0),
+                guard_cf_check_function_pointer: 0,
+                guard_cf_function_table: (0, 0),
+                guard_flags: 0,
+            },
+        );
+        config.resize(0x204, 0);
+        config[0x200..0x204].copy_from_slice(&[1, 0, 0, 0]);
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x100]))
+            .load_config(&config)
+            .section(Section::data(vec![0x44; 0x200]))
+            .exception_directory(0x4000, &build_exception_blob(&[(0x1000, 0x1010, 0x2200)]))
+            .build();
+        let path = dir.join("layout_fixture.dll");
+        std::fs::write(&path, &file).unwrap();
+        let image = PeImage::load_at(&file, base).unwrap();
+        let bytes = image.image().get(0..0x5000).unwrap().into_owned();
+        let mut header = bytes[..0x1000].to_vec();
+        let e_lfanew = u32::from_le_bytes(header[0x3c..0x40].try_into().unwrap()) as usize;
+        let optional_size =
+            u16::from_le_bytes(header[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+        let rdata_characteristics = e_lfanew + 24 + optional_size + 40 + 36;
+        header[rdata_characteristics] ^= 0x40;
+        let mut data = bytes[0x3000..0x4000].to_vec();
+        data[0x10..0x18].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        let stack = 0x7_0000u64;
+        let thread = 0x1234;
+        let dump = super::synth_dump::Dump {
+            modules: vec![super::synth_dump::Module {
+                path: path.to_string_lossy().into_owned(),
+                base,
+                size_of_image: 0x5000,
+                time_date_stamp: image.time_date_stamp(),
+                rsds: None,
+            }],
+            memory: vec![
+                (base, header),
+                (base + 0x3000, data),
+                (stack, vec![0u8; 0x1000]),
+            ],
+            threads: Some(vec![super::synth_dump::Thread {
+                id: thread,
+                teb: 0,
+                stack_start: stack,
+                stack_len: 0x1000,
+                context: super::synth_dump::context_x64(base + 0x1004, stack + 0x800),
+            }]),
+            ..Default::default()
+        };
+        (dump.write(dir, "layout_fixture.dmp"), base, thread)
+    }
+
+    /// D1 (call stacks): the walk does not unwind with the `.pdata` of a file
+    /// whose section table differs from the captured one; it stops at the
+    /// module with `PE0262` in its reason.
+    #[test]
+    fn d1_a_call_stack_does_not_unwind_with_a_file_set_aside_by_layout() {
+        let dir = run_dir("d1-stack");
+        let (dump, base, thread) = layout_fixture(&dir);
+        let loader = rdex::MinidumpLoader::load(&dump).unwrap();
+        let frames = loader.call_stack_of(thread, 16).unwrap();
+        let last = frames.last().expect("a first frame");
+        let stop = format!("{:?}", last.stop);
+        assert!(
+            frames.len() == 1 && stop.contains("TableUnreadable") && stop.contains("PE0262"),
+            "the walk used the file's .pdata, or stopped without naming the layout check: {} frames, stop {stop}; module base {base:#x}",
+            frames.len()
+        );
+    }
+
+    /// D1 (the census): a module whose file is set aside by layout is named
+    /// by a `PE0262` refusal, and its types are not recovered from the file.
+    #[test]
+    fn d1_the_census_names_a_module_whose_file_is_set_aside_by_layout() {
+        let dir = run_dir("d1-census");
+        let (dump, base, _) = layout_fixture(&dir);
+        let loader = rdex::MinidumpLoader::load(&dump).unwrap();
+        let heaps =
+            rdex::dump_heap::walk_dump_heaps(&loader, &rdex::dump_heap::HeapWalkOptions::new())
+                .expect("no cancel");
+        let census =
+            rdex::objects::census_of_dump(&loader, &heaps, &rdex::objects::CensusOptions::new())
+                .expect("no cancel");
+        assert!(
+            census.refusals.iter().any(|r| r.code == "PE0262"),
+            "no PE0262 for the module at {base:#x}: {:#?}",
+            census.refusals
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // VectRE's amendments 1 and 3
     // -----------------------------------------------------------------------
 
