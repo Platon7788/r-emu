@@ -1695,6 +1695,76 @@ mod oracle {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// Review B I3, root cause of ORC-1a's x86 leg comparing almost nothing:
+    /// a 32-bit writer records a WoW64 process's modules under `System32`
+    /// (the path the process saw through the file-system redirector), and
+    /// the search, opened from a 64-bit process, found the 64-bit file there
+    /// and refused it by identity. The snapshot of a 32-bit dump looks under
+    /// `SysWOW64` first, as the process's loader did; identity still decides.
+    /// The old door (`memory_with_disk_images`) is pinned and answers as it
+    /// did.
+    #[test]
+    fn a_32_bit_dumps_system32_path_is_searched_where_the_redirector_sent_it() {
+        use super::synth_dump::{Dump, Module};
+        let dir = run_dir("fr1-wow64");
+        let wow64 = Path::new(r"C:\Windows\SysWOW64\kernel32.dll");
+        let Ok(file) = std::fs::read(wow64) else {
+            panic!("this host has no SysWOW64 kernel32.dll; the parity oracle needs one");
+        };
+        let image = PeImage::load(&file).unwrap();
+        let rsds = rdex::read_pe_debug_directory(&image)
+            .ok()
+            .and_then(|entries| {
+                entries.into_iter().find_map(|entry| match entry.payload {
+                    rdex::DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                    _ => None,
+                })
+            });
+        let base = 0x6000_0000u64;
+        let dump = Dump {
+            x86: true,
+            modules: vec![Module {
+                path: r"C:\Windows\System32\kernel32.dll".to_string(),
+                base,
+                size_of_image: image.size_of_image() as u32,
+                time_date_stamp: image.time_date_stamp(),
+                rsds,
+            }],
+            ..Default::default()
+        };
+        let path = dump.write(&dir, "wow64-system32.dmp");
+        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let snapshot = loader.snapshot(&files()).unwrap();
+        snapshot
+            .resolve_files(&rdex::cancel::ReadOptions::new())
+            .unwrap();
+        let outcome = snapshot
+            .module_at(base)
+            .unwrap()
+            .file_outcome_if_searched()
+            .clone();
+        match &outcome {
+            DiskImageOutcome::Found { path, .. }
+                if path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("syswow64") => {}
+            other => panic!("the snapshot's search: {other:?}"),
+        }
+        #[expect(
+            deprecated,
+            reason = "the old door's answer is pinned; this shows it did not move"
+        )]
+        let old = loader.memory_with_disk_images();
+        let mut byte = [0u8; 1];
+        let _ = old.read(base + 0x1000, &mut byte);
+        let old_outcome = old.disk_image_outcome(base).cloned();
+        assert!(
+            !matches!(old_outcome, Some(DiskImageOutcome::Found { .. })),
+            "the old door's search moved: {old_outcome:?}"
+        );
+    }
+
     /// Review A M7: a module with no identity at all (none declared, headers
     /// not captured) is not searched, and its outcome says so rather than
     /// "no file was at any place the search looked" over an empty list.
