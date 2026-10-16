@@ -509,6 +509,12 @@ fn swept_prefixes(sources: &[(String, String)]) -> Vec<String> {
     prefixes
 }
 
+/// The sweep calls in `sources` whose prefix cannot be read, as
+/// `file:line: call`.
+fn unreadable_sweeps(_sources: &[(String, String)]) -> Vec<String> {
+    Vec::new()
+}
+
 /// The first path component each build cache in `source` is put under: for
 /// every `env!("CARGO_TARGET_TMPDIR")` in a file that stages a build
 /// (`shared_tmp::staging(`), the argument of the first `.join(` after it,
@@ -646,4 +652,28 @@ fn a_cache_under_a_swept_prefix_or_an_unreadable_root_is_found() {
         swept_prefixes(&sources),
         vec!["cross-capture-".to_string(), "rdex-x-".to_string()]
     );
+}
+
+/// Review 2a1 fix 1 m11: a sweep called with a `const` prefix is read, and
+/// one whose prefix cannot be read is said so; a cache in a file that stages
+/// nothing is still a cache; a per-process run directory (its name carries
+/// `std::process::id()`) is the sweep's own shape, not a cache.
+#[test]
+fn a_const_prefix_an_unstaged_cache_and_a_run_directory_are_read_as_what_they_are() {
+    let sources = vec![(
+        "a.rs".to_string(),
+        "const PREFIX: &str = \"rdex-k-\";\nlet d = shared_tmp::process_directory(PREFIX);\nlet e = dump_fixture::dump_directory(prefix);\n".to_string(),
+    )];
+    assert_eq!(swept_prefixes(&sources), vec!["rdex-k-".to_string()]);
+    assert_eq!(
+        unreadable_sweeps(&sources),
+        vec!["a.rs:3: dump_directory(prefix)".to_string()]
+    );
+    let unstaged = "let c = Path::new(env!(\"CARGO_TARGET_TMPDIR\")).join(\"winmd-store\");\n";
+    assert_eq!(
+        cache_roots(unstaged),
+        vec![(1, Ok("winmd-store".to_string()))]
+    );
+    let run = "let d = PathBuf::from(env!(\"CARGO_TARGET_TMPDIR\"))\n    .join(format!(\"rdex-x-{}\", std::process::id()));\n";
+    assert_eq!(cache_roots(run), Vec::new());
 }
