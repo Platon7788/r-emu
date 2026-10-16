@@ -493,6 +493,175 @@ mod host {
         /// Section extents past the page-rounded size, inside the image.
         slacks: Vec<Tail>,
         names: BTreeSet<String>,
+        /// The header page (task ARCH-AUDIT-2a1, item (d)).
+        header: HeaderPage,
+    }
+
+    /// What the header page of every compared module held live against its
+    /// file (task ARCH-AUDIT-2a1, item (d)): the bytes below `SizeOfHeaders`
+    /// that differ, by field, and the bytes past it to the page's end.
+    #[derive(Default)]
+    struct HeaderPage {
+        /// Modules whose header page was read.
+        modules: usize,
+        /// Of them, mapped at a base other than the file's `ImageBase`.
+        relocated: usize,
+        /// Runs below `SizeOfHeaders` that differ live from the file:
+        /// `(module, relocated, rva, len, field, file bytes, live bytes)`.
+        runs: Vec<String>,
+        /// Differing header bytes by field name.
+        by_field: BTreeMap<String, u64>,
+        /// Modules with bytes past `SizeOfHeaders` on the header page.
+        past_modules: usize,
+        /// Bytes past `SizeOfHeaders` read live, and how many were non-zero.
+        past_bytes: u64,
+        past_non_zero: u64,
+        /// Of the non-zero ones, how many equal the file's byte at the same
+        /// file offset (the start of the first section's raw data, often).
+        past_equal_file: u64,
+        /// Modules whose header page past `SizeOfHeaders` could not be read.
+        past_unreadable: Vec<String>,
+        /// Bytes of the header page that differ live from `PeImage`'s
+        /// mapping of the file at the module's base (which rewrites
+        /// `ImageBase` and zeroes empty sections' raw pointers as the host
+        /// does), each run named.
+        mapped_differing: Vec<String>,
+    }
+
+    /// The header field an RVA of the header page lies in, by the optional
+    /// header's layout, or `other`.
+    fn header_field(rva: usize, e_lfanew: usize, is_pe32: bool) -> String {
+        let optional = e_lfanew + 24;
+        let named: &[(usize, usize, &str)] = if is_pe32 {
+            &[
+                (28, 4, "ImageBase"),
+                (64, 4, "CheckSum"),
+                (16, 4, "AddressOfEntryPoint"),
+                (56, 4, "SizeOfImage"),
+            ]
+        } else {
+            &[
+                (24, 8, "ImageBase"),
+                (64, 4, "CheckSum"),
+                (16, 4, "AddressOfEntryPoint"),
+                (56, 4, "SizeOfImage"),
+            ]
+        };
+        for &(offset, len, name) in named {
+            if optional + offset <= rva && rva < optional + offset + len {
+                return name.to_string();
+            }
+        }
+        if rva < e_lfanew {
+            "DOS header and stub".to_string()
+        } else if rva < optional {
+            "file header".to_string()
+        } else {
+            format!("header byte at {rva:#x}")
+        }
+    }
+
+    /// Item (d): the module's header page live against its file's first
+    /// page. Below `SizeOfHeaders` the loader maps the file's bytes; does it
+    /// write any (the relocated module's `ImageBase`)? Past it, to the page's
+    /// end: readable, and what does it hold?
+    fn measure_header_page(
+        process: &Process,
+        base: u64,
+        file: &[u8],
+        image: &PeImage,
+        who: &str,
+        header: &mut HeaderPage,
+    ) {
+        let size_of_headers = image.size_of_headers() as usize;
+        let page_end = size_of_headers.next_multiple_of(0x1000);
+        let live = match process.read(base, page_end) {
+            Ok(live) => live,
+            Err(error) => {
+                header
+                    .past_unreadable
+                    .push(format!("{who}: the header page: {error}"));
+                return;
+            }
+        };
+        header.modules += 1;
+        let e_lfanew = u32_at(file, 0x3c).unwrap_or(0) as usize;
+        let is_pe32 = u16_at(file, e_lfanew + 24) == Some(0x10b);
+        let preferred = if is_pe32 {
+            u32_at(file, e_lfanew + 24 + 28).map(u64::from)
+        } else {
+            file.get(e_lfanew + 48..e_lfanew + 56)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        };
+        let relocated = preferred != Some(base);
+        if relocated {
+            header.relocated += 1;
+        }
+        let mut at = 0;
+        while at < size_of_headers.min(file.len()) {
+            if live[at] == file[at] {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < size_of_headers.min(file.len()) && live[at] != file[at] {
+                at += 1;
+            }
+            let field = header_field(start, e_lfanew, is_pe32);
+            *header.by_field.entry(field.clone()).or_default() += (at - start) as u64;
+            header.runs.push(format!(
+                "{who}: header RVA {start:#x}..{at:#x} ({field}), {}: file {:02x?} live {:02x?}",
+                if relocated {
+                    "relocated"
+                } else {
+                    "at its preferred base"
+                },
+                &file[start..at.min(start + 16)],
+                &live[start..at.min(start + 16)]
+            ));
+        }
+        // Against the file as rdex maps it at this base: what a snapshot
+        // serves for an uncaptured header page.
+        let mapped: Vec<u8> = image
+            .image()
+            .get(0..page_end)
+            .map(|bytes| bytes.into_owned())
+            .unwrap_or_default();
+        if mapped.len() != page_end {
+            header.past_unreadable.push(format!(
+                "{who}: PeImage's mapping does not span the header page ({page_end:#x} bytes)"
+            ));
+            return;
+        }
+        let mut at = 0;
+        while at < page_end {
+            if live[at] == mapped[at] {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < page_end && live[at] != mapped[at] {
+                at += 1;
+            }
+            header.mapped_differing.push(format!(
+                "{who}: header page RVA {start:#x}..{at:#x} ({}): mapped file {:02x?} live {:02x?}",
+                header_field(start, e_lfanew, is_pe32),
+                &mapped[start..at.min(start + 16)],
+                &live[start..at.min(start + 16)]
+            ));
+        }
+        if page_end > size_of_headers {
+            header.past_modules += 1;
+            for (offset, &byte) in live[size_of_headers..].iter().enumerate() {
+                header.past_bytes += 1;
+                if byte != 0 {
+                    header.past_non_zero += 1;
+                    if file.get(size_of_headers + offset) == Some(&byte) {
+                        header.past_equal_file += 1;
+                    }
+                }
+            }
+        }
     }
 
     // =======================================================================
@@ -665,6 +834,7 @@ mod host {
             ));
             return;
         }
+        measure_header_page(process, base, &file, &image, &who, &mut measured.header);
         let declared = match rdex::loader_written_ranges_for_oracle(&image) {
             Ok(declared) => declared,
             Err(error) => {
@@ -974,6 +1144,24 @@ mod host {
                 tail.module, tail.rva, tail.len, tail.answer, tail.detail
             );
         }
+        let header = &measured.header;
+        eprintln!(
+            "{label}: header pages: {} read, {} relocated; differing header bytes by field: {:?}; past SizeOfHeaders: {} modules, {} bytes, {} non-zero ({} equal to the file's byte at that offset); unreadable: {:?}",
+            header.modules,
+            header.relocated,
+            header.by_field,
+            header.past_modules,
+            header.past_bytes,
+            header.past_non_zero,
+            header.past_equal_file,
+            header.past_unreadable
+        );
+        for run in &header.runs {
+            eprintln!("{label}: HEADER {run}");
+        }
+        for run in &header.mapped_differing {
+            eprintln!("{label}: HEADER DIFFERS FROM THE MAPPED FILE {run}");
+        }
         for line in &measured.omitted {
             eprintln!("{label}: OMITTED {line}");
         }
@@ -1063,6 +1251,44 @@ mod host {
                 tail.module, tail.rva, tail.len
             );
         }
+        // Item (d) of task ARCH-AUDIT-2a1, measured 2026-10-16 on this host
+        // (144 header pages over the three processes, every module
+        // relocated): the loader writes `OptionalHeader.ImageBase` and no
+        // other header field, and `PeImage`'s mapping at the module's base
+        // already holds the value it writes (`rewrite_mapped_image_base`),
+        // so the header is `FileInferred` with no loader-written kind; the
+        // page past `SizeOfHeaders` is readable and zero, `ZeroFill`.
+        let header = &measured.header;
+        assert!(
+            header.past_unreadable.is_empty(),
+            "{label}: header pages not measured (cap 0): {:?}",
+            header.past_unreadable
+        );
+        assert!(
+            header.modules >= floors.modules,
+            "{label}: {} header pages measured, below the module floor {}",
+            header.modules,
+            floors.modules
+        );
+        assert!(
+            header.mapped_differing.is_empty(),
+            "{label}: a live header page differs from the file as PeImage maps it at the module's base, so the origin table's FileInferred header is wrong there:\n{}",
+            header.mapped_differing.join("\n")
+        );
+        assert!(
+            header.by_field.keys().all(|field| field == "ImageBase"),
+            "{label}: the loader wrote a header field other than ImageBase: {:?}",
+            header.by_field
+        );
+        assert!(
+            header.relocated == 0 || header.by_field.contains_key("ImageBase"),
+            "{label}: {} relocated modules and no ImageBase written: the measurement no longer sees the loader's write",
+            header.relocated
+        );
+        assert_eq!(
+            header.past_non_zero, 0,
+            "{label}: bytes past SizeOfHeaders on the header page are not zero, which ZeroFill says they are"
+        );
         assert!(
             measured.disagreements.is_empty(),
             "{label}: the classifier and this oracle's own comparison disagree in {} places:\n{}",

@@ -204,6 +204,35 @@ fn every_class_of_the_rule_is_where_the_fixture_put_it() {
     );
 }
 
+/// Item (d), measured by `loaded_image_host_oracle.rs` (2026-10-16): the
+/// loader writes `OptionalHeader.ImageBase` of a relocated module and no
+/// other header field, and the page past `SizeOfHeaders` reads as zeros.
+/// `PeImage` mapped at the module's base already holds the base the loader
+/// writes, so the field is `FileInferred` (no loader-written kind), and the
+/// page's rest is `ZeroFill`.
+#[test]
+fn a_relocated_headers_image_base_is_inferred_because_the_mapping_already_holds_it() {
+    let file = Fixture::x64()
+        .section(Section::text(vec![0xC3; 0x100]))
+        .reloc_block(0x1000, &[(0, 0)])
+        .build();
+    let base = 0x7ff6_1234_0000u64;
+    let image = PeImage::load_at(&file, base).unwrap();
+    let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap());
+    let image_base_field = e_lfanew + 24 + 24;
+    assert_eq!(
+        image.image().read_u64(image_base_field as usize),
+        Some(base),
+        "the premise: PeImage rewrites ImageBase as the loader does"
+    );
+    let size = image.size_of_image() as u32;
+    let table = OriginTable::with_file(&image, size, &[]).unwrap();
+    assert_eq!(origin(&table, image_base_field), Origin::FileInferred);
+    assert_eq!(origin(&table, image_base_field + 7), Origin::FileInferred);
+    assert_eq!(origin(&table, image.size_of_headers()), Origin::ZeroFill);
+    assert_eq!(origin(&table, 0xfff), Origin::ZeroFill);
+}
+
 #[test]
 fn a_producer_edit_is_its_own_origin_over_any_file_class() {
     let layout = layout();
