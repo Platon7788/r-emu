@@ -747,7 +747,8 @@ mod tests {
     /// A file of `len` bytes, byte `i` being `i ^ 0x5A`, in a directory of
     /// this process under the host's temp directory, and the directory.
     fn file(name: &str, len: usize) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("rdex-piece-volume-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rdex-piece-volume-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         let bytes: Vec<u8> = (0..len).map(|i| (i as u8) ^ 0x5A).collect();
@@ -817,5 +818,75 @@ mod tests {
         }
         drop(local);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review 2a1 A I7: the fallback reads each piece with a positioned
+    /// read, so two threads touching two pieces of one file for the first
+    /// time do not share a file cursor and cannot cache each other's bytes,
+    /// which a cell would then serve as captured for good. 64 pieces of one
+    /// file on a share (so read, not mapped), each page's bytes its own, 8
+    /// threads touching them in different orders, 20 rounds.
+    #[test]
+    fn concurrent_first_touches_of_one_files_pieces_read_each_its_own_bytes() {
+        const PAGES: u64 = 64;
+        let dir =
+            std::env::temp_dir().join(format!("rdex-piece-concurrent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pages.bin");
+        let byte = |at: u64| ((at >> 12) as u8).wrapping_mul(31) ^ (at as u8);
+        let bytes: Vec<u8> = (0..PAGES * 0x1000).map(byte).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let Some(unc) = through_the_share(&path).filter(|unc| reachable(unc)) else {
+            eprintln!(
+                "{} is not reachable through its drive's administrative share here; not measured",
+                path.display()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        };
+        let base = 0x10_0000u64;
+        let wrong = std::sync::Mutex::new(Vec::new());
+        for round in 0..20 {
+            let pieces = (0..PAGES)
+                .map(|i| {
+                    Piece::new(
+                        base + i * 0x1000,
+                        0x1000,
+                        &unc,
+                        i * 0x1000,
+                        Permission::READ,
+                    )
+                })
+                .collect();
+            let memory = PieceMemory::map(pieces, AddressWidth::Bits64).unwrap();
+            assert_eq!(memory.mapped_files(), 0, "the share's file was mapped");
+            std::thread::scope(|scope| {
+                for thread in 0..8u64 {
+                    let (memory, wrong) = (&memory, &wrong);
+                    scope.spawn(move || {
+                        for k in 0..PAGES {
+                            let page = (k * 7 + thread * 13) % PAGES;
+                            let mut got = vec![0u8; 0x1000];
+                            let read = memory.read(base + page * 0x1000, &mut got);
+                            let want: Vec<u8> =
+                                (page * 0x1000..(page + 1) * 0x1000).map(byte).collect();
+                            if read.is_err() || got != want {
+                                wrong.lock().unwrap().push(format!(
+                                    "round {round}, thread {thread}, page {page}: {read:?}"
+                                ));
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let wrong = wrong.into_inner().unwrap();
+        assert!(
+            wrong.is_empty(),
+            "{} first touches read another piece's bytes or failed:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 }
