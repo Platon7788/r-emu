@@ -1235,7 +1235,9 @@ impl<'a> Module<'a> {
     /// just a number (a file, or an address the dump does not map).
     pub fn slot_kind(&self, value: u64, memory: Option<&dyn MemoryTrait>) -> SlotKind {
         let Some(rva) = self.rva_of(value) else {
-            let mapped = memory.is_some_and(|memory| memory.find_region(value).is_some());
+            // Presence, not lending: a backing may hold the byte and lend
+            // nothing (a windowed piece, fix round 2 of task ARCH-AUDIT-2a1).
+            let mapped = memory.is_some_and(|memory| memory.is_mapped(value));
             return if mapped {
                 SlotKind::Foreign
             } else {

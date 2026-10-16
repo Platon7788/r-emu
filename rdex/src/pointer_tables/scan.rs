@@ -1603,7 +1603,7 @@ fn run<S: ModuleSource + ?Sized>(
         for run in &mut runs {
             if let TableEnd::NonPointer { at, value } = run.ended_by
                 && !module.contains_va(value)
-                && foreign.find_region(value).is_some()
+                && foreign.is_mapped(value)
             {
                 run.ended_by = TableEnd::Foreign { at, value };
             }
