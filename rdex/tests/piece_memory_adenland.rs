@@ -203,14 +203,14 @@ fn a_dumper_folder_opens_scans_and_costs_what_it_costs() {
     let total: u64 = pieces.iter().map(|p| p.len).sum();
     let before = private_bytes();
     let started = std::time::Instant::now();
-    let (bytes, sum, after_map, stretches) = if backing == "safe" {
+    let (bytes, sum, after_map, stretches, after_scan) = if backing == "safe" {
         let memory = ReadAndKeep {
             cells: (0..pieces.len()).map(|_| OnceLock::new()).collect(),
             pieces: pieces.clone(),
         };
         let after_map = private_bytes();
         let (bytes, sum) = scan(&memory, &pieces);
-        (bytes, sum, after_map, None)
+        (bytes, sum, after_map, None, private_bytes())
     } else {
         let memory = PieceMemory::map(pieces.clone(), AddressWidth::Bits32)
             .expect("the folder's pieces map (pieces that failed to map: cap 0)");
@@ -228,9 +228,8 @@ fn a_dumper_folder_opens_scans_and_costs_what_it_costs() {
             }
         }
         let (bytes, sum) = scan(&memory, &pieces);
-        (bytes, sum, after_map, Some(held))
+        (bytes, sum, after_map, Some(held), private_bytes())
     };
-    let after_scan = private_bytes();
     eprintln!(
         "pieces: backing {backing}; {} pieces ({cut} module files cut at the next piece), {total} bytes; stretches held {stretches:?}; scanned {bytes} bytes (checksum {sum:#x}) in {:?}; private bytes: before {before}, after open {after_map}, after scan {after_scan}; growth over the scan {} MiB, over open and scan {} MiB",
         pieces.len(),
