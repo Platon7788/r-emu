@@ -871,6 +871,14 @@ fn every_type_recovery_type_is_named_through_the_facade() {
 /// still build `BaseOffset::Fixed(0)` or match `VTableEnd::NotCode { at,
 /// value }` without `..`. Read from the sources: `facts.rs`'s `pub use
 /// crate::rtti::…` lines, and each enum's body in `rtti/mod.rs`.
+///
+/// `PeRttiError`, the refusal, is held to it too (the controller's ruling
+/// of fix round 1, the same declared break). One exception, accepted by the
+/// same ruling: `VTableHeader`'s three tuple variants. Each one's single
+/// payload is a `#[non_exhaustive]` struct (`MsvcHeader`, `ItaniumHeader`,
+/// `RustHeader`), so a field grows there without a break, and a
+/// non-exhaustive tuple variant could be matched outside rdex only as
+/// `Msvc { 0: header, .. }`.
 #[test]
 fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -889,11 +897,6 @@ fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
         );
     }
     assert!(exported.len() >= 26, "{exported:?}");
-    // Not this rule's: `PeRttiError`, the refusal, in the facade since
-    // version 10 (published). VectRE matches `UnsupportedMachine { machine }`
-    // without `..` (vect-image/src/pe/types.rs, 2026-10-16), so marking its
-    // variants is a break of its own, for the owner to rule on.
-    exported.retain(|name| name != "PeRttiError");
     // Nor `VTableHeader`'s three tuple variants: each one's one payload is a
     // `#[non_exhaustive]` struct (`MsvcHeader`, `ItaniumHeader`,
     // `RustHeader`), so a field grows there without a break, and a
@@ -943,7 +946,7 @@ fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
         "found {enums} exported rtti enums: the scan no longer reads rtti/mod.rs"
     );
     assert!(
-        checked >= 16,
+        checked >= 21,
         "checked {checked} field-carrying variants: the scan no longer sees them"
     );
     assert!(
