@@ -25,7 +25,7 @@ fn probes() -> u64 {
 #[test]
 fn the_default_options_are_the_views_search() {
     assert_eq!(DiskImageOptions::default(), DiskImageOptions::new());
-    assert!(DiskImageOptions::default().use_nt_symbol_path);
+    assert!(DiskImageOptions::default().uses_nt_symbol_path());
 }
 
 /// I3 (fix round 1): only "nothing is there" is no file. A probe that

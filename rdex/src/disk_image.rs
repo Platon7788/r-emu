@@ -40,13 +40,13 @@ use crate::process_trait::ModuleInfo;
 pub struct DiskImageOptions {
     /// Local symbol-store directories, searched in order after the recorded
     /// path, by the image key (see the module docs).
-    pub(crate) symbol_stores: Vec<PathBuf>,
+    symbol_stores: Vec<PathBuf>,
     /// Also search the local directories `_NT_SYMBOL_PATH` names, after
     /// `symbol_stores`.
-    pub(crate) use_nt_symbol_path: bool,
+    use_nt_symbol_path: bool,
     /// Open the path the dump recorded whatever its shape — see
     /// [`any_recorded_path`](Self::any_recorded_path).
-    pub(crate) allow_any_recorded_path: bool,
+    allow_any_recorded_path: bool,
 }
 
 impl Default for DiskImageOptions {
@@ -105,6 +105,14 @@ impl DiskImageOptions {
     pub fn nt_symbol_path(mut self, use_it: bool) -> Self {
         self.use_nt_symbol_path = use_it;
         self
+    }
+
+    /// Whether `_NT_SYMBOL_PATH` is searched (the field stays private: a
+    /// `pub(crate)` field reads to `cargo semver-checks` as a public field
+    /// hidden, task ARCH-AUDIT-2a1 step 0).
+    #[cfg(test)]
+    pub(crate) fn uses_nt_symbol_path(&self) -> bool {
+        self.use_nt_symbol_path
     }
 }
 
