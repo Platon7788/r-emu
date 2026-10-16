@@ -197,7 +197,7 @@ fn the_hierarchy_answers_the_abi_questions() {
                     resolved_in_complete_object,
                     ..
                 } => resolved_in_complete_object,
-                BaseOffset::Fixed(v) => Some(v),
+                BaseOffset::Fixed { 0: v, .. } => Some(v),
                 _ => None,
             };
             (info.class(b.base).raw_name.clone(), b.depth, resolved)

@@ -904,3 +904,95 @@ fn a_delay_import_directory_past_max_iat_slots_is_refused_by_name() {
     );
     assert!(error.contains("MAX_IAT_SLOTS"), "{error}");
 }
+
+/// Task R38 fix round 1, review I1: a delay-load table handed in to a
+/// `ParsedImage` with the diagnostics its reader gave carries the
+/// descriptor the walk left out (`PE0122`) into the function map and the
+/// data map, as a context that reads the table itself does. The old door,
+/// [`rdex::ParsedImage::with_delay_imports`], carries none (its doc says so).
+#[test]
+fn a_delay_table_handed_in_with_its_diagnostics_keeps_the_descriptor_left_out() {
+    let mut libraries = three_kinds();
+    libraries.push(Library::new("r38b.dll", &[Wanted::Name("R38Probe")]));
+    let mut delay = build_delay_import_blob(DATA_RVA, 8, &libraries);
+    // The middle descriptor names no library: left out, the chain read on.
+    delay.bytes[32 + 4..32 + 8].fill(0);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .delay_imports(&delay)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let (imports, found) = rdex::read_pe_delay_imports_with_diagnostics(&image).unwrap();
+    let skipped = |found: &rdex::diagnostics::Diagnostics| {
+        found
+            .iter()
+            .filter(|e| e.code == "PE0122")
+            .map(|e| e.subject.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(skipped(&found), ["delay-load descriptor 1"]);
+    assert!(imports.iter().all(|i| i.library != "WS2_32.dll"));
+
+    let handed = rdex::ParsedImage::new(&image)
+        .with_delay_imports_and_diagnostics(&imports[..], found.clone());
+    let read_itself = rdex::ParsedImage::new(&image);
+    for (door, parsed) in [("handed in", &handed), ("read itself", &read_itself)] {
+        let map = rdex::FunctionMap::of_parsed(parsed, None);
+        assert_eq!(
+            skipped(map.diagnostics()),
+            ["delay-load descriptor 1"],
+            "the function map, {door}"
+        );
+        let data = rdex::data_map::data_map(
+            parsed,
+            &rdex::data_map::DataMapInputs::default(),
+            &rdex::data_map::DataMapOptions::default(),
+        )
+        .expect("not cancelled");
+        assert_eq!(
+            skipped(data.diagnostics()),
+            ["delay-load descriptor 1"],
+            "the data map, {door}"
+        );
+    }
+    // The old door: the table, and nothing about it.
+    let bare = rdex::ParsedImage::new(&image).with_delay_imports(&imports[..]);
+    assert!(skipped(rdex::FunctionMap::of_parsed(&bare, None).diagnostics()).is_empty());
+}
+
+/// Review of fix round 1, N8: a legacy VA-based delay-load descriptor
+/// (`Attributes` without `RVA_BASED`, the VC6 layout) with a name and no
+/// IAT is left out (`PE0122`, measured as the `IatNoAttributes` shape), and
+/// its name field is a **VA**: the entry says so, and does not read it as
+/// an RVA.
+#[test]
+fn a_va_based_delay_descriptor_left_out_names_its_name_field_a_va() {
+    let mut libraries = three_kinds();
+    libraries.push(Library::new("r38b.dll", &[Wanted::Name("R38Probe")]));
+    let mut delay = build_delay_import_blob(DATA_RVA, 8, &libraries);
+    // The middle descriptor: Attributes 0, a 32-bit name VA as a VC6
+    // linker writes one, and no IAT.
+    delay.bytes[32..36].fill(0);
+    delay.bytes[32 + 4..32 + 8].copy_from_slice(&0x4000_3040u32.to_le_bytes());
+    delay.bytes[32 + 12..32 + 16].fill(0);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .delay_imports(&delay)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let (_, found) = rdex::read_pe_delay_imports_with_diagnostics(&image).unwrap();
+    let entry = found
+        .iter()
+        .find(|e| e.code == "PE0122")
+        .expect("the descriptor is left out and named");
+    assert!(
+        entry.message.contains("a name at VA 0x40003040"),
+        "{}",
+        entry.message
+    );
+    assert!(!entry.message.contains("at RVA"), "{}", entry.message);
+}

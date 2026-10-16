@@ -1424,10 +1424,15 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // tree over 38):** `RDEX_REQUIRE_LOADED_IMAGE_ORACLE` (a `const` in
     // `loaded_image_host_oracle.rs`), the gate of every loaded module of three
     // live processes compared with its relocated file.
-    // **Forty-two since task ARCH-AUDIT-2a1 (2026-10-16, measured 42 on its
-    // tree over 39):** `RDEX_REQUIRE_OLD_DISK_VIEW_PIN` (the pin of the
-    // deprecated old disk view), `RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE` (the
-    // process snapshot's dump leg) and `RDEX_REQUIRE_CROSS_CAPTURE_ORACLE` (ORC-1a).
+    // **Forty since task R38.2 (2026-10-16, measured 40 on its tree over
+    // 39):** `RDEX_REQUIRE_IMPORT_TERMINATOR_ORACLE` (a `const` in
+    // `import_terminator_host_oracle.rs`), the gate of the host loader and
+    // the OS's delay-load resolver over descriptors with no name or no IAT.
+    // **Forty-three since task ARCH-AUDIT-2a1 merged after R38 (2026-10-16,
+    // measured 43 on the merged tree over 40):** `RDEX_REQUIRE_OLD_DISK_VIEW_PIN`
+    // (the pin of the deprecated old disk view),
+    // `RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE` (the process snapshot's dump leg)
+    // and `RDEX_REQUIRE_CROSS_CAPTURE_ORACLE` (ORC-1a).
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1444,8 +1449,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        42,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 42. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        43,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 43. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

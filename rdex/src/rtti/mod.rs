@@ -174,6 +174,7 @@ pub enum TypeKind {
     /// MSVC `.H`, `.D`, `._N`, …; Itanium `__fundamental_type_info`.
     Builtin,
     /// MSVC `.PEAV…`/`.PAV…`; Itanium `__pointer_type_info`.
+    #[non_exhaustive]
     Pointer {
         /// The pointee's own descriptor when the image has one: Itanium
         /// `__pointee`, or the MSVC `.?A…` descriptor the pointer name
@@ -255,6 +256,7 @@ pub enum BaseOffset {
     /// offset from the **complete** object; Itanium `__offset_flags >> 8`,
     /// an offset from the class that lists the base (the derived class
     /// of that `__base_info` entry).
+    #[non_exhaustive]
     Fixed(i64),
     /// An MSVC virtual base, or a non-virtual base *inside* one: the vbptr
     /// is at `vbtable_offset_in_object` in the object, the base's offset
@@ -263,6 +265,7 @@ pub enum BaseOffset {
     /// `off = pdisp + *(int*)(*(char**)(this + pdisp) + vdisp) + mdisp`.
     /// For a non-virtual base of a virtual base `mdisp` is its offset inside
     /// the virtual base subobject; dropping it is wrong by that much.
+    #[non_exhaustive]
     ThroughVbtable {
         /// `PMD.pdisp`.
         vbtable_offset_in_object: i32,
@@ -283,6 +286,7 @@ pub enum BaseOffset {
     /// offset, relative to the class's primary address point, of the vbase
     /// offset word in its vtable (ABI §2.9.5); the shift is arithmetic on
     /// the signed 4-byte `long` every Windows target has.
+    #[non_exhaustive]
     ThroughVtable {
         /// The vtable-relative offset, negative.
         vtable_offset: i64,
@@ -513,6 +517,7 @@ pub struct Slot {
 pub enum VTableEnd {
     /// The next word begins another recognised vtable: an MSVC COL pointer,
     /// an Itanium header, a Rust header.
+    #[non_exhaustive]
     NextHeader {
         /// Where.
         at: u64,
@@ -529,6 +534,7 @@ pub enum VTableEnd {
     /// together, and this rule cuts every one of them and no true slot (the
     /// one read by hand, after `CMFCAcceleratorKey`'s vftable, is the
     /// A word that is neither code nor a recognised slot.
+    #[non_exhaustive]
     NotCode {
         /// Where.
         at: u64,
@@ -536,6 +542,7 @@ pub enum VTableEnd {
         value: u64,
     },
     /// A pointer outside the image (a dump: another module).
+    #[non_exhaustive]
     Foreign {
         /// Where.
         at: u64,
@@ -545,6 +552,7 @@ pub enum VTableEnd {
     /// The section ended.
     SectionEnd,
     /// [`crate::limits::MAX_VTABLE_SLOTS`] reached.
+    #[non_exhaustive]
     Ceiling {
         /// The cap.
         slots: usize,
@@ -555,6 +563,7 @@ pub enum VTableEnd {
     /// constant once (review M7: the per-table and whole-image ceilings
     /// bound each count but not the product, so a crafted image could hold
     /// hundreds of thousands of short runs inside both).
+    #[non_exhaustive]
     ImageBudget {
         /// The cap.
         slots: usize,
@@ -566,6 +575,7 @@ pub enum VTableEnd {
     /// read-only data into `.text`, and the walk ran from the vtable's end
     /// into a table of string pointers (four slots, measured against its
     /// PDB).
+    #[non_exhaustive]
     NotAddressTaken {
         /// Where.
         at: u64,
@@ -586,6 +596,7 @@ pub enum VTableEnd {
     /// `messageMap` its `GetMessageMap` names). Last among the variants so
     /// the ones before it keep their discriminants (an added variant is
     /// additive; a reordering is a break).
+    #[non_exhaustive]
     Referenced {
         /// Where.
         at: u64,
@@ -597,6 +608,7 @@ pub enum VTableEnd {
     /// [`NotCode`](Self::NotCode) with a value nobody read. The range is
     /// named in a `PE0046` `Degraded` entry. Last among the variants, as
     /// [`Referenced`](Self::Referenced) says.
+    #[non_exhaustive]
     NotRead {
         /// Where: the word's first byte.
         at: u64,
@@ -695,6 +707,7 @@ pub enum VTableKind {
     /// offsets of `subobject`-in-`in_class`, and the typeinfo of
     /// `subobject` — told from `subobject`'s own vtable only by the VTT of
     /// `in_class` that references it (the controller's adjudication (d)).
+    #[non_exhaustive]
     Construction {
         /// The base under construction (what the header's typeinfo names).
         subobject: ClassId,
@@ -918,11 +931,13 @@ pub struct Vtt {
 #[non_exhaustive]
 pub enum PathSearchCap {
     /// A chain of direct bases reached [`MAX_HIERARCHY_PATH_DEPTH`] hops.
+    #[non_exhaustive]
     Depth {
         /// The cap.
         cap: usize,
     },
     /// The search found [`MAX_HIERARCHY_PATHS`] paths.
+    #[non_exhaustive]
     Paths {
         /// The cap.
         cap: usize,
@@ -931,6 +946,7 @@ pub enum PathSearchCap {
     /// finishing — the work bound, which the other two do not give: a
     /// target that is unreachable leaves the path count at zero while the
     /// walk enumerates the whole path space (re-review R2).
+    #[non_exhaustive]
     Steps {
         /// The cap.
         cap: usize,
@@ -1711,17 +1727,20 @@ impl Eq for RecoverOptions {}
 #[non_exhaustive]
 pub enum PeRttiError {
     /// The module's headers could not be read or are not a PE's.
+    #[non_exhaustive]
     Headers {
         /// The header walk's own sentence.
         reason: String,
     },
     /// The machine is neither AMD64 nor I386.
+    #[non_exhaustive]
     UnsupportedMachine {
         /// `IMAGE_FILE_HEADER.Machine`.
         machine: u16,
     },
     /// A section's bytes could not be read from the memory (a dump that
     /// did not capture the page the section header is on).
+    #[non_exhaustive]
     SectionUnreadable {
         /// The section's name.
         section: String,
@@ -1732,6 +1751,7 @@ pub enum PeRttiError {
     },
     /// [`crate::limits::MAX_RTTI_CLASSES`] exceeded — the image names more
     /// class-like descriptors than the reader will model.
+    #[non_exhaustive]
     TooManyClasses {
         /// How many it found.
         count: usize,
@@ -1739,6 +1759,7 @@ pub enum PeRttiError {
         cap: usize,
     },
     /// [`crate::limits::MAX_RTTI_VTABLES`] exceeded.
+    #[non_exhaustive]
     TooManyVTables {
         /// How many it found.
         count: usize,

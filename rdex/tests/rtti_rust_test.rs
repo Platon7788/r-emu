@@ -203,7 +203,11 @@ fn every_rust_fixture_table_is_read_as_the_host_lays_it() {
                     "two_adjacent_vtables" => {
                         let (vtable, _) = header_at(&info, table.name, table.va);
                         assert_eq!(slots(vtable), table.methods);
-                        assert_eq!(vtable.ended_by, VTableEnd::NextHeader { at: table.va + 32 });
+                        assert!(
+                            matches!(vtable.ended_by, VTableEnd::NextHeader { at, .. } if at == table.va + 32),
+                            "{:?}",
+                            vtable.ended_by
+                        );
                     }
                     "two_adjacent_vtables (second)" => {
                         let (vtable, header) = header_at(&info, table.name, table.va);

@@ -442,6 +442,18 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset elsewhere every comparison would skip and the gate would still
     // be green.
     ("RDEX_REQUIRE_PE_IMPORTS_MEMORY_ORACLE", "1"),
+    // `rdex/tests/import_terminator_host_oracle.rs`'s gate — task R38.2
+    // (VectRE request R38.2, IMPORT-TERMINATOR-HOSTORACLE). Its references
+    // are this host's loader, binding fixture DLLs whose import chain has a
+    // descriptor with no name or no FirstThunk, and the OS's delay-load
+    // resolver (`ResolveDelayLoadedAPI`, `ResolveDelayLoadsFromDll`) over
+    // the same shapes in a delay-load directory, each case in a child
+    // process built from `rdex/tests/win32_fixture/imports32.rs` for both
+    // widths (fix round 1: PE32 images in an i686 WoW64 child). Windows
+    // x86-64 with the `i686-pc-windows-msvc` target only; unset elsewhere, or
+    // on a host that cannot build either child, every case of that width
+    // would skip and the gate would still be green.
+    ("RDEX_REQUIRE_IMPORT_TERMINATOR_ORACLE", "1"),
     // `rdex/tests/guest_limits_host_oracle.rs`'s gate — wave 6, task H2-CD
     // (guest resource budgets). Its references are this host's own
     // vectored-handler list under a dispatch, its process handle table

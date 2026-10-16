@@ -687,7 +687,7 @@ impl Mapping {
         // (review 2a1 fix-1 m6).
         #[expect(
             unsafe_code,
-            reason = "memmap2::Mmap::map, a measured win (task ARCH-AUDIT-2a1 fix round 2, tests/piece_memory_adenland.rs on AdenLand, 1.2 GB, three interleaved rounds): the safe windowed backing at its best shape inside R37's bound (4 KiB x 8192) is 2.13 to 2.30 times slower on VectRE's scattered pointer chase (8.7-9.4 s against 4.1 s), above their 2x bar, for at most 48 MiB less growth; the SAFETY comment above is the argument, and tests/piece_memory_share_mode.rs measures its OS facts"
+            reason = "memmap2::Mmap::map, a measured win (task ARCH-AUDIT-2a1 fix round 2, tests/piece_memory_adenland.rs on AdenLand, 1.2 GB, three interleaved rounds): the safe windowed backing at its best shape inside R37's bound (4 KiB x 8192) is 2.13 to 2.30 times slower on VectRE's scattered pointer chase (8.7-9.4 s against 4.1 s), above their 2x bar, for at most 48 MiB less growth (the rounds ran on a loaded host, both backings interleaved under the same load: the ratio stands, the absolute times do not); the SAFETY comment above is the argument, and tests/piece_memory_share_mode.rs measures its OS facts"
         )]
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(missing)?;
         Ok(Mapping {

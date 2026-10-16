@@ -9,7 +9,7 @@ use super::arbiter::{Claim, Meta, Word};
 use super::{
     Ceilings, ClassRef, CrtTableKind, CrtTables, DataMapInputs, DataMapOptions, HeaderGlobal,
     HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason, PointerTableShape,
-    PointerTarget, RttiObject, ValueOrigin, Width,
+    PointerTarget, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::demangle::msvc_signature::{Builtin, MsvcSymbol, MsvcType};
@@ -243,13 +243,24 @@ pub(super) fn gather(
     // --- Imports: one claim per slot, the IAT directory as their parent.
     let mut import_slots: BTreeSet<u32> = BTreeSet::new();
     match parsed.imports_with_notes() {
-        Ok((imports, _)) => {
+        Ok((imports, notes)) => {
+            // A descriptor whose slots are not listed — names the loader
+            // overwrote (`PE0120`), the chain ended at it (`PE0121`, task
+            // R38.2) — is said, as a refused directory is.
+            for note in notes {
+                diagnostics.push(crate::diagnostics::Refusal::from(note));
+            }
             import_claims(&mut sink, imports, false, width, &mut import_slots)?;
         }
         Err(error) => refused(&mut diagnostics, "imports", error.to_string()),
     }
-    match parsed.delay_imports() {
-        Ok(imports) => import_claims(&mut sink, imports, true, width, &mut import_slots)?,
+    match parsed.delay_imports_with_diagnostics() {
+        Ok((imports, found)) => {
+            // A descriptor the walk left out is said, as a refused
+            // directory is (`PE0122`, task R38.2).
+            diagnostics.entries.extend(found.entries.iter().cloned());
+            import_claims(&mut sink, imports, true, width, &mut import_slots)?
+        }
         Err(error) => refused(&mut diagnostics, "delay imports", error.to_string()),
     }
     for (directory, kind) in [
@@ -801,11 +812,11 @@ fn exported_kind(name: &str, width: u32) -> (ItemKind, Option<u32>) {
     let rtti = |object| (ItemKind::Rtti(object), None);
     if let Some(rest) = name.strip_prefix("??_R") {
         match rest.as_bytes().first() {
-            Some(b'0') => return rtti(RttiObject::TypeDescriptor),
-            Some(b'1') => return rtti(RttiObject::BaseClassDescriptor),
-            Some(b'2') => return rtti(RttiObject::BaseClassArray),
-            Some(b'3') => return rtti(RttiObject::ClassHierarchyDescriptor),
-            Some(b'4') => return rtti(RttiObject::CompleteObjectLocator),
+            Some(b'0') => return rtti(RttiKind::TypeDescriptor),
+            Some(b'1') => return rtti(RttiKind::BaseClassDescriptor),
+            Some(b'2') => return rtti(RttiKind::BaseClassArray),
+            Some(b'3') => return rtti(RttiKind::ClassHierarchyDescriptor),
+            Some(b'4') => return rtti(RttiKind::CompleteObjectLocator),
             _ => {}
         }
     }
@@ -946,22 +957,11 @@ fn type_claims(
             let Some(start) = rva_in(image, object.va) else {
                 continue;
             };
-            let kind = match object.kind {
-                RttiKind::TypeDescriptor => RttiObject::TypeDescriptor,
-                RttiKind::ClassHierarchyDescriptor => RttiObject::ClassHierarchyDescriptor,
-                RttiKind::BaseClassArray => RttiObject::BaseClassArray,
-                RttiKind::BaseClassDescriptor => RttiObject::BaseClassDescriptor,
-                RttiKind::CompleteObjectLocator => RttiObject::CompleteObjectLocator,
-                RttiKind::TypeName => RttiObject::TypeName,
-                RttiKind::VTableGroup => RttiObject::VTableGroup,
-                RttiKind::ConstructionVTable => RttiObject::ConstructionVTable,
-                RttiKind::Vtt => RttiObject::Vtt,
-            };
             sink.push(claim(
                 start,
                 start.saturating_add(object.len),
                 ItemExtent::Stated,
-                ItemKind::Rtti(kind),
+                ItemKind::Rtti(object.kind),
                 named(&object.symbol, NameSource::Rtti),
                 Tier::Proven,
                 vec![ProofStep::RttiObject { va: object.va }],
@@ -991,7 +991,7 @@ fn type_claims(
             start,
             end,
             extent,
-            ItemKind::Rtti(RttiObject::TypeDescriptor),
+            ItemKind::Rtti(RttiKind::TypeDescriptor),
             named(&descriptor.symbol, NameSource::Rtti),
             Tier::Proven,
             vec![ProofStep::RttiObject { va: descriptor.va }],

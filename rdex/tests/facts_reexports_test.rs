@@ -763,3 +763,323 @@ fn an_images_source_is_named_through_the_facade() {
     };
     assert_eq!(named, "dump");
 }
+
+// ===========================================================================
+// R38.4 (FACTS 22): type recovery's whole vocabulary, through the facade
+// ===========================================================================
+
+/// Every type of `rtti`'s answer is named `rdex::facts::…` (task R38.4, the
+/// owner's ruling of 2026-10-16: all of them, not the two VectRE asked for),
+/// each bound to the field it is the type of, so a type that leaves the
+/// facade, or a field that changes type, does not compile here. Since fix
+/// round 1 that includes `RttiObject`, type recovery's own: the data map's
+/// enum of that name was `RttiKind` again, and is gone (the M1 ruling).
+#[test]
+fn every_type_recovery_type_is_named_through_the_facade() {
+    use rdex::facts::{
+        Abi, BaseOffset, BaseRef, Class, ClassHierarchy, HierarchyStatus, ItaniumHeader,
+        MsvcHeader, PathSearchCap, PathSearchTruncated, RttiKind, RttilessVTable, RustHeader, Slot,
+        SlotKind, SymbolSource, TypeDescriptor, TypeDescriptorId, TypeKind, VTable, VTableEnd,
+        VTableHeader, VTableKind, VptrWrite, Vtt,
+    };
+    let Some(file) = read("C:\\Windows\\System32\\combase.dll") else {
+        return;
+    };
+    let image = PeImage::load(&file).expect("combase loads");
+    let info: TypeInfo = recover_types_typed(&image, None).expect("combase's types recover");
+
+    let abis: &[Abi] = &info.abi_seen;
+    assert!(!abis.is_empty());
+    let hierarchy: &ClassHierarchy = &info.hierarchy;
+    let mut bases = 0usize;
+    for class in &info.classes {
+        let class: &Class = class;
+        let _: TypeDescriptorId = class.type_descriptor;
+        let _: &HierarchyStatus = &class.hierarchy_status;
+        for base in &class.bases {
+            let base: &BaseRef = base;
+            let _: &BaseOffset = &base.offset;
+            bases += 1;
+        }
+        for object in &class.rtti_objects {
+            let _: RttiKind = object.kind;
+        }
+        // The path search's refusal type, named by the signature it is in.
+        let searched: Result<Vec<Vec<BaseRef>>, PathSearchTruncated> =
+            hierarchy.try_paths_to(class.id, class.id);
+        if let Err(truncated) = searched {
+            let _: &PathSearchCap = &truncated.cap;
+        }
+    }
+    assert!(
+        !info.classes.is_empty(),
+        "combase carries MSVC RTTI ({bases} base entries)"
+    );
+    for descriptor in &info.type_descriptors {
+        let descriptor: &TypeDescriptor = descriptor;
+        let _: &TypeKind = &descriptor.kind;
+    }
+    let mut ended = 0usize;
+    for vtable in &info.vtables {
+        let vtable: &VTable = vtable;
+        let _: &VTableKind = &vtable.kind;
+        let _: &SymbolSource = &vtable.symbol_source;
+        match &vtable.header {
+            VTableHeader::Msvc(header) => {
+                let _: &MsvcHeader = header;
+            }
+            VTableHeader::Itanium(header) => {
+                let _: &ItaniumHeader = header;
+            }
+            VTableHeader::Rust(header) => {
+                let _: &RustHeader = header;
+            }
+            _ => {}
+        }
+        for slot in &vtable.slots {
+            let slot: &Slot = slot;
+            let _: &SlotKind = &slot.kind;
+        }
+        let end: &VTableEnd = &vtable.ended_by;
+        if matches!(
+            end,
+            VTableEnd::NextHeader { .. } | VTableEnd::NotCode { .. }
+        ) {
+            ended += 1;
+        }
+    }
+    assert!(
+        ended > 0,
+        "combase's vftables end at a header or at a word that is not code"
+    );
+    for rttiless in &info.rttiless {
+        let rttiless: &RttilessVTable = rttiless;
+        let _: &VTableEnd = &rttiless.ended_by;
+        for write in &rttiless.writes {
+            let _: &VptrWrite = write;
+        }
+    }
+    for vtt in &info.vtts {
+        let _: &Vtt = vtt;
+    }
+}
+
+/// Task R38 fix round 1, review I3: every variant **that carries fields**
+/// of every enum `rdex::facts` re-exports from `crate::rtti` is
+/// `#[non_exhaustive]` itself. The enum-level attribute lets a variant be
+/// added; it does not let a field be added to one, because a consumer can
+/// still build `BaseOffset::Fixed(0)` or match `VTableEnd::NotCode { at,
+/// value }` without `..`. Read from the sources: `facts.rs`'s `pub use
+/// crate::rtti::…` lines, and each enum's body in `rtti/mod.rs`.
+///
+/// `PeRttiError`, the refusal, is held to it too (the controller's ruling
+/// of fix round 1, the same declared break). One exception, accepted by the
+/// same ruling: `VTableHeader`'s three tuple variants. Each one's single
+/// payload is a `#[non_exhaustive]` struct (`MsvcHeader`, `ItaniumHeader`,
+/// `RustHeader`), so a field grows there without a break, and a
+/// non-exhaustive tuple variant could be matched outside rdex only as
+/// `Msvc { 0: header, .. }`.
+#[test]
+fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let facts = std::fs::read_to_string(src.join("facts.rs")).unwrap();
+    let rtti = std::fs::read_to_string(src.join("rtti/mod.rs")).unwrap();
+    // The names re-exported from crate::rtti, single or braced.
+    let mut exported = Vec::new();
+    for (at, _) in facts.match_indices("pub use crate::rtti::") {
+        let rest = &facts[at + "pub use crate::rtti::".len()..];
+        let list = rest.split(';').next().unwrap();
+        let list = list.trim().trim_start_matches('{').trim_end_matches('}');
+        exported.extend(
+            list.split(',')
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty()),
+        );
+    }
+    assert!(exported.len() >= 26, "{exported:?}");
+    // Nor `VTableHeader`'s three tuple variants: each one's one payload is a
+    // `#[non_exhaustive]` struct (`MsvcHeader`, `ItaniumHeader`,
+    // `RustHeader`), so a field grows there without a break, and a
+    // non-exhaustive tuple variant could be matched outside rdex only as
+    // `Msvc { 0: header, .. }`.
+    exported.retain(|name| name != "VTableHeader");
+    // Every source file of `rtti`, so an exported name is found where it is
+    // defined, enum or not.
+    let mut sources = rtti.clone();
+    let mut stack = vec![src.join("rtti")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path
+                    .file_name()
+                    .is_some_and(|n| n != "mod.rs" || dir != src.join("rtti"))
+            {
+                sources.push('\n');
+                sources.push_str(&std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let lines: Vec<&str> = sources.lines().collect();
+    // A name that is defined as something other than an enum: a struct, a
+    // function, a constant, a type alias, or a trait.
+    let defined_otherwise = |name: &str| {
+        lines.iter().any(|l| {
+            let l = l.trim();
+            [
+                "pub struct ",
+                "pub fn ",
+                "pub const ",
+                "pub type ",
+                "pub trait ",
+            ]
+            .iter()
+            .any(|kw| {
+                l.strip_prefix(kw).is_some_and(|rest| {
+                    rest.strip_prefix(name)
+                        .is_some_and(|after| after.starts_with([' ', '(', '{', '<', ':', ';']))
+                })
+            })
+        })
+    };
+    // Re-exported by `rtti` from a module of its own, not defined in it:
+    // `ClassId` and `VTableId` are `evidence`'s (task ARCH-AUDIT-1), both
+    // `pub u32` index newtypes, no enum among them.
+    const REEXPORTED_INTO_RTTI: &[&str] = &["ClassId", "VTableId"];
+    let mut enums: Vec<&str> = Vec::new();
+    let mut unseen: Vec<&str> = Vec::new();
+    let mut checked = 0;
+    let mut missing = Vec::new();
+    for name in &exported {
+        let header = format!("pub enum {name} {{");
+        let Some(start) = lines.iter().position(|l| l.trim() == header) else {
+            if !defined_otherwise(name) && !REEXPORTED_INTO_RTTI.contains(&name.as_str()) {
+                unseen.push(name);
+            }
+            continue;
+        };
+        enums.push(name);
+        let mut depth = 0i32;
+        for i in start..lines.len() {
+            let line = lines[i].trim();
+            if depth == 1 && !line.starts_with("///") && !line.starts_with('#') {
+                let variant = line
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                let carries = line.contains('{') || line.contains('(');
+                if !variant.is_empty() && carries {
+                    checked += 1;
+                    let marked = lines[..i]
+                        .iter()
+                        .rev()
+                        .map(|l| l.trim())
+                        .take_while(|l| l.starts_with("///") || l.starts_with('#'))
+                        .any(|l| l == "#[non_exhaustive]");
+                    if !marked {
+                        missing.push(format!("{name}::{variant}"));
+                    }
+                }
+            }
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if depth == 0 && i > start {
+                break;
+            }
+        }
+    }
+    // The names the scan could neither read as an enum nor find defined as
+    // anything else: an enum it stopped seeing (a generic parameter, a
+    // `where` clause, a moved file) is a lost measurement, so the bucket is
+    // capped at zero (review of fix round 1, N4).
+    assert!(
+        unseen.is_empty(),
+        "exported rtti names the scan found neither as `pub enum X {{` nor as another item: {unseen:?}"
+    );
+    // The enums it read, by name: the 11 exported today (VTableHeader set
+    // aside above). A new exported enum is added here when it is exported.
+    let mut found = enums.clone();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "Abi",
+            "BaseOffset",
+            "HierarchyStatus",
+            "PathSearchCap",
+            "PeRttiError",
+            "RttiKind",
+            "SlotKind",
+            "SymbolSource",
+            "TypeKind",
+            "VTableEnd",
+            "VTableKind",
+        ],
+        "the exported rtti enums the scan read"
+    );
+    assert!(
+        checked >= 21,
+        "checked {checked} field-carrying variants: the scan no longer sees them"
+    );
+    assert!(
+        missing.is_empty(),
+        "field-carrying variants of exported rtti enums without #[non_exhaustive]: {missing:?}"
+    );
+}
+
+/// Task R38 fix round 1, the controller's M1 ruling: the data map's RTTI
+/// item kind and type recovery's `RttiObject::kind` are one vocabulary,
+/// `RttiKind`, not two enums with a hand mapping between them. Over
+/// combase, every `ItemKind::Rtti` item the data map gives at an address
+/// type recovery names an RTTI object at is that object's kind, as the same
+/// value.
+#[test]
+fn the_data_maps_rtti_items_and_type_recoverys_rtti_objects_share_one_kind() {
+    use rdex::facts::{
+        DataItem, DataMapInputs, DataMapOptions, ItemKind, ParsedImage, RttiKind, RttiObject,
+        data_map,
+    };
+    let Some(file) = read("C:\\Windows\\System32\\combase.dll") else {
+        return;
+    };
+    let image = PeImage::load(&file).expect("combase loads");
+    let info: TypeInfo = recover_types_typed(&image, None).expect("combase's types recover");
+    let mut objects: HashMap<u64, RttiKind> = HashMap::new();
+    for class in &info.classes {
+        for object in &class.rtti_objects {
+            let object: &RttiObject = object;
+            objects.insert(object.va, object.kind);
+        }
+    }
+    let map = data_map(
+        &ParsedImage::new(&image),
+        &DataMapInputs::default(),
+        &DataMapOptions::default(),
+    )
+    .expect("not cancelled");
+    fn walk(items: &[DataItem], out: &mut Vec<(u32, RttiKind)>) {
+        for item in items {
+            if let ItemKind::Rtti(kind) = &item.kind {
+                out.push((item.start, *kind));
+            }
+            walk(&item.children, out);
+        }
+    }
+    let mut items = Vec::new();
+    walk(map.items(), &mut items);
+    let base = image.base();
+    let mut agreed = 0usize;
+    for (start, kind) in &items {
+        if let Some(object) = objects.get(&(base + u64::from(*start))) {
+            assert_eq!(kind, object, "the item at RVA {start:#x}");
+            agreed += 1;
+        }
+    }
+    assert!(
+        agreed > 0,
+        "no data-map RTTI item at an RTTI object's address ({} items, {} objects)",
+        items.len(),
+        objects.len()
+    );
+}

@@ -549,9 +549,64 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # MAX_DATA_PROOFS_PER_ITEM; PE0262 (the dump door's captured module
 # disagrees with its file) is a code, not an item
 + limits::MAX_DATA_PROOFS_PER_RULE
+version 22 breaking: 2026-10-16 (task R38 fix round 1, reviews I3 and M1; the block was additive for task R38.4 and is unpublished) every variant that carries fields of the type-recovery enums this block adds is #[non_exhaustive] (TypeKind::Pointer; BaseOffset::Fixed, ThroughVbtable, ThroughVtable; VTableEnd's eight; VTableKind::Construction; PathSearchCap::Depth, Paths, Steps), and so is every field-carrying variant of rtti::PeRttiError, in the facade since version 10 (Headers, UnsupportedMachine, SectionUnreadable, TooManyClasses, TooManyVTables; the controller's ruling, the same break), so a field can be added to one without a break; and data_map::RttiObject, the same nine kinds as rtti::RttiKind mapped by hand, is removed: ItemKind::Rtti carries an rtti::RttiKind, and rdex::facts::RttiObject is rtti's struct. VectRE names none of them (grep of VectRE crates/ at 35671dd1, 2026-10-16: no RttiObject, ItemKind::Rtti, RttiKind, BaseOffset, VTableKind, PathSearchCap or TypeKind; VTableEnd only in comments), and none of those rtti types was reachable through the facade before this version; VectRE matches PeRttiError::UnsupportedMachine { machine } without .. at vect-image/src/pe/types.rs:58, which becomes UnsupportedMachine { machine, .. }. And (review of fix round 1, N8) pe_imports::ImportNote::DelayDescriptorSkipped gains the field attributes, so a VA-based descriptor's name field is said to be a VA, and it and ImportNote::ChainEnded, both added by this unpublished version, are #[non_exhaustive] at variant level; VectRE matches only ImportNote::NoNameTable { slots: n, .. } (vect-image/src/imports.rs:124), unchanged.
+baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
+# The vocabulary TypeInfo's fields are written in (task R38.4, VectRE
+# request R38.4 and the owner's ruling of 2026-10-16: every type of type
+# recovery's answer, not only VTableEnd and RttilessVTable).
+# pointer_tables::TableEnd, the third type VectRE named, has been here since
+# version 1. VTableHeader's three tuple variants are not marked: each one's
+# one payload is a non_exhaustive struct
++ rtti::Abi
++ rtti::BaseOffset
++ rtti::BaseRef
++ rtti::Class
++ rtti::ClassHierarchy
++ rtti::HierarchyStatus
++ rtti::ItaniumHeader
++ rtti::MsvcHeader
++ rtti::PathSearchCap
++ rtti::PathSearchTruncated
++ rtti::RttiKind
++ rtti::RttiObject
++ rtti::RttilessVTable
++ rtti::RustHeader
++ rtti::Slot
++ rtti::SlotKind
++ rtti::SymbolSource
++ rtti::TypeDescriptor
++ rtti::TypeDescriptorId
++ rtti::TypeKind
++ rtti::VTable
++ rtti::VTableEnd
++ rtti::VTableHeader
++ rtti::VTableKind
++ rtti::VptrWrite
++ rtti::Vtt
+# The data map's RTTI kind is type recovery's (the controller's M1 ruling,
+# fix round 1): the enum that copied it is gone, the variant carries the
+# original
+- data_map::RttiObject
+~ data_map::ItemKind
+# PeRttiError's field-carrying variants are #[non_exhaustive] (the
+# controller's ruling of fix round 1, the same break)
+~ rtti::PeRttiError
+# ImportNote's two R38.2 variants: variant-level non_exhaustive, and
+# DelayDescriptorSkipped's attributes (review of fix round 1, N8)
+~ pe_imports::ImportNote
+# Task R38.2 folded in before publication (VectRE request R38.2,
+# IMPORT-TERMINATOR-HOSTORACLE): the import chain ends at a descriptor with
+# no Name or no FirstThunk and a delay-load descriptor with no name or no
+# IAT is left out, as the host does at both widths, each named Degraded
+# (PE0121, PE0122; ImportNote::ChainEnded and ::DelayDescriptorSkipped, two
+# variants of the non_exhaustive ImportNote, none an item of its own); the
+# memory door of the delay-load directory gains the diagnostics door the
+# file door has. Fix round 1 adds the method
+# ParsedImage::with_delay_imports_and_diagnostics (not an item of its own)
++ pe_imports::read_pe_delay_imports_from_memory_with_diagnostics
 
-version 22 additive 2026-10-16 (task ARCH-AUDIT-2a1, the process-snapshot door VectRE signed off on 2026-10-16 (vectre-41); written as 22 on the task branch, renumbered 23 by the controller when it merges after task R38's 22; unpublished until then)
-baseline: 22516bdf70147b664149036092bf545eca5d102b
+version 23 additive 2026-10-16 (task ARCH-AUDIT-2a1, the process-snapshot door VectRE signed off on 2026-10-16 (vectre-41); written as 22 on the task branch and renumbered 23 when it merged after task R38's 22; unpublished)
+baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 # One process as captured, by any producer: a minidump (ProcessSnapshot::of_minidump,
 # MinidumpLoader::snapshot, a method, not an item) or file pieces (from_parts); memory
 # asked by the origins a question accepts; origin_at reads no byte

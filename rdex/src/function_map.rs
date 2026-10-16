@@ -1248,8 +1248,11 @@ impl FunctionMap {
     /// directory's refusal, read or handed in, is named as `PE0091` exactly
     /// as [`of`](Self::of) names it. Handing in the imports **with their
     /// notes** matters for an image read back from memory
-    /// (`ImageSource::Mapped` or `Dump`): each note is a `PE0120` here, and
-    /// notes dropped on the way in are a `PE0120` lost. What a handed-in
+    /// (`ImageSource::Mapped` or `Dump`), and for any image whose import chain
+    /// ends at a descriptor short of its terminator: each note is a `PE0120`
+    /// (names the loader overwrote) or a `PE0121` (the chain ended, task
+    /// R38.2) here, and
+    /// notes dropped on the way in are entries lost. What a handed-in
     /// import table cannot carry: the `PE0016` entries of the walk's reads
     /// from a zeroed tail, over an image loaded under
     /// `TruncatedFilePolicy::MapWhatIsThere` ([`ParsedImage::with_imports`]).
@@ -2867,8 +2870,12 @@ fn discover(
         for slot in load_config_pointer_slots(image) {
             loader_written.push((slot, slot.saturating_add(8)));
         }
-        match parsed.delay_imports() {
-            Ok(delay) => {
+        match parsed.delay_imports_with_diagnostics() {
+            Ok((delay, found)) => {
+                // A descriptor the walk left out (`PE0122`, task R38.2) and
+                // a table read from a zeroed tail (`PE0016`) are said here,
+                // where a refused directory is.
+                b.diagnostics.entries.extend(found.entries.iter().cloned());
                 loader_written.extend(
                     delay
                         .iter()
