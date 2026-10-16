@@ -846,8 +846,9 @@ mod tests {
     /// read, so two threads touching two pieces of one file for the first
     /// time do not share a file cursor and cannot cache each other's bytes,
     /// which a cell would then serve as captured for good. 64 pieces of one
-    /// file on a share (so read, not mapped), each page's bytes its own, 8
-    /// threads touching them in different orders, 20 rounds.
+    /// local file, read by the fallback (built directly, as the test below
+    /// does, so no share is needed: review 2a1 fix 1 N4), each page's bytes
+    /// its own, 8 threads touching them in different orders, 20 rounds.
     #[test]
     fn concurrent_first_touches_of_one_files_pieces_read_each_its_own_bytes() {
         const PAGES: u64 = 64;
@@ -858,30 +859,30 @@ mod tests {
         let byte = |at: u64| ((at >> 12) as u8).wrapping_mul(31) ^ (at as u8);
         let bytes: Vec<u8> = (0..PAGES * 0x1000).map(byte).collect();
         std::fs::write(&path, bytes).unwrap();
-        let Some(unc) = through_the_share(&path).filter(|unc| reachable(unc)) else {
-            eprintln!(
-                "{} is not reachable through its drive's administrative share here; not measured",
-                path.display()
-            );
-            let _ = std::fs::remove_dir_all(dir);
-            return;
-        };
         let base = 0x10_0000u64;
         let wrong = std::sync::Mutex::new(Vec::new());
         for round in 0..20 {
-            let pieces = (0..PAGES)
-                .map(|i| {
-                    Piece::new(
-                        base + i * 0x1000,
-                        0x1000,
-                        &unc,
-                        i * 0x1000,
-                        Permission::READ,
-                    )
-                })
-                .collect();
-            let memory = PieceMemory::map(pieces, AddressWidth::Bits64).unwrap();
-            assert_eq!(memory.mapped_files(), 0, "the share's file was mapped");
+            let memory = PieceMemory {
+                pieces: (0..PAGES)
+                    .map(|i| {
+                        Piece::new(
+                            base + i * 0x1000,
+                            0x1000,
+                            &path,
+                            i * 0x1000,
+                            Permission::READ,
+                        )
+                    })
+                    .collect(),
+                mapping_of: vec![0; PAGES as usize],
+                mappings: vec![Mapping {
+                    map: None,
+                    file: std::fs::File::open(&path).unwrap(),
+                    len: PAGES * 0x1000,
+                }],
+                cells: (0..PAGES).map(|_| OnceLock::new()).collect(),
+            };
+            assert_eq!(memory.mapped_files(), 0, "the fallback mapped the file");
             std::thread::scope(|scope| {
                 for thread in 0..8u64 {
                     let (memory, wrong) = (&memory, &wrong);
