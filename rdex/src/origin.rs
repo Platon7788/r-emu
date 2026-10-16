@@ -472,7 +472,7 @@ impl Painter {
         ranges: &[(u32, u32, T)],
         f: impl Fn(Origin, T) -> Option<Origin>,
     ) {
-        let mut out: Vec<(u32, u32, Origin)> = Vec::with_capacity(self.spans.len());
+        let mut out: Vec<(u32, u32, Origin)> = Vec::new();
         let mut next = 0usize;
         for &(start, stop, origin) in &self.spans {
             let mut at = start;

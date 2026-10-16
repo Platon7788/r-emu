@@ -64,6 +64,8 @@
 //! [`classify_differences_for_oracle`] are the oracle's test hooks.
 
 use anyhow::{Result, anyhow, bail};
+
+use crate::limits::MAX_LOADER_WRITTEN_RANGES;
 use object::pe;
 
 use crate::pe_exports::{PeExportTarget, read_pe_exports};
@@ -250,18 +252,6 @@ impl Reader<'_> {
         Ok(rva as u32)
     }
 }
-
-/// How many ranges [`loader_written_ranges_with`] derives from one image at
-/// most (review 2a1 A I9). Sized 2026-10-16: a module's ranges are its IAT
-/// and delay-IAT slots (each held to `MAX_IAT_SLOTS`, 2^20, already), a
-/// handful of load-config slots, and one per DVRT `rel32` site, which no other
-/// ceiling bounds (2 bytes of file each, so a 1 GiB image could declare 5 x
-/// 10^8). The Q1 corpus (124 dumps, 4,112 modules) had 1,660 `rel32` sites in
-/// all, and its largest IAT a few thousand slots; 2^21 is two IATs at their
-/// own ceiling. Cost: 12 bytes a range, 24 MiB at the ceiling, plus the
-/// origin table's spans (one per range at most). Crate-private: it bounds an
-/// internal table, and a module past it is named by its `PE0278` note.
-const MAX_LOADER_WRITTEN_RANGES: usize = 1 << 21;
 
 /// Where [`loader_written_ranges_with`] puts the ranges: the ceiling and the
 /// cancel probe are asked on every one.

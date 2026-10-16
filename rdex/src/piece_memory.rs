@@ -624,25 +624,21 @@ impl Mapping {
     /// file changed under a volume that does not hold writers off). The
     /// buffer grows by what was read, a mebibyte at a time.
     fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
-        const STEP: u64 = 1 << 20;
+        const STEP: usize = 1 << 20;
         let mut bytes: Vec<u8> = Vec::new();
+        let mut chunk = vec![0u8; STEP];
         while (bytes.len() as u64) < len {
-            let start = bytes.len();
-            let step = (len - start as u64).min(STEP) as usize;
-            bytes.resize(start + step, 0);
-            let mut filled = 0;
-            while filled < step {
-                let at = offset + (start + filled) as u64;
-                let n = read_at(&self.file, &mut bytes[start + filled..start + step], at)
-                    .map_err(|error| format!("reading at offset {at:#x}: {error}"))?;
-                if n == 0 {
-                    return Err(format!(
-                        "{len:#x} bytes at offset {offset:#x} were asked and the file ends after {:#x}",
-                        start + filled
-                    ));
-                }
-                filled += n;
+            let want = (len - bytes.len() as u64).min(STEP as u64) as usize;
+            let at = offset + bytes.len() as u64;
+            let n = read_at(&self.file, &mut chunk[..want], at)
+                .map_err(|error| format!("reading at offset {at:#x}: {error}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "{len:#x} bytes at offset {offset:#x} were asked and the file ends after {:#x}",
+                    bytes.len()
+                ));
             }
+            bytes.extend_from_slice(&chunk[..n]);
         }
         Ok(bytes)
     }

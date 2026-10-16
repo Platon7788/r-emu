@@ -1728,9 +1728,8 @@ mod oracle {
         use super::synth_dump::{Dump, Module};
         let dir = run_dir("fr1-wow64");
         let wow64 = Path::new(r"C:\Windows\SysWOW64\kernel32.dll");
-        let Ok(file) = std::fs::read(wow64) else {
-            panic!("this host has no SysWOW64 kernel32.dll; the parity oracle needs one");
-        };
+        let file = std::fs::read(wow64)
+            .unwrap_or_else(|e| panic!("{}: {e}; the parity oracle needs it", wow64.display()));
         let image = PeImage::load(&file).unwrap();
         let rsds = rdex::read_pe_debug_directory(&image)
             .ok()
