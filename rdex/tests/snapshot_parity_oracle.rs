@@ -34,6 +34,8 @@ mod dump_fixture;
 mod pe_fixture;
 #[path = "shared_tmp/mod.rs"]
 mod shared_tmp;
+#[path = "synth_dump/mod.rs"]
+mod synth_dump;
 
 const STRICT: &str = "RDEX_REQUIRE_SNAPSHOT_PARITY_ORACLE";
 
@@ -725,6 +727,80 @@ mod oracle {
         with_tally(|t| t.modules.insert("z", 1));
     }
 
+    /// The minidump producer: a dump this test writes byte by byte, listing
+    /// the System32 samples with their header page and one code page
+    /// captured. `of_minidump` answers what `from_parts` answers: `Captured`
+    /// where the dump holds bytes, the file's origins elsewhere, and (g)
+    /// holds.
+    fn minidump_leg() {
+        let dir = run_dir("m");
+        let mut dump = super::synth_dump::Dump::default();
+        let mut modules = Vec::new();
+        for (sample, architecture, _) in samples(&dir, "m") {
+            if architecture != ProcessArchitecture::X64 {
+                continue;
+            }
+            let Some((code_rva, _)) =
+                section_where(&sample.image, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_EXECUTE)
+            else {
+                continue;
+            };
+            let rsds = rdex::read_pe_debug_directory(&sample.image)
+                .ok()
+                .and_then(|entries| {
+                    entries.into_iter().find_map(|entry| match entry.payload {
+                        rdex::DebugPayload::CodeView(info) => Some((info.guid, info.age)),
+                        _ => None,
+                    })
+                });
+            dump.modules.push(super::synth_dump::Module {
+                path: sample.path.to_string_lossy().into_owned(),
+                base: sample.base,
+                size_of_image: sample.size as u32,
+                time_date_stamp: sample.image.time_date_stamp(),
+                rsds,
+            });
+            dump.memory
+                .push((sample.base, sample.bytes[..0x1000].to_vec()));
+            let code = code_rva as usize;
+            dump.memory.push((
+                sample.base + code_rva as u64,
+                sample.bytes[code..code + 0x1000].to_vec(),
+            ));
+            modules.push((sample, code_rva));
+        }
+        let path = dump.write(&dir, "m.dmp");
+        let loader = rdex::MinidumpLoader::load(&path).expect("the synthetic dump loads");
+        let snapshot = loader.snapshot(&files()).expect("of_minidump");
+        assert_eq!(
+            snapshot.producer(),
+            rdex::process_snapshot::SnapshotProducer::Minidump
+        );
+        for (sample, code_rva) in &modules {
+            let label = format!("(m) {}", sample.name);
+            let captured = snapshot.origin_at(sample.base + u64::from(*code_rva));
+            let inferred = snapshot.origin_at(sample.base + u64::from(*code_rva) + 0x1000);
+            if captured.origin != Origin::Captured
+                || !matches!(
+                    inferred.origin,
+                    Origin::FileInferred
+                        | Origin::FileInitial(_)
+                        | Origin::ZeroFill
+                        | Origin::Reserved
+                )
+            {
+                with_tally(|t| {
+                    t.failures.push(format!(
+                        "{label}: the captured code page is {:?}, the page after it {:?}",
+                        captured.origin, inferred.origin
+                    ))
+                });
+            }
+            origin_agrees_with_read(&snapshot, sample.base, sample.base + sample.size, &label);
+        }
+        with_tally(|t| t.modules.insert("m", modules.len()));
+    }
+
     // -----------------------------------------------------------------------
     // Leg (f): producer edits
     // -----------------------------------------------------------------------
@@ -1010,6 +1086,7 @@ mod oracle {
         d_a_captured_section_table_that_differs_sets_the_file_aside();
         e_a_captured_change_is_classified_by_the_origin_table();
         uncaptured_headers_and_read_only_zero_fill_are_inferred_and_zero_fill();
+        minidump_leg();
         f_a_producers_declared_edits_are_their_own_origin_and_keep_identity_and_layout();
         with_tally(|t| {
             eprintln!(
