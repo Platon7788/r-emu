@@ -386,8 +386,9 @@ const SELF_DUMPS: &[&str] = &[
     "write_helper_self_dump(",
 ];
 
-/// The doors that run the header sweep over a dump.
-const SWEEPS: &[&str] = &[".hidden_modules", ".module_set("];
+/// The doors that run the header sweep over a dump (`.module_set` is
+/// `module_set` and `module_set_with`, `.hidden_modules` its three doors).
+const SWEEPS: &[&str] = &[".hidden_modules", ".module_set"];
 
 /// Test binaries that dump themselves and sweep the dump but assert nothing
 /// on what the sweep finds: `(file, why)`.
