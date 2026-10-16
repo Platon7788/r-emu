@@ -590,10 +590,12 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + limits::MAX_SNAPSHOT_PIECES
 + limits::MAX_SNAPSHOT_MODULES
 + limits::MAX_SNAPSHOT_THREADS
-# Not items of their own: DiskImageOutcome::SetAsideByLayout, IdentityCheck::
+# Not items of their own: DiskImageOutcome::SetAsideByLayout and (fix round 1)
+# DiskImageOutcome::NoIdentity, IdentityCheck::
 # RsdsMatchedSizeOfImageEdited, DiskImageRefusal::IdentityUndecidable and
 # TebProof::DeclaredByProducer, each added at the end of its non_exhaustive enum (the
-# first three answered by the snapshot only; the disk-image search and its vocabulary
+# first four answered by the snapshot only, SetAsideByLayout also by the layout check the
+# census and the call stacks walk, never by memory_with_disk_images; the disk-image search and its vocabulary
 # moved down to a crate-private module, every item at its old path through a pub use);
 # MinidumpLoader::memory_with_disk_images deprecated (kept exact, pinned by
 # tests/old_disk_view.recorded); the behaviour changes O3 (ImageMemory refuses a page a
