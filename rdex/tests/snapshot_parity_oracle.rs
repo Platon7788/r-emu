@@ -1105,6 +1105,21 @@ mod oracle {
                 t.skipped.len(),
                 t.skipped.join("\n")
             );
+            for (leg, floor) in [
+                ("a", 5),
+                ("bc", 5),
+                ("d", 5),
+                ("e", 1),
+                ("f", 1),
+                ("m", 4),
+                ("z", 1),
+            ] {
+                let ran = t.modules.get(leg).copied().unwrap_or(0);
+                assert!(
+                    ran >= floor,
+                    "leg ({leg}) ran on {ran} modules, the floor is {floor}"
+                );
+            }
             assert!(
                 t.checked >= MIN_SPANS_CHECKED,
                 "{} spans checked, floor {MIN_SPANS_CHECKED}",
