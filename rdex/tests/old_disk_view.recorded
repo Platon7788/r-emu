@@ -1,0 +1,29 @@
+# The old disk view (MinidumpLoader::memory_with_disk_images), pinned by
+# tests/old_disk_view_pin.rs at task ARCH-AUDIT-2a1 step 1. Task 2a1 must keep
+# this file byte-identical; re-blessing it is forbidden in that task.
+host-file C:\Windows\System32\ntdll.dll sha256=e758fa414086189b0df0b569750d1e4e164ee1a43598d758536acec159a5f3e5
+host-file C:\Windows\System32\kernel32.dll sha256=9708e1b96005da3e3170991fdfd4fff46fd2362d01c726e51bdf53c24c07b46b
+host-file C:\Windows\System32\KernelBase.dll sha256=7131d449316ce66a5059f9d07265b2baec91000741e897bae4dda804c13a4972
+host-file C:\Windows\System32\user32.dll sha256=5a232dd5d716cbd4f8df7f42d03fb9148c815836a00e3039ba607fbf83dc9223
+host-file C:\Windows\System32\ucrtbase.dll sha256=2c08e77f86b0953cffa505bdbe64e87ecb7c088db65d5acb9a2eee65a32565ef
+host-file C:\Windows\System32\combase.dll sha256=b981c5da2d9868a74fd99e55455e7306fa39d510eb00d20bdc21895c0a8e1f77
+host-file C:\Windows\SysWOW64\ntdll.dll sha256=00eb466674050c7e80b19a2e4f2f095a755a368e315c6879f5e60d7e5b67c7c0
+host-file C:\Windows\SysWOW64\kernel32.dll sha256=8fce3e55da4919423661e89d53434797b0c2f6b488a4ae0317285b57633326b0
+host-file C:\Windows\SysWOW64\KernelBase.dll sha256=023252a29c96f98203bc45fec8cb0d7dbc5a5ee0525e44e26ae7ccee070bd8a4
+captures 0 ntdll.dll base=7ff700000000 size=267000 outcome=Found(C:\Windows\System32\ntdll.dll, RsdsMatched) spans=H:0-1cc000,A:1cc000-1d5000,H:1d5000-1e6000,A:1e6000-1ea000,H:1ea000-267000 sha256=ba14bf84f563e8fc700acb3090260badd9963312c2ce62b287a7b574b654184f
+captures 1 kernel32.dll base=7ff701000000 size=c9000 outcome=Found(C:\Windows\System32\kernel32.dll, RsdsMatched) spans=H:0-88ff8,A:88ff8-8bb00,H:8bb00-bf000,A:bf000-c1000,H:c1000-c6000,A:c6000-c7000,H:c7000-c9000 sha256=0a4ce3d7da0d371f46533818b5ccdfc2e753f57a7ff1d7a7601c62bcdf46001f
+captures 2 KernelBase.dll base=7ff702000000 size=3f1000 outcome=Found(C:\Windows\System32\KernelBase.dll, RsdsMatched) spans=H:0-2906f0,A:2906f0-291e50,H:291e50-398000,A:398000-3a3000,H:3a3000-3b6000,A:3b6000-3b7000,H:3b7000-3f1000 sha256=938a689abb31d0c892ac938287fb06e0b65f33bab6be054a2d4e307fb575a667
+captures 3 user32.dll base=7ff703000000 size=1c5000 outcome=Found(C:\Windows\System32\user32.dll, RsdsMatched) spans=H:0-ab000,A:ab000-ad238,H:ad238-cf000,A:cf000-d2000,H:d2000-da000,A:da000-db000,H:db000-1c5000 sha256=42f59e90a8fb913a76c265c782f56177e58e068e9139e8966637b102ef31346d
+captures 4 ucrtbase.dll base=7ff704000000 size=14b000 outcome=Found(C:\Windows\System32\ucrtbase.dll, RsdsMatched) spans=H:0-fc638,A:fc638-fcb98,H:fcb98-138000,A:138000-13a000,H:13a000-148000,A:148000-149000,H:149000-14b000 sha256=47220f8aae92790788ec30a204c5d6c7d606e3bd90fbef50ac95d9b07d659298
+captures 5 combase.dll base=7ff705000000 size=382000 outcome=Found(C:\Windows\System32\combase.dll, RsdsMatched) spans=H:0-2b1260,A:2b1260-2b2508,H:2b2508-330000,A:330000-337000,H:337000-360000,A:360000-361000,H:361000-382000 sha256=7643601f45bd39ceca5421fb1625d691e7dd3ef3402678e156a744917423f058
+refusals 0 kernel32.dll base=7ff800000000 size=c9000 outcome=Refused(IdentityMismatch, C:\Windows\System32\kernel32.dll, TimeDateStamp 0x10824ec0, the dump recorded 0x10824ec1) spans=H:0-1000,A:1000-c9000 sha256=5aba9adf258537c2cc7eac257a0683972a66d53ab5c250bc87b6ef56263cefd3
+refusals 1 kernel32.dll base=7ff810000000 size=c9000 outcome=Refused(IdentityMismatch, C:\Windows\System32\kernel32.dll, RSDS [de, 45, b7, f7, 69, 7a, 1b, ef, 7c, 8b, e0, c4, fd, ed, 10, a1] age 1, the dump recorded [21, 45, b7, f7, 69, 7a, 1b, ef, 7c, 8b, e0, c4, fd, ed, 10, a1] age 1) spans=A:0-c9000 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+refusals 2 kernel32.dll base=7ff820000000 size=c9000 outcome=Refused(RecordedPathRefused, Unc) spans=A:0-c9000 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+refusals 3 kernel32.dll base=7ff830000000 size=c9000 outcome=Refused(RecordedPathRefused, Relative) spans=A:0-c9000 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+refusals 4 kernel32.dll base=7ff840000000 size=c9000 outcome=NoFileMatches spans=A:0-c9000 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+refusals 5 ntdll.dll base=7ff850000000 size=267000 outcome=Found(C:\Windows\System32\ntdll.dll, NoRsdsInDump) spans=H:0-1cc000,A:1cc000-1d5000,H:1d5000-1e6000,A:1e6000-1ea000,H:1ea000-267000 sha256=05390e2db749d160e5f6cba347cf1f53884f34d7e4095f50f7cf9bdeb876c268
+refusals 6 ntdll.dll base=7ff860000000 size=267000 outcome=Found(C:\Windows\System32\ntdll.dll, RsdsMatched) spans=H:0-1cc000,A:1cc000-1d5000,H:1d5000-1e6000,A:1e6000-1ea000,H:1ea000-267000 sha256=ac41e6b6ec0850e6cb378ab8ab55f288cf5394faa3aa43c492fb3f5b213bc485
+refusals 7 kernel32.dll base=7ff860000000 size=c9000 outcome=Found(C:\Windows\System32\ntdll.dll, RsdsMatched) spans=H:0-c9000 sha256=7d06f0b7de7013c51c7e5705f8926a84de414ee73938f25ffed57fe703570528
+wow64 0 ntdll.dll base=70000000 size=1bf000 outcome=Found(C:\Windows\SysWOW64\ntdll.dll, RsdsMatched) spans=H:0-136000,A:136000-13d000,H:13d000-1bf000 sha256=db42ff1b03bc872f68eda8d9c56d27e3e18fdb03963e0666f427cb7b473fd352
+wow64 1 kernel32.dll base=71000000 size=f0000 outcome=Found(C:\Windows\SysWOW64\kernel32.dll, RsdsMatched) spans=H:0-1000,A:1000-10000,H:10000-80da0,A:80da0-822f8,H:822f8-b0000,A:b0000-d0000,H:d0000-f0000 sha256=f8b0b969d76ab1da8249c360a2ca75fc693f30297dfe94a71d1937bc3ca142d1
+wow64 2 KernelBase.dll base=72000000 size=2c8000 outcome=Found(C:\Windows\SysWOW64\KernelBase.dll, RsdsMatched) spans=H:0-400,A:400-1000,H:1000-273000,A:273000-27db90,H:27db90-283000,A:283000-284000,H:284000-2c8000 sha256=b9c45f6051c39d4abf8242c89469e052ed792d172272314d1dee8dedfe8a1a2b

@@ -355,6 +355,14 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Windows x86-64 with the compilers; unset elsewhere every comparison
     // would skip and the gate would still be green.
     ("RDEX_REQUIRE_LOADED_IMAGE_ORACLE", "1"),
+    // `rdex/tests/old_disk_view_pin.rs`'s gate — task ARCH-AUDIT-2a1. Its
+    // references are the record written at the pin commit
+    // (`old_disk_view.recorded`, over synthetic dumps of this host's System32
+    // and SysWOW64 DLLs) and the view's documented rule restated from public
+    // items, over those dumps and a MiniDumpNormal dump of the test process.
+    // Windows x86-64 only; unset elsewhere it would skip and the gate would
+    // still be green.
+    ("RDEX_REQUIRE_OLD_DISK_VIEW_PIN", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the
