@@ -87,6 +87,32 @@ fn a_comment_that_swallowed_the_next_line_is_found() {
     assert_eq!(escaped_newlines_in(&source), vec![(2, 17)]);
 }
 
+/// Review 2a1 fix 1 m9: a swallowed line with no indentation (a top-level
+/// item, a doc line, an attribute) is the same defect.
+#[test]
+fn a_swallowed_line_with_no_indentation_is_found() {
+    let e = escape();
+    for (source, column) in [
+        (format!("// a comment{e}fn f() {{}}\n"), 13),
+        (format!("//! a module doc{e}//! more\n"), 17),
+        (format!("use a::b;{e}#[test]\n"), 10),
+        (format!("}}{e} pub fn g() {{}}\n"), 2),
+    ] {
+        assert_eq!(
+            escaped_newlines_in(&source),
+            vec![(1, column)],
+            "{source:?}"
+        );
+    }
+}
+
+/// Words in backticks that begin with `n` are not the shape.
+#[test]
+fn a_word_beginning_with_n_in_backticks_is_not_the_shape() {
+    let source = "/// `new` makes one; `nonzero` and `n_items`, then `next()`.\n";
+    assert_eq!(escaped_newlines_in(source), Vec::new());
+}
+
 #[test]
 fn a_variable_named_n_in_backticks_is_not_the_shape() {
     let source = "/// Charge `n`  steps; `n` is at most PIECE.\n";
