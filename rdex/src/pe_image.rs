@@ -2648,6 +2648,20 @@ impl<'a> ImageMemory<'a> {
     fn contains(&self, addr: u64) -> bool {
         addr >= self.image.base() && addr - self.image.base() < self.image.size_of_image()
     }
+
+    /// Of the image read back out of a memory, the range holding `rva` the
+    /// memory did not hold: `Err(end)`; else `Ok(next)`, where the next
+    /// such range starts (`u64::MAX` when none). Empty for a file image
+    /// (task ARCH-AUDIT-2a1, O3).
+    fn absent(&self, rva: u64) -> Result<u64, u64> {
+        let absent = &self.image.absent;
+        let index = absent.partition_point(|&(from, len)| u64::from(from) + u64::from(len) <= rva);
+        match absent.get(index) {
+            Some(&(from, len)) if u64::from(from) <= rva => Err(u64::from(from) + u64::from(len)),
+            Some(&(from, _)) => Ok(u64::from(from)),
+            None => Ok(u64::MAX),
+        }
+    }
 }
 
 impl MemoryTrait for ImageMemory<'_> {
@@ -2659,8 +2673,16 @@ impl MemoryTrait for ImageMemory<'_> {
         if !self.contains(addr) {
             return None;
         }
+        // A page the memory an image was read back from did not hold is no
+        // region: a read of it fails as unmapped, naming the address (task
+        // ARCH-AUDIT-2a1, O3; it lent zeros before), and a region stops
+        // where the next such page starts.
+        let next_absent = self.absent(addr - self.image.base()).ok()?;
         let rva = usize::try_from(addr - self.image.base()).ok()?;
         let chunk = self.image.image().view_at(rva)?;
+        let chunk = &chunk[..chunk
+            .len()
+            .min(usize::try_from(next_absent - rva as u64).unwrap_or(usize::MAX))];
         // A region ends at or below the top of the address space: an image
         // mapped where `base + SizeOfImage` passes it (the lenient loader
         // maps one) answers up to the last address, and not past it — a
@@ -2694,13 +2716,21 @@ impl MemoryTrait for ImageMemory<'_> {
         if addr >= top {
             return Stretch::Absent { end: u64::MAX };
         }
+        let next_absent = match self.absent(addr - base) {
+            Err(end) => {
+                return Stretch::Absent {
+                    end: base.saturating_add(end),
+                };
+            }
+            Ok(next) => base.saturating_add(next),
+        };
         let Some((held, end)) = usize::try_from(addr - base)
             .ok()
             .and_then(|rva| self.image.image().stretch_at(rva))
         else {
             return Stretch::Unknown;
         };
-        let end = base.saturating_add(end as u64);
+        let end = base.saturating_add(end as u64).min(next_absent);
         if held {
             Stretch::Held { end }
         } else {
@@ -2709,7 +2739,7 @@ impl MemoryTrait for ImageMemory<'_> {
     }
 
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
-        if self.contains(addr) {
+        if self.contains(addr) && self.absent(addr - self.image.base()).is_ok() {
             Ok(Permission::READ)
         } else {
             Err(EmulatorError::UnmappedMemory {
