@@ -27,6 +27,8 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("demangle", 0),
     ("pe_provenance", 0),
     ("minidump_memory", 0),
+    // Captured memory as pieces of files, mapped (task ARCH-AUDIT-2a1, R37.1).
+    ("piece_memory", 0),
     ("byte_source", 0),
     // 1 readers: one format each, from bytes or from memory.
     ("pe_file", 1),

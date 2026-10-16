@@ -231,6 +231,16 @@
 //! | `PE0260` | `relocations-stripped` | Note | the image has no base relocations (stripped, or no relocation directory): no word is proven a pointer by one (task K3b) |
 //! | `PE0261` | `data-not-captured` | Degraded | a dump does not capture bytes of a module's data section that no file can stand in for (a writable section, or a module whose file is not on this machine): the items over them carry `ValueOrigin::NotCaptured` and no current value; the message names the section and the bytes missing (task K3g) |
 //! | `PE0262` | `dump-image-differs-from-file` | Degraded / Note | the dump door's module, as the process had it, disagrees with its file on disk, whose identity (`TimeDateStamp`, `SizeOfImage`, `RSDS`) the disk-image search accepted: as `Degraded`, the captured section table differs from the file's, or the captured headers are not a PE's and the file's headers lay the captured pages out, and the file is set aside and fills no page; as a `Note`, captured bytes of the headers or of a section the file stands in for differ from the file's, counted per section. The captured bytes win either way (task K3h-g) |
+//! | `PE0270` | `pieces-overlap` | Refused | two pieces handed to `PieceMemory::map` share an address; the whole set is refused (task ARCH-AUDIT-2a1) |
+//! | `PE0271` | `piece-beyond-address-width` | Refused | a piece ends past the snapshot's address width (2^32, or 2^57 for 64 bits), or its end overflows |
+//! | `PE0272` | `piece-empty` | Refused | a piece of no bytes |
+//! | `PE0273` | `piece-file-missing` | Refused | a piece's file is not there or cannot be opened, with the OS error |
+//! | `PE0274` | `piece-file-short` | Refused | a piece's `offset + len` passes its file's length |
+//! | `PE0275` | `piece-file-held-for-writing` | Refused | a piece's file is open for writing elsewhere, so it is not mapped: a mapped file that changes is undefined behaviour |
+//! | `PE0276` | `too-many-pieces` | Refused | more pieces than `MAX_SNAPSHOT_PIECES`, refused before any is opened |
+//! | `PE0277` | `snapshot-refused` | Refused | a process snapshot's parts refused as a whole: modules overlapping, a module or stack past the address width, a thread id twice, more modules or threads than their ceilings, or the pieces' own refusal |
+//! | `PE0278` | `snapshot-fact-unsettled` | Degraded / Note | a fact of a snapshot's module or process its producer's data could not settle: the loader's ranges of a file not derivable (the file is not used), no identity to check a file against, the loader's entry point not captured, a declared PEB the TEBs contradict (the proof wins) |
+//! | `PE0279` | `structure-on-absent-page` | Degraded / Note | a structure a reader dropped because a page it lies on is not held by the memory it read (task ARCH-AUDIT-2a1, item (c)) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1082,6 +1092,35 @@ pub const DATA_NOT_CAPTURED: &str = "PE0261";
 /// disk: the captured bytes win, and the file is set aside when the section
 /// tables differ (task K3h-g).
 pub const DUMP_IMAGE_DIFFERS_FROM_FILE: &str = "PE0262";
+
+// Task ARCH-AUDIT-2a1: the process snapshot. Item 2 of the architecture audit
+// holds `PE0270`..`PE0289`: `PE0270`..`PE0279` this task, the upper half for
+// task 2a2's dumper folder.
+
+/// `PE0270`. Two captured pieces share an address (`PieceRefusal::Overlap`).
+pub const PIECES_OVERLAP: &str = "PE0270";
+/// `PE0271`. A piece ends past the address width, or its end overflows.
+pub const PIECE_BEYOND_ADDRESS_WIDTH: &str = "PE0271";
+/// `PE0272`. A piece of no bytes.
+pub const PIECE_EMPTY: &str = "PE0272";
+/// `PE0273`. A piece's file is not there or cannot be opened.
+pub const PIECE_FILE_MISSING: &str = "PE0273";
+/// `PE0274`. A piece runs past its file's end.
+pub const PIECE_FILE_SHORT: &str = "PE0274";
+/// `PE0275`. A piece's file is open for writing elsewhere, so it is not mapped.
+pub const PIECE_FILE_HELD_FOR_WRITING: &str = "PE0275";
+/// `PE0276`. More pieces than `MAX_SNAPSHOT_PIECES`.
+pub const TOO_MANY_PIECES: &str = "PE0276";
+/// `PE0277`. A snapshot's parts refused as a whole (`SnapshotRefusal`).
+pub const SNAPSHOT_REFUSED: &str = "PE0277";
+/// `PE0278`. A fact of a snapshot's module or process the producer's data
+/// could not settle: the loader's ranges of a file not derivable (the file is
+/// not used), no identity to check a file against, the loader's entry point
+/// not captured, a declared PEB the TEBs contradict.
+pub const SNAPSHOT_FACT_UNSETTLED: &str = "PE0278";
+/// `PE0279`. A structure a reader dropped because a page it lies on is not
+/// held by the memory it read (task ARCH-AUDIT-2a1, item (c)).
+pub const STRUCTURE_ON_ABSENT_PAGE: &str = "PE0279";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2067,6 +2106,56 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: DUMP_IMAGE_DIFFERS_FROM_FILE,
         name: "dump-image-differs-from-file",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
+    CodeEntry {
+        code: PIECES_OVERLAP,
+        name: "pieces-overlap",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: PIECE_BEYOND_ADDRESS_WIDTH,
+        name: "piece-beyond-address-width",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: PIECE_EMPTY,
+        name: "piece-empty",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: PIECE_FILE_MISSING,
+        name: "piece-file-missing",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: PIECE_FILE_SHORT,
+        name: "piece-file-short",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: PIECE_FILE_HELD_FOR_WRITING,
+        name: "piece-file-held-for-writing",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: TOO_MANY_PIECES,
+        name: "too-many-pieces",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: SNAPSHOT_REFUSED,
+        name: "snapshot-refused",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: SNAPSHOT_FACT_UNSETTLED,
+        name: "snapshot-fact-unsettled",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
+    CodeEntry {
+        code: STRUCTURE_ON_ABSENT_PAGE,
+        name: "structure-on-absent-page",
         severities: &[Severity::Degraded, Severity::Note],
     },
 ];

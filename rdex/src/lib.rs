@@ -1,10 +1,13 @@
 //! `deny` rather than `forbid`, because unlike `remu64` this crate has exactly
-//! one `unsafe` block and cannot honestly claim otherwise: the mmap keepalive
+//! two `unsafe` blocks and cannot honestly claim otherwise: the mmap keepalive
 //! in `minidump_memory.rs`, which extends an `Arc`'s target to `'static` and
-//! carries a page of argument for why that is sound. It is marked with an
+//! carries a page of argument for why that is sound; and the mapping of a
+//! captured piece's file in `piece_memory.rs` (task ARCH-AUDIT-2a1, Windows
+//! only), whose argument rests on share-mode facts of the host that
+//! `tests/piece_memory_share_mode.rs` measures. Each is marked with an
 //! explicit `#[expect(unsafe_code)]` at the site — `expect` rather than
 //! `allow`, so the attribute is also red if the `unsafe` it covers goes away.
-//! That is the spelling to grep for; there is exactly one.
+//! That is the spelling to grep for; there are exactly two.
 //!
 //! The difference matters: `deny` means the next `unsafe` block here is a
 //! compile error until someone writes an `allow` or an `expect` for it, and
@@ -32,6 +35,11 @@
 // shape has no `clap` to anchor.
 #[cfg(feature = "cli")]
 use clap as _;
+// `memmap2` maps a snapshot's pieces on Windows only (`piece_memory`); other
+// hosts read each piece on its first touch, so there the dependency is
+// anchored here rather than declared per target (tests name it on every host).
+#[cfg(not(windows))]
+use memmap2 as _;
 
 pub mod address_space;
 pub mod api_census;
@@ -148,6 +156,9 @@ mod loader_written;
 // Task ARCH-AUDIT-2a1: where a byte of a process snapshot comes from, the
 // sets of origins a question accepts, and the per-module origin table.
 pub mod origin;
+// Task ARCH-AUDIT-2a1, VectRE request R37.1: captured memory as pieces of files,
+// mapped, with the crate's second argued `unsafe`.
+pub mod piece_memory;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 

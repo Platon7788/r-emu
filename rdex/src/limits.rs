@@ -2061,6 +2061,46 @@ pub const MAX_DATA_CENSUS_JOIN_OBJECTS: u64 = 1 << 16;
 /// Enforced by `data_map/dump.rs`.
 pub const MAX_ONEXIT_ENTRIES: u64 = 1 << 16;
 
+/// The most pieces one [`PieceMemory`](crate::piece_memory::PieceMemory) maps
+/// (task ARCH-AUDIT-2a1, VectRE request R37.1): 2^18 = 262,144.
+///
+/// Sized (2026-10-16) from VectRE's big-dump track, BD-1..BD-9: a process of
+/// 10^5 memory regions, each a piece; the ceiling is 2.6 times that. A
+/// dumper folder seen so far (AdenLand, 3,930 regions and 154 modules) is
+/// 1.5% of it. Cost per piece before any is opened: the `Piece` the caller
+/// built (size_of::<Piece>() is 56 bytes on x64, plus its path's heap bytes)
+/// and 16 bytes of index; at the ceiling about 30 MB with 40-byte paths. Per distinct file, one
+/// open handle and one mapped view, whose bytes are page cache, not this
+/// process's. The count comes from the caller, so it is held to the ceiling
+/// before anything is reserved or opened (`PieceRefusal::TooMany`, `PE0276`).
+pub const MAX_SNAPSHOT_PIECES: usize = 1 << 18;
+
+/// The most modules one `ProcessSnapshot` lists (task ARCH-AUDIT-2a1): 2^17
+/// = 131,072.
+///
+/// Sized (2026-10-16) from VectRE's big-dump track, whose stated figure is
+/// 10^5 regions (BD-1..BD-9); a module count for those dumps was not handed
+/// over (an open question to VectRE in the task's report). Every module is at
+/// least one region, so the count is bounded by the regions; the ceiling is
+/// above 10^5, and 851 times AdenLand's 154 modules.
+/// Cost per module before its file is searched: its `SnapshotModule` (about
+/// 200 bytes and its name and path) and a slot for the one search; a found
+/// file is loaded lazily, one search per module, each bounded by
+/// `MAX_DISK_IMAGE_FILE_SIZE`; at the ceiling about 40 MB before any search. Refused past it (`SnapshotRefusal::TooMany`).
+pub const MAX_SNAPSHOT_MODULES: usize = 1 << 17;
+
+/// The most threads one `ProcessSnapshot` lists (task ARCH-AUDIT-2a1): 2^16
+/// = 65,536.
+///
+/// Sized (2026-10-16) from VectRE's big-dump track, whose stated figure is
+/// 10^5 regions (BD-1..BD-9); a thread count for those dumps was not handed
+/// over (an open question to VectRE in the task's report). Every thread owns a
+/// stack and a TEB, two regions at least, so 10^5 regions bound it near 5 *
+/// 10^4; the ceiling is above that. Cost per thread:
+/// its `SnapshotThread`, up to 0x4d0 bytes of `CONTEXT` and a few words, so
+/// about 85 MB at the ceiling. Refused past it (`SnapshotRefusal::TooMany`).
+pub const MAX_SNAPSHOT_THREADS: usize = 1 << 16;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
