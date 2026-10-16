@@ -569,26 +569,29 @@ fn a_dumper_folder_opens_scans_and_costs_what_it_costs() {
             .sum::<usize>();
     let mut digest = Digest::default();
     let before = private_bytes();
-    let (after_open, started, took, shape) = if backing == "windowed" {
+    // The counters are read while the backing is still alive: its windows
+    // are what is measured.
+    let (after_open, took, shape, end) = if backing == "windowed" {
         let memory = Windowed::new(pieces.clone(), page, count);
         let after_open = private_bytes();
         let started = std::time::Instant::now();
         run(&memory, &workload, &pieces, &modules, &mut digest);
+        let took = started.elapsed();
+        let end = counters();
         let shape = format!(
             "windows of {page} bytes, {count} of them (bound {} MiB)",
             memory.windows.bound() >> 20
         );
-        (after_open, started, started.elapsed(), shape)
+        (after_open, took, shape, end)
     } else {
         let memory = PieceMemory::map(pieces.clone(), AddressWidth::Bits32)
             .expect("the folder's pieces map (pieces that failed to map: cap 0)");
         let after_open = private_bytes();
         let started = std::time::Instant::now();
         run(&memory, &workload, &pieces, &modules, &mut digest);
-        (after_open, started, started.elapsed(), "mapped".to_string())
+        let took = started.elapsed();
+        (after_open, took, "mapped".to_string(), counters())
     };
-    let _ = started;
-    let end = counters();
     let after = end.private_usage;
     let growth = after.saturating_sub(before);
     eprintln!(
