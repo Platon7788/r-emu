@@ -36,6 +36,8 @@ mod cxx_fixture;
 #[allow(unused_imports)]
 mod dump_fixture;
 mod expected_modified;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod peb_teb_witness;
 mod shared_tmp;
 
 const STRICT: &str = "RDEX_REQUIRE_CROSS_CAPTURE_ORACLE";
@@ -51,7 +53,7 @@ mod host {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::c_void;
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::Command;
 
     use rdex::origin::{InitialKind, LoaderWrittenKind, Origin, OriginSet, OriginSpan};
@@ -63,7 +65,6 @@ mod host {
     use rdex::{DiskImageOptions, MinidumpLoader, PeImage, ProcessArchitecture};
     use remu64::Permission;
     use remu64::memory::{MemoryTrait, Stretch};
-    use sha2::{Digest, Sha256};
 
     use super::STRICT;
     use crate::cxx_fixture::{self, Target};
@@ -376,46 +377,11 @@ mod host {
             })
     }
 
-    /// `peb_teb_witness.exe` built for x86: the 32-bit writer.
+    /// `peb_teb_witness.exe` built for x86: the 32-bit writer, from the
+    /// builder `peb_teb_host_oracle` uses, so one exe lives under one cache
+    /// (`peb-teb-witness-staged/x86-<key>`), outside every swept prefix.
     fn writer32() -> Result<PathBuf, String> {
-        let tool = cc::windows_registry::find_tool("i686-pc-windows-msvc", "cl.exe")
-            .ok_or("no cl.exe for i686")?;
-        let source =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peb_teb_witness/peb_teb_witness.c");
-        let bytes = std::fs::read(&source).map_err(|e| format!("{}: {e}", source.display()))?;
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        hasher.update(tool.path().to_string_lossy().as_bytes());
-        let key: String = hasher.finalize()[..8]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            // Not under the run directories' prefix (`cross-capture-`): their`n            // sweep of directories an hour old would remove the cached writer.`n            .join("writer32-for-cross-capture")
-            .join(key);
-        if cache.join("peb_teb_witness.exe").is_file() {
-            return Ok(cache.join("peb_teb_witness.exe"));
-        }
-        let directory = shared_tmp::staging(&cache)?;
-        let exe = directory.join("peb_teb_witness.exe");
-        let mut command = Command::new(tool.path());
-        for (k, v) in tool.env() {
-            command.env(k, v);
-        }
-        command.current_dir(&directory);
-        command.args(["/nologo", "/W3", "/MD", "/O1"]);
-        command.arg(format!("/Fo{}\\", directory.display()));
-        command.arg(format!("/Fe{}", exe.display()));
-        command.arg(&source);
-        let output = command.output().map_err(|e| format!("cl.exe: {e}"))?;
-        if !output.status.success() || !exe.is_file() {
-            return Err(format!(
-                "the 32-bit writer did not build: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        shared_tmp::publish(&directory, &cache, "peb_teb_witness.exe")
+        crate::peb_teb_witness::build("i686-pc-windows-msvc", "x86")
     }
 
     /// The child, released and killed on drop.

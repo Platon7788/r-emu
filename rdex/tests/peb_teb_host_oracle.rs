@@ -46,12 +46,15 @@
 /// FLAKE-ROOT).
 mod shared_tmp;
 
+/// The witness's builder, shared with `cross_capture_host_oracle`.
+mod peb_teb_witness;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use peb_teb_witness::build;
 use rdex::MinidumpLoader;
-use sha2::{Digest, Sha256};
 
 const STRICT: &str = "RDEX_REQUIRE_WOW64_ORACLE";
 
@@ -60,52 +63,6 @@ fn skip(reason: &str) {
         panic!("{STRICT}=1 but the PEB/TEB oracle cannot run on this host: {reason}");
     }
     eprintln!("skipping the PEB/TEB oracle: {reason}");
-}
-
-/// Build the witness for `target` with the host's `cl.exe`, cached by the
-/// source's hash and the compiler's path.
-fn build(target: &str, label: &str) -> Result<PathBuf, String> {
-    let tool = cc::windows_registry::find_tool(target, "cl.exe")
-        .ok_or_else(|| format!("no cl.exe for {target}"))?;
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peb_teb_witness/peb_teb_witness.c");
-    let bytes = std::fs::read(&source).map_err(|e| format!("reading {}: {e}", source.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    hasher.update(tool.path().to_string_lossy().as_bytes());
-    let digest = hasher.finalize();
-    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    // Published whole by one rename (task FLAKE-ROOT, `shared_tmp`): two
-    // processes of this binary on a cold cache each get a whole witness.
-    // A new root name, so no build made in place before is found under it.
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("peb-teb-witness-staged")
-        .join(format!("{label}-{key}"));
-    if cache.join("peb_teb_witness.exe").is_file() {
-        return Ok(cache.join("peb_teb_witness.exe"));
-    }
-    let directory = shared_tmp::staging(&cache)?;
-    let exe = directory.join("peb_teb_witness.exe");
-    let mut command = Command::new(tool.path());
-    for (k, v) in tool.env() {
-        command.env(k, v);
-    }
-    command.current_dir(&directory);
-    command.args(["/nologo", "/W3", "/MD", "/O1"]);
-    command.arg(format!("/Fo{}\\", directory.display()));
-    command.arg(format!("/Fe{}", exe.display()));
-    command.arg(&source);
-    let output = command
-        .output()
-        .map_err(|e| format!("running cl.exe: {e}"))?;
-    if !output.status.success() || !exe.is_file() {
-        panic!(
-            "the PEB/TEB witness did not build for {target}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    shared_tmp::publish(&directory, &cache, "peb_teb_witness.exe")
 }
 
 /// What the OS said about the witness.
