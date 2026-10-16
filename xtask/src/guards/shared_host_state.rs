@@ -309,6 +309,70 @@ fn a_cache_hit_and_how_it_is_filled_are_found() {
     assert!(cache_hits(lookup).is_empty());
 }
 
+/// The renames in `rdex/tests` that publish nothing: `(file, a substring of
+/// the line, why)`.
+const REVIEWED_RENAMES: &[(&str, &str, &str)] = &[
+    (
+        "rdex/tests/cxx_fixture/mod.rs",
+        "std::fs::rename(path, &taken)",
+        "takes a stale lock file; one taker wins, the others retry create_new",
+    ),
+    (
+        "rdex/tests/dump_fixture/writer_mutex.rs",
+        "std::fs::rename(&temporary, &path)",
+        "replaces a one-line holder note, a file; a refusal leaves the old note",
+    ),
+];
+
+/// **No `rdex` test publishes with a rename of its own** (task
+/// FLAKE-ROOT-2). The cache-hit rule above reads one shape, a hit whose
+/// block begins with `return Ok(`, and `clr_fixture::compile` published a
+/// staged directory with a rename of its own behind a hit of another shape:
+/// a rename Windows refuses while any handle is open inside the directory
+/// (os error 5, measured) left nothing published, and it panicked. Every
+/// rename in `rdex/tests` is `shared_tmp`'s, which answers each refusal with
+/// a whole build, or is listed in [`REVIEWED_RENAMES`] with why it
+/// publishes nothing.
+#[test]
+fn no_rdex_test_publishes_with_a_rename_of_its_own() {
+    let mut offences = Vec::new();
+    let mut seen = vec![false; REVIEWED_RENAMES.len()];
+    for (rel, text) in rdex_test_sources() {
+        if rel == "rdex/tests/shared_tmp/mod.rs" {
+            continue;
+        }
+        for (index, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if !code.contains("fs::rename(") {
+                continue;
+            }
+            match REVIEWED_RENAMES
+                .iter()
+                .position(|(file, shape, _)| *file == rel && code.contains(shape))
+            {
+                Some(at) => seen[at] = true,
+                None => offences.push(format!("{rel}:{}: {}", index + 1, line.trim())),
+            }
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "{} rename(s) in rdex/tests outside shared_tmp: a staged build renamed into place by hand meets Windows' refusal while any handle is open inside the directory (os error 5) with nothing published (clr_fixture), or shares its staging name (rust_fixture, 9 of 10 cold runs red). Build in shared_tmp::staging(&cache) and publish with shared_tmp::publish, or, for a rename that publishes nothing, add it to REVIEWED_RENAMES in xtask/src/guards/shared_host_state.rs with why:\n{}",
+        offences.len(),
+        offences.join("\n")
+    );
+    let stale: Vec<String> = REVIEWED_RENAMES
+        .iter()
+        .zip(&seen)
+        .filter(|(_, seen)| !**seen)
+        .map(|((file, shape, _), _)| format!("{file}: {shape}"))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "REVIEWED_RENAMES names site(s) no longer in the tree; remove them: {stale:?}"
+    );
+}
+
 // ===========================================================================
 // PE copies on the heap of a process that sweeps its own dump
 // ===========================================================================
