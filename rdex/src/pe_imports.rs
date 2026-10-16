@@ -1288,7 +1288,10 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
             // M7, measured at both widths): a nameless descriptor without
             // the `RVA_BASED` bit is resolved around the same way, so it
             // does not refuse the directory.
-            let library = (name_rva != 0)
+            // A VA-based descriptor's name field is a VA (review of fix
+            // round 1, N8): not read as an RVA.
+            let rva_based = attributes & pe::IMAGE_DELAYLOAD_RVA_BASED != 0;
+            let library = (name_rva != 0 && rva_based)
                 .then(|| library_name(&reader, "delay-load", descriptor, name_rva).ok())
                 .flatten();
             notes.push(ImportNote::DelayDescriptorSkipped {
@@ -1296,6 +1299,7 @@ pub(crate) fn walk_delay_imports<S: ModuleSource + ?Sized>(
                 library,
                 name_rva,
                 iat_rva,
+                attributes,
             });
             continue;
         }
@@ -1809,6 +1813,7 @@ pub enum ImportNote {
     /// The descriptor and every one after it are what the file declared and
     /// the list does not hold. Before R38 the whole directory was refused
     /// (`PeImportsError::NoLibraryName`, `PeImportsError::NullFirstThunk`).
+    #[non_exhaustive]
     ChainEnded {
         /// The descriptor's index in the chain.
         descriptor: usize,
@@ -1838,6 +1843,7 @@ pub enum ImportNote {
     /// the walk by name stops at a nameless one; one with a name
     /// and an IAT and no `RVA_BASED` still refuses the directory
     /// ([`PeImportsError::DelayNotRvaBased`]).
+    #[non_exhaustive]
     DelayDescriptorSkipped {
         /// The descriptor's index in the chain.
         descriptor: usize,
@@ -1848,6 +1854,10 @@ pub enum ImportNote {
         name_rva: u32,
         /// The descriptor's `ImportAddressTableRVA`.
         iat_rva: u32,
+        /// The descriptor's `Attributes`. Without `IMAGE_DELAYLOAD_RVA_BASED`
+        /// (the VA-based layout of early Visual C++) `name_rva` holds a VA, and
+        /// is not read (review of fix round 1, N8).
+        attributes: u32,
     },
 }
 
@@ -1901,10 +1911,13 @@ impl From<&ImportNote> for Refusal {
 /// "names `` `name` ``", "names no library" (a zero name RVA), or "has a
 /// name at RVA … that does not read" (review M3: a name RVA that is not
 /// zero is a name, read or not).
-fn named(name_rva: u32, library: &Option<String>) -> String {
+fn named(name_rva: u32, library: &Option<String>, va_based: bool) -> String {
     match library {
         Some(library) => format!("names `{library}`"),
         None if name_rva == 0 => "names no library".to_string(),
+        None if va_based => format!(
+            "has a name at VA {name_rva:#x}, not read (a VA-based descriptor, the layout of early Visual C++)"
+        ),
         None => format!("has a name at RVA {name_rva:#x} that does not read"),
     }
 }
@@ -1931,17 +1944,27 @@ impl fmt::Display for ImportNote {
             } => write!(
                 f,
                 "import descriptor {descriptor} {} (Name {name_rva:#x}, FirstThunk {first_thunk:#x}) and is not the all-zero terminator: the Windows loader ends the import chain there, binding the descriptors before it and none from it on, so the list ends there too. Descriptor {descriptor} and any after it are declared by the file and not listed",
-                named(*name_rva, library)
+                named(*name_rva, library, false)
             ),
             ImportNote::DelayDescriptorSkipped {
                 descriptor,
                 library,
                 name_rva,
                 iat_rva,
+                attributes,
             } => write!(
                 f,
-                "delay-load descriptor {descriptor} {} (DllNameRVA {name_rva:#x}, ImportAddressTableRVA {iat_rva:#x}): no slot of it resolves, so it is not listed; the descriptors after it are, as each resolves through its own descriptor when called. A walk of the chain by library name (ResolveDelayLoadsFromDll, __HrLoadAllImportsForDll) stops at a descriptor that names no library",
-                named(*name_rva, library)
+                "delay-load descriptor {descriptor} {} ({} {name_rva:#x}, ImportAddressTableRVA {iat_rva:#x}): no slot of it resolves, so it is not listed; the descriptors after it are, as each resolves through its own descriptor when called. A walk of the chain by library name (ResolveDelayLoadsFromDll, __HrLoadAllImportsForDll) stops at a descriptor that names no library",
+                named(
+                    *name_rva,
+                    library,
+                    *attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0
+                ),
+                if *attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
+                    "DllNameVA"
+                } else {
+                    "DllNameRVA"
+                }
             ),
         }
     }
@@ -2078,6 +2101,7 @@ mod tests {
             library: None,
             name_rva: 0x3050,
             iat_rva: 0,
+            attributes: 1,
         }
         .to_string();
         assert!(
@@ -2097,6 +2121,7 @@ mod tests {
             library: Some("b.dll".to_string()),
             name_rva: 0x3050,
             iat_rva: 0,
+            attributes: 1,
         }
         .to_string();
         assert!(named.contains("names `b.dll`"), "{named}");

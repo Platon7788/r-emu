@@ -1959,8 +1959,8 @@ pub(crate) fn recover(
             ),
             ImportNote::DelayDescriptorSkipped { .. } => sink.degraded(
                 diagnostics::DELAY_DESCRIPTOR_SKIPPED,
-                "import directory",
-                "import descriptor",
+                "delay-load directory",
+                "delay-load descriptor",
                 message,
             ),
         }
@@ -2846,6 +2846,7 @@ mod tests {
                 library: None,
                 name_rva: 0,
                 iat_rva: 0x2010,
+                attributes: 1,
             },
         ];
         let info = recover(
@@ -2856,18 +2857,23 @@ mod tests {
             &Checkpoint::never(),
         )
         .expect("not cancelled");
-        let codes: Vec<&str> = info
+        // Each with its own subject: a delay-load note is a delay-load
+        // descriptor (review of fix round 1, N7).
+        let written: Vec<(&str, &str)> = info
             .diagnostics
             .iter()
-            .filter(|e| e.subject == "import descriptor")
-            .map(|e| e.code)
+            .filter(|e| e.subject.ends_with(" descriptor"))
+            .map(|e| (e.code, e.subject.as_str()))
             .collect();
         assert_eq!(
-            codes,
+            written,
             [
-                diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
-                diagnostics::IMPORT_CHAIN_ENDED,
-                diagnostics::DELAY_DESCRIPTOR_SKIPPED,
+                (diagnostics::IMPORT_DESCRIPTOR_UNNAMED, "import descriptor"),
+                (diagnostics::IMPORT_CHAIN_ENDED, "import descriptor"),
+                (
+                    diagnostics::DELAY_DESCRIPTOR_SKIPPED,
+                    "delay-load descriptor"
+                ),
             ]
         );
     }
