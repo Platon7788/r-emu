@@ -69,11 +69,20 @@ fn fixture(altered: bool) -> (std::path::PathBuf, u64) {
 
 fn cookie_read(altered: bool) -> Result<(u64, u64), String> {
     let (path, base) = fixture(altered);
-    let loader = MinidumpLoader::load(&path).unwrap();
-    let memory = DumpWithDiskImages::new(&loader);
-    let never = Checkpoint::never();
-    let source = LoaderSource::new(&loader, &memory, base, None, &never);
-    source.cookie_of_module_at(base + 0x1004)
+    let answer = {
+        let loader = MinidumpLoader::load(&path).unwrap();
+        let memory = DumpWithDiskImages::new(&loader);
+        let never = Checkpoint::never();
+        let source = LoaderSource::new(&loader, &memory, base, None, &never);
+        source.cookie_of_module_at(base + 0x1004)
+    };
+    // The fixture's directory, removed once the dump and the file are
+    // closed (review 2a1 B M5: every run left two behind under the temp
+    // directory).
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    answer
 }
 
 /// The control: the file's layout is the captured one, its load config names

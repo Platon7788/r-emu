@@ -78,10 +78,14 @@ mod oracle {
 
     /// Floors, measured at the first green (2026-10-16): modules per leg.
     const MIN_SYSTEM_MODULES: usize = 5;
-    /// Spans leg (g) checks over all legs, at least: 137 at the first green;
-    /// the System32 files' section counts move with Windows updates, so the
-    /// floor is held a little below.
-    const MIN_SPANS_CHECKED: usize = 120;
+    /// Spans leg (g) checks over all legs, at least: 930 at the first green
+    /// and at fix round 1 (review B M2: the floor was 120, under a comment
+    /// that said 137); the System32 files' section counts move with Windows
+    /// updates, so the floor is held a little below.
+    const MIN_SPANS_CHECKED: usize = 850;
+    /// Modules on which each of legs (b) and (c)'s own checks ran: 5 each at
+    /// fix round 1, every System32 and SysWOW64 sample.
+    const SPECIFIC_FLOOR: usize = 5;
 
     /// What every leg found, for leg (g) and the floors.
     #[derive(Default)]
@@ -96,6 +100,8 @@ mod oracle {
         skipped: Vec<String>,
         /// Modules per leg.
         modules: BTreeMap<&'static str, usize>,
+        /// Modules on which each leg-specific check ran (review B M3).
+        specific: BTreeMap<&'static str, usize>,
     }
 
     static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
@@ -513,6 +519,11 @@ mod oracle {
             let data_at = sample.base + data.start.max(sample.base + data_page) - sample.base;
             let text_at = text.start.max(sample.base + code_page);
             if data.origin == Origin::FileInitial(InitialKind::Writable) {
+                with_tally(|t| {
+                    *t.specific
+                        .entry("(b) a writable page served by IMAGE alone")
+                        .or_default() += 1
+                });
                 if read(OriginSet::IMAGE, data_at) != Some(file_word(data_at - sample.base)) {
                     wrong.push("IMAGE does not serve the writable page as the file".into());
                 }
@@ -523,6 +534,11 @@ mod oracle {
                 }
             }
             if text.origin == Origin::FileInferred {
+                with_tally(|t| {
+                    *t.specific
+                        .entry("(c) a code page served by IMAGE and IMAGE_STATIC")
+                        .or_default() += 1
+                });
                 for set in [OriginSet::IMAGE, OriginSet::IMAGE_STATIC] {
                     if read(set, text_at) != Some(file_word(text_at - sample.base)) {
                         wrong.push(format!("{set:?} does not serve the code page as the file"));
@@ -1803,8 +1819,8 @@ mod oracle {
         f_a_producers_declared_edits_are_their_own_origin_and_keep_identity_and_layout();
         with_tally(|t| {
             eprintln!(
-                "snapshot parity: modules per leg {:?}; spans checked {}; spans per origin {:?}",
-                t.modules, t.checked, t.spans
+                "snapshot parity: modules per leg {:?}; spans checked {}; spans per origin {:?}; leg-specific checks {:?}",
+                t.modules, t.checked, t.spans, t.specific
             );
             assert!(
                 t.failures.is_empty(),
@@ -1838,6 +1854,21 @@ mod oracle {
                 "{} spans checked, floor {MIN_SPANS_CHECKED}",
                 t.checked
             );
+            // Review B M3: legs (b) and (c) run their own checks only where
+            // the chosen page's origin is the plain class, so the modules
+            // where each ran are counted and floored (every System32 sample
+            // at fix round 1).
+            for check in [
+                "(b) a writable page served by IMAGE alone",
+                "(c) a code page served by IMAGE and IMAGE_STATIC",
+            ] {
+                let ran = t.specific.get(check).copied().unwrap_or(0);
+                assert!(
+                    ran >= SPECIFIC_FLOOR,
+                    "{check}: ran on {ran} modules, floor {SPECIFIC_FLOOR}: {:?}",
+                    t.specific
+                );
+            }
             for class in [
                 "Captured",
                 "FileInferred",

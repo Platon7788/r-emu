@@ -15,6 +15,15 @@
 //!   `FileInitial(LoaderWritten(kind))` byte it serves is a read `CURRENT`
 //!   now refuses that a consumer got as if it were current. Ten are named.
 //!
+//! What the numbers are (review 2a1 B M9): the data-map column is **an upper
+//! bound by origin class** — the snapshot's classes over each module's
+//! uncaptured bytes, not answers taken from `data_map_of_dump_module`, which
+//! reads only the bytes its items cover; both columns depend on this host's
+//! files (the search finds this host's DLLs with default
+//! `DiskImageOptions`); the old view's column counts loader-written bytes
+//! only, not the `FileInferred` bytes it also served as current; and the ten
+//! samples are the walk's first ten, all of one module.
+//!
 //! Off-line: `RDEX_DUMP_CORPUS=<dir with manifest.tsv>
 //! cargo test --release -p rdex --test snapshot_q1_corpus -- --ignored --nocapture`.
 
@@ -120,7 +129,11 @@ fn q1_the_bytes_the_dump_doors_served_from_the_files_initial_values() {
         "Q1: {dumps} dumps, {modules} modules; refused {}: {refused:#?}",
         refused.len()
     );
-    eprintln!("Q1 data map (file initial bytes served as the file's): {data_map:#?}");
-    eprintln!("Q1 old view (loader-written bytes served as current): {old_view:#?}");
+    eprintln!(
+        "Q1 data map, an upper bound by origin class (the snapshot's classes over each module's uncaptured bytes, not answers taken from data_map_of_dump_module; this host's files, default DiskImageOptions): {data_map:#?}"
+    );
+    eprintln!(
+        "Q1 old view (loader-written bytes served as current; the FileInferred bytes it also served as current are not counted): {old_view:#?}"
+    );
     eprintln!("Q1 samples: {samples:#?}");
 }

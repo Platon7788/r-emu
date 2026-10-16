@@ -75,7 +75,13 @@ mod pin {
     /// The record, beside this file.
     const RECORD: &str = "tests/old_disk_view.recorded";
     /// Write the record instead of comparing with it. For the pin commit
-    /// only: task 2a1 forbids re-blessing.
+    /// only: task 2a1 forbids re-blessing. After 2a1 merges, a difference
+    /// whose first line is a `host-file` line (a Windows update replaced one
+    /// of the nine host DLLs the record hashes, as `cancel_asks.expected`
+    /// met in `02c7594f`) may be re-blessed, with that line in the commit
+    /// message; any other difference is the old view moving, which the
+    /// deprecation promised it would not (review 2a1 B M8: the note lives
+    /// here, because the record must stay byte-identical inside 2a1).
     const BLESS: &str = "RDEX_OLD_DISK_VIEW_BLESS";
 
     /// Floors, measured at the pin commit (see the record's head).
