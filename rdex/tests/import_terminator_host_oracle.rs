@@ -397,7 +397,7 @@ mod host {
                 // SAFETY: the documented signature of kernel32's export.
                 unsafe { std::mem::transmute(kernel32_export("ResolveDelayLoadsFromDll")) };
             // SAFETY: the base of a loaded image; a NUL-terminated name.
-            let status = unsafe { from_dll(loaded, b"r38b.dll\0".as_ptr(), 0) };
+            let status = unsafe { from_dll(loaded, c"r38b.dll".as_ptr().cast(), 0) };
             say("walk_status", format!("{:#010x}", status as u32));
             let (_, b_rva, b_file) = slots.iter().find(|s| s.0 == "r38b.dll").unwrap();
             let now = slot(loaded, *b_rva);
@@ -625,9 +625,13 @@ mod host {
             .collect()
     }
 
+    /// One door's answer: the libraries listed, in order, and each entry's
+    /// `"<code> <severity>"` and subject.
+    type Read = (Vec<String>, Vec<(String, String)>);
+
     /// rdex's answer for `case`, both backings: the libraries listed, in
     /// order, and the Degraded entries' codes and subjects.
-    fn rdex_reads(case: Case) -> Vec<(Vec<String>, Vec<(String, String)>)> {
+    fn rdex_reads(case: Case) -> Vec<Read> {
         use rdex::PeImage;
         let (file, _) = importer(case);
         let image = PeImage::load(&file).expect("the importer loads in rdex");

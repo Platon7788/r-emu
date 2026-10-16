@@ -96,6 +96,11 @@ use crate::pe_imports::{
 /// from a zeroed tail (empty for a table handed in: task FACADE2).
 type Imports<'a> = (Cow<'a, [PeImport]>, Cow<'a, [ImportNote]>, Diagnostics);
 
+/// The delay-load imports as
+/// [`crate::pe_imports::read_pe_delay_imports_with_diagnostics`] lists them,
+/// with what it reports (empty for a table handed in; task R38.2).
+type DelayImports<'a> = (Cow<'a, [PeImport]>, Diagnostics);
+
 /// One PE image and the directories the seed and pointer-table readers and
 /// the function map need, each read at most once (module doc).
 ///
@@ -114,7 +119,7 @@ pub struct ParsedImage<'a> {
     exception_directory: OnceLock<Result<Cow<'a, [PeRuntimeFunction]>, PeExceptionError>>,
     exports: OnceLock<Result<Cow<'a, [PeExport]>, PeExportsError>>,
     imports: OnceLock<Result<Imports<'a>, PeImportsError>>,
-    delay_imports: OnceLock<Result<(Cow<'a, [PeImport]>, Diagnostics), PeImportsError>>,
+    delay_imports: OnceLock<Result<DelayImports<'a>, PeImportsError>>,
     discarded: Vec<String>,
 }
 
