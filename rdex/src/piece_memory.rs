@@ -371,6 +371,13 @@ impl PieceMemory {
         &self.pieces
     }
 
+    /// How many distinct files are mapped (the rest are read by the safe
+    /// fallback): for the tests of the volume rule.
+    #[cfg(all(test, windows))]
+    fn mapped_files(&self) -> usize {
+        self.mappings.iter().filter(|m| m.map.is_some()).count()
+    }
+
     /// The piece holding `addr`, by index.
     fn piece_at(&self, addr: u64) -> Option<usize> {
         let index = self
@@ -599,3 +606,83 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<PieceMemory>();
 };
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// A file of `len` bytes, byte `i` being `i ^ 0x5A`, in a directory of
+    /// this process under the host's temp directory, and the directory.
+    fn file(name: &str, len: usize) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rdex-piece-volume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let bytes: Vec<u8> = (0..len).map(|i| (i as u8) ^ 0x5A).collect();
+        std::fs::write(&path, bytes).unwrap();
+        (path, dir)
+    }
+
+    /// `path` (on a drive letter) through the administrative share of its
+    /// drive on this host: `\\localhost\D$\...`.
+    fn through_the_share(path: &Path) -> Option<PathBuf> {
+        let text = path.to_str()?;
+        let (drive, rest) = text.split_once(":\\")?;
+        Some(PathBuf::from(format!(r"\\localhost\{drive}$\{rest}")))
+    }
+
+    /// Whether `unc` can be opened, waiting out the SMB client's directory
+    /// cache (a directory created a moment ago can be "not found" through a
+    /// share while the client holds an older listing, for up to
+    /// `DirectoryCacheLifetime`, 10 s by default).
+    fn reachable(unc: &Path) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if std::fs::metadata(unc).is_ok() {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// Review 2a1 A I5: a file is mapped only on a volume that enforces
+    /// share access, a local fixed disk; reached through a share, the same
+    /// file is read into this process's memory by the safe fallback, and the
+    /// bytes are the same.
+    #[test]
+    fn a_file_on_a_local_fixed_volume_is_mapped_and_one_on_a_share_is_read() {
+        let (path, dir) = file("volume.bin", 0x2000);
+        let piece = |path: &Path| vec![Piece::new(0x1_0000, 0x2000, path, 0, Permission::READ)];
+        let local = PieceMemory::map(piece(&path), AddressWidth::Bits64).unwrap();
+        assert_eq!(
+            local.mapped_files(),
+            1,
+            "a local fixed disk's file is mapped"
+        );
+        let mut want = vec![0u8; 0x2000];
+        local.read(0x1_0000, &mut want).unwrap();
+        match through_the_share(&path).filter(|unc| reachable(unc)) {
+            None => eprintln!(
+                "{} is not reachable through its drive's administrative share here; the share half is not measured",
+                path.display()
+            ),
+            Some(unc) => {
+                let shared = PieceMemory::map(piece(&unc), AddressWidth::Bits64).unwrap();
+                assert_eq!(
+                    shared.mapped_files(),
+                    0,
+                    "{} is on a share and was mapped",
+                    unc.display()
+                );
+                let mut got = vec![0u8; 0x2000];
+                shared.read(0x1_0000, &mut got).unwrap();
+                assert!(got == want, "the share's bytes differ from the file's");
+                drop(shared);
+            }
+        }
+        drop(local);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

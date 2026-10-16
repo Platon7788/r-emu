@@ -378,3 +378,34 @@ mod windows {
         }
     }
 }
+
+/// Review 2a1 A I6: files are deduplicated by hash, not by comparing each
+/// piece's path with every file seen so far. 20,000 pieces, each naming a
+/// file of its own (the dumper folder's layout, one file per region), none
+/// of which exists: the refusal names the first after the deduplication, and
+/// the quadratic deduplication took tens of seconds to get there.
+#[test]
+fn twenty_thousand_one_file_pieces_are_deduplicated_in_linear_time() {
+    let dir = shared_tmp::process_directory("piece-memory-");
+    let pieces: Vec<Piece> = (0..20_000u64)
+        .map(|i| {
+            piece(
+                i * 0x1000,
+                0x1000,
+                &dir.join(format!("region_{i:08x}.bin")),
+                0,
+            )
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let refusal = PieceMemory::map(pieces, AddressWidth::Bits64).unwrap_err();
+    let took = started.elapsed();
+    assert!(
+        matches!(refusal, PieceRefusal::FileMissing { piece: 0, .. }),
+        "{refusal:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "20,000 one-file pieces took {took:?} to reach the first open"
+    );
+}
