@@ -648,6 +648,21 @@ mod host {
             !strict || widths_run == [true, true],
             "{STRICT}=1 and a width did not run: {widths_run:?} (PE32, PE32+)"
         );
+        // The shapes each width measures, floored at the count measured on
+        // 2026-10-16 (review of fix round 1, N2): 8 normal, 12 delay-call and
+        // 12 delay-walk cases. A shape or a position dropped from `Case::all`
+        // is a lost measurement, red here rather than a smaller green run.
+        const CASES_PER_WIDTH: usize = 32;
+        for (wide, label) in [(false, "PE32"), (true, "PE32+")] {
+            let ran = runs.iter().filter(|(case, ..)| case.wide == wide).count();
+            if ran == 0 && !strict {
+                continue;
+            }
+            assert!(
+                ran >= CASES_PER_WIDTH,
+                "{label}: {ran} cases ran, below the floor of {CASES_PER_WIDTH}: a shape or a position was dropped"
+            );
+        }
         for (case, code, lines, stdout) in &runs {
             let case = *case;
             assert_eq!(
