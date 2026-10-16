@@ -1997,3 +1997,7 @@ fn cut(item: DataItem, lo: u32, hi: u32) -> (Option<DataItem>, Option<DataItem>,
         piece(start.max(hi), end, after),
     )
 }
+
+#[cfg(test)]
+#[path = "dump_cookie_tests.rs"]
+mod cookie_tests;

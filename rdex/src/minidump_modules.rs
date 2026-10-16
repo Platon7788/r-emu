@@ -141,7 +141,9 @@ pub struct DumpWithDiskImages<'l> {
 }
 
 impl<'l> DumpWithDiskImages<'l> {
-    fn new(loader: &'l MinidumpLoader<'_>) -> Self {
+    /// The view [`MinidumpLoader::memory_with_disk_images`] answers, for
+    /// rdex's own callers (that door is deprecated by task ARCH-AUDIT-2a1).
+    pub(crate) fn new(loader: &'l MinidumpLoader<'_>) -> Self {
         Self::with_plan(loader, SearchPlan::of(&DiskImageOptions::default()))
     }
 
