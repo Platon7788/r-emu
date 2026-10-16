@@ -1942,15 +1942,23 @@ pub(crate) fn recover(
         let message = format!(
             "no Itanium typeinfo is resolved through the imports this says are not listed: {note}"
         );
+        // Every variant by name, no catch-all: a new note is a compile
+        // error here, not a `PE0120` (task R38 fix round 1, review M4).
         match note {
+            ImportNote::NoNameTable { .. } => sink.degraded(
+                diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+                "import directory",
+                "import descriptor",
+                message,
+            ),
             ImportNote::ChainEnded { .. } => sink.degraded(
                 diagnostics::IMPORT_CHAIN_ENDED,
                 "import directory",
                 "import descriptor",
                 message,
             ),
-            _ => sink.degraded(
-                diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+            ImportNote::DelayDescriptorSkipped { .. } => sink.degraded(
+                diagnostics::DELAY_DESCRIPTOR_SKIPPED,
                 "import directory",
                 "import descriptor",
                 message,
@@ -2810,5 +2818,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Review M4 (task R38 fix round 1): each note in `imports_unnamed` is
+    /// written at its own code. The arm that wrote `PE0120` for every note
+    /// but `ChainEnded` named a delay-load descriptor left out as a
+    /// descriptor whose names the loader overwrote.
+    #[test]
+    fn each_unnamed_import_note_is_written_at_its_own_code() {
+        let mut module = module_with_a_run(None);
+        module.imports_unnamed = vec![
+            ImportNote::NoNameTable {
+                descriptor: 0,
+                library: "a.dll".to_string(),
+                first_thunk: 0x2000,
+                slots: 1,
+                slot_width: 8,
+            },
+            ImportNote::ChainEnded {
+                descriptor: 1,
+                library: None,
+                name_rva: 0,
+                first_thunk: 0x2008,
+            },
+            ImportNote::DelayDescriptorSkipped {
+                descriptor: 2,
+                library: None,
+                name_rva: 0,
+                iat_rva: 0x2010,
+            },
+        ];
+        let info = recover(
+            &module,
+            None,
+            &RecoverOptions::default(),
+            None,
+            &Checkpoint::never(),
+        )
+        .expect("not cancelled");
+        let codes: Vec<&str> = info
+            .diagnostics
+            .iter()
+            .filter(|e| e.subject == "import descriptor")
+            .map(|e| e.code)
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                diagnostics::IMPORT_DESCRIPTOR_UNNAMED,
+                diagnostics::IMPORT_CHAIN_ENDED,
+                diagnostics::DELAY_DESCRIPTOR_SKIPPED,
+            ]
+        );
     }
 }
