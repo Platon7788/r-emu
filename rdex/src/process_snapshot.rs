@@ -647,7 +647,7 @@ pub struct SnapshotModule {
     pub name: String,
     /// The path the process loaded it from.
     pub recorded_path: Option<String>,
-    /// The ranges the producer wrote.
+    /// The ranges the producer wrote, sorted by RVA and disjoint.
     pub edits: Vec<ProducerEdit>,
     /// `Some` when the producer gave its own pre-edit identity.
     pub declared_identity: Option<DeclaredIdentity>,
@@ -985,7 +985,7 @@ impl ProcessSnapshot {
                 width,
             });
         }
-        for module in &modules {
+        for module in &mut modules {
             if module.size == 0 {
                 return Err(SnapshotRefusal::ModuleEmpty { base: module.base });
             }
@@ -1003,9 +1003,11 @@ impl ProcessSnapshot {
                     width,
                 });
             }
-            let mut edits: Vec<&ProducerEdit> = module.edits.iter().collect();
-            edits.sort_by_key(|edit| edit.rva);
-            for edit in &edits {
+            // Sorted in place: `differences` finds a byte's edit by a binary
+            // search (review 2a1 fix 1 m8).
+            module.edits.sort_by_key(|edit| edit.rva);
+            let edits = &module.edits;
+            for edit in edits {
                 if edit.len == 0 || u64::from(edit.rva) + u64::from(edit.len) > module.size {
                     return Err(SnapshotRefusal::EditOutsideModule {
                         base: module.base,
@@ -1393,8 +1395,13 @@ fn note_uncaptured_edits(
     for edit in &module.edits {
         let from = module.base + u64::from(edit.rva);
         let to = from + u64::from(edit.len);
-        let held: u64 = captured
+        // `captured` is sorted and disjoint: only the ranges from the first
+        // that ends past `from` to the last that starts before `to` (review
+        // 2a1 fix 1 m8: not every range per edit).
+        let first = captured.partition_point(|&(_, end)| end <= from);
+        let held: u64 = captured[first..]
             .iter()
+            .take_while(|&&(start, _)| start < to)
             .map(|&(start, end)| end.min(to).saturating_sub(start.max(from)))
             .sum();
         let missing = u64::from(edit.len) - held;
@@ -1923,10 +1930,16 @@ impl ProcessSnapshot {
                     let byte_rva = (rva + offset) as u32;
                     // A declared edit over captured bytes is the producer's
                     // (the table holds no edits, review A I1).
-                    let edit = module.edits.iter().find(|edit| {
-                        edit.rva <= byte_rva
-                            && u64::from(byte_rva) < u64::from(edit.rva) + u64::from(edit.len)
-                    });
+                    // `edits` is sorted and disjoint (from_parts): the one
+                    // that starts last at or before the byte, if it holds it.
+                    let edit = module
+                        .edits
+                        .partition_point(|edit| edit.rva <= byte_rva)
+                        .checked_sub(1)
+                        .map(|index| &module.edits[index])
+                        .filter(|edit| {
+                            u64::from(byte_rva) < u64::from(edit.rva) + u64::from(edit.len)
+                        });
                     let verdict = match (edit, file.table.span_at(byte_rva).map(|span| span.2)) {
                         (Some(edit), _) => Verdict::ProducerEdit(edit.kind),
                         (None, Some(Origin::NoFile)) => Verdict::Undecided,

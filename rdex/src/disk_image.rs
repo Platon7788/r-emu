@@ -397,10 +397,11 @@ pub enum DiskImageOutcome {
         difference: String,
     },
     /// The module has nothing to hold a file to — the producer declared no
-    /// identity and did not capture the module's headers — so no file was
-    /// searched for, and none stands in (task ARCH-AUDIT-2a1 fix round 1,
-    /// review A M7; a `PE0278` names it). Answered by the process snapshot
-    /// only.
+    /// identity, and the captured headers give none: they are not captured
+    /// (or do not read as a PE's), or they are and their
+    /// `FileHeader.TimeDateStamp` cannot be read — so no file was searched for, and none stands in (task
+    /// ARCH-AUDIT-2a1 fix round 1, review A M7 and fix-1 m14; a `PE0278`
+    /// names which). Answered by the process snapshot only.
     NoIdentity,
 }
 
