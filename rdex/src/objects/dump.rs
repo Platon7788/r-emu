@@ -111,7 +111,9 @@ fn run(
     options: &CensusOptions,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Census, Cancelled> {
-    let code = loader.memory_with_disk_images();
+    // Task ARCH-AUDIT-2a1, D1: a file whose section table differs from the
+    // captured one does not stand in for its module's code.
+    let code = DumpWithDiskImages::layout_checked(loader);
     let mut refusals = Vec::new();
     // Held so that a cancel later in the census frees every module's types
     // on the reaper thread, not on the returning one (task K2 fix round
@@ -748,6 +750,21 @@ fn module_types(
         } = &records[i];
         let (path, base, size) = (path.clone(), *base, *size);
         checkpoint.check()?;
+        if let Some(DiskImageOutcome::SetAsideByLayout {
+            path: file,
+            difference,
+            ..
+        }) = code.disk_image_outcome(base)
+        {
+            refusals.push(Refusal::degraded(
+                path.clone(),
+                format!(
+                    "its file {} is set aside: the section table the dump captured for it differs from the file's ({difference}), so its types and functions are read from the captured pages alone",
+                    file.display()
+                ),
+                crate::diagnostics::DUMP_IMAGE_DIFFERS_FROM_FILE,
+            ));
+        }
         let types = match recover_types_from_memory_with(code, base, None, &rtti) {
             Ok(types) => types,
             Err(PeRttiError::Cancelled) => return Err(Cancelled),
@@ -1502,6 +1519,12 @@ fn disk_outcome(outcome: Option<&DiskImageOutcome>) -> String {
             format!("no file matched it ({} paths searched)", searched.len())
         }
         Some(DiskImageOutcome::Refused(refusal)) => format!("its file was refused: {refusal}"),
+        Some(DiskImageOutcome::SetAsideByLayout {
+            path, difference, ..
+        }) => format!(
+            "its file {} was set aside, its section table differing from the captured one ({difference})",
+            path.display()
+        ),
         _ => "no file was searched for it".to_string(),
     }
 }

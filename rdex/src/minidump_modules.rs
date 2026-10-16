@@ -45,11 +45,11 @@ use minidump::{MinidumpMemoryInfoList, MinidumpThreadList, Module};
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
 
-use crate::call_stack::{CallStackOptions, Frame, UnwindTables, call_stack_with};
+use crate::call_stack::{CallStackOptions, Frame, UnwindTables, WalkStop, call_stack_with};
 use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{
-    Diagnostics, HIDDEN_MODULE, LDR_LIST_UNREADABLE, MEMORY_INFO_ABSENT,
-    MEMORY_INFO_ROW_INCONSISTENT, MEMORY_INFO_TOO_MANY_ROWS, Refusal,
+    DUMP_IMAGE_DIFFERS_FROM_FILE, Diagnostics, HIDDEN_MODULE, LDR_LIST_UNREADABLE,
+    MEMORY_INFO_ABSENT, MEMORY_INFO_ROW_INCONSISTENT, MEMORY_INFO_TOO_MANY_ROWS, Refusal,
 };
 use crate::limits::{
     MAX_CALL_STACK_FRAMES, MAX_HIDDEN_MODULE_CANDIDATES, MAX_HIDDEN_MODULES, MAX_MEMORY_INFO_ROWS,
@@ -129,6 +129,10 @@ pub struct DumpWithDiskImages<'l> {
     /// The search every module is searched with: the default options,
     /// resolved once.
     plan: SearchPlan,
+    /// Whether a found file is also held to the captured section table
+    /// (task ARCH-AUDIT-2a1, D1): the census's and the call stacks' view.
+    /// The public door (`memory_with_disk_images`) never checks layout.
+    check_layout: bool,
     /// How many searches this view has made (task R27 fix round 1, I1): a
     /// search that probes nothing (a refused recorded path, no stores) is
     /// still a search.
@@ -175,8 +179,63 @@ impl<'l> DumpWithDiskImages<'l> {
             captured,
             modules,
             plan,
+            check_layout: false,
             #[cfg(test)]
             searches: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// The view the census and the call stacks walk (task ARCH-AUDIT-2a1,
+    /// D1): [`new`](Self::new), and a file whose identity holds is also held
+    /// to the section table the dump captured for its module. One that
+    /// differs is set aside (`DiskImageOutcome::SetAsideByLayout`) and
+    /// stands in for nothing, as in the process snapshot.
+    pub(crate) fn layout_checked(loader: &'l MinidumpLoader<'_>) -> Self {
+        let mut view = Self::new(loader);
+        view.check_layout = true;
+        view
+    }
+
+    /// A search's answer as the slot keeps it: under `check_layout`, a found
+    /// file whose section table differs from the captured one is set aside.
+    fn kept(&self, slot: &DiskSlot, search: crate::disk_image::DiskSearch) -> SlotSearch {
+        if !self.check_layout {
+            return SlotSearch::of(search);
+        }
+        let difference = match (&search.image, &search.outcome) {
+            (Ok(Some(image)), DiskImageOutcome::Found { .. }) => {
+                crate::process_snapshot::captured_layout_difference(
+                    &self.dump,
+                    slot.info.base_address,
+                    slot.info.size,
+                    false,
+                    image,
+                )
+                .ok()
+                .flatten()
+            }
+            _ => None,
+        };
+        match (difference, search.outcome) {
+            (
+                Some(difference),
+                DiskImageOutcome::Found {
+                    path,
+                    identity_checked,
+                },
+            ) => SlotSearch {
+                image: None,
+                outcome: DiskImageOutcome::SetAsideByLayout {
+                    path,
+                    identity_checked,
+                    difference,
+                },
+            },
+            (_, outcome) => SlotSearch::of(crate::disk_image::DiskSearch {
+                image: search.image,
+                outcome,
+                diagnostics: search.diagnostics,
+            }),
         }
     }
 
@@ -249,7 +308,7 @@ impl<'l> DumpWithDiskImages<'l> {
             #[cfg(test)]
             self.searches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            SlotSearch::of(self.loader.search_disk_image(&slot.info, &self.plan))
+            self.kept(slot, self.loader.search_disk_image(&slot.info, &self.plan))
         })
     }
 
@@ -274,7 +333,7 @@ impl<'l> DumpWithDiskImages<'l> {
                 .search_disk_image_under(&slot.info, &self.plan, checkpoint)?;
             // Another thread's search may have answered first: its answer
             // is the one kept, and this one is freed off the thread.
-            if let Err(lost) = slot.searched.set(SlotSearch::of(search)) {
+            if let Err(lost) = slot.searched.set(self.kept(slot, search)) {
                 checkpoint.release(lost);
             }
         }
@@ -569,7 +628,9 @@ impl MinidumpLoader<'_> {
         thread_id: u32,
         options: &CallStackOptions,
     ) -> Result<Vec<Frame>> {
-        let memory = self.memory_with_disk_images();
+        // Task ARCH-AUDIT-2a1, D1: a file whose section table differs from
+        // the captured one does not stand in.
+        let memory = DumpWithDiskImages::layout_checked(self);
         let tables = UnwindTables::new();
         self.walk_thread(&memory, &tables, thread_id, options)
     }
@@ -590,7 +651,7 @@ impl MinidumpLoader<'_> {
     /// start (no context) is left out; every other thread is present with
     /// its stop on its last frame.
     pub fn thread_stacks_all(&self, max_frames: usize) -> Vec<(u32, Vec<Frame>)> {
-        let memory = self.memory_with_disk_images();
+        let memory = DumpWithDiskImages::layout_checked(self);
         let tables = UnwindTables::new();
         let ids = self.thread_ids();
         let walk = |&thread_id: &u32| {
@@ -650,14 +711,30 @@ impl MinidumpLoader<'_> {
         let dynamic = self.dynamic_function_tables();
         let stack = options.stack.or_else(|| self.thread_stack_range(thread_id));
         let options = options.clone().stack(stack);
-        call_stack_with(
+        let mut frames = call_stack_with(
             memory,
             &|pc| self.find_module_for_address(pc),
             &context,
             tables,
             &dynamic,
             &options,
-        )
+        )?;
+        // A table unreadable because the module's file was set aside by the
+        // layout check says so, by its code (task ARCH-AUDIT-2a1, D1).
+        if let Some(Some(WalkStop::TableUnreadable {
+            module_base,
+            reason,
+        })) = frames.last_mut().map(|frame| frame.stop.as_mut())
+            && let Some(DiskImageOutcome::SetAsideByLayout {
+                path, difference, ..
+            }) = memory.disk_image_outcome_if_searched(*module_base)
+        {
+            *reason = format!(
+                "{DUMP_IMAGE_DIFFERS_FROM_FILE}: the module's file {} is set aside, its section table differs from the captured one ({difference}), so its .pdata is not read from it; {reason}",
+                path.display()
+            );
+        }
+        Ok(frames)
     }
 }
 

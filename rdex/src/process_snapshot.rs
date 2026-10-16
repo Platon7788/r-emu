@@ -1400,15 +1400,39 @@ impl ProcessSnapshot {
         module: &SnapshotModule,
         file: &PeImage,
     ) -> Result<Option<String>, ()> {
-        let captured =
-            MappedModule::new(&*self.inner.captured_memory, module.base).map_err(|_| ())?;
-        let mut ours: Vec<_> = captured.sections().map_err(|_| ())?.into_owned();
         let appended = module
             .edits
             .iter()
             .any(|edit| edit.kind == ProducerEditKind::AppendedSectionHeader);
-        if appended {
-            ours.retain(|section| u64::from(section.rva) < module.size);
+        captured_layout_difference(
+            &*self.inner.captured_memory,
+            module.base,
+            module.size,
+            appended,
+            file,
+        )
+    }
+}
+
+/// The first difference between the section table captured for the module
+/// at `base` in `captured` and `file`'s (by count, then per section by name,
+/// RVA, virtual size and characteristics, the data map's `PE0262` rule), the
+/// sections at or past `size` left out when `drop_appended` (a producer's
+/// declared appended sections). `Err(())` when the headers are not captured.
+/// Shared by the snapshot and the old doors' layout check (task
+/// ARCH-AUDIT-2a1, D1 and D2).
+pub(crate) fn captured_layout_difference(
+    captured: &dyn MemoryTrait,
+    base: u64,
+    size: u64,
+    drop_appended: bool,
+    file: &PeImage,
+) -> Result<Option<String>, ()> {
+    {
+        let headers = MappedModule::new(captured, base).map_err(|_| ())?;
+        let mut ours: Vec<_> = headers.sections().map_err(|_| ())?.into_owned();
+        if drop_appended {
+            ours.retain(|section| u64::from(section.rva) < size);
         }
         let theirs = file.sections();
         if ours.len() != theirs.len() {
