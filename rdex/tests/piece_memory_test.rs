@@ -230,19 +230,21 @@ fn piece_memory_is_send_and_sync_and_static() {
     holds::<PieceMemory>();
 }
 
-/// The non-Windows fallback reads a piece on its first touch, safely: the
-/// one `unsafe` of the file is the Windows mapping.
+/// The fallback reads a piece on its first touch, safely: the file's
+/// `unsafe` blocks are the Windows mapping, in the Windows `open`, and the
+/// Windows volume query that decides whether it maps (fix round 1), inside
+/// the `#[cfg(windows)]` module `volume`.
 #[test]
-fn the_only_unsafe_of_piece_memory_is_the_windows_mapping() {
+fn the_unsafe_of_piece_memory_is_the_windows_mapping_and_its_volume_query() {
     let source =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/piece_memory.rs"))
             .expect("piece_memory.rs");
     let blocks: Vec<usize> = source.match_indices("unsafe {").map(|(at, _)| at).collect();
-    assert_eq!(blocks.len(), 1, "one unsafe block: {blocks:?}");
+    assert_eq!(blocks.len(), 2, "two unsafe blocks: {blocks:?}");
     let before = &source[..blocks[0]];
     let open = before
         .rfind("fn open(")
-        .expect("the unsafe block is inside an `open`");
+        .expect("the first unsafe block is inside an `open`");
     let attribute = before[..open]
         .rfind("#[cfg(")
         .expect("`open` carries a cfg");
@@ -250,6 +252,18 @@ fn the_only_unsafe_of_piece_memory_is_the_windows_mapping() {
         before[attribute..open].starts_with("#[cfg(windows)]"),
         "the unsafe block's `open` is not the Windows one: {}",
         &before[attribute..open]
+    );
+    let before = &source[..blocks[1]];
+    let module = before
+        .rfind("mod volume {")
+        .expect("the second unsafe block is inside `mod volume`");
+    assert!(
+        before[..module].trim_end().ends_with("#[cfg(windows)]"),
+        "`mod volume` is not Windows-only"
+    );
+    assert!(
+        before[module..].contains("fn is_local_fixed_disk("),
+        "the second unsafe block is not the volume query"
     );
 }
 

@@ -1,13 +1,16 @@
-//! `deny` rather than `forbid`, because unlike `remu64` this crate has exactly
-//! two `unsafe` blocks and cannot honestly claim otherwise: the mmap keepalive
-//! in `minidump_memory.rs`, which extends an `Arc`'s target to `'static` and
-//! carries a page of argument for why that is sound; and the mapping of a
+//! `deny` rather than `forbid`, because unlike `remu64` this crate has
+//! `unsafe` and cannot honestly claim otherwise: the mmap keepalive in
+//! `minidump_memory.rs`, which extends an `Arc`'s target to `'static` and
+//! carries a page of argument for why that is sound; the mapping of a
 //! captured piece's file in `piece_memory.rs` (task ARCH-AUDIT-2a1, Windows
 //! only), whose argument rests on share-mode facts of the host that
-//! `tests/piece_memory_share_mode.rs` measures. Each is marked with an
-//! explicit `#[expect(unsafe_code)]` at the site — `expect` rather than
+//! `tests/piece_memory_share_mode.rs` measures; and, beside it, the one
+//! question that decides whether that argument holds for a file — ntdll's
+//! `NtQueryVolumeInformationFile`, its declaration and its one call (fix
+//! round 1: a file is mapped only on a local fixed disk). Each is marked with
+//! an explicit `#[expect(unsafe_code)]` at the site — `expect` rather than
 //! `allow`, so the attribute is also red if the `unsafe` it covers goes away.
-//! That is the spelling to grep for; there are exactly two.
+//! That is the spelling to grep for; there are exactly four.
 //!
 //! The difference matters: `deny` means the next `unsafe` block here is a
 //! compile error until someone writes an `allow` or an `expect` for it, and

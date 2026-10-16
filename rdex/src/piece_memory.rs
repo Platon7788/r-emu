@@ -3,32 +3,46 @@
 //! dumper's folder of regions, the live reads of the cross-capture oracle —
 //! hands [`PieceMemory::map`] a list of [`Piece`]s, and gets one read-only
 //! [`MemoryTrait`] that is `Send + Sync` and whose bytes live in the OS page
-//! cache, not in this process's private memory.
+//! cache, not in this process's private memory, wherever mapping them is
+//! sound.
 //!
 //! # Why mapped
 //!
-//! VectRE measured the safe alternative — reading each piece through a
-//! window into private memory — at +1172 MiB private on a full scan of a
-//! 1.2 GB dumper folder (AdenLand, 3,930 regions). Mapping is what R37.1
-//! asks for; the measurement on this host is in the task's report.
+//! VectRE measured reading every piece into private memory at +1172 MiB on
+//! a full scan of a 1.2 GB dumper folder (AdenLand, 3,930 regions). A safe
+//! *windowed* backing (a bounded cache of copies) keeps private memory down
+//! too, but it cannot be a `MemoryTrait`: `find_region` lends bytes tied to
+//! `&self`, which a window that evicts cannot keep alive, so it answers reads
+//! by copy only. The measurement of the mapping against both safe backings,
+//! private bytes and scan time from one build, is
+//! `tests/piece_memory_adenland.rs` (off-line; the folder is not in the
+//! repository), dated in the task's report.
 //!
-//! # The one `unsafe`
+//! # The `unsafe`
 //!
-//! `memmap2::Mmap::map` is the second `#[expect(unsafe_code)]` of `rdex`;
+//! `memmap2::Mmap::map` is an argued `#[expect(unsafe_code)]` of `rdex`;
 //! its argument is beside it ([`Mapping::open`]) and rests on three facts
 //! of the host, each measured by a test against the OS
 //! (`tests/piece_memory_share_mode.rs`): a deny-write open is refused while
 //! any handle holds write access; a write open is refused while ours lives;
 //! and a writable section object or view whose handles are closed still
-//! blocks the deny-write open.
+//! blocks the deny-write open. Those are facts of a local file system, so a
+//! file is mapped only on a volume of a local fixed disk, which one more
+//! argued `unsafe` asks the OS (`NtQueryVolumeInformationFile`, its
+//! declaration and its one call, in `volume`).
 //!
-//! # Other hosts
+//! # Where a file is not mapped
 //!
-//! Share modes are a Windows facility. Elsewhere (the owner's ruling Q7,
-//! 2026-10-16) a piece is read whole into this process's memory on its first
-//! touch and kept: no `unsafe`, at the cost the mapping avoids.
+//! A file on a share, on removable media, on a volume the query cannot
+//! place, and every file on a host that is not Windows (the owner's ruling
+//! Q7, 2026-10-16: share modes are a Windows facility) is read safely: a
+//! piece is read whole into this process's memory on its first touch, by a
+//! positioned read, and kept, at the cost the mapping avoids. A piece whose
+//! read fails is unreadable from then on, by `read` and `stretch_at` alike.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
@@ -245,10 +259,11 @@ impl std::fmt::Display for PieceRefusal {
 
 impl std::error::Error for PieceRefusal {}
 
-/// Pieces of files, mapped, as one read-only `MemoryTrait + Send + Sync`.
-/// Between pieces, `Stretch::Absent`. A piece's bytes live in the OS page
-/// cache, not in this process's private memory (on Windows; see the module
-/// documentation for other hosts).
+/// Pieces of files as one read-only `MemoryTrait + Send + Sync`. Between
+/// pieces, `Stretch::Absent`. A piece of a file on a local fixed disk is
+/// mapped, and its bytes live in the OS page cache, not in this process's
+/// private memory; any other piece is read whole into this process on its
+/// first touch (see the module documentation).
 pub struct PieceMemory {
     /// Sorted by base, not overlapping.
     pieces: Vec<Piece>,
@@ -256,9 +271,11 @@ pub struct PieceMemory {
     mapping_of: Vec<usize>,
     /// One per distinct file.
     mappings: Vec<Mapping>,
-    /// Other hosts: per piece (same order), its bytes once first touched.
-    #[cfg(not(windows))]
-    cells: Vec<std::sync::OnceLock<Option<Vec<u8>>>>,
+    /// Per piece (same order), for a piece whose file is read rather than
+    /// mapped: its bytes once first touched, or why they could not be read.
+    /// The failure is kept, so every later read and `stretch_at` answer the
+    /// same.
+    cells: Vec<OnceLock<Result<Vec<u8>, String>>>,
 }
 
 impl std::fmt::Debug for PieceMemory {
@@ -271,16 +288,18 @@ impl std::fmt::Debug for PieceMemory {
 }
 
 impl PieceMemory {
-    /// Validates all pieces, then opens and maps every file. A failure
-    /// refuses the whole set (no partial memory), naming the first piece by
-    /// its index as handed in. The pieces need not be sorted; they are
-    /// sorted here.
+    /// Validates all pieces, then opens every file, and maps each one on a
+    /// local fixed disk. A failure refuses the whole set (no partial memory),
+    /// naming the first piece by its index as handed in. The pieces need not
+    /// be sorted; they are sorted here.
     ///
     /// The checks, in order: the count against [`MAX_SNAPSHOT_PIECES`]
     /// (before anything is reserved), each piece empty or past the width, two
     /// pieces overlapping, then per distinct file: opened (refused if
     /// another handle writes it), long enough for every piece it holds,
-    /// mapped.
+    /// mapped when its volume is a local fixed disk. A file elsewhere (a
+    /// share, removable media, any volume whose share access this host does
+    /// not enforce) is not mapped: its pieces are read on their first touch.
     pub fn map(pieces: Vec<Piece>, width: AddressWidth) -> Result<PieceMemory, PieceRefusal> {
         if pieces.len() > MAX_SNAPSHOT_PIECES {
             return Err(PieceRefusal::TooMany {
@@ -315,19 +334,17 @@ impl PieceMemory {
         }
         // One mapping per distinct file, opened in the order the pieces were
         // handed in, so a refusal names the first piece that names the file.
+        // Deduplicated by hash (review 2a1 A I6): a folder of one file per
+        // region is 10^5 files.
         let mut files: Vec<(&Path, usize)> = Vec::new();
+        let mut file_index: HashMap<&Path, usize> = HashMap::new();
         let mut mapping_of_original = vec![0usize; pieces.len()];
         for (index, piece) in pieces.iter().enumerate() {
-            match files
-                .iter()
-                .position(|(path, _)| *path == piece.file.as_path())
-            {
-                Some(at) => mapping_of_original[index] = at,
-                None => {
-                    mapping_of_original[index] = files.len();
-                    files.push((piece.file.as_path(), index));
-                }
-            }
+            let at = *file_index.entry(piece.file.as_path()).or_insert_with(|| {
+                files.push((piece.file.as_path(), index));
+                files.len() - 1
+            });
+            mapping_of_original[index] = at;
         }
         let mut mappings = Vec::new();
         for &(path, first) in &files {
@@ -356,10 +373,7 @@ impl PieceMemory {
             .map(|&index| slots[index].take().expect("each piece is taken once"))
             .collect();
         Ok(PieceMemory {
-            #[cfg(not(windows))]
-            cells: (0..order.len())
-                .map(|_| std::sync::OnceLock::new())
-                .collect(),
+            cells: (0..order.len()).map(|_| OnceLock::new()).collect(),
             pieces: sorted,
             mapping_of,
             mappings,
@@ -387,17 +401,22 @@ impl PieceMemory {
         (addr < self.pieces[index].end()).then_some(index)
     }
 
-    /// The bytes of piece `index`, or `None` when the fallback could not
-    /// read them (other hosts only; see [`Mapping`]).
+    /// The bytes of piece `index`: the mapped view, or the bytes read on the
+    /// piece's first touch; `None` when that read failed (and it stays
+    /// failed).
     fn bytes_of(&self, index: usize) -> Option<&[u8]> {
         let piece = &self.pieces[index];
         let mapping = &self.mappings[self.mapping_of[index]];
         #[cfg(windows)]
-        return mapping.bytes(piece.offset, piece.len);
-        #[cfg(not(windows))]
-        return self.cells[index]
+        if let Some(map) = &mapping.map {
+            let from = usize::try_from(piece.offset).ok()?;
+            let to = usize::try_from(piece.offset.checked_add(piece.len)?).ok()?;
+            return map.get(from..to);
+        }
+        self.cells[index]
             .get_or_init(|| mapping.read(piece.offset, piece.len))
-            .as_deref();
+            .as_deref()
+            .ok()
     }
 }
 
@@ -419,14 +438,19 @@ impl MemoryTrait for PieceMemory {
     }
 
     /// `Held` to the piece's end over a piece, `Absent` to the next piece's
-    /// base between pieces. Reads nothing.
+    /// base between pieces. Reads nothing over a mapped piece; over a piece
+    /// the fallback reads, it makes the piece's first touch, and a piece
+    /// whose read failed is `Absent` to its end, as its reads are.
     fn stretch_at(&self, addr: u64) -> Stretch {
         let next = self.pieces.partition_point(|piece| piece.base <= addr);
         if let Some(index) = next.checked_sub(1)
             && addr < self.pieces[index].end()
         {
-            return Stretch::Held {
-                end: self.pieces[index].end(),
+            let end = self.pieces[index].end();
+            return if self.bytes_of(index).is_some() {
+                Stretch::Held { end }
+            } else {
+                Stretch::Absent { end }
             };
         }
         Stretch::Absent {
@@ -435,7 +459,10 @@ impl MemoryTrait for PieceMemory {
     }
 
     fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
-        match self.piece_at(addr) {
+        match self
+            .piece_at(addr)
+            .filter(|&index| self.bytes_of(index).is_some())
+        {
             Some(index) => Ok(self.pieces[index].permissions),
             None => Err(EmulatorError::UnmappedMemory {
                 address: addr,
@@ -466,25 +493,20 @@ impl MemoryTrait for PieceMemory {
     }
 }
 
-/// One file, open and mapped (Windows), or open (other hosts, where each
-/// piece is read on its first touch, [`PieceMemory`]'s cells). The map is
-/// declared before the file, so it is dropped first: the handle outlives
-/// the view (point 2 of the argument in [`Mapping::open`]).
+/// One file, open, and mapped when it is on a local fixed disk (Windows);
+/// otherwise each of its pieces is read on its first touch
+/// ([`PieceMemory`]'s cells). The map is declared before the file, so it is
+/// dropped first: the handle outlives the view (point 2 of the argument in
+/// [`Mapping::open`]).
 struct Mapping {
-    /// `None` for a file of no bytes, which holds no piece and which the host
-    /// cannot map.
+    /// `None` for a file of no bytes (which holds no piece and which the host
+    /// cannot map), and for a file on a volume whose share access is not
+    /// known to be enforced.
     #[cfg(windows)]
     map: Option<memmap2::Mmap>,
     /// Kept open for the mapping's life: on Windows the share mode it was
-    /// opened with is what excludes every writer; elsewhere it is what the
-    /// first touch of a piece reads.
-    #[cfg_attr(
-        windows,
-        expect(
-            dead_code,
-            reason = "held, never read: the share mode it was opened with is the invariant"
-        )
-    )]
+    /// opened with is what excludes every writer of a mapped file; for a
+    /// file the fallback reads, it is what each first touch reads.
     file: std::fs::File,
     len: u64,
 }
@@ -521,7 +543,11 @@ impl Mapping {
             error: error.to_string(),
         };
         let len = file.metadata().map_err(missing)?.len();
-        if len == 0 {
+        // Mapped only where the argument below holds (review 2a1 A I5): a
+        // volume on a local fixed disk, whose file system enforces share
+        // access. A share (SMB, `\\wsl$`), removable media, or a volume the
+        // query cannot place is read by the safe fallback instead.
+        if len == 0 || !volume::is_local_fixed_disk(&file) {
             return Ok(Mapping {
                 map: None,
                 file,
@@ -540,23 +566,37 @@ impl Mapping {
         //    write or delete open while `file` is open. A writable section
         //    object or view whose handles were all closed blocks the open
         //    too (the file system asks the memory manager for user-writable
-        //    references). The OS upholds it; each of these facts is measured
-        //    against the host by `tests/piece_memory_share_mode.rs` (task
-        //    ARCH-AUDIT-2a1 step 0: (a), (b), (c) and (c') refused with error
-        //    32, a read-only section's control opened).
+        //    references). Each of these facts is measured against the host by
+        //    `tests/piece_memory_share_mode.rs` (task ARCH-AUDIT-2a1 step 0:
+        //    (a), (b), (c) and (c') refused with error 32, a read-only
+        //    section's control opened), on a local NTFS volume. They are the
+        //    file system's to uphold, so the map is made only on a volume of a
+        //    local fixed disk (`volume::is_local_fixed_disk`, fix round 1): a
+        //    share's server, a `\\wsl$` (9P) path or a user-mode file system
+        //    reached as a network device may let a writer the share mode does
+        //    not see. Residual: a user-mode file system that presents itself
+        //    as a local fixed disk and does not implement share access is
+        //    trusted as one.
         // 2. Our handle outlives the map: `file` is stored beside the map in
         //    this private struct, declared after it, so it is dropped after
         //    it, and no accessor hands either out. This module upholds it.
+        //    `memmap2` (0.9) also duplicates the handle into the map, so share
+        //    access lives as long as the view even apart from `file`.
         // 3. Truncating a mapped file fails on Windows (ERROR_USER_MAPPED_FILE);
         //    point 1 already excludes the writer that would try. The OS
         //    upholds it.
         // 4. No `&'static [u8]` escapes: the map's bytes are reached only
-        //    through `bytes`, whose slice is tied to `&self`, and
+        //    through `bytes_of`, whose slice is tied to `&self`, and
         //    `MemoryTrait::find_region` returns `MemoryRegionRef<'_>`, tied to
         //    `&self` by the trait's own signature.
+        // Not an invariant of soundness, stated so no one reads it as handled:
+        // a read of a mapped page that the disk fails to deliver (a failing
+        // local disk; a share or removable media are not mapped, above) raises
+        // `STATUS_IN_PAGE_ERROR` and terminates the process, where a read
+        // through the fallback would have returned an error.
         #[expect(
             unsafe_code,
-            reason = "memmap2::Mmap::map: R37.1 asks for page-cache-backed pieces; the safe windowed read costs +1172 MiB private (VectRE, measured); the SAFETY comment above is the argument, and tests/piece_memory_share_mode.rs measures its OS facts"
+            reason = "memmap2::Mmap::map: R37.1 asks for page-cache-backed pieces; measured against the safe windowed backing in tests/piece_memory_adenland.rs; the SAFETY comment above is the argument, and tests/piece_memory_share_mode.rs measures its OS facts"
         )]
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(missing)?;
         Ok(Mapping {
@@ -578,25 +618,118 @@ impl Mapping {
         Ok(Mapping { file, len })
     }
 
-    /// `len` bytes at `offset` of the mapped file.
-    #[cfg(windows)]
-    fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> {
-        let from = usize::try_from(offset).ok()?;
-        let to = usize::try_from(offset.checked_add(len)?).ok()?;
-        self.map.as_ref()?.get(from..to)
-    }
-
-    /// `len` bytes at `offset` of the file, read now. `None` when the read
-    /// fails or comes up short (the file changed: share modes do not exist
-    /// here).
-    #[cfg(not(windows))]
-    fn read(&self, offset: u64, len: u64) -> Option<Vec<u8>> {
+    /// `len` bytes at `offset` of the file, read now; `Err` with the reason
+    /// when the read fails or comes up short (the file changed under a
+    /// volume that does not hold writers off).
+    fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = &self.file;
-        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|error| error.to_string())?;
         let mut bytes = Vec::new();
-        file.take(len).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 == len).then_some(bytes)
+        file.take(len)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 == len {
+            Ok(bytes)
+        } else {
+            Err(format!(
+                "{len:#x} bytes at offset {offset:#x} were asked and {:#x} could be read",
+                bytes.len()
+            ))
+        }
+    }
+}
+
+/// Which volume a file is on (Windows): the one question the mapping's
+/// argument needs and std does not answer.
+#[cfg(windows)]
+mod volume {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `IO_STATUS_BLOCK`: a union of `NTSTATUS` and a pointer, then
+    /// `ULONG_PTR Information`; both pointer-sized here.
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: usize,
+        information: usize,
+    }
+
+    /// `FILE_FS_DEVICE_INFORMATION`: `DEVICE_TYPE DeviceType; ULONG
+    /// Characteristics`.
+    #[repr(C)]
+    struct FileFsDeviceInformation {
+        device_type: u32,
+        characteristics: u32,
+    }
+
+    /// `FS_INFORMATION_CLASS::FileFsDeviceInformation`.
+    const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+    /// `FILE_DEVICE_DISK`: a disk's file system (a network file system is
+    /// `FILE_DEVICE_NETWORK_FILE_SYSTEM`, 0x14).
+    const FILE_DEVICE_DISK: u32 = 0x7;
+    /// `FILE_REMOVABLE_MEDIA`.
+    const FILE_REMOVABLE_MEDIA: u32 = 0x1;
+    /// `FILE_REMOTE_DEVICE`.
+    const FILE_REMOTE_DEVICE: u32 = 0x10;
+
+    // The declaration is `unsafe` to write because nothing checks it against
+    // the export: it is the documented signature (ntifs.h, `NTSYSCALLAPI
+    // NTSTATUS NTAPI NtQueryVolumeInformationFile(HANDLE, PIO_STATUS_BLOCK,
+    // PVOID, ULONG, FS_INFORMATION_CLASS)`), and the call below is its only
+    // use. `raw-dylib`: no import library is needed.
+    #[expect(
+        unsafe_code,
+        reason = "required FFI: the declaration of ntdll's NtQueryVolumeInformationFile, called once below (task ARCH-AUDIT-2a1 fix round 1, review A I5)"
+    )]
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryVolumeInformationFile(
+            file: *mut c_void,
+            io_status: *mut IoStatusBlock,
+            information: *mut c_void,
+            length: u32,
+            class: u32,
+        ) -> i32;
+    }
+
+    /// Whether `file` is on a volume of a local fixed disk: a disk file
+    /// system that is neither remote nor on removable media. `false` when
+    /// the query fails: an unknown volume is not trusted with a map.
+    pub(super) fn is_local_fixed_disk(file: &std::fs::File) -> bool {
+        let mut io_status = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut info = FileFsDeviceInformation {
+            device_type: 0,
+            characteristics: 0,
+        };
+        // SAFETY: `file.as_raw_handle()` is the open handle of a `File` this
+        // function borrows, so it is valid for the whole call. `io_status`
+        // and `info` are distinct, aligned, writable locals of the layouts
+        // the function writes (`#[repr(C)]` above, `IO_STATUS_BLOCK` and
+        // `FILE_FS_DEVICE_INFORMATION`), and `length` is `info`'s exact size,
+        // so the function writes inside them only; it retains no pointer
+        // after it returns (a synchronous query). The declaration above is the
+        // documented `NTAPI`/`system` signature of ntdll's export.
+        #[expect(
+            unsafe_code,
+            reason = "required FFI: std has no question for a file's volume device; the answer decides whether the mapping's SAFETY argument holds (task ARCH-AUDIT-2a1 fix round 1, review A I5)"
+        )]
+        let status = unsafe {
+            NtQueryVolumeInformationFile(
+                file.as_raw_handle(),
+                &mut io_status,
+                (&raw mut info).cast(),
+                std::mem::size_of::<FileFsDeviceInformation>() as u32,
+                FILE_FS_DEVICE_INFORMATION,
+            )
+        };
+        status >= 0
+            && info.device_type == FILE_DEVICE_DISK
+            && info.characteristics & (FILE_REMOVABLE_MEDIA | FILE_REMOTE_DEVICE) == 0
     }
 }
 
