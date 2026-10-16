@@ -377,6 +377,13 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // x86-64 with the compilers; unset elsewhere it would skip and the gate
     // would still be green.
     ("RDEX_REQUIRE_CROSS_CAPTURE_ORACLE", "1"),
+    // `rdex/src/piece_memory.rs`'s share leg — task ARCH-AUDIT-2a1 fix round
+    // 2 (review fix-1 N4). Its reference is this host's administrative share
+    // of the drive the test's file is on (`\\localhost\D$`): a file reached
+    // through it must be read by the windows, not mapped. Administrative
+    // shares are often off; unset, an unreachable share would skip and the
+    // gate would still be green.
+    ("RDEX_REQUIRE_ADMIN_SHARE", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the

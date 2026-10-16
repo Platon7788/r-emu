@@ -16,8 +16,8 @@ use std::path::Path;
 /// The expected set is not a literal list here on purpose: a list beside
 /// `ORACLE_STRICT_ENV` is exactly the trap `ORACLE_STRICT_ENV`'s own
 /// preamble warns about — a second place that has to be remembered and
-/// can drift. `find_strict_env_names` walks `remu64/tests/` and
-/// `rdex/tests/` the same way a human would `grep` before adding one, so
+/// can drift. `find_strict_env_names` walks `remu64/` and `rdex/`'s
+/// `tests/` and `src/` the same way a human would `grep` before adding one, so
 /// a fifth `REMU64_REQUIRE_*`/`RDEX_REQUIRE_*` variable that lands in test
 /// code without being carried here fails this test by construction,
 /// rather than by someone remembering to update this test to match it.
@@ -34,7 +34,9 @@ fn the_mutant_test_command_carries_every_oracle_strict_mode_variable() {
         .parent()
         .expect("xtask is a workspace member, one directory below the root");
     let mut referenced = BTreeSet::new();
-    for tree in ["remu64/tests", "rdex/tests"] {
+    // The crates' `src/` too (task ARCH-AUDIT-2a1 fix round 2): a unit test
+    // can hold a strict variable (`piece_memory`'s share leg does).
+    for tree in ["remu64/tests", "rdex/tests", "remu64/src", "rdex/src"] {
         find_strict_env_names(&workspace_root.join(tree), &mut referenced);
     }
     let carried: BTreeSet<&str> = ORACLE_STRICT_ENV.iter().map(|(k, _)| *k).collect();
@@ -42,7 +44,7 @@ fn the_mutant_test_command_carries_every_oracle_strict_mode_variable() {
         referenced,
         carried.into_iter().map(String::from).collect(),
         "every REMU64_REQUIRE_*/RDEX_REQUIRE_* variable referenced under \
-         remu64/tests/ or rdex/tests/ must be carried in ORACLE_STRICT_ENV \
+         remu64/ or rdex/ (tests/ and src/) must be carried in ORACLE_STRICT_ENV \
          (found vs. carried differ above) — see the doc comment on \
          ORACLE_STRICT_ENV for why an unset variable is a silent skip, not \
          a loud one"

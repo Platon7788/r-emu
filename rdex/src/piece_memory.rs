@@ -10,13 +10,21 @@
 //!
 //! VectRE measured reading every piece into private memory at +1172 MiB on
 //! a full scan of a 1.2 GB dumper folder (AdenLand, 3,930 regions). A safe
-//! *windowed* backing (a bounded cache of copies) keeps private memory down
-//! too, but it cannot be a `MemoryTrait`: `find_region` lends bytes tied to
-//! `&self`, which a window that evicts cannot keep alive, so it answers reads
-//! by copy only. The measurement of the mapping against both safe backings,
-//! private bytes and scan time from one build, is
-//! `tests/piece_memory_adenland.rs` (off-line; the folder is not in the
-//! repository), dated in the task's report.
+//! *windowed* backing (a bounded cache of copies, [`window`]) keeps private
+//! memory down too, and it is a `MemoryTrait` (it is this type's own
+//! fallback below). What it loses is zero-copy lending: `find_region` lends
+//! bytes tied to `&self`, which a window that may be evicted cannot keep
+//! alive, so it answers `None` and every read is a copy, and a read that
+//! misses costs a positioned read of the file. Measured on AdenLand (fix
+//! round 2, `tests/piece_memory_adenland.rs`, off-line, one release build,
+//! three interleaved rounds; dated in the task's report): with its best
+//! shape inside R37's bound (4 KiB windows, 8,192 of them, 32 MiB), the
+//! windows cost at most 48 MiB more private memory than the mapping on
+//! every workload, within R37's 64 MiB, and are 2.13 to 2.30 times slower on the
+//! scattered pointer chase over `Engine.dll`, `Core.dll` and their
+//! neighbours (VectRE's worst workload; the bar was 2 times): the misses are
+//! positioned reads where the mapping is the page cache. So the mapping
+//! stays where it is sound.
 //!
 //! # The `unsafe`
 //!
@@ -51,12 +59,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The bytes of one window of the safe backing (fix round 2): a measured
-/// shape, see the task report's Part 1 table.
-const WINDOW_PAGE: u64 = 64 << 10;
+/// The bytes of one window of the safe backing (fix round 2): the fastest
+/// shape measured on AdenLand's scattered reads (4 KiB: 2.1 to 2.3 times the
+/// mapping's time on the pointer chase; 16 KiB 3.2, 64 KiB 6.3 to 7.6, 256
+/// KiB 22), see the task report's Part 1 table.
+const WINDOW_PAGE: u64 = 4 << 10;
 /// The most windows the safe backing holds at once: with [`WINDOW_PAGE`],
-/// 32 MiB, half of R37's 64 MiB growth threshold.
-const WINDOW_COUNT: usize = 512;
+/// 32 MiB, half of R37's 64 MiB growth threshold (measured: 37 to 48 MiB of
+/// growth over the mapping's at most, the windows and their index).
+const WINDOW_COUNT: usize = 8192;
 
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Stretch};
 use remu64::{AccessKind, EmulatorError, Permission};
@@ -665,13 +676,18 @@ impl Mapping {
         //    `MemoryTrait::find_region` returns `MemoryRegionRef<'_>`, tied to
         //    `&self` by the trait's own signature.
         // Not an invariant of soundness, stated so no one reads it as handled:
-        // a read of a mapped page that the disk fails to deliver (a failing
-        // local disk; a share or removable media are not mapped, above) raises
+        // a read of a mapped page that the device fails to deliver raises
         // `STATUS_IN_PAGE_ERROR` and terminates the process, where a read
-        // through the fallback would have returned an error.
+        // through the windows would have returned an error. A share and
+        // removable media are not mapped (above), but the query also answers
+        // "a local fixed disk" for a USB hard disk (which Windows treats as
+        // fixed), a VHD or VHDX mounted from an SMB share, and an iSCSI LUN:
+        // unplugging the first, or losing the network under the other two,
+        // terminates the process the same way as a failing local disk does
+        // (review 2a1 fix-1 m6).
         #[expect(
             unsafe_code,
-            reason = "memmap2::Mmap::map: R37.1 asks for page-cache-backed pieces; measured against the safe windowed backing in tests/piece_memory_adenland.rs; the SAFETY comment above is the argument, and tests/piece_memory_share_mode.rs measures its OS facts"
+            reason = "memmap2::Mmap::map, a measured win (task ARCH-AUDIT-2a1 fix round 2, tests/piece_memory_adenland.rs on AdenLand, 1.2 GB, three interleaved rounds): the safe windowed backing at its best shape inside R37's bound (4 KiB x 8192) is 2.13 to 2.30 times slower on VectRE's scattered pointer chase (8.7-9.4 s against 4.1 s), above their 2x bar, for at most 48 MiB less growth; the SAFETY comment above is the argument, and tests/piece_memory_share_mode.rs measures its OS facts"
         )]
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(missing)?;
         Ok(Mapping {
@@ -771,12 +787,21 @@ mod volume {
     // the export: it is the documented signature (ntifs.h, `NTSYSCALLAPI
     // NTSTATUS NTAPI NtQueryVolumeInformationFile(HANDLE, PIO_STATUS_BLOCK,
     // PVOID, ULONG, FS_INFORMATION_CLASS)`), and the call below is its only
-    // use. `raw-dylib`: no import library is needed.
+    // use. `raw-dylib`: no import library is needed. On x86 the import is
+    // named undecorated, as ntdll exports it (review 2a1 fix-1 m5; an i686
+    // program with this declaration, built with rustc 1.99, imports and
+    // calls the undecorated name with the attribute and without it, so the
+    // attribute pins the toolchain's default rather than changing it; rdex
+    // itself does not build for i686, remu64's size asserts are 64-bit).
     #[expect(
         unsafe_code,
         reason = "required FFI: the declaration of ntdll's NtQueryVolumeInformationFile, called once below (task ARCH-AUDIT-2a1 fix round 1, review A I5)"
     )]
-    #[link(name = "ntdll", kind = "raw-dylib")]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
     unsafe extern "system" {
         fn NtQueryVolumeInformationFile(
             file: *mut c_void,
@@ -941,6 +966,12 @@ mod tests {
         let mut want = vec![0u8; 0x2000];
         local.read(0x1_0000, &mut want).unwrap();
         match through_the_share(&path).filter(|unc| reachable(unc)) {
+            // A skip that cannot pass silently under the gate (review 2a1
+            // fix-1 N4): `RDEX_REQUIRE_ADMIN_SHARE=1` makes it a failure.
+            None if std::env::var("RDEX_REQUIRE_ADMIN_SHARE").as_deref() == Ok("1") => panic!(
+                "RDEX_REQUIRE_ADMIN_SHARE=1 and {} is not reachable through its drive's administrative share: the share half cannot be measured",
+                path.display()
+            ),
             None => eprintln!(
                 "{} is not reachable through its drive's administrative share here; the share half is not measured",
                 path.display()
