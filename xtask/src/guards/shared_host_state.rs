@@ -481,3 +481,169 @@ fn a_binary_that_dumps_itself_and_sweeps_is_found() {
         "// write_dump(&p, T, v) then .hidden_modules()\nlet x = 1;\n"
     ));
 }
+
+// ===========================================================================
+// A build cache under a swept prefix
+// ===========================================================================
+
+/// The sweeps that remove hour-old directories of a prefix under
+/// `CARGO_TARGET_TMPDIR`: `shared_tmp::process_directory` and
+/// `dump_fixture::dump_directory`.
+const DIRECTORY_SWEEPS: &[&str] = &["process_directory(\"", "dump_directory(\""];
+
+/// Every prefix a sweep in `sources` is called with.
+fn swept_prefixes(sources: &[(String, String)]) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for (_, text) in sources {
+        for sweep in DIRECTORY_SWEEPS {
+            for (at, _) in text.match_indices(sweep) {
+                let rest = &text[at + sweep.len()..];
+                if let Some(end) = rest.find('"') {
+                    prefixes.push(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+/// The first path component each build cache in `source` is put under: for
+/// every `env!("CARGO_TARGET_TMPDIR")` in a file that stages a build
+/// (`shared_tmp::staging(`), the argument of the first `.join(` after it,
+/// past closing parentheses, blanks and `//` comment lines. `Ok(name)` when
+/// the name can be read (a literal, a `format!` literal's text up to its
+/// first `{`, or a `const` of the same file); `Err(argument)` when it cannot
+/// (a variable: a digest as the root, which no rule can tell from a swept
+/// prefix). A `.parent()` first is the target directory, not its tmp, and
+/// is not a cache under the sweeps.
+fn cache_roots(source: &str) -> Vec<(usize, Result<String, String>)> {
+    const ROOT: &str = "env!(\"CARGO_TARGET_TMPDIR\")";
+    if !source.contains("shared_tmp::staging(") {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices(ROOT) {
+        let line = source[..at].matches('\n').count() + 1;
+        let mut rest = &source[at + ROOT.len()..];
+        loop {
+            let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n', ')']);
+            if trimmed.starts_with("//") {
+                rest = trimmed.find('\n').map_or("", |n| &trimmed[n..]);
+                continue;
+            }
+            rest = trimmed;
+            break;
+        }
+        let Some(argument) = rest.strip_prefix(".join(") else {
+            continue;
+        };
+        let argument = argument.trim_start();
+        let name = if let Some(literal) = argument.strip_prefix('"') {
+            literal.find('"').map(|end| literal[..end].to_string())
+        } else if let Some(format) = argument.strip_prefix("format!(\"") {
+            format
+                .find(['"', '{'])
+                .map(|end| format[..end].to_string())
+                .filter(|text| !text.is_empty())
+        } else {
+            let ident: String = argument
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let declaration = format!("const {ident}: &str = \"");
+            source.find(&declaration).and_then(|d| {
+                let value = &source[d + declaration.len()..];
+                value.find('"').map(|end| value[..end].to_string())
+            })
+        };
+        let shown: String = argument.chars().take_while(|c| *c != '\n').collect();
+        found.push((line, name.ok_or(shown)));
+    }
+    found
+}
+
+/// **No `rdex` build cache sits under a prefix a run directory's sweep
+/// removes.** `process_directory(prefix)` and `dump_directory(prefix)`
+/// remove every directory under `CARGO_TARGET_TMPDIR` whose name starts with
+/// `prefix` and is an hour old; a cache under such a name is removed under a
+/// builder that is about to answer from it (task FLAKE-ROOT, met twice: the
+/// second was `cross_capture_host_oracle`'s 32-bit writer, whose move out of
+/// the prefix was folded into a comment and never ran, review 2a1 B I1). A
+/// cache whose first component is a variable cannot be checked against the
+/// prefixes and is refused too: name the root with a literal or a `const`.
+#[test]
+fn no_rdex_build_cache_sits_under_a_swept_prefix() {
+    let sources = rdex_test_sources();
+    let prefixes = swept_prefixes(&sources);
+    assert!(
+        prefixes.len() >= 10,
+        "only {} swept prefixes were found ({prefixes:?}); a scan that found no sweep proves nothing",
+        prefixes.len()
+    );
+    let mut roots = 0;
+    let mut offences = Vec::new();
+    for (rel, text) in &sources {
+        for (line, root) in cache_roots(text) {
+            roots += 1;
+            match root {
+                Ok(name) => {
+                    if let Some(prefix) = prefixes.iter().find(|p| name.starts_with(p.as_str())) {
+                        offences.push(format!("{rel}:{line}: `{name}` is under the swept prefix `{prefix}`"));
+                    }
+                }
+                Err(argument) => offences.push(format!(
+                    "{rel}:{line}: the cache's first component `{argument}` is not a name this guard can read"
+                )),
+            }
+        }
+    }
+    assert!(
+        roots >= 3,
+        "only {roots} build-cache roots were found in rdex/tests; a scan that found no cache proves nothing"
+    );
+    assert!(
+        offences.is_empty(),
+        "{} build cache(s) in rdex/tests sit where a run directory's hour-old sweep removes them, or under a first component that cannot be checked against the sweeps' prefixes. Put the cache under a literal or `const` root no `process_directory`/`dump_directory` prefix starts:\n{}",
+        offences.len(),
+        offences.join("\n")
+    );
+}
+
+/// The shapes: the swallowed `.join` (a digest as the first component) is
+/// refused, a root under a prefix is found, a `const` root and a
+/// `.parent()` root are read as what they are.
+#[test]
+fn a_cache_under_a_swept_prefix_or_an_unreadable_root_is_found() {
+    let staged = "let d = shared_tmp::staging(&cache)?;\n";
+    let swallowed = format!(
+        "{staged}let cache = Path::new(env!(\"CARGO_TARGET_TMPDIR\"))\n    // a comment\n    .join(key);\n"
+    );
+    assert_eq!(cache_roots(&swallowed), vec![(2, Err("key);".to_string()))]);
+    let literal = format!(
+        "{staged}let c = Path::new(env!(\"CARGO_TARGET_TMPDIR\")).join(\"cross-capture-w\");\n"
+    );
+    assert_eq!(
+        cache_roots(&literal),
+        vec![(2, Ok("cross-capture-w".to_string()))]
+    );
+    let constant = format!(
+        "const ROOT: &str = \"staged\";\n{staged}let c = Path::new(env!(\"CARGO_TARGET_TMPDIR\"))\n    .join(ROOT)\n    .join(key);\n"
+    );
+    assert_eq!(cache_roots(&constant), vec![(3, Ok("staged".to_string()))]);
+    let parent = format!(
+        "{staged}let r = Path::new(env!(\"CARGO_TARGET_TMPDIR\"))\n    .parent()\n    .join(\"x\");\n"
+    );
+    assert_eq!(cache_roots(&parent), Vec::new());
+    let unstaged = "let c = Path::new(env!(\"CARGO_TARGET_TMPDIR\")).join(key);\n";
+    assert_eq!(cache_roots(unstaged), Vec::new());
+    let sources = vec![(
+        "a.rs".to_string(),
+        "shared_tmp::process_directory(\"cross-capture-\");\ndump_fixture::dump_directory(\"rdex-x-\");\n".to_string(),
+    )];
+    assert_eq!(
+        swept_prefixes(&sources),
+        vec!["cross-capture-".to_string(), "rdex-x-".to_string()]
+    );
+}
