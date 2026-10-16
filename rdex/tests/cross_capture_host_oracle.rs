@@ -1535,9 +1535,15 @@ mod host {
         out
     }
 
+    /// A reader's answer as text, or its refusal's.
+    type Answer = Result<String, String>;
+
+    /// Per thread id: its TEB and its stack `[low, high)`.
+    type ThreadFacts = BTreeMap<u32, (Option<u64>, Option<(u64, u64)>)>;
+
     /// A reader's answer as text: its `Debug` when it answered, its error
     /// chain when it refused.
-    fn answer<T: std::fmt::Debug>(result: anyhow::Result<T>) -> Result<String, String> {
+    fn answer<T: std::fmt::Debug>(result: anyhow::Result<T>) -> Answer {
         result
             .map(|value| format!("{value:?}"))
             .map_err(|error| format!("{error:#}"))
@@ -1607,7 +1613,7 @@ mod host {
                 }
             }
         }
-        let threads = |s: &ProcessSnapshot| -> BTreeMap<u32, (Option<u64>, Option<(u64, u64)>)> {
+        let threads = |s: &ProcessSnapshot| -> ThreadFacts {
             s.threads()
                 .iter()
                 .map(|t| (t.id, (t.teb, t.stack)))
@@ -1615,9 +1621,7 @@ mod host {
         };
         let (t1, t2, t3) = (threads(&c.c1), threads(&c.c2), threads(&c.c3));
         report.threads = t1.len();
-        let ids = |t: &BTreeMap<u32, (Option<u64>, Option<(u64, u64)>)>| {
-            t.keys().copied().collect::<Vec<_>>()
-        };
+        let ids = |t: &ThreadFacts| t.keys().copied().collect::<Vec<_>>();
         if ids(&t1) != c.threads || ids(&t2) != c.threads || ids(&t3) != c.threads {
             report.failures.push(format!(
                 "A6: thread ids C1 {:?} C2 {:?} C3 {:?}, suspended {:?}",
@@ -1716,7 +1720,7 @@ mod host {
                     rdex::FunctionMap::of_mapped_memory(m, base, None).map(|map| map.fingerprint()),
                 )
             };
-            let answers: Vec<(&str, Result<String, String>, Result<String, String>)> = vec![
+            let answers: Vec<(&str, Answer, Answer)> = vec![
                 (
                     "exports",
                     answer(rdex::read_pe_exports_from_memory(&m2, base)),
