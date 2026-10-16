@@ -131,12 +131,14 @@ fn preludes_groups_and_construction_vtables_are_the_abis() {
         // primary vtable.
         let base = &left.bases[0];
         assert!(base.is_virtual);
-        assert_eq!(
-            base.offset,
-            BaseOffset::ThroughVtable {
-                vtable_offset: -3 * w,
-                resolved_in_complete_object: Some(2 * w)
-            }
+        assert!(
+            matches!(
+                base.offset,
+                BaseOffset::ThroughVtable { vtable_offset, resolved_in_complete_object, .. }
+                    if vtable_offset == -3 * w && resolved_in_complete_object == Some(2 * w)
+            ),
+            "{:?}",
+            base.offset
         );
         // Diamond: its VTT lists seven address points; the four construction
         // vtables are Left's and Right's typeinfo but Diamond's objects.
@@ -166,6 +168,7 @@ fn preludes_groups_and_construction_vtables_are_the_abis() {
                 in_class,
                 subobject,
                 vtt_va,
+                ..
             } = &vtable.kind
             else {
                 unreachable!()
@@ -215,12 +218,14 @@ fn preludes_groups_and_construction_vtables_are_the_abis() {
             ]
         );
         let base_entry = &info.hierarchy.all_bases(diamond.id)[1];
-        assert_eq!(
-            base_entry.offset,
-            BaseOffset::ThroughVtable {
-                vtable_offset: -3 * w,
-                resolved_in_complete_object: Some(4 * w)
-            }
+        assert!(
+            matches!(
+                base_entry.offset,
+                BaseOffset::ThroughVtable { vtable_offset, resolved_in_complete_object, .. }
+                    if vtable_offset == -3 * w && resolved_in_complete_object == Some(4 * w)
+            ),
+            "{:?}",
+            base_entry.offset
         );
         assert_eq!(
             info.hierarchy

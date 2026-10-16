@@ -846,7 +846,7 @@ pub fn answers(image: &PeImage) -> Answers {
                     continue;
                 };
                 let offset = match b.offset {
-                    BaseOffset::Fixed(o) if !b.is_virtual => Some(o),
+                    BaseOffset::Fixed { 0: o, .. } if !b.is_virtual => Some(o),
                     _ => None,
                 };
                 if let BaseOffset::ThroughVbtable {

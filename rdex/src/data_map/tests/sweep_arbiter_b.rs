@@ -304,7 +304,7 @@ fn a_meta_word_attaches_only_to_a_vtable_over_a_free_or_exact_pointer() {
         c(
             0x100,
             0x108,
-            ItemKind::Rtti(RttiObject::CompleteObjectLocator),
+            ItemKind::Rtti(RttiKind::CompleteObjectLocator),
             Tier::Proven,
         ),
         c(0x108, 0x118, vtable(), Tier::Proven),

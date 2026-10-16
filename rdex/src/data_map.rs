@@ -140,7 +140,7 @@ use crate::parsed_image::ParsedImage;
 use crate::pe_image::PeImage;
 use crate::pe_imports::ImportName;
 use crate::pointer_tables::PtrTable;
-use crate::rtti::{ClassId, TypeInfo};
+use crate::rtti::{ClassId, RttiKind, TypeInfo};
 use crate::virtual_calls::ClassKey;
 
 pub use crate::limits::{
@@ -874,8 +874,10 @@ pub enum ItemKind {
         /// The class its header names, when one does.
         class: Option<ClassRef>,
     },
-    /// An RTTI object.
-    Rtti(RttiObject),
+    /// An RTTI object, of type recovery's own kind (`rtti::RttiObject::kind`
+    /// at the same address; one vocabulary since task R38 fix round 1, which
+    /// removed `data_map::RttiObject`, the same nine kinds by hand).
+    Rtti(RttiKind),
     /// A table of pointers.
     #[non_exhaustive]
     PointerTable {
@@ -958,30 +960,6 @@ pub struct ClassRef {
     pub id: Option<ClassId>,
     /// Its content key, where an artifact gives one (the RTTI decorated name).
     pub key: Option<ClassKey>,
-}
-
-/// Which RTTI object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum RttiObject {
-    /// MSVC `??_R4`.
-    CompleteObjectLocator,
-    /// MSVC `??_R0`, Itanium `_ZTI`.
-    TypeDescriptor,
-    /// MSVC `??_R3`.
-    ClassHierarchyDescriptor,
-    /// MSVC `??_R2`.
-    BaseClassArray,
-    /// MSVC `??_R1`.
-    BaseClassDescriptor,
-    /// Itanium `_ZTS`.
-    TypeName,
-    /// Itanium `_ZTV`, the whole group.
-    VTableGroup,
-    /// Itanium `_ZTC`.
-    ConstructionVTable,
-    /// Itanium `_ZTT`.
-    Vtt,
 }
 
 /// The shape of a pointer table.

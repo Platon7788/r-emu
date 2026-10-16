@@ -771,9 +771,9 @@ fn an_images_source_is_named_through_the_facade() {
 /// Every type of `rtti`'s answer is named `rdex::facts::…` (task R38.4, the
 /// owner's ruling of 2026-10-16: all of them, not the two VectRE asked for),
 /// each bound to the field it is the type of, so a type that leaves the
-/// facade, or a field that changes type, does not compile here. `RttiObject`
-/// is the one left out: `rdex::facts::RttiObject` has been `data_map`'s since
-/// version 21, and the facade takes no renames.
+/// facade, or a field that changes type, does not compile here. Since fix
+/// round 1 that includes `RttiObject`, type recovery's own: the data map's
+/// enum of that name was `RttiKind` again, and is gone (the M1 ruling).
 #[test]
 fn every_type_recovery_type_is_named_through_the_facade() {
     use rdex::facts::{
@@ -949,5 +949,61 @@ fn every_field_carrying_variant_of_an_exported_rtti_enum_is_non_exhaustive() {
     assert!(
         missing.is_empty(),
         "field-carrying variants of exported rtti enums without #[non_exhaustive]: {missing:?}"
+    );
+}
+
+/// Task R38 fix round 1, the controller's M1 ruling: the data map's RTTI
+/// item kind and type recovery's `RttiObject::kind` are one vocabulary,
+/// `RttiKind`, not two enums with a hand mapping between them. Over
+/// combase, every `ItemKind::Rtti` item the data map gives at an address
+/// type recovery names an RTTI object at is that object's kind, as the same
+/// value.
+#[test]
+fn the_data_maps_rtti_items_and_type_recoverys_rtti_objects_share_one_kind() {
+    use rdex::facts::{
+        DataItem, DataMapInputs, DataMapOptions, ItemKind, ParsedImage, RttiKind, RttiObject,
+        data_map,
+    };
+    let Some(file) = read("C:\\Windows\\System32\\combase.dll") else {
+        return;
+    };
+    let image = PeImage::load(&file).expect("combase loads");
+    let info: TypeInfo = recover_types_typed(&image, None).expect("combase's types recover");
+    let mut objects: HashMap<u64, RttiKind> = HashMap::new();
+    for class in &info.classes {
+        for object in &class.rtti_objects {
+            let object: &RttiObject = object;
+            objects.insert(object.va, object.kind);
+        }
+    }
+    let map = data_map(
+        &ParsedImage::new(&image),
+        &DataMapInputs::default(),
+        &DataMapOptions::default(),
+    )
+    .expect("not cancelled");
+    fn walk(items: &[DataItem], out: &mut Vec<(u32, RttiKind)>) {
+        for item in items {
+            if let ItemKind::Rtti(kind) = &item.kind {
+                out.push((item.start, *kind));
+            }
+            walk(&item.children, out);
+        }
+    }
+    let mut items = Vec::new();
+    walk(map.items(), &mut items);
+    let base = image.base();
+    let mut agreed = 0usize;
+    for (start, kind) in &items {
+        if let Some(object) = objects.get(&(base + u64::from(*start))) {
+            assert_eq!(kind, object, "the item at RVA {start:#x}");
+            agreed += 1;
+        }
+    }
+    assert!(
+        agreed > 0,
+        "no data-map RTTI item at an RTTI object's address ({} items, {} objects)",
+        items.len(),
+        objects.len()
     );
 }

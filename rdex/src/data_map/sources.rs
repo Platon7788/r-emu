@@ -9,7 +9,7 @@ use super::arbiter::{Claim, Meta, Word};
 use super::{
     Ceilings, ClassRef, CrtTableKind, CrtTables, DataMapInputs, DataMapOptions, HeaderGlobal,
     HeaderStructure, ItemExtent, ItemKind, ItemName, PartialReason, PointerTableShape,
-    PointerTarget, RttiObject, ValueOrigin, Width,
+    PointerTarget, ValueOrigin, Width,
 };
 use crate::cancel::{Cancelled, Checkpoint, PER_ITEM};
 use crate::demangle::msvc_signature::{Builtin, MsvcSymbol, MsvcType};
@@ -812,11 +812,11 @@ fn exported_kind(name: &str, width: u32) -> (ItemKind, Option<u32>) {
     let rtti = |object| (ItemKind::Rtti(object), None);
     if let Some(rest) = name.strip_prefix("??_R") {
         match rest.as_bytes().first() {
-            Some(b'0') => return rtti(RttiObject::TypeDescriptor),
-            Some(b'1') => return rtti(RttiObject::BaseClassDescriptor),
-            Some(b'2') => return rtti(RttiObject::BaseClassArray),
-            Some(b'3') => return rtti(RttiObject::ClassHierarchyDescriptor),
-            Some(b'4') => return rtti(RttiObject::CompleteObjectLocator),
+            Some(b'0') => return rtti(RttiKind::TypeDescriptor),
+            Some(b'1') => return rtti(RttiKind::BaseClassDescriptor),
+            Some(b'2') => return rtti(RttiKind::BaseClassArray),
+            Some(b'3') => return rtti(RttiKind::ClassHierarchyDescriptor),
+            Some(b'4') => return rtti(RttiKind::CompleteObjectLocator),
             _ => {}
         }
     }
@@ -957,22 +957,11 @@ fn type_claims(
             let Some(start) = rva_in(image, object.va) else {
                 continue;
             };
-            let kind = match object.kind {
-                RttiKind::TypeDescriptor => RttiObject::TypeDescriptor,
-                RttiKind::ClassHierarchyDescriptor => RttiObject::ClassHierarchyDescriptor,
-                RttiKind::BaseClassArray => RttiObject::BaseClassArray,
-                RttiKind::BaseClassDescriptor => RttiObject::BaseClassDescriptor,
-                RttiKind::CompleteObjectLocator => RttiObject::CompleteObjectLocator,
-                RttiKind::TypeName => RttiObject::TypeName,
-                RttiKind::VTableGroup => RttiObject::VTableGroup,
-                RttiKind::ConstructionVTable => RttiObject::ConstructionVTable,
-                RttiKind::Vtt => RttiObject::Vtt,
-            };
             sink.push(claim(
                 start,
                 start.saturating_add(object.len),
                 ItemExtent::Stated,
-                ItemKind::Rtti(kind),
+                ItemKind::Rtti(object.kind),
                 named(&object.symbol, NameSource::Rtti),
                 Tier::Proven,
                 vec![ProofStep::RttiObject { va: object.va }],
@@ -1002,7 +991,7 @@ fn type_claims(
             start,
             end,
             extent,
-            ItemKind::Rtti(RttiObject::TypeDescriptor),
+            ItemKind::Rtti(RttiKind::TypeDescriptor),
             named(&descriptor.symbol, NameSource::Rtti),
             Tier::Proven,
             vec![ProofStep::RttiObject { va: descriptor.va }],

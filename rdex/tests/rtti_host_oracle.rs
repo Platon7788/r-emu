@@ -606,8 +606,14 @@ mod msvc_fixture {
         );
         // Single's Base is at offset 0; Multi's IWidget at a positive pointer-aligned offset.
         let single = class(".?AVSingle@rdex_fixture@@");
-        assert_eq!(single.bases[0].offset, BaseOffset::Fixed(0));
-        assert!(matches!(multi.bases[1].offset, BaseOffset::Fixed(o) if o > 0 && o % w == 0));
+        assert!(
+            matches!(single.bases[0].offset, BaseOffset::Fixed { 0: 0, .. }),
+            "{:?}",
+            single.bases[0].offset
+        );
+        assert!(
+            matches!(multi.bases[1].offset, BaseOffset::Fixed { 0: o, .. } if o > 0 && o % w == 0)
+        );
         // `.H` (thrown int) is a builtin descriptor, not a class.
         let int = info
             .type_descriptors
@@ -782,12 +788,12 @@ mod msvc_shipped {
                 .iter()
                 .map(|b| {
                     let offset = match b.offset {
-                        BaseOffset::Fixed(o) => format!("{o:#x}"),
-                        BaseOffset::ThroughVbtable { vbtable_offset_in_object, index_in_vbtable, mdisp, resolved_in_complete_object } => format!(
+                        BaseOffset::Fixed { 0: o, .. } => format!("{o:#x}"),
+                        BaseOffset::ThroughVbtable { vbtable_offset_in_object, index_in_vbtable, mdisp, resolved_in_complete_object, .. } => format!(
                             "vbtable(pdisp {vbtable_offset_in_object}, vdisp {index_in_vbtable}, mdisp {mdisp}){}",
                             resolved_in_complete_object.map(|o| format!("={o:#x}")).unwrap_or_default()
                         ),
-                        BaseOffset::ThroughVtable { vtable_offset, resolved_in_complete_object } => format!(
+                        BaseOffset::ThroughVtable { vtable_offset, resolved_in_complete_object, .. } => format!(
                             "vtable({vtable_offset}){}",
                             resolved_in_complete_object.map(|o| format!("={o:#x}")).unwrap_or_default()
                         ),
@@ -1066,6 +1072,7 @@ mod itanium {
         let BaseOffset::ThroughVtable {
             vtable_offset,
             resolved_in_complete_object,
+            ..
         } = left.bases[0].offset
         else {
             panic!("a virtual base is ThroughVtable");

@@ -281,7 +281,7 @@
 //!   `rdex/tests/data_map_test.rs`) of [`DataItem`]s — sorted, disjoint,
 //!   children inside their parents — with [`DataMap::item_at`] (the path to
 //!   the innermost item) and [`DataMap::innermost_at`], each item's
-//!   [`ItemKind`] ([`ClassRef`], [`RttiObject`], [`PointerTableShape`],
+//!   [`ItemKind`] ([`ClassRef`], [`RttiKind`] since version 22, [`PointerTableShape`],
 //!   [`CrtTableKind`], [`StringEncoding`], [`PointerTarget`], [`GlobalType`],
 //!   [`HeaderGlobal`], [`HeaderStructure`], [`Width`]), [`ItemExtent`],
 //!   [`ItemName`], [`ContestedClaim`] and [`ValueOrigin`]; the CRT tables
@@ -350,20 +350,25 @@
 //!   owner's ruling of 2026-10-16; not yet published):** type recovery's
 //!   whole vocabulary, the types [`TypeInfo`]'s fields are written in —
 //!   [`Class`] with [`TypeDescriptorId`], [`BaseRef`], [`BaseOffset`],
-//!   [`HierarchyStatus`] and [`RttiKind`]; [`VTable`] with [`VTableKind`],
-//!   [`VTableHeader`] ([`MsvcHeader`], [`ItaniumHeader`], [`RustHeader`]),
-//!   [`Slot`], [`SlotKind`], [`SymbolSource`] and [`VTableEnd`];
-//!   [`RttilessVTable`] with [`VptrWrite`]; [`TypeDescriptor`] with
-//!   [`TypeKind`]; [`Vtt`]; [`Abi`]; and [`ClassHierarchy`] with its path
-//!   search's refusal [`PathSearchTruncated`] and [`PathSearchCap`]. Every
-//!   enum and every struct with public fields among them is
-//!   `#[non_exhaustive]`; [`ClassHierarchy`] has private fields only; and
-//!   [`TypeDescriptorId`] is a `pub u32` index newtype, as [`ClassId`] and
-//!   [`VTableId`] are (version 16). `rtti::RttiObject` (an element of
-//!   `Class::rtti_objects`) is not here: `rdex::facts::RttiObject` is
-//!   `data_map`'s since version 21, and the facade takes no renames; it stays
-//!   at `rdex::rtti::RttiObject`. [`TableEnd`], the third type VectRE
-//!   named, has been here since version 1.
+//!   [`HierarchyStatus`], [`RttiObject`] and [`RttiKind`]; [`VTable`] with
+//!   [`VTableKind`], [`VTableHeader`] ([`MsvcHeader`], [`ItaniumHeader`],
+//!   [`RustHeader`]), [`Slot`], [`SlotKind`], [`SymbolSource`] and
+//!   [`VTableEnd`]; [`RttilessVTable`] with [`VptrWrite`]; [`TypeDescriptor`]
+//!   with [`TypeKind`]; [`Vtt`]; [`Abi`]; and [`ClassHierarchy`] with its
+//!   path search's refusal [`PathSearchTruncated`] and [`PathSearchCap`].
+//!   Every enum and every struct with public fields among them is
+//!   `#[non_exhaustive]`, and so is **every variant that carries fields**
+//!   (task R38 fix round 1, review I3: the enum-level attribute alone lets a
+//!   consumer build `BaseOffset::Fixed(0)` or match `VTableEnd::NotCode { at,
+//!   value }` without `..`, so a field added to a variant would break it);
+//!   [`ClassHierarchy`] has private fields only; and [`TypeDescriptorId`] is
+//!   a `pub u32` index newtype, as [`ClassId`] and [`VTableId`] are (version
+//!   16). The same version's declared break (fix round 1, the controller's
+//!   M1 ruling): `data_map::RttiObject`, nine kinds that were `RttiKind`'s
+//!   nine under another name, mapped by hand, is gone; [`ItemKind::Rtti`]
+//!   carries an [`RttiKind`], and `rdex::facts::RttiObject` is type
+//!   recovery's struct. [`TableEnd`], the third type VectRE named, has been
+//!   here since version 1.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -495,12 +500,14 @@ pub use crate::pointer_tables::{
 };
 pub use crate::rtti::TypeInfo;
 // Task R38.4 (FACTS 22): the vocabulary `TypeInfo`'s fields are written in.
-// `rtti::RttiObject` is not here: the name is `data_map::RttiObject`'s.
+// `RttiObject` is rtti's own since fix round 1 (the data map's copy of
+// `RttiKind` under that name is gone); variant-level `#[non_exhaustive]`
+// on every field-carrying variant (review I3).
 pub use crate::rtti::{
     Abi, BaseOffset, BaseRef, Class, ClassHierarchy, HierarchyStatus, ItaniumHeader, MsvcHeader,
-    PathSearchCap, PathSearchTruncated, RttiKind, RttilessVTable, RustHeader, Slot, SlotKind,
-    SymbolSource, TypeDescriptor, TypeDescriptorId, TypeKind, VTable, VTableEnd, VTableHeader,
-    VTableKind, VptrWrite, Vtt,
+    PathSearchCap, PathSearchTruncated, RttiKind, RttiObject, RttilessVTable, RustHeader, Slot,
+    SlotKind, SymbolSource, TypeDescriptor, TypeDescriptorId, TypeKind, VTable, VTableEnd,
+    VTableHeader, VTableKind, VptrWrite, Vtt,
 };
 
 // ── Cancellation: the probe, the refusal, the long doors' options (R8) ─────
@@ -615,8 +622,8 @@ pub use crate::data_map::{
     AtexitRegistration, AtexitSource, ClassRef, ContestedClaim, CrtEntry, CrtSearch, CrtTable,
     CrtTableKind, CrtTables, DataItem, DataMap, DataMapInputs, DataMapOptions, DataMapStatus,
     GlobalConstruction, GlobalType, HeaderGlobal, HeaderStructure, ItemExtent, ItemKind, ItemName,
-    PartialReason, PointerTableShape, PointerTarget, RttiObject, StringEncoding, ValueOrigin,
-    Width, data_map, data_map_of_dump_module, data_map_of_memory,
+    PartialReason, PointerTableShape, PointerTarget, StringEncoding, ValueOrigin, Width, data_map,
+    data_map_of_dump_module, data_map_of_memory,
 };
 pub use crate::limits::{MAX_DATA_CLAIMS_PER_IMAGE, MAX_DATA_ITEMS_PER_IMAGE};
 // Task K3f: the ceilings of the widths and strings read from the code

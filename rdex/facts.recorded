@@ -549,12 +549,14 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # MAX_DATA_PROOFS_PER_ITEM; PE0262 (the dump door's captured module
 # disagrees with its file) is a code, not an item
 + limits::MAX_DATA_PROOFS_PER_RULE
-version 22 additive 2026-10-16 (task R38.4, VectRE request R38.4 and the owner's ruling of 2026-10-16: every type of type recovery's answer, not only VTableEnd and RttilessVTable; unpublished)
-baseline: 22516bdf70147b664149036092bf545eca5d102b
-# The vocabulary TypeInfo's fields are written in. rtti::RttiObject is left
-# out: rdex::facts::RttiObject is data_map's since version 21, and the
-# facade takes no renames. pointer_tables::TableEnd, the third type VectRE
-# named, has been here since version 1
+version 22 breaking: 2026-10-16 (task R38 fix round 1, reviews I3 and M1; the block was additive for task R38.4 and is unpublished) every variant that carries fields of the type-recovery enums this block adds is #[non_exhaustive] (TypeKind::Pointer; BaseOffset::Fixed, ThroughVbtable, ThroughVtable; VTableEnd's eight; VTableKind::Construction; PathSearchCap::Depth, Paths, Steps), so a field can be added to one without a break; and data_map::RttiObject, the same nine kinds as rtti::RttiKind mapped by hand, is removed: ItemKind::Rtti carries an rtti::RttiKind, and rdex::facts::RttiObject is rtti's struct. VectRE names none of them (grep of VectRE crates/ at 35671dd1, 2026-10-16: no RttiObject, ItemKind::Rtti, RttiKind, BaseOffset, VTableKind, PathSearchCap or TypeKind; VTableEnd only in comments), and none of the rtti types was reachable through the facade before this version.
+baseline: fe9759a7be498199604d563bdbad8cfbae7d4708
+# The vocabulary TypeInfo's fields are written in (task R38.4, VectRE
+# request R38.4 and the owner's ruling of 2026-10-16: every type of type
+# recovery's answer, not only VTableEnd and RttilessVTable).
+# pointer_tables::TableEnd, the third type VectRE named, has been here since
+# version 1. VTableHeader's three tuple variants are not marked: each one's
+# one payload is a non_exhaustive struct
 + rtti::Abi
 + rtti::BaseOffset
 + rtti::BaseRef
@@ -566,6 +568,7 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + rtti::PathSearchCap
 + rtti::PathSearchTruncated
 + rtti::RttiKind
++ rtti::RttiObject
 + rtti::RttilessVTable
 + rtti::RustHeader
 + rtti::Slot
@@ -580,11 +583,18 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 + rtti::VTableKind
 + rtti::VptrWrite
 + rtti::Vtt
+# The data map's RTTI kind is type recovery's (the controller's M1 ruling,
+# fix round 1): the enum that copied it is gone, the variant carries the
+# original
+- data_map::RttiObject
+~ data_map::ItemKind
 # Task R38.2 folded in before publication (VectRE request R38.2,
 # IMPORT-TERMINATOR-HOSTORACLE): the import chain ends at a descriptor with
 # no Name or no FirstThunk and a delay-load descriptor with no name or no
-# IAT is left out, as the host does, each named Degraded (PE0121, PE0122;
-# ImportNote::ChainEnded and ::DelayDescriptorSkipped, two variants of the
-# non_exhaustive ImportNote, none an item of its own); the memory door of
-# the delay-load directory gains the diagnostics door the file door has
+# IAT is left out, as the host does at both widths, each named Degraded
+# (PE0121, PE0122; ImportNote::ChainEnded and ::DelayDescriptorSkipped, two
+# variants of the non_exhaustive ImportNote, none an item of its own); the
+# memory door of the delay-load directory gains the diagnostics door the
+# file door has. Fix round 1 adds the method
+# ParsedImage::with_delay_imports_and_diagnostics (not an item of its own)
 + pe_imports::read_pe_delay_imports_from_memory_with_diagnostics
