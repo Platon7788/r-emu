@@ -1941,7 +1941,12 @@ mod host {
                 if bytes > 0 {
                     let why: Vec<String> = snapshot
                         .module_diagnostics(module.base)
-                        .map(|d| d.by_code("PE0278").iter().map(|n| n.message.clone()).collect())
+                        .map(|d| {
+                            d.by_code("PE0278")
+                                .iter()
+                                .map(|n| n.message.clone())
+                                .collect()
+                        })
                         .unwrap_or_default();
                     report.failures.push(format!(
                         "{what}: {} at {:#x} has a file and {bytes:#x} bytes of it are NoFile, the file standing in for none of them (cap 0): {why:?}",
