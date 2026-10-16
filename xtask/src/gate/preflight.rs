@@ -465,6 +465,15 @@ pub(crate) fn preflight(facts: HostFacts) -> Result<(), String> {
             "  - neither origin/main nor main: the api step holds rdex/facts.recorded (rdex::facts' version history) to the copy this branch inherited from what was pushed and from what a green gate on main published, so without either there is nothing to compare with. Fetch or create main (`git fetch origin main:main`); this check does not skip",
         );
     }
+    let share_line = match &facts.admin_share {
+        Ok(_) => String::new(),
+        Err(why) => format!(
+            "  - the administrative share of the temp directory's drive does not answer ({why}): the share leg of rdex/src/piece_memory.rs reads a file through it to hold that a file on a share is read through the windows, never mapped, and RDEX_REQUIRE_ADMIN_SHARE=1 makes its skip a failure at step 5. Start the Server service (LanmanServer), enable administrative shares (AutoShareWks, AutoShareServer) and allow this account onto them over loopback; this leg does not skip under the gate"
+        ),
+    };
+    if facts.admin_share.is_err() {
+        missing.push(&share_line);
+    }
     let room_lines = room_problems(&facts.build_room, &facts.temp_room);
     missing.extend(room_lines.iter().map(String::as_str));
     if missing.is_empty() {
