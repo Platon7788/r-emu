@@ -109,6 +109,42 @@ pub(crate) struct HostFacts {
     /// LNK1104 (task HOSTGUARD). The `api` step itself builds under the
     /// build directory (`target/semver-checks/`), measured.
     pub(crate) temp_room: Room,
+    /// The administrative share of the temp directory's drive, reached
+    /// through the loopback (`\\localhost\D$\`): `Ok(path)` when it answers,
+    /// `Err(why)` when it does not. The share leg of `rdex/src/piece_memory.rs`
+    /// reads a file through it, and under `RDEX_REQUIRE_ADMIN_SHARE=1` an
+    /// unreachable share fails that leg at step 5, forty minutes in; the
+    /// pre-flight says it at `[1/N]` (task ARCH-AUDIT-2a1 fix round 2, review
+    /// I1). It needs the Server service, administrative shares not disabled
+    /// (`AutoShareWks`), and the account allowed onto them over loopback.
+    pub(crate) admin_share: Result<String, String>,
+}
+
+/// The host the administrative-share probe asks: `localhost`, or
+/// `XTASK_ADMIN_SHARE_HOST` when set, the seam a test or an injection uses to
+/// name a host that does not answer.
+fn admin_share_host() -> String {
+    std::env::var("XTASK_ADMIN_SHARE_HOST").unwrap_or_else(|_| "localhost".to_string())
+}
+
+/// Whether `\\<host>\<drive>$\` of `dir`'s drive answers.
+pub(crate) fn admin_share_of(host: &str, dir: &Path) -> Result<String, String> {
+    let text = dir.to_string_lossy();
+    let drive = text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic() && text.contains(':'))
+        .ok_or_else(|| {
+            format!(
+                "the temp directory {text} is not on a drive letter, so it has no administrative share"
+            )
+        })?;
+    let share = format!(r"\\{host}\{drive}$\");
+    std::fs::metadata(&share)
+        .map(|_| share.clone())
+        .map_err(|error| format!("{share} does not answer: {error}"))
 }
 
 impl HostFacts {
@@ -150,6 +186,7 @@ impl HostFacts {
             metadata_root,
             build_room: build_room(&workspace_root()),
             temp_room: Room::measure(&temp_dir(), 0),
+            admin_share: admin_share_of(&admin_share_host(), &temp_dir()),
         }
     }
 }
@@ -455,6 +492,23 @@ mod tests {
         assert!(preflight(CAPABLE).is_ok());
     }
 
+    /// Task ARCH-AUDIT-2a1 fix round 2 (review I1): a host whose
+    /// administrative share does not answer is refused at the pre-flight by
+    /// name, with the variable that would otherwise fail step 5; and the
+    /// probe itself answers `Err` for a host that is not there.
+    #[test]
+    fn a_host_without_the_admin_share_is_refused_by_name() {
+        let probed = admin_share_of("no-such-host-2a1", Path::new(r"D:\w8t"));
+        assert!(probed.is_err(), "{probed:?}");
+        let err = preflight(HostFacts {
+            admin_share: probed,
+            ..CAPABLE
+        })
+        .unwrap_err();
+        assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
+        assert!(err.contains(r"\\no-such-host-2a1\D$\"), "{err}");
+    }
+
     /// Task HOS: a host whose symbol store lacks a PDB a strict leg compares
     /// is refused at the pre-flight, naming each image, the roots it looked
     /// in and the fetch command — never a leg that reads zero, and never a
@@ -737,8 +791,10 @@ mod tests {
                 free: Ok(0),
                 used: 0,
             },
+            admin_share: Err(r"\\localhost\C$\ does not answer: refused".to_string()),
         })
         .expect_err("nothing about this host can run the oracle");
+        assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
         assert!(err.contains("D: has 0.0 GB free"), "{err}");
         assert!(err.contains("C: has 0.0 GB free"), "{err}");
         assert!(err.contains("LNK1104"), "{err}");
