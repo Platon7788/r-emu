@@ -6,6 +6,7 @@
 
 mod census_quotes;
 mod eager_errors;
+mod escaped_newlines;
 mod host_reads;
 mod layers;
 mod reservations;
