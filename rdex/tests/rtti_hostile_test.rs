@@ -154,7 +154,11 @@ fn a_sixty_thousand_link_base_chain_is_named_and_the_search_is_bounded() {
     match info.hierarchy.try_paths_to(top, deep) {
         Err(truncated) => {
             eprintln!("hostile chain: {truncated}");
-            assert_eq!(truncated.cap, PathSearchCap::Depth { cap: 64 });
+            assert!(
+                matches!(truncated.cap, PathSearchCap::Depth { cap: 64, .. }),
+                "{:?}",
+                truncated.cap
+            );
         }
         Ok(paths) => panic!(
             "the search must say it stopped, not answer {} paths",
@@ -416,11 +420,10 @@ fn a_stack_of_diamonds_scans_fast_and_bounds_both_searches() {
     match unreachable {
         Err(truncated) => {
             eprintln!("stacked diamonds: {truncated}");
-            assert_eq!(
-                truncated.cap,
-                PathSearchCap::Steps {
-                    cap: rdex::limits::MAX_HIERARCHY_PATH_STEPS
-                }
+            assert!(
+                matches!(truncated.cap, PathSearchCap::Steps { cap, .. } if cap == rdex::limits::MAX_HIERARCHY_PATH_STEPS),
+                "{:?}",
+                truncated.cap
             );
             assert!(truncated.found.is_empty());
         }
@@ -467,11 +470,10 @@ fn the_path_cap_is_reached_exactly_by_an_image_and_says_so() {
     match info.hierarchy.try_paths_to(top, bottom) {
         Err(truncated) => {
             eprintln!("stacked diamonds: 14 layers {truncated}");
-            assert_eq!(
-                truncated.cap,
-                PathSearchCap::Paths {
-                    cap: rdex::limits::MAX_HIERARCHY_PATHS
-                }
+            assert!(
+                matches!(truncated.cap, PathSearchCap::Paths { cap, .. } if cap == rdex::limits::MAX_HIERARCHY_PATHS),
+                "{:?}",
+                truncated.cap
             );
             assert_eq!(truncated.found.len(), rdex::limits::MAX_HIERARCHY_PATHS);
         }

@@ -392,7 +392,7 @@ fn a_vftables_meta_word_is_its_vtables_first_child() {
 /// before each word, the words past it counted unplaced).
 #[test]
 fn a_meta_word_another_item_holds_or_past_a_ceiling_is_left_alone() {
-    let rtti = ItemKind::Rtti(RttiObject::CompleteObjectLocator);
+    let rtti = ItemKind::Rtti(RttiKind::CompleteObjectLocator);
     let claims = vec![
         c(0x0F0, 0x108, rtti, Tier::Proven),
         c(0x108, 0x118, vtable(), Tier::Proven),

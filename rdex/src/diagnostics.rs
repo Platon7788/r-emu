@@ -70,11 +70,11 @@
 //! | `PE0031` | `cxx-func-info-refused` | Degraded | a function's C++ `FuncInfo` was refused by `crate::pe_cxx_eh` (a magic outside the three, a count above its ceiling, an unwind offset landing on no entry, an unreadable map); `cxx_seeds` names the function and the refusal and leaves that function's funclets out of the list, so the list is complete for every function it does not name (wave 6 task 3) |
 //! | `PE0040` | `rtti-candidate-rejected` | Note | type recovery (wave 6 task 6) examined a structure-shaped candidate and refused it by its own self-check: a `TypeDescriptor` whose `pVFTable` is not `type_info`'s vftable, a COL whose `pSelf` is not its own RVA or whose `pClassDescriptor` is not a CHD, a typeinfo-shaped word whose `vptr` names no `__cxxabiv1` vtable, a Rust-shaped header whose `align` is not a power of two or is above 4096 or whose `size` is 1 GiB or more, a name the demangler refused. Capped per code by `MAX_RTTI_DIAGNOSTICS_PER_CODE` with a final exact count |
 //! | `PE0041` | `base-class-array-inconsistent` | Degraded | an MSVC base-class array whose `numContainedBases` values do not fit `numBaseClasses` (a subtree that overruns the array, a self entry claiming more than follows it), a CHD chain deeper than `MAX_RTTI_TREE_DEPTH`, a base entry naming a descriptor that is not a class, an Itanium `__base_type` that is not a class typeinfo: the class is emitted with the bases read so far and `HierarchyStatus::Degraded`, and the entry names the class and the count that did not fit |
-//! | `PE0042` | `rtti-ceiling` | Degraded | a type-recovery ceiling reached below the whole-image refusal: `MAX_RTTI_BASES_PER_CLASS`, `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`, `MAX_RTTI_CANDIDATES`, `MAX_RTTI_NAME_LENGTH` — the object is emitted with what was read and the entry names the constant and the number |
+//! | `PE0042` | `rtti-ceiling` | Degraded / Note | a type-recovery ceiling reached below the whole-image refusal: `MAX_RTTI_BASES_PER_CLASS`, `MAX_VTABLE_SLOTS`, `MAX_ITANIUM_PRELUDE_WORDS`, `MAX_VTT_ENTRIES`, `MAX_RTTI_CANDIDATES`, `MAX_RTTI_NAME_LENGTH`, a base chain reaching `MAX_HIERARCHY_PATH_DEPTH` — the object is emitted with what was read and the `Degraded` entry names the constant and the number; the one `Note` is the count of classes whose base chain reached `MAX_HIERARCHY_PATH_DEPTH`, a summary of the `Degraded` entries before it (task R38.1: it was written `Note` and registered `Degraded` only) |
 //! | `PE0043` | `type-descriptor-duplicate-name` | Note | two type descriptors in one image carry one raw name (`/OPT:NOICF`, a hand-crafted image): both are in `type_descriptors`, one `Class` is built (the first by address) and the other descriptor's `class` points at it — never a silent first-wins |
 //! | `PE0044` | `typeinfo-vptr-outside-module` | Degraded | an Itanium typeinfo-shaped word whose `vptr` points outside the module (a dump of a MinGW image whose `__cxxabiv1` vtables live in `libstdc++-6.dll` after `_pei386_runtime_relocator` ran, and the IAT slot could not be read to confirm it): counted and skipped; pass the vtables through `RecoverOptions::known_cxxabi_vtables` |
 //! | `PE0045` | `vtable-kind-ambiguous` | Note | two Itanium vtables claim one `(class, subobject_offset)` and no VTT lists either as a construction vtable: both are `VTableKind::Ambiguous`, neither is silently the class's own |
-//! | `PE0046` | `rtti-scan-summary` | Note | what type recovery read and counted: the sections scanned (and any page a dump did not hold), per ABI the candidates examined and accepted, vftable-shaped runs with no COL before them (an image built `/GR-`?), typeinfo-shaped words with an unknown `vptr`, scanners not run and why (the Rust shape scanner on a PE32 image) |
+//! | `PE0046` | `rtti-scan-summary` | Degraded / Note | `Degraded` when type recovery read less than the image declares, naming what: a page of a section the memory does not hold (a slot run that reaches it ends `VTableEnd::NotRead`), an image fact not read, the import directory refused by `read_pe_imports`, the code scan stopped at its ceiling (task R38.1: written so since wave 6 task 11, P2 and ARCH-AUDIT-3d, registered `Note` only until R38). `Note` for the rest — what type recovery read and counted: the sections scanned (and any page a dump did not hold), per ABI the candidates examined and accepted, vftable-shaped runs with no COL before them (an image built `/GR-`?), typeinfo-shaped words with an unknown `vptr`, scanners not run and why (the Rust shape scanner on a PE32 image) |
 //! | `PE0047` | `virtual-base-offset-unresolved` | Note | a virtual base whose offset in the complete object the image alone does not settle: MSVC when no vftable of the class lies in that virtual base or the vfptr-to-COL pairing is ambiguous; Itanium when the class's primary vtable was not found. `resolved_in_complete_object` is `None` |
 //! | `PE0048` | `abi-scanner-skipped` | Note | an ABI's scanner did not run on this image and why: the Rust shape scanner is x64-only (PE32 images are named, not scanned); no non-code initialised section to scan |
 //! | `PE0049` | `vtable-name-not-derived` | Note | an MSVC vftable whose `??_7` path the RTTI does not settle (a vfptr inside a virtual base the pairing could not place, a class whose base-class array was degraded) and no PDB named it: `symbol` is `None`, `symbol_source` is `SymbolSource::None` |
@@ -122,6 +122,8 @@
 //! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
 //! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the run of `int3` there ends on a 16-byte boundary more aligned than `BeginAddress`, so it is alignment filler: the start is the first byte after it, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is filler (`int3`, and any `nop`s) end to end, with the fact that it holds no instruction, and so belongs to no function here although the host's `RtlLookupFunctionEntry` still answers it; or a table naming a moved entry's own `BeginAddress`, joined to that function with any name it gives, and the name the function then has (wave 6 task PAD) |
 //! | `PE0120` | `import-descriptor-unnamed` | Degraded | an import descriptor with no lookup table (`OriginalFirstThunk == 0`) in an image read back out of memory: the loader overwrote its `FirstThunk`, the only table its names were in, so its slots are not listed; the entry names the library and the slot range `rebuild_imports_from_memory` resolves by address (`pe_imports::read_pe_imports_with_diagnostics`, and the function map and type recovery, which read imports through it; task R2 fix round 1) |
+//! | `PE0121` | `import-chain-ended` | Degraded | an import descriptor that is not the all-zero terminator but has `Name == 0` or `FirstThunk == 0` (or both): the Windows loader ends the import chain there — it binds the descriptors before it and neither binds nor loads the library of any after it (measured on PE32+ and PE32 images, ntdll 10.0.26200, `rdex/tests/import_terminator_host_oracle.rs`) — so `pe_imports` ends the list there too, and the entry names the descriptor; it and any after it are declared and not listed ([`ImportNote::ChainEnded`](crate::pe_imports::ImportNote::ChainEnded); task R38.2 — until then the whole directory was refused) |
+//! | `PE0122` | `delay-descriptor-skipped` | Degraded | a delay-load descriptor that is not the all-zero terminator but has `DllNameRVA == 0` or `ImportAddressTableRVA == 0` (or both): none of its slots resolves, and each other descriptor resolves through its own descriptor when called (`ResolveDelayLoadedAPI`, measured on PE32+ and PE32 images, ntdll 10.0.26200), so it is left out of the list and the chain read on, whatever its `Attributes` (one without `RVA_BASED` measured the same; task R38 fix round 1); a walk by library name (`ResolveDelayLoadsFromDll`, MSVC's `__HrLoadAllImportsForDll`) stops at one with no name ([`ImportNote::DelayDescriptorSkipped`](crate::pe_imports::ImportNote::DelayDescriptorSkipped); task R38.2) |
 //! | `PE0130` | `clr-value-malformed` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one custom-attribute value blob (ECMA-335 II.23.3, read against its constructor's signature) or one `Constant` blob (II.22.9) is not what the grammar allows: no `0x0001` prolog, a constructor that is not a non-generic method returning `void`, a parameter or serialization type code no argument has, a type token that is nil or of no `TypeDef`/`TypeRef` table, an array of arrays, a string that is neither a length nor `0xFF`, a generic parameter the attribute type does not supply, a null-reference constant that is not four zero bytes, or the blob ends early; the decoder names the blob and the byte offset, and the refusal is that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0131` | `clr-value-ceiling` | Refused | [`crate::clr_metadata::attributes::AttrError`] — one value blob is longer than `MAX_CLR_ATTR_BLOB_BYTES` (refused before it is read), nests boxed values past `MAX_CLR_ATTR_DEPTH`, or its constructor declares more than `MAX_CLR_SIG_PARAMS` parameters or a signature longer than `MAX_CLR_SIG_BYTES`; that value's only (task R9 slice T2; allocated at merge) |
 //! | `PE0132` | `clr-value-type-unresolved` | Refused | [`crate::clr_metadata::attributes::AttrError::Unresolved`] — an attribute argument's type is not `System.Type`, and the caller's [`crate::clr_metadata::attributes::AttributeTypes`] did not resolve it to an enum (a `TypeRef` into a file the caller did not supply, a serialized name no enum has): the value's width is unknown, so the value is not read; that value's only (task R9 slice T2; allocated at merge) |
@@ -808,6 +810,11 @@ pub const PDATA_BEGIN_IN_FILLER: &str = "PE0116";
 // Task R2 fix round 1, in the block PE0120..PE0129 it takes.
 /// `PE0120`.
 pub const IMPORT_DESCRIPTOR_UNNAMED: &str = "PE0120";
+// Task R38.2, in the same block (IMPORT-TERMINATOR-HOSTORACLE).
+/// `PE0121`.
+pub const IMPORT_CHAIN_ENDED: &str = "PE0121";
+/// `PE0122`.
+pub const DELAY_DESCRIPTOR_SKIPPED: &str = "PE0122";
 // Task R9 slice T2 (custom-attribute and constant values, the interop
 // tables), in a block of its own: T2 needs four codes and the .NET block has
 // two left. Allocated at merge, renumbered then if taken.
@@ -1257,7 +1264,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: RTTI_CEILING,
         name: "rtti-ceiling",
-        severities: &[Severity::Degraded],
+        severities: &[Severity::Degraded, Severity::Note],
     },
     CodeEntry {
         code: TYPE_DESCRIPTOR_DUPLICATE_NAME,
@@ -1277,7 +1284,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: RTTI_SCAN_SUMMARY,
         name: "rtti-scan-summary",
-        severities: &[Severity::Note],
+        severities: &[Severity::Degraded, Severity::Note],
     },
     CodeEntry {
         code: VIRTUAL_BASE_OFFSET_UNRESOLVED,
@@ -1519,6 +1526,16 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: IMPORT_DESCRIPTOR_UNNAMED,
         name: "import-descriptor-unnamed",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: IMPORT_CHAIN_ENDED,
+        name: "import-chain-ended",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DELAY_DESCRIPTOR_SKIPPED,
+        name: "delay-descriptor-skipped",
         severities: &[Severity::Degraded],
     },
     // Task R9 slice T2 (PE0130..PE0133, allocated at merge).
@@ -2129,6 +2146,39 @@ mod tests {
                 entry.code
             );
         }
+    }
+
+    /// The doc table's severity column says what the registry line says, in
+    /// its order (task R38.1: `PE0046`'s row said `Note` while rdex wrote
+    /// it `Degraded`, and a consumer reads either).
+    #[test]
+    fn the_module_doc_table_states_each_codes_registry_severities() {
+        let source = include_str!("diagnostics.rs");
+        let mut wrong = Vec::new();
+        for entry in REGISTRY {
+            let row = format!("//! | `{}` | `{}` | ", entry.code, entry.name);
+            let Some(at) = source.find(&row) else {
+                continue; // the test above names a missing row
+            };
+            let rest = &source[at + row.len()..];
+            let column = rest.split(" | ").next().unwrap_or("");
+            let words: Vec<String> = entry
+                .severities
+                .iter()
+                .map(|s| {
+                    let w = s.word();
+                    w[..1].to_uppercase() + &w[1..]
+                })
+                .collect();
+            if column != words.join(" / ") {
+                wrong.push(format!(
+                    "{}: the doc row says `{column}`, REGISTRY says `{}`",
+                    entry.code,
+                    words.join(" / ")
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Since task R30.2 a payload range's refusal is that entry's

@@ -832,10 +832,12 @@ fn a_chain_of_max_import_descriptors_and_its_terminator_is_read_as_the_walk_read
 
 /// E3, the empty DLL name: a descriptor whose `DllNameRVA` is zero names no
 /// library. The walk read the DOS header there as the name (`MZ…`) and the
-/// rebuild answered `""`; neither is a library a loader can load, so both
-/// refuse it, with the walk's refusal.
+/// rebuild answered `""`; neither is a library a loader can load. 3c
+/// refused it in both; since task R38.2 both leave it out, as the OS's
+/// resolver does (none of its slots resolves; `import_terminator_host_oracle.rs`),
+/// and the walk's diagnostics door names it (`PE0122`).
 #[test]
-fn a_delay_descriptor_naming_no_library_is_refused_by_both_readers() {
+fn a_delay_descriptor_naming_no_library_is_left_out_by_both_readers() {
     let mut table = ((1u64 << 63) | 7).to_le_bytes().to_vec();
     table.extend_from_slice(&[0; 8]);
     let memory = hostile_delay(
@@ -847,20 +849,17 @@ fn a_delay_descriptor_naming_no_library_is_refused_by_both_readers() {
         ],
     );
     let (walk, rebuilt) = both_delay_readers(&memory);
-    let walk = walk.expect_err("a descriptor with no library name is refused");
-    assert!(
-        walk.to_string().contains("names no library"),
-        "the walk refused it otherwise: {walk}"
-    );
-    let rebuilt = rebuilt.expect_err("the rebuild refuses what the walk refuses");
-    assert_eq!(rebuilt.to_string(), walk.to_string());
+    assert_eq!(walk.expect("the descriptor is left out"), Vec::new());
+    let rebuilt = rebuilt.expect("the rebuild leaves out what the walk leaves out");
+    assert!(rebuilt.imports.is_empty() && rebuilt.unresolved.is_empty());
 }
 
 /// E3, the terminator: a descriptor whose name, IAT and name table are zero
 /// but whose attributes are not is **not** the chain's terminator — the walk
 /// ends the chain at an all-zero descriptor only, and the rebuild now reads
-/// the chain by that one rule. (This one names no library, so it is
-/// refused.)
+/// the chain by that one rule. (This one names no library, so since task
+/// R38.2 it is left out and the chain read on: the descriptor after it is
+/// listed by both readers.)
 #[test]
 fn a_delay_descriptor_with_only_its_attributes_set_is_not_the_terminator() {
     let mut descriptors = delay_descriptor(1, 0, 0, 0);
@@ -877,9 +876,15 @@ fn a_delay_descriptor_with_only_its_attributes_set_is_not_the_terminator() {
         ],
     );
     let (walk, rebuilt) = both_delay_readers(&memory);
-    let walk = walk.expect_err("the first descriptor is read, and names no library");
-    let rebuilt = rebuilt.expect_err("the rebuild does not end the chain there either");
-    assert_eq!(rebuilt.to_string(), walk.to_string());
+    let after = PeImport {
+        library: "a.dll".into(),
+        name: ImportName::Ordinal(7),
+        iat_rva: 0x3100,
+    };
+    let walk = walk.expect("the first descriptor is left out, and the chain read on");
+    assert_eq!(walk, vec![after.clone()]);
+    let rebuilt = rebuilt.expect("the rebuild does not end the chain there either");
+    assert_eq!(rebuilt.imports, vec![after]);
 }
 
 // ===========================================================================

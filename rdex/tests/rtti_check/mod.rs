@@ -58,13 +58,16 @@ fn base_matches(
     let base = info.class(got.base);
     assert_eq!(base.raw_name, want.base_raw_name, "{who}: base");
     match (&got.offset, &want.offset) {
-        (BaseOffset::Fixed(g), ExpectedOffset::Fixed(w)) => assert_eq!(g, w, "{who}: Fixed offset"),
+        (BaseOffset::Fixed { 0: g, .. }, ExpectedOffset::Fixed(w)) => {
+            assert_eq!(g, w, "{who}: Fixed offset")
+        }
         (
             BaseOffset::ThroughVbtable {
                 vbtable_offset_in_object,
                 index_in_vbtable,
                 mdisp,
                 resolved_in_complete_object,
+                ..
             },
             ExpectedOffset::ThroughVbtable {
                 mdisp: w_mdisp,
@@ -87,6 +90,7 @@ fn base_matches(
             BaseOffset::ThroughVtable {
                 vtable_offset,
                 resolved_in_complete_object,
+                ..
             },
             ExpectedOffset::ItaniumVbaseOffsetInVtable {
                 vtable_offset: w_off,

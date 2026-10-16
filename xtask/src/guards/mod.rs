@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 mod census_quotes;
+mod diagnostic_registry;
 mod eager_errors;
 mod host_reads;
 mod layers;

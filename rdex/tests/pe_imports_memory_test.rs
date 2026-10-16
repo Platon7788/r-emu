@@ -863,12 +863,15 @@ fn import_tables_read_from_a_zeroed_tail_are_named_pe0016() {
 
 /// Task ARCH-AUDIT-3c (E3, the empty DLL name): a descriptor whose name RVA
 /// is zero names no library. The walk read the DOS header there as the name
-/// (`MZ…`); it now refuses it, in both directories and both backings. A
-/// name RVA that points at an empty string is still read as `""` — both
-/// walks agreed on that, and a lenient load reads a library name in a
-/// zeroed tail so (see `library_name` in `pe_imports.rs`).
+/// (`MZ…`); 3c refused the whole directory; since task R38.2 each walk does
+/// what the host does with it (`import_terminator_host_oracle.rs`): the
+/// import chain ends there, a delay-load descriptor is left out, and each is
+/// named `Degraded` — in both backings. A name RVA that points at an empty
+/// string is still read as `""` — both walks agreed on that, and a lenient
+/// load reads a library name in a zeroed tail so (see `library_name` in
+/// `pe_imports.rs`).
 #[test]
-fn a_descriptor_naming_no_library_is_refused_in_both_backings() {
+fn a_descriptor_naming_no_library_ends_the_import_chain_and_is_left_out_of_the_delay_one() {
     for (directory, name_field) in [("import", 12usize), ("delay-load", 4)] {
         for empty_string in [false, true] {
             let mut regular = build_import_blob(RDATA_RVA, 8, &three_kinds());
@@ -904,24 +907,55 @@ fn a_descriptor_naming_no_library_is_refused_in_both_backings() {
                 ]
             };
             for answer in answers {
+                let imports = answer.expect("neither shape refuses the directory any more");
                 if empty_string {
-                    let imports = answer.expect("an empty name is read as one");
                     assert_eq!(imports[0].library, "", "{directory}");
                     continue;
                 }
-                let error = answer.expect_err("a zero name RVA is refused");
-                assert!(
-                    matches!(
-                        &error,
-                        PeImportsError::NoLibraryName { which, descriptor: 0, .. } if which == directory
-                    ),
-                    "{directory}: {error:?}"
-                );
-                let text = error.to_string();
-                assert!(
-                    text.contains("names no library") && text.contains(directory),
-                    "{directory}: {text}"
-                );
+                // Task R38.2, the host's rule (import_terminator_host_oracle.rs):
+                // the import chain ends at the descriptor, so nothing is
+                // listed; the delay-load descriptor is left out and the two
+                // after it are read.
+                let libraries: Vec<&str> = imports.iter().map(|i| i.library.as_str()).collect();
+                if directory == "import" {
+                    assert!(libraries.is_empty(), "{libraries:?}");
+                } else {
+                    assert_eq!(libraries, ["WS2_32.dll", "api-ms-win-core-heap-l1-1-0.dll"]);
+                }
+            }
+            if empty_string {
+                continue;
+            }
+            // And each door that says what it left out names descriptor 0.
+            if directory == "import" {
+                for (imports, notes) in [
+                    rdex::read_pe_imports_with_notes_typed(&image).unwrap(),
+                    read_pe_imports_from_memory_with_notes_typed(&memory, BASE_64).unwrap(),
+                ] {
+                    assert!(imports.is_empty());
+                    assert!(
+                        matches!(
+                            notes.as_slice(),
+                            [ImportNote::ChainEnded {
+                                descriptor: 0,
+                                library: None,
+                                name_rva: 0,
+                                ..
+                            }]
+                        ),
+                        "{notes:?}"
+                    );
+                }
+            } else {
+                for (_, found) in [
+                    rdex::read_pe_delay_imports_with_diagnostics(&image).unwrap(),
+                    rdex::read_pe_delay_imports_from_memory_with_diagnostics(&memory, BASE_64)
+                        .unwrap(),
+                ] {
+                    let entries: Vec<(&str, &str)> =
+                        found.iter().map(|e| (e.code, e.subject.as_str())).collect();
+                    assert_eq!(entries, [("PE0122", "delay-load descriptor 0")]);
+                }
             }
         }
     }

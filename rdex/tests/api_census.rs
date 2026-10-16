@@ -1424,6 +1424,10 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // tree over 38):** `RDEX_REQUIRE_LOADED_IMAGE_ORACLE` (a `const` in
     // `loaded_image_host_oracle.rs`), the gate of every loaded module of three
     // live processes compared with its relocated file.
+    // **Forty since task R38.2 (2026-10-16, measured 40 on its tree over
+    // 39):** `RDEX_REQUIRE_IMPORT_TERMINATOR_ORACLE` (a `const` in
+    // `import_terminator_host_oracle.rs`), the gate of the host loader and
+    // the OS's delay-load resolver over descriptors with no name or no IAT.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1440,8 +1444,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        39,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 39. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        40,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 40. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

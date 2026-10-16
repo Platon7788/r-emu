@@ -741,7 +741,7 @@ fn the_callers_types_are_claimed_with_their_classes_names_and_extents() {
         "one meta word per vftable with slots"
     );
     let td = claim_at(&all, 0x3000, |k| {
-        k == &ItemKind::Rtti(RttiObject::TypeDescriptor)
+        k == &ItemKind::Rtti(RttiKind::TypeDescriptor)
     })
     .expect("the descriptor's claim");
     // pVFTable, spare, then `.?AVBar@@` and its NUL: 8 + 8 + 9 + 1.
@@ -913,7 +913,7 @@ fn a_vptr_candidate_another_claim_holds_is_dropped_and_one_alone_kept() {
     );
     assert!(
         claim_at(&all, 0x3000, |k| k
-            == &ItemKind::Rtti(RttiObject::TypeDescriptor))
+            == &ItemKind::Rtti(RttiKind::TypeDescriptor))
         .is_some(),
         "the descriptor holds the first word"
     );
@@ -1051,11 +1051,11 @@ fn export_image(names: &[&str]) -> (PeImage, Vec<(String, u32)>) {
 #[test]
 fn an_exported_names_kind_and_size_come_from_the_name() {
     let names = [
-        ("??_R0?AVFoo@@@8", RttiObject::TypeDescriptor),
-        ("??_R1A@?0A@EA@Foo@@8", RttiObject::BaseClassDescriptor),
-        ("??_R2Foo@@8", RttiObject::BaseClassArray),
-        ("??_R3Foo@@8", RttiObject::ClassHierarchyDescriptor),
-        ("??_R4Foo@@6B@", RttiObject::CompleteObjectLocator),
+        ("??_R0?AVFoo@@@8", RttiKind::TypeDescriptor),
+        ("??_R1A@?0A@EA@Foo@@8", RttiKind::BaseClassDescriptor),
+        ("??_R2Foo@@8", RttiKind::BaseClassArray),
+        ("??_R3Foo@@8", RttiKind::ClassHierarchyDescriptor),
+        ("??_R4Foo@@6B@", RttiKind::CompleteObjectLocator),
     ];
     let globals = [
         ("?g_bool@@3_NA", "bool", 1),
