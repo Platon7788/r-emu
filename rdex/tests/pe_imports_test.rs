@@ -961,3 +961,38 @@ fn a_delay_table_handed_in_with_its_diagnostics_keeps_the_descriptor_left_out() 
     let bare = rdex::ParsedImage::new(&image).with_delay_imports(&imports[..]);
     assert!(skipped(rdex::FunctionMap::of_parsed(&bare, None).diagnostics()).is_empty());
 }
+
+/// Review of fix round 1, N8: a legacy VA-based delay-load descriptor
+/// (`Attributes` without `RVA_BASED`, the VC6 layout) with a name and no
+/// IAT is left out (`PE0122`, measured as the `IatNoAttributes` shape), and
+/// its name field is a **VA**: the entry says so, and does not read it as
+/// an RVA.
+#[test]
+fn a_va_based_delay_descriptor_left_out_names_its_name_field_a_va() {
+    let mut libraries = three_kinds();
+    libraries.push(Library::new("r38b.dll", &[Wanted::Name("R38Probe")]));
+    let mut delay = build_delay_import_blob(DATA_RVA, 8, &libraries);
+    // The middle descriptor: Attributes 0, a 32-bit name VA as a VC6
+    // linker writes one, and no IAT.
+    delay.bytes[32..36].fill(0);
+    delay.bytes[32 + 4..32 + 8].copy_from_slice(&0x4000_3040u32.to_le_bytes());
+    delay.bytes[32 + 12..32 + 16].fill(0);
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .delay_imports(&delay)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let (_, found) = rdex::read_pe_delay_imports_with_diagnostics(&image).unwrap();
+    let entry = found
+        .iter()
+        .find(|e| e.code == "PE0122")
+        .expect("the descriptor is left out and named");
+    assert!(
+        entry.message.contains("a name at VA 0x40003040"),
+        "{}",
+        entry.message
+    );
+    assert!(!entry.message.contains("at RVA"), "{}", entry.message);
+}
