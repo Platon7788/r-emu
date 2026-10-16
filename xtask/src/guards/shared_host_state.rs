@@ -469,6 +469,10 @@ fn a_binary_that_dumps_itself_and_sweeps_is_found() {
     assert!(dumps_itself_and_sweeps(
         "write_helper_self_dump(&p, T);\nlet s = l.module_set().unwrap();\n"
     ));
+    // The door with options runs the same sweep.
+    assert!(dumps_itself_and_sweeps(
+        "write_dump(&p, T, Vec::new());\nlet s = l.module_set_with(&options).unwrap();\n"
+    ));
     assert!(!dumps_itself_and_sweeps(
         "write_dump_of(h, pid, &p, T);\nlet s = l.module_set().unwrap();\n"
     ));
