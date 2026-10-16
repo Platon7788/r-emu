@@ -346,6 +346,24 @@
 //!   Task K3h-g adds [`MAX_DATA_PROOFS_PER_RULE`]: an item keeps at most
 //!   that many proofs of one rule and counts the rest per rule id
 //!   (`DataItem::repeated_proofs`).
+//! * **Since version 22 (task R38.4, VectRE request R38.4 widened by the
+//!   owner's ruling of 2026-10-16; not yet published):** type recovery's
+//!   whole vocabulary, the types [`TypeInfo`]'s fields are written in —
+//!   [`Class`] with [`TypeDescriptorId`], [`BaseRef`], [`BaseOffset`],
+//!   [`HierarchyStatus`] and [`RttiKind`]; [`VTable`] with [`VTableKind`],
+//!   [`VTableHeader`] ([`MsvcHeader`], [`ItaniumHeader`], [`RustHeader`]),
+//!   [`Slot`], [`SlotKind`], [`SymbolSource`] and [`VTableEnd`];
+//!   [`RttilessVTable`] with [`VptrWrite`]; [`TypeDescriptor`] with
+//!   [`TypeKind`]; [`Vtt`]; [`Abi`]; and [`ClassHierarchy`] with its path
+//!   search's refusal [`PathSearchTruncated`] and [`PathSearchCap`]. Every
+//!   enum and every struct with public fields among them is
+//!   `#[non_exhaustive]`; [`ClassHierarchy`] has private fields only; and
+//!   [`TypeDescriptorId`] is a `pub u32` index newtype, as [`ClassId`] and
+//!   [`VTableId`] are (version 16). `rtti::RttiObject` (an element of
+//!   `Class::rtti_objects`) is not here: `rdex::facts::RttiObject` is
+//!   `data_map`'s since version 21, and the facade takes no renames; it stays
+//!   at `rdex::rtti::RttiObject`. [`TableEnd`], the third type VectRE
+//!   named, has been here since version 1.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -399,8 +417,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 21);`.
-pub const FACTS_VERSION: u32 = 21;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 22);`.
+pub const FACTS_VERSION: u32 = 22;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -473,6 +491,14 @@ pub use crate::pointer_tables::{
     pointer_tables_with_diagnostics,
 };
 pub use crate::rtti::TypeInfo;
+// Task R38.4 (FACTS 22): the vocabulary `TypeInfo`'s fields are written in.
+// `rtti::RttiObject` is not here: the name is `data_map::RttiObject`'s.
+pub use crate::rtti::{
+    Abi, BaseOffset, BaseRef, Class, ClassHierarchy, HierarchyStatus, ItaniumHeader, MsvcHeader,
+    PathSearchCap, PathSearchTruncated, RttiKind, RttilessVTable, RustHeader, Slot, SlotKind,
+    SymbolSource, TypeDescriptor, TypeDescriptorId, TypeKind, VTable, VTableEnd, VTableHeader,
+    VTableKind, VptrWrite, Vtt,
+};
 
 // ── Cancellation: the probe, the refusal, the long doors' options (R8) ─────
 pub use crate::cancel::{CancelProbe, Cancelled, ReadOptions, is_cancelled, probe_from_flag};

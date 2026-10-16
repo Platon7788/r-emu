@@ -763,3 +763,103 @@ fn an_images_source_is_named_through_the_facade() {
     };
     assert_eq!(named, "dump");
 }
+
+// ===========================================================================
+// R38.4 (FACTS 22): type recovery's whole vocabulary, through the facade
+// ===========================================================================
+
+/// Every type of `rtti`'s answer is named `rdex::facts::…` (task R38.4, the
+/// owner's ruling of 2026-10-16: all of them, not the two VectRE asked for),
+/// each bound to the field it is the type of, so a type that leaves the
+/// facade, or a field that changes type, does not compile here. `RttiObject`
+/// is the one left out: `rdex::facts::RttiObject` has been `data_map`'s since
+/// version 21, and the facade takes no renames.
+#[test]
+fn every_type_recovery_type_is_named_through_the_facade() {
+    use rdex::facts::{
+        Abi, BaseOffset, BaseRef, Class, ClassHierarchy, HierarchyStatus, ItaniumHeader,
+        MsvcHeader, PathSearchCap, PathSearchTruncated, RttiKind, RttilessVTable, RustHeader, Slot,
+        SlotKind, SymbolSource, TypeDescriptor, TypeDescriptorId, TypeKind, VTable, VTableEnd,
+        VTableHeader, VTableKind, VptrWrite, Vtt,
+    };
+    let Some(file) = read("C:\\Windows\\System32\\combase.dll") else {
+        return;
+    };
+    let image = PeImage::load(&file).expect("combase loads");
+    let info: TypeInfo = recover_types_typed(&image, None).expect("combase's types recover");
+
+    let abis: &[Abi] = &info.abi_seen;
+    assert!(!abis.is_empty());
+    let hierarchy: &ClassHierarchy = &info.hierarchy;
+    let mut bases = 0usize;
+    for class in &info.classes {
+        let class: &Class = class;
+        let _: TypeDescriptorId = class.type_descriptor;
+        let _: &HierarchyStatus = &class.hierarchy_status;
+        for base in &class.bases {
+            let base: &BaseRef = base;
+            let _: &BaseOffset = &base.offset;
+            bases += 1;
+        }
+        for object in &class.rtti_objects {
+            let _: RttiKind = object.kind;
+        }
+        // The path search's refusal type, named by the signature it is in.
+        let searched: Result<Vec<Vec<BaseRef>>, PathSearchTruncated> =
+            hierarchy.try_paths_to(class.id, class.id);
+        if let Err(truncated) = searched {
+            let _: &PathSearchCap = &truncated.cap;
+        }
+    }
+    assert!(
+        !info.classes.is_empty(),
+        "combase carries MSVC RTTI ({bases} base entries)"
+    );
+    for descriptor in &info.type_descriptors {
+        let descriptor: &TypeDescriptor = descriptor;
+        let _: &TypeKind = &descriptor.kind;
+    }
+    let mut ended = 0usize;
+    for vtable in &info.vtables {
+        let vtable: &VTable = vtable;
+        let _: &VTableKind = &vtable.kind;
+        let _: &SymbolSource = &vtable.symbol_source;
+        match &vtable.header {
+            VTableHeader::Msvc(header) => {
+                let _: &MsvcHeader = header;
+            }
+            VTableHeader::Itanium(header) => {
+                let _: &ItaniumHeader = header;
+            }
+            VTableHeader::Rust(header) => {
+                let _: &RustHeader = header;
+            }
+            _ => {}
+        }
+        for slot in &vtable.slots {
+            let slot: &Slot = slot;
+            let _: &SlotKind = &slot.kind;
+        }
+        let end: &VTableEnd = &vtable.ended_by;
+        if matches!(
+            end,
+            VTableEnd::NextHeader { .. } | VTableEnd::NotCode { .. }
+        ) {
+            ended += 1;
+        }
+    }
+    assert!(
+        ended > 0,
+        "combase's vftables end at a header or at a word that is not code"
+    );
+    for rttiless in &info.rttiless {
+        let rttiless: &RttilessVTable = rttiless;
+        let _: &VTableEnd = &rttiless.ended_by;
+        for write in &rttiless.writes {
+            let _: &VptrWrite = write;
+        }
+    }
+    for vtt in &info.vtts {
+        let _: &Vtt = vtt;
+    }
+}

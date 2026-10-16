@@ -549,3 +549,34 @@ baseline: 22516bdf70147b664149036092bf545eca5d102b
 # MAX_DATA_PROOFS_PER_ITEM; PE0262 (the dump door's captured module
 # disagrees with its file) is a code, not an item
 + limits::MAX_DATA_PROOFS_PER_RULE
+version 22 additive 2026-10-16 (task R38.4, VectRE request R38.4 and the owner's ruling of 2026-10-16: every type of type recovery's answer, not only VTableEnd and RttilessVTable; unpublished)
+baseline: 22516bdf70147b664149036092bf545eca5d102b
+# The vocabulary TypeInfo's fields are written in. rtti::RttiObject is left
+# out: rdex::facts::RttiObject is data_map's since version 21, and the
+# facade takes no renames. pointer_tables::TableEnd, the third type VectRE
+# named, has been here since version 1
++ rtti::Abi
++ rtti::BaseOffset
++ rtti::BaseRef
++ rtti::Class
++ rtti::ClassHierarchy
++ rtti::HierarchyStatus
++ rtti::ItaniumHeader
++ rtti::MsvcHeader
++ rtti::PathSearchCap
++ rtti::PathSearchTruncated
++ rtti::RttiKind
++ rtti::RttilessVTable
++ rtti::RustHeader
++ rtti::Slot
++ rtti::SlotKind
++ rtti::SymbolSource
++ rtti::TypeDescriptor
++ rtti::TypeDescriptorId
++ rtti::TypeKind
++ rtti::VTable
++ rtti::VTableEnd
++ rtti::VTableHeader
++ rtti::VTableKind
++ rtti::VptrWrite
++ rtti::Vtt
