@@ -73,15 +73,26 @@ use crate::pe_imports::{read_pe_delay_imports, read_pe_imports};
 /// A load configuration field that holds the VA of a pointer-wide slot the
 /// loader writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum LoadConfigSlot {
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum LoadConfigSlot {
+    /// `GuardCFCheckFunctionPointer` (`__guard_check_icall_fptr`).
     GuardCfCheckFunctionPointer,
+    /// `GuardCFDispatchFunctionPointer` (`__guard_dispatch_icall_fptr`).
     GuardCfDispatchFunctionPointer,
+    /// `GuardRFFailureRoutineFunctionPointer`.
     GuardRfFailureRoutineFunctionPointer,
+    /// `GuardRFVerifyStackPointerFunctionPointer`.
     GuardRfVerifyStackPointerFunctionPointer,
+    /// `GuardXFGCheckFunctionPointer`.
     GuardXfgCheckFunctionPointer,
+    /// `GuardXFGDispatchFunctionPointer`.
     GuardXfgDispatchFunctionPointer,
+    /// `GuardXFGTableDispatchFunctionPointer`.
     GuardXfgTableDispatchFunctionPointer,
+    /// `CastGuardOsDeterminedFailureMode`.
     CastGuardOsDeterminedFailureMode,
+    /// `GuardMemcpyFunctionPointer`.
     GuardMemcpyFunctionPointer,
 }
 
@@ -99,7 +110,7 @@ impl LoadConfigSlot {
     ];
 
     /// The field's name in `winnt.h`.
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             LoadConfigSlot::GuardCfCheckFunctionPointer => "GuardCFCheckFunctionPointer",
             LoadConfigSlot::GuardCfDispatchFunctionPointer => "GuardCFDispatchFunctionPointer",
@@ -138,7 +149,9 @@ impl LoadConfigSlot {
 
 /// What the loader writes at a range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum LoaderWrittenKind {
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum LoaderWrittenKind {
     /// An import address table slot (`FirstThunk`), bound at load.
     Iat,
     /// A delay-load import address table slot, bound on first call.
@@ -165,7 +178,7 @@ pub(crate) enum LoaderWrittenKind {
 
 impl LoaderWrittenKind {
     /// The kind's name in a report.
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             LoaderWrittenKind::Iat => "IAT",
             LoaderWrittenKind::DelayIat => "delay IAT",

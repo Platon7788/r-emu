@@ -67,6 +67,9 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // down from `minidump_modules`, which re-exports every item at its old
     // path), so the process snapshot can name what a module's search found.
     ("disk_image", 1),
+    // Where a byte of a process snapshot comes from, and the per-module origin
+    // table built from a file and loader_written's ranges (task ARCH-AUDIT-2a1).
+    ("origin", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
     // The process a reader answers for: a minidump (`minidump_loader`) implements

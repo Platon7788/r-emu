@@ -145,6 +145,9 @@ pub mod work_meter;
 // host by `tests/loaded_image_host_oracle.rs`. Crate-private; the re-export
 // is that oracle's test hook, not a supported item.
 mod loader_written;
+// Task ARCH-AUDIT-2a1: where a byte of a process snapshot comes from, the
+// sets of origins a question accepts, and the per-module origin table.
+pub mod origin;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 
