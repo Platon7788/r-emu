@@ -283,25 +283,44 @@ mod oracle {
     /// Every span of `[from, to)` by `origin_at`, each held to every preset:
     /// a read at its first byte, its last and over it all succeeds exactly
     /// when the set accepts the origin, and `stretch_at` says the same and
-    /// ends no later than the span. Returns the spans.
+    /// ends no later than the span. Returns the spans, counted into leg (g)'s
+    /// tally with every disagreement.
     fn origin_agrees_with_read(
         snapshot: &ProcessSnapshot,
         from: u64,
         to: u64,
         label: &str,
     ) -> Vec<rdex::origin::OriginSpan> {
+        let (spans, failures) = check_spans(snapshot, from, to, label);
+        with_tally(|t| {
+            t.failures.extend(failures);
+            for span in &spans {
+                *t.spans.entry(class(span.origin)).or_default() += 1;
+                t.checked += 1;
+            }
+        });
+        spans
+    }
+
+    /// [`origin_agrees_with_read`]'s check alone, outside the tally: the
+    /// spans, and every disagreement by name.
+    fn check_spans(
+        snapshot: &ProcessSnapshot,
+        from: u64,
+        to: u64,
+        label: &str,
+    ) -> (Vec<rdex::origin::OriginSpan>, Vec<String>) {
         let mut spans = Vec::new();
+        let mut failures = Vec::new();
         let mut at = from;
         while at < to {
             let span = snapshot.origin_at(at);
             if span.start > at || span.end <= at {
-                with_tally(|t| {
-                    t.failures.push(format!(
-                        "{label}: origin_at({at:#x}) answered [{:#x}, {:#x}), which does not hold it",
-                        span.start, span.end
-                    ))
-                });
-                return spans;
+                failures.push(format!(
+                    "{label}: origin_at({at:#x}) answered [{:#x}, {:#x}), which does not hold it",
+                    span.start, span.end
+                ));
+                return (spans, failures);
             }
             let end = span.end.min(to);
             for (name, set) in PRESETS {
@@ -319,31 +338,23 @@ mod oracle {
                     _ => (false, u64::MAX),
                 };
                 if first != accepted || last != accepted || all != accepted {
-                    with_tally(|t| {
-                        t.failures.push(format!(
-                            "{label}: [{at:#x}, {end:#x}) is {:?}; {name} {} it, and the reads at its first byte, its last and over it gave {first}, {last}, {all}",
-                            span.origin,
-                            if accepted { "accepts" } else { "refuses" }
-                        ))
-                    });
+                    failures.push(format!(
+                        "{label}: [{at:#x}, {end:#x}) is {:?}; {name} {} it, and the reads at its first byte, its last and over it gave {first}, {last}, {all}",
+                        span.origin,
+                        if accepted { "accepts" } else { "refuses" }
+                    ));
                 }
                 if held != accepted || stretch_end > span.end {
-                    with_tally(|t| {
-                        t.failures.push(format!(
-                            "{label}: [{at:#x}, {:#x}) is {:?}; {name}'s stretch_at answered {stretch:?}",
-                            span.end, span.origin
-                        ))
-                    });
+                    failures.push(format!(
+                        "{label}: [{at:#x}, {:#x}) is {:?}; {name}'s stretch_at answered {stretch:?}",
+                        span.end, span.origin
+                    ));
                 }
             }
-            with_tally(|t| {
-                *t.spans.entry(class(span.origin)).or_default() += 1;
-                t.checked += 1;
-            });
             spans.push(span);
             at = end;
         }
-        spans
+        (spans, failures)
     }
 
     // -----------------------------------------------------------------------
@@ -974,6 +985,12 @@ mod oracle {
             matches!(outcome, DiskImageOutcome::SetAsideByLayout { .. }),
             "{outcome:?}"
         );
+        // Review A M6: the layout was checked, against the captured headers,
+        // and that is what set the file aside.
+        assert_eq!(
+            snapshot.module_at(base).unwrap().layout_checked(),
+            Some(LayoutCheck::AgainstCapturedHeaders)
+        );
         // The size edit declared, its original not, no RSDS on either side:
         // undecidable, refused by name.
         let undecided = part_of(&sample)
@@ -1182,6 +1199,521 @@ mod oracle {
             .read(site, &mut word)
             .unwrap();
         assert_eq!(u64::from_le_bytes(word), pointer - preferred + base);
+    }
+
+    // -----------------------------------------------------------------------
+    // Fix round 1 (review 2a1 A I1, I2, I3, I8, I10, M2, M3, M4, M6, M7)
+    // -----------------------------------------------------------------------
+
+    /// What `from_parts` answers for `parts`: "accepted", or the refusal's
+    /// `Debug` and `Display`.
+    fn refusal(parts: SnapshotParts) -> String {
+        match ProcessSnapshot::from_parts(parts) {
+            Ok(_) => "accepted".to_string(),
+            Err(refusal) => format!("{refusal:?} / {refusal}"),
+        }
+    }
+
+    fn x64() -> SnapshotParts {
+        SnapshotParts::new(ProcessArchitecture::X64, AddressWidth::Bits64)
+    }
+
+    /// Whether `diagnostics` holds a `PE0278` whose subject or message says
+    /// every one of `words`.
+    fn noted(diagnostics: &rdex::Diagnostics, words: &[&str]) -> bool {
+        diagnostics.by_code("PE0278").iter().any(|finding| {
+            let text = format!("{} {}", finding.subject, finding.message);
+            words.iter().all(|word| text.contains(word))
+        })
+    }
+
+    /// Review A I2, M3, M4: every whole-parts defect is refused by its own
+    /// name — a module past `SizeOfImage`'s u32 (whose spans went backwards),
+    /// an empty module, an empty stack, an edit outside its module, two
+    /// overlapping edits, two overlapping memory-map rows, an architecture
+    /// its width cannot hold, a declared PEB past the width, and pieces
+    /// mapped past the snapshot's width.
+    #[test]
+    fn from_parts_refuses_every_inconsistent_part_by_its_own_name() {
+        let module = |size: u64| ModulePart::new(0x1_0000_0000, size, "m.dll");
+        let cases: Vec<(&str, SnapshotParts)> = vec![
+            ("ModuleTooLarge", x64().module(module(1 << 33))),
+            ("ModuleEmpty", x64().module(module(0))),
+            (
+                "StackEmpty",
+                x64().thread(rdex::process_snapshot::ThreadPart::new(4).stack(0x5000, 0x5000)),
+            ),
+            (
+                "EditOutsideModule",
+                x64().module(module(0x2000).edit(ProducerEdit::new(
+                    0x1ff0,
+                    0x20,
+                    ProducerEditKind::ImageBase,
+                ))),
+            ),
+            (
+                "EditsOverlap",
+                x64().module(
+                    module(0x2000)
+                        .edit(ProducerEdit::new(0x40, 8, ProducerEditKind::ImageBase))
+                        .edit(ProducerEdit::new(0x44, 4, ProducerEditKind::SizeOfImage)),
+                ),
+            ),
+            (
+                "RegionsOverlap",
+                x64().regions(vec![
+                    SnapshotRegion::new(0x1000, 0x2000, RegionState::Committed),
+                    SnapshotRegion::new(0x2000, 0x1000, RegionState::Committed),
+                ]),
+            ),
+            (
+                "ArchitectureAndWidthDisagree",
+                SnapshotParts::new(ProcessArchitecture::X86, AddressWidth::Bits64),
+            ),
+            (
+                "DeclaredPebBeyondAddressWidth",
+                SnapshotParts::new(ProcessArchitecture::X86, AddressWidth::Bits32)
+                    .declared_environment_blocks(Some(1 << 32), None),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, parts) in cases {
+            let got = refusal(parts);
+            if !got.contains(name) {
+                wrong.push(format!("{name}: {got}"));
+            }
+        }
+        let dir = run_dir("fr1-width");
+        let file = dir.join("p.bin");
+        std::fs::write(&file, vec![0u8; 0x1000]).unwrap();
+        let memory = PieceMemory::map(
+            vec![Piece::new(
+                0x1_0000_0000,
+                0x1000,
+                &file,
+                0,
+                Permission::READ,
+            )],
+            AddressWidth::Bits64,
+        )
+        .unwrap();
+        let got = refusal(
+            SnapshotParts::new(ProcessArchitecture::X86, AddressWidth::Bits32).memory(memory),
+        );
+        if !got.contains("BeyondAddressWidth") {
+            wrong.push(format!("pieces past the snapshot's width: {got}"));
+        }
+        assert!(
+            wrong.is_empty(),
+            "from_parts did not refuse by name:\n{}",
+            wrong.join("\n")
+        );
+    }
+
+    /// Review A I3: a declared PEB stands only where nothing proves either
+    /// way. A proof (here `PebZero`: the captured TEB names itself and holds
+    /// a zero PEB word) keeps its refusal and the declaration is a `PE0278`;
+    /// where the declaration stands, it names no TEB (thread 0, address 0,
+    /// documented on `TebProof::DeclaredByProducer`), never a listed thread's
+    /// TEB that proved nothing.
+    #[test]
+    fn a_declared_peb_fills_only_what_nothing_proves_and_names_no_teb() {
+        use rdex::process_snapshot::ThreadPart;
+        use rdex::teb_worlds::{TebProof, TebRefusal};
+        let declared = 0x7ff1_0000_0000u64;
+        let dir = run_dir("fr1-peb");
+        let teb = 0x7ff0_0000_0000u64;
+        let mut page = vec![0u8; 0x1000];
+        page[0x30..0x38].copy_from_slice(&teb.to_le_bytes());
+        let file = dir.join("teb.bin");
+        std::fs::write(&file, &page).unwrap();
+        let memory = PieceMemory::map(
+            vec![Piece::new(teb, 0x1000, &file, 0, Permission::READ)],
+            AddressWidth::Bits64,
+        )
+        .unwrap();
+        let snapshot = ProcessSnapshot::from_parts(
+            x64()
+                .memory(memory)
+                .thread(ThreadPart::new(7).teb(teb))
+                .declared_environment_blocks(None, Some(declared)),
+        )
+        .unwrap();
+        let mut wrong = Vec::new();
+        if !matches!(
+            snapshot.environment_blocks().bits64,
+            Err(TebRefusal::PebZero { .. })
+        ) {
+            wrong.push(format!(
+                "a proof was overridden by the declaration: {:?}",
+                snapshot.environment_blocks().bits64
+            ));
+        }
+        if !noted(snapshot.diagnostics(), &["PEB", "declare"]) {
+            wrong.push(format!(
+                "no PE0278 names the declaration a proof refused: {}",
+                snapshot.diagnostics()
+            ));
+        }
+        for (what, parts) in [
+            ("no threads", x64()),
+            (
+                "a thread whose TEB is not captured",
+                x64().thread(ThreadPart::new(9).teb(0x7ff2_0000_0000)),
+            ),
+        ] {
+            let snapshot = ProcessSnapshot::from_parts(
+                parts.declared_environment_blocks(None, Some(declared)),
+            )
+            .unwrap();
+            match &snapshot.environment_blocks().bits64 {
+                Ok(peb)
+                    if peb.address == declared
+                        && peb.teb.proof == TebProof::DeclaredByProducer
+                        && peb.teb.thread_id == 0
+                        && peb.teb.address == 0 => {}
+                other => wrong.push(format!("{what}: {other:?}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Review A I1: an edit the producer declared and did not capture is not
+    /// served as the producer's: its bytes are the file's origin (or `NoFile`
+    /// without a file), the edit that straddles a captured boundary splits
+    /// there, a `PE0278` says the edit was declared and not captured, and
+    /// origin and read agree over the whole module, with a file and without.
+    #[test]
+    fn an_uncaptured_edit_is_the_files_origin_and_a_straddling_one_splits() {
+        let dir = run_dir("fr1-edits");
+        let (file, _) = synthetic();
+        let path = dir.join("synthetic_fr1.dll");
+        std::fs::write(&path, &file).unwrap();
+        let base = Fixture::x64().image_base;
+        let mut sample = sample(&path, base, &dir, "fr1-edits");
+        let (edits, _) = dumper_edits(&mut sample.bytes, base);
+        std::fs::write(&sample.pieces, &sample.bytes).unwrap();
+        let image_base = &edits[0];
+        let size_of_image = &edits[1];
+        // Captured: everything but the header page past the first half of
+        // the ImageBase edit.
+        let cut = u64::from(image_base.rva) + 4;
+        let runs = without(&committed(&sample.image), cut, 0x1000);
+        let mut wrong = Vec::new();
+        for with_file in [true, false] {
+            let mut part = if with_file {
+                part_of(&sample)
+            } else {
+                ModulePart::new(sample.base, sample.size, "missing.dll")
+                    .recorded_path(dir.join("missing.dll").to_string_lossy().into_owned())
+            }
+            .identity(sample.image.time_date_stamp(), Some(SYNTH_SIZE), None);
+            for edit in &edits {
+                part = part.edit(edit.clone());
+            }
+            let snapshot = snapshot_of(
+                ProcessArchitecture::X64,
+                AddressWidth::Bits64,
+                pieces_of(&sample, &runs),
+                vec![part],
+                None,
+            );
+            let label = if with_file { "with a file" } else { "without" };
+            let head = snapshot.origin_at(base + u64::from(image_base.rva));
+            if head.origin != Origin::ProducerEdit(ProducerEditKind::ImageBase)
+                || head.end != base + cut
+            {
+                wrong.push(format!(
+                    "{label}: the captured half of the edit is {head:?}"
+                ));
+            }
+            let uncaptured = if with_file {
+                Origin::FileInferred
+            } else {
+                Origin::NoFile
+            };
+            for at in [cut, u64::from(size_of_image.rva)] {
+                let span = snapshot.origin_at(base + at);
+                if span.origin != uncaptured {
+                    wrong.push(format!(
+                        "{label}: the uncaptured edit byte at RVA {at:#x} is {:?}, expected {uncaptured:?}",
+                        span.origin
+                    ));
+                }
+            }
+            let mut word = [0u8; 4];
+            let read = snapshot
+                .memory(OriginSet::IMAGE)
+                .read(base + u64::from(size_of_image.rva), &mut word);
+            match (with_file, read) {
+                (true, Ok(())) if u32::from_le_bytes(word) == SYNTH_SIZE => {}
+                (false, Err(_)) => {}
+                (_, read) => wrong.push(format!(
+                    "{label}: IMAGE read the uncaptured SizeOfImage edit as {read:?} {:#x}",
+                    u32::from_le_bytes(word)
+                )),
+            }
+            if !noted(snapshot.diagnostics(), &["not captured", "SizeOfImage"]) {
+                wrong.push(format!(
+                    "{label}: no PE0278 says the edit was declared and not captured: {}",
+                    snapshot.diagnostics()
+                ));
+            }
+            let (_, failures) = check_spans(&snapshot, base, base + sample.size, label);
+            wrong.extend(failures);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Review A I8 (amendment 1, the minidump half): `of_minidump` reads each
+    /// module's `EntryPoint` from the captured loader list, keeps it over a
+    /// header entry of 0, and names by `PE0278` a module with no loader-list
+    /// entry and one whose `EntryPoint` word is not captured.
+    #[test]
+    fn of_minidump_reads_the_loader_entry_point_and_names_each_module_without_one() {
+        use super::synth_dump::{Dump, Module, Thread, context_x64};
+        let dir = run_dir("fr1-entry");
+        let (file, _) = synthetic();
+        let exe = 0x1_4000_0000u64;
+        let header = PeImage::load_at(&file, exe)
+            .unwrap()
+            .image()
+            .get(0..0x1000)
+            .unwrap()
+            .into_owned();
+        assert_eq!(
+            PeImage::load(&file).unwrap().entry_point_rva().unwrap_or(0),
+            0,
+            "premise: no header entry"
+        );
+        let (dll1, dll2) = (0x7ff8_0000_0000u64, 0x7ff9_0000_0000u64);
+        let (teb, peb, ldr) = (0x3000_0000u64, 0x3001_0000u64, 0x3002_0000u64);
+        let (e1, e2) = (ldr + 0x100, ldr + 0x200);
+        let head = ldr + 0x10;
+        let entry_point = exe + 0x1234;
+        let mut teb_page = vec![0u8; 0x1000];
+        teb_page[0x30..0x38].copy_from_slice(&teb.to_le_bytes());
+        teb_page[0x60..0x68].copy_from_slice(&peb.to_le_bytes());
+        let mut peb_page = vec![0u8; 0x1000];
+        peb_page[0x18..0x20].copy_from_slice(&ldr.to_le_bytes());
+        let mut ldr_page = vec![0u8; 0x1000];
+        let mut put = |at: u64, value: u64| {
+            let o = (at - ldr) as usize;
+            ldr_page[o..o + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        put(head, e1);
+        put(head + 8, e2);
+        put(e1, e2);
+        put(e1 + 8, head);
+        put(e1 + 0x30, exe);
+        put(e1 + 0x38, entry_point);
+        put(e1 + 0x40, u64::from(SYNTH_SIZE));
+        put(e2, head);
+        put(e2 + 8, e1);
+        put(e2 + 0x30, dll2);
+        put(e2 + 0x40, 0x3000);
+        let split = (e2 + 0x38 - ldr) as usize;
+        let module = |path: &str, base: u64, size: u32| Module {
+            path: dir.join(path).to_string_lossy().into_owned(),
+            base,
+            size_of_image: size,
+            time_date_stamp: 1,
+            rsds: None,
+        };
+        let dump = Dump {
+            modules: vec![
+                module("app.exe", exe, SYNTH_SIZE),
+                module("one.dll", dll1, 0x3000),
+                module("two.dll", dll2, 0x3000),
+            ],
+            memory: vec![
+                (exe, header),
+                (teb, teb_page),
+                (peb, peb_page),
+                (ldr, ldr_page[..split].to_vec()),
+                (e2 + 0x40, ldr_page[split + 8..].to_vec()),
+            ],
+            threads: Some(vec![Thread {
+                id: 0x10,
+                teb,
+                stack_start: 0,
+                stack_len: 0,
+                context: context_x64(exe + 0x1000, 0),
+            }]),
+            ..Default::default()
+        };
+        let path = dump.write(&dir, "entry.dmp");
+        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let snapshot = loader.snapshot(&files()).unwrap();
+        let entry = |base: u64| snapshot.module_at(base).and_then(|m| m.entry_point);
+        let mut wrong = Vec::new();
+        if entry(exe) != Some(entry_point) {
+            wrong.push(format!("the EXE's loader entry point: {:?}", entry(exe)));
+        }
+        for (base, name, why) in [
+            (dll1, "one.dll", "no entry"),
+            (dll2, "two.dll", "not captured"),
+        ] {
+            if entry(base).is_some() {
+                wrong.push(format!("{name}: {:?}", entry(base)));
+            }
+            if !noted(snapshot.diagnostics(), &[name, why]) {
+                wrong.push(format!(
+                    "no PE0278 names {name} ({why}): {}",
+                    snapshot.diagnostics()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Review A M2: `of_minidump` holds a dump to what `from_parts` refuses,
+    /// by `PE0278` notes (a dump is evidence, not a request, so it is
+    /// answered, not refused): two modules overlapping, a module of an x86
+    /// dump past 4 GiB, a thread id listed twice.
+    #[test]
+    fn of_minidump_names_overlapping_modules_modules_past_its_width_and_duplicate_threads() {
+        use super::synth_dump::{Dump, Module, Thread, context_x64};
+        let dir = run_dir("fr1-m2");
+        let module = |path: &str, base: u64, size: u32| Module {
+            path: dir.join(path).to_string_lossy().into_owned(),
+            base,
+            size_of_image: size,
+            time_date_stamp: 1,
+            rsds: None,
+        };
+        let thread = |id: u32| Thread {
+            id,
+            teb: 0,
+            stack_start: 0,
+            stack_len: 0,
+            context: context_x64(0x1000, 0),
+        };
+        let dump = Dump {
+            modules: vec![
+                module("outer.dll", 0x1000_0000, 0x10_0000),
+                module("inner.dll", 0x1004_0000, 0x1000),
+            ],
+            threads: Some(vec![thread(5), thread(5)]),
+            ..Default::default()
+        };
+        let path = dump.write(&dir, "m2-64.dmp");
+        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let snapshot = loader.snapshot(&files()).unwrap();
+        let mut wrong = Vec::new();
+        if !noted(snapshot.diagnostics(), &["inner.dll", "overlap"]) {
+            wrong.push(format!(
+                "no note for the overlap: {}",
+                snapshot.diagnostics()
+            ));
+        }
+        if !noted(snapshot.diagnostics(), &["thread 5", "twice"]) {
+            wrong.push(format!("no note for thread 5: {}", snapshot.diagnostics()));
+        }
+        let dump = Dump {
+            x86: true,
+            modules: vec![module("high.dll", 0x1_0000_0000, 0x1000)],
+            ..Default::default()
+        };
+        let path = dump.write(&dir, "m2-32.dmp");
+        let loader = rdex::MinidumpLoader::load(&path).unwrap();
+        let snapshot = loader.snapshot(&files()).unwrap();
+        if !noted(snapshot.diagnostics(), &["high.dll", "address width"]) {
+            wrong.push(format!(
+                "no note for the module past 4 GiB: {}",
+                snapshot.diagnostics()
+            ));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Review A I10: a module whose file is found and whose loader-written
+    /// ranges cannot be derived (here a DVRT of a version no one measured)
+    /// serves nothing from the file, says why by `PE0278`, and `differences`
+    /// answers its captured changes `undecided`, never `modified`: with no
+    /// table, nothing tells a loader's write from a patch.
+    #[test]
+    fn a_file_whose_loader_ranges_cannot_be_derived_leaves_its_differences_undecided() {
+        use super::pe_fixture::{
+            LOAD_CONFIG_64_THROUGH_GUARD_FLAGS, LoadConfig, build_load_config_blob,
+        };
+        let dir = run_dir("fr1-undecided");
+        let base = Fixture::x64().image_base;
+        let mut config = build_load_config_blob(
+            true,
+            &LoadConfig {
+                size: LOAD_CONFIG_64_THROUGH_GUARD_FLAGS,
+                security_cookie: 0,
+                se_handler_table: (0, 0),
+                guard_cf_check_function_pointer: 0,
+                guard_cf_function_table: (0, 0),
+                guard_flags: 0,
+            },
+        );
+        config.resize(0x200, 0);
+        config[0..4].copy_from_slice(&0x100u32.to_le_bytes());
+        // DynamicValueRelocTableOffset 0x180 into section 2 (.rdata), whose
+        // DVRT says version 2.
+        config[0xE0..0xE4].copy_from_slice(&0x180u32.to_le_bytes());
+        config[0xE4..0xE6].copy_from_slice(&2u16.to_le_bytes());
+        config[0x180..0x184].copy_from_slice(&2u32.to_le_bytes());
+        let file = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x100]))
+            .section(Section::rdata(config))
+            .directory(10, 0x2000, 0x100)
+            .build();
+        let path = dir.join("dvrt2.dll");
+        std::fs::write(&path, &file).unwrap();
+        let mut sample = sample(&path, base, &dir, "dvrt2");
+        sample.bytes[0x1010] ^= 0xff;
+        std::fs::write(&sample.pieces, &sample.bytes).unwrap();
+        let snapshot = snapshot_of(
+            ProcessArchitecture::X64,
+            AddressWidth::Bits64,
+            pieces_of(&sample, &[(0, 0x2000)]),
+            vec![part_of(&sample)],
+            None,
+        );
+        let differences = snapshot.differences_for_oracle(base);
+        let mut wrong = Vec::new();
+        if differences != vec![(0x1010, 1, "undecided".to_string())] {
+            wrong.push(format!("differences: {differences:?}"));
+        }
+        if snapshot.origin_at(base + 0x2010).origin != Origin::NoFile {
+            wrong.push(format!(
+                "the uncaptured .rdata is {:?}",
+                snapshot.origin_at(base + 0x2010).origin
+            ));
+        }
+        let module = snapshot
+            .module_diagnostics(base)
+            .cloned()
+            .unwrap_or_default();
+        if !noted(&module, &["cannot be derived"]) {
+            wrong.push(format!("no PE0278 in the module's diagnostics: {module}"));
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Review A M7: a module with no identity at all (none declared, headers
+    /// not captured) is not searched, and its outcome says so rather than
+    /// "no file was at any place the search looked" over an empty list.
+    #[test]
+    fn a_module_with_no_identity_is_answered_as_such_not_as_an_empty_search() {
+        let snapshot = ProcessSnapshot::from_parts(x64().module(ModulePart::new(
+            0x1_0000_0000,
+            0x2000,
+            "m.dll",
+        )))
+        .unwrap();
+        snapshot
+            .resolve_files(&rdex::cancel::ReadOptions::new())
+            .unwrap();
+        let outcome = snapshot
+            .module_at(0x1_0000_0000)
+            .unwrap()
+            .file_outcome_if_searched();
+        assert!(format!("{outcome:?}").contains("NoIdentity"), "{outcome:?}");
     }
 
     // -----------------------------------------------------------------------
