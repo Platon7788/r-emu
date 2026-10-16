@@ -10,9 +10,12 @@
 //! fix's evidence exercised the old path (review B, I1).
 //!
 //! The shape is precise: backtick, `n`, then the indentation of the line that
-//! should have followed (two or more blanks), then more text. Prose that names
-//! a variable `n` in backticks has a closing backtick right after the `n`, so it
-//! does not match.
+//! should have followed (two or more blanks), then more text; or, for a line
+//! that had no indentation, at most one blank and then what such a line starts
+//! with (`//`, `#`, `}`, an item keyword: [`LINE_STARTS`], review 2a1 fix 1 m9).
+//! Prose that names a variable `n` in backticks has a closing backtick right
+//! after the `n`, and a backticked word that begins with `n` continues with a
+//! letter, so neither matches.
 
 #![cfg(test)]
 
@@ -22,6 +25,16 @@ use crate::util::workspace_root;
 
 /// The blanks after the escape that make it a swallowed line's indentation.
 const INDENT: usize = 2;
+
+/// What a swallowed line with no indentation (or one blank) starts with: a
+/// comment or doc line, an attribute, a closing brace, or an item keyword
+/// and its space (review 2a1 fix 1 m9). A word in backticks that merely
+/// begins with `n` (`new`, `next()`) starts with none of these after the
+/// `n`.
+const LINE_STARTS: &[&str] = &[
+    "//", "#", "}", "fn ", "pub ", "use ", "mod ", "impl", "struct ", "enum ", "const ", "static ",
+    "let ", "type ", "trait ",
+];
 
 /// Every `(line, column)` of a corrupted newline in `text`, 1-based.
 fn escaped_newlines_in(text: &str) -> Vec<(usize, usize)> {
@@ -36,7 +49,13 @@ fn escaped_newlines_in(text: &str) -> Vec<(usize, usize)> {
                     .iter()
                     .take_while(|b| **b == b' ' || **b == b'\t')
                     .count();
-                if blanks >= INDENT && blanks < rest.len() {
+                let after = &rest[blanks..];
+                let indented = blanks >= INDENT && !after.is_empty();
+                let unindented = blanks < INDENT
+                    && LINE_STARTS
+                        .iter()
+                        .any(|start| after.starts_with(start.as_bytes()));
+                if indented || unindented {
                     found.push((index + 1, at + 1));
                 }
             }
