@@ -532,6 +532,41 @@ fn the_per_site_bound_goes_red_on_a_cost_that_grows_with_the_function() {
     );
 }
 
+/// The scan of an 8,000-site function made again `sites / 4,000` times
+/// inside the reading — none at 1,000 sites, twice at 8,000 — so each site
+/// of the larger function costs three times what a site of the smaller one
+/// does: the work per site grows with the function, by a factor that reads
+/// about three times the warm ratio (7.3-7.9x), so about 22x, 1.4 times the
+/// limit (GATELOCK fix round 1, I1). The injected cost is the scan's own,
+/// so it moves with the host exactly as the work it imitates does.
+fn rescan_per_four_thousand_sites(big: &[u8]) -> impl Fn(usize) + '_ {
+    move |sites| {
+        for _ in 0..sites / 4_000 {
+            let image = PeImage::load(big).unwrap();
+            std::hint::black_box(
+                pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap(),
+            );
+        }
+    }
+}
+
+/// I1: a regression just above the limit — each site of the 8,000-site
+/// function costing three times a site of the 1,000-site one, about 22x —
+/// reads red through the production judge.
+#[test]
+fn the_per_site_bound_goes_red_just_above_the_limit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let big = unwritten_base(8_000);
+    let g = growth(rescan_per_four_thousand_sites(&big));
+    let verdict = growth_verdict(&g);
+    eprintln!("with three times the work per site at 8,000 sites: {verdict:?}");
+    let why = verdict.expect_err("a per-site cost three times larger at 8,000 sites must read red");
+    assert!(
+        why.contains("the work grew faster than the sites"),
+        "red for the growth, not for another reason: {why}"
+    );
+}
+
 /// The table entries the scan decoded, from its summary (`PE0064`).
 fn entries_read(diagnostics: &rdex::diagnostics::Diagnostics) -> u64 {
     let summary = diagnostics.by_code("PE0064")[0].to_string();
