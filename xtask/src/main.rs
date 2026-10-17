@@ -30,11 +30,12 @@
 //! host's capability an explicit, loud precondition instead of a silent
 //! subtraction from coverage.
 
-// `deny`, not `forbid`, since task HOSTGUARD: one FFI call (free disk space,
-// `gate/room.rs`, which std has no API for) carries its own
-// `#[expect(unsafe_code, reason = ...)]` and `// SAFETY:` argument, as the
-// owner's policy of 2026-09-23 asks. Every other line stays unsafe-free, and
-// the count stays greppable.
+// `deny`, not `forbid`, since task HOSTGUARD. Six `#[expect(unsafe_code,
+// reason = ...)]` items, each with its `// SAFETY:` argument, as the owner's
+// policy of 2026-09-23 asks: free disk space (`gate/room.rs`, a declaration
+// and one call; std has no API for it), and the host lock's kill-on-close
+// job (`job.rs`, a declaration and three calls; task GATELOCK fix round 1,
+// I3). Every other line stays unsafe-free, and the count stays greppable.
 #![deny(unsafe_code)]
 
 mod bench;
@@ -49,6 +50,7 @@ mod fuzz;
 mod gate;
 mod guards;
 mod host_lock;
+mod job;
 mod mutants;
 mod test_support;
 mod util;
@@ -62,7 +64,6 @@ use crate::demangle_witness::run_demangle_witness;
 use crate::funcpeval::run_funcpeval;
 use crate::fuzz::run_fuzz;
 use crate::gate::run_gate;
-use crate::gate::test_run::LockMode;
 use crate::mutants::run_mutants;
 use std::process::ExitCode;
 
@@ -211,16 +212,15 @@ fn usage() {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("gate") if args.len() == 1 => run_gate(LockMode::Host),
-        // For task GATELOCK's own tests only: the pass line says so.
-        Some("gate") if args[1..] == ["--no-host-lock"] => run_gate(LockMode::Without),
-        Some("gate") => {
-            eprintln!(
-                "xtask: `gate` takes no arguments but `--no-host-lock`, got {:?}",
-                &args[1..]
-            );
-            ExitCode::from(2)
-        }
+        // `--no-host-lock` is for task GATELOCK's own tests only: the pass
+        // line says so, and such a gate never moves the facts marker.
+        Some("gate") => match crate::gate::gate_mode(&args[1..]) {
+            Ok(mode) => run_gate(mode),
+            Err(why) => {
+                eprintln!("xtask: {why}");
+                ExitCode::from(2)
+            }
+        },
         // Unlike `gate`, this one forwards whatever follows: a path, a `@list`,
         // or nothing at all for the checked-in reference sample.
         Some("coverage") => run_coverage(&args[1..]),

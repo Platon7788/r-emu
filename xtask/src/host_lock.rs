@@ -14,11 +14,16 @@
 //!
 //! # The lock
 //!
-//! [`std::fs::File::lock`] (`LockFileEx` on Windows), so no `unsafe`. The OS
-//! drops the lock with the last handle when the process dies, however it
-//! dies, so a crash leaves no stale lock: there is nothing to clean up and
-//! no timeout to guess. A waiter waits until it gets the lock or is
-//! interrupted; nothing proceeds silently after a while.
+//! [`std::fs::File::try_lock`] (`LockFileEx` on Windows), so the lock itself
+//! needs no `unsafe`. The OS drops the lock with the last handle when the
+//! process dies, however it dies, so a crash leaves no stale *lock* (the
+//! sidecar below can be left stale). A waiter waits until it gets the lock
+//! or is interrupted; nothing proceeds silently after a while.
+//!
+//! **The holder's work dies with it** (fix round 1, I3). Before it holds,
+//! the holder joins a kill-on-close job ([`crate::job`]), so a holder killed
+//! by its pid alone takes its `cargo test` and test binaries with it rather
+//! than ending the exclusion while they run on.
 //!
 //! # The sidecar
 //!
@@ -28,16 +33,27 @@
 //! releases the lock — the other order would let it delete the next holder's
 //! sidecar. A crashed holder leaves its sidecar behind; the next holder
 //! overwrites it. A waiter that finds no readable sidecar says so rather
-//! than naming nobody.
+//! than naming nobody. Across accounts (M3): the lock opens read-only for an
+//! account that did not create it, but the sidecar does not, so another
+//! account's crashed holder leaves a sidecar this account cannot replace,
+//! and its waiters name the dead holder until that account's next holder
+//! overwrites it. On this one-account host that does not arise.
 //!
 //! # Nesting
 //!
 //! `cargo xtask host-lock -- cargo xtask bench` would wait on itself
 //! forever. The holder therefore marks every child it starts with
-//! [`HELD_ENV`] naming the path it holds, and a process that finds its own
-//! lock path there takes nothing and says so. Only a path equal to its own
-//! counts, so a test pointing [`LOCK_ENV`] at a scratch path still contends
-//! for real inside a gate that holds the machine's lock.
+//! [`HELD_ENV`] naming the path it holds. The claim is **checked, not
+//! trusted** (fix round 1, I2): a taker always tries the lock first. If it
+//! gets it, nobody held it — the claim was stale (a value leaked into a
+//! shell, an orphan of a dead holder) — and it keeps the lock as any holder
+//! does and says so. Only if the lock is busy *and* the claim names this
+//! very path (compared without regard to case or slash direction, M1) does
+//! it proceed as its parent's child. A claim on another path claims nothing,
+//! so a test pointing [`LOCK_ENV`] at a scratch path still contends for real
+//! inside a gate that holds the machine's lock. A value leaked while an
+//! *unrelated* holder holds this path is the case the check cannot tell
+//! apart; the pass line says "held by a parent" for it, never "waited 0.0s".
 
 use crate::util::workspace_root;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -61,32 +77,79 @@ const POLL: Duration = Duration::from_millis(200);
 /// the whole machine, every account's processes see the same file, and that
 /// is the scope of the problem — the load another *session* puts on the CPU
 /// does not care which account started it. `%LOCALAPPDATA%` is per account,
-/// so it is only the fallback for a host where ProgramData cannot be written,
-/// and the line [`acquire`] prints names the path in use, so two sessions
-/// that fell to different paths are visible rather than silently unlocked.
-/// `TEMP` is not a candidate at all: it is set per session (`D:\w8t` here,
-/// something else elsewhere), and a lock nobody else looks at excludes
-/// nothing.
-pub(crate) fn lock_path() -> Result<PathBuf, String> {
+/// so it is the fallback **only when ProgramData refuses permission** (fix
+/// round 1, I4); any other failure there is a refusal by name, because a
+/// lock taken somewhere no other session looks excludes nothing. Which lock
+/// was held, and why if it is not the default, is in the gate's pass line
+/// ([`Origin`]). `TEMP` is not a candidate at all: it is set per session
+/// (`D:\w8t` here, something else elsewhere).
+pub(crate) fn lock_path() -> Result<(PathBuf, Origin), String> {
     if let Some(path) = std::env::var_os(LOCK_ENV).filter(|p| !p.is_empty()) {
-        return Ok(PathBuf::from(path));
+        return Ok((PathBuf::from(path), Origin::Override));
     }
-    let mut tried = Vec::new();
-    for var in ["ProgramData", "LOCALAPPDATA"] {
-        let Some(root) = std::env::var_os(var).filter(|p| !p.is_empty()) else {
-            tried.push(format!("%{var}% is not set"));
-            continue;
-        };
-        let path = Path::new(&root).join("remu64").join("host.lock");
-        match open_lock_file(&path) {
-            Ok(_) => return Ok(path),
-            Err(why) => tried.push(format!("{}: {why}", path.display())),
+    let root = |var: &str| {
+        std::env::var_os(var)
+            .filter(|p| !p.is_empty())
+            .map(|root| Path::new(&root).join("remu64").join("host.lock"))
+            .ok_or_else(|| {
+                format!(
+                    "%{var}% is not set, so there is no machine-wide place for the host lock. Set {LOCK_ENV} to a path every session on this host uses."
+                )
+            })
+    };
+    let machine = root("ProgramData")?;
+    let denied = match open_lock_file(&machine) {
+        Ok(_) => return Ok((machine, Origin::Default)),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            format!("{} refused permission ({e})", machine.display())
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot place the host lock at {}: {e}. Only a refusal of permission falls back to %LOCALAPPDATA%; fix the path, or set {LOCK_ENV} to a path every session on this host uses.",
+                machine.display()
+            ));
+        }
+    };
+    let account = root("LOCALAPPDATA")?;
+    open_lock_file(&account).map_err(|e| {
+        format!(
+            "no place for the host lock: {denied}, and the fallback {} failed: {e}",
+            account.display()
+        )
+    })?;
+    Ok((account, Origin::Fallback(denied)))
+}
+
+/// Why the lock is at the path it is at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// `%ProgramData%\remu64\host.lock`: the machine's lock.
+    Default,
+    /// [`LOCK_ENV`] chose it: private to whoever else sets the same value.
+    Override,
+    /// `%LOCALAPPDATA%`, because ProgramData refused permission (the reason).
+    Fallback(String),
+}
+
+impl Origin {
+    /// The suffix the pass line carries after the path: nothing for the
+    /// machine's lock.
+    pub(crate) fn suffix(&self) -> String {
+        match self {
+            Origin::Default => String::new(),
+            Origin::Override => format!(" ({LOCK_ENV} override)"),
+            Origin::Fallback(why) => format!(" (fallback: {why})"),
         }
     }
-    Err(format!(
-        "no machine-wide place for the host lock: {}. Set {LOCK_ENV} to a path every session on this host uses.",
-        tried.join("; ")
-    ))
+}
+
+/// Whether two spellings name the same lock file, as Windows compares
+/// paths: without regard to case or slash direction (M1). A nested taker
+/// whose path is spelled differently from its parent's would otherwise
+/// wait on its parent forever.
+pub(crate) fn same_lock_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+    norm(a) == norm(b)
 }
 
 /// Opens (creating) the lock file. Read and write where it may; read only
@@ -209,8 +272,18 @@ pub(crate) struct HostLock {
     /// `None` when a parent holds this path ([`HELD_ENV`]).
     file: Option<File>,
     path: PathBuf,
+    origin: Origin,
     /// How long [`acquire`] waited for it.
     pub(crate) waited: Duration,
+}
+
+/// What a test run's lock was, for the gate's pass line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockInfo {
+    pub(crate) path: PathBuf,
+    pub(crate) origin: Origin,
+    /// A parent held it ([`HELD_ENV`] checked against a busy lock).
+    pub(crate) by_parent: bool,
 }
 
 impl HostLock {
@@ -218,6 +291,15 @@ impl HostLock {
     /// same path does not wait on its own parent.
     pub(crate) fn mark(&self, command: &mut Command) {
         command.env(HELD_ENV, &self.path);
+    }
+
+    /// Which lock this is, and whether a parent holds it.
+    pub(crate) fn info(&self) -> LockInfo {
+        LockInfo {
+            path: self.path.clone(),
+            origin: self.origin.clone(),
+            by_parent: self.file.is_none(),
+        }
     }
 }
 
@@ -237,29 +319,45 @@ impl Drop for HostLock {
 /// the lock cannot be placed or the OS refuses it — never because the wait
 /// was long.
 pub(crate) fn acquire(step: &str) -> Result<HostLock, String> {
-    let path = lock_path()?;
-    acquire_at(&path, step, REPORT_EVERY)
+    let (path, origin) = lock_path()?;
+    acquire_at(&path, origin, step, REPORT_EVERY)
 }
 
-pub(crate) fn acquire_at(path: &Path, step: &str, every: Duration) -> Result<HostLock, String> {
-    if std::env::var_os(HELD_ENV).is_some_and(|held| Path::new(&held) == path) {
-        eprintln!(
-            "host-lock: {} is held by a parent of this process ({HELD_ENV}); not taken again",
-            path.display()
-        );
-        return Ok(HostLock {
-            file: None,
-            path: path.to_path_buf(),
-            waited: Duration::ZERO,
-        });
-    }
+pub(crate) fn acquire_at(
+    path: &Path,
+    origin: Origin,
+    step: &str,
+    every: Duration,
+) -> Result<HostLock, String> {
+    let claimed =
+        std::env::var_os(HELD_ENV).is_some_and(|held| same_lock_path(Path::new(&held), path));
     let file = open_lock_file(path)
         .map_err(|e| format!("cannot open the host lock {}: {e}", path.display()))?;
     let started = Instant::now();
     let mut reported: Option<Instant> = None;
     loop {
         match file.try_lock() {
-            Ok(()) => break,
+            Ok(()) => {
+                if claimed {
+                    eprintln!(
+                        "host-lock: {HELD_ENV} names {} but nobody held it: the claim was stale (an orphan of a dead holder, or a value left in a shell); taking the lock",
+                        path.display()
+                    );
+                }
+                break;
+            }
+            Err(TryLockError::WouldBlock) if claimed => {
+                eprintln!(
+                    "host-lock: {} is held by a parent of this process ({HELD_ENV}, and the lock is busy); not taken again",
+                    path.display()
+                );
+                return Ok(HostLock {
+                    file: None,
+                    path: path.to_path_buf(),
+                    origin,
+                    waited: Duration::ZERO,
+                });
+            }
             Err(TryLockError::WouldBlock) => {
                 if reported.is_none_or(|at| at.elapsed() >= every) {
                     let holder = std::fs::read_to_string(sidecar_path(path))
@@ -279,6 +377,16 @@ pub(crate) fn acquire_at(path: &Path, step: &str, every: Duration) -> Result<Hos
         }
     }
     let waited = started.elapsed();
+    // Before any locked work starts: from here on, everything this process
+    // starts dies with it (I3). A host that refuses is refused by name, as
+    // a lock that cannot hold its work would end the exclusion early.
+    if let Err(why) = crate::job::contain_this_process() {
+        let _ = file.unlock();
+        return Err(format!(
+            "took the host lock {} but could not put this process in a kill-on-close job ({why}); without it a holder killed by its pid would leave its tests running unlocked",
+            path.display()
+        ));
+    }
     let holder = Holder {
         pid: std::process::id(),
         worktree: workspace_root().display().to_string(),
@@ -295,13 +403,15 @@ pub(crate) fn acquire_at(path: &Path, step: &str, every: Duration) -> Result<Hos
         );
     }
     eprintln!(
-        "host-lock: holding {} for `{step}` after waiting {:.1}s",
+        "host-lock: holding {}{} for `{step}` after waiting {:.1}s",
         path.display(),
+        origin.suffix(),
         waited.as_secs_f64()
     );
     Ok(HostLock {
         file: Some(file),
         path: path.to_path_buf(),
+        origin,
         waited,
     })
 }
@@ -377,6 +487,39 @@ mod tests {
         assert!(
             nobody.contains("has not named itself") && nobody.contains("h.lock.holder"),
             "{nobody}"
+        );
+    }
+
+    /// M1: a nested taker compares its parent's claim as Windows compares
+    /// paths, so a claim spelled in other case or with forward slashes is
+    /// still its parent's, and a different file is not.
+    #[test]
+    fn a_held_claim_is_compared_without_case_or_slash_direction() {
+        let lock = Path::new(r"C:\ProgramData\remu64\host.lock");
+        assert!(same_lock_path(
+            lock,
+            Path::new("c:/programdata/REMU64/Host.lock")
+        ));
+        assert!(same_lock_path(lock, lock));
+        assert!(!same_lock_path(
+            lock,
+            Path::new(r"C:\ProgramData\remu64\other.lock")
+        ));
+        assert!(!same_lock_path(
+            lock,
+            Path::new(r"D:\ProgramData\remu64\host.lock")
+        ));
+    }
+
+    /// I4: the pass line marks a lock that is not the machine's.
+    #[test]
+    fn a_lock_that_is_not_the_machines_says_why() {
+        assert_eq!(Origin::Default.suffix(), "");
+        assert_eq!(Origin::Override.suffix(), " (REMU64_HOST_LOCK override)");
+        assert_eq!(
+            Origin::Fallback("C:\\ProgramData\\remu64\\host.lock refused permission".into())
+                .suffix(),
+            " (fallback: C:\\ProgramData\\remu64\\host.lock refused permission)"
         );
     }
 

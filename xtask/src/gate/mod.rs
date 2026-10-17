@@ -24,6 +24,7 @@ use crate::gate::symbol_store::symbol_store_pass_line;
 use crate::gate::test_run::{LockMode, TestRunError, is_test_run, run_test_split};
 use crate::gate::test_summary::parse_cargo_test_summary;
 use crate::gate::tree::{Tree, tree_digest};
+use crate::host_lock::{HELD_ENV, LockInfo};
 use crate::util::{cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, workspace_root};
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -46,17 +47,69 @@ pub(crate) fn gate_pass_line(
     )
 }
 
-/// What the host lock cost the gate, for its pass line: the wait summed
-/// over its test runs, or that it ran without the lock.
-pub(crate) fn lock_brief(mode: LockMode, waited: Duration, runs: usize) -> String {
-    match mode {
-        LockMode::Host => format!(
-            "host lock waited {:.1}s over {runs} test run(s)",
-            waited.as_secs_f64()
-        ),
-        LockMode::Without => {
-            format!("ran without the host lock ({runs} test run(s) unlocked: --no-host-lock)")
+/// What the host lock was and cost the gate, for its pass line: which lock
+/// file (marked when it is an override or a fallback, I4), the wait summed
+/// over its test runs, and any run a parent held for it (I2) — or that it
+/// ran without the lock.
+pub(crate) fn lock_brief(
+    mode: LockMode,
+    waited: Duration,
+    runs: usize,
+    locks: &[LockInfo],
+) -> String {
+    if mode == LockMode::Without {
+        return format!("ran without the host lock ({runs} test run(s) unlocked: --no-host-lock)");
+    }
+    let mut named: Vec<String> = Vec::new();
+    for lock in locks {
+        let name = format!("{}{}", lock.path.display(), lock.origin.suffix());
+        if !named.contains(&name) {
+            named.push(name);
         }
+    }
+    let which = if named.is_empty() {
+        "(none taken)".to_string()
+    } else {
+        named.join(" + ")
+    };
+    let by_parent = locks.iter().filter(|l| l.by_parent).count();
+    let parent = if by_parent > 0 {
+        format!(
+            ", {by_parent} of them held by a parent process ({HELD_ENV}), not taken and not waited for"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "host lock {which} waited {:.1}s over {runs} test run(s){parent}",
+        waited.as_secs_f64()
+    )
+}
+
+/// The gate's arguments (fix round 1, M8): none, or `--no-host-lock`.
+pub(crate) fn gate_mode(args: &[String]) -> Result<LockMode, String> {
+    match args {
+        [] => Ok(LockMode::Host),
+        [flag] if flag == "--no-host-lock" => Ok(LockMode::Without),
+        other => Err(format!(
+            "`gate` takes no arguments but `--no-host-lock`, got {other:?}"
+        )),
+    }
+}
+
+/// What the facts marker does after a green gate in `mode` (M8): a gate
+/// that ran without the host lock is not a gate whose result is published,
+/// so it never moves the marker.
+pub(crate) fn marker_after_green(
+    mode: LockMode,
+    advance: impl FnOnce() -> Result<MarkerOutcome, String>,
+) -> Result<MarkerOutcome, String> {
+    match mode {
+        LockMode::Host => advance(),
+        LockMode::Without => Ok(MarkerOutcome {
+            line: "facts marker: not moved, because this gate ran without the host lock (--no-host-lock)".into(),
+            brief: "facts marker not moved: ran without the host lock".into(),
+        }),
     }
 }
 
@@ -143,6 +196,8 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     // The host lock's wait over every test run, and how many there were.
     let mut lock_waited = Duration::ZERO;
     let mut test_runs = 0usize;
+    // Which lock each run held, for the pass line (I4).
+    let mut locks: Vec<LockInfo> = Vec::new();
     let total = GATE.len() + 1;
 
     eprintln!("== [1/{total}] preflight ==");
@@ -259,18 +314,17 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
                     test_runs += 1;
                     lock_waited += run.waited;
                     step_waited = Some(run.waited);
-                    if run.binaries > 0 {
-                        eprintln!(
-                            "test-run: the build listed {} binaries, the run ran exactly those and compiled nothing",
-                            run.binaries
-                        );
-                    }
-                    let summary = parse_cargo_test_summary(&run.captured);
-                    eprintln!("{}", summary.render());
-                    if summary.binaries == 0 {
-                        eprintln!(
-                            "note: no `test result:` lines parsed; cargo output format may have changed, so this summary is not a measurement"
-                        );
+                    locks.extend(run.lock.clone());
+                    // A build that failed ran no test: no summary, which
+                    // would only misdirect before the real failure (M12).
+                    if run.ran {
+                        let summary = parse_cargo_test_summary(&run.captured);
+                        eprintln!("{}", summary.render());
+                        if summary.binaries == 0 {
+                            eprintln!(
+                                "note: no `test result:` lines parsed; cargo output format may have changed, so this summary is not a measurement"
+                            );
+                        }
                     }
                     Ok(run.status)
                 }
@@ -352,6 +406,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
                     test_runs += 1;
                     lock_waited += run.waited;
                     *step_waited.get_or_insert(Duration::ZERO) += run.waited;
+                    locks.extend(run.lock.clone());
                     run.status
                 })
                 .map_err(|err| match err {
@@ -388,14 +443,17 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
         );
     }
 
-    let lock = lock_brief(mode, lock_waited, test_runs);
+    let lock = lock_brief(mode, lock_waited, test_runs, &locks);
     let elapsed = started.elapsed().as_secs_f64();
     match (before, tree_digest(&workspace)) {
         (Some(was), Ok(now)) if was.same_as(&now) => {
             let (hash, counted) = (was.hash, was.counted());
             // Every step passed and the tree is the one they ran on: the one
-            // place the facts marker may move (R11 fix round 4).
-            let marker = match advance_facts_marker(&workspace, head_at_start.as_deref()) {
+            // place the facts marker may move (R11 fix round 4) — and only
+            // if the gate held the host lock (GATELOCK fix round 1, M8).
+            let marker = match marker_after_green(mode, || {
+                advance_facts_marker(&workspace, head_at_start.as_deref())
+            }) {
                 Ok(outcome) => outcome,
                 Err(why) => {
                     return fail(
@@ -496,33 +554,81 @@ mod tests {
             "built with --no-run before the lock"
         );
         assert!(
-            run.contains("check_split(&build, &captured)"),
-            "the run is checked against the build"
+            run.contains("check_split(&build, &captured, binary_floor(args))"),
+            "the run is checked against the build, under the invocation's floor"
         );
-        // Every test invocation of the gate is one the split recognises.
-        let tests: Vec<&[&str]> = crate::gate::steps::GATE
+        // Fix round 1, M9: every cargo invocation of the gate is of a kind
+        // this list classifies. Only `test` runs test binaries, and those
+        // are split; a new kind that could run them (`nextest`, `bench`,
+        // `run`, or anything not named here) makes this red until it is
+        // classified — and, if it runs binaries, split and locked.
+        const RUNS_NO_TEST: &[&str] = &["fmt", "clippy", "semver-checks"];
+        for invocation in crate::gate::steps::GATE
             .iter()
             .flat_map(|s| std::iter::once(s.args).chain(s.then.iter().copied()))
-            .filter(|args| args.contains(&"test"))
-            .collect();
-        assert_eq!(tests.len(), 2, "{tests:?}");
-        assert!(
-            tests.iter().all(|a| a.first() == Some(&"test")),
-            "every test invocation leads with `test`, the shape `is_test_run` reads: {tests:?}"
-        );
+        {
+            let kind = invocation.first().copied().unwrap_or("");
+            assert!(
+                kind == "test" || RUNS_NO_TEST.contains(&kind),
+                "the gate makes a `cargo {kind}` invocation that is neither split under the host lock nor classified as running no test: {invocation:?}"
+            );
+            assert_eq!(
+                crate::gate::test_run::is_test_run(invocation),
+                kind == "test",
+                "{invocation:?}"
+            );
+        }
     }
 
-    /// The pass line says what the lock cost, or that there was none.
+    /// The pass line says which lock it held and what it cost, or that
+    /// there was none (fix round 1, I2, I4).
     #[test]
     fn the_pass_line_carries_the_lock_wait_or_its_absence() {
         use crate::gate::test_run::LockMode;
+        use crate::host_lock::{LockInfo, Origin};
+        use std::path::PathBuf;
         use std::time::Duration;
+        let machine = LockInfo {
+            path: PathBuf::from(r"C:\ProgramData\remu64\host.lock"),
+            origin: Origin::Default,
+            by_parent: false,
+        };
         assert_eq!(
-            super::lock_brief(LockMode::Host, Duration::from_millis(12_340), 2),
-            "host lock waited 12.3s over 2 test run(s)"
+            super::lock_brief(
+                LockMode::Host,
+                Duration::from_millis(12_340),
+                2,
+                &[machine.clone(), machine.clone()]
+            ),
+            r"host lock C:\ProgramData\remu64\host.lock waited 12.3s over 2 test run(s)"
+        );
+        let scratch = LockInfo {
+            path: PathBuf::from(r"D:\w8t\x.lock"),
+            origin: Origin::Override,
+            by_parent: false,
+        };
+        assert_eq!(
+            super::lock_brief(LockMode::Host, Duration::ZERO, 1, &[scratch]),
+            r"host lock D:\w8t\x.lock (REMU64_HOST_LOCK override) waited 0.0s over 1 test run(s)"
+        );
+        let fallback = LockInfo {
+            origin: Origin::Fallback("denied".into()),
+            ..machine.clone()
+        };
+        assert!(
+            super::lock_brief(LockMode::Host, Duration::ZERO, 1, &[fallback])
+                .contains("host.lock (fallback: denied) waited")
+        );
+        let parent = LockInfo {
+            by_parent: true,
+            ..machine.clone()
+        };
+        assert_eq!(
+            super::lock_brief(LockMode::Host, Duration::ZERO, 2, &[parent, machine]),
+            r"host lock C:\ProgramData\remu64\host.lock waited 0.0s over 2 test run(s), 1 of them held by a parent process (REMU64_HOST_LOCK_HELD), not taken and not waited for"
         );
         assert!(
-            super::lock_brief(LockMode::Without, Duration::ZERO, 2)
+            super::lock_brief(LockMode::Without, Duration::ZERO, 2, &[])
                 .starts_with("ran without the host lock")
         );
         assert_eq!(
@@ -536,6 +642,46 @@ mod tests {
         assert_eq!(
             super::step_ok_line("fmt", Duration::from_secs(1), None),
             "-- fmt ok in 1.0s --"
+        );
+    }
+
+    /// Fix round 1, M8: `gate --no-host-lock` is parsed, anything else is
+    /// refused, and a green gate that ran without the lock never moves the
+    /// facts marker — the advance is not even called.
+    #[test]
+    fn a_gate_without_the_host_lock_never_moves_the_facts_marker() {
+        use crate::gate::test_run::LockMode;
+        assert_eq!(super::gate_mode(&[]), Ok(LockMode::Host));
+        assert_eq!(
+            super::gate_mode(&["--no-host-lock".to_string()]),
+            Ok(LockMode::Without)
+        );
+        assert!(super::gate_mode(&["--no-lock".to_string()]).is_err());
+        assert!(super::gate_mode(&["--no-host-lock".to_string(), "x".to_string()]).is_err());
+        let mut called = false;
+        let outcome = super::marker_after_green(LockMode::Without, || {
+            called = true;
+            unreachable!("the marker is not advanced without the lock")
+        })
+        .unwrap();
+        assert!(!called);
+        assert_eq!(
+            outcome.brief,
+            "facts marker not moved: ran without the host lock"
+        );
+        let outcome = super::marker_after_green(LockMode::Host, || {
+            Ok(crate::facts::MarkerOutcome {
+                line: "l".into(),
+                brief: "advanced".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(outcome.brief, "advanced");
+        // And run_gate routes its one advance through it.
+        let source = production_sources();
+        assert!(
+            run_gate_body(&source).contains("marker_after_green(mode, || {"),
+            "run_gate asks marker_after_green before advancing"
         );
     }
 

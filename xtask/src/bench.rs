@@ -521,8 +521,16 @@ fn compute_ratio(ratio: &Ratio, measured: &[Measured]) -> Result<f64, String> {
 /// stdout is captured because it *is* the measurement; stderr is printed
 /// through so the person watching still sees the bench's own table as it fills
 /// in.
-fn take_one_measurement(cargo: &str, cargo_args: &[String]) -> BenchRun {
-    let output = match Command::new(cargo).args(cargo_args).output() {
+fn take_one_measurement(
+    cargo: &str,
+    cargo_args: &[String],
+    host: &crate::host_lock::HostLock,
+) -> BenchRun {
+    let mut command = Command::new(cargo);
+    command.args(cargo_args);
+    // Marked like every child of a holder (fix round 1, M10).
+    host.mark(&mut command);
+    let output = match command.output() {
         Ok(output) => output,
         Err(err) => {
             return BenchRun::Broken(
@@ -636,10 +644,39 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
     // Built with no lock held; measured under the host lock (task GATELOCK),
     // so no gate's test run and no other `host-lock` measurement shares the
     // machine with it. Held until this function returns.
-    let _host = match crate::host_lock::acquire("bench") {
+    let host = match crate::host_lock::acquire("bench") {
         Ok(lock) => lock,
         Err(why) => return fail_with("BENCH REFUSED — the host lock could not be taken", &why, 1),
     };
+    // The wait for the lock can be an hour beside a gate, and an edit made
+    // in that hour would compile inside the timed window. So the build is
+    // made again under the lock: a no-op when nothing moved (fix round 1,
+    // M10).
+    eprintln!(
+        "$ cargo {} (again, under the host lock)",
+        BENCH_BUILD.join(" ")
+    );
+    let mut rebuild = Command::new(&cargo);
+    rebuild.args(BENCH_BUILD);
+    host.mark(&mut rebuild);
+    match rebuild.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            return fail_with(
+                "BENCH FAILED — the harness did not build",
+                &format!(
+                    "`cargo {}` under the host lock exited with {}",
+                    BENCH_BUILD.join(" "),
+                    status.code().unwrap_or(-1)
+                ),
+                1,
+            );
+        }
+        Err(err) => {
+            eprintln!("xtask: could not launch `{cargo}`: {err}");
+            return ExitCode::from(1);
+        }
+    }
 
     let mut cargo_args: Vec<String> = BENCH.iter().map(|s| s.to_string()).collect();
     cargo_args.extend(forwarded);
@@ -669,7 +706,7 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
     }
 
     let started = Instant::now();
-    let measured = match take_one_measurement(&cargo, &cargo_args) {
+    let measured = match take_one_measurement(&cargo, &cargo_args, &host) {
         BenchRun::Measured(measured) => measured,
         BenchRun::Broken(headline, detail) => return fail_with(&headline, &detail, 1),
         BenchRun::Refused(busy) => {
@@ -836,7 +873,7 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
                 format!("{} ratios are", moved.len())
             }
         );
-        let confirmation = match take_one_measurement(&cargo, &cargo_args) {
+        let confirmation = match take_one_measurement(&cargo, &cargo_args, &host) {
             BenchRun::Measured(confirmation) => confirmation,
             BenchRun::Broken(headline, detail) => {
                 return fail_with(
@@ -1348,7 +1385,7 @@ mod tests {
         // `production_sources` leaves every test module out.
         let code = production_sources();
         let calls = code
-            .matches("take_one_measurement(&cargo, &cargo_args)")
+            .matches("take_one_measurement(&cargo, &cargo_args, &host)")
             .count();
         assert_eq!(
             calls, 2,
@@ -1410,8 +1447,14 @@ mod tests {
             build < lock && lock < measure,
             "build {build}, lock {lock}, measure {measure}"
         );
+        // Fix round 1, M10: built again under the lock, before measuring.
+        let rebuild = bench[lock..]
+            .find("rebuild.args(BENCH_BUILD)")
+            .map(|at| at + lock)
+            .expect("the build is made again under the lock");
+        assert!(rebuild < measure, "rebuild {rebuild}, measure {measure}");
         assert!(
-            bench.contains("let _host = "),
+            bench.contains("let host = ") && !bench.contains("drop(host)"),
             "held to the end, not dropped at once"
         );
     }

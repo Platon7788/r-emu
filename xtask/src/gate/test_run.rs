@@ -24,19 +24,40 @@
 //! * **The comparison measured something.** A line that starts as one of
 //!   those two but carries no path in parentheses is counted as unread, and
 //!   the cap on unread lines is none; the build must also have listed at
-//!   least [`MIN_BINARIES`] binaries, so a change in cargo's wording that
-//!   made every line unrecognisable cannot pass as two empty sets agreeing.
+//!   least [`binary_floor`] binaries for its invocation (fix round 1, M6),
+//!   so neither a change in cargo's wording nor a workspace that quietly
+//!   lost its test targets passes as two smaller sets agreeing.
+//!
+//! These checks are made **when the run passed**; a red run is red anyway,
+//! but any `Compiling` line it printed is still named (M4), since that is
+//! what would explain it. Two things they cannot see: doc-tests compile
+//! under the lock without printing `Compiling` (M5), and a test that starts
+//! `cargo` itself with *inherited* stderr would put real cargo-shaped lines
+//! into the capture, read as the gate's own (M11) — a false red, never a
+//! false green, and no test does so today.
 
-use crate::host_lock::{self, HostLock};
+use crate::host_lock::{self, HostLock, LockInfo};
 use crate::util::run_command_tee;
 use std::collections::BTreeSet;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
-/// The fewest binaries one test invocation may list. One: the gate's two
-/// test invocations list over a hundred and three, and an invocation that
-/// lists none compared nothing.
-pub(crate) const MIN_BINARIES: usize = 1;
+/// The floor under the workspace test step's binary count: 271 measured on
+/// 2026-10-17 (this task's gates), less a margin of 21 (about 8 %) for test
+/// targets deliberately merged or removed. A change that takes the count
+/// below it restates this figure in the same commit, which is the point.
+pub(crate) const WORKSPACE_BINARY_FLOOR: usize = 250;
+
+/// The fewest binaries the invocation `args` may list (fix round 1, M6):
+/// [`WORKSPACE_BINARY_FLOOR`] for a `--workspace` run, one per `--test`
+/// target an invocation names (each names exactly one binary), and one
+/// otherwise — an invocation that lists none compared nothing.
+pub(crate) fn binary_floor(args: &[&str]) -> usize {
+    if args.contains(&"--workspace") {
+        return WORKSPACE_BINARY_FLOOR;
+    }
+    args.iter().filter(|a| **a == "--test").count().max(1)
+}
 
 /// Whether the host lock is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,10 +74,12 @@ pub(crate) struct TestRun {
     pub(crate) status: ExitStatus,
     /// The run's output (empty when the build failed).
     pub(crate) captured: String,
+    /// Whether the `--no-run` build passed, so the run happened (M12).
+    pub(crate) ran: bool,
     /// How long the lock was waited for.
     pub(crate) waited: Duration,
-    /// How many binaries the build listed.
-    pub(crate) binaries: usize,
+    /// Which lock the run held; `None` without one.
+    pub(crate) lock: Option<LockInfo>,
 }
 
 /// Why a test invocation is red other than by its own exit status.
@@ -131,7 +154,7 @@ pub(crate) fn compiled_crates(output: &str) -> Vec<String> {
 }
 
 /// The checks of the module doc, over the build's and the run's output.
-pub(crate) fn check_split(build: &str, run: &str) -> Result<usize, String> {
+pub(crate) fn check_split(build: &str, run: &str, floor: usize) -> Result<usize, String> {
     let (built, unread_built) = listed_paths(build, "Executable");
     let (ran, unread_ran) = listed_paths(run, "Running");
     if unread_built + unread_ran > 0 {
@@ -139,9 +162,9 @@ pub(crate) fn check_split(build: &str, run: &str) -> Result<usize, String> {
             "{unread_built} `Executable` and {unread_ran} `Running` line(s) carried no `(<path>)` to read, against a cap of none: cargo's wording changed, so the comparison of the build with the run measured nothing"
         ));
     }
-    if built.len() < MIN_BINARIES {
+    if built.len() < floor {
         return Err(format!(
-            "the --no-run build listed {} test binaries, below the floor of {MIN_BINARIES}: no `Executable` line was read",
+            "the --no-run build listed {} test binaries, below this invocation's floor of {floor}: test targets went missing, or cargo's `Executable` lines were not read",
             built.len()
         ));
     }
@@ -188,8 +211,9 @@ pub(crate) fn run_test_split(
         return Ok(TestRun {
             status,
             captured: String::new(),
+            ran: false,
             waited: Duration::ZERO,
-            binaries: 0,
+            lock: None,
         });
     }
     let lock: Option<HostLock> = match mode {
@@ -200,6 +224,7 @@ pub(crate) fn run_test_split(
         }
     };
     let waited = lock.as_ref().map_or(Duration::ZERO, |l| l.waited);
+    let info = lock.as_ref().map(HostLock::info);
     let under = match mode {
         LockMode::Host => "run under the host lock",
         LockMode::Without => "run WITHOUT the host lock",
@@ -211,16 +236,30 @@ pub(crate) fn run_test_split(
     }
     let (status, captured) = run_command_tee(&mut run_command).map_err(TestRunError::Launch)?;
     drop(lock);
-    let binaries = if status.success() {
-        check_split(&build, &captured).map_err(TestRunError::Refused)?
+    if status.success() {
+        let binaries =
+            check_split(&build, &captured, binary_floor(args)).map_err(TestRunError::Refused)?;
+        eprintln!(
+            "test-run: `cargo {}` built {binaries} binaries (floor {}), and the run ran exactly those and compiled nothing",
+            args.join(" "),
+            binary_floor(args)
+        );
     } else {
-        0
-    };
+        let compiled = compiled_crates(&captured);
+        if !compiled.is_empty() {
+            eprintln!(
+                "test-run: note: this red run also compiled {} crate(s) under the host lock: {}",
+                compiled.len(),
+                compiled.join(", ")
+            );
+        }
+    }
     Ok(TestRun {
         status,
         captured,
+        ran: true,
         waited,
-        binaries,
+        lock: info,
     })
 }
 
@@ -248,13 +287,13 @@ mod tests {
         let (built, unread) = listed_paths(BUILD, "Executable");
         assert_eq!(unread, 0);
         assert_eq!(built.len(), 2, "{built:?}");
-        assert_eq!(check_split(BUILD, RUN), Ok(2));
+        assert_eq!(check_split(BUILD, RUN, 2), Ok(2));
     }
 
     #[test]
     fn a_run_that_compiled_is_red_naming_the_crates() {
         let run = format!("   Compiling xtask v0.1.0 (D:\\wgl\\xtask)\n{RUN}");
-        let why = check_split(BUILD, &run).unwrap_err();
+        let why = check_split(BUILD, &run, 2).unwrap_err();
         assert!(
             why.contains("compiled 1 crate(s): xtask v0.1.0 (D:\\wgl\\xtask)"),
             "{why}"
@@ -264,14 +303,14 @@ mod tests {
     #[test]
     fn a_binary_built_and_not_run_or_run_and_not_built_is_red() {
         let fewer = RUN.replace("Running tests\\pointer", "Skipped tests\\pointer");
-        let why = check_split(BUILD, &fewer).unwrap_err();
+        let why = check_split(BUILD, &fewer, 2).unwrap_err();
         assert!(
             why.contains("built and not run") && why.contains("pointer_tables_budget_test-57.exe"),
             "{why}"
         );
         let more =
             format!("{RUN}\n     Running tests\\extra.rs (D:\\tgl\\debug\\deps\\extra-1.exe)\n");
-        let why = check_split(BUILD, &more).unwrap_err();
+        let why = check_split(BUILD, &more, 2).unwrap_err();
         assert!(
             why.contains("run and not built") && why.contains("extra-1.exe"),
             "{why}"
@@ -280,14 +319,33 @@ mod tests {
 
     #[test]
     fn the_comparison_has_a_floor_and_no_unread_lines() {
-        let why = check_split("    Finished\n", "").unwrap_err();
-        assert!(why.contains("below the floor"), "{why}");
+        let why = check_split("    Finished\n", "", 1).unwrap_err();
+        assert!(why.contains("below this invocation's floor of 1"), "{why}");
+        // Two binaries agreeing is still red under a floor of three: a
+        // workspace that lost test targets in both halves is caught (M6).
+        let why = check_split(BUILD, RUN, 3).unwrap_err();
+        assert!(
+            why.contains("listed 2 test binaries, below this invocation's floor of 3"),
+            "{why}"
+        );
         let garbled = BUILD.replace("(D:/tgl\\debug\\deps\\rdex-0a.exe)", "D:/tgl/rdex-0a.exe");
-        let why = check_split(&garbled, RUN).unwrap_err();
+        let why = check_split(&garbled, RUN, 1).unwrap_err();
         assert!(
             why.contains("1 `Executable` and 0 `Running` line(s) carried no"),
             "{why}"
         );
+    }
+
+    /// M6: each of the gate's test invocations has the floor its measured
+    /// count less the stated margin gives, and the floor sits below what
+    /// this task's gates measured (271 and 3), so it bites only on a loss.
+    #[test]
+    fn each_test_invocation_of_the_gate_has_its_measured_floor() {
+        use crate::test_support::step;
+        assert_eq!(binary_floor(step("test").args), WORKSPACE_BINARY_FLOOR);
+        assert_eq!(binary_floor(step("clippy-no-pdb").then[0]), 3);
+        const { assert!(WORKSPACE_BINARY_FLOOR < 271 && WORKSPACE_BINARY_FLOOR >= 271 * 9 / 10) };
+        assert_eq!(binary_floor(&["test", "-p", "x"]), 1);
     }
 
     /// A test's own output that reads like cargo's is not cargo's: only the
@@ -297,7 +355,7 @@ mod tests {
         let noisy = format!(
             "{RUN}Running the oracle (host leg)\n  Running x (y.exe)\nCompiling the witness\n"
         );
-        assert_eq!(check_split(BUILD, &noisy), Ok(2));
+        assert_eq!(check_split(BUILD, &noisy, 2), Ok(2));
     }
 
     #[test]
