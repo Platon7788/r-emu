@@ -10,6 +10,7 @@ pub(crate) mod sha256;
 pub(crate) mod steps;
 pub(crate) mod strict_env;
 mod symbol_store;
+pub(crate) mod test_run;
 mod test_summary;
 pub(crate) mod tree;
 
@@ -20,28 +21,55 @@ use crate::gate::preflight::{
 };
 use crate::gate::steps::{GATE, describe};
 use crate::gate::symbol_store::symbol_store_pass_line;
+use crate::gate::test_run::{LockMode, TestRunError, is_test_run, run_test_split};
 use crate::gate::test_summary::parse_cargo_test_summary;
 use crate::gate::tree::{Tree, tree_digest};
-use crate::util::{
-    cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, run_command_tee, workspace_root,
-};
+use crate::util::{cargo_bin, exit_code_byte, fail_with, os_refused_to_start_it, workspace_root};
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The gate's pass line when every step passed and the tree is unchanged
-/// across the run, ending with what the facts marker did.
+/// across the run, then what the host lock cost, ending with what the facts
+/// marker did.
 pub(crate) fn gate_pass_line(
     total: usize,
     elapsed: f64,
     hash: u64,
     counted: &str,
+    lock: &str,
     marker: &MarkerOutcome,
 ) -> String {
     format!(
-        "gate: all {total} steps passed in {elapsed:.1}s (tree {hash:016x}, {counted}, unchanged across the run), {}",
+        "gate: all {total} steps passed in {elapsed:.1}s (tree {hash:016x}, {counted}, unchanged across the run), {lock}, {}",
         marker.brief
     )
+}
+
+/// What the host lock cost the gate, for its pass line: the wait summed
+/// over its test runs, or that it ran without the lock.
+pub(crate) fn lock_brief(mode: LockMode, waited: Duration, runs: usize) -> String {
+    match mode {
+        LockMode::Host => format!(
+            "host lock waited {:.1}s over {runs} test run(s)",
+            waited.as_secs_f64()
+        ),
+        LockMode::Without => {
+            format!("ran without the host lock ({runs} test run(s) unlocked: --no-host-lock)")
+        }
+    }
+}
+
+/// A step's timing line: with the lock's wait when the step ran tests.
+fn step_ok_line(name: &str, elapsed: Duration, waited: Option<Duration>) -> String {
+    match waited {
+        Some(waited) => format!(
+            "-- {name} ok in {:.1}s (host lock waited {:.1}s) --",
+            elapsed.as_secs_f64(),
+            waited.as_secs_f64()
+        ),
+        None => format!("-- {name} ok in {:.1}s --", elapsed.as_secs_f64()),
+    }
 }
 
 /// Which tree a *failing* step was about.
@@ -110,8 +138,11 @@ fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
     fail_with(&format!("GATE FAILED at step `{step}`"), detail, code)
 }
 
-pub(crate) fn run_gate() -> ExitCode {
+pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let started = Instant::now();
+    // The host lock's wait over every test run, and how many there were.
+    let mut lock_waited = Duration::ZERO;
+    let mut test_runs = 0usize;
     let total = GATE.len() + 1;
 
     eprintln!("== [1/{total}] preflight ==");
@@ -186,11 +217,7 @@ pub(crate) fn run_gate() -> ExitCode {
             match run_api_step(&workspace, &cargo, step) {
                 Ok(line) => {
                     eprintln!("{line}");
-                    eprintln!(
-                        "-- {} ok in {:.1}s --",
-                        step.name,
-                        step_started.elapsed().as_secs_f64()
-                    );
+                    eprintln!("{}", step_ok_line(step.name, step_started.elapsed(), None));
                     continue;
                 }
                 Err(why) => {
@@ -213,20 +240,53 @@ pub(crate) fn run_gate() -> ExitCode {
             command.env(key, value);
         }
 
-        // The test step is teed so its `test result:` lines can be summed
-        // into one `test-summary:` line; every other step inherits stdio.
-        // One launch site, so the one failure that names no tree stays one.
-        let launched = if step.name == "test" {
-            run_command_tee(&mut command).map(|(status, captured)| {
-                let summary = parse_cargo_test_summary(&captured);
-                eprintln!("{}", summary.render());
-                if summary.binaries == 0 {
-                    eprintln!(
-                        "note: no `test result:` lines parsed; cargo output format may have changed, so this summary is not a measurement"
+        // A test step is built with `--no-run` unlocked and then run under
+        // the host lock (`test_run`), teed so its `test result:` lines can be
+        // summed into one `test-summary:` line; every other step inherits
+        // stdio. One launch site, so the one failure that names no tree
+        // stays one.
+        let mut step_waited: Option<Duration> = None;
+        let launched = if is_test_run(step.args) {
+            let run = run_test_split(
+                &cargo,
+                step.args,
+                step.env,
+                mode,
+                &format!("gate: {}", step.name),
+            );
+            match run {
+                Ok(run) => {
+                    test_runs += 1;
+                    lock_waited += run.waited;
+                    step_waited = Some(run.waited);
+                    if run.binaries > 0 {
+                        eprintln!(
+                            "test-run: the build listed {} binaries, the run ran exactly those and compiled nothing",
+                            run.binaries
+                        );
+                    }
+                    let summary = parse_cargo_test_summary(&run.captured);
+                    eprintln!("{}", summary.render());
+                    if summary.binaries == 0 {
+                        eprintln!(
+                            "note: no `test result:` lines parsed; cargo output format may have changed, so this summary is not a measurement"
+                        );
+                    }
+                    Ok(run.status)
+                }
+                Err(TestRunError::Launch(err)) => Err(err),
+                Err(TestRunError::Refused(why)) => {
+                    return fail(
+                        step.name,
+                        &format!(
+                            "{why}\nThis step proves: {}.{}",
+                            step.proves,
+                            tree_attribution(&workspace, before)
+                        ),
+                        1,
                     );
                 }
-                status
-            })
+            }
         } else {
             command.status()
         };
@@ -278,12 +338,36 @@ pub(crate) fn run_gate() -> ExitCode {
             }
             let then_line = format!("cargo {}", then.join(" "));
             eprintln!("$ {then_line}");
-            let outcome = command.status();
+            // A follow-up that runs tests is split like the test step: its
+            // tests run under the host lock too.
+            let outcome = if is_test_run(then) {
+                run_test_split(
+                    &cargo,
+                    then,
+                    step.env,
+                    mode,
+                    &format!("gate: {}", step.name),
+                )
+                .map(|run| {
+                    test_runs += 1;
+                    lock_waited += run.waited;
+                    *step_waited.get_or_insert(Duration::ZERO) += run.waited;
+                    run.status
+                })
+                .map_err(|err| match err {
+                    TestRunError::Launch(err) => format!("could not launch: {err}"),
+                    TestRunError::Refused(why) => why,
+                })
+            } else {
+                command
+                    .status()
+                    .map_err(|err| format!("could not launch: {err}"))
+            };
             let passed = outcome.as_ref().is_ok_and(|status| status.success());
             if !passed {
                 let why = match outcome {
                     Ok(status) => format!("exited with {}", status.code().unwrap_or(1)),
-                    Err(err) => format!("could not launch: {err}"),
+                    Err(why) => why,
                 };
                 return fail(
                     step.name,
@@ -299,12 +383,12 @@ pub(crate) fn run_gate() -> ExitCode {
         }
 
         eprintln!(
-            "-- {} ok in {:.1}s --",
-            step.name,
-            step_started.elapsed().as_secs_f64()
+            "{}",
+            step_ok_line(step.name, step_started.elapsed(), step_waited)
         );
     }
 
+    let lock = lock_brief(mode, lock_waited, test_runs);
     let elapsed = started.elapsed().as_secs_f64();
     match (before, tree_digest(&workspace)) {
         (Some(was), Ok(now)) if was.same_as(&now) => {
@@ -326,7 +410,7 @@ pub(crate) fn run_gate() -> ExitCode {
             eprintln!("{}", marker.line);
             eprintln!(
                 "\n{}",
-                gate_pass_line(total, elapsed, hash, &counted, &marker)
+                gate_pass_line(total, elapsed, hash, &counted, &lock, &marker)
             );
         }
         (Some(was), Ok(now)) => {
@@ -354,7 +438,7 @@ pub(crate) fn run_gate() -> ExitCode {
         _ => {
             eprintln!(
                 "\ngate: all {total} steps passed in {elapsed:.1}s \
-                 (tree not digested — see the note above; this result is not pinned to a tree)"
+                 (tree not digested — see the note above; this result is not pinned to a tree), {lock}"
             );
         }
     }
@@ -376,6 +460,12 @@ mod tests {
             .0
     }
 
+    /// Task GATELOCK: every `cargo test` the gate makes — the test step and
+    /// the feature step's follow-up — is built with `--no-run` and run under
+    /// the host lock, through the one function that does both
+    /// (`test_run::run_test_split`), and no test invocation is launched any
+    /// other way. Read from the source, as the tree-attribution guard below
+    /// is, because the alternative runs a whole gate.
     #[test]
     fn every_test_invocation_of_the_gate_is_built_unlocked_and_run_under_the_host_lock() {
         let source = production_sources();
@@ -401,11 +491,15 @@ mod tests {
         let (build, run) = split
             .split_once("host_lock::acquire(")
             .expect("the split takes the host lock");
-        assert!(build.contains("no_run_args(args)"), "built with --no-run before the lock");
+        assert!(
+            build.contains("no_run_args(args)"),
+            "built with --no-run before the lock"
+        );
         assert!(
             run.contains("check_split(&build, &captured)"),
             "the run is checked against the build"
         );
+        // Every test invocation of the gate is one the split recognises.
         let tests: Vec<&[&str]> = crate::gate::steps::GATE
             .iter()
             .flat_map(|s| std::iter::once(s.args).chain(s.then.iter().copied()))
@@ -418,6 +512,33 @@ mod tests {
         );
     }
 
+    /// The pass line says what the lock cost, or that there was none.
+    #[test]
+    fn the_pass_line_carries_the_lock_wait_or_its_absence() {
+        use crate::gate::test_run::LockMode;
+        use std::time::Duration;
+        assert_eq!(
+            super::lock_brief(LockMode::Host, Duration::from_millis(12_340), 2),
+            "host lock waited 12.3s over 2 test run(s)"
+        );
+        assert!(
+            super::lock_brief(LockMode::Without, Duration::ZERO, 2)
+                .starts_with("ran without the host lock")
+        );
+        assert_eq!(
+            super::step_ok_line(
+                "test",
+                Duration::from_secs(90),
+                Some(Duration::from_secs(30))
+            ),
+            "-- test ok in 90.0s (host lock waited 30.0s) --"
+        );
+        assert_eq!(
+            super::step_ok_line("fmt", Duration::from_secs(1), None),
+            "-- fmt ok in 1.0s --"
+        );
+    }
+
     /// R11 fix round 4: a red gate, or a green one whose tree moved, never
     /// moves the marker. `run_gate` calls `advance_facts_marker` exactly
     /// once, inside the arm that has proved every step passed and the tree
@@ -427,13 +548,7 @@ mod tests {
         let source = production_sources();
         let call = "advance_facts_marker(&workspace, head_at_start.as_deref())";
         assert_eq!(source.matches(call).count(), 1, "one call site");
-        let gate = source
-            .split_once("fn run_gate() -> ExitCode {")
-            .expect("run_gate exists")
-            .1
-            .split_once("\n}\n")
-            .expect("run_gate ends")
-            .0;
+        let gate = run_gate_body(&source);
         let (before_the_arm, arm) = gate
             .split_once("(Some(was), Ok(now)) if was.same_as(&now) => {")
             .expect("the green arm");

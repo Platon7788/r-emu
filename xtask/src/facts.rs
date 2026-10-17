@@ -927,6 +927,7 @@ mod tests {
             1.0,
             0xabc,
             "1 .rs + 1 data files",
+            "host lock waited 0.0s over 2 test run(s)",
             &green_gate_outcome(repo),
         )
     }
@@ -1207,7 +1208,7 @@ mod tests {
         let repo = ScratchRepo::new("rdex-facts-pass-line");
         repo.write("a.txt", "a");
         let base = repo.commit("base");
-        let prefix = "gate: all 6 steps passed in 1.0s (tree 0000000000000abc, 1 .rs + 1 data files, unchanged across the run), ";
+        let prefix = "gate: all 6 steps passed in 1.0s (tree 0000000000000abc, 1 .rs + 1 data files, unchanged across the run), host lock waited 0.0s over 2 test run(s), ";
         assert_eq!(
             green_gate_pass_line(&repo),
             format!("{prefix}facts marker created at {}", &base[..12])

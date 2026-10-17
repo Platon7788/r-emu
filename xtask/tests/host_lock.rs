@@ -47,7 +47,12 @@ fn host_lock(scratch: &Scratch, lock: &Path, tag: &str) -> Child {
     command
         .args(["host-lock", "--"])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "helper_holds_until_released", "--ignored", "--quiet"])
+        .args([
+            "--exact",
+            "helper_holds_until_released",
+            "--ignored",
+            "--quiet",
+        ])
         .env("REMU64_HOST_LOCK", lock)
         .env_remove("REMU64_HOST_LOCK_HELD")
         .env(READY, scratch.path(&format!("{tag}.ready")))
@@ -74,15 +79,19 @@ fn read(path: &Path) -> String {
 fn contend(scratch: &Scratch) -> (Child, Child) {
     let lock = scratch.path("host.lock");
     let mut a = host_lock(scratch, &lock, "a");
-    wait_for("A holds the lock and starts its command", Duration::from_secs(60), || {
-        if let Some(status) = a.try_wait().unwrap() {
-            panic!(
-                "A exited with {status} before its command started:\n{}",
-                read(&scratch.path("a.err"))
-            );
-        }
-        scratch.path("a.ready").exists()
-    });
+    wait_for(
+        "A holds the lock and starts its command",
+        Duration::from_secs(60),
+        || {
+            if let Some(status) = a.try_wait().unwrap() {
+                panic!(
+                    "A exited with {status} before its command started:\n{}",
+                    read(&scratch.path("a.err"))
+                );
+            }
+            scratch.path("a.ready").exists()
+        },
+    );
     fs::write(scratch.path("b.release"), "").unwrap();
     let mut b = host_lock(scratch, &lock, "b");
     wait_for("B prints its waiting line", Duration::from_secs(30), || {
@@ -90,8 +99,14 @@ fn contend(scratch: &Scratch) -> (Child, Child) {
     });
     // Waiting, not finished, and its command not started.
     std::thread::sleep(Duration::from_millis(500));
-    assert!(b.try_wait().unwrap().is_none(), "B finished while A held the lock");
-    assert!(!scratch.path("b.ready").exists(), "B's command ran while A held the lock");
+    assert!(
+        b.try_wait().unwrap().is_none(),
+        "B finished while A held the lock"
+    );
+    assert!(
+        !scratch.path("b.ready").exists(),
+        "B's command ran while A held the lock"
+    );
     let err = read(&scratch.path("b.err"));
     let line = err
         .lines()
@@ -99,7 +114,11 @@ fn contend(scratch: &Scratch) -> (Child, Child) {
         .unwrap();
     let worktree = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     assert!(
-        line.contains(&format!("held by pid {} (worktree {}", a.id(), worktree.display())),
+        line.contains(&format!(
+            "held by pid {} (worktree {}",
+            a.id(),
+            worktree.display()
+        )),
         "B's waiting line names A: {line}"
     );
     assert!(line.contains("step `host-lock: "), "{line}");
@@ -112,7 +131,10 @@ fn finishes(b: &mut Child, scratch: &Scratch) {
         if let Some(status) = b.try_wait().unwrap() {
             break status;
         }
-        assert!(started.elapsed() < Duration::from_secs(60), "B never got the lock");
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "B never got the lock"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     let err = read(&scratch.path("b.err"));
@@ -126,7 +148,11 @@ fn a_second_taker_waits_names_the_holder_and_proceeds_when_it_exits() {
     let scratch = Scratch::new("exit");
     let (mut a, mut b) = contend(&scratch);
     fs::write(scratch.path("a.release"), "").unwrap();
-    assert!(a.wait().unwrap().success(), "{}", read(&scratch.path("a.err")));
+    assert!(
+        a.wait().unwrap().success(),
+        "{}",
+        read(&scratch.path("a.err"))
+    );
     finishes(&mut b, &scratch);
 }
 
@@ -152,7 +178,12 @@ fn a_nested_taker_of_its_parents_path_does_not_wait_on_it() {
     let output = Command::new(XTASK)
         .args(["host-lock", "--", XTASK, "host-lock", "--"])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "helper_holds_until_released", "--ignored", "--quiet"])
+        .args([
+            "--exact",
+            "helper_holds_until_released",
+            "--ignored",
+            "--quiet",
+        ])
         .env("REMU64_HOST_LOCK", &lock)
         .env_remove("REMU64_HOST_LOCK_HELD")
         .env(READY, scratch.path("n.ready"))

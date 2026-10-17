@@ -48,6 +48,7 @@ mod funcpeval;
 mod fuzz;
 mod gate;
 mod guards;
+mod host_lock;
 mod mutants;
 mod test_support;
 mod util;
@@ -61,6 +62,7 @@ use crate::demangle_witness::run_demangle_witness;
 use crate::funcpeval::run_funcpeval;
 use crate::fuzz::run_fuzz;
 use crate::gate::run_gate;
+use crate::gate::test_run::LockMode;
 use crate::mutants::run_mutants;
 use std::process::ExitCode;
 
@@ -189,6 +191,13 @@ fn usage() {
          \x20             cargo xtask worktrees --clean --main    the main checkout's\n\
          \x20           A target/ whose cargo build lock is held is refused by name;\n\
          \x20           nothing but a real target/ directory is ever removed.\n\
+         \x20 host-lock -- <cmd> [args...]\n\
+         \x20           run <cmd> under the machine-wide host lock the gate takes\n\
+         \x20           around its test runs (%ProgramData%\\remu64\\host.lock,\n\
+         \x20           REMU64_HOST_LOCK overrides), waiting as long as it takes and\n\
+         \x20           naming the holder every 60 s. For whatever wants an idle\n\
+         \x20           host: the release cancel_latency runs, before/after timings.\n\
+         \x20           `bench` takes the lock itself.\n\
          \n\
          The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
          \x20 git config core.hooksPath .githooks"
@@ -198,9 +207,14 @@ fn usage() {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("gate") if args.len() == 1 => run_gate(),
+        Some("gate") if args.len() == 1 => run_gate(LockMode::Host),
+        // For task GATELOCK's own tests only: the pass line says so.
+        Some("gate") if args[1..] == ["--no-host-lock"] => run_gate(LockMode::Without),
         Some("gate") => {
-            eprintln!("xtask: `gate` takes no arguments, got {:?}", &args[1..]);
+            eprintln!(
+                "xtask: `gate` takes no arguments but `--no-host-lock`, got {:?}",
+                &args[1..]
+            );
             ExitCode::from(2)
         }
         // Unlike `gate`, this one forwards whatever follows: a path, a `@list`,
@@ -225,6 +239,8 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         // `<target> --time <seconds>`, and `--jobs` and `--corpus`; task FUZZ.
         Some("fuzz") => run_fuzz(&args[1..]),
+        // `-- <cmd> [args]`: the command under the host lock; task GATELOCK.
+        Some("host-lock") => crate::host_lock::run_host_lock(&args[1..]),
         // `--clean <name>`, `--clean --merged`, `--clean --main`; task HOSTGUARD.
         Some("worktrees") => crate::worktrees::run_worktrees(&args[1..]),
         // `--out`, `--only`, `--manual-slot`, `--no-cdb`, `--real <pid>`, `--write-spec`,

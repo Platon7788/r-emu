@@ -633,6 +633,14 @@ pub(crate) fn run_bench(args: &[String]) -> ExitCode {
         }
     }
 
+    // Built with no lock held; measured under the host lock (task GATELOCK),
+    // so no gate's test run and no other `host-lock` measurement shares the
+    // machine with it. Held until this function returns.
+    let _host = match crate::host_lock::acquire("bench") {
+        Ok(lock) => lock,
+        Err(why) => return fail_with("BENCH REFUSED — the host lock could not be taken", &why, 1),
+    };
+
     let mut cargo_args: Vec<String> = BENCH.iter().map(|s| s.to_string()).collect();
     cargo_args.extend(forwarded);
     eprintln!("$ cargo {}", cargo_args.join(" "));
@@ -1378,6 +1386,9 @@ mod tests {
         );
     }
 
+    /// Task GATELOCK: the bench takes the host lock itself, after its build
+    /// and before its first measurement, so a bench beside a gate's test run
+    /// waits for it rather than measuring it.
     #[test]
     fn the_bench_measures_under_the_host_lock_and_builds_without_it() {
         let code = production_sources();
@@ -1395,7 +1406,13 @@ mod tests {
         let measure = bench
             .find("take_one_measurement(")
             .expect("the measurement");
-        assert!(build < lock && lock < measure, "build {build}, lock {lock}, measure {measure}");
-        assert!(bench.contains("let _host = "), "held to the end, not dropped at once");
+        assert!(
+            build < lock && lock < measure,
+            "build {build}, lock {lock}, measure {measure}"
+        );
+        assert!(
+            bench.contains("let _host = "),
+            "held to the end, not dropped at once"
+        );
     }
 }

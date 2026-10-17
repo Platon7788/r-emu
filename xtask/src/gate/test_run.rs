@@ -1,0 +1,309 @@
+//! A gate test run in two halves (task GATELOCK): `cargo test … --no-run`
+//! builds every test binary with no lock held, then the same command runs
+//! them under the host lock ([`crate::host_lock`]).
+//!
+//! Compiling does not need the host idle; running tests does. Holding the
+//! lock through a cold build would hold every other worktree's test run off
+//! for the half hour a cold build takes, for nothing.
+//!
+//! # What makes the split safe, checked on every run rather than argued once
+//!
+//! * **The run compiles nothing.** Cargo prints one `Compiling <crate>`
+//!   line for each crate it builds; the run's output is searched for them,
+//!   and any is a red gate naming the crates. A run that compiled under the
+//!   lock is a sign the halves were not the same command — a flag, a
+//!   feature, an environment variable cargo tracks — and that the split is
+//!   not what this file says it is.
+//! * **The run runs exactly the binaries the build built.** The build lists
+//!   each one on an `Executable … (<path>)` line, and the run names each it
+//!   starts on a `Running … (<path>)` line. The two sets are compared, both
+//!   ways, and a difference is red naming the binaries. Doc-tests are the
+//!   one part of a `cargo test` that `--no-run` cannot build (rustdoc
+//!   compiles them when they run), so they run under the lock and print
+//!   `Doc-tests`, not `Running`.
+//! * **The comparison measured something.** A line that starts as one of
+//!   those two but carries no path in parentheses is counted as unread, and
+//!   the cap on unread lines is none; the build must also have listed at
+//!   least [`MIN_BINARIES`] binaries, so a change in cargo's wording that
+//!   made every line unrecognisable cannot pass as two empty sets agreeing.
+
+use crate::host_lock::{self, HostLock};
+use crate::util::run_command_tee;
+use std::collections::BTreeSet;
+use std::process::{Command, ExitStatus};
+use std::time::Duration;
+
+/// The fewest binaries one test invocation may list. One: the gate's two
+/// test invocations list over a hundred and three, and an invocation that
+/// lists none compared nothing.
+pub(crate) const MIN_BINARIES: usize = 1;
+
+/// Whether the host lock is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Host,
+    /// `cargo xtask gate --no-host-lock`, for this task's own tests: the pass
+    /// line says "ran without the host lock".
+    Without,
+}
+
+/// A finished test invocation.
+pub(crate) struct TestRun {
+    /// The build's status when the build failed, else the run's.
+    pub(crate) status: ExitStatus,
+    /// The run's output (empty when the build failed).
+    pub(crate) captured: String,
+    /// How long the lock was waited for.
+    pub(crate) waited: Duration,
+    /// How many binaries the build listed.
+    pub(crate) binaries: usize,
+}
+
+/// Why a test invocation is red other than by its own exit status.
+pub(crate) enum TestRunError {
+    /// Cargo could not be started.
+    Launch(std::io::Error),
+    /// The lock, or one of the split's checks.
+    Refused(String),
+}
+
+/// Whether `args` is a `cargo test` invocation the gate splits.
+pub(crate) fn is_test_run(args: &[&str]) -> bool {
+    args.first() == Some(&"test")
+}
+
+/// `args` with `--no-run` added: before a `--`, if there is one, so it is
+/// cargo's flag and not the harness's.
+pub(crate) fn no_run_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let at = args.iter().position(|a| *a == "--").unwrap_or(args.len());
+    let mut out = args[..at].to_vec();
+    out.push("--no-run");
+    out.extend_from_slice(&args[at..]);
+    out
+}
+
+/// The rest of `line` after cargo's status `word`, which cargo right-aligns
+/// in twelve columns (`     Running `, `  Executable `, `   Compiling `).
+/// Only that exact shape counts, so a test that prints "Running …" in its
+/// own output is not read as cargo starting a binary.
+fn after_status<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+    let pad = 12usize.checked_sub(word.len())?;
+    let rest = line.strip_prefix(&" ".repeat(pad))?.strip_prefix(word)?;
+    rest.strip_prefix(' ')
+}
+
+/// The paths cargo names on its `word` status lines, and how many such
+/// lines carried no `(<path>)` to read.
+pub(crate) fn listed_paths(output: &str, word: &str) -> (BTreeSet<String>, usize) {
+    let mut paths = BTreeSet::new();
+    let mut unread = 0;
+    for line in output.lines() {
+        let Some(rest) = after_status(line, word) else {
+            continue;
+        };
+        let path = rest
+            .trim_end()
+            .strip_suffix(')')
+            .and_then(|r| r.rsplit_once('(').map(|(_, p)| p));
+        match path {
+            Some(path) if !path.is_empty() => {
+                paths.insert(normalise(path));
+            }
+            _ => unread += 1,
+        }
+    }
+    (paths, unread)
+}
+
+/// One spelling of a path for comparing: cargo writes
+/// `D:/t\debug\deps\x.exe` when `CARGO_TARGET_DIR` uses forward slashes.
+fn normalise(path: &str) -> String {
+    path.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// The crates the run compiled: one `Compiling <crate> <version>` line each.
+pub(crate) fn compiled_crates(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| after_status(line, "Compiling"))
+        .map(|rest| rest.trim().to_string())
+        .collect()
+}
+
+/// The checks of the module doc, over the build's and the run's output.
+pub(crate) fn check_split(build: &str, run: &str) -> Result<usize, String> {
+    let (built, unread_built) = listed_paths(build, "Executable");
+    let (ran, unread_ran) = listed_paths(run, "Running");
+    if unread_built + unread_ran > 0 {
+        return Err(format!(
+            "{unread_built} `Executable` and {unread_ran} `Running` line(s) carried no `(<path>)` to read, against a cap of none: cargo's wording changed, so the comparison of the build with the run measured nothing"
+        ));
+    }
+    if built.len() < MIN_BINARIES {
+        return Err(format!(
+            "the --no-run build listed {} test binaries, below the floor of {MIN_BINARIES}: no `Executable` line was read",
+            built.len()
+        ));
+    }
+    let compiled = compiled_crates(run);
+    if !compiled.is_empty() {
+        return Err(format!(
+            "the run under the host lock compiled {} crate(s): {}. The --no-run build did not build what the run runs, so the split is not the same command twice.",
+            compiled.len(),
+            compiled.join(", ")
+        ));
+    }
+    let not_run: Vec<&String> = built.difference(&ran).collect();
+    let not_built: Vec<&String> = ran.difference(&built).collect();
+    if !not_run.is_empty() || !not_built.is_empty() {
+        return Err(format!(
+            "the run did not run exactly the binaries the build built: built and not run {not_run:?}; run and not built {not_built:?}"
+        ));
+    }
+    Ok(built.len())
+}
+
+/// Builds `args` with `--no-run`, then runs `args` under the host lock
+/// (unless `mode` says not to), and checks the halves against each other.
+pub(crate) fn run_test_split(
+    cargo: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    mode: LockMode,
+    step: &str,
+) -> Result<TestRun, TestRunError> {
+    let command = |args: &[&str]| {
+        let mut command = Command::new(cargo);
+        command.args(args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
+    };
+    let build_args = no_run_args(args);
+    eprintln!("$ cargo {} (built with no lock held)", build_args.join(" "));
+    let (status, build) =
+        run_command_tee(&mut command(&build_args)).map_err(TestRunError::Launch)?;
+    if !status.success() {
+        return Ok(TestRun {
+            status,
+            captured: String::new(),
+            waited: Duration::ZERO,
+            binaries: 0,
+        });
+    }
+    let lock: Option<HostLock> = match mode {
+        LockMode::Host => Some(host_lock::acquire(step).map_err(TestRunError::Refused)?),
+        LockMode::Without => {
+            eprintln!("host-lock: WARNING: --no-host-lock: this run takes no host lock");
+            None
+        }
+    };
+    let waited = lock.as_ref().map_or(Duration::ZERO, |l| l.waited);
+    let under = match mode {
+        LockMode::Host => "run under the host lock",
+        LockMode::Without => "run WITHOUT the host lock",
+    };
+    eprintln!("$ cargo {} ({under})", args.join(" "));
+    let mut run_command = command(args);
+    if let Some(lock) = &lock {
+        lock.mark(&mut run_command);
+    }
+    let (status, captured) = run_command_tee(&mut run_command).map_err(TestRunError::Launch)?;
+    drop(lock);
+    let binaries = if status.success() {
+        check_split(&build, &captured).map_err(TestRunError::Refused)?
+    } else {
+        0
+    };
+    Ok(TestRun {
+        status,
+        captured,
+        waited,
+        binaries,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUILD: &str = "   Compiling rdex v0.1.0 (D:\\wgl\\rdex)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 55s\n  Executable unittests src/lib.rs (D:/tgl\\debug\\deps\\rdex-0a.exe)\n  Executable tests\\pointer_tables_budget_test.rs (D:/tgl\\debug\\deps\\pointer_tables_budget_test-57.exe)\n";
+    const RUN: &str = "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.9s\n     Running unittests src/lib.rs (D:/tgl\\debug\\deps\\rdex-0a.exe)\n\nrunning 3 tests\ntest result: ok. 3 passed\n     Running tests\\pointer_tables_budget_test.rs (D:/tgl\\debug\\deps\\pointer_tables_budget_test-57.exe)\ntest result: ok. 16 passed\n   Doc-tests rdex\n";
+
+    #[test]
+    fn no_run_goes_before_the_harness_separator() {
+        assert_eq!(
+            no_run_args(&["test", "--workspace", "--no-fail-fast"]),
+            ["test", "--workspace", "--no-fail-fast", "--no-run"]
+        );
+        assert_eq!(
+            no_run_args(&["test", "-p", "x", "--", "--nocapture"]),
+            ["test", "-p", "x", "--no-run", "--", "--nocapture"]
+        );
+    }
+
+    #[test]
+    fn the_build_and_the_run_name_the_same_binaries() {
+        let (built, unread) = listed_paths(BUILD, "Executable");
+        assert_eq!(unread, 0);
+        assert_eq!(built.len(), 2, "{built:?}");
+        assert_eq!(check_split(BUILD, RUN), Ok(2));
+    }
+
+    #[test]
+    fn a_run_that_compiled_is_red_naming_the_crates() {
+        let run = format!("   Compiling xtask v0.1.0 (D:\\wgl\\xtask)\n{RUN}");
+        let why = check_split(BUILD, &run).unwrap_err();
+        assert!(
+            why.contains("compiled 1 crate(s): xtask v0.1.0 (D:\\wgl\\xtask)"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn a_binary_built_and_not_run_or_run_and_not_built_is_red() {
+        let fewer = RUN.replace("Running tests\\pointer", "Skipped tests\\pointer");
+        let why = check_split(BUILD, &fewer).unwrap_err();
+        assert!(
+            why.contains("built and not run") && why.contains("pointer_tables_budget_test-57.exe"),
+            "{why}"
+        );
+        let more =
+            format!("{RUN}\n     Running tests\\extra.rs (D:\\tgl\\debug\\deps\\extra-1.exe)\n");
+        let why = check_split(BUILD, &more).unwrap_err();
+        assert!(
+            why.contains("run and not built") && why.contains("extra-1.exe"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn the_comparison_has_a_floor_and_no_unread_lines() {
+        let why = check_split("    Finished\n", "").unwrap_err();
+        assert!(why.contains("below the floor"), "{why}");
+        let garbled = BUILD.replace("(D:/tgl\\debug\\deps\\rdex-0a.exe)", "D:/tgl/rdex-0a.exe");
+        let why = check_split(&garbled, RUN).unwrap_err();
+        assert!(
+            why.contains("1 `Executable` and 0 `Running` line(s) carried no"),
+            "{why}"
+        );
+    }
+
+    /// A test's own output that reads like cargo's is not cargo's: only the
+    /// twelve-column status shape counts.
+    #[test]
+    fn a_tests_own_running_line_is_not_a_binary() {
+        let noisy = format!(
+            "{RUN}Running the oracle (host leg)\n  Running x (y.exe)\nCompiling the witness\n"
+        );
+        assert_eq!(check_split(BUILD, &noisy), Ok(2));
+    }
+
+    #[test]
+    fn only_test_invocations_are_split() {
+        assert!(is_test_run(&["test", "--workspace"]));
+        assert!(!is_test_run(&["clippy", "--workspace"]));
+        assert!(!is_test_run(&[]));
+    }
+}
