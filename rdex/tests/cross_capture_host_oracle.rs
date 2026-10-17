@@ -271,6 +271,120 @@ mod host {
         /// read live by C1) to the next page boundary: the thread's
         /// `WOW64_CPURESERVED` area, which WoW64 keeps above the 64-bit stack.
         Wow64CpuArea,
+        /// One of win32k's shared GUI mappings, **named** by the pointer the
+        /// process keeps to it (task XCAP-VOLATILE): the allocation holding
+        /// that pointer in C1's map, an unnamed `MEM_MAPPED` view, and
+        /// `PAGE_READONLY` in C2's. Never by address alone.
+        Shared(SharedRegion),
+    }
+
+    /// win32k's shared GUI mappings, each named by a pointer the process
+    /// itself keeps to it (task XCAP-VOLATILE).
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum SharedRegion {
+        /// The desktop heap: the allocation holding a thread's
+        /// `Win32ClientInfo.pDeskInfo`.
+        DesktopHeap,
+        /// The USER handle table: the allocation holding
+        /// `user32!gSharedInfo.aheList`.
+        UserHandleTable,
+        /// The GDI handle table: the allocation holding
+        /// `PEB.GdiSharedHandleTable`.
+        GdiHandleTable,
+    }
+
+    impl SharedRegion {
+        const ALL: [SharedRegion; 3] = [
+            SharedRegion::DesktopHeap,
+            SharedRegion::UserHandleTable,
+            SharedRegion::GdiHandleTable,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                SharedRegion::DesktopHeap => "the desktop heap",
+                SharedRegion::UserHandleTable => "win32k's USER handle table",
+                SharedRegion::GdiHandleTable => "win32k's GDI handle table",
+            }
+        }
+
+        /// Whether committed pages may appear at the end of this region
+        /// between C1 and C2, inside its reservation (A2). Only where it was
+        /// measured, beside a process creating and destroying windows, menus
+        /// and brushes (task XCAP-VOLATILE, 2026-10-17): the desktop heap
+        /// (one page, both legs, in a pilot of 3 runs) and the USER handle
+        /// table (one page, both legs, in 1 run of 30). The GDI handle table
+        /// was never seen to grow, so it may not.
+        fn may_grow(self) -> bool {
+            self != SharedRegion::GdiHandleTable
+        }
+
+        /// The most pages A2 may see appear at its end in one leg.
+        fn growth_cap_pages(self) -> u64 {
+            if self.may_grow() { GROWTH_CAP_PAGES } else { 0 }
+        }
+    }
+
+    /// One named shared mapping in C1's map.
+    #[derive(Clone, Copy, Debug)]
+    struct NamedAllocation {
+        region: SharedRegion,
+        /// Its `AllocationBase`.
+        base: u64,
+        /// `[start, end)`: every C1 row of the allocation, reserved included.
+        start: u64,
+        end: u64,
+    }
+
+    /// A2's rule for a [`SharedRegion::may_grow`] region: `[start, end)` was
+    /// reserved in `allocation` at C1, directly after C1's committed part of
+    /// it, and is committed, mapped and `PAGE_READONLY` in the same
+    /// allocation in C2's map. Anything else is named as the reason it is
+    /// not growth.
+    fn growth_at_end(
+        c1_rows: &[SnapshotRegion],
+        c2_rows: &[SnapshotRegion],
+        allocation: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<(), String> {
+        let covered = |rows: &[SnapshotRegion], what: &str, ok: &dyn Fn(&SnapshotRegion) -> bool| {
+            let mut at = start;
+            while at < end {
+                let Some(row) = row_at(Some(rows), at) else {
+                    return Err(format!("{what} has no row at {at:#x}"));
+                };
+                if row.allocation_base != Some(allocation) {
+                    return Err(format!(
+                        "{what}'s row at {at:#x} is of allocation {:x?}, not {allocation:#x}",
+                        row.allocation_base
+                    ));
+                }
+                if !ok(row) {
+                    return Err(format!("{what}'s row at {at:#x} is {}", row_phrase(Some(row))));
+                }
+                at = row.base + row.size;
+            }
+            Ok(())
+        };
+        covered(c1_rows, "C1", &|r| r.state == RegionState::Reserved)?;
+        covered(c2_rows, "C2", &|r| {
+            r.state == RegionState::Committed
+                && r.kind == Some(RegionKind::Mapped)
+                && r.protect == Some(0x02)
+        })?;
+        match start.checked_sub(1).and_then(|before| row_at(Some(c1_rows), before)) {
+            Some(row)
+                if row.allocation_base == Some(allocation)
+                    && row.state == RegionState::Committed =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "not at the end of C1's committed part of the allocation: the row before is {}",
+                row_phrase(other)
+            )),
+        }
     }
 
     /// A range two captures may disagree in, with why (measured 2026-10-16;
@@ -298,6 +412,29 @@ mod host {
             written_by: "the kernel's clock interrupt",
             cap_bytes: VOLATILE_CAP_KUSER,
             max_run_bytes: VOLATILE_CAP_KUSER,
+        },
+        // The three named shared GUI mappings come before the unnamed row,
+        // so a run in one of them is counted there and only there.
+        Volatile {
+            rule: Rule::Shared(SharedRegion::DesktopHeap),
+            evidence: DESKTOP_HEAP_EVIDENCE,
+            written_by: "win32k, for every process on the desktop that creates or destroys a window or menu",
+            cap_bytes: VOLATILE_CAP_DESKTOP_HEAP,
+            max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
+        },
+        Volatile {
+            rule: Rule::Shared(SharedRegion::UserHandleTable),
+            evidence: USER_TABLE_EVIDENCE,
+            written_by: "win32k, for every USER object any process of the session creates or destroys",
+            cap_bytes: VOLATILE_CAP_USER_TABLE,
+            max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
+        },
+        Volatile {
+            rule: Rule::Shared(SharedRegion::GdiHandleTable),
+            evidence: GDI_TABLE_EVIDENCE,
+            written_by: "win32k, for every GDI object any process of the session creates or deletes",
+            cap_bytes: VOLATILE_CAP_GDI_TABLE,
+            max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
         },
         Volatile {
             rule: Rule::UnnamedMappedReadOnly,
@@ -335,28 +472,70 @@ mod host {
     const VOLATILE_MAX_RUN_MAPPED: u64 = 256;
     const VOLATILE_CAP_WOW64_CPU: u64 = 128;
 
+    /// Task XCAP-VOLATILE (2026-10-17): win32k's three shared GUI mappings,
+    /// each named by the pointer the process keeps to it, have their own
+    /// rows and caps. The unnamed row keeps its 16 KiB.
+    ///
+    /// Measured over 30 runs per condition, both legs:
+    /// - Idle desktop: desktop heap 130 to 1,114 bytes, USER table 1 to
+    ///   159, GDI table 0 to 129.
+    /// - Beside a helper creating and destroying 500 windows, menus and
+    ///   brushes per round, without pause: the desktop heap 76,054 to
+    ///   174,182 bytes, the USER table 2,754 to 12,207, the GDI table 1,988
+    ///   to 7,709. The longest run was 37 bytes; 30 of 30 runs were red on
+    ///   the code before this row.
+    ///
+    /// Each cap is about one and a half times the worst churn figure.
+    ///
+    /// For the desktop heap, the cap is what holds an offset error out, not
+    /// the longest run. A page-late desktop heap differs in 1,128,323 bytes,
+    /// with no run over 256, which is 4.3 times this cap
+    /// (`an_offset_error_in_the_desktop_heap_is_red_despite_its_row`). A
+    /// helper churning about six times harder than this one would reach it.
+    const DESKTOP_HEAP_EVIDENCE: &str = "the desktop heap (the unnamed read-only view holding a thread's Win32ClientInfo.pDeskInfo): win32k writes its window, menu and class objects for every process on the desktop. Measured 2026-10-17 over 30 runs each: 130 to 1,114 bytes idle, 76,054 to 174,182 beside a helper creating and destroying 500 windows, menus and brushes per round, runs of at most 37 bytes";
+    const USER_TABLE_EVIDENCE: &str = "win32k's USER handle table (the unnamed read-only view holding user32!gSharedInfo.aheList): an entry is written for every USER object any process of the session creates or destroys. Measured 2026-10-17 over 30 runs each: 1 to 159 bytes idle, 2,754 to 12,207 beside the churn helper";
+    const GDI_TABLE_EVIDENCE: &str = "win32k's GDI handle table (the unnamed read-only view at PEB.GdiSharedHandleTable): an entry is written for every GDI object any process of the session creates or deletes. Measured 2026-10-17 over 30 runs each: 0 to 129 bytes idle, 1,988 to 7,709 beside the churn helper";
+    const VOLATILE_CAP_DESKTOP_HEAP: u64 = 256 * 1024;
+    const VOLATILE_CAP_USER_TABLE: u64 = 20 * 1024;
+    const VOLATILE_CAP_GDI_TABLE: u64 = 12 * 1024;
+    /// A2: the most pages one leg may see committed at the end of a region
+    /// that may grow. Measured 2026-10-17: one page in every case beside the
+    /// churn helper. The gatelock run's failure (`gl-p2.log:2056`) had 11
+    /// pages at the end of a span C2 saw as 0x24c000 bytes. The cap is a
+    /// little over twice that.
+    const GROWTH_CAP_PAGES: u64 = 24;
+
     /// The `VOLATILE` row covering `address`, if any.
     fn volatile_row(c: &Captures, address: u64) -> Option<usize> {
         VOLATILE.iter().position(|row| match row.rule {
             Rule::Range(start, end) => start <= address && address < end,
-            Rule::UnnamedMappedReadOnly => {
-                c.unnamed_mapped
-                    .iter()
-                    .any(|&(start, end)| start <= address && address < end)
-                    && c.c2.regions().is_some_and(|rows| {
-                        rows.iter().any(|r| {
-                            r.base <= address
-                                && address < r.base + r.size
-                                && r.kind == Some(RegionKind::Mapped)
-                                && r.protect == Some(0x02)
-                        })
-                    })
-            }
+            Rule::UnnamedMappedReadOnly => unnamed_read_only_view(c, address),
             Rule::Wow64CpuArea => c
                 .stack64_bases
                 .iter()
                 .any(|&base| base <= address && address < base.next_multiple_of(PAGE)),
+            Rule::Shared(region) => {
+                named_region_at(c, address) == Some(region) && unnamed_read_only_view(c, address)
+            }
         })
+    }
+
+    /// `address` is in a view C1 found to be of no file, and C2's map says
+    /// it is `MEM_MAPPED` and `PAGE_READONLY`.
+    fn unnamed_read_only_view(c: &Captures, address: u64) -> bool {
+        c.unnamed_mapped
+            .iter()
+            .any(|&(start, end)| start <= address && address < end)
+            && row_at(c.c2.regions(), address)
+                .is_some_and(|r| r.kind == Some(RegionKind::Mapped) && r.protect == Some(0x02))
+    }
+
+    /// The named shared mapping whose C1 allocation holds `address`.
+    fn named_region_at(c: &Captures, address: u64) -> Option<SharedRegion> {
+        c.named
+            .iter()
+            .find(|n| n.start <= address && address < n.end)
+            .map(|n| n.region)
     }
 
     // =======================================================================
@@ -427,8 +606,21 @@ mod host {
         after: Vec<SnapshotRegion>,
         /// The pointers C1's bytes give to shared mappings, which name them.
         known: Vec<KnownPointer>,
-        /// The reads of those pointers that could not be made (cap 0).
+        /// The reads of those pointers that could not be made, and the
+        /// namings that failed (cap 0).
         known_unmeasured: Vec<String>,
+        /// The shared GUI mappings named in C1's map.
+        named: Vec<NamedAllocation>,
+    }
+
+    /// A negative control: C1 built with one piece served a page late.
+    #[derive(Clone, Copy)]
+    enum Injection {
+        /// The piece holding the process heap (`PEB.ProcessHeap`): no
+        /// VOLATILE row covers it.
+        NonVolatile,
+        /// The piece holding the named desktop heap's first page.
+        DesktopHeap,
     }
 
     // =======================================================================
@@ -440,6 +632,8 @@ mod host {
     struct KnownPointer {
         what: String,
         value: u64,
+        /// The VOLATILE row the mapping it names has, if any.
+        region: Option<SharedRegion>,
     }
 
     /// PEB fields that point at mappings, by world: `(name, offset in the
@@ -491,6 +685,9 @@ mod host {
                     Some(value) => known.push(KnownPointer {
                         what: format!("PEB{width}.{name}"),
                         value,
+                        region: name
+                            .starts_with("GdiSharedHandleTable")
+                            .then_some(SharedRegion::GdiHandleTable),
                     }),
                     None => unmeasured.push(format!("PEB{width}+{at:#x} ({name}) unreadable")),
                 }
@@ -527,6 +724,8 @@ mod host {
                                     Some(value) => known.push(KnownPointer {
                                         what: name.to_string(),
                                         value,
+                                        region: (index == 1)
+                                            .then_some(SharedRegion::UserHandleTable),
                                     }),
                                     None => unmeasured.push(format!("{name} unreadable")),
                                 }
@@ -556,6 +755,7 @@ mod host {
                             thread.id
                         ),
                         value,
+                        region: Some(SharedRegion::DesktopHeap),
                     }),
                     None => unmeasured.push(format!(
                         "thread {}'s {which} Win32ClientInfo.pDeskInfo unreadable",
@@ -565,6 +765,64 @@ mod host {
             }
         }
         (known, unmeasured)
+    }
+
+    /// The named shared mappings in C1's map: for each known pointer that
+    /// names a [`SharedRegion`], the allocation holding it, which must be a
+    /// `MEM_MAPPED` allocation with a view C1 found to be of no file. A
+    /// pointer that lands anywhere else is a naming that failed, pushed to
+    /// `unmeasured` (cap 0).
+    fn named_allocations(
+        c1: &ProcessSnapshot,
+        known: &[KnownPointer],
+        unnamed_mapped: &[(u64, u64)],
+        unmeasured: &mut Vec<String>,
+    ) -> Vec<NamedAllocation> {
+        let mut named: Vec<NamedAllocation> = Vec::new();
+        for pointer in known {
+            let Some(region) = pointer.region else {
+                continue;
+            };
+            let row = row_at(c1.regions(), pointer.value);
+            let Some((base, (start, end))) = row
+                .filter(|r| r.kind == Some(RegionKind::Mapped))
+                .and_then(|r| r.allocation_base)
+                .and_then(|base| Some((base, allocation_extent(c1.regions(), base)?)))
+            else {
+                unmeasured.push(format!(
+                    "{} = {:#x} names {}, and C1's row there is not of a mapped allocation: {}",
+                    pointer.what,
+                    pointer.value,
+                    region.name(),
+                    row_phrase(row)
+                ));
+                continue;
+            };
+            if !unnamed_mapped.iter().any(|&(s, e)| start <= s && e <= end) {
+                unmeasured.push(format!(
+                    "{} = {:#x} names {}, and its allocation {base:#x} holds no view of no file",
+                    pointer.what,
+                    pointer.value,
+                    region.name()
+                ));
+                continue;
+            }
+            match named.iter().find(|n| n.base == base) {
+                Some(n) if n.region == region => {}
+                Some(n) => unmeasured.push(format!(
+                    "the allocation {base:#x} is named both {} and {}",
+                    n.region.name(),
+                    region.name()
+                )),
+                None => named.push(NamedAllocation {
+                    region,
+                    base,
+                    start,
+                    end,
+                }),
+            }
+        }
+        named
     }
 
     /// The row of `rows` holding `address`.
@@ -806,7 +1064,7 @@ mod host {
         tids
     }
 
-    fn capture(leg: Leg) -> Result<Captures, String> {
+    fn capture(leg: Leg, inject: Option<Injection>) -> Result<Captures, String> {
         let dll = fixture(if leg.x86 {
             Target::MSVC_X86
         } else {
@@ -1018,6 +1276,12 @@ mod host {
             at = end;
         }
         drop(pieces_file);
+        // Kept for an injected C1 (task XCAP-VOLATILE's negative controls),
+        // built again from the same parts with one piece served wrong.
+        let honest_pieces = pieces.clone();
+        let honest_regions = regions.clone();
+        let mut module_parts = Vec::new();
+        let mut thread_parts = Vec::new();
         let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
             .memory(PieceMemory::map(pieces, leg.width()).map_err(|e| e.to_string())?)
             .regions(regions)
@@ -1086,11 +1350,11 @@ mod host {
             // MODULEINFO.EntryPoint is the loader entry's own EntryPoint: the
             // independent truth A6 holds C2's loader-list read to (VectRE's
             // amendment 1, review A I8).
-            parts = parts.module(
-                ModulePart::new(info.base, u64::from(info.size), file_name)
-                    .recorded_path(path)
-                    .entry_point(info.entry),
-            );
+            let module = ModulePart::new(info.base, u64::from(info.size), file_name)
+                .recorded_path(path)
+                .entry_point(info.entry);
+            module_parts.push(module.clone());
+            parts = parts.module(module);
         }
         // Threads: TEBs, stacks, contexts.
         let mut contexts_failed = Vec::new();
@@ -1154,6 +1418,7 @@ mod host {
             if !context_ok {
                 contexts_failed.push(format!("thread {tid}: OS error {}", last_error()));
             }
+            thread_parts.push(part.clone());
             parts = parts.thread(part);
         }
         // PEBs.
@@ -1188,7 +1453,59 @@ mod host {
             "NtQueryInformationProcess(ProcessWow64Information)"
         );
         parts = parts.declared_environment_blocks((peb32 != 0).then_some(peb32), Some(basic.peb));
-        let c1 = ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())?;
+        let mut c1 = ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())?;
+        let (known, mut known_unmeasured) = known_pointers(&c1, leg.x86);
+        let named = named_allocations(&c1, &known, &unnamed_mapped, &mut known_unmeasured);
+        if let Some(injection) = inject {
+            // One piece served from one page further into the piece file:
+            // the offset error a VOLATILE row must not hide.
+            let target = match injection {
+                Injection::NonVolatile => {
+                    let heap_at = if leg.x86 { (peb32, 0x18, 4) } else { (basic.peb, 0x30, 8) };
+                    let mut word = [0u8; 8];
+                    read_live(process, heap_at.0 + heap_at.1, &mut word[..heap_at.2])
+                        .map_err(|e| format!("reading PEB.ProcessHeap: OS error {e}"))?;
+                    u64::from_le_bytes(word)
+                }
+                Injection::DesktopHeap => named
+                    .iter()
+                    .find(|n| n.region == SharedRegion::DesktopHeap)
+                    .map(|n| n.base)
+                    .ok_or("no desktop heap was named to inject into")?,
+            };
+            let mut pieces = honest_pieces.clone();
+            let index = pieces
+                .iter()
+                .position(|p| p.base <= target && target < p.base + p.len)
+                .ok_or_else(|| format!("no piece holds the injection target {target:#x}"))?;
+            let piece = &pieces[index];
+            if piece.len < 2 * PAGE || piece.offset + piece.len + PAGE > offset {
+                return Err(format!(
+                    "the piece at {:#x}+{:#x} cannot be served a page late",
+                    piece.base, piece.len
+                ));
+            }
+            pieces[index] = Piece::new(
+                piece.base,
+                piece.len,
+                &pieces_path,
+                piece.offset + PAGE,
+                Permission::READ,
+            );
+            let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
+                .memory(PieceMemory::map(pieces, leg.width()).map_err(|e| e.to_string())?)
+                .regions(honest_regions)
+                .files(files.clone());
+            for module in &module_parts {
+                parts = parts.module(module.clone());
+            }
+            for thread in &thread_parts {
+                parts = parts.thread(thread.clone());
+            }
+            parts =
+                parts.declared_environment_blocks((peb32 != 0).then_some(peb32), Some(basic.peb));
+            c1 = ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())?;
+        }
 
         // ---- C2 and C3 ----
         let full = dir.join("full.dmp");
@@ -1269,7 +1586,6 @@ mod host {
             rdex::PeExportTarget::Address { rva } => rva + CONTROL_OFFSET,
             other => return Err(format!("rdex_rdata_mark is {other:?}")),
         };
-        let (known, known_unmeasured) = known_pointers(&c1, leg.x86);
         Ok(Captures {
             c1,
             c2,
@@ -1287,6 +1603,7 @@ mod host {
             after,
             known,
             known_unmeasured,
+            named,
         })
     }
 
@@ -1308,6 +1625,9 @@ mod host {
         /// Per VOLATILE row and allocation base: runs, bytes, and the first
         /// differing address (task XCAP-VOLATILE: which mapping took them).
         a1_volatile_by_allocation: BTreeMap<(usize, u64), (u64, u64, u64)>,
+        /// A2: pages committed at the end of a named region after C1, by
+        /// region (task XCAP-VOLATILE), capped per region.
+        a2_growth_pages: BTreeMap<SharedRegion, u64>,
         a3_bytes: u64,
         a4_differing: BTreeMap<String, u64>,
         a5_spans: BTreeMap<String, usize>,
@@ -1529,8 +1849,43 @@ mod host {
             ("C2 not C1", c.c2.captured_ranges(), c.c1.captured_ranges()),
         ] {
             for (start, end) in subtract(a, b) {
+                // Growth at the end of a named region that may grow (task
+                // XCAP-VOLATILE): pages committed after C1, inside the
+                // reservation C1 saw. Counted and capped, never silent.
+                let growth = (what == "C2 not C1")
+                    .then(|| {
+                        c.named
+                            .iter()
+                            .find(|n| n.region.may_grow() && n.start <= start && end <= n.end)
+                    })
+                    .flatten()
+                    .map(|n| {
+                        let rows = (c.c1.regions(), c.c2.regions());
+                        let verdict = match rows {
+                            (Some(c1_rows), Some(c2_rows)) => {
+                                growth_at_end(c1_rows, c2_rows, n.base, start, end)
+                            }
+                            _ => Err("a capture has no memory map".to_string()),
+                        };
+                        (n.region, verdict)
+                    });
+                let why_not = match growth {
+                    Some((region, Ok(()))) => {
+                        *report.a2_growth_pages.entry(region).or_default() += (end - start) / PAGE;
+                        report.notes.push(format!(
+                            "A2: [{start:#x}, {end:#x}) was committed at the end of {} after C1: {}",
+                            region.name(),
+                            describe(c, start)
+                        ));
+                        continue;
+                    }
+                    Some((region, Err(why))) => {
+                        format!(" (in {}, and not growth at its end: {why})", region.name())
+                    }
+                    None => String::new(),
+                };
                 report.failures.push(format!(
-                    "A2: [{start:#x}, {end:#x}) is captured by {what}: {:?} in C2's map; first page: {}; last page: {}",
+                    "A2: [{start:#x}, {end:#x}) is captured by {what}{why_not}: {:?} in C2's map; first page: {}; last page: {}",
                     c.c2.origin_at(start),
                     describe(c, start),
                     describe(c, end - 1)
@@ -2201,11 +2556,42 @@ mod host {
         }
     }
 
+    /// The named shared mappings' own floor and caps (task XCAP-VOLATILE):
+    /// every [`SharedRegion`] named in C1 at least once (the floor: the
+    /// region was seen, so its rows and its growth rule were live); the
+    /// pointers that name them all read and every naming made (the "could
+    /// not measure" bucket, cap 0); and the pages A2 saw appear at a
+    /// region's end within its cap.
+    fn named_floors_and_caps(c: &Captures, report: &mut Report) {
+        if !c.known_unmeasured.is_empty() {
+            report.failures.push(format!(
+                "the pointers that name shared mappings could not all be read or placed (cap 0): {:?}",
+                c.known_unmeasured
+            ));
+        }
+        for region in SharedRegion::ALL {
+            if !c.named.iter().any(|n| n.region == region) {
+                report.failures.push(format!(
+                    "named-region floor: {} was not named in C1's map (floor 1)",
+                    region.name()
+                ));
+            }
+            let pages = report.a2_growth_pages.get(&region).copied().unwrap_or(0);
+            if pages > region.growth_cap_pages() {
+                report.failures.push(format!(
+                    "A2: {pages} pages were committed at the end of {} after C1, cap {}",
+                    region.name(),
+                    region.growth_cap_pages()
+                ));
+            }
+        }
+    }
+
     fn run_leg(leg: Leg) {
         if dump_fixture::skip_unless_windows_x64(STRICT) {
             return;
         }
-        let captures = match capture(leg) {
+        let captures = match capture(leg, None) {
             Ok(captures) => captures,
             Err(why) => {
                 // Captures that failed (cap 0): a failure, named, under the
@@ -2357,18 +2743,13 @@ mod host {
                 ));
             }
         }
-        report.failures.extend(cap_failures);
-        if !captures.known_unmeasured.is_empty() {
-            report.failures.push(format!(
-                "the pointers that name shared mappings could not all be read (cap 0): {:?}",
-                captures.known_unmeasured
-            ));
-        }
         for index in 0..VOLATILE.len() {
             for line in by_allocation(index) {
                 eprintln!("{}: VOLATILE row {index} by mapping: {line}", leg.label);
             }
         }
+        report.failures.extend(cap_failures);
+        named_floors_and_caps(&captures, &mut report);
         eprintln!(
             "{}: known pointers: {}",
             leg.label,
@@ -2378,6 +2759,10 @@ mod host {
                 .map(|k| format!("{} = {:#x}", k.what, k.value))
                 .collect::<Vec<_>>()
                 .join(", ")
+        );
+        eprintln!(
+            "{}: named shared mappings {:x?}; A2 pages committed at a named region's end after C1 {:?}",
+            leg.label, captures.named, report.a2_growth_pages
         );
         // The x86 call stacks not measurable: at most every thread, and none
         // on the x64 leg (review B I4).
@@ -2433,6 +2818,7 @@ mod host {
                     "MEM_MAPPED PAGE_READONLY views with no backing file".to_string()
                 }
                 Rule::Wow64CpuArea => "the WoW64 CPU area".to_string(),
+                Rule::Shared(region) => region.name().to_string(),
             };
             eprintln!(
                 "{}: VOLATILE {rule}: {hits} runs ({}; written by {})",
@@ -2593,5 +2979,130 @@ mod host {
             label: "x86",
             x86: true,
         });
+    }
+
+    // =======================================================================
+    // Task XCAP-VOLATILE's negative controls
+    // =======================================================================
+
+    /// A1's and A2's failures, with the VOLATILE rows' byte caps, for the x64
+    /// leg captured with `injection`; `None` where the host skips.
+    fn injected(label: &'static str, injection: Injection) -> Option<Vec<String>> {
+        if dump_fixture::skip_unless_windows_x64(STRICT) {
+            return None;
+        }
+        let leg = Leg { label, x86: false };
+        let captures = match capture(leg, Some(injection)) {
+            Ok(captures) => captures,
+            Err(why) => {
+                if std::env::var(STRICT).as_deref() == Ok("1") {
+                    panic!("{label}: the captures failed: {why}");
+                }
+                eprintln!("skipping {label}: {why}");
+                return None;
+            }
+        };
+        let mut report = Report::default();
+        a1(&captures, &mut report);
+        a2(&captures, &mut report);
+        named_floors_and_caps(&captures, &mut report);
+        for (row, &bytes) in VOLATILE.iter().zip(&report.a1_volatile_bytes) {
+            if bytes > row.cap_bytes {
+                report.failures.push(format!(
+                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}: {}",
+                    row.cap_bytes, row.evidence
+                ));
+            }
+        }
+        Some(report.failures)
+    }
+
+    /// The process heap served a page late: no row covers it, so A1 names
+    /// the difference.
+    #[test]
+    fn an_offset_error_in_the_process_heap_is_red() {
+        let Some(failures) = injected("x64-offset-heap", Injection::NonVolatile) else {
+            return;
+        };
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.starts_with("A1: C1 and C2 differ at [")),
+            "an offset error in the process heap was not seen as a difference A1 names: {failures:#?}"
+        );
+    }
+
+    /// The desktop heap served a page late is still red, despite its own
+    /// row. Measured 2026-10-17: a page-late desktop heap differs in about
+    /// 1.1 MB, all in short runs, none over 256 bytes, since heap pages
+    /// differ field by field. So the row's longest-run limit does **not**
+    /// see it. The row's byte cap does: 1,128,323 bytes against 262,144.
+    /// The worst churn reading was 174,182. Either signal is enough here.
+    #[test]
+    fn an_offset_error_in_the_desktop_heap_is_red_despite_its_row() {
+        let Some(failures) = injected("x64-offset-desktop-heap", Injection::DesktopHeap) else {
+            return;
+        };
+        assert!(
+            failures.iter().any(|f| (f.starts_with("A1: C1 and C2 differ in one run")
+                && f.contains("is the desktop heap ("))
+                || (f.starts_with("A1: a VOLATILE row excused")
+                    && f.contains(&format!("cap {VOLATILE_CAP_DESKTOP_HEAP}: the desktop heap")))),
+            "an offset error in the desktop heap was refused neither by its row's longest run nor by its byte cap: {failures:#?}"
+        );
+    }
+
+    fn row(
+        base: u64,
+        size: u64,
+        state: RegionState,
+        protect: u32,
+        allocation: u64,
+    ) -> SnapshotRegion {
+        SnapshotRegion::new(base, size, state)
+            .kind(RegionKind::Mapped)
+            .protect(protect)
+            .allocation_base(allocation)
+    }
+
+    /// A2's growth rule, on maps written here: growth at the end of the
+    /// committed part, inside the reservation, is growth; anything else is
+    /// named as not.
+    #[test]
+    fn growth_is_only_pages_committed_at_the_end_inside_the_reservation() {
+        use RegionState::{Committed, Reserved};
+        let a = 0x30a_0000;
+        let c1 = [
+            row(a, 0x35_2000, Committed, 0x02, a),
+            row(a + 0x35_2000, 0x10af_000, Reserved, 0, a),
+            row(a + 0x1401_000, 0x1000, Committed, 0x04, 0x44a_1000),
+        ];
+        let c2 = [
+            row(a, 0x35_3000, Committed, 0x02, a),
+            row(a + 0x35_3000, 0x10ae_000, Reserved, 0, a),
+            row(a + 0x1401_000, 0x1000, Committed, 0x04, 0x44a_1000),
+        ];
+        // The measured case: the next page.
+        assert_eq!(
+            growth_at_end(&c1, &c2, a, a + 0x35_2000, a + 0x35_3000),
+            Ok(())
+        );
+        // Not at the end: a page after a reserved gap.
+        let gap = growth_at_end(&c1, &c2, a, a + 0x35_3000, a + 0x35_4000);
+        assert!(gap.is_err(), "{gap:?}");
+        // Pages C1 already held committed are not growth.
+        let held = growth_at_end(&c1, &c2, a, a + 0x35_1000, a + 0x35_3000);
+        assert!(held.unwrap_err().contains("C1's row"));
+        // Past the reservation, into another allocation.
+        let past = growth_at_end(&c1, &c2, a, a + 0x1401_000, a + 0x1402_000);
+        assert!(past.unwrap_err().contains("not 0x30a0000"));
+        // Committed writable in C2: not the read-only view.
+        let mut c2_writable = c2.clone();
+        c2_writable[0] = row(a, 0x35_3000, Committed, 0x04, a);
+        let writable = growth_at_end(&c1, &c2_writable, a, a + 0x35_2000, a + 0x35_3000);
+        assert!(writable.unwrap_err().contains("C2's row"));
+        // Still reserved in C2: nothing appeared.
+        let none = growth_at_end(&c1, &c1, a, a + 0x35_2000, a + 0x35_3000);
+        assert!(none.unwrap_err().contains("C2's row"));
     }
 }
