@@ -365,6 +365,59 @@ pub(crate) fn run_gate() -> ExitCode {
 mod tests {
     use crate::test_support::production_sources;
 
+    /// The run_gate body, from its signature to its closing brace.
+    fn run_gate_body(source: &str) -> &str {
+        source
+            .split_once("fn run_gate(")
+            .expect("run_gate exists")
+            .1
+            .split_once("\n}\n")
+            .expect("run_gate ends")
+            .0
+    }
+
+    #[test]
+    fn every_test_invocation_of_the_gate_is_built_unlocked_and_run_under_the_host_lock() {
+        let source = production_sources();
+        let gate = run_gate_body(&source);
+        assert_eq!(
+            gate.matches("run_test_split(").count(),
+            2,
+            "run_gate splits the test step and the test follow-up"
+        );
+        assert_eq!(
+            gate.matches("is_test_run(").count(),
+            2,
+            "both launch sites ask whether the invocation is a test run"
+        );
+        assert!(
+            !gate.contains("run_command_tee("),
+            "a test invocation teed directly, outside the split"
+        );
+        let split = source
+            .split_once("fn run_test_split(")
+            .expect("test_run::run_test_split exists")
+            .1;
+        let (build, run) = split
+            .split_once("host_lock::acquire(")
+            .expect("the split takes the host lock");
+        assert!(build.contains("no_run_args(args)"), "built with --no-run before the lock");
+        assert!(
+            run.contains("check_split(&build, &captured)"),
+            "the run is checked against the build"
+        );
+        let tests: Vec<&[&str]> = crate::gate::steps::GATE
+            .iter()
+            .flat_map(|s| std::iter::once(s.args).chain(s.then.iter().copied()))
+            .filter(|args| args.contains(&"test"))
+            .collect();
+        assert_eq!(tests.len(), 2, "{tests:?}");
+        assert!(
+            tests.iter().all(|a| a.first() == Some(&"test")),
+            "every test invocation leads with `test`, the shape `is_test_run` reads: {tests:?}"
+        );
+    }
+
     /// R11 fix round 4: a red gate, or a green one whose tree moved, never
     /// moves the marker. `run_gate` calls `advance_facts_marker` exactly
     /// once, inside the arm that has proved every step passed and the tree

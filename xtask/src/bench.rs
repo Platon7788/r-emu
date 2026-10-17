@@ -1377,4 +1377,25 @@ mod tests {
             "the build and the run must name the same package and bench target"
         );
     }
+
+    #[test]
+    fn the_bench_measures_under_the_host_lock_and_builds_without_it() {
+        let code = production_sources();
+        let bench = code
+            .split_once("fn run_bench(")
+            .expect("run_bench exists")
+            .1
+            .split_once("\n}\n")
+            .expect("run_bench ends")
+            .0;
+        let build = bench.find("args(BENCH_BUILD)").expect("the build");
+        let lock = bench
+            .find("host_lock::acquire(\"bench\")")
+            .expect("run_bench takes the host lock");
+        let measure = bench
+            .find("take_one_measurement(")
+            .expect("the measurement");
+        assert!(build < lock && lock < measure, "build {build}, lock {lock}, measure {measure}");
+        assert!(bench.contains("let _host = "), "held to the end, not dropped at once");
+    }
 }
