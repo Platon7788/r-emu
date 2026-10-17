@@ -348,32 +348,39 @@ mod host {
         start: u64,
         end: u64,
     ) -> Result<(), String> {
-        let covered = |rows: &[SnapshotRegion], what: &str, ok: &dyn Fn(&SnapshotRegion) -> bool| {
-            let mut at = start;
-            while at < end {
-                let Some(row) = row_at(Some(rows), at) else {
-                    return Err(format!("{what} has no row at {at:#x}"));
-                };
-                if row.allocation_base != Some(allocation) {
-                    return Err(format!(
-                        "{what}'s row at {at:#x} is of allocation {:x?}, not {allocation:#x}",
-                        row.allocation_base
-                    ));
+        let covered =
+            |rows: &[SnapshotRegion], what: &str, ok: &dyn Fn(&SnapshotRegion) -> bool| {
+                let mut at = start;
+                while at < end {
+                    let Some(row) = row_at(Some(rows), at) else {
+                        return Err(format!("{what} has no row at {at:#x}"));
+                    };
+                    if row.allocation_base != Some(allocation) {
+                        return Err(format!(
+                            "{what}'s row at {at:#x} is of allocation {:x?}, not {allocation:#x}",
+                            row.allocation_base
+                        ));
+                    }
+                    if !ok(row) {
+                        return Err(format!(
+                            "{what}'s row at {at:#x} is {}",
+                            row_phrase(Some(row))
+                        ));
+                    }
+                    at = row.base + row.size;
                 }
-                if !ok(row) {
-                    return Err(format!("{what}'s row at {at:#x} is {}", row_phrase(Some(row))));
-                }
-                at = row.base + row.size;
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         covered(c1_rows, "C1", &|r| r.state == RegionState::Reserved)?;
         covered(c2_rows, "C2", &|r| {
             r.state == RegionState::Committed
                 && r.kind == Some(RegionKind::Mapped)
                 && r.protect == Some(0x02)
         })?;
-        match start.checked_sub(1).and_then(|before| row_at(Some(c1_rows), before)) {
+        match start
+            .checked_sub(1)
+            .and_then(|before| row_at(Some(c1_rows), before))
+        {
             Some(row)
                 if row.allocation_base == Some(allocation)
                     && row.state == RegionState::Committed =>
@@ -481,7 +488,8 @@ mod host {
     ///   159, GDI table 0 to 129.
     /// - Beside a helper creating and destroying 500 windows, menus and
     ///   brushes per round, without pause: the desktop heap 76,054 to
-    ///   174,182 bytes, the USER table 2,754 to 12,207, the GDI table 1,988
+    ///   174,182 bytes (184,079 in the 30 runs after this row), the USER
+    ///   table 2,754 to 12,207, the GDI table 1,988
     ///   to 7,709. The longest run was 37 bytes; 30 of 30 runs were red on
     ///   the code before this row.
     ///
@@ -492,7 +500,7 @@ mod host {
     /// with no run over 256, which is 4.3 times this cap
     /// (`an_offset_error_in_the_desktop_heap_is_red_despite_its_row`). A
     /// helper churning about six times harder than this one would reach it.
-    const DESKTOP_HEAP_EVIDENCE: &str = "the desktop heap (the unnamed read-only view holding a thread's Win32ClientInfo.pDeskInfo): win32k writes its window, menu and class objects for every process on the desktop. Measured 2026-10-17 over 30 runs each: 130 to 1,114 bytes idle, 76,054 to 174,182 beside a helper creating and destroying 500 windows, menus and brushes per round, runs of at most 37 bytes";
+    const DESKTOP_HEAP_EVIDENCE: &str = "the desktop heap (the unnamed read-only view holding a thread's Win32ClientInfo.pDeskInfo): win32k writes its window, menu and class objects for every process on the desktop. Measured 2026-10-17 over 30 runs each: 130 to 1,114 bytes idle, 76,054 to 174,182 beside a helper creating and destroying 500 windows, menus and brushes per round (184,079 at most in the 30 churn runs after this row), runs of at most 37 bytes";
     const USER_TABLE_EVIDENCE: &str = "win32k's USER handle table (the unnamed read-only view holding user32!gSharedInfo.aheList): an entry is written for every USER object any process of the session creates or destroys. Measured 2026-10-17 over 30 runs each: 1 to 159 bytes idle, 2,754 to 12,207 beside the churn helper";
     const GDI_TABLE_EVIDENCE: &str = "win32k's GDI handle table (the unnamed read-only view at PEB.GdiSharedHandleTable): an entry is written for every GDI object any process of the session creates or deletes. Measured 2026-10-17 over 30 runs each: 0 to 129 bytes idle, 1,988 to 7,709 beside the churn helper";
     const VOLATILE_CAP_DESKTOP_HEAP: u64 = 256 * 1024;
@@ -640,13 +648,21 @@ mod host {
     /// 64-bit PEB, offset in the 32-bit PEB)`.
     const PEB_MAPPINGS: [(&str, u64, u64); 8] = [
         ("ApiSetMap", 0x68, 0x38),
-        ("ReadOnlySharedMemoryBase (csrss's shared section)", 0x88, 0x4c),
+        (
+            "ReadOnlySharedMemoryBase (csrss's shared section)",
+            0x88,
+            0x4c,
+        ),
         ("SharedData", 0x90, 0x50),
         ("ReadOnlyStaticServerData", 0x98, 0x54),
         ("AnsiCodePageData", 0xa0, 0x58),
         ("OemCodePageData", 0xa8, 0x5c),
         ("UnicodeCaseTableData", 0xb0, 0x60),
-        ("GdiSharedHandleTable (win32k's GDI handle table)", 0xf8, 0x94),
+        (
+            "GdiSharedHandleTable (win32k's GDI handle table)",
+            0xf8,
+            0x94,
+        ),
     ];
 
     /// user32's `gSharedInfo` (`SHAREDINFO`) fields that point into
@@ -1461,7 +1477,11 @@ mod host {
             // the offset error a VOLATILE row must not hide.
             let target = match injection {
                 Injection::NonVolatile => {
-                    let heap_at = if leg.x86 { (peb32, 0x18, 4) } else { (basic.peb, 0x30, 8) };
+                    let heap_at = if leg.x86 {
+                        (peb32, 0x18, 4)
+                    } else {
+                        (basic.peb, 0x30, 8)
+                    };
                     let mut word = [0u8; 8];
                     read_live(process, heap_at.0 + heap_at.1, &mut word[..heap_at.2])
                         .map_err(|e| format!("reading PEB.ProcessHeap: OS error {e}"))?;
@@ -3037,17 +3057,21 @@ mod host {
     /// 1.1 MB, all in short runs, none over 256 bytes, since heap pages
     /// differ field by field. So the row's longest-run limit does **not**
     /// see it. The row's byte cap does: 1,128,323 bytes against 262,144.
-    /// The worst churn reading was 174,182. Either signal is enough here.
+    /// The worst churn reading was 184,079. Either signal is enough here.
     #[test]
     fn an_offset_error_in_the_desktop_heap_is_red_despite_its_row() {
         let Some(failures) = injected("x64-offset-desktop-heap", Injection::DesktopHeap) else {
             return;
         };
         assert!(
-            failures.iter().any(|f| (f.starts_with("A1: C1 and C2 differ in one run")
-                && f.contains("is the desktop heap ("))
-                || (f.starts_with("A1: a VOLATILE row excused")
-                    && f.contains(&format!("cap {VOLATILE_CAP_DESKTOP_HEAP}: the desktop heap")))),
+            failures
+                .iter()
+                .any(|f| (f.starts_with("A1: C1 and C2 differ in one run")
+                    && f.contains("is the desktop heap ("))
+                    || (f.starts_with("A1: a VOLATILE row excused")
+                        && f.contains(&format!(
+                            "cap {VOLATILE_CAP_DESKTOP_HEAP}: the desktop heap"
+                        )))),
             "an offset error in the desktop heap was refused neither by its row's longest run nor by its byte cap: {failures:#?}"
         );
     }
@@ -3074,13 +3098,13 @@ mod host {
         let a = 0x30a_0000;
         let c1 = [
             row(a, 0x35_2000, Committed, 0x02, a),
-            row(a + 0x35_2000, 0x10af_000, Reserved, 0, a),
-            row(a + 0x1401_000, 0x1000, Committed, 0x04, 0x44a_1000),
+            row(a + 0x35_2000, 0x010a_f000, Reserved, 0, a),
+            row(a + 0x0140_1000, 0x1000, Committed, 0x04, 0x044a_1000),
         ];
         let c2 = [
             row(a, 0x35_3000, Committed, 0x02, a),
-            row(a + 0x35_3000, 0x10ae_000, Reserved, 0, a),
-            row(a + 0x1401_000, 0x1000, Committed, 0x04, 0x44a_1000),
+            row(a + 0x35_3000, 0x010a_e000, Reserved, 0, a),
+            row(a + 0x0140_1000, 0x1000, Committed, 0x04, 0x044a_1000),
         ];
         // The measured case: the next page.
         assert_eq!(
@@ -3094,7 +3118,7 @@ mod host {
         let held = growth_at_end(&c1, &c2, a, a + 0x35_1000, a + 0x35_3000);
         assert!(held.unwrap_err().contains("C1's row"));
         // Past the reservation, into another allocation.
-        let past = growth_at_end(&c1, &c2, a, a + 0x1401_000, a + 0x1402_000);
+        let past = growth_at_end(&c1, &c2, a, a + 0x0140_1000, a + 0x0140_2000);
         assert!(past.unwrap_err().contains("not 0x30a0000"));
         // Committed writable in C2: not the read-only view.
         let mut c2_writable = c2.clone();
