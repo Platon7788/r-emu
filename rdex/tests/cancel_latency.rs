@@ -34,8 +34,12 @@
 //! and `a_never_cancelling_probe_costs_under_one_percent` (release only).
 //!
 //! ```text
-//! cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1
+//! cargo xtask host-lock -- cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1
 //! ```
+//!
+//! Through `cargo xtask host-lock` (task GATELOCK): the bound is 100 ms and
+//! the host's other work is not this code's, so the run waits for every
+//! gate's test run and every other `host-lock` measurement to finish first.
 //!
 //! # The inputs
 //!
@@ -2136,7 +2140,7 @@ macro_rules! door_tests {
         #[test]
         #[cfg_attr(
             debug_assertions,
-            ignore = "latency is measured in release: cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1"
+            ignore = "latency is measured in release, on a host nothing else measures on: cargo xtask host-lock -- cargo test --release -p rdex --test cancel_latency -- --nocapture --test-threads 1"
         )]
         fn $latency() {
             let _serial = serial();

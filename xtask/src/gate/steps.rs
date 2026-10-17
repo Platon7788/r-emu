@@ -164,6 +164,13 @@ pub(crate) const GATE: &[Step] = &[
     // breaks the API moves the file in the same commit, and the diff shows
     // it. `cargo-semver-checks` is a tool the pre-flight demands by name
     // (`cargo install cargo-semver-checks --locked`); it does not skip.
+    //
+    // **Not under the host lock** (task GATELOCK). The lock protects test
+    // *runs* from load, and this step runs no test: it builds rustdoc JSON
+    // twice and compares two documents, a verdict no busy host can change.
+    // Holding the lock here would only hold every other worktree's test run
+    // off for the minutes two rustdoc builds take — the load it puts on the
+    // host is a compile's, like clippy's, which no gate locks either.
     Step {
         name: "api",
         proves: "the public API of rdex and remu64 did not break against the baseline commit, or every commit that moved the baseline declared the break",

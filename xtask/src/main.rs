@@ -73,7 +73,11 @@ fn usage() {
          tasks:\n\
          \x20 gate      fmt --check, clippy -D warnings, then the suite with \
          REMU64_REQUIRE_AVX=1;\n\
-         \x20           stops at the first failure and exits non-zero\n\
+         \x20           stops at the first failure and exits non-zero. Each\n\
+         \x20           `cargo test` is built with --no-run, then run under the\n\
+         \x20           host lock (see host-lock); `gate --no-host-lock` skips the\n\
+         \x20           lock, for task GATELOCK's own tests, and its pass line\n\
+         \x20           says \"ran without the host lock\"\n\
          \x20 coverage  measure instruction coverage against real shipped binaries.\n\
          \x20           With no arguments, runs the checked-in reference sample in\n\
          \x20           remu64-coverage/samples/; further arguments are forwarded:\n\
