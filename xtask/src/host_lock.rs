@@ -51,9 +51,13 @@
 //! very path (compared without regard to case or slash direction, M1) does
 //! it proceed as its parent's child. A claim on another path claims nothing,
 //! so a test pointing [`LOCK_ENV`] at a scratch path still contends for real
-//! inside a gate that holds the machine's lock. A value leaked while an
-//! *unrelated* holder holds this path is the case the check cannot tell
-//! apart; the pass line says "held by a parent" for it, never "waited 0.0s".
+//! inside a gate that holds the machine's lock. The claim is
+//! `<path>|<holder pid>` (fix round 2, m5), and a busy lock is taken as the
+//! parent's only when the holder's own sidecar names that pid: a value
+//! copied by hand while an *unrelated* holder holds the path is foreign,
+//! and the taker waits. What remains is pid reuse together with a value
+//! copied during that very holder's life. The pass line says "held by a
+//! parent" for a nested run, never "waited 0.0s".
 
 use crate::util::workspace_root;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -273,6 +277,9 @@ pub(crate) struct HostLock {
     file: Option<File>,
     path: PathBuf,
     origin: Origin,
+    /// The pid of the process that holds the OS lock: this one, or for a
+    /// nested taker its holder's, passed on in its children's claim (m5).
+    holder_pid: u32,
     /// How long [`acquire`] waited for it.
     pub(crate) waited: Duration,
 }
@@ -290,7 +297,9 @@ impl HostLock {
     /// Marks `command` as started under this lock, so a nested taker of the
     /// same path does not wait on its own parent.
     pub(crate) fn mark(&self, command: &mut Command) {
-        command.env(HELD_ENV, &self.path);
+        let mut claim = self.path.clone().into_os_string();
+        claim.push(format!("|{}", self.holder_pid));
+        command.env(HELD_ENV, claim);
     }
 
     /// Which lock this is, and whether a parent holds it.
@@ -329,16 +338,20 @@ pub(crate) fn acquire_at(
     step: &str,
     every: Duration,
 ) -> Result<HostLock, String> {
-    let claimed =
-        std::env::var_os(HELD_ENV).is_some_and(|held| same_lock_path(Path::new(&held), path));
+    // The claim on this path, if there is one, and the holder pid it names.
+    let claim: Option<Option<u32>> = std::env::var_os(HELD_ENV)
+        .map(|held| parse_claim(&held.to_string_lossy()))
+        .filter(|(held, _)| same_lock_path(held, path))
+        .map(|(_, pid)| pid);
     let file = open_lock_file(path)
         .map_err(|e| format!("cannot open the host lock {}: {e}", path.display()))?;
     let started = Instant::now();
     let mut reported: Option<Instant> = None;
+    let mut said_foreign = false;
     loop {
         match file.try_lock() {
             Ok(()) => {
-                if claimed {
+                if claim.is_some() {
                     eprintln!(
                         "host-lock: {HELD_ENV} names {} but nobody held it: the claim was stale (an orphan of a dead holder, or a value left in a shell); taking the lock",
                         path.display()
@@ -346,17 +359,41 @@ pub(crate) fn acquire_at(
                 }
                 break;
             }
-            Err(TryLockError::WouldBlock) if claimed => {
-                eprintln!(
-                    "host-lock: {} is held by a parent of this process ({HELD_ENV}, and the lock is busy); not taken again",
-                    path.display()
-                );
-                return Ok(HostLock {
-                    file: None,
-                    path: path.to_path_buf(),
-                    origin,
-                    waited: Duration::ZERO,
-                });
+            Err(TryLockError::WouldBlock) if claim.is_some() => {
+                // m5: the claim is the parent's only if it names the pid
+                // the holder's own sidecar names.
+                let holder = std::fs::read_to_string(sidecar_path(path))
+                    .ok()
+                    .and_then(|text| Holder::parse(&text));
+                match claim_is_the_holders(claim.flatten(), holder.as_ref()) {
+                    Ok(holder_pid) => {
+                        eprintln!(
+                            "host-lock: {} is held by a parent of this process (pid {holder_pid}, named by {HELD_ENV} and by the sidecar); not taken again",
+                            path.display()
+                        );
+                        return Ok(HostLock {
+                            file: None,
+                            path: path.to_path_buf(),
+                            origin,
+                            holder_pid,
+                            waited: Duration::ZERO,
+                        });
+                    }
+                    Err(why) => {
+                        if !said_foreign {
+                            eprintln!(
+                                "host-lock: {HELD_ENV} names {} but is not its holder's claim ({why}): treated as foreign, waiting",
+                                path.display()
+                            );
+                            said_foreign = true;
+                        }
+                        if reported.is_none_or(|at| at.elapsed() >= every) {
+                            eprintln!("{}", waiting_line(path, holder.as_ref(), started.elapsed()));
+                            reported = Some(Instant::now());
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                }
             }
             Err(TryLockError::WouldBlock) => {
                 if reported.is_none_or(|at| at.elapsed() >= every) {
@@ -412,8 +449,45 @@ pub(crate) fn acquire_at(
         file: Some(file),
         path: path.to_path_buf(),
         origin,
+        holder_pid: std::process::id(),
         waited,
     })
+}
+
+/// A [`HELD_ENV`] value: `<path>|<holder pid>` (fix round 2, m5), or a bare
+/// path — round 1's whole claim, and what a value copied from a log gives.
+pub(crate) fn parse_claim(value: &str) -> (PathBuf, Option<u32>) {
+    match value.rsplit_once('|') {
+        Some((path, pid)) if pid.parse::<u32>().is_ok() => (PathBuf::from(path), pid.parse().ok()),
+        _ => (PathBuf::from(value), None),
+    }
+}
+
+/// Whether a claim on this path is its holder's: `Ok(pid)` when the claim
+/// names a pid and the sidecar names the same one; `Err(why)` otherwise.
+/// A bare claim names nobody, so it is never the holder's. A claim with a
+/// pid when the sidecar cannot be read is trusted with that pid: the holder
+/// writes its sidecar before it starts any child, so an unreadable one
+/// means the write failed (the holder printed a note), and waiting on it
+/// would hang a nested taker on its own parent forever.
+pub(crate) fn claim_is_the_holders(
+    claim_pid: Option<u32>,
+    sidecar: Option<&Holder>,
+) -> Result<u32, String> {
+    match (claim_pid, sidecar) {
+        (None, _) => Err("it names no holder pid".into()),
+        (Some(pid), Some(holder)) if holder.pid == pid => Ok(pid),
+        (Some(pid), Some(holder)) => Err(format!(
+            "it names pid {pid}, the sidecar names pid {}",
+            holder.pid
+        )),
+        (Some(pid), None) => {
+            eprintln!(
+                "host-lock: note: no readable sidecar to check the claim's pid {pid} against; trusting it"
+            );
+            Ok(pid)
+        }
+    }
 }
 
 /// `cargo xtask host-lock -- <cmd> [args]`: runs `cmd` under the lock with
@@ -509,6 +583,33 @@ mod tests {
             lock,
             Path::new(r"D:\ProgramData\remu64\host.lock")
         ));
+    }
+
+    /// m5: the claim carries its holder's pid, and only a claim whose pid
+    /// the sidecar names is the parent's.
+    #[test]
+    fn a_claim_is_its_holders_only_when_the_sidecar_names_its_pid() {
+        let lock = r"C:\ProgramData\remu64\host.lock";
+        assert_eq!(
+            parse_claim(&format!("{lock}|4242")),
+            (PathBuf::from(lock), Some(4242))
+        );
+        assert_eq!(parse_claim(lock), (PathBuf::from(lock), None));
+        assert_eq!(
+            parse_claim(r"D:\a|b\host.lock"),
+            (PathBuf::from(r"D:\a|b\host.lock"), None)
+        );
+        let holder = Holder {
+            pid: 4242,
+            worktree: r"D:\wgl".into(),
+            since: 0,
+            step: "gate: test".into(),
+        };
+        assert_eq!(claim_is_the_holders(Some(4242), Some(&holder)), Ok(4242));
+        assert!(claim_is_the_holders(Some(1), Some(&holder)).is_err());
+        assert!(claim_is_the_holders(None, Some(&holder)).is_err());
+        assert!(claim_is_the_holders(None, None).is_err());
+        assert_eq!(claim_is_the_holders(Some(7), None), Ok(7));
     }
 
     /// I4: the pass line marks a lock that is not the machine's.

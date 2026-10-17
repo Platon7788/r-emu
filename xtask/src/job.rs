@@ -31,12 +31,38 @@
 //! in the workspace breaks away from a job (`CREATE_BREAKAWAY_FROM_JOB`
 //! appears nowhere), so none is broken by it.
 //!
+//! # The trade-off: it also kills on a clean exit (fix round 2, m1)
+//!
+//! Cargo's own job disarms `KILL_ON_JOB_CLOSE` on a normal exit so that
+//! children it leaves running survive. This one does not, on purpose:
+//! leftovers of a locked run must not outlive their holder, green or red,
+//! or they run beside the next holder's tests. The cost, stated: a
+//! long-lived per-user server that something inside the gate starts on
+//! demand dies when the gate exits — an `sccache` server under
+//! `RUSTC_WRAPPER=sccache`, a `git fsmonitor--daemon` under
+//! `core.fsmonitor=true` — and another session using it at that moment
+//! fails. Neither is configured on this host (the fix-round-1 review
+//! checked; rustc's MSVC link leaves no `mspdbsrv`). Start such a server
+//! outside the gate if one is wanted. A smaller case: the gate is in the job
+//! during the facts marker's `git update-ref`, so a pid-kill in that instant
+//! can leave a `.lock` under `refs/` that a later advance names and a human
+//! removes.
+//!
+//! # The pre-flight
+//!
+//! `cargo xtask gate` asks at `[1/N]` whether this host can contain a
+//! process at all, through a child `xtask __job-probe` ([`probe_in_child`]),
+//! so a host whose job hierarchy forbids nesting is refused by name before
+//! any step, and the gate itself joins no job until it takes the lock.
+//!
 //! # `unsafe`
 //!
 //! Required FFI (the 2026-09-23 rule): std has no job objects. One
 //! declaration and three calls, each with its own `#[expect]` and `SAFETY`
 //! argument, behind the one safe function [`contain_this_process`].
 
+use std::path::Path;
+use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 
 /// Puts this process in a kill-on-close job, once; later calls return the
@@ -44,6 +70,50 @@ use std::sync::OnceLock;
 pub(crate) fn contain_this_process() -> Result<(), String> {
     static CONTAINED: OnceLock<Result<(), String>> = OnceLock::new();
     CONTAINED.get_or_init(imp::contain).clone()
+}
+
+/// The hidden argument that makes xtask a job probe ([`run_probe`]).
+pub(crate) const PROBE_ARG: &str = "__job-probe";
+/// What a probe that got its job prints, on stdout.
+pub(crate) const PROBE_MARKER: &str = "job-probe: this process is in a kill-on-close job";
+
+/// `xtask __job-probe`: contains itself and says whether it could. Run by
+/// the gate's pre-flight as a *child*, so the gate itself does not join a
+/// job before it takes the lock (fix round 2, m2).
+pub(crate) fn run_probe() -> ExitCode {
+    match contain_this_process() {
+        Ok(()) => {
+            println!("{PROBE_MARKER}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("job-probe: {why}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Whether `exe __job-probe` could put itself in a kill-on-close job: the
+/// pre-flight's answer to "can a holder on this host take its work with
+/// it". `Ok` only when the child printed [`PROBE_MARKER`] and exited 0, so
+/// a binary that is not xtask (a test harness taking the argument as a
+/// filter) does not answer yes.
+pub(crate) fn probe_in_child(exe: &Path) -> Result<(), String> {
+    let output = Command::new(exe)
+        .arg(PROBE_ARG)
+        .output()
+        .map_err(|e| format!("could not start the job probe {}: {e}", exe.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && stdout.lines().any(|l| l == PROBE_MARKER) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "`{} {PROBE_ARG}` could not put itself in a kill-on-close job (exit {:?}): {}",
+        exe.display(),
+        output.status.code(),
+        stderr.trim()
+    ))
 }
 
 #[cfg(windows)]
@@ -111,7 +181,8 @@ mod imp {
         // as documented; the call retains neither. The handle it returns is
         // owned by this function and, on success, by this process for the
         // rest of its life: it is never closed, on purpose (closing it is
-        // what kills the job).
+        // what kills the job). The declaration above is the documented
+        // `system` signature of kernel32's export.
         #[expect(
             unsafe_code,
             reason = "required FFI: std has no job objects (task GATELOCK fix round 1, I3)"
@@ -126,9 +197,14 @@ mod imp {
         let mut limits = ExtendedLimits::default();
         limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // SAFETY: `job` is the live handle created above; `limits` is a
-        // `repr(C)` value laid out as JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-        // (pinned by the size test below), alive across the call, and its
-        // exact size is passed; the call reads it and keeps no pointer.
+        // `repr(C)` value laid out as JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        // alive across the call, and its exact size is passed; the call reads
+        // it and keeps no pointer. The size test pins the size and the flags'
+        // offset, and that suffices: every other field is zero (no other
+        // limit), and for this class the kernel rejects a length that does
+        // not match its own structure (ERROR_BAD_LENGTH), so a wrong layout
+        // fails the call rather than being read out of bounds. The
+        // declaration above is the documented `system` signature.
         #[expect(
             unsafe_code,
             reason = "required FFI: std has no job objects (task GATELOCK fix round 1, I3)"
@@ -149,7 +225,8 @@ mod imp {
         }
         // SAFETY: `job` is the live handle above; `CURRENT_PROCESS` is the
         // documented pseudo-handle of the calling process, valid for its
-        // life. Neither is retained by the call.
+        // life. Neither is retained by the call. The declaration above is
+        // the documented `system` signature.
         #[expect(
             unsafe_code,
             reason = "required FFI: std has no job objects (task GATELOCK fix round 1, I3)"
@@ -197,9 +274,10 @@ mod tests {
     }
 
     /// The call succeeds on this host, twice (the second returns the first's
-    /// result), so the gate's pre-flight is not where a refusal is first
-    /// seen. Note: this puts the test binary in a kill-on-close job of its
-    /// own, which only makes its children die with it.
+    /// result). The gate's pre-flight asks the same question of a child
+    /// (`probe_in_child`, fix round 2, m2), so a refusing host is named at
+    /// `[1/N]`. Note: this puts the test binary in a kill-on-close job of
+    /// its own, which only makes its children die with it.
     #[test]
     fn this_host_contains_a_process() {
         assert_eq!(super::contain_this_process(), Ok(()));

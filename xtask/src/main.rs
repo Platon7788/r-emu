@@ -243,6 +243,9 @@ fn main() -> ExitCode {
         Some("bench") => run_bench(&args[1..]),
         // `<target> --time <seconds>`, and `--jobs` and `--corpus`; task FUZZ.
         Some("fuzz") => run_fuzz(&args[1..]),
+        // Hidden: the gate's pre-flight runs this as a child (GATELOCK fix
+        // round 2, m2).
+        Some(crate::job::PROBE_ARG) => crate::job::run_probe(),
         // `-- <cmd> [args]`: the command under the host lock; task GATELOCK.
         Some("host-lock") => crate::host_lock::run_host_lock(&args[1..]),
         // `--clean <name>`, `--clean --merged`, `--clean --main`; task HOSTGUARD.

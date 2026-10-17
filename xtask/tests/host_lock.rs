@@ -205,14 +205,23 @@ fn a_second_taker_proceeds_when_the_holder_is_killed_and_no_child_of_the_holder_
         .parse()
         .expect("the helper wrote its pid");
     assert!(alive(helper), "A's command {helper} runs while A holds");
+    // Its heartbeat moves while it lives (m8: judged by the heartbeat, not
+    // by the pid, which Windows may hand to an unrelated process).
+    let beat = scratch.path("a.ready.beat");
+    let beating = || {
+        let before = read(&beat);
+        std::thread::sleep(Duration::from_millis(500));
+        read(&beat) != before
+    };
+    assert!(beating(), "A's command beats while A holds");
     a.kill().unwrap();
     let _ = a.wait();
     finishes(&mut b, &scratch);
     let gone = Instant::now();
-    while alive(helper) && gone.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(100));
+    let mut survived = beating();
+    while survived && gone.elapsed() < Duration::from_secs(10) {
+        survived = beating();
     }
-    let survived = alive(helper);
     // Let an orphan, if there is one, exit before the scratch goes.
     fs::write(scratch.path("a.release"), "").unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -353,6 +362,19 @@ fn a_programdata_that_fails_for_another_reason_than_permission_is_refused_not_fa
     );
 }
 
+/// Fix round 2, m2: the pre-flight's job probe, as the gate runs it — a
+/// child `xtask __job-probe` — answers yes on this host.
+#[test]
+fn the_job_probe_answers_on_this_host() {
+    let output = Command::new(XTASK).arg("__job-probe").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("job-probe: this process is in a kill-on-close job"),
+        "{output:?}"
+    );
+}
+
 /// Not a test: the command the takers above hold the lock around.
 #[test]
 #[ignore = "run by the host-lock tests as their held command"]
@@ -361,8 +383,16 @@ fn helper_holds_until_released() {
         return;
     };
     fs::write(&ready, std::process::id().to_string()).unwrap();
+    // A heartbeat beside the ready file, rewritten every poll, so a test can
+    // tell this process is alive without asking the OS about a pid that
+    // may have been reused (fix round 2, m8).
+    let mut beat = ready.clone();
+    beat.push(".beat");
     let started = Instant::now();
+    let mut n = 0u64;
     while !Path::new(&release).exists() && started.elapsed() < Duration::from_secs(120) {
+        n += 1;
+        let _ = fs::write(&beat, n.to_string());
         std::thread::sleep(Duration::from_millis(50));
     }
 }

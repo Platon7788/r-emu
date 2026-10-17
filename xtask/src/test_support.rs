@@ -25,6 +25,7 @@ pub(crate) const CAPABLE: HostFacts = HostFacts {
     build_room: Room::PLENTY,
     temp_room: Room::PLENTY,
     admin_share: Ok(String::new()),
+    job: Ok(()),
 };
 
 /// A scratch metadata store under TEMP, removed on drop.

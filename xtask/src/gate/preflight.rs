@@ -118,6 +118,12 @@ pub(crate) struct HostFacts {
     /// I1). It needs the Server service, administrative shares not disabled
     /// (`AutoShareWks`), and the account allowed onto them over loopback.
     pub(crate) admin_share: Result<String, String>,
+    /// Whether a process on this host can put itself in a kill-on-close job
+    /// (task GATELOCK fix round 2, m2): the host lock's holder does so before
+    /// its tests, and a host that refuses — a CI runner or sandbox whose job
+    /// forbids nesting — would otherwise first be seen at step 4. Asked of a
+    /// child (`xtask __job-probe`), so the gate itself joins no job here.
+    pub(crate) job: Result<(), String>,
 }
 
 /// The host the administrative-share probe asks: `localhost`, or
@@ -187,6 +193,9 @@ impl HostFacts {
             build_room: build_room(&workspace_root()),
             temp_room: Room::measure(&temp_dir(), 0),
             admin_share: admin_share_of(&admin_share_host(), &temp_dir()),
+            job: std::env::current_exe()
+                .map_err(|e| format!("cannot name this executable to probe with: {e}"))
+                .and_then(|exe| crate::job::probe_in_child(&exe)),
         }
     }
 }
@@ -474,6 +483,15 @@ pub(crate) fn preflight(facts: HostFacts) -> Result<(), String> {
     if facts.admin_share.is_err() {
         missing.push(&share_line);
     }
+    let job_line = match &facts.job {
+        Ok(()) => String::new(),
+        Err(why) => format!(
+            "  - this host cannot put a process in a kill-on-close job ({why}): the host lock's holder joins one before its tests run, so that a gate killed by its pid takes its tests with it rather than releasing the lock while they run on (task GATELOCK, xtask/src/job.rs). Run the gate where nested jobs are allowed (Windows 8 or later, outside a job that forbids them)"
+        ),
+    };
+    if facts.job.is_err() {
+        missing.push(&job_line);
+    }
     let room_lines = room_problems(&facts.build_room, &facts.temp_room);
     missing.extend(room_lines.iter().map(String::as_str));
     if missing.is_empty() {
@@ -516,6 +534,25 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
         assert!(err.contains(r"\\no-such-host-2a1\D$\"), "{err}");
+    }
+
+    /// GATELOCK fix round 2, m2: a host that cannot contain a process in a
+    /// kill-on-close job is refused at the pre-flight by name; and the probe
+    /// answers `Err` for a binary that is not a job probe.
+    #[test]
+    fn a_host_that_cannot_contain_a_process_in_a_job_is_refused_by_name() {
+        let probed = crate::job::probe_in_child(Path::new(r"Q:\no\such\xtask.exe"));
+        assert!(probed.is_err(), "{probed:?}");
+        let err = preflight(HostFacts {
+            job: probed,
+            ..CAPABLE
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("cannot put a process in a kill-on-close job"),
+            "{err}"
+        );
+        assert!(err.contains(r"Q:\no\such\xtask.exe"), "{err}");
     }
 
     /// Task HOS: a host whose symbol store lacks a PDB a strict leg compares
@@ -801,9 +838,11 @@ mod tests {
                 used: 0,
             },
             admin_share: Err(r"\\localhost\C$\ does not answer: refused".to_string()),
+            job: Err("AssignProcessToJobObject(this process) failed: denied".to_string()),
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
+        assert!(err.contains("kill-on-close job"), "{err}");
         assert!(err.contains("D: has 0.0 GB free"), "{err}");
         assert!(err.contains("C: has 0.0 GB free"), "{err}");
         assert!(err.contains("LNK1104"), "{err}");
