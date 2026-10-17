@@ -339,41 +339,196 @@ fn unwritten_base(sites: usize) -> Vec<u8> {
 /// wall clock counted against the code.
 const EIGHT_THOUSAND_SITES_GUARD: Duration = Duration::from_secs(2);
 
+/// The two function sizes the growth is read between: eight times the sites.
+const GROWTH_SITES: [usize; 2] = [1_000, 8_000];
+
+/// Linear work is about eight times the cycles, quadratic sixty-four; solo
+/// the scan measures 4.5-5.7x (the fixed cost of the scan is in the 1,000).
+const GROWTH_LIMIT: u64 = 16;
+
+/// How many pairs of readings [`growth`] takes (task GATELOCK, ticket
+/// FLAKE-BUDGET).
+///
+/// One reading of each size was the instrument until 2026-10-16, when it
+/// read 16.1x beside a second gate. The thread's cycle clock (GATEFLAKE-A)
+/// keeps descheduled time out, but not a *slower* thread: a sibling on the
+/// other hyperthread of the core, a core clock that moved (the counter is
+/// the invariant TSC, so the same work is more ticks at a lower clock, and
+/// fewer once a busy host has every core clocked up), cache lines another
+/// process evicted — which costs the 8,000-site reading, whose working set
+/// is the larger, more than the 1,000-site one. Measured here: the
+/// 1,000-site reading alone spans 15-56 million ticks, the 8,000-site one
+/// 96-300 million, and the two move independently, so the worst single
+/// ratio is the cheapest small reading over the dearest large one.
+///
+/// So the readings are taken in pairs, the 1,000 sites then at once the
+/// 8,000 — the same host state, as near as two consecutive readings can
+/// be — and the verdict is on the pair whose ratio is least. The host only
+/// ever adds noise to a ratio in one pair or another; growth is in every
+/// pair. The least of each size taken separately is not the answer: it
+/// pairs the luckiest small reading with the luckiest large one, which are
+/// not the same host state either (it read 9.3x where the least pair read
+/// 4.2x, one run, one host).
+const GROWTH_SAMPLES: usize = 5;
+
+/// What [`growth`] measured.
+struct Growth {
+    /// Each pair of readings, 1,000 sites then 8,000, in the cycle clock's
+    /// own units.
+    pairs: Vec<[u64; 2]>,
+    /// The least reading of each size, in the cycle clock's own units.
+    least_cycles: [u64; 2],
+    /// The least CPU time of each size.
+    least_cpu: [Duration; 2],
+    /// How many readings of each size were taken: the floor is
+    /// [`GROWTH_SAMPLES`].
+    readings: [usize; 2],
+    /// Readings that read zero ticks: a clock that did not advance
+    /// measured nothing. Capped at none.
+    unmeasured: usize,
+}
+
+/// The per-site work of the scan over [`GROWTH_SITES`], [`GROWTH_SAMPLES`]
+/// readings of each in turn, with `extra(sites)` run inside each reading —
+/// nothing in the real test, a cost of the caller's choosing in the test
+/// that holds the bound to biting.
+fn growth(extra: impl Fn(usize)) -> Growth {
+    let images: Vec<Vec<u8>> = GROWTH_SITES.iter().map(|&s| unwritten_base(s)).collect();
+    let mut found = Growth {
+        pairs: Vec::new(),
+        least_cycles: [u64::MAX; 2],
+        least_cpu: [Duration::MAX; 2],
+        readings: [0; 2],
+        unmeasured: 0,
+    };
+    for _ in 0..GROWTH_SAMPLES {
+        let mut pair = [0u64; 2];
+        for (k, &sites) in GROWTH_SITES.iter().enumerate() {
+            let image = PeImage::load(&images[k]).unwrap();
+            let clock = thread_clock::Stopwatch::start();
+            let (_, diagnostics) =
+                pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
+            extra(sites);
+            let (on_cpu, spent, wall) = (clock.cpu(), clock.cycles(), clock.wall());
+            eprintln!(
+                "{sites} sites: {on_cpu:?} on this thread's CPU, {spent} cycles, {wall:?} wall"
+            );
+            assert!(
+                !diagnostics.by_code("PE0064").is_empty(),
+                "the scan ran to its summary"
+            );
+            found.readings[k] += 1;
+            if spent == 0 {
+                found.unmeasured += 1;
+                continue;
+            }
+            pair[k] = spent;
+            found.least_cycles[k] = found.least_cycles[k].min(spent);
+            found.least_cpu[k] = found.least_cpu[k].min(on_cpu);
+        }
+        if pair.iter().all(|&c| c > 0) {
+            found.pairs.push(pair);
+        }
+    }
+    found
+}
+
+impl Growth {
+    /// The pair whose ratio is least, and that ratio.
+    fn least_pair(&self) -> Option<([u64; 2], f64)> {
+        self.pairs
+            .iter()
+            .map(|&p| (p, p[1] as f64 / p[0] as f64))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+}
+
+/// The verdict on a [`Growth`]: `Err` naming what is wrong.
+fn growth_verdict(g: &Growth) -> Result<(), String> {
+    if g.readings != [GROWTH_SAMPLES; 2] {
+        return Err(format!(
+            "{:?} readings of {GROWTH_SITES:?} sites, below the floor of {GROWTH_SAMPLES} each",
+            g.readings
+        ));
+    }
+    if g.unmeasured > 0 {
+        return Err(format!(
+            "{} reading(s) of the thread's cycle clock did not advance: nothing was measured",
+            g.unmeasured
+        ));
+    }
+    let Some(([small, large], ratio)) = g.least_pair() else {
+        return Err("no pair of readings both advanced the clock".into());
+    };
+    if large >= small.saturating_mul(GROWTH_LIMIT) {
+        return Err(format!(
+            "1,000 sites {small} cycles, 8,000 sites {large} cycles of this thread (the least of {} pairs), {ratio:.1}x against {GROWTH_LIMIT}x: the work grew faster than the sites",
+            g.pairs.len()
+        ));
+    }
+    if g.least_cpu[1] >= EIGHT_THOUSAND_SITES_GUARD {
+        return Err(format!(
+            "8,000 sites took at least {:?} of this thread's CPU, above the guard {EIGHT_THOUSAND_SITES_GUARD:?}",
+            g.least_cpu[1]
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn the_work_per_site_does_not_grow_with_the_function() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cpu = Vec::new();
-    let mut cycles = Vec::new();
-    for sites in [1_000usize, 8_000] {
-        let file = unwritten_base(sites);
-        let image = PeImage::load(&file).unwrap();
-        let clock = thread_clock::Stopwatch::start();
-        let (_, diagnostics) =
-            pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap();
-        let (on_cpu, spent, wall) = (clock.cpu(), clock.cycles(), clock.wall());
-        eprintln!("{sites} sites: {on_cpu:?} on this thread's CPU, {spent} cycles, {wall:?} wall");
-        assert!(
-            !diagnostics.by_code("PE0064").is_empty(),
-            "the scan ran to its summary"
-        );
-        cpu.push(on_cpu);
-        cycles.push(spent);
-    }
-    assert!(
-        cpu[1] < EIGHT_THOUSAND_SITES_GUARD,
-        "8,000 sites took {:?} of this thread's CPU, above the guard {EIGHT_THOUSAND_SITES_GUARD:?}",
-        cpu[1]
+    let g = growth(|_| {});
+    let [small, large] = g.least_cycles;
+    eprintln!(
+        "least of {GROWTH_SAMPLES}: {small} and {large} cycles, ratio {:.2}",
+        large as f64 / small as f64
     );
+    if let Some((pair, ratio)) = g.least_pair() {
+        eprintln!(
+            "least pair of {GROWTH_SAMPLES}: {} and {} cycles, pair ratio {ratio:.2}",
+            pair[0], pair[1]
+        );
+    }
     // Eight times the sites: linear work is about eight times the cycles,
-    // quadratic sixty-four. On the thread's cycle clock rather than the wall
-    // clock (task GATEFLAKE-A), which does not count the time the host held
-    // the thread off, so the 200 ms that stood beside the factor for a noisy
-    // host is gone: a busy host no longer enters the reading at all.
+    // quadratic sixty-four. On the thread's cycle clock (task GATEFLAKE-A),
+    // which does not count the time the host held the thread off, and on
+    // the least of several back-to-back pairs (GATELOCK), whose two
+    // readings saw the same host. The least of each size apart is printed
+    // beside it for comparison and not judged.
+    if let Err(why) = growth_verdict(&g) {
+        panic!("{why}");
+    }
+}
+
+/// The bound stays a bound (GATELOCK): the instrument above, with a cost
+/// per site that grows with the function injected into every reading — a
+/// busy loop of `2 × sites` steps a site, so `2 × sites²` in all, at 1,000
+/// sites somewhat more than the scan's own work (at half that it read 28.0x
+/// on a loaded host, too near the limit for a test that must stay red) —
+/// reads red. Taking the least of
+/// several pairs removes the host's noise, not growth: a quadratic cost is
+/// in every pair. (The same instrument read 57.0x, red, with the I-1 fix
+/// reverted by hand — every site walking the function before it for its
+/// base register's writer — on 2026-10-17; that mutant is not kept.)
+#[test]
+fn the_per_site_bound_goes_red_on_a_cost_that_grows_with_the_function() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let g = growth(|sites| {
+        let mut x = 0u64;
+        for site in 0..sites {
+            for step in 0..2 * sites {
+                x = std::hint::black_box(x.wrapping_add((site ^ step) as u64));
+            }
+        }
+        std::hint::black_box(x);
+    });
+    let verdict = growth_verdict(&g);
+    eprintln!("with a quadratic cost injected: {verdict:?}");
+    let why = verdict.expect_err("a cost of sites² must read red");
     assert!(
-        cycles[1] < cycles[0].saturating_mul(16),
-        "1,000 sites {} cycles, 8,000 sites {} cycles of this thread: the work grew faster than the sites",
-        cycles[0],
-        cycles[1]
+        why.contains("the work grew faster than the sites"),
+        "red for the growth, not for another reason: {why}"
     );
 }
 
