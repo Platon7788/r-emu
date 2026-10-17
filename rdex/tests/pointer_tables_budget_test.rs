@@ -343,7 +343,8 @@ const EIGHT_THOUSAND_SITES_GUARD: Duration = Duration::from_secs(2);
 const GROWTH_SITES: [usize; 2] = [1_000, 8_000];
 
 /// Linear work is about eight times the cycles, quadratic sixty-four; solo
-/// the scan measures 4.5-5.7x (the fixed cost of the scan is in the 1,000).
+/// the judged figure is 7.1-7.7x (fix rounds 1 and 2: least of each size
+/// after a warm-up pair; the fixed cost of the scan is in the 1,000).
 const GROWTH_LIMIT: u64 = 16;
 
 /// How many pairs of readings [`growth`] judges (task GATELOCK, ticket
@@ -367,7 +368,8 @@ const GROWTH_LIMIT: u64 = 16;
 ///
 /// **The verdict is least(8,000) / least(1,000)** over the judged pairs:
 /// each size's work, each with the host's additions taken out as far as
-/// several readings can. Solo it reads 7.3-7.9x; the round's report has the
+/// several readings can. Solo it read 7.07-7.62x over 35 runs (fix round 1)
+/// and 7.51-7.69x in the re-review's three; the report has the
 /// distributions solo and loaded, and the median pair ratio beside it.
 const GROWTH_SAMPLES: usize = 5;
 
@@ -578,16 +580,24 @@ fn every_floor_of_the_growth_verdict_can_fail() {
     );
 }
 
-/// The scan of an 8,000-site function made again `sites / 4,000` times
-/// inside the reading — none at 1,000 sites, twice at 8,000 — so each site
-/// of the larger function costs three times what a site of the smaller one
-/// does: the work per site grows with the function, by a factor that reads
-/// about three times the warm ratio (7.3-7.9x), so about 22x, 1.4 times the
-/// limit (GATELOCK fix round 1, I1). The injected cost is the scan's own,
-/// so it moves with the host exactly as the work it imitates does.
-fn rescan_per_four_thousand_sites(big: &[u8]) -> impl Fn(usize) + '_ {
+/// The scan of an 8,000-site function made again `sites / 2,000` times
+/// inside the reading — none at 1,000 sites, four times at 8,000 — so each
+/// site of the larger function costs five times what a site of the smaller
+/// one does: the work per site grows with the function, by a factor that
+/// reads about five times the warm ratio (7.1-7.6x), so about 36x. The
+/// injected cost is the scan's own, so it moves with the host exactly as
+/// the work it imitates does.
+///
+/// Why five and not three (fix round 2, m3): the judge's own low bias under
+/// heavy load reaches about 0.69x of its median (the real test's loaded
+/// minimum 4.97 against a median of 7.17, fix round 1), and three times the
+/// per-site cost (about 22x) scaled by that is 17x — a 7 % margin, so a
+/// loaded host could have turned this test red for load, the class of red
+/// this task removes. Five times keeps the worst loaded reading at least
+/// about 1.5x above the limit; the figures are in the round's report.
+fn rescan_per_two_thousand_sites(big: &[u8]) -> impl Fn(usize) + '_ {
     move |sites| {
-        for _ in 0..sites / 4_000 {
+        for _ in 0..sites / 2_000 {
             let image = PeImage::load(big).unwrap();
             std::hint::black_box(
                 pointer_tables::pointer_tables_with_diagnostics(&image, None, &[]).unwrap(),
@@ -596,23 +606,24 @@ fn rescan_per_four_thousand_sites(big: &[u8]) -> impl Fn(usize) + '_ {
     }
 }
 
-/// I1: a regression just above the limit — each site of the 8,000-site
-/// function costing three times a site of the 1,000-site one, about 22x —
-/// reads red through the production judge. It replaces a `2 × sites²` busy
+/// I1: a regression above the limit — each site of the 8,000-site function
+/// costing five times a site of the 1,000-site one, about 36x (three times,
+/// about 22x, in fix round 1; raised in round 2, m3) — reads red through
+/// the production judge. It replaces a `2 × sites²` busy
 /// loop that read about 40x: a bound shown to bite only far above itself
 /// says nothing about the range a biased judge lets through, and the
-/// least-pair judge before this round read this regression green 5 times
-/// in 5 (it judged the cold pair, 14.8x). A gross regression still reads
+/// least-pair judge before fix round 1 read the three-times regression
+/// green 5 times in 5 (it judged the cold pair, 14.8x). A gross regression still reads
 /// red: reverting the I-1 fix by hand read 57.0x on 2026-10-17 (that
 /// mutant is not kept).
 #[test]
 fn the_per_site_bound_goes_red_just_above_the_limit() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let big = unwritten_base(8_000);
-    let g = growth(rescan_per_four_thousand_sites(&big));
+    let g = growth(rescan_per_two_thousand_sites(&big));
     let verdict = growth_verdict(&g);
-    eprintln!("with three times the work per site at 8,000 sites: {verdict:?}");
-    let why = verdict.expect_err("a per-site cost three times larger at 8,000 sites must read red");
+    eprintln!("with five times the work per site at 8,000 sites: {verdict:?}");
+    let why = verdict.expect_err("a per-site cost five times larger at 8,000 sites must read red");
     assert!(
         why.contains("the work grew faster than the sites"),
         "red for the growth, not for another reason: {why}"
