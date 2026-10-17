@@ -2,14 +2,19 @@
 //! host-lock` processes contend for one scratch lock path. The second waits,
 //! names the first in its waiting line, and proceeds when the first exits —
 //! and when the first is killed, the crash case, because the OS releases a
-//! dead process's lock. A nested taker of the path its parent holds does not
-//! wait on itself.
+//! dead process's lock, and the first's command dies with it (fix round 1,
+//! I3: the holder's children are in a kill-on-close job). A nested taker of
+//! the path its parent holds does not wait on itself; a stale or foreign
+//! `REMU64_HOST_LOCK_HELD` takes nothing for granted (fix round 1, I2, M2).
+//! The fallback from ProgramData happens on a refusal of permission only
+//! (fix round 1, I4).
 //!
 //! The command each holds is this test binary itself, re-run on the ignored
-//! [`helper_holds_until_released`]: it says it started by creating a file,
-//! and exits when another file appears (or after two minutes, so an orphan
-//! never outlives the run).
+//! [`helper_holds_until_released`]: it says it started by writing its pid to
+//! a file, and exits when another file appears (or after two minutes, so an
+//! orphan never outlives the run).
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,6 +23,7 @@ use std::time::{Duration, Instant};
 const XTASK: &str = env!("CARGO_BIN_EXE_xtask");
 const READY: &str = "GATELOCK_HELPER_READY";
 const RELEASE: &str = "GATELOCK_HELPER_RELEASE";
+const HELD: &str = "REMU64_HOST_LOCK_HELD";
 
 /// A scratch directory under TEMP, removed on drop.
 struct Scratch(PathBuf);
@@ -41,8 +47,9 @@ impl Drop for Scratch {
 }
 
 /// `cargo xtask host-lock -- <this binary> helper`, on `lock`, its stderr
-/// to `<tag>.err`.
-fn host_lock(scratch: &Scratch, lock: &Path, tag: &str) -> Child {
+/// to `<tag>.err`, with `env` set on top (an empty value removes the
+/// variable).
+fn host_lock(scratch: &Scratch, lock: &Path, tag: &str, env: &[(&str, OsString)]) -> Child {
     let mut command = Command::new(XTASK);
     command
         .args(["host-lock", "--"])
@@ -54,11 +61,18 @@ fn host_lock(scratch: &Scratch, lock: &Path, tag: &str) -> Child {
             "--quiet",
         ])
         .env("REMU64_HOST_LOCK", lock)
-        .env_remove("REMU64_HOST_LOCK_HELD")
+        .env_remove(HELD)
         .env(READY, scratch.path(&format!("{tag}.ready")))
         .env(RELEASE, scratch.path(&format!("{tag}.release")))
         .stdout(Stdio::null())
         .stderr(fs::File::create(scratch.path(&format!("{tag}.err"))).unwrap());
+    for (key, value) in env {
+        if value.is_empty() {
+            command.env_remove(key);
+        } else {
+            command.env(key, value);
+        }
+    }
     command.spawn().unwrap()
 }
 
@@ -74,11 +88,25 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
+/// Whether a process with this pid is alive, by `tasklist` (a query; it
+/// stops nothing).
+fn alive(pid: u32) -> bool {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
 /// Starts A and waits until it holds the lock; starts B and waits until it
 /// says it is waiting. Returns both, B's waiting line checked.
-fn contend(scratch: &Scratch) -> (Child, Child) {
+fn contend(
+    scratch: &Scratch,
+    a_env: &[(&str, OsString)],
+    b_env: &[(&str, OsString)],
+) -> (Child, Child) {
     let lock = scratch.path("host.lock");
-    let mut a = host_lock(scratch, &lock, "a");
+    let mut a = host_lock(scratch, &lock, "a", a_env);
     wait_for(
         "A holds the lock and starts its command",
         Duration::from_secs(60),
@@ -89,12 +117,19 @@ fn contend(scratch: &Scratch) -> (Child, Child) {
                     read(&scratch.path("a.err"))
                 );
             }
-            scratch.path("a.ready").exists()
+            !read(&scratch.path("a.ready")).is_empty()
         },
     );
     fs::write(scratch.path("b.release"), "").unwrap();
-    let mut b = host_lock(scratch, &lock, "b");
+    let mut b = host_lock(scratch, &lock, "b", b_env);
     wait_for("B prints its waiting line", Duration::from_secs(30), || {
+        if let Some(status) = b.try_wait().unwrap() {
+            panic!(
+                "B exited with {status} while A held the lock, without waiting:\nA:\n{}\nB:\n{}",
+                read(&scratch.path("a.err")),
+                read(&scratch.path("b.err"))
+            );
+        }
         read(&scratch.path("b.err")).contains("host-lock: waiting for")
     });
     // Waiting, not finished, and its command not started.
@@ -146,7 +181,7 @@ fn finishes(b: &mut Child, scratch: &Scratch) {
 #[test]
 fn a_second_taker_waits_names_the_holder_and_proceeds_when_it_exits() {
     let scratch = Scratch::new("exit");
-    let (mut a, mut b) = contend(&scratch);
+    let (mut a, mut b) = contend(&scratch, &[], &[]);
     fs::write(scratch.path("a.release"), "").unwrap();
     assert!(
         a.wait().unwrap().success(),
@@ -156,18 +191,74 @@ fn a_second_taker_waits_names_the_holder_and_proceeds_when_it_exits() {
     finishes(&mut b, &scratch);
 }
 
+/// The crash case: A is killed by its own pid alone, without `/T`, the way
+/// this project's rules stop a process. A dies without unlocking or
+/// deleting its sidecar; B proceeds; and A's command does not live on
+/// beside B's — the lock's exclusion is not ended early by a holder that
+/// died before its work did (fix round 1, I3).
 #[test]
-fn a_second_taker_proceeds_when_the_holder_is_killed() {
+fn a_second_taker_proceeds_when_the_holder_is_killed_and_no_child_of_the_holder_survives() {
     let scratch = Scratch::new("kill");
-    let (mut a, mut b) = contend(&scratch);
-    // The crash case: A dies without unlocking or deleting its sidecar.
-    // Its command lives on as an orphan and must not hold the lock.
+    let (mut a, mut b) = contend(&scratch, &[], &[]);
+    let helper: u32 = read(&scratch.path("a.ready"))
+        .trim()
+        .parse()
+        .expect("the helper wrote its pid");
+    assert!(alive(helper), "A's command {helper} runs while A holds");
     a.kill().unwrap();
     let _ = a.wait();
     finishes(&mut b, &scratch);
+    let gone = Instant::now();
+    while alive(helper) && gone.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let survived = alive(helper);
+    // Let an orphan, if there is one, exit before the scratch goes.
     fs::write(scratch.path("a.release"), "").unwrap();
-    // Give the orphan its 50 ms poll to see the release and exit.
     std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !survived,
+        "A's command (pid {helper}) outlived A by 10 s: the lock was released while its work ran on"
+    );
+}
+
+/// I2: a `REMU64_HOST_LOCK_HELD` naming this path, with nobody holding it
+/// (a value leaked into a shell, an orphan of a dead holder), is a stale
+/// claim. A takes the lock for real, so B waits for it.
+#[test]
+fn a_stale_held_claim_with_no_holder_still_takes_the_lock() {
+    let scratch = Scratch::new("stale");
+    let lock = scratch.path("host.lock");
+    let (mut a, mut b) = contend(&scratch, &[(HELD, lock.clone().into_os_string())], &[]);
+    let a_err = read(&scratch.path("a.err"));
+    assert!(
+        a_err.contains("stale"),
+        "A says the claim was stale: {a_err}"
+    );
+    fs::write(scratch.path("a.release"), "").unwrap();
+    assert!(
+        a.wait().unwrap().success(),
+        "{}",
+        read(&scratch.path("a.err"))
+    );
+    finishes(&mut b, &scratch);
+}
+
+/// M2: a `REMU64_HOST_LOCK_HELD` naming *another* path claims nothing about
+/// this one: B still contends — the case of a scratch-path test run inside
+/// a gate that holds the machine's lock.
+#[test]
+fn a_held_claim_on_another_path_still_contends() {
+    let scratch = Scratch::new("other");
+    let other = scratch.path("other.lock");
+    let (mut a, mut b) = contend(&scratch, &[], &[(HELD, other.into_os_string())]);
+    fs::write(scratch.path("a.release"), "").unwrap();
+    assert!(
+        a.wait().unwrap().success(),
+        "{}",
+        read(&scratch.path("a.err"))
+    );
+    finishes(&mut b, &scratch);
 }
 
 #[test]
@@ -185,7 +276,7 @@ fn a_nested_taker_of_its_parents_path_does_not_wait_on_it() {
             "--quiet",
         ])
         .env("REMU64_HOST_LOCK", &lock)
-        .env_remove("REMU64_HOST_LOCK_HELD")
+        .env_remove(HELD)
         .env(READY, scratch.path("n.ready"))
         .env(RELEASE, scratch.path("n.release"))
         .stdout(Stdio::null())
@@ -197,6 +288,46 @@ fn a_nested_taker_of_its_parents_path_does_not_wait_on_it() {
     assert!(scratch.path("n.ready").exists(), "{err}");
 }
 
+/// I4: the lock falls back from `%ProgramData%` to `%LOCALAPPDATA%` only
+/// when ProgramData refuses permission. Any other failure — here the
+/// directory cannot be created, because a file is in its way — refuses by
+/// name rather than taking a lock in a place no other session looks.
+#[test]
+fn a_programdata_that_fails_for_another_reason_than_permission_is_refused_not_fallen_from() {
+    let scratch = Scratch::new("fallback");
+    fs::write(scratch.path("blocker"), "a file, not a directory").unwrap();
+    let local = scratch.path("local");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(scratch.path("f.release"), "").unwrap();
+    let output = Command::new(XTASK)
+        .args(["host-lock", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "helper_holds_until_released",
+            "--ignored",
+            "--quiet",
+        ])
+        .env_remove("REMU64_HOST_LOCK")
+        .env_remove(HELD)
+        .env("ProgramData", scratch.path("blocker"))
+        .env("LOCALAPPDATA", &local)
+        .env(READY, scratch.path("f.ready"))
+        .env(RELEASE, scratch.path("f.release"))
+        .stdout(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && !scratch.path("f.ready").exists(),
+        "a ProgramData that cannot hold the lock for a reason other than permission must refuse, not fall back: {err}"
+    );
+    assert!(
+        err.contains("blocker") && !local.join("remu64").join("host.lock").exists(),
+        "the refusal names ProgramData's path and no lock was placed in LOCALAPPDATA: {err}"
+    );
+}
+
 /// Not a test: the command the takers above hold the lock around.
 #[test]
 #[ignore = "run by the host-lock tests as their held command"]
@@ -204,7 +335,7 @@ fn helper_holds_until_released() {
     let (Some(ready), Some(release)) = (std::env::var_os(READY), std::env::var_os(RELEASE)) else {
         return;
     };
-    fs::write(&ready, "").unwrap();
+    fs::write(&ready, std::process::id().to_string()).unwrap();
     let started = Instant::now();
     while !Path::new(&release).exists() && started.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(50));
