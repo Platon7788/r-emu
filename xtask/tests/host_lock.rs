@@ -244,6 +244,31 @@ fn a_stale_held_claim_with_no_holder_still_takes_the_lock() {
     finishes(&mut b, &scratch);
 }
 
+/// Fix round 2, m5: a claim on this very path that is not *this holder's*
+/// — a value copied by hand into a profile or an agent's environment, while
+/// an unrelated process holds the lock — is foreign, and B waits. Two
+/// spellings: the bare path (round 1's whole claim, and what a copied log
+/// line gives), and the path with a pid that is not the holder's.
+#[test]
+fn a_claim_on_this_path_that_is_not_the_holders_waits() {
+    for (tag, claim) in [("bare", None), ("pid", Some(1u32))] {
+        let scratch = Scratch::new(&format!("foreign-{tag}"));
+        let lock = scratch.path("host.lock");
+        let mut value = lock.clone().into_os_string();
+        if let Some(pid) = claim {
+            value.push(format!("|{pid}"));
+        }
+        let (mut a, mut b) = contend(&scratch, &[], &[(HELD, value)]);
+        fs::write(scratch.path("a.release"), "").unwrap();
+        assert!(
+            a.wait().unwrap().success(),
+            "{}",
+            read(&scratch.path("a.err"))
+        );
+        finishes(&mut b, &scratch);
+    }
+}
+
 /// M2: a `REMU64_HOST_LOCK_HELD` naming *another* path claims nothing about
 /// this one: B still contends — the case of a scratch-path test run inside
 /// a gate that holds the machine's lock.
