@@ -420,6 +420,278 @@ mod host {
         /// The live process's `MEM_MAPPED` regions with no backing file
         /// (`GetMappedFileNameW` names none): views of shared sections.
         unnamed_mapped: Vec<(u64, u64)>,
+        /// The live memory map walked again after C3 was written, before the
+        /// child is released (task XCAP-VOLATILE): with C1's walk and the two
+        /// dumps' memory-info lists, each region's state at every capture's
+        /// moment.
+        after: Vec<SnapshotRegion>,
+        /// The pointers C1's bytes give to shared mappings, which name them.
+        known: Vec<KnownPointer>,
+        /// The reads of those pointers that could not be made (cap 0).
+        known_unmeasured: Vec<String>,
+    }
+
+    // =======================================================================
+    // Which mapping a region is (task XCAP-VOLATILE)
+    // =======================================================================
+
+    /// A pointer the process itself keeps to a shared mapping, read from
+    /// C1's bytes: the mapping whose allocation holds it is named by it.
+    struct KnownPointer {
+        what: String,
+        value: u64,
+    }
+
+    /// PEB fields that point at mappings, by world: `(name, offset in the
+    /// 64-bit PEB, offset in the 32-bit PEB)`.
+    const PEB_MAPPINGS: [(&str, u64, u64); 8] = [
+        ("ApiSetMap", 0x68, 0x38),
+        ("ReadOnlySharedMemoryBase (csrss's shared section)", 0x88, 0x4c),
+        ("SharedData", 0x90, 0x50),
+        ("ReadOnlyStaticServerData", 0x98, 0x54),
+        ("AnsiCodePageData", 0xa0, 0x58),
+        ("OemCodePageData", 0xa8, 0x5c),
+        ("UnicodeCaseTableData", 0xb0, 0x60),
+        ("GdiSharedHandleTable (win32k's GDI handle table)", 0xf8, 0x94),
+    ];
+
+    /// user32's `gSharedInfo` (`SHAREDINFO`) fields that point into
+    /// win32k's shared section, in words: `psi`, `aheList`, `pDispInfo`.
+    const SHARED_INFO_FIELDS: [(&str, u64); 3] = [
+        ("user32!gSharedInfo.psi (win32k's SERVERINFO)", 0),
+        ("user32!gSharedInfo.aheList (win32k's USER handle table)", 1),
+        ("user32!gSharedInfo.pDispInfo (win32k's DISPLAYINFO)", 3),
+    ];
+
+    /// The pointers C1's bytes give to shared mappings, and every read that
+    /// could not be made (the "could not measure" bucket, cap 0).
+    fn known_pointers(c1: &ProcessSnapshot, x86: bool) -> (Vec<KnownPointer>, Vec<String>) {
+        let memory = c1.memory(OriginSet::CURRENT);
+        let read = |at: u64, word: u64| -> Option<u64> {
+            let mut bytes = [0u8; 8];
+            memory.read(at, &mut bytes[..word as usize]).ok()?;
+            Some(u64::from_le_bytes(bytes))
+        };
+        let mut known = Vec::new();
+        let mut unmeasured = Vec::new();
+        let blocks = c1.environment_blocks();
+        let mut worlds = vec![(64u64, blocks.peb64())];
+        if x86 {
+            worlds.push((32, blocks.peb32()));
+        }
+        for (width, peb) in worlds {
+            let Some(peb) = peb else {
+                unmeasured.push(format!("the {width}-bit PEB is not proven in C1"));
+                continue;
+            };
+            for (name, at64, at32) in PEB_MAPPINGS {
+                let (at, word) = if width == 64 { (at64, 8) } else { (at32, 4) };
+                match read(peb + at, word) {
+                    Some(0) => {}
+                    Some(value) => known.push(KnownPointer {
+                        what: format!("PEB{width}.{name}"),
+                        value,
+                    }),
+                    None => unmeasured.push(format!("PEB{width}+{at:#x} ({name}) unreadable")),
+                }
+            }
+        }
+        // user32's gSharedInfo. Its fields are 64-bit words in both worlds:
+        // the WoW64 user32 keeps win32k's 64-bit layout (measured 2026-10-17:
+        // read as 32-bit words, the x86 leg's `psi` was followed by a zero
+        // high half where `aheList` was expected).
+        let word = 8;
+        match c1
+            .modules()
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case("user32.dll"))
+        {
+            None => unmeasured.push("user32.dll is not among C1's modules".into()),
+            Some(user32) => match rdex::read_pe_exports_from_memory(&memory, user32.base) {
+                Err(error) => unmeasured.push(format!("user32's exports: {error:#}")),
+                Ok(exports) => {
+                    let shared = exports.iter().find_map(|export| {
+                        match (export.names().any(|n| n == "gSharedInfo"), &export.target) {
+                            (true, rdex::PeExportTarget::Address { rva }) => {
+                                Some(user32.base + u64::from(*rva))
+                            }
+                            _ => None,
+                        }
+                    });
+                    match shared {
+                        None => unmeasured.push("user32 exports no gSharedInfo".into()),
+                        Some(at) => {
+                            for (name, index) in SHARED_INFO_FIELDS {
+                                match read(at + index * word, word) {
+                                    Some(0) => {}
+                                    Some(value) => known.push(KnownPointer {
+                                        what: name.to_string(),
+                                        value,
+                                    }),
+                                    None => unmeasured.push(format!("{name} unreadable")),
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        // The desktop heap: each thread's CLIENTINFO.pDeskInfo, in the TEB's
+        // Win32ClientInfo (64-bit TEB +0x800, field +0x20; 32-bit TEB +0x6cc,
+        // field +0x18). Null for a thread that never called USER.
+        for thread in c1.threads() {
+            let mut tebs = Vec::new();
+            if x86 {
+                tebs.extend(thread.teb64.map(|t| (t, 0x820u64, 8u64, "TEB64")));
+                tebs.extend(thread.teb.map(|t| (t, 0x6e4u64, 4u64, "TEB32")));
+            } else {
+                tebs.extend(thread.teb.map(|t| (t, 0x820u64, 8u64, "TEB64")));
+            }
+            for (teb, at, word, which) in tebs {
+                match read(teb + at, word) {
+                    Some(0) => {}
+                    Some(value) => known.push(KnownPointer {
+                        what: format!(
+                            "the desktop heap ({which} Win32ClientInfo.pDeskInfo, thread {})",
+                            thread.id
+                        ),
+                        value,
+                    }),
+                    None => unmeasured.push(format!(
+                        "thread {}'s {which} Win32ClientInfo.pDeskInfo unreadable",
+                        thread.id
+                    )),
+                }
+            }
+        }
+        (known, unmeasured)
+    }
+
+    /// The row of `rows` holding `address`.
+    fn row_at(rows: Option<&[SnapshotRegion]>, address: u64) -> Option<&SnapshotRegion> {
+        rows?
+            .iter()
+            .find(|r| r.base <= address && address < r.base + r.size)
+    }
+
+    /// `[first, end)` of the allocation `base` in `rows`: every row of it.
+    fn allocation_extent(rows: Option<&[SnapshotRegion]>, base: u64) -> Option<(u64, u64)> {
+        let rows: Vec<&SnapshotRegion> = rows?
+            .iter()
+            .filter(|r| r.allocation_base == Some(base))
+            .collect();
+        Some((
+            rows.iter().map(|r| r.base).min()?,
+            rows.iter().map(|r| r.base + r.size).max()?,
+        ))
+    }
+
+    fn row_phrase(row: Option<&SnapshotRegion>) -> String {
+        match row {
+            Some(row) => format!(
+                "{:#x}+{:#x} {:?} {:?} protect {:x?} allocation {:x?}",
+                row.base, row.size, row.state, row.kind, row.protect, row.allocation_base
+            ),
+            None => "no row".into(),
+        }
+    }
+
+    /// The allocation holding `address` (by C2's map, else C1's, else the
+    /// walk after), with its extent in that map.
+    fn allocation_of(c: &Captures, address: u64) -> Option<(u64, u64, u64)> {
+        for rows in [c.c2.regions(), c.c1.regions(), Some(&c.after[..])] {
+            if let Some(base) = row_at(rows, address).and_then(|r| r.allocation_base)
+                && let Some((start, end)) = allocation_extent(rows, base)
+            {
+                return Some((base, start, end));
+            }
+        }
+        None
+    }
+
+    /// The known pointers that land in the allocation holding `address`.
+    fn names_of(c: &Captures, address: u64) -> Vec<String> {
+        let Some((_, start, end)) = allocation_of(c, address) else {
+            return Vec::new();
+        };
+        c.known
+            .iter()
+            .filter(|k| start <= k.value && k.value < end)
+            .map(|k| format!("{} = {:#x}", k.what, k.value))
+            .collect()
+    }
+
+    /// Which mapping `address` is, and its pages' state at every capture's
+    /// moment: C1's walk, C2's and C3's memory-info lists, the walk after.
+    fn describe(c: &Captures, address: u64) -> String {
+        let names = names_of(c, address);
+        let unnamed = c
+            .unnamed_mapped
+            .iter()
+            .any(|&(s, e)| s <= address && address < e);
+        format!(
+            "{address:#x} is {}; allocation {}; GetMappedFileNameW at C1: {}; C1 {}; C2 {}; C3 {}; after {}",
+            if names.is_empty() {
+                "named by no known pointer".to_string()
+            } else {
+                names.join(", ")
+            },
+            match allocation_of(c, address) {
+                Some((base, start, end)) => format!("{base:#x} spanning [{start:#x}, {end:#x})"),
+                None => "unknown".into(),
+            },
+            if unnamed {
+                "no file (ERROR_FILE_INVALID)"
+            } else {
+                "not an unnamed committed view"
+            },
+            row_phrase(row_at(c.c1.regions(), address)),
+            row_phrase(row_at(c.c2.regions(), address)),
+            row_phrase(row_at(c.c3.regions(), address)),
+            row_phrase(row_at(Some(&c.after[..]), address)),
+        )
+    }
+
+    /// The live memory map, rows only (no bytes read).
+    fn query_map(process: Handle, top: u64) -> Vec<SnapshotRegion> {
+        let mut rows = Vec::new();
+        let mut at = 0u64;
+        while at < top {
+            let mut info = ffi::MemoryBasicInformation::default();
+            // SAFETY: a live process handle and an out-parameter of the size passed.
+            let got = unsafe {
+                ffi::VirtualQueryEx(
+                    process,
+                    at as usize as *const c_void,
+                    &mut info,
+                    std::mem::size_of::<ffi::MemoryBasicInformation>(),
+                )
+            };
+            if got == 0 || info.region_size == 0 {
+                break;
+            }
+            let end = info.base_address.saturating_add(info.region_size).min(top);
+            let state = match info.state {
+                MEM_COMMIT => RegionState::Committed,
+                MEM_RESERVE => RegionState::Reserved,
+                _ => RegionState::Free,
+            };
+            let mut row = SnapshotRegion::new(info.base_address, end - info.base_address, state);
+            if info.state != MEM_FREE {
+                row = row
+                    .protect(info.protect)
+                    .allocation_base(info.allocation_base);
+                row = match info.kind {
+                    0x100_0000 => row.kind(RegionKind::Image),
+                    0x4_0000 => row.kind(RegionKind::Mapped),
+                    0x2_0000 => row.kind(RegionKind::Private),
+                    _ => row,
+                };
+            }
+            rows.push(row);
+            at = end;
+        }
+        rows
     }
 
     fn fixture(target: Target) -> Result<PathBuf, String> {
@@ -980,6 +1252,7 @@ mod host {
                 ));
             }
         }
+        let after = query_map(process, leg.top());
         drop(child);
 
         let image = PeImage::load_at(
@@ -996,6 +1269,7 @@ mod host {
             rdex::PeExportTarget::Address { rva } => rva + CONTROL_OFFSET,
             other => return Err(format!("rdex_rdata_mark is {other:?}")),
         };
+        let (known, known_unmeasured) = known_pointers(&c1, leg.x86);
         Ok(Captures {
             c1,
             c2,
@@ -1010,6 +1284,9 @@ mod host {
             witness_dll: dll,
             stack64_bases,
             unnamed_mapped,
+            after,
+            known,
+            known_unmeasured,
         })
     }
 
@@ -1028,6 +1305,9 @@ mod host {
         a1_volatile_bytes: Vec<u64>,
         /// The longest run each VOLATILE row excused (fix round 2).
         a1_volatile_longest: Vec<u64>,
+        /// Per VOLATILE row and allocation base: runs, bytes, and the first
+        /// differing address (task XCAP-VOLATILE: which mapping took them).
+        a1_volatile_by_allocation: BTreeMap<(usize, u64), (u64, u64, u64)>,
         a3_bytes: u64,
         a4_differing: BTreeMap<String, u64>,
         a5_spans: BTreeMap<String, usize>,
@@ -1150,6 +1430,13 @@ mod host {
         }
     }
 
+    /// C2's row and module for `address`, then which mapping it is and its
+    /// state at every capture (task XCAP-VOLATILE: a red names the region's
+    /// kind, not only its address).
+    fn region_and_mapping(c: &Captures, address: u64) -> String {
+        format!("{}; {}", region_of(&c.c2, address), describe(c, address))
+    }
+
     /// A1: wherever two captures both hold bytes, the bytes are equal, but in
     /// a [`VOLATILE`] row.
     fn a1(c: &Captures, report: &mut Report) {
@@ -1193,12 +1480,20 @@ mod host {
                                 report.a1_volatile_bytes[row] += run;
                                 report.a1_volatile_longest[row] =
                                     report.a1_volatile_longest[row].max(run);
+                                let allocation =
+                                    allocation_of(c, address).map_or(0, |(base, _, _)| base);
+                                let tally = report
+                                    .a1_volatile_by_allocation
+                                    .entry((row, allocation))
+                                    .or_insert((0, 0, address));
+                                tally.0 += 1;
+                                tally.1 += run;
                                 if run > VOLATILE[row].max_run_bytes {
                                     report.failures.push(format!(
                                         "A1: {} and {} differ in one run of {run} bytes at {address:#x} ({}), longer than the VOLATILE row's {} for one run: {}",
                                         named[i].0,
                                         named[j].0,
-                                        region_of(&c.c2, address),
+                                        region_and_mapping(c, address),
                                         VOLATILE[row].max_run_bytes,
                                         VOLATILE[row].evidence
                                     ));
@@ -1209,7 +1504,7 @@ mod host {
                                 named[i].0,
                                 named[j].0,
                                 at + k as u64,
-                                region_of(&c.c2, address),
+                                region_and_mapping(c, address),
                                 &x[run_start..k.min(run_start + 16)],
                                 &y[run_start..k.min(run_start + 16)]
                             )),
@@ -1235,8 +1530,10 @@ mod host {
         ] {
             for (start, end) in subtract(a, b) {
                 report.failures.push(format!(
-                    "A2: [{start:#x}, {end:#x}) is captured by {what}: {:?} in C2's map",
-                    c.c2.origin_at(start)
+                    "A2: [{start:#x}, {end:#x}) is captured by {what}: {:?} in C2's map; first page: {}; last page: {}",
+                    c.c2.origin_at(start),
+                    describe(c, start),
+                    describe(c, end - 1)
                 ));
             }
         }
@@ -2035,14 +2332,53 @@ mod host {
             }
         }
         // The VOLATILE rows' caps, in bytes (review B I6).
-        for (row, &bytes) in VOLATILE.iter().zip(&report.a1_volatile_bytes) {
+        // Per allocation, named (task XCAP-VOLATILE).
+        let by_allocation = |index: usize| -> Vec<String> {
+            report
+                .a1_volatile_by_allocation
+                .iter()
+                .filter(|((row, _), _)| *row == index)
+                .map(|((_, base), (runs, bytes, first))| {
+                    format!(
+                        "allocation {base:#x}: {runs} runs, {bytes} bytes; {}",
+                        describe(&captures, *first)
+                    )
+                })
+                .collect()
+        };
+        let mut cap_failures = Vec::new();
+        for (index, (row, &bytes)) in VOLATILE.iter().zip(&report.a1_volatile_bytes).enumerate() {
             if bytes > row.cap_bytes {
-                report.failures.push(format!(
-                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}: {}",
-                    row.cap_bytes, row.evidence
+                cap_failures.push(format!(
+                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}, by mapping: [{}]: {}",
+                    row.cap_bytes,
+                    by_allocation(index).join(" | "),
+                    row.evidence
                 ));
             }
         }
+        report.failures.extend(cap_failures);
+        if !captures.known_unmeasured.is_empty() {
+            report.failures.push(format!(
+                "the pointers that name shared mappings could not all be read (cap 0): {:?}",
+                captures.known_unmeasured
+            ));
+        }
+        for index in 0..VOLATILE.len() {
+            for line in by_allocation(index) {
+                eprintln!("{}: VOLATILE row {index} by mapping: {line}", leg.label);
+            }
+        }
+        eprintln!(
+            "{}: known pointers: {}",
+            leg.label,
+            captures
+                .known
+                .iter()
+                .map(|k| format!("{} = {:#x}", k.what, k.value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         // The x86 call stacks not measurable: at most every thread, and none
         // on the x64 leg (review B I4).
         if report.readers_excused > report.eat_modified.len() {
