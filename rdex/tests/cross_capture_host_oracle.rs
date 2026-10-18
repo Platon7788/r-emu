@@ -331,10 +331,9 @@ mod host {
         /// The Control Flow Guard bitmap of the leg's world: the allocation
         /// whose base and size are a word pair of the child's
         /// `ntdll!LdrSystemDllInitBlock` (`CfgBitMap`/`CfgBitMapSize`, or
-        /// the WoW64 pair), read live at C1. **Named, not excused**: it has
-        /// no VOLATILE row of its own, so its runs still go to the unnamed
-        /// row and its 256-byte run limit (2026-10-18: its writer was not
-        /// reproduced by loading fresh DLLs; awaiting a ruling).
+        /// the WoW64 pair), read live at C1. Its row was accepted by the
+        /// controller's ruling of 2026-10-18. Its writer is not reproduced:
+        /// loading fresh DLLs did not do it (ticket CFG-WRITER).
         CfgBitmap,
     }
 
@@ -494,6 +493,13 @@ mod host {
             max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
         },
         Volatile {
+            rule: Rule::Shared(SharedRegion::CfgBitmap),
+            evidence: CFG_BITMAP_EVIDENCE,
+            written_by: "the kernel, through the CFG bitmap's shared section (the writer is not yet named: ticket CFG-WRITER)",
+            cap_bytes: VOLATILE_CAP_CFG_BITMAP,
+            max_run_bytes: VOLATILE_MAX_RUN_CFG_BITMAP,
+        },
+        Volatile {
             rule: Rule::UnnamedMappedReadOnly,
             evidence: "views of pagefile-backed shared sections mapped PAGE_READONLY into the process change while every thread of the process is suspended: the process cannot write them, so their writer is outside it. Measured (2a1 and its fix round 1): regions of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs (win32k's and csrss's shared GUI state, mapped read-only into every GUI process), and on x64 one 0x5d000 row of the allocation at 0x7df5... (the CFG bitmap, which the kernel writes when any process maps an image that shares it). A view of a file (GetMappedFileNameW names one: the *.nls tables, the locale data) is not in this row",
             written_by: "another process or the kernel, through the shared section",
@@ -556,6 +562,21 @@ mod host {
     const VOLATILE_CAP_DESKTOP_HEAP: u64 = 256 * 1024;
     const VOLATILE_CAP_USER_TABLE: u64 = 20 * 1024;
     const VOLATILE_CAP_GDI_TABLE: u64 = 12 * 1024;
+    /// The CFG bitmap (task XCAP-VOLATILE fix round 1, the controller's
+    /// ruling of 2026-10-18).
+    ///
+    /// Measured on x64: about 9 red runs in 300 under every condition, idle
+    /// included. Single runs were 384 to 3,072 bytes, 0x400-aligned. The
+    /// worst x64 total known is 3,072 bytes, the one run of `idle-19`
+    /// (2026-10-17); gate 3's three runs held 2,368. The cap is 1.5 times
+    /// 3,072. The x86 leg's WoW64 bitmap has never differed by a run over
+    /// 256 bytes, and it gets the same row.
+    ///
+    /// The run limit is one page: a run longer than a page is still red
+    /// (`a_cfg_bitmap_run_longer_than_a_page_is_red`).
+    const CFG_BITMAP_EVIDENCE: &str = "the CFG bitmap (the mapped allocation whose base and size are the child's ntdll!LdrSystemDllInitBlock CfgBitMap pair, x64 +0xb8, the WoW64 leg +0xc8): the process is parked and the pages are read-only to it, so their writer is outside the process; an offset error in rdex's reader would show in the regions no row excuses. Measured 2026-10-17 and 18: about 9 x64 runs in 300 differ here, under every condition, in single runs of 384 to 3,072 bytes, 0x400-aligned";
+    const VOLATILE_CAP_CFG_BITMAP: u64 = 3072 * 3 / 2;
+    const VOLATILE_MAX_RUN_CFG_BITMAP: u64 = PAGE;
     /// A2: the most pages one leg may see committed at the end of a region
     /// that may grow. Measured 2026-10-17: one page in every case beside the
     /// churn helper. The gatelock run's failure (`gl-p2.log:2056`) had 11
