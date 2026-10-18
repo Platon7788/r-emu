@@ -2878,14 +2878,55 @@ mod host {
                     region.name()
                 ));
             }
-            let pages = report.a2_growth_pages.get(&region).copied().unwrap_or(0);
-            if pages > region.growth_cap_pages() {
-                report.failures.push(format!(
+        }
+        let over = growth_over_cap(&report.a2_growth_pages);
+        report.failures.extend(over);
+    }
+
+    /// A2's growth caps: a failure for each region with more pages committed
+    /// at its end after C1 than [`SharedRegion::growth_cap_pages`] allows (0
+    /// for a region that may not grow).
+    fn growth_over_cap(growth: &BTreeMap<SharedRegion, u64>) -> Vec<String> {
+        growth
+            .iter()
+            .filter(|&(region, &pages)| pages > region.growth_cap_pages())
+            .map(|(region, pages)| {
+                format!(
                     "A2: {pages} pages were committed at the end of {} after C1, cap {}",
                     region.name(),
                     region.growth_cap_pages()
-                ));
-            }
+                )
+            })
+            .collect()
+    }
+
+    /// The growth caps bite (task XCAP-VOLATILE fix round 1, the controller's
+    /// probe: disabling the check left every test green). A region that may
+    /// grow is red one page past [`GROWTH_CAP_PAGES`] and not at it; a region
+    /// that may not grow is red at one page.
+    #[test]
+    fn growth_past_its_cap_is_red_and_a_region_that_may_not_grow_is_red_at_one_page() {
+        let at = |region, pages| growth_over_cap(&BTreeMap::from([(region, pages)]));
+        assert!(at(SharedRegion::DesktopHeap, GROWTH_CAP_PAGES).is_empty());
+        assert_eq!(
+            at(SharedRegion::DesktopHeap, GROWTH_CAP_PAGES + 1),
+            [format!(
+                "A2: {} pages were committed at the end of the desktop heap after C1, cap {GROWTH_CAP_PAGES}",
+                GROWTH_CAP_PAGES + 1
+            )]
+        );
+        assert_eq!(
+            at(SharedRegion::UserHandleTable, GROWTH_CAP_PAGES + 1).len(),
+            1
+        );
+        for region in [SharedRegion::GdiHandleTable, SharedRegion::CfgBitmap] {
+            assert_eq!(
+                at(region, 1),
+                [format!(
+                    "A2: 1 pages were committed at the end of {} after C1, cap 0",
+                    region.name()
+                )]
+            );
         }
     }
 
