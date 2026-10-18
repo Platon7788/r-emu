@@ -679,6 +679,11 @@ mod host {
         NonVolatile,
         /// The first piece C1 holds of a named shared mapping.
         Named(SharedRegion),
+        /// The first `len` bytes of that piece inverted in C1, every byte
+        /// changed: one run of exactly `len` differing bytes, the shape an
+        /// outside writer leaves (an observed CFG red replayed, or one a
+        /// byte past the row's run limit).
+        Invert(SharedRegion, u64),
     }
 
     // =======================================================================
@@ -1715,7 +1720,7 @@ mod host {
                         .map_err(|e| format!("reading PEB.ProcessHeap: OS error {e}"))?;
                     u64::from_le_bytes(word)
                 }
-                Injection::Named(region) => {
+                Injection::Named(region) | Injection::Invert(region, _) => {
                     let n = named.iter().find(|n| n.region == region).ok_or_else(|| {
                         format!("{} was not named, so nothing to inject into", region.name())
                     })?;
@@ -1734,19 +1739,37 @@ mod host {
                 .position(|p| p.base <= target && target < p.base + p.len)
                 .ok_or_else(|| format!("no piece holds the injection target {target:#x}"))?;
             let piece = &pieces[index];
-            if piece.len < 2 * PAGE || piece.offset + piece.len + PAGE > offset {
-                return Err(format!(
-                    "the piece at {:#x}+{:#x} cannot be served a page late",
-                    piece.base, piece.len
-                ));
+            if let Injection::Invert(_, len) = injection {
+                if len > piece.len {
+                    return Err(format!(
+                        "the piece at {:#x}+{:#x} is shorter than the {len} bytes to invert",
+                        piece.base, piece.len
+                    ));
+                }
+                let all = std::fs::read(&pieces_path).map_err(|e| e.to_string())?;
+                let mut bytes =
+                    all[piece.offset as usize..(piece.offset + piece.len) as usize].to_vec();
+                for byte in &mut bytes[..len as usize] {
+                    *byte = !*byte;
+                }
+                let inverted = dir.join("live-inverted.pieces");
+                std::fs::write(&inverted, &bytes).map_err(|e| e.to_string())?;
+                pieces[index] = Piece::new(piece.base, piece.len, &inverted, 0, Permission::READ);
+            } else {
+                if piece.len < 2 * PAGE || piece.offset + piece.len + PAGE > offset {
+                    return Err(format!(
+                        "the piece at {:#x}+{:#x} cannot be served a page late",
+                        piece.base, piece.len
+                    ));
+                }
+                pieces[index] = Piece::new(
+                    piece.base,
+                    piece.len,
+                    &pieces_path,
+                    piece.offset + PAGE,
+                    Permission::READ,
+                );
             }
-            pieces[index] = Piece::new(
-                piece.base,
-                piece.len,
-                &pieces_path,
-                piece.offset + PAGE,
-                Permission::READ,
-            );
             let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
                 .memory(
                     PieceMemory::map(pieces, leg.width())
@@ -3314,6 +3337,42 @@ mod host {
                             "cap {VOLATILE_CAP_DESKTOP_HEAP}: the desktop heap"
                         )))),
             "an offset error in the desktop heap was refused neither by its row's longest run nor by its byte cap: {failures:#?}"
+        );
+    }
+
+    /// An observed CFG red replayed (task XCAP-VOLATILE fix round 1): one
+    /// run of 3,072 bytes in the CFG bitmap, the longest seen
+    /// (`idle-19`, 2026-10-17). The CFG row excuses it, so A1 and A2 raise
+    /// nothing.
+    #[test]
+    fn an_observed_cfg_bitmap_run_is_excused_by_its_row() {
+        let Some(failures) = injected(
+            "x64-cfg-observed-run",
+            Injection::Invert(SharedRegion::CfgBitmap, 3072),
+        ) else {
+            return;
+        };
+        assert!(
+            failures.is_empty(),
+            "a 3,072-byte run in the CFG bitmap, the longest observed, was not excused: {failures:#?}"
+        );
+    }
+
+    /// One byte past the CFG row's one-page run limit is red.
+    #[test]
+    fn a_cfg_bitmap_run_longer_than_a_page_is_red() {
+        let Some(failures) = injected(
+            "x64-cfg-long-run",
+            Injection::Invert(SharedRegion::CfgBitmap, PAGE + 1),
+        ) else {
+            return;
+        };
+        assert!(
+            failures.iter().any(
+                |f| f.starts_with("A1: C1 and C2 differ in one run of 4097 bytes")
+                    && f.contains("is ntdll!LdrSystemDllInitBlock+0xb8 (a CFG bitmap")
+            ),
+            "a 4,097-byte run in the CFG bitmap was not red by the run limit: {failures:#?}"
         );
     }
 
