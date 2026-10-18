@@ -202,6 +202,43 @@ mod host {
             pub fn GetThreadContext(thread: Handle, context: *mut Context) -> i32;
             pub fn Wow64GetThreadContext(thread: Handle, context: *mut u8) -> i32;
             pub fn TerminateProcess(process: Handle, code: u32) -> i32;
+            pub fn GetModuleHandleW(name: *const u16) -> Handle;
+            pub fn GetProcAddress(module: Handle, name: *const u8) -> *const c_void;
+        }
+
+        /// `RM_PROCESS_INFO` (restartmanager.h).
+        #[repr(C)]
+        pub struct RmProcessInfo {
+            pub process_id: u32,
+            pub start_time: [u32; 2],
+            pub app_name: [u16; 256],
+            pub service_short_name: [u16; 64],
+            pub application_type: u32,
+            pub app_status: u32,
+            pub ts_session_id: u32,
+            pub restartable: i32,
+        }
+
+        #[link(name = "rstrtmgr")]
+        unsafe extern "system" {
+            pub fn RmStartSession(session: *mut u32, flags: u32, key: *mut u16) -> u32;
+            pub fn RmRegisterResources(
+                session: u32,
+                files: u32,
+                file_names: *const *const u16,
+                applications: u32,
+                unique: *const c_void,
+                services: u32,
+                service_names: *const *const u16,
+            ) -> u32;
+            pub fn RmGetList(
+                session: u32,
+                needed: *mut u32,
+                count: *mut u32,
+                info: *mut RmProcessInfo,
+                reasons: *mut u32,
+            ) -> u32;
+            pub fn RmEndSession(session: u32) -> u32;
         }
 
         #[link(name = "ntdll")]
@@ -278,8 +315,8 @@ mod host {
         Shared(SharedRegion),
     }
 
-    /// win32k's shared GUI mappings, each named by a pointer the process
-    /// itself keeps to it (task XCAP-VOLATILE).
+    /// The shared mappings other processes and the kernel write, each named
+    /// by a pointer the process itself keeps to it (task XCAP-VOLATILE).
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
     enum SharedRegion {
         /// The desktop heap: the allocation holding a thread's
@@ -291,13 +328,22 @@ mod host {
         /// The GDI handle table: the allocation holding
         /// `PEB.GdiSharedHandleTable`.
         GdiHandleTable,
+        /// The Control Flow Guard bitmap of the leg's world: the allocation
+        /// whose base and size are a word pair of the child's
+        /// `ntdll!LdrSystemDllInitBlock` (`CfgBitMap`/`CfgBitMapSize`, or
+        /// the WoW64 pair), read live at C1. **Named, not excused**: it has
+        /// no VOLATILE row of its own, so its runs still go to the unnamed
+        /// row and its 256-byte run limit (2026-10-18: its writer was not
+        /// reproduced by loading fresh DLLs; awaiting a ruling).
+        CfgBitmap,
     }
 
     impl SharedRegion {
-        const ALL: [SharedRegion; 3] = [
+        const ALL: [SharedRegion; 4] = [
             SharedRegion::DesktopHeap,
             SharedRegion::UserHandleTable,
             SharedRegion::GdiHandleTable,
+            SharedRegion::CfgBitmap,
         ];
 
         fn name(self) -> &'static str {
@@ -305,6 +351,7 @@ mod host {
                 SharedRegion::DesktopHeap => "the desktop heap",
                 SharedRegion::UserHandleTable => "win32k's USER handle table",
                 SharedRegion::GdiHandleTable => "win32k's GDI handle table",
+                SharedRegion::CfgBitmap => "the CFG bitmap",
             }
         }
 
@@ -314,9 +361,12 @@ mod host {
         /// and brushes (task XCAP-VOLATILE, 2026-10-17): the desktop heap
         /// (one page, both legs, in a pilot of 3 runs) and the USER handle
         /// table (one page, both legs, in 1 run of 30). The GDI handle table
-        /// was never seen to grow, so it may not.
+        /// was never seen to grow, so it may not; nor may the CFG bitmap.
         fn may_grow(self) -> bool {
-            self != SharedRegion::GdiHandleTable
+            matches!(
+                self,
+                SharedRegion::DesktopHeap | SharedRegion::UserHandleTable
+            )
         }
 
         /// The most pages A2 may see appear at its end in one leg.
@@ -627,8 +677,8 @@ mod host {
         /// The piece holding the process heap (`PEB.ProcessHeap`): no
         /// VOLATILE row covers it.
         NonVolatile,
-        /// The piece holding the named desktop heap's first page.
-        DesktopHeap,
+        /// The first piece C1 holds of a named shared mapping.
+        Named(SharedRegion),
     }
 
     // =======================================================================
@@ -780,6 +830,90 @@ mod host {
                 }
             }
         }
+        (known, unmeasured)
+    }
+
+    /// `ntdll!LdrSystemDllInitBlock` (`PS_SYSTEM_DLL_INIT_BLOCK`) is at one
+    /// address in every process of a boot, as ntdll is. So its address is
+    /// taken from this process's ntdll and the child's copy is read live.
+    /// Its first word is its size. Its `CfgBitMap`/`CfgBitMapSize` (and
+    /// the WoW64 pair) are a base and a size side by side. Measured
+    /// 2026-10-17 in explorer.exe: `+0xb8` 0x7df5cd7c0000, `+0xc0`
+    /// 0x200_0000_0000, the exact extent of that allocation. The pair is
+    /// matched against C1's map rather than read at a fixed offset, so a
+    /// layout change shows up as a failed naming (cap 0), not a wrong one.
+    const INIT_BLOCK_MAX: usize = 0x400;
+
+    fn cfg_bitmap_pointers(
+        process: Handle,
+        c1: &ProcessSnapshot,
+    ) -> (Vec<KnownPointer>, Vec<String>) {
+        let ntdll = wide("ntdll.dll");
+        // SAFETY: a NUL-terminated module name and export name.
+        let block = unsafe {
+            ffi::GetProcAddress(
+                ffi::GetModuleHandleW(ntdll.as_ptr()),
+                c"LdrSystemDllInitBlock".as_ptr().cast(),
+            )
+        } as u64;
+        if block == 0 {
+            return (
+                Vec::new(),
+                vec!["ntdll exports no LdrSystemDllInitBlock".into()],
+            );
+        }
+        let mut head = [0u8; 4];
+        if let Err(error) = read_live(process, block, &mut head) {
+            return (
+                Vec::new(),
+                vec![format!(
+                    "the child's LdrSystemDllInitBlock at {block:#x}: OS error {error}"
+                )],
+            );
+        }
+        let size = (u32::from_le_bytes(head) as usize).min(INIT_BLOCK_MAX) & !7;
+        let mut bytes = vec![0u8; size];
+        if let Err(error) = read_live(process, block, &mut bytes) {
+            return (
+                Vec::new(),
+                vec![format!(
+                    "the child's LdrSystemDllInitBlock {block:#x}+{size:#x}: OS error {error}"
+                )],
+            );
+        }
+        let words: Vec<u64> = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|w| u64::from_le_bytes(*w))
+            .collect();
+        let mut known = Vec::new();
+        for (i, pair) in words.windows(2).enumerate() {
+            let (base, len) = (pair[0], pair[1]);
+            if base == 0 || len == 0 {
+                continue;
+            }
+            let mapped = row_at(c1.regions(), base).is_some_and(|r| {
+                r.allocation_base == Some(base) && r.kind == Some(RegionKind::Mapped)
+            });
+            if mapped && allocation_extent(c1.regions(), base) == Some((base, base + len)) {
+                known.push(KnownPointer {
+                    what: format!(
+                        "ntdll!LdrSystemDllInitBlock+{:#x} (a CFG bitmap, its size {len:#x} the next word)",
+                        i * 8
+                    ),
+                    value: base,
+                    region: Some(SharedRegion::CfgBitmap),
+                });
+            }
+        }
+        let unmeasured = if known.is_empty() {
+            vec![format!(
+                "no word pair of the child's LdrSystemDllInitBlock ({size:#x} bytes) is the base and size of a mapped allocation in C1's map"
+            )]
+        } else {
+            Vec::new()
+        };
         (known, unmeasured)
     }
 
@@ -1037,6 +1171,95 @@ mod host {
             Ok(())
         } else {
             Err(last_error())
+        }
+    }
+
+    /// Which processes hold `path` open, by the Restart Manager, as a phrase.
+    /// Used when `PieceMemory::map` refuses the live capture's piece file as
+    /// held for writing (PE0275), to name the holder (task XCAP-VOLATILE:
+    /// that refusal was seen 2 times in 90 runs on 2026-10-18, its holder
+    /// unnamed).
+    fn holders_of(path: &std::path::Path) -> String {
+        let mut session = 0u32;
+        let mut key = [0u16; 33];
+        // SAFETY: out-parameters of the documented sizes (CCH_RM_SESSION_KEY + 1).
+        let started = unsafe { ffi::RmStartSession(&mut session, 0, key.as_mut_ptr()) };
+        if started != 0 {
+            return format!("the Restart Manager would not start (error {started})");
+        }
+        let name = wide(&path.to_string_lossy());
+        let names = [name.as_ptr()];
+        // SAFETY: one NUL-terminated path, alive for the call.
+        let registered = unsafe {
+            ffi::RmRegisterResources(
+                session,
+                1,
+                names.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        let out;
+        if registered != 0 {
+            out = format!("RmRegisterResources failed (error {registered})");
+        } else {
+            let mut infos: Vec<ffi::RmProcessInfo> = (0..16)
+                .map(|_| ffi::RmProcessInfo {
+                    process_id: 0,
+                    start_time: [0; 2],
+                    app_name: [0; 256],
+                    service_short_name: [0; 64],
+                    application_type: 0,
+                    app_status: 0,
+                    ts_session_id: 0,
+                    restartable: 0,
+                })
+                .collect();
+            let (mut needed, mut count, mut reasons) = (0u32, infos.len() as u32, 0u32);
+            // SAFETY: a buffer of `count` entries.
+            let listed = unsafe {
+                ffi::RmGetList(
+                    session,
+                    &mut needed,
+                    &mut count,
+                    infos.as_mut_ptr(),
+                    &mut reasons,
+                )
+            };
+            if listed != 0 {
+                out = format!("RmGetList failed (error {listed}, {needed} holders)");
+            } else if count == 0 {
+                out = "no process holds it now".into();
+            } else {
+                let held: Vec<String> = infos[..count as usize]
+                    .iter()
+                    .map(|i| {
+                        let end = i.app_name.iter().position(|&c| c == 0).unwrap_or(256);
+                        format!(
+                            "pid {} ({})",
+                            i.process_id,
+                            String::from_utf16_lossy(&i.app_name[..end])
+                        )
+                    })
+                    .collect();
+                out = format!("held by {}", held.join(", "));
+            }
+        }
+        // SAFETY: the session started above, ended once.
+        unsafe { ffi::RmEndSession(session) };
+        out
+    }
+
+    /// `PieceMemory::map`'s refusal as text, naming the piece file's holders
+    /// when the refusal is PE0275.
+    fn map_refusal(error: impl std::fmt::Display, pieces: &std::path::Path) -> String {
+        let text = error.to_string();
+        if text.contains("PE0275") {
+            format!("{text}; {}: {}", pieces.display(), holders_of(pieces))
+        } else {
+            text
         }
     }
 
@@ -1299,7 +1522,9 @@ mod host {
         let mut module_parts = Vec::new();
         let mut thread_parts = Vec::new();
         let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
-            .memory(PieceMemory::map(pieces, leg.width()).map_err(|e| e.to_string())?)
+            .memory(
+                PieceMemory::map(pieces, leg.width()).map_err(|e| map_refusal(e, &pieces_path))?,
+            )
             .regions(regions)
             .files(files.clone());
         // Modules.
@@ -1470,7 +1695,10 @@ mod host {
         );
         parts = parts.declared_environment_blocks((peb32 != 0).then_some(peb32), Some(basic.peb));
         let mut c1 = ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())?;
-        let (known, mut known_unmeasured) = known_pointers(&c1, leg.x86);
+        let (mut known, mut known_unmeasured) = known_pointers(&c1, leg.x86);
+        let (cfg, cfg_unmeasured) = cfg_bitmap_pointers(process, &c1);
+        known.extend(cfg);
+        known_unmeasured.extend(cfg_unmeasured);
         let named = named_allocations(&c1, &known, &unnamed_mapped, &mut known_unmeasured);
         if let Some(injection) = inject {
             // One piece served from one page further into the piece file:
@@ -1487,11 +1715,18 @@ mod host {
                         .map_err(|e| format!("reading PEB.ProcessHeap: OS error {e}"))?;
                     u64::from_le_bytes(word)
                 }
-                Injection::DesktopHeap => named
-                    .iter()
-                    .find(|n| n.region == SharedRegion::DesktopHeap)
-                    .map(|n| n.base)
-                    .ok_or("no desktop heap was named to inject into")?,
+                Injection::Named(region) => {
+                    let n = named.iter().find(|n| n.region == region).ok_or_else(|| {
+                        format!("{} was not named, so nothing to inject into", region.name())
+                    })?;
+                    honest_pieces
+                        .iter()
+                        .find(|p| n.start <= p.base && p.base < n.end && p.len >= 2 * PAGE)
+                        .map(|p| p.base)
+                        .ok_or_else(|| {
+                            format!("C1 holds no piece of two pages in {}", region.name())
+                        })?
+                }
             };
             let mut pieces = honest_pieces.clone();
             let index = pieces
@@ -1513,7 +1748,10 @@ mod host {
                 Permission::READ,
             );
             let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
-                .memory(PieceMemory::map(pieces, leg.width()).map_err(|e| e.to_string())?)
+                .memory(
+                    PieceMemory::map(pieces, leg.width())
+                        .map_err(|e| map_refusal(e, &pieces_path))?,
+                )
                 .regions(honest_regions)
                 .files(files.clone());
             for module in &module_parts {
@@ -3060,7 +3298,10 @@ mod host {
     /// The worst churn reading was 184,079. Either signal is enough here.
     #[test]
     fn an_offset_error_in_the_desktop_heap_is_red_despite_its_row() {
-        let Some(failures) = injected("x64-offset-desktop-heap", Injection::DesktopHeap) else {
+        let Some(failures) = injected(
+            "x64-offset-desktop-heap",
+            Injection::Named(SharedRegion::DesktopHeap),
+        ) else {
             return;
         };
         assert!(
