@@ -25,14 +25,23 @@ pub const SIZE: u32 = 0x4000;
 /// The `.idata2` a v1 module carries.
 pub const IDATA2: u32 = 0x1000;
 
-/// A fresh directory for one test, under the target's temp directory (the
+/// A fresh directory for one call, under the target's temp directory (the
 /// host's temp directory in the fuzz crate, which has no target temp
 /// directory: the `dump_folder_manifest` oracle builds its folder here too).
+///
+/// Every call gets its own directory, `<tag>-<n>` with `n` counted per
+/// process (task ARCH-AUDIT-2a2 fix round 2, review N2): two tests that
+/// reach one helper, and so one tag, each removed and rewrote the other's
+/// files while it read them (29 failures in 300 runs of two key tests).
+/// A tag only names the directory now; it never decides whether two calls
+/// share one.
 pub fn dir(tag: &str) -> PathBuf {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = option_env!("CARGO_TARGET_TMPDIR")
         .map_or_else(std::env::temp_dir, PathBuf::from)
         .join(format!("dump-folder-{}", std::process::id()))
-        .join(tag);
+        .join(format!("{tag}-{n}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

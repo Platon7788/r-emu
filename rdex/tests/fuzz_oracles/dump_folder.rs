@@ -213,7 +213,7 @@ pub fn seed_manifests() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 /// The fixed folder, written once per process under the host's temp
-/// directory (`dump-folder-<pid>/fuzz-fixed`): each libFuzzer worker is a
+/// directory (`dump-folder-<pid>/fuzz-fixed-<n>`): each libFuzzer worker is a
 /// process of its own, so none rewrites a file another is reading.
 pub fn folder() -> &'static Path {
     static FOLDER: OnceLock<PathBuf> = OnceLock::new();
