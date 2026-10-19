@@ -3,6 +3,7 @@
 //! rule that keeps it free of false starts, and what was measured.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
@@ -110,6 +111,20 @@ fn decode_at(image: &PeImage, bitness: u32, rva: u32, end: u32) -> Option<Instru
     }
     let ip = image.base().checked_add(u64::from(rva))?;
     let mut decoder = Decoder::with_ip(bitness, &slice, ip, DecoderOptions::NONE);
+    let instruction = decoder.decode();
+    (!instruction.is_invalid()).then_some(instruction)
+}
+
+/// [`decode_at`] through `decoder`, which reads the bytes of a range from
+/// its first, `start`, to its end or the image's: the instruction at `rva`,
+/// `None` for an invalid one or none left (task R39).
+fn decode_in(decoder: &mut Decoder<'_>, base: u64, start: u32, rva: u32) -> Option<Instruction> {
+    let position = rva.checked_sub(start)? as usize;
+    decoder.set_position(position).ok()?;
+    decoder.set_ip(base.checked_add(u64::from(rva))?);
+    if !decoder.can_decode() {
+        return None;
+    }
     let instruction = decoder.decode();
     (!instruction.is_invalid()).then_some(instruction)
 }
@@ -499,6 +514,7 @@ pub(super) fn call_targets(
 ) -> BTreeMap<u32, u32> {
     let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
     let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
+    let mut scratch = WalkScratch::default();
     for index in 0..functions.len() {
         if stride.tick_by(1 << 10) {
             break;
@@ -508,37 +524,130 @@ pub(super) fn call_targets(
             budget.walks_not_made += functions.len() - index;
             break;
         }
-        if walk_extent(image, ranges, budget, &mut targets, &mut stride) {
+        if walk_extent(image, ranges, budget, &mut targets, &mut stride, &mut scratch) {
             break;
         }
     }
     targets
 }
 
+/// What one function's walk keeps between functions, so that a walk
+/// allocates nothing once the first few have sized it (task R39: a fresh
+/// `HashSet` and `Vec` per function, and SipHash over every instruction's
+/// RVA, were a quarter of the map's build on `mshtml.dll`).
+#[derive(Default)]
+struct WalkScratch {
+    /// The RVAs this walk decoded.
+    visited: HashSet<u32, BuildHasherDefault<RvaHasher>>,
+    /// The branch targets still to walk.
+    pending: Vec<u32>,
+}
+
+impl WalkScratch {
+    /// Emptied for the next walk. A set a large function grew is dropped
+    /// rather than cleared: clearing costs its capacity, and every later
+    /// function would pay for the largest one's.
+    fn reset(&mut self) {
+        if self.visited.capacity() > WALK_SET_KEPT {
+            self.visited = HashSet::default();
+        } else {
+            self.visited.clear();
+        }
+        self.pending.clear();
+    }
+}
+
+/// The largest `visited` capacity a walk hands on to the next one.
+const WALK_SET_KEPT: usize = 4096;
+
+/// The hash of an RVA in the walk's `visited` set: the 64-bit finaliser of
+/// MurmurHash3, a full avalanche of the key's bits — set membership needs
+/// no keyed hash (the keys are the image's own instruction addresses, at
+/// most [`MAX_FUNCTION_DECODE_BYTES`] of them per walk), and SipHash cost
+/// more than the decode it guarded.
+#[derive(Default)]
+struct RvaHasher(u64);
+
+impl std::hash::Hasher for RvaHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = fmix64((self.0 << 8) | u64::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = fmix64(self.0 ^ u64::from(value));
+    }
+}
+
+/// MurmurHash3's `fmix64`.
+fn fmix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
 /// One function's walk — see [`call_targets`]; `true` when `stride` said
 /// the call is cancelled.
+///
+/// Each range's bytes are borrowed from the image once and decoded by one
+/// decoder moved from instruction to instruction (task R39: a decoder and a
+/// lookup of the image's stored runs per instruction were two fifths of the
+/// map's build). The bytes decoded are [`decode_at`]'s: an instruction is at
+/// most 15 bytes, so a decoder over the whole range reads at an address
+/// exactly what one handed the next 15 bytes of it reads. A range the image
+/// does not hold in one stored run (one that crosses zero fill or a gap) is
+/// decoded through [`decode_at`], as before.
 fn walk_extent(
     image: &PeImage,
     ranges: &[Range<u32>],
     budget: &mut Budget,
     targets: &mut BTreeMap<u32, u32>,
     stride: &mut cancel::Stride<'_, '_>,
+    scratch: &mut WalkScratch,
 ) -> bool {
-    let range_of = |rva: u32| -> Option<&Range<u32>> {
+    scratch.reset();
+    let range_index = |rva: u32| -> Option<usize> {
         let at = ranges.partition_point(|r| r.start <= rva);
-        at.checked_sub(1)
-            .map(|i| &ranges[i])
-            .filter(|r| rva < r.end)
+        at.checked_sub(1).filter(|&i| rva < ranges[i].end)
     };
-    let mut visited: HashSet<u32> = HashSet::new();
-    let mut pending: Vec<u32> = ranges.iter().map(|r| r.start).collect();
+    let range_of = |rva: u32| -> Option<&Range<u32>> { range_index(rva).map(|i| &ranges[i]) };
+    let bytes = image.image();
+    let base = image.base();
+    // The decoder over the range last decoded in, when the image lends it.
+    let mut current: Option<(usize, Decoder<'_>)> = None;
+    let WalkScratch { visited, pending } = scratch;
+    pending.extend(ranges.iter().map(|r| r.start));
     let mut decoded_here: u64 = 0;
     while let Some(mut at) = pending.pop() {
-        while let Some(range) = range_of(at) {
+        while let Some(index) = range_index(at) {
+            let range = &ranges[index];
             if !visited.insert(at) {
                 break;
             }
-            let Some(instruction) = decode_at(image, 64, at, range.end) else {
+            if current.as_ref().is_none_or(|(i, _)| *i != index) {
+                let end = (range.end as usize).min(bytes.len());
+                current = bytes
+                    .lend(range.start as usize..end.max(range.start as usize))
+                    .and_then(|lent| {
+                        let ip = base.checked_add(u64::from(range.start))?;
+                        Some((
+                            index,
+                            Decoder::with_ip(64, lent, ip, DecoderOptions::NONE),
+                        ))
+                    });
+            }
+            let decoded = match &mut current {
+                Some((_, decoder)) => decode_in(decoder, base, range.start, at),
+                None => decode_at(image, 64, at, range.end),
+            };
+            let Some(instruction) = decoded else {
                 break;
             };
             let len = instruction.len() as u32;
