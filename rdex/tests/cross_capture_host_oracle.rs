@@ -2895,6 +2895,42 @@ mod host {
         report.failures.extend(over);
     }
 
+    /// Row `index`'s excused runs and bytes per allocation, each named.
+    fn volatile_by_allocation(c: &Captures, report: &Report, index: usize) -> Vec<String> {
+        report
+            .a1_volatile_by_allocation
+            .iter()
+            .filter(|((row, _), _)| *row == index)
+            .map(|((_, base), (runs, bytes, first))| {
+                format!(
+                    "allocation {base:#x}: {runs} runs, {bytes} bytes; {}",
+                    describe(c, *first)
+                )
+            })
+            .collect()
+    }
+
+    /// The VOLATILE rows' byte caps (review B I6), one check that the legs
+    /// and the negative controls both call (review I2: the controls held a
+    /// copy of it): a failure for each row that excused more differing bytes
+    /// than its cap, with the bytes per mapping.
+    fn volatile_cap_failures(c: &Captures, report: &Report) -> Vec<String> {
+        VOLATILE
+            .iter()
+            .zip(&report.a1_volatile_bytes)
+            .enumerate()
+            .filter(|(_, (row, bytes))| **bytes > row.cap_bytes)
+            .map(|(index, (row, bytes))| {
+                format!(
+                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}, by mapping: [{}]: {}",
+                    row.cap_bytes,
+                    volatile_by_allocation(c, report, index).join(" | "),
+                    row.evidence
+                )
+            })
+            .collect()
+    }
+
     /// A2's growth caps: a failure for each region with more pages committed
     /// at its end after C1 than [`SharedRegion::growth_cap_pages`] allows (0
     /// for a region that may not grow).
@@ -3073,36 +3109,12 @@ mod host {
             }
         }
         // The VOLATILE rows' caps, in bytes (review B I6).
-        // Per allocation, named (task XCAP-VOLATILE).
-        let by_allocation = |index: usize| -> Vec<String> {
-            report
-                .a1_volatile_by_allocation
-                .iter()
-                .filter(|((row, _), _)| *row == index)
-                .map(|((_, base), (runs, bytes, first))| {
-                    format!(
-                        "allocation {base:#x}: {runs} runs, {bytes} bytes; {}",
-                        describe(&captures, *first)
-                    )
-                })
-                .collect()
-        };
-        let mut cap_failures = Vec::new();
-        for (index, (row, &bytes)) in VOLATILE.iter().zip(&report.a1_volatile_bytes).enumerate() {
-            if bytes > row.cap_bytes {
-                cap_failures.push(format!(
-                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}, by mapping: [{}]: {}",
-                    row.cap_bytes,
-                    by_allocation(index).join(" | "),
-                    row.evidence
-                ));
-            }
-        }
         for index in 0..VOLATILE.len() {
-            for line in by_allocation(index) {
+            for line in volatile_by_allocation(&captures, &report, index) {
                 eprintln!("{}: VOLATILE row {index} by mapping: {line}", leg.label);
             }
         }
+        let cap_failures = volatile_cap_failures(&captures, &report);
         report.failures.extend(cap_failures);
         named_floors_and_caps(&captures, &mut report);
         eprintln!(
@@ -3361,15 +3373,17 @@ mod host {
         a1(&captures, &mut report);
         a2(&captures, &mut report);
         named_floors_and_caps(&captures, &mut report);
-        for (row, &bytes) in VOLATILE.iter().zip(&report.a1_volatile_bytes) {
-            if bytes > row.cap_bytes {
-                report.failures.push(format!(
-                    "A1: a VOLATILE row excused {bytes} differing bytes, cap {}: {}",
-                    row.cap_bytes, row.evidence
-                ));
-            }
-        }
+        let cap_failures = volatile_cap_failures(&captures, &report);
+        report.failures.extend(cap_failures);
         Some(report.failures)
+    }
+
+    /// `failure` is [`volatile_cap_failures`]'s message for the row whose cap
+    /// is `cap` and whose evidence is `evidence`.
+    fn is_cap_red(failure: &str, cap: u64, evidence: &str) -> bool {
+        failure.starts_with("A1: a VOLATILE row excused ")
+            && failure.contains(&format!(" differing bytes, cap {cap}, by mapping: ["))
+            && failure.ends_with(&format!("]: {evidence}"))
     }
 
     /// The process heap served a page late: no row covers it, so A1 names
@@ -3406,10 +3420,7 @@ mod host {
                 .iter()
                 .any(|f| (f.starts_with("A1: C1 and C2 differ in one run")
                     && f.contains("is the desktop heap ("))
-                    || (f.starts_with("A1: a VOLATILE row excused")
-                        && f.contains(&format!(
-                            "cap {VOLATILE_CAP_DESKTOP_HEAP}: the desktop heap"
-                        )))),
+                    || is_cap_red(f, VOLATILE_CAP_DESKTOP_HEAP, DESKTOP_HEAP_EVIDENCE)),
             "an offset error in the desktop heap was refused neither by its row's longest run nor by its byte cap: {failures:#?}"
         );
     }
