@@ -2215,6 +2215,9 @@ mod image_base {
     /// control's load asserts it was free.
     const FREE_PREFERRED_32: u64 = 0x6660_0000;
 
+    /// Numbers each PE32 child's output file and fixture directory.
+    static NEXT32: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     /// The PE32 twin of [`fixture`]: one `HIGHLOW` site at `DATA_RVA`.
     fn fixture32(preferred: u64, dll_characteristics: u16) -> Vec<u8> {
         let mut data = vec![0u8; 0x100];
@@ -2263,10 +2266,13 @@ mod image_base {
     /// Run the PE32 child with `args` after its output file, plainly or under
     /// Mandatory ASLR, and return what it wrote.
     fn run32(args: &[String], forced: bool) -> String {
+        // One file per call: the tests here run in parallel, and two of them
+        // ask the same question (fix round 1: a shared name lost one answer).
         let out = std::env::temp_dir().join(format!(
-            "rdex_imagebase32_{}_{}.txt",
+            "rdex_imagebase32_{}_{}_{}.txt",
             std::process::id(),
-            u8::from(forced)
+            u8::from(forced),
+            NEXT32.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_file(&out);
         let exe = child32();
@@ -2311,9 +2317,10 @@ mod image_base {
     /// to `PeImage::load_at`; return the measurement lines.
     fn measure32(cases: &[Case32], forced: bool) -> Vec<String> {
         let dir = std::env::temp_dir().join(format!(
-            "rdex_imagebase32_dlls_{}_{}",
+            "rdex_imagebase32_dlls_{}_{}_{}",
             std::process::id(),
-            u8::from(forced)
+            u8::from(forced),
+            NEXT32.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let mut args = vec!["load".to_string()];
