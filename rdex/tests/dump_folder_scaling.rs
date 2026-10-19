@@ -25,6 +25,11 @@
 //! * **The 5 MB manifest** of the review's last row is refused in under 3 s
 //!   of this thread's CPU in the debug build.
 //!
+//! Fix round 2 (review N1) adds a folder whose files are present, so `load`
+//! builds its pieces: overlapping region rows over one file, which were
+//! quadratic while claimed extents were never merged (3.86 per doubling
+//! before the fix, 2.04 after, under the host lock).
+//!
 //! It runs inside the gate's suite, which holds the host lock; on its own,
 //! `cargo xtask host-lock -- cargo test -p rdex --test dump_folder_scaling -- --nocapture`.
 
@@ -99,6 +104,95 @@ fn least(folder: &Path, bytes: &[u8], runs: usize) -> u64 {
         .map(|_| one_load(folder, bytes).0)
         .min()
         .expect("at least one run")
+}
+
+/// Fix round 2, review N1: a passport-dialect v2 folder over one file,
+/// `f.bin`, of `2n` bytes: one row at `AT` with `n` one-byte holes (odd
+/// offsets), so `n + 1` pieces, then `n` rows at `AT + k`, each to the end
+/// of the same file, so each piece overlaps every extent claimed before it
+/// unless the claims are merged. Written once per `n`; the files are
+/// present, so `load` builds every piece.
+fn overlapping_rows(n: u64) -> std::path::PathBuf {
+    const AT: u64 = 0x2000_0000;
+    let folder = fixture::dir(&format!("scaling-rows-{n}"));
+    fixture::write(&folder.join("f.bin"), &vec![0x5Au8; 2 * n as usize]);
+    let mut rows = String::new();
+    let mut holes = String::new();
+    for i in 0..n {
+        if i > 0 {
+            holes.push(',');
+        }
+        write!(holes, r#"{{"offset":{},"size":1}}"#, 2 * i + 1).unwrap();
+    }
+    write!(
+        rows,
+        r#"{{"base":"{AT:#x}","size":{},"protect":4,"type":"private","file":"f.bin","holes":[{holes}]}}"#,
+        2 * n
+    )
+    .unwrap();
+    for k in 1..=n {
+        write!(
+            rows,
+            r#",{{"base":"{:#x}","size":{},"protect":4,"type":"private","file":"f.bin"}}"#,
+            AT + k,
+            2 * n - k
+        )
+        .unwrap();
+    }
+    fixture::write(
+        &folder.join("dump_manifest.json"),
+        format!(
+            r#"{{"schema_version":2,"process":{{"name":"app.exe","bitness":64}},"modules":[],"regions":[{rows}]}}"#
+        )
+        .as_bytes(),
+    );
+    folder
+}
+
+/// This thread's CPU cycles for one `load` of `folder`, which opens.
+fn one_open(folder: &Path) -> u64 {
+    let before = thread_clock::thread_cycles().expect("this host counts thread cycles");
+    let answer = DumpFolder::load(folder, &ReadOptions::new());
+    let after = thread_clock::thread_cycles().expect("this host counts thread cycles");
+    if let Err(refusal) = answer {
+        panic!("{} is refused: {refusal}", folder.display());
+    }
+    after - before
+}
+
+/// The least of `runs` opens, after one warm-up open that is not judged.
+fn least_open(folder: &Path, runs: usize) -> u64 {
+    let _ = one_open(folder);
+    (0..runs)
+        .map(|_| one_open(folder))
+        .min()
+        .expect("at least one run")
+}
+
+/// Fix round 2, review N1: overlapping region rows over present files cost
+/// `load` time linear in the rows and holes. The claimed extents are merged,
+/// so a piece over `k` claimed extents consumes them once; before the fix
+/// each of the `n` rows walked the `n + 1` extents of the first, and the
+/// review measured 11 s at n = 8,192 in the debug build, four times per
+/// doubling. The same judgement as above: least(2n) / least(n) of this
+/// thread's cycles, the least of five after a warm-up, bound 3.
+#[test]
+fn overlapping_rows_over_present_files_cost_load_linear_time() {
+    if thread_clock::thread_cycles().is_none() {
+        eprintln!("skipping: this host does not count thread cycles");
+        return;
+    }
+    let (n, twice) = (4_096, 8_192);
+    let (small, large) = (overlapping_rows(n), overlapping_rows(twice));
+    let (a, b) = (least_open(&small, 5), least_open(&large, 5));
+    let ratio = b as f64 / a as f64;
+    eprintln!(
+        "overlapping rows: n = {n} least {a} cycles; n = {twice} least {b} cycles; ratio {ratio:.2}"
+    );
+    assert!(
+        ratio <= 3.0,
+        "doubling the overlapping rows and holes multiplied load's CPU by {ratio:.2} (least of five each, after a warm-up): linear work doubles, quadratic work quadruples, and the bound is 3"
+    );
 }
 
 #[test]

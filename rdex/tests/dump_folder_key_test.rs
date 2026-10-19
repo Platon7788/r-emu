@@ -491,6 +491,177 @@ fn equal_bases_are_decided_by_name_never_by_the_manifests_order() {
     );
 }
 
+/// A passport-dialect v2 folder: the main module, `files` as `(name, fill)`
+/// (0x1000 bytes each), and `rows` listed exactly as given.
+fn passport_raw(name: &str, files: &[(&str, u8)], rows: Vec<Value>) -> PathBuf {
+    let dir = folder(name);
+    write(&dir.join("app.exe"), &image(false, MAIN, true));
+    for &(file, fill) in files {
+        write(&dir.join(file), &vec![fill; 0x1000]);
+    }
+    write_json(
+        &dir.join("dump_manifest.json"),
+        &json!({
+            "schema_version": 2, "process": {"name": "app.exe", "bitness": 32},
+            "image_base_main": "0x400000",
+            "modules": [{"name": "app.exe", "base": "0x400000", "size": SIZE, "file": "app.exe"}],
+            "regions": rows
+        }),
+    );
+    dir
+}
+
+/// The texts of the findings under `code`.
+fn coded(diagnostics: &rdex::Diagnostics, code: &str) -> Vec<String> {
+    diagnostics
+        .by_code(code)
+        .iter()
+        .map(|r| r.to_string())
+        .collect()
+}
+
+/// The access rights `CURRENT` serves at `addr`, as bits.
+fn rights(s: &ProcessSnapshot, addr: u64) -> Option<u32> {
+    use remu64::memory::MemoryTrait;
+    s.memory(rdex::origin::OriginSet::CURRENT)
+        .permissions(addr)
+        .ok()
+        .map(|p| p.bits())
+}
+
+/// The base both tie tests list their rows at.
+const TIE: u64 = 0x2000_0000;
+
+/// Fix round 2, review N3, the first of the two tie shapes the round-1 fix
+/// left to the manifest's order. The owner's ruling: a tie an overlap rule
+/// decides is decided by it and named (`PE0285`); one no rule decides is
+/// refused by code, never picked by the listing.
+///
+/// **Capture segments at one base**, in rows that name no `file`, with
+/// different bytes: the overlap rule of region files applies to segments
+/// (the first by file name keeps the byte), across rows and inside one row,
+/// in both orders.
+#[test]
+fn segments_at_one_base_follow_the_file_rule_in_every_order() {
+    let at = TIE;
+    let segment = |file: &str| json!({"base": format!("{at:#x}"), "size": 0x1000, "file": file});
+    let row = |segments: Vec<Value>| {
+        json!({"base": format!("{at:#x}"), "size": 0x1000, "protect": 4, "type": "private",
+               "capture_segments": segments})
+    };
+    let files = [("s_a.bin", 0xAAu8), ("s_b.bin", 0xBB)];
+
+    // Segments at one base, one per row, in both orders.
+    let ab = passport_raw(
+        "seg-rows-ab",
+        &files,
+        vec![row(vec![segment("s_a.bin")]), row(vec![segment("s_b.bin")])],
+    );
+    let ba = passport_raw(
+        "seg-rows-ba",
+        &files,
+        vec![row(vec![segment("s_b.bin")]), row(vec![segment("s_a.bin")])],
+    );
+    // Two segments at one base inside one row, in both orders.
+    let one_ab = passport_raw(
+        "seg-one-ab",
+        &files,
+        vec![row(vec![segment("s_a.bin"), segment("s_b.bin")])],
+    );
+    let one_ba = passport_raw(
+        "seg-one-ba",
+        &files,
+        vec![row(vec![segment("s_b.bin"), segment("s_a.bin")])],
+    );
+    let ab_key = key(&ab).digest;
+    for (what, dir) in [
+        ("rows a, b", &ab),
+        ("rows b, a", &ba),
+        ("one row a, b", &one_ab),
+        ("one row b, a", &one_ba),
+    ] {
+        let loaded = DumpFolder::load(dir, &ReadOptions::new()).unwrap();
+        assert!(
+            coded(loaded.diagnostics(), "PE0285")
+                .iter()
+                .any(|d| d.contains("earlier one's bytes are kept")),
+            "{what}: the overlap is named: {:?}",
+            coded(loaded.diagnostics(), "PE0285")
+        );
+        let s = snapshot(dir);
+        assert_eq!(
+            served(&s, at),
+            Some(0xAA),
+            "{what}: segments at one base are decided by file name"
+        );
+        assert_eq!(key(dir).digest, ab_key, "{what}: one key in every order");
+    }
+}
+
+/// Fix round 2, review N3, the second tie shape: **one `(base, file)`, two
+/// protections**. The bytes are the same, so no rule of bytes decides which
+/// rights they have: neither row maps its file (`PE0285`), in both orders,
+/// in a passport-dialect v2 folder and in a v1 folder.
+#[test]
+fn one_file_at_one_base_with_two_protections_is_refused_in_both_orders() {
+    let at = TIE;
+    // v2, passport dialect.
+    let prot = |protect: u32| {
+        json!({"base": format!("{at:#x}"), "size": 0x1000, "protect": protect, "type": "private",
+               "file": "f.bin"})
+    };
+    let rw_rx = passport_raw("prot-ab", &[("f.bin", 0xF0)], vec![prot(0x04), prot(0x20)]);
+    let rx_rw = passport_raw("prot-ba", &[("f.bin", 0xF0)], vec![prot(0x20), prot(0x04)]);
+    // v1: the same shape in the regions manifest.
+    let v1_prot = |name: &str, reverse: bool| {
+        let dir = folder(name);
+        write(&dir.join("app.exe"), &image(false, MAIN, true));
+        write(&dir.join("f.bin"), &[0xF0u8; 0x1000]);
+        let mut manifest = v1_manifest();
+        manifest["sidecars"] = json!([]);
+        write_json(&dir.join("dump_manifest.json"), &manifest);
+        let mut rows: Vec<Value> = ["RW", "RX"]
+            .iter()
+            .map(|p| {
+                json!({"base": format!("{at:#018x}"), "size": 4096, "protection": p,
+                       "category": "DataMemoryWritable", "file": "f.bin",
+                       "non_resident_bytes": 0, "hints": []})
+            })
+            .collect();
+        if reverse {
+            rows.reverse();
+        }
+        let mut regions = v1_regions();
+        regions["regions"] = json!(rows);
+        write_json(&dir.join("regions_manifest.json"), &regions);
+        dir
+    };
+    let (v1_ab, v1_ba) = (v1_prot("v1-prot-ab", false), v1_prot("v1-prot-ba", true));
+    for (what, a, b) in [("v2", &rw_rx, &rx_rw), ("v1", &v1_ab, &v1_ba)] {
+        for (order, dir) in [("rw, rx", a), ("rx, rw", b)] {
+            let loaded = DumpFolder::load(dir, &ReadOptions::new()).unwrap();
+            let named = coded(loaded.diagnostics(), "PE0285");
+            assert!(
+                named
+                    .iter()
+                    .any(|d| d.contains("one file at one base with different protections")),
+                "{what} {order}: the conflict is refused by name: {named:?}"
+            );
+            let s = snapshot(dir);
+            assert_eq!(
+                (served(&s, at), rights(&s, at)),
+                (None, None),
+                "{what} {order}: neither protection is picked"
+            );
+        }
+        assert_eq!(
+            key(a).digest,
+            key(b).digest,
+            "{what}: one key in both orders"
+        );
+    }
+}
+
 /// The key's `path` tiebreak bites (review I1, mutation M1): a module file
 /// short of its declared size and a region file over the rest of the same
 /// extent are two members with one `(base, size)`. The modules' files reach
