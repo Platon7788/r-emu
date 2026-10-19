@@ -1736,9 +1736,9 @@ files are `V2` members, does not depend on the manifest's order either:
 modules are taken by `(base, name, file, size)`; region files and capture
 segments, from every row together, by `(base, file name)`, and of two over
 one byte the earlier in that order keeps it (`PE0285`). A tie that order
-cannot decide is refused by code, never picked by the listing: two rows
-mapping one file at one base with different protections map neither
-(`PE0285`, both orders tested). `V1`'s membership is your plan's, replayed
+cannot decide is refused by code, never picked by the listing: rows (or
+segments) mapping one file at one base with different protections map
+none of it (`PE0285`, v1 and v2, both orders tested). `V1`'s membership is your plan's, replayed
 as it is: at an equal base it keeps the first one listed, as your plan
 does, so a `V1` key can depend on the listing order where your plan's
 does.
@@ -1750,8 +1750,7 @@ set)` has `memory(set)`'s stretches over `[0, 4 GiB)` and is `Absent` from
 4 GiB to the top for `CURRENT`, `IMAGE_STATIC` and `IMAGE`, and
 `modules_in(Bits32)` holds every module you map that is not a 64-bit PE,
 and no other module except the `partial` ones you skip and any module
-without a captured file, which you drop (the corpus has none of those;
-`dump_folder_parity.rs`).
+without a captured file, which you drop (`dump_folder_parity.rs`).
 
 **Open, not changed here: ticket WOW64CPU-REDIRECT.** A 32-bit writer's
 minidump lists `wow64cpu.dll`, a 64-bit PE, and the guest-only search rule
