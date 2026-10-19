@@ -18,7 +18,9 @@
 //! * **A byte nobody holds is never zeros**: holes, a short file's tail, a
 //!   dropped file have no piece, so they read as unmapped (`Absent`).
 //! * **The folder is evidence, not a request**: contradictions are resolved
-//!   here, each named (`PE0282`..`PE0289`), and `from_parts` gets consistent
+//!   here, each named in the snapshot's diagnostics (`PE0282`..`PE0288`; a
+//!   file whose hash differs from the declared one is named by the key
+//!   instead, `KeyMismatch::code()`, `PE0289`), and `from_parts` gets consistent
 //!   parts. A folder that cannot be a capture is refused whole (`PE0280`,
 //!   `PE0281`), never redirected: an empty placeholder beside its published
 //!   sibling names the sibling.
@@ -66,10 +68,10 @@
 //! `.capture-owner` (the release check, v2); it lists the folder for a
 //! `*.kernel.json` (kernel-capture evidence), and, when the folder has no
 //! manifest, looks for its `.tmp` manifest and lists the parent for the
-//! published sibling. Every other file is
-//! ignored by name and never read: `report.json` and `report.txt` (the
-//! dumper's human report, a rendering of what the manifest holds), and any
-//! file no entry names.
+//! published sibling. Every other file is never read unless an entry names
+//! it: `report.json` and `report.txt` (the dumper's human report, a
+//! rendering of what the manifest holds) among them. Nothing in the code
+//! names those two; they go unread because no entry names them.
 
 mod fields;
 mod findings;

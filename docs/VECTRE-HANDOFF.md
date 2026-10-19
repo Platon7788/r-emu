@@ -1723,11 +1723,18 @@ membership adds a version; a version never changes. A folder your plan
 would not open (`RGN0004`, `RGN0005`) has no V1 key:
 `key_with(V1)` answers `KeyRefusal::NoLegacyKey { rgn }`, and its V2 key
 is unaffected. Both sort by `(base,
-size, path)` and hash whole files, so neither depends on a listing order or
-a timestamp (A5). Which file serves a byte, and so which files are members,
-does not depend on the manifest's order either: regions are taken by
-`(base, file name)` and modules by `(base, name, file, size)`, and of two
-entries over one byte the earlier in that order keeps it (`PE0285`).
+size, path)` and hash whole files, so neither depends on a listing order of
+the members or on a timestamp (A5). Which file serves a byte, and so which
+files are `V2` members, does not depend on the manifest's order either:
+modules are taken by `(base, name, file, size)`; region files and capture
+segments, from every row together, by `(base, file name)`, and of two over
+one byte the earlier in that order keeps it (`PE0285`). A tie that order
+cannot decide is refused by code, never picked by the listing: two rows
+mapping one file at one base with different protections map neither
+(`PE0285`, both orders tested). `V1`'s membership is your plan's, replayed
+as it is: at an equal base it keeps the first one listed, as your plan
+does, so a `V1` key can depend on the listing order where your plan's
+does.
 
 **The 32-bit view (your amendment 4, WoW64).** On every WoW64 folder of the corpus, every
 byte both plans map below 4 GiB reads through `memory_in(Bits32, CURRENT)`
@@ -1735,8 +1742,9 @@ as your file holds it at your offset (9.8 GB compared), `memory_in(Bits32,
 set)` has `memory(set)`'s stretches over `[0, 4 GiB)` and is `Absent` from
 4 GiB to the top for `CURRENT`, `IMAGE_STATIC` and `IMAGE`, and
 `modules_in(Bits32)` holds every module you map that is not a 64-bit PE,
-and no other module except the `partial` ones you skip
-(`dump_folder_parity.rs`).
+and no other module except the `partial` ones you skip and any module
+without a captured file, which you drop (the corpus has none of those;
+`dump_folder_parity.rs`).
 
 **Open, not changed here: ticket WOW64CPU-REDIRECT.** A 32-bit writer's
 minidump lists `wow64cpu.dll`, a 64-bit PE, and the guest-only search rule
