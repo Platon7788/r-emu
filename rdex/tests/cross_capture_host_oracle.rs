@@ -1773,6 +1773,28 @@ mod host {
         known.extend(cfg);
         known_unmeasured.extend(cfg_unmeasured);
         let named = named_allocations(&c1, &known, &unnamed_mapped, &mut known_unmeasured);
+        // C1 again from the same parts, with `pieces` in place of the honest
+        // ones: the negative controls' one door.
+        let rebuild_c1 = |pieces: Vec<Piece>| -> Result<ProcessSnapshot, String> {
+            let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
+                .memory(
+                    PieceMemory::map(pieces, leg.width())
+                        .map_err(|e| map_refusal(e, &pieces_path))?,
+                )
+                .regions(honest_regions.clone())
+                .files(files.clone());
+            for module in &module_parts {
+                parts = parts.module(module.clone());
+            }
+            for thread in &thread_parts {
+                parts = parts.thread(thread.clone());
+            }
+            parts =
+                parts.declared_environment_blocks((peb32 != 0).then_some(peb32), Some(basic.peb));
+            ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())
+        };
+        // An `Injection::Invert` waits for C2: `(piece index, bytes)`.
+        let mut deferred_invert: Option<(usize, u64)> = None;
         if let Some(injection) = inject {
             // One piece served from one page further into the piece file:
             // the offset error a VOLATILE row must not hide.
@@ -1859,15 +1881,12 @@ mod host {
                         piece.base, piece.len
                     ));
                 }
-                let all = std::fs::read(&pieces_path).map_err(|e| e.to_string())?;
-                let mut bytes =
-                    all[piece.offset as usize..(piece.offset + piece.len) as usize].to_vec();
-                for byte in &mut bytes[..len as usize] {
-                    *byte = !*byte;
-                }
-                let inverted = dir.join("live-inverted.pieces");
-                std::fs::write(&inverted, &bytes).map_err(|e| e.to_string())?;
-                pieces[index] = Piece::new(piece.base, piece.len, &inverted, 0, Permission::READ);
+                // Applied after C2, against C2's own bytes (ticket
+                // XCAP-CFG-FLAKE): inverting C1's bytes made a run against C2
+                // only where C2 still held C1's bytes, and the CFG bitmap's
+                // writer changes exactly that place, so the run could split
+                // or vanish.
+                deferred_invert = Some((index, len));
             } else {
                 if piece.len < 2 * PAGE || piece.offset + piece.len + PAGE > offset {
                     return Err(format!(
@@ -1883,22 +1902,9 @@ mod host {
                     Permission::READ,
                 );
             }
-            let mut parts = SnapshotParts::new(leg.architecture(), leg.width())
-                .memory(
-                    PieceMemory::map(pieces, leg.width())
-                        .map_err(|e| map_refusal(e, &pieces_path))?,
-                )
-                .regions(honest_regions)
-                .files(files.clone());
-            for module in &module_parts {
-                parts = parts.module(module.clone());
+            if deferred_invert.is_none() {
+                c1 = rebuild_c1(pieces)?;
             }
-            for thread in &thread_parts {
-                parts = parts.thread(thread.clone());
-            }
-            parts =
-                parts.declared_environment_blocks((peb32 != 0).then_some(peb32), Some(basic.peb));
-            c1 = ProcessSnapshot::from_parts(parts).map_err(|e| e.to_string())?;
         }
 
         // ---- C2 and C3 ----
@@ -1963,6 +1969,58 @@ mod host {
                 ));
             }
         }
+        if let Some((index, len)) = deferred_invert {
+            // C1's bytes there become C2's inverted: every one of the `len`
+            // bytes differs from the capture A1 compares, whatever wrote
+            // between the captures (ticket XCAP-CFG-FLAKE).
+            let piece = &honest_pieces[index];
+            let mut theirs = vec![0u8; len as usize];
+            c2.memory(OriginSet::CURRENT)
+                .read(piece.base, &mut theirs)
+                .map_err(|e| {
+                    format!(
+                        "C2 does not hold the {len} bytes at {:#x} to invert against: {e:?}",
+                        piece.base
+                    )
+                })?;
+            let all = std::fs::read(&pieces_path).map_err(|e| e.to_string())?;
+            let mut bytes =
+                all[piece.offset as usize..(piece.offset + piece.len) as usize].to_vec();
+            // What the old injection (C1's own bytes inverted) would have met:
+            // bytes C2 already holds changed, and of those, exactly inverted,
+            // where an inversion of C1's would equal C2 and cut the run.
+            let changed = bytes.iter().zip(&theirs).filter(|(a, b)| a != b).count();
+            let cancelled = bytes
+                .iter()
+                .zip(&theirs)
+                .filter(|(a, b)| **b == !**a)
+                .count();
+            eprintln!(
+                "{}: injecting {len} bytes at {:#x}: C2 already differs from C1 in {changed} of them, {cancelled} of them exactly inverted",
+                leg.label, piece.base
+            );
+            for (mine, &other) in bytes.iter_mut().zip(&theirs) {
+                *mine = !other;
+            }
+            let inverted = dir.join("live-inverted.pieces");
+            std::fs::write(&inverted, &bytes).map_err(|e| e.to_string())?;
+            let mut pieces = honest_pieces.clone();
+            pieces[index] = Piece::new(piece.base, piece.len, &inverted, 0, Permission::READ);
+            c1 = rebuild_c1(pieces)?;
+            // The floored precondition: the injection changed every byte it
+            // names against C2, read back through the rebuilt C1.
+            let mut mine = vec![0u8; len as usize];
+            c1.memory(OriginSet::CURRENT)
+                .read(piece.base, &mut mine)
+                .map_err(|e| format!("the injected C1 does not answer {:#x}: {e:?}", piece.base))?;
+            let differing = mine.iter().zip(&theirs).filter(|(a, b)| a != b).count() as u64;
+            if differing < len {
+                return Err(format!(
+                    "the injection at {:#x} changed {differing} of its {len} bytes against C2 (floor {len})",
+                    piece.base
+                ));
+            }
+        }
         let after = query_map(process, leg.top());
         drop(child);
 
@@ -2019,6 +2077,10 @@ mod host {
         /// Per VOLATILE row and allocation base: runs, bytes, and the first
         /// differing address (task XCAP-VOLATILE: which mapping took them).
         a1_volatile_by_allocation: BTreeMap<(usize, u64), (u64, u64, u64)>,
+        /// Each run a named row excused: `(pair, row, address, length)`
+        /// (ticket XCAP-CFG-FLAKE: which pair a run came from). Printed
+        /// through [`notable_runs`].
+        a1_named_runs: Vec<(String, usize, u64, u64)>,
         /// A2: pages committed at the end of a named region after C1, by
         /// region (task XCAP-VOLATILE), capped per region.
         a2_growth_pages: BTreeMap<SharedRegion, u64>,
@@ -2199,6 +2261,14 @@ mod host {
                                     .or_insert((0, 0, address));
                                 tally.0 += 1;
                                 tally.1 += run;
+                                if matches!(VOLATILE[row].rule, Rule::Shared(_)) {
+                                    report.a1_named_runs.push((
+                                        format!("{}/{}", named[i].0, named[j].0),
+                                        row,
+                                        address,
+                                        run,
+                                    ));
+                                }
                                 if run > VOLATILE[row].max_run_bytes {
                                     report.failures.push(format!(
                                         "A1: {} and {} differ in one run of {run} bytes at {address:#x} ({}), longer than the VOLATILE row's {} for one run: {}",
@@ -3316,6 +3386,11 @@ mod host {
             "{}: named shared mappings {:x?}; A2 pages committed at a named region's end after C1 {:?}",
             leg.label, captures.named, report.a2_growth_pages
         );
+        eprintln!(
+            "{}: CFG runs and runs of 256 bytes or more (pair, row, address, length): {:x?}",
+            leg.label,
+            notable_runs(&report.a1_named_runs)
+        );
         // The x86 call stacks not measurable: at most every thread, and none
         // on the x64 leg (review B I4).
         if report.readers_excused > report.eat_modified.len() {
@@ -3540,6 +3615,16 @@ mod host {
     /// A1's and A2's failures, with the VOLATILE rows' byte caps, for the x64
     /// leg captured with `injection`; `None` where the host skips.
     fn injected(label: &'static str, injection: Injection) -> Option<Vec<String>> {
+        injected_with_runs(label, injection).map(|(failures, _)| failures)
+    }
+
+    /// [`injected`], with the runs the named rows excused (`(pair, row,
+    /// address, length)`).
+    #[allow(clippy::type_complexity)]
+    fn injected_with_runs(
+        label: &'static str,
+        injection: Injection,
+    ) -> Option<(Vec<String>, Vec<(String, usize, u64, u64)>)> {
         if dump_fixture::skip_unless_windows_x64(STRICT) {
             return None;
         }
@@ -3560,7 +3645,43 @@ mod host {
         named_floors_and_caps(&captures, &mut report);
         let cap_failures = volatile_cap_failures(&captures, &report);
         report.failures.extend(cap_failures);
-        Some(report.failures)
+        // What each row took, so a control's red or green can be read
+        // against the real churn of its run (ticket XCAP-CFG-FLAKE).
+        for (index, row) in VOLATILE.iter().enumerate() {
+            if report.a1_volatile_hits[index] > 0 {
+                eprintln!(
+                    "{label}: VOLATILE row {index} ({}) {} runs, {} bytes, longest {}; by mapping: {:?}",
+                    match row.rule {
+                        Rule::Shared(region) => region.name(),
+                        _ => "unnamed or fixed",
+                    },
+                    report.a1_volatile_hits[index],
+                    report.a1_volatile_bytes[index],
+                    report.a1_volatile_longest[index],
+                    report
+                        .a1_volatile_by_allocation
+                        .iter()
+                        .filter(|((r, _), _)| *r == index)
+                        .map(|((_, base), (runs, bytes, first))| (*base, *runs, *bytes, *first))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        eprintln!(
+            "{label}: CFG runs and runs of 256 bytes or more (pair, row, address, length): {:x?}",
+            notable_runs(&report.a1_named_runs)
+        );
+        Some((report.failures, report.a1_named_runs))
+    }
+
+    /// The runs worth printing: every run of the CFG row (rare, and the
+    /// subject of ticket XCAP-CFG-FLAKE) and any run of 256 bytes or more.
+    fn notable_runs(runs: &[(String, usize, u64, u64)]) -> Vec<&(String, usize, u64, u64)> {
+        runs.iter()
+            .filter(|(_, row, _, len)| {
+                matches!(VOLATILE[*row].rule, Rule::Shared(SharedRegion::CfgBitmap)) || *len >= 256
+            })
+            .collect()
     }
 
     /// `region` served a page late (review I3) is red in its own row: by the
@@ -3661,20 +3782,56 @@ mod host {
 
     /// An observed CFG red replayed (task XCAP-VOLATILE fix round 1): one
     /// run of 3,072 bytes in the CFG bitmap, the longest seen
-    /// (`idle-19`, 2026-10-17). The CFG row excuses it, so A1 and A2 raise
-    /// nothing.
+    /// (`idle-19`, 2026-10-17). The CFG row excuses it: no run-limit
+    /// refusal, and the run is in the row, whole.
+    ///
+    /// Ticket XCAP-CFG-FLAKE: real CFG churn in the same capture adds to the
+    /// row's total (2a2's gate: 3,072 injected + 3,072 real = 6,144 against
+    /// the 4,608 cap). That total is the production cap's question, measured
+    /// on the legs. This test therefore allows a CFG cap failure only when the
+    /// real churn beside the injected run exceeds the cap's headroom over it,
+    /// and prints that churn. Any other failure is red.
     #[test]
     fn an_observed_cfg_bitmap_run_is_excused_by_its_row() {
-        let Some(failures) = injected(
+        const RUN: u64 = 3072;
+        let Some((failures, runs)) = injected_with_runs(
             "x64-cfg-observed-run",
-            Injection::Invert(SharedRegion::CfgBitmap, 3072),
+            Injection::Invert(SharedRegion::CfgBitmap, RUN),
         ) else {
             return;
         };
+        let row = VOLATILE
+            .iter()
+            .position(|row| matches!(row.rule, Rule::Shared(SharedRegion::CfgBitmap)))
+            .expect("the CFG row");
+        let cfg: Vec<_> = runs.iter().filter(|(_, r, _, _)| *r == row).collect();
+        // The injected run: in C1/C2, at least RUN long.
+        let injected_run = cfg
+            .iter()
+            .find(|(pair, _, _, len)| pair == "C1/C2" && *len >= RUN);
         assert!(
-            failures.is_empty(),
-            "a 3,072-byte run in the CFG bitmap, the longest observed, was not excused: {failures:#?}"
+            injected_run.is_some(),
+            "the injected {RUN}-byte run is not among the CFG row's runs: {cfg:x?}; failures {failures:#?}"
         );
+        let real: u64 =
+            cfg.iter().map(|(_, _, _, len)| len).sum::<u64>() - injected_run.map_or(0, |r| r.3);
+        let others: Vec<&String> = failures
+            .iter()
+            .filter(|f| !is_cap_red(f, VOLATILE_CAP_CFG_BITMAP, CFG_BITMAP_EVIDENCE))
+            .collect();
+        assert!(
+            others.is_empty(),
+            "a {RUN}-byte run in the CFG bitmap, the longest observed, was not excused: {others:#?}"
+        );
+        if failures.len() > others.len() {
+            assert!(
+                real > VOLATILE_CAP_CFG_BITMAP - RUN,
+                "the CFG cap refused a {RUN}-byte run with only {real} bytes of real churn beside it: {failures:#?}"
+            );
+            eprintln!(
+                "x64-cfg-observed-run: real CFG churn of {real} bytes beside the injected run took the row over its cap; the cap's question, not this test's"
+            );
+        }
     }
 
     /// One byte past the CFG row's one-page run limit is red.
