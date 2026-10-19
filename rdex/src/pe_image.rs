@@ -1394,6 +1394,22 @@ impl PeImage {
         let (mut image, _) = loaded.map_err(|error| {
             anyhow!("the module mapped at {base:#x} could not be loaded from its pages: {error}")
         })?;
+        if bytes_are_for != base {
+            // This header is the loader's input, and its `ImageBase` says the
+            // base the bytes are relocated for — `base`, now. The load wrote
+            // it only for a `DYNAMIC_BASE` image (task
+            // IMAGEBASE-FIXED-COLLISION); a moved copy says it for either.
+            let (at, width) = image.image_base_field;
+            let written = if width == 8 {
+                image.image.write(at, &base.to_le_bytes())
+            } else {
+                // `base` fits: the load refused a PE32 above 4 GiB.
+                image.image.write(at, &(base as u32).to_le_bytes())
+            };
+            if !written {
+                return Err(no_image_base());
+            }
+        }
         image.source = ImageSource::Mapped;
         image.absent = absent.clone();
         for (rva, len) in absent {
@@ -1800,28 +1816,41 @@ impl PeImage {
     }
 
     /// Put the base the image was actually mapped at into the mapped copy of
-    /// `OptionalHeader.ImageBase`.
+    /// `OptionalHeader.ImageBase` — **for a `DYNAMIC_BASE` image only**.
     ///
     /// **This is what Windows does, and it was found by comparing against it.**
     /// `LoadLibraryExW` with `LOAD_LIBRARY_AS_IMAGE_RESOURCE` on a DLL this
     /// process has not loaded hands back a view whose header says
     /// `ImageBase = 0x7ff8_85de_0000` where the file on disk says
-    /// `0x1_8000_0000` — the loader rewrites the field as part of relocating
-    /// the image, so a module's own header agrees with where it ended up.
+    /// `0x1_8000_0000` — the kernel rewrites the field as part of relocating
+    /// an ASLR image, so such a module's own header agrees with where it
+    /// ended up.
+    ///
+    /// **An image without `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` keeps the
+    /// file's `ImageBase` wherever it lands** (task IMAGEBASE-FIXED-COLLISION,
+    /// measured on this host 2026-10-19 by `tests/pe_image_host_oracle.rs`'s
+    /// `image_base` module, and in a WoW64 process on 9 PE32 modules × 7
+    /// vex0r captures, 2a2 design E12): relocated by `ntdll` because its
+    /// preferred base was taken, and equally when Mandatory ASLR
+    /// (`FORCE_RELOCATE_IMAGES_ALWAYS_ON`) moved it off a free preferred base.
+    /// So the header alone decides: `DYNAMIC_BASE` set, the load base; not
+    /// set, the file's value. Before this, a fixed-base module moved by a
+    /// collision was served with a header the process never held.
     ///
     /// It matters beyond fidelity. Guest code reads this field: position-
     /// independent shellcode and packers recover their own base from it, and
     /// [`crate::pe_symbolizer`] parses these same headers back out of guest
-    /// memory. A stale `ImageBase` in a relocated image is a wrong answer to
-    /// "where am I", handed out by the one structure that is supposed to know.
+    /// memory. The answer handed out must be the one the process holds.
     ///
     /// The header lives at RVA 0 and is copied verbatim, so this is the only
     /// byte range in the mapped image that differs from the file for a reason
-    /// other than a base relocation.
+    /// other than a base relocation. The two refusals below stand for every
+    /// relocated image, written to or not, as they did before the rule.
     fn rewrite_mapped_image_base(&mut self) -> std::result::Result<(), PeLoadError> {
         if self.base == self.preferred_base {
             return Ok(());
         }
+        let written = self.dll_characteristics & pe::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE.0 != 0;
         let (at, width) = self.image_base_field;
         if at + width > self.size_of_headers as usize {
             return Err(PeLoadError::HeaderGeometry {
@@ -1833,7 +1862,9 @@ impl PeImage {
         }
         match width {
             8 => {
-                self.image.write(at, &self.base.to_le_bytes());
+                if written {
+                    self.image.write(at, &self.base.to_le_bytes());
+                }
             }
             _ => {
                 let narrowed = u32::try_from(self.base).map_err(|_| {
@@ -1844,7 +1875,9 @@ impl PeImage {
                     ),
             }
                 })?;
-                self.image.write(at, &narrowed.to_le_bytes());
+                if written {
+                    self.image.write(at, &narrowed.to_le_bytes());
+                }
             }
         }
         Ok(())

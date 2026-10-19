@@ -336,6 +336,18 @@ fn relocatable_image() -> Vec<u8> {
         .build()
 }
 
+/// `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE`.
+const DYNAMIC_BASE: u16 = 0x40;
+
+/// `file` with `OptionalHeader.DllCharacteristics` set to `flags` (at
+/// optional-header offset 70 in both PE32 and PE32+).
+fn with_dll_characteristics(mut file: Vec<u8>, flags: u16) -> Vec<u8> {
+    let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+    let at = e_lfanew + 24 + 70;
+    file[at..at + 2].copy_from_slice(&flags.to_le_bytes());
+    file
+}
+
 // ---------------------------------------------------------------------------
 // 5.2 — parsing and section mapping
 // ---------------------------------------------------------------------------
@@ -627,7 +639,10 @@ fn overlapping_sections_are_refused() {
 /// relocation applied to the wrong address fails the first.
 #[test]
 fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
-    let file = relocatable_image();
+    // `DYNAMIC_BASE`, so the header's `ImageBase` is rewritten as Windows
+    // rewrites it (task IMAGEBASE-FIXED-COLLISION; the fixed-base rule is
+    // `a_relocated_fixed_base_image_keeps_the_files_image_base`).
+    let file = with_dll_characteristics(relocatable_image(), DYNAMIC_BASE);
     let first = PeImage::load(&file).unwrap();
     let moved_to = 0x2_0000_0000u64;
     let second = PeImage::load_at(&file, moved_to).expect("this image carries relocations");
@@ -675,8 +690,8 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
 
     // Every byte a site covers — plus the one range that legitimately changes
     // without a relocation behind it: the mapped header's `ImageBase`, which
-    // the Windows loader rewrites and which this loader rewrites for the same
-    // reason. Asserted rather than merely excused.
+    // the Windows loader rewrites in a `DYNAMIC_BASE` image and which this
+    // loader rewrites for the same reason. Asserted rather than merely excused.
     let mut covered = vec![false; first.image().len()];
     let (field, width) = first.image_base_field();
     assert_eq!(
@@ -786,26 +801,88 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
     }
 }
 
+/// Task IMAGEBASE-FIXED-COLLISION: an image **without** `DYNAMIC_BASE`
+/// mapped away from its preferred base keeps the file's `ImageBase` in its
+/// header, as this host's loader leaves it (measured by
+/// `pe_image_host_oracle.rs`'s `image_base` module: relocated by `ntdll` over
+/// a taken base, and moved by Mandatory ASLR off a free one). Its sites are
+/// relocated all the same. Both widths; the `DYNAMIC_BASE` rewrite is the
+/// test above and the PE32 one below.
+#[test]
+fn a_relocated_fixed_base_image_keeps_the_files_image_base() {
+    for (file, moved_to) in [
+        (relocatable_image(), 0x2_0000_0000u64),
+        (relocatable_image_x86(), 0x2000_0000u64),
+    ] {
+        let preferred = PeImage::load(&file).unwrap();
+        let moved = PeImage::load_at(&file, moved_to).expect("this image carries relocations");
+        let (field, width) = moved.image_base_field();
+        let read = |image: &PeImage| {
+            let mut bytes = [0u8; 8];
+            bytes[..width].copy_from_slice(&image.image().get(field..field + width).unwrap());
+            u64::from_le_bytes(bytes)
+        };
+        assert_eq!(
+            read(&moved),
+            preferred.preferred_base(),
+            "a fixed-base image moved to {moved_to:#x} keeps the file's ImageBase in its header"
+        );
+        assert_eq!(moved.base(), moved_to);
+        assert!(
+            moved
+                .relocations()
+                .iter()
+                .any(|site| site.kind != RelocationKind::Absolute),
+            "its sites are relocated all the same"
+        );
+        let header = moved.size_of_headers() as usize;
+        assert_eq!(
+            moved.image().get(0..header).unwrap(),
+            preferred.image().get(0..header).unwrap(),
+            "no header byte of a fixed-base image changes when it moves"
+        );
+    }
+}
+
+/// `from_mapped_memory_moved` keeps its own convention for a fixed-base image
+/// too (task IMAGEBASE-FIXED-COLLISION): the header of a moved copy says the
+/// base its bytes are now relocated for, whatever `DllCharacteristics` says,
+/// and its sites are relocated there.
+#[test]
+fn a_moved_copy_of_a_fixed_base_image_says_its_new_base() {
+    let file = relocatable_image();
+    let held = PeImage::load(&file).unwrap();
+    let preferred = held.preferred_base();
+    let at = 0x3_0000_0000u64;
+    let bytes = held.image().to_flat();
+    let mut memory = OwnedMemory::new();
+    memory
+        .map(at, bytes.len().next_multiple_of(0x1000), Permission::READ)
+        .unwrap();
+    memory.write_code(at, &bytes).unwrap();
+    let moved = PeImage::from_mapped_memory_moved(&memory, at, preferred).unwrap();
+    let (field, width) = moved.image_base_field();
+    assert_eq!(width, 8);
+    let read = |rva: usize| {
+        u64::from_le_bytes(
+            moved.image().get(rva..rva + 8).unwrap()[..]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    assert_eq!(read(field), at, "the moved copy's header says its new base");
+    assert_eq!(
+        read(0x1010),
+        0x1_4000_1234 - preferred + at,
+        "and its sites are relocated for it"
+    );
+}
+
 /// The 32-bit half of the same check. `HIGHLOW` is what every PE32 image uses,
 /// and a loader tested only on x64 would never execute that arm.
 #[test]
 fn a_pe32_image_rebases_through_highlow_relocations() {
-    let mut code = vec![0x90u8; 0x100];
-    code[0x10..0x14].copy_from_slice(&0x1000_1234u32.to_le_bytes());
-    let file = PeBuilder::x86()
-        .section(SectionSpec::new(
-            ".text",
-            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
-            code,
-        ))
-        .reloc_block(
-            0x1000,
-            &[
-                (IMAGE_REL_BASED_HIGHLOW, 0x10),
-                (IMAGE_REL_BASED_ABSOLUTE, 0),
-            ],
-        )
-        .build();
+    let file = with_dll_characteristics(relocatable_image_x86(), DYNAMIC_BASE);
 
     let first = PeImage::load(&file).unwrap();
     assert!(!first.is_64_bit());
@@ -824,6 +901,39 @@ fn a_pe32_image_rebases_through_highlow_relocations() {
         "not walked at the preferred base"
     );
     assert_eq!(second.relocations()[0].kind, RelocationKind::HighLow);
+    // A `DYNAMIC_BASE` PE32 image's header says its load base, four bytes
+    // wide (2a2 design E12: 156 such modules of a WoW64 process, all equal).
+    let (field, width) = second.image_base_field();
+    assert_eq!(width, 4);
+    assert_eq!(
+        u32::from_le_bytes(
+            second.image().get(field..field + 4).unwrap()[..]
+                .try_into()
+                .unwrap()
+        ),
+        0x2000_0000
+    );
+}
+
+/// The PE32 image of [`a_pe32_image_rebases_through_highlow_relocations`]:
+/// one `HIGHLOW` site at RVA `0x1010`, no `DllCharacteristics`.
+fn relocatable_image_x86() -> Vec<u8> {
+    let mut code = vec![0x90u8; 0x100];
+    code[0x10..0x14].copy_from_slice(&0x1000_1234u32.to_le_bytes());
+    PeBuilder::x86()
+        .section(SectionSpec::new(
+            ".text",
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            code,
+        ))
+        .reloc_block(
+            0x1000,
+            &[
+                (IMAGE_REL_BASED_HIGHLOW, 0x10),
+                (IMAGE_REL_BASED_ABSOLUTE, 0),
+            ],
+        )
+        .build()
 }
 
 /// **The rule this component exists to keep.** A relocation type the loader
@@ -1779,7 +1889,7 @@ fn a_moved_image_reads_as_map_into_maps_it() {
         .filter(|i| i % 3 != 1)
         .map(|i| (DIR64, i * 8))
         .collect();
-    let file = Fixture::x64()
+    let fixed_base = Fixture::x64()
         .section(Section::text(vec![0xC3; 0x10]))
         .section(Section::data(data))
         .reloc_blocks_raw(
@@ -1787,8 +1897,19 @@ fn a_moved_image_reads_as_map_into_maps_it() {
             &[],
         )
         .build();
+    // `DYNAMIC_BASE`, so the moved header's `ImageBase` is written (task
+    // IMAGEBASE-FIXED-COLLISION).
+    let file = with_dll_characteristics(fixed_base.clone(), DYNAMIC_BASE);
     let moved = pe_fixture::PREFERRED_BASE_64 + 0x7_0000_0000;
     let image = PeImage::load_at(&file, moved).expect("moves");
+    // Without `DYNAMIC_BASE` the header keeps the file's bytes: lent whole.
+    let kept = PeImage::load_at(&fixed_base, moved).expect("moves");
+    let kept_headers = u64::from(kept.size_of_headers());
+    assert_eq!(
+        kept.slice(0, kept_headers)
+            .expect("a fixed-base header is the file's"),
+        &fixed_base[..kept_headers as usize]
+    );
     assert!(image.image().patch_count() > 0);
     let mut memory: OwnedMemory = OwnedMemory::new();
     image.map_into(&mut memory).expect("maps");

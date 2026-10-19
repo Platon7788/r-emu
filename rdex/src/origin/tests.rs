@@ -211,27 +211,39 @@ fn every_class_of_the_rule_is_where_the_fixture_put_it() {
 /// `PeImage` mapped at the module's base already holds the base the loader
 /// writes, so the field is `FileInferred` (no loader-written kind), and the
 /// page's rest is `ZeroFill`.
+///
+/// What the loader writes there depends on `DllCharacteristics` (task
+/// IMAGEBASE-FIXED-COLLISION, measured by `pe_image_host_oracle.rs`'s
+/// `image_base` module): the load base for a `DYNAMIC_BASE` image, the file's
+/// own value for one without it — moved by a collision or by Mandatory ASLR.
+/// `PeImage` holds whichever the loader leaves, so both are `FileInferred`.
 #[test]
 fn a_relocated_headers_image_base_is_inferred_because_the_mapping_already_holds_it() {
-    let file = Fixture::x64()
-        .section(Section::text(vec![0xC3; 0x100]))
-        .reloc_block(0x1000, &[(0, 0)])
-        .build();
-    let base = 0x7ff6_1234_0000u64;
-    let image = PeImage::load_at(&file, base).unwrap();
-    let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap());
-    let image_base_field = e_lfanew + 24 + 24;
-    assert_eq!(
-        image.image().read_u64(image_base_field as usize),
-        Some(base),
-        "the premise: PeImage rewrites ImageBase as the loader does"
-    );
-    let size = image.size_of_image() as u32;
-    let table = OriginTable::with_file(&image, size, &Checkpoint::never()).unwrap();
-    assert_eq!(origin(&table, image_base_field), Origin::FileInferred);
-    assert_eq!(origin(&table, image_base_field + 7), Origin::FileInferred);
-    assert_eq!(origin(&table, image.size_of_headers()), Origin::ZeroFill);
-    assert_eq!(origin(&table, 0xfff), Origin::ZeroFill);
+    const DYNAMIC_BASE: u16 = 0x40;
+    for (characteristics, kept) in [(DYNAMIC_BASE, false), (0, true)] {
+        let mut fixture = Fixture::x64()
+            .section(Section::text(vec![0xC3; 0x100]))
+            .reloc_block(0x1000, &[(0, 0)]);
+        fixture.dll_characteristics = characteristics;
+        let file = fixture.build();
+        let base = 0x7ff6_1234_0000u64;
+        let image = PeImage::load_at(&file, base).unwrap();
+        let e_lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap());
+        let image_base_field = e_lfanew + 24 + 24;
+        let expected = if kept { image.preferred_base() } else { base };
+        assert_ne!(image.preferred_base(), base);
+        assert_eq!(
+            image.image().read_u64(image_base_field as usize),
+            Some(expected),
+            "the premise (DllCharacteristics {characteristics:#x}): PeImage leaves ImageBase as the loader does"
+        );
+        let size = image.size_of_image() as u32;
+        let table = OriginTable::with_file(&image, size, &Checkpoint::never()).unwrap();
+        assert_eq!(origin(&table, image_base_field), Origin::FileInferred);
+        assert_eq!(origin(&table, image_base_field + 7), Origin::FileInferred);
+        assert_eq!(origin(&table, image.size_of_headers()), Origin::ZeroFill);
+        assert_eq!(origin(&table, 0xfff), Origin::ZeroFill);
+    }
 }
 
 /// A loaded file's slack under a 64 KiB `SectionAlignment` is `Reserved`, as

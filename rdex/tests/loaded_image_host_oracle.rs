@@ -1207,9 +1207,12 @@ mod host {
         }
         // Item (d) of task ARCH-AUDIT-2a1, measured 2026-10-16 on this host
         // (144 header pages over the three processes, every module
-        // relocated): the loader writes `OptionalHeader.ImageBase` and no
-        // other header field, and `PeImage`'s mapping at the module's base
-        // already holds the value it writes (`rewrite_mapped_image_base`),
+        // relocated): the loader writes
+        // `OptionalHeader.ImageBase` and no other header field, and
+        // `PeImage`'s mapping at the module's base already holds the value
+        // it writes (`rewrite_mapped_image_base`; a fixed-base module keeps
+        // the file's value, and so does `PeImage`: task
+        // IMAGEBASE-FIXED-COLLISION, `pe_image_host_oracle.rs::image_base`),
         // so the header is `FileInferred` with no loader-written kind; the
         // page past `SizeOfHeaders` is readable and zero, `ZeroFill`.
         let header = &measured.header;
