@@ -1,0 +1,21 @@
+{
+  "dump_status": "ok",
+  "image_base_main": "0x180000000",
+  "loose_regions_manifest": "regions_manifest.json",
+  "main": {
+    "bytes": 20480,
+    "file": "main.bin",
+    "status": "ok",
+    "warnings": 0
+  },
+  "process": {
+    "bitness": 64,
+    "name": "main.bin",
+    "pid": 4242
+  },
+  "schema_version": 1,
+  "sidecars": [],
+  "totals": {
+    "sidecars_count": 0
+  }
+}

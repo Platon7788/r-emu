@@ -1,0 +1,3 @@
+{"schema_version":2,"process":{"pid":1,"bitness":64},"modules":[],
+ "regions":[{"base":"0xFFFFFFFFFFFFF000","size":8192,"state":"commit","type":"private","protect":4,
+             "capture_segments":[{"base":"0xFFFFFFFFFFFFF000","size":8192,"file":"x.bin","holes":[{"offset":4096,"size":16}]}]}]}

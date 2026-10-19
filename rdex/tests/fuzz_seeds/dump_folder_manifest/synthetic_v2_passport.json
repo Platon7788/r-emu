@@ -1,0 +1,28 @@
+{
+  "image_base_main": "0x180000000",
+  "modules": [
+    {
+      "base": "0x180000000",
+      "file": "main.bin",
+      "header_changes": [
+        "checksum"
+      ],
+      "name": "main.bin",
+      "size": 16384
+    }
+  ],
+  "process": {
+    "bitness": 64,
+    "name": "main.bin"
+  },
+  "regions": [
+    {
+      "base": "0x20000000",
+      "file": "region_0000000020000000_00001000_RW.bin",
+      "protect": 4,
+      "size": 4096,
+      "type": "private"
+    }
+  ],
+  "schema_version": 2
+}

@@ -444,6 +444,65 @@ fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
     }
 }
 
+/// `dump_folder_manifest` (task ARCH-AUDIT-2a2): each finding and seed
+/// through `fuzz_oracles::dump_folder::dump_folder_manifest`, over the
+/// oracle's fixed folder. The seeds hold both answers: five synthetic
+/// manifests open and eight are refused by code — so a replay that opened
+/// nothing, or refused everything, is red.
+#[test]
+fn every_dump_folder_manifest_finding_and_seed_holds_to_its_oracle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let opened = AtomicUsize::new(0);
+    let refused = AtomicUsize::new(0);
+    let (regressions, seeds) = replay("dump_folder_manifest", |bytes| {
+        let outcome = fuzz_oracles::dump_folder::dump_folder_manifest(bytes)?;
+        let tally = if outcome.answer.starts_with("opened") {
+            &opened
+        } else {
+            &refused
+        };
+        tally.fetch_add(1, Ordering::Relaxed);
+        Ok(format!(
+            "{}: peak {} B, {} B in {} allocations, {:?} CPU",
+            outcome.answer,
+            outcome.usage.peak,
+            outcome.usage.total,
+            outcome.usage.calls,
+            outcome.cpu
+        ))
+    });
+    let (opened, refused) = (opened.into_inner(), refused.into_inner());
+    assert!(
+        seeds >= 13,
+        "{seeds} seed(s) of dump_folder_manifest under rdex/tests/fuzz_seeds/dump_folder_manifest; the synthetic recipe makes thirteen"
+    );
+    assert!(
+        opened >= 5 && refused >= 8,
+        "dump_folder_manifest: {opened} input(s) opened and {refused} refused; five synthetic seeds open and eight are refused, so fewer means the fixed folder or the seeds moved"
+    );
+    eprintln!(
+        "dump_folder_manifest: {regressions} regression(s) and {seeds} seed(s) replayed, {opened} opened, {refused} refused"
+    );
+}
+
+/// `rdex/tests/fuzz_seeds/dump_folder_manifest/`: the synthetic manifests of
+/// `fuzz_oracles::dump_folder::seed_manifests`, every value invented (the
+/// owner's ruling of 2026-10-19: no manifest of a real capture is tracked).
+/// Run by hand after a change to the recipe:
+/// `cargo test -p rdex --test fuzz_regressions bless_the_dump_folder_manifest_seeds -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes rdex/tests/fuzz_seeds/dump_folder_manifest; run by hand after a change to the seed recipe"]
+fn bless_the_dump_folder_manifest_seeds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/dump_folder_manifest");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
+    for (name, bytes) in fuzz_oracles::dump_folder::seed_manifests() {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
+        eprintln!("{name}: {} bytes", bytes.len());
+    }
+}
+
 /// Task DEMANGLE-SIG, off-line: every input of a saved `demangle` fuzz
 /// corpus (`RDEX_FUZZ_CORPUS=<dir>`, one input per file; the undname fork's
 /// run of task DEMANGLE-UNDNAME kept its corpus in `D:\wund\fuzz\corpus`)

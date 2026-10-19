@@ -26,6 +26,11 @@ rdex = { path = "..", default-features = false }
 # (task FUZZ-F1 round 1).
 remu64 = { path = "../../remu64" }
 iced-x86 = "1.21"
+# The dump_folder_manifest oracle builds its fixed folder with the dump
+# folder's test fixture (task ARCH-AUDIT-2a2): manifests as JSON values,
+# declared digests as SHA-256. Both are rdex's own dependencies.
+serde_json = "1.0.151"
+sha2 = "0.11.0"
 object = { version = "0.40", default-features = false, features = [
     "read_core",
     "pe",
@@ -84,6 +89,13 @@ bench = false
 [[bin]]
 name = "data_map"
 path = "fuzz_targets/data_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dump_folder_manifest"
+path = "fuzz_targets/dump_folder_manifest.rs"
 test = false
 doc = false
 bench = false

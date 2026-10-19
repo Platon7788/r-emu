@@ -329,7 +329,8 @@ mod tests {
                 "minidump_streams",
                 "demangle",
                 "pe_image",
-                "data_map"
+                "data_map",
+                "dump_folder_manifest"
             ]
         );
         for target in &targets {

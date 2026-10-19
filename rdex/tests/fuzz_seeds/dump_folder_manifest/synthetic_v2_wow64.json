@@ -1,0 +1,379 @@
+{
+  "artifacts": [
+    {
+      "file": "_capture/module_0000000010400000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "895e7db4f6e73e177ecf44684cac18e0bb7da5b7ab1e0fb69d20f3e7cd37949f",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "analysis_0000000010400000_target-a.bin",
+      "file_size": 16640,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "reconstructed",
+      "sha256": "49ef526a42327219e8c4488671010fac22c86829045c2f676b4a53becac7eee9",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "_capture/module_0000000077000000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "66142c7fffa6ad15d8b3a3f08945f37d4dafb65f95ebf04885155e72c103e677",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "analysis_0000000077000000_wow64cpu.dll",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "reconstructed",
+      "sha256": "66142c7fffa6ad15d8b3a3f08945f37d4dafb65f95ebf04885155e72c103e677",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "_capture/module_00007FF800000000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "1d04bb487ac91c4790b7dae49ebea4877c793a2a1577bf9d7783656438cd3647",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "analysis_00007FF800000000_ntdll.dll",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "reconstructed",
+      "sha256": "1d04bb487ac91c4790b7dae49ebea4877c793a2a1577bf9d7783656438cd3647",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "region_0000000031000000_00002000.bin",
+      "file_size": 8192,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "c31d070c2248608ce8150a727a0caa4e9ecca736e86a3d65d2cf3b8a37db820c",
+      "source_path": null,
+      "source_provenance": null
+    }
+  ],
+  "capture": {
+    "capabilities": [],
+    "generation_id": "1111-0000000000000001-2",
+    "memory": "partial",
+    "modules": "partial",
+    "regions": "partial",
+    "release_state": "confirmed",
+    "threads": "partial"
+  },
+  "dump_status": "partial",
+  "dumper": {
+    "capture_ms": 10,
+    "captured_utc": "2000-01-01T00:00:00Z",
+    "name": "vex0r",
+    "process_suspended": true,
+    "version": "0.1.0"
+  },
+  "image_base_main": null,
+  "loose_regions_manifest": null,
+  "main": null,
+  "modules": [
+    {
+      "analysis_file": "analysis_0000000010400000_target-a.bin",
+      "base": "0x10400000",
+      "bitness": 32,
+      "capture_file": "_capture/module_0000000010400000.memory.bin",
+      "capture_holes": [],
+      "checksum": "0x0",
+      "codeview": null,
+      "derived_image_size": 16640,
+      "disk_path": "C:\\nowhere\\target-a.bin",
+      "file": "_capture/module_0000000010400000.memory.bin",
+      "file_role": "captured",
+      "file_size": 16384,
+      "header_changes": [
+        "checksum"
+      ],
+      "iat_repair": {
+        "refusal_reason": null,
+        "requested": true,
+        "resolved": 0,
+        "status": "no_imports",
+        "unresolved": 0
+      },
+      "layout": "memory",
+      "name": "target-a.bin",
+      "original_header_size": 16384,
+      "preferred_base": "0x10400000",
+      "read_provenance": "p",
+      "sha256": "895e7db4f6e73e177ecf44684cac18e0bb7da5b7ab1e0fb69d20f3e7cd37949f",
+      "size": 16384,
+      "skip_reason": null,
+      "status": "ok",
+      "synthetic_ranges": [
+        {
+          "reason": "derived_image_extension",
+          "rva": 16384,
+          "size": 256
+        }
+      ],
+      "time_date_stamp": "0x0",
+      "warnings": []
+    },
+    {
+      "analysis_file": "analysis_0000000077000000_wow64cpu.dll",
+      "base": "0x77000000",
+      "bitness": 64,
+      "capture_file": "_capture/module_0000000077000000.memory.bin",
+      "capture_holes": [],
+      "checksum": "0x0",
+      "codeview": null,
+      "derived_image_size": 16384,
+      "disk_path": "C:\\nowhere\\wow64cpu.dll",
+      "file": "_capture/module_0000000077000000.memory.bin",
+      "file_role": "captured",
+      "file_size": 16384,
+      "header_changes": [
+        "checksum"
+      ],
+      "iat_repair": {
+        "refusal_reason": null,
+        "requested": true,
+        "resolved": 0,
+        "status": "no_imports",
+        "unresolved": 0
+      },
+      "layout": "memory",
+      "name": "wow64cpu.dll",
+      "original_header_size": 16384,
+      "preferred_base": "0x77000000",
+      "read_provenance": "p",
+      "sha256": "66142c7fffa6ad15d8b3a3f08945f37d4dafb65f95ebf04885155e72c103e677",
+      "size": 16384,
+      "skip_reason": null,
+      "status": "ok",
+      "synthetic_ranges": [],
+      "time_date_stamp": "0x0",
+      "warnings": []
+    },
+    {
+      "analysis_file": "analysis_00007FF800000000_ntdll.dll",
+      "base": "0x7ff800000000",
+      "bitness": 64,
+      "capture_file": "_capture/module_00007FF800000000.memory.bin",
+      "capture_holes": [],
+      "checksum": "0x0",
+      "codeview": null,
+      "derived_image_size": 16384,
+      "disk_path": "C:\\nowhere\\ntdll.dll",
+      "file": "_capture/module_00007FF800000000.memory.bin",
+      "file_role": "captured",
+      "file_size": 16384,
+      "header_changes": [
+        "checksum"
+      ],
+      "iat_repair": {
+        "refusal_reason": null,
+        "requested": true,
+        "resolved": 0,
+        "status": "no_imports",
+        "unresolved": 0
+      },
+      "layout": "memory",
+      "name": "ntdll.dll",
+      "original_header_size": 16384,
+      "preferred_base": "0x7ff800000000",
+      "read_provenance": "p",
+      "sha256": "1d04bb487ac91c4790b7dae49ebea4877c793a2a1577bf9d7783656438cd3647",
+      "size": 16384,
+      "skip_reason": null,
+      "status": "ok",
+      "synthetic_ranges": [],
+      "time_date_stamp": "0x0",
+      "warnings": []
+    }
+  ],
+  "process": {
+    "bitness": 32,
+    "command_line": "main.bin",
+    "created_at_ftime": 1,
+    "name": "main.bin",
+    "os": {
+      "build": 19045,
+      "major": 10,
+      "minor": 0
+    },
+    "peb": "0x3e0000",
+    "peb64": "0x3df000",
+    "pid": 4343,
+    "wow64": true
+  },
+  "regions": [
+    {
+      "allocation_base": "0x10400000",
+      "allocation_protect": "0x20",
+      "base": "0x10400000",
+      "capture_segments": [],
+      "category": null,
+      "file": null,
+      "file_size": null,
+      "hints": [],
+      "holes": [],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x20",
+      "protection": null,
+      "sha256": null,
+      "size": 16384,
+      "skip_reason": "covered_by_module",
+      "state": "commit",
+      "status": "skipped",
+      "type": "image",
+      "warnings": []
+    },
+    {
+      "allocation_base": "0x77000000",
+      "allocation_protect": "0x20",
+      "base": "0x77000000",
+      "capture_segments": [],
+      "category": null,
+      "file": null,
+      "file_size": null,
+      "hints": [],
+      "holes": [],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x20",
+      "protection": null,
+      "sha256": null,
+      "size": 16384,
+      "skip_reason": "covered_by_module",
+      "state": "commit",
+      "status": "skipped",
+      "type": "image",
+      "warnings": []
+    },
+    {
+      "allocation_base": "0x7ff800000000",
+      "allocation_protect": "0x20",
+      "base": "0x7ff800000000",
+      "capture_segments": [],
+      "category": null,
+      "file": null,
+      "file_size": null,
+      "hints": [],
+      "holes": [],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x20",
+      "protection": null,
+      "sha256": null,
+      "size": 16384,
+      "skip_reason": "covered_by_module",
+      "state": "commit",
+      "status": "skipped",
+      "type": "image",
+      "warnings": []
+    },
+    {
+      "allocation_base": "0x31000000",
+      "allocation_protect": "0x4",
+      "base": "0x31000000",
+      "capture_segments": [
+        {
+          "base": "0x31001000",
+          "file": "region_0000000031000000_00002000.bin",
+          "holes": [],
+          "size": 4096
+        }
+      ],
+      "category": null,
+      "file": "region_0000000031000000_00002000.bin",
+      "file_size": 8192,
+      "hints": [],
+      "holes": [
+        {
+          "offset": 4096,
+          "size": 256
+        }
+      ],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x4",
+      "protection": null,
+      "sha256": "c31d070c2248608ce8150a727a0caa4e9ecca736e86a3d65d2cf3b8a37db820c",
+      "size": 8192,
+      "skip_reason": null,
+      "state": "commit",
+      "status": "ok",
+      "type": "private",
+      "warnings": []
+    }
+  ],
+  "schema_version": 2,
+  "sidecars": [],
+  "threads": [
+    {
+      "context": {
+        "arch": "x86",
+        "dr0": "0x0",
+        "dr1": "0x0",
+        "dr2": "0x0",
+        "dr3": "0x0",
+        "dr6": "0x0",
+        "dr7": "0x0",
+        "eax": "0x1",
+        "ebp": "0x6",
+        "ebx": "0x4",
+        "ecx": "0x2",
+        "edi": "0x8",
+        "edx": "0x3",
+        "eflags": "0x202",
+        "eip": "0x401234",
+        "esi": "0x7",
+        "esp": "0x12ff00",
+        "segs": {
+          "cs": "0x23",
+          "ds": "0x2b",
+          "es": "0x2b",
+          "fs": "0x53",
+          "gs": "0x2b",
+          "ss": "0x2b"
+        },
+        "source": "wow64_get_thread_context",
+        "valid_groups": [
+          "control",
+          "integer",
+          "segments",
+          "debug",
+          "floating_point"
+        ]
+      },
+      "stack_base": "0x130000",
+      "stack_limit": "0x100000",
+      "start_address": "0x401000",
+      "suspend_count": null,
+      "teb": "0x3f0000",
+      "teb64": "0x3ee000",
+      "tid": 1001,
+      "warnings": []
+    }
+  ],
+  "totals": {},
+  "warnings": []
+}

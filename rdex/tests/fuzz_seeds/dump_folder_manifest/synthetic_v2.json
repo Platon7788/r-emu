@@ -1,0 +1,189 @@
+{
+  "artifacts": [
+    {
+      "file": "_capture/module_0000000140000000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "334a3d4487c3aff3e426f28a1426dbff9818be86c32e09c95dcbef11f052574e",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "analysis_0000000140000000_main.bin",
+      "file_size": 16896,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "reconstructed",
+      "sha256": "9826446262c1563560b66605a5cdcd3d7de8290848380a58ac6b8ad7b8c0d304",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "region_0000000030000000_00001000.bin",
+      "file_size": 4096,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "7b962f03e77f96fa63cc31c4a1b7f1f6e0e977abb65a19e51d93fe5b74907213",
+      "source_path": null,
+      "source_provenance": null
+    }
+  ],
+  "capture": {
+    "capabilities": [],
+    "generation_id": "1111-0000000000000001-2",
+    "memory": "partial",
+    "modules": "partial",
+    "regions": "partial",
+    "release_state": "confirmed",
+    "threads": "partial"
+  },
+  "dump_status": "partial",
+  "dumper": {
+    "capture_ms": 10,
+    "captured_utc": "2000-01-01T00:00:00Z",
+    "name": "vex0r",
+    "process_suspended": true,
+    "version": "0.1.0"
+  },
+  "image_base_main": null,
+  "loose_regions_manifest": null,
+  "main": null,
+  "modules": [
+    {
+      "analysis_file": "analysis_0000000140000000_main.bin",
+      "base": "0x140000000",
+      "bitness": 64,
+      "capture_file": "_capture/module_0000000140000000.memory.bin",
+      "capture_holes": [],
+      "checksum": "0x0",
+      "codeview": null,
+      "derived_image_size": 16896,
+      "disk_path": "C:\\nowhere\\main.bin",
+      "file": "_capture/module_0000000140000000.memory.bin",
+      "file_role": "captured",
+      "file_size": 16384,
+      "header_changes": [
+        "checksum"
+      ],
+      "iat_repair": {
+        "refusal_reason": null,
+        "requested": true,
+        "resolved": 0,
+        "status": "no_imports",
+        "unresolved": 0
+      },
+      "layout": "memory",
+      "name": "main.bin",
+      "original_header_size": 16384,
+      "preferred_base": "0x140000000",
+      "read_provenance": "p",
+      "sha256": "334a3d4487c3aff3e426f28a1426dbff9818be86c32e09c95dcbef11f052574e",
+      "size": 16384,
+      "skip_reason": null,
+      "status": "ok",
+      "synthetic_ranges": [
+        {
+          "reason": "derived_image_extension",
+          "rva": 16384,
+          "size": 512
+        }
+      ],
+      "time_date_stamp": "0x0",
+      "warnings": []
+    }
+  ],
+  "process": {
+    "bitness": 64,
+    "command_line": "main.bin",
+    "created_at_ftime": 1,
+    "name": "main.bin",
+    "os": {
+      "build": 19045,
+      "major": 10,
+      "minor": 0
+    },
+    "peb": null,
+    "peb64": null,
+    "pid": 4343,
+    "wow64": false
+  },
+  "regions": [
+    {
+      "allocation_base": "0x140000000",
+      "allocation_protect": "0x20",
+      "base": "0x140000000",
+      "capture_segments": [],
+      "category": null,
+      "file": null,
+      "file_size": null,
+      "hints": [],
+      "holes": [],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x20",
+      "protection": null,
+      "sha256": null,
+      "size": 16384,
+      "skip_reason": "covered_by_module",
+      "state": "commit",
+      "status": "skipped",
+      "type": "image",
+      "warnings": []
+    },
+    {
+      "allocation_base": "0x30000000",
+      "allocation_protect": "0x4",
+      "base": "0x30000000",
+      "capture_segments": [],
+      "category": null,
+      "file": "region_0000000030000000_00001000.bin",
+      "file_size": 4096,
+      "hints": [],
+      "holes": [],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x4",
+      "protection": null,
+      "sha256": "7b962f03e77f96fa63cc31c4a1b7f1f6e0e977abb65a19e51d93fe5b74907213",
+      "size": 4096,
+      "skip_reason": null,
+      "state": "commit",
+      "status": "ok",
+      "type": "private",
+      "warnings": []
+    },
+    {
+      "allocation_base": "0x30000000",
+      "allocation_protect": "0x4",
+      "base": "0x30001000",
+      "capture_segments": [],
+      "category": null,
+      "file": null,
+      "file_size": null,
+      "hints": [],
+      "holes": [],
+      "mapped_file": null,
+      "module": null,
+      "module_base": null,
+      "non_resident_bytes": null,
+      "protect": "0x4",
+      "protection": null,
+      "sha256": null,
+      "size": 4096,
+      "skip_reason": null,
+      "state": "reserve",
+      "status": "skipped",
+      "type": "private",
+      "warnings": []
+    }
+  ],
+  "schema_version": 2,
+  "sidecars": [],
+  "threads": [],
+  "totals": {},
+  "warnings": []
+}

@@ -1,0 +1,44 @@
+{
+  "artifacts": [
+    {
+      "file": "_capture/module_0000000010400000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "895e7db4f6e73e177ecf44684cac18e0bb7da5b7ab1e0fb69d20f3e7cd37949f",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "analysis_0000000010400000_target-a.bin",
+      "file_size": 16640,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "reconstructed",
+      "sha256": "49ef526a42327219e8c4488671010fac22c86829045c2f676b4a53becac7eee9",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "_capture/module_0000000077000000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "66142c7fffa6ad15d8b3a3f08945f37d4dafb65f95ebf04885155e72c103e677",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "analysis_0000000077000000_wow64cpu.dll",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "reconstructed",
+      "sha256": "66142c7fffa6ad15d8b3a3f08945f37d4dafb65f95ebf04885155e72c103e677",
+      "source_path": null,
+      "source_provenance": null
+    },
+    {
+      "file": "_capture/module_00007FF800000000.memory.bin",
+      "file_size": 16384,
+      "generation_id": "1111-0000000000000001-2",
+      "role": "captured",
+      "sha256": "1d04bb487ac91c4790b

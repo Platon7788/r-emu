@@ -11,10 +11,16 @@
 pub mod alloc;
 pub mod clr;
 pub mod data_map;
+pub mod dump_folder;
+
+#[path = "../dump_folder_fixture/mod.rs"]
+pub mod dump_folder_fixture;
+
 pub mod image;
 
-#[path = "../pe_fixture/mod.rs"]
-pub mod pe_fixture;
+// One copy of `pe_fixture`: the dump folder's fixture includes it, so the
+// oracles reach it through that module (clippy's `duplicate_mod`).
+pub use dump_folder_fixture::pe_fixture;
 
 pub mod pdata;
 
