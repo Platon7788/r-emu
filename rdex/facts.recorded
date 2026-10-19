@@ -658,3 +658,43 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 # captured section table, PE0262), D2 (the data map's cookie read holds the CRT module's
 # file to it), and the new doors' CURRENT refusing every file byte: docs/VECTRE-HANDOFF.md
 # section 1 has a row for each; codes PE0270..PE0279
+
+version 24 additive 2026-10-19 (task ARCH-AUDIT-2a2, the dumper folder door VectRE accepted on 2026-10-19 (vectre-41, A1-A5); both WoW64 worlds in one snapshot (the owner's O6); unpublished)
+baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
+# A vex0r folder (manifest v1, or v2 as vex0r 0.1.0 writes it) opened as one process
+# snapshot: DumpFolder::load, into_parts, into_snapshot (methods); its passport and refusal
++ dump_folder::DumpFolder
++ dump_folder::DumpFolderRefusal
++ dump_folder::FolderPassport
++ dump_folder::FolderDialect
++ dump_folder::FolderModule
++ dump_folder::FolderRegion
++ dump_folder::FolderRegionKind
++ dump_folder::SkippedModule
++ dump_folder::DumperInfo
++ dump_folder::ProcessInfo
+# The snapshot's key (VectRE's formula; V2 the key, V1 VectRE's 182338d7 membership), the
+# register groups a context carries, and the worlds a snapshot holds
++ process_snapshot::SnapshotKey
++ process_snapshot::SnapshotKeyVersion
++ process_snapshot::KeyMismatch
++ process_snapshot::KeyRefusal
++ process_snapshot::ContextGroups
++ process_snapshot::ProcessWorlds
+# The ceilings, sized from the corpus and VectRE's big-dump track
++ limits::MAX_DUMP_MANIFEST_BYTES
++ limits::MAX_DUMP_REGION_ROWS
++ limits::MAX_DUMP_HOLES
++ limits::MAX_DUMP_ARTIFACTS
++ limits::MAX_DUMP_OBSERVATIONS
++ limits::MAX_DUMP_PRODUCER_WARNING_CODES
++ limits::MAX_PRODUCER_APPENDIX_BYTES
+# Not items: Origin::Restored, OriginClass::Restored, ProducerEditKind::{Checksum,
+# IatDirectory, DelayImportDirectory, SecurityDirectory}, SnapshotRefusal::RestoreOutsideEdit
+# and SnapshotRefusal::WorldsDisagree (variants at the end); ProcessSnapshot::key, ::key_with,
+# ::folder_passport, ::worlds, ::modules_in, ::memory_in, ModulePart::restore, ::world,
+# SnapshotParts::worlds (methods); SnapshotThread::context_groups, SnapshotModule::world
+# (fields); OriginSet::IMAGE_STATIC and IMAGE accept Restored (a new origin only); codes
+# PE0280..PE0289. Declared contract changes (docs/VECTRE-HANDOFF.md section 1): "x86 means
+# Bits32" holds unless worlds() == Wow64Both, and from_parts accepts X86 + Bits64 for parts
+# that say Wow64Both. Dependencies: serde and serde_json are now required (the owner, O1)

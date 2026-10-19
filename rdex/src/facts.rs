@@ -426,8 +426,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 23);`.
-pub const FACTS_VERSION: u32 = 23;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 24);`.
+pub const FACTS_VERSION: u32 = 24;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -685,4 +685,17 @@ pub use crate::process_snapshot::{
     DeclaredIdentity, LayoutCheck, ModulePart, PieceRef, ProcessSnapshot, RegionKind, RegionState,
     SnapshotMemory, SnapshotModule, SnapshotParts, SnapshotProducer, SnapshotRefusal,
     SnapshotRegion, SnapshotThread, ThreadPart,
+};
+
+// ── A dumper's folder as one process snapshot, its key, both WoW64 worlds (ARCH-AUDIT-2a2) ─
+pub use crate::dump_folder::{
+    DumpFolder, DumpFolderRefusal, DumperInfo, FolderDialect, FolderModule, FolderPassport,
+    FolderRegion, FolderRegionKind, ProcessInfo, SkippedModule,
+};
+pub use crate::limits::{
+    MAX_DUMP_ARTIFACTS, MAX_DUMP_HOLES, MAX_DUMP_MANIFEST_BYTES, MAX_DUMP_OBSERVATIONS,
+    MAX_DUMP_PRODUCER_WARNING_CODES, MAX_DUMP_REGION_ROWS, MAX_PRODUCER_APPENDIX_BYTES,
+};
+pub use crate::process_snapshot::{
+    ContextGroups, KeyMismatch, KeyRefusal, ProcessWorlds, SnapshotKey, SnapshotKeyVersion,
 };
