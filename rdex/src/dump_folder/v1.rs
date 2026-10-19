@@ -31,14 +31,15 @@
 //! answers `RsdsMatchedSizeOfImageEdited` or `IdentityUndecidable` by name.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use remu64::Permission;
 
 use super::json::{Cx, Num};
 use super::manifest::{self, DumpManifest, RegionsManifest, V1Module};
 use super::pe::{DYNAMIC_BASE, Headers, align_up};
-use super::plan::{Built, Extents, Loader, Plan, disjoint, emit, protection_rights, section_spans};
+use super::plan::{
+    Built, Extents, Loader, Plan, Source, disjoint, emit, place, protection_rights, section_spans,
+};
 use super::{DumpFolderRefusal, REGIONS_MANIFEST, legacy};
 use crate::diagnostics::{
     DUMP_FOLDER_FILE_UNUSABLE, DUMP_FOLDER_PRODUCER_EDITS, DUMP_FOLDER_PRODUCER_FINDING,
@@ -532,7 +533,7 @@ pub(crate) fn build(
     // one byte the first by name is kept whatever the manifest's order.
     let mut sorted: Vec<_> = region_entries.iter().collect();
     sorted.sort_by(|a, b| (num(&a.base), &a.file).cmp(&(num(&b.base), &b.file)));
-    let mut region_files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut sources: Vec<Source> = Vec::new();
     for r in sorted {
         loader.checkpoint.check()?;
         let Some(base) = num(&r.base) else {
@@ -596,11 +597,22 @@ pub(crate) fn build(
                     Permission::READ
                 }
             };
-            pieces.push(Piece::new(base, len, &file.path, 0, rights));
-            region_files.push((base, size, file.path.clone()));
+            sources.push(Source {
+                base,
+                name: file_name,
+                path: file.path.clone(),
+                len,
+                rights,
+                holes: Vec::new(),
+                size,
+                declared: None,
+            });
         }
         folder_regions.push(row);
     }
+    // One order for every region file, a tie no rule decides refused
+    // (review N3).
+    let region_files = place(loader, &mut pieces, sources);
     let pieces = disjoint(loader, pieces);
     // What each region file maps, after the cuts.
     // Keyed by the pieces' own paths, not a copy per piece (review I4).
@@ -613,7 +625,7 @@ pub(crate) fn build(
             row.mapped = mapped_of.get(file.as_path()).copied().unwrap_or(0);
         }
     }
-    for (base, size, path) in region_files {
+    for (base, size, path, _) in region_files {
         if mapped_of.get(path.as_path()).copied().unwrap_or(0) > 0 {
             key_v2.push(KeyFile {
                 base,

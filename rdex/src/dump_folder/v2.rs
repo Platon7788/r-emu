@@ -26,7 +26,7 @@ use super::json::Num;
 use super::manifest::{DumpManifest, Hole, Observation, Region, Thread, V2Module};
 use super::pe::Headers;
 use super::plan::{
-    Built, Extents, Loader, Plan, disjoint, emit, guid_bytes, minus, protect_rights,
+    Built, Extents, Loader, Plan, Source, disjoint, emit, guid_bytes, minus, place, protect_rights,
     protection_rights, section_spans,
 };
 use super::{DumpFolderRefusal, legacy};
@@ -747,8 +747,10 @@ pub(crate) fn build(
 
     // ---- regions ----
     let mut folder_regions: Vec<FolderRegion> = Vec::new();
-    let mut region_files: Vec<(u64, u64, PathBuf, Option<String>)> = Vec::new();
-    // A5 (review I1): by base, then file name.
+    // What each row would map; `place` orders and emits it (review N3).
+    let mut sources: Vec<Source> = Vec::new();
+    // A5 (review I1): by base, then file name (the findings' order; the
+    // bytes' order is `place`'s).
     let mut ordered: Vec<&Region> = raw_rows.iter().collect();
     ordered.sort_by(|a, b| (num(&a.base), &a.file).cmp(&(num(&b.base), &b.file)));
     for r in ordered {
@@ -857,15 +859,21 @@ pub(crate) fn build(
                     );
                     break 'file;
                 }
-                let mapped = emit(&mut pieces, base, &file.path, &[(0, len, rights)], &holes);
-                if mapped > 0 {
-                    let declared = roles
-                        .get(file_name.as_str())
-                        .and_then(|(_, sha)| *sha)
-                        .or(r.sha256.as_deref())
-                        .map(str::to_string);
-                    region_files.push((base, size, file.path.clone(), declared));
-                }
+                let declared = roles
+                    .get(file_name.as_str())
+                    .and_then(|(_, sha)| *sha)
+                    .or(r.sha256.as_deref())
+                    .map(str::to_string);
+                sources.push(Source {
+                    base,
+                    name: file_name.clone(),
+                    path: file.path.clone(),
+                    len,
+                    rights,
+                    holes,
+                    size,
+                    declared,
+                });
             }
         }
         for segment in &r.capture_segments {
@@ -911,27 +919,30 @@ pub(crate) fn build(
                 );
                 continue;
             }
-            let mapped = emit(
-                &mut pieces,
-                seg_base,
-                &file.path,
-                &[(0, len, rights)],
-                &holes,
-            );
-            if mapped > 0 {
-                let declared = roles
-                    .get(seg_file)
-                    .and_then(|(_, sha)| *sha)
-                    .or(segment.sha256.as_deref())
-                    .map(str::to_string);
-                region_files.push((seg_base, seg_size, file.path.clone(), declared));
-            }
+            let declared = roles
+                .get(seg_file)
+                .and_then(|(_, sha)| *sha)
+                .or(segment.sha256.as_deref())
+                .map(str::to_string);
+            sources.push(Source {
+                base: seg_base,
+                name: seg_file.to_string(),
+                path: file.path.clone(),
+                len,
+                rights,
+                holes,
+                size: seg_size,
+                declared,
+            });
             if folder_region.file.is_none() {
                 folder_region.file = Some(file.path.clone());
             }
         }
         folder_regions.push(folder_region);
     }
+    // Every row's file and segments in one order, a tie no rule decides
+    // refused (review N3).
+    let region_files = place(loader, &mut pieces, sources);
     let pieces = disjoint(loader, pieces);
     // Keyed by the pieces' own paths, not a copy per piece (review I4).
     let mut mapped_of: HashMap<&std::path::Path, u64> = HashMap::new();

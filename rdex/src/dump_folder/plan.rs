@@ -329,11 +329,101 @@ pub(crate) fn guid_bytes(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// One region file or capture segment a builder would map: what [`place`]
+/// orders, checks for a tie no rule decides, and emits.
+pub(crate) struct Source {
+    /// Where its first byte goes.
+    pub(crate) base: u64,
+    /// The file's name as the manifest lists it: the order's tiebreak (A5).
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    /// How many of its bytes map (the file's governed length, clipped).
+    pub(crate) len: u64,
+    pub(crate) rights: Permission,
+    /// Absolute holes, sorted and disjoint.
+    pub(crate) holes: Vec<(u64, u64)>,
+    /// The entry's declared size and digest, for the key's member.
+    pub(crate) size: u64,
+    pub(crate) declared: Option<String>,
+}
+
+/// Emits the region pieces of `sources` after the modules' (fix round 2,
+/// review N3), and answers the key members: each source that mapped a byte,
+/// as `(base, size, path, declared sha256)`.
+///
+/// * **One order for every source.** Region files and capture segments,
+///   from every row together, are taken by `(base, file name)` and then by
+///   everything else they declare, so the order is total: which of two
+///   sources over one byte is earlier, and keeps it in [`disjoint`]
+///   (`PE0285`), never depends on the manifest's order, across rows or
+///   inside one.
+/// * **A tie no rule decides is refused.** Sources at one base from one file
+///   map the same bytes, so the bytes cannot decide which protection they
+///   have. When their rights differ, none of them is mapped (`PE0285`,
+///   naming the base, the file and the rights): picking one would let the
+///   listing decide (the owner's ruling: apply an overlap rule where one
+///   exists, otherwise refuse).
+pub(crate) fn place(
+    loader: &mut Loader<'_, '_>,
+    pieces: &mut Vec<Piece>,
+    mut sources: Vec<Source>,
+) -> Vec<(u64, u64, PathBuf, Option<String>)> {
+    sources.sort_by(|a, b| {
+        (
+            a.base,
+            &a.name,
+            a.len,
+            a.rights.bits(),
+            &a.holes,
+            a.size,
+            &a.declared,
+            &a.path,
+        )
+            .cmp(&(
+                b.base,
+                &b.name,
+                b.len,
+                b.rights.bits(),
+                &b.holes,
+                b.size,
+                &b.declared,
+                &b.path,
+            ))
+    });
+    let mut members = Vec::new();
+    let mut rest = sources.as_slice();
+    while let Some(first) = rest.first() {
+        let n = rest
+            .iter()
+            .take_while(|s| s.base == first.base && s.name == first.name)
+            .count();
+        let (group, after) = rest.split_at(n);
+        rest = after;
+        if group.iter().any(|s| s.rights.bits() != first.rights.bits()) {
+            let mut rights: Vec<String> = group.iter().map(|s| format!("{:?}", s.rights)).collect();
+            rights.sort();
+            rights.dedup();
+            loader.overlap(
+                "entries map one file at one base with different protections: none of them is mapped, since no rule picks one",
+                format!("{:#x} {}: {}", first.base, first.name, rights.join(" vs ")),
+            );
+            continue;
+        }
+        for s in group {
+            let mapped = emit(pieces, s.base, &s.path, &[(0, s.len, s.rights)], &s.holes);
+            if mapped > 0 {
+                members.push((s.base, s.size, s.path.clone(), s.declared.clone()));
+            }
+        }
+    }
+    members
+}
+
 /// Pieces sorted, and any that overlap an earlier one cut (`PE0285`): the
 /// builders keep modules first, so a module's bytes win. Within each kind
-/// the builders order their entries by `(base, file name)` (A5), so which
-/// of two entries over one byte is "earlier" never depends on the
-/// manifest's order.
+/// the builders order their entries by `(base, file name)` (A5; regions
+/// through [`place`]), so which of two entries over one byte is "earlier"
+/// never depends on the manifest's order.
 pub(crate) fn disjoint(loader: &mut Loader<'_, '_>, pieces: Vec<Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     let mut claimed = Extents::default();
@@ -372,12 +462,22 @@ pub(crate) fn disjoint(loader: &mut Loader<'_, '_>, pieces: Vec<Piece>) -> Vec<P
 /// and a lookup are `O(log n)`, where the sorted `Vec` they replace moved
 /// every later extent on each insert, quadratic when entries arrive in
 /// descending order.
+///
+/// Extents that touch or overlap are merged on insert (fix round 2, review
+/// N1), so no two stored extents are adjacent. `disjoint` claims the gaps a
+/// piece leaves between the extents it overlaps, and those gaps merge them
+/// into one: each extent is consumed once, and a later piece over the same
+/// bytes meets one extent, not every one an earlier piece cut. Unmerged, a
+/// row with `n` holes left `n + 1` extents that each of `n` later rows over
+/// the same bytes walked again (11 s for a 1.6 MB manifest in the debug
+/// build). An overlap query answers the same yes or no either way.
 #[derive(Default)]
 pub(crate) struct Extents(std::collections::BTreeMap<u64, u64>);
 
 impl Extents {
     /// Claims `[start, end)` and answers `true` when it overlaps no claimed
-    /// extent; otherwise claims nothing and answers `false`.
+    /// extent (touching one is not overlapping it); otherwise claims nothing
+    /// and answers `false`.
     pub(crate) fn claim(&mut self, start: u64, end: u64) -> bool {
         if !self.overlapping(start, end).is_empty() {
             return false;
@@ -401,10 +501,71 @@ impl Extents {
         out
     }
 
-    /// Claims `[start, end)`, which the caller knows overlaps nothing.
+    /// Claims `[start, end)`, merged with every claimed extent it touches or
+    /// overlaps (review N1).
     pub(crate) fn insert(&mut self, start: u64, end: u64) {
-        if start < end {
-            self.0.insert(start, end);
+        if start >= end {
+            return;
         }
+        let (mut s, mut e) = (start, end);
+        if let Some((&before, &before_end)) = self.0.range(..start).next_back()
+            && before_end >= start
+        {
+            s = before;
+            e = e.max(before_end);
+        }
+        // Every extent starting in `[s, e]` joins; only the last can reach
+        // past `e`, and the one after it starts past its end (no two stored
+        // extents touch), so one pass takes them all.
+        while let Some((&at, &at_end)) = self.0.range(s..=e).next() {
+            self.0.remove(&at);
+            e = e.max(at_end);
+        }
+        self.0.insert(s, e);
+    }
+
+    /// The stored extents, by start, for the unit test.
+    #[cfg(test)]
+    pub(crate) fn stored(&self) -> Vec<(u64, u64)> {
+        self.0.iter().map(|(&s, &e)| (s, e)).collect()
+    }
+}
+
+#[cfg(test)]
+mod extents_tests {
+    use super::Extents;
+
+    /// Review N1: extents that touch or overlap merge on insert, gaps keep
+    /// them apart, and `claim` answers as before.
+    #[test]
+    fn claims_merge_when_they_touch_and_stay_apart_across_a_gap() {
+        let mut x = Extents::default();
+        x.insert(10, 20);
+        x.insert(30, 40);
+        x.insert(50, 60);
+        assert_eq!(x.stored(), [(10, 20), (30, 40), (50, 60)]);
+        // A gap filled: three extents become one.
+        x.insert(20, 30);
+        x.insert(40, 50);
+        assert_eq!(x.stored(), [(10, 60)]);
+        // Overlapping and swallowing inserts.
+        x.insert(5, 12);
+        x.insert(58, 70);
+        assert_eq!(x.stored(), [(5, 70)]);
+        x.insert(0, 100);
+        assert_eq!(x.stored(), [(0, 100)]);
+        x.insert(200, 300);
+        x.insert(150, 160);
+        assert_eq!(x.stored(), [(0, 100), (150, 160), (200, 300)]);
+        // `claim` and `overlapping` answer by bytes, not by how the claims
+        // were split.
+        assert!(!x.claim(99, 101));
+        assert!(x.claim(100, 150));
+        assert_eq!(x.stored(), [(0, 160), (200, 300)]);
+        assert_eq!(x.overlapping(150, 250), [(0, 160), (200, 300)]);
+        assert!(x.overlapping(160, 200).is_empty());
+        assert!(x.claim(u64::MAX - 1, u64::MAX));
+        x.insert(u64::MAX - 2, u64::MAX - 1);
+        assert_eq!(x.stored().last(), Some(&(u64::MAX - 2, u64::MAX)));
     }
 }
