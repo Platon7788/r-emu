@@ -1539,9 +1539,623 @@ mod oracle {
     }
 }
 
+/// Task IMAGEBASE-FIXED-COLLISION: what a relocated module's mapped header
+/// says its `ImageBase` is, measured on this host's loader, against what
+/// `PeImage` serves for the same file at the same base.
+///
+/// Three ways an image ends up away from its preferred base, each loaded for
+/// real (`LoadLibraryExW` with `DONT_RESOLVE_DLL_REFERENCES`: mapped and
+/// relocated, nothing run):
+///
+/// - **a `DYNAMIC_BASE` image**, relocated by the kernel to the base ASLR
+///   picked;
+/// - **a fixed-base image (no `DYNAMIC_BASE`) whose preferred base is taken**
+///   (this process's `kernel32.dll`'s), relocated in user mode by `ntdll`;
+/// - **a fixed-base image under Mandatory ASLR**: a child of this binary that
+///   turns on `ProcessASLRPolicy.EnableForceRelocateImages` for itself, then
+///   loads a fixed-base image whose preferred base is free.
+///
+/// The live header page, below `SizeOfHeaders`, must equal `PeImage::load_at`'s
+/// at the base the module landed at; and a copy of the live module read back
+/// through `PeImage::from_mapped_memory` must serve the header the process
+/// held.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod image_base {
+    pub(super) const COMPILED: () = ();
+
+    use crate::pe_fixture::*;
+    use remu64::Permission;
+    use remu64::memory::{MemoryTrait, OwnedMemory};
+
+    type Handle = *mut core::ffi::c_void;
+
+    #[allow(non_snake_case)]
+    mod win32 {
+        use super::Handle;
+
+        #[repr(C)]
+        #[derive(Default)]
+        pub struct MemoryBasicInformation {
+            pub base_address: u64,
+            pub allocation_base: u64,
+            pub allocation_protect: u32,
+            pub partition_id: u16,
+            pub _pad: u16,
+            pub region_size: usize,
+            pub state: u32,
+            pub protect: u32,
+            pub kind: u32,
+            pub _pad2: u32,
+        }
+
+        /// `STARTUPINFOEXW` (x64): `STARTUPINFOW` and the attribute list.
+        #[repr(C)]
+        pub struct StartupInfoExW {
+            pub cb: u32,
+            pub reserved: *mut u16,
+            pub desktop: *mut u16,
+            pub title: *mut u16,
+            pub numbers: [u32; 8],
+            pub show_window: u16,
+            pub reserved2_size: u16,
+            pub reserved2: *mut u8,
+            pub std_input: Handle,
+            pub std_output: Handle,
+            pub std_error: Handle,
+            pub attribute_list: *mut core::ffi::c_void,
+        }
+
+        #[repr(C)]
+        pub struct ProcessInformation {
+            pub process: Handle,
+            pub thread: Handle,
+            pub process_id: u32,
+            pub thread_id: u32,
+        }
+
+        unsafe extern "system" {
+            pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+            pub fn FreeLibrary(module: Handle) -> i32;
+            pub fn GetLastError() -> u32;
+            pub fn GetModuleHandleW(name: *const u16) -> Handle;
+            pub fn GetCurrentProcess() -> Handle;
+            pub fn VirtualQuery(
+                address: *const u8,
+                info: *mut MemoryBasicInformation,
+                len: usize,
+            ) -> usize;
+            pub fn InitializeProcThreadAttributeList(
+                list: *mut core::ffi::c_void,
+                count: u32,
+                flags: u32,
+                size: *mut usize,
+            ) -> i32;
+            pub fn UpdateProcThreadAttribute(
+                list: *mut core::ffi::c_void,
+                flags: u32,
+                attribute: usize,
+                value: *const core::ffi::c_void,
+                size: usize,
+                previous: *mut core::ffi::c_void,
+                returned: *mut usize,
+            ) -> i32;
+            pub fn DeleteProcThreadAttributeList(list: *mut core::ffi::c_void);
+            pub fn CreateProcessW(
+                application: *const u16,
+                command_line: *mut u16,
+                process_attributes: *const core::ffi::c_void,
+                thread_attributes: *const core::ffi::c_void,
+                inherit_handles: i32,
+                creation_flags: u32,
+                environment: *const core::ffi::c_void,
+                current_directory: *const u16,
+                startup_info: *const StartupInfoExW,
+                process_information: *mut ProcessInformation,
+            ) -> i32;
+            pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+            pub fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+            pub fn TerminateProcess(process: Handle, code: u32) -> i32;
+            pub fn CloseHandle(handle: Handle) -> i32;
+            pub fn GetProcessMitigationPolicy(
+                process: Handle,
+                policy: i32,
+                buffer: *mut core::ffi::c_void,
+                len: usize,
+            ) -> i32;
+        }
+    }
+
+    const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_FREE: u32 = 0x1_0000;
+    /// `PROCESS_MITIGATION_POLICY::ProcessASLRPolicy`.
+    const PROCESS_ASLR_POLICY: i32 = 1;
+    /// `PROCESS_MITIGATION_ASLR_POLICY.EnableForceRelocateImages`.
+    const ENABLE_FORCE_RELOCATE_IMAGES: u32 = 0x2;
+    const DYNAMIC_BASE: u16 = 0x40;
+    /// The environment variable that makes [`forced_relocation_child`] the
+    /// measurement rather than a no-op.
+    const CHILD: &str = "RDEX_IMAGE_BASE_FORCED_RELOCATION_CHILD";
+    /// A preferred base nothing on this host maps by default (checked free
+    /// before each use).
+    const FREE_PREFERRED: u64 = 0x0000_0066_6000_0000;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn kernel32_base() -> u64 {
+        // SAFETY: a NUL-terminated name; the handle needs no release.
+        let base = unsafe { win32::GetModuleHandleW(wide("kernel32.dll").as_ptr()) } as u64;
+        assert_ne!(base, 0, "this process has no kernel32.dll");
+        base
+    }
+
+    fn is_free(base: u64, size: u64) -> bool {
+        let mut info = win32::MemoryBasicInformation::default();
+        // SAFETY: `VirtualQuery` reads page tables, never the address.
+        let written = unsafe {
+            win32::VirtualQuery(
+                base as *const u8,
+                &mut info,
+                core::mem::size_of::<win32::MemoryBasicInformation>(),
+            )
+        };
+        written > 0
+            && info.state == MEM_FREE
+            && info.base_address + info.region_size as u64 >= base + size
+    }
+
+    /// A host-loadable x64 DLL preferring `preferred`, with one `DIR64`
+    /// relocation at `DATA_RVA` pointing at its own `.text`.
+    fn fixture(preferred: u64, dll_characteristics: u16) -> Vec<u8> {
+        let mut data = vec![0u8; 0x100];
+        data[..8].copy_from_slice(&(preferred + u64::from(TEXT_RVA)).to_le_bytes());
+        let mut fixture = Fixture::x64()
+            .host_loadable()
+            .image_base(preferred)
+            .section(Section::text(vec![0xC3; 0x10]))
+            // The kernel maps an image whose sections are contiguous.
+            .section(Section::rdata(vec![0; 0x10]))
+            .section(Section::data(data))
+            .reloc_block(DATA_RVA, &[(IMAGE_REL_BASED_DIR64, 0)]);
+        fixture.dll_characteristics = dll_characteristics;
+        fixture.build()
+    }
+
+    /// One real load of a fixture, measured.
+    pub(super) struct Live {
+        pub file: Vec<u8>,
+        pub preferred: u64,
+        pub actual: u64,
+        /// `OptionalHeader.ImageBase` in the mapped header.
+        pub header_image_base: u64,
+        /// The relocated slot at `DATA_RVA`.
+        pub slot: u64,
+        /// Every committed, readable page of the module, copied out at the
+        /// address it was loaded at.
+        pub memory: OwnedMemory,
+    }
+
+    impl Live {
+        fn line(&self, case: &str) -> String {
+            format!(
+                "IMAGEBASE-MEASURE case={case} preferred={:#x} actual={:#x} header={:#x} slot={:#x}",
+                self.preferred, self.actual, self.header_image_base, self.slot
+            )
+        }
+    }
+
+    fn load_live(case: &str, preferred: u64, dll_characteristics: u16) -> Live {
+        let file = fixture(preferred, dll_characteristics);
+        let path =
+            std::env::temp_dir().join(format!("rdex_imagebase_{case}_{}.dll", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        // SAFETY: a NUL-terminated path; the flag maps and relocates only.
+        let module = unsafe {
+            win32::LoadLibraryExW(
+                wide(&path.to_string_lossy()).as_ptr(),
+                core::ptr::null_mut(),
+                DONT_RESOLVE_DLL_REFERENCES,
+            )
+        };
+        assert!(
+            !module.is_null(),
+            "{case}: this host did not load the fixture: error {}",
+            // SAFETY: the calling thread's last error.
+            unsafe { win32::GetLastError() }
+        );
+        let actual = module as u64;
+        // SAFETY: inside the module the loader mapped; the header page is
+        // committed and readable.
+        let header_image_base = unsafe {
+            let e_lfanew = core::ptr::read_unaligned((actual + 0x3c) as *const u32);
+            core::ptr::read_unaligned((actual + u64::from(e_lfanew) + 0x18 + 0x18) as *const u64)
+        };
+        // SAFETY: the relocated slot, inside the module's `.data`.
+        let slot =
+            unsafe { core::ptr::read_unaligned((actual + u64::from(DATA_RVA)) as *const u64) };
+        let memory = copy_pages(actual, u64::from(SIZE_OF_IMAGE));
+        // SAFETY: the handle came from LoadLibraryExW; released once.
+        unsafe { win32::FreeLibrary(module) };
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            slot,
+            actual + u64::from(TEXT_RVA),
+            "{case}: the loader did not relocate the fixture for {actual:#x}"
+        );
+        Live {
+            file,
+            preferred,
+            actual,
+            header_image_base,
+            slot,
+            memory,
+        }
+    }
+
+    fn copy_pages(base: u64, size: u64) -> OwnedMemory {
+        let mut memory = OwnedMemory::new();
+        let mut address = base;
+        while address < base + size {
+            let mut info = win32::MemoryBasicInformation::default();
+            // SAFETY: `VirtualQuery` reads page tables, never the address.
+            let written = unsafe {
+                win32::VirtualQuery(
+                    address as *const u8,
+                    &mut info,
+                    core::mem::size_of::<win32::MemoryBasicInformation>(),
+                )
+            };
+            assert!(written > 0, "VirtualQuery refused {address:#x}");
+            let end = (address + info.region_size as u64).min(base + size);
+            if info.state == MEM_COMMIT && info.protect & 0x101 == 0 {
+                // SAFETY: committed, readable, and inside the region.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(address as *const u8, (end - address) as usize)
+                };
+                memory
+                    .map(
+                        address,
+                        bytes.len().next_multiple_of(0x1000),
+                        Permission::READ,
+                    )
+                    .unwrap();
+                memory.write_code(address, bytes).unwrap();
+            }
+            address = end;
+        }
+        memory
+    }
+
+    /// Every way `PeImage` serves this module's header, against the header
+    /// the process held: `(door, first differing offset, ours, live)` for
+    /// each door that differs.
+    fn header_differences(live: &Live) -> Vec<String> {
+        let headers = SIZE_OF_HEADERS as usize;
+        let mut held = vec![0u8; headers];
+        live.memory.read(live.actual, &mut held).unwrap();
+        let mut differing = Vec::new();
+        let mut compare = |door: &str, ours: &[u8]| {
+            if let Some(at) = (0..headers).find(|&i| ours[i] != held[i]) {
+                let e_lfanew = u32::from_le_bytes(held[0x3c..0x40].try_into().unwrap()) as usize;
+                let field = e_lfanew + 0x18 + 0x18;
+                let read =
+                    |bytes: &[u8]| u64::from_le_bytes(bytes[field..field + 8].try_into().unwrap());
+                differing.push(format!(
+                    "{door}: header byte {at:#x} is {:#04x}, the process held {:#04x} (ImageBase served {:#x}, held {:#x})",
+                    ours[at],
+                    held[at],
+                    read(ours),
+                    read(&held)
+                ));
+            }
+        };
+        // `PeImage::from_mapped_memory` is not a door here: it hands the
+        // loader a file whose section raw fields and `ImageBase` it rewrote
+        // to the layout and the base the bytes are relocated for (measured:
+        // `SizeOfRawData` at header byte 0x158 differs in every case), so
+        // its header is the loader's input, not a copy of the process's.
+        let loaded = rdex::PeImage::load_at(&live.file, live.actual).unwrap();
+        compare("PeImage::load_at", &loaded.image().get(0..headers).unwrap());
+        differing
+    }
+
+    /// The fixed-base case, red before the fix: `ntdll` relocated the module
+    /// and left the file's `ImageBase` in its header.
+    #[test]
+    fn a_fixed_base_dll_relocated_over_a_taken_base_is_served_with_the_header_it_kept() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let taken = kernel32_base();
+        let live = load_live("fixed_taken", taken, 0);
+        eprintln!("{}", live.line("fixed_taken"));
+        assert_ne!(live.actual, taken, "the preferred base was free after all");
+        assert_eq!(
+            live.header_image_base, taken,
+            "measured: a fixed-base DLL relocated in user mode keeps its preferred ImageBase in the mapped header; this host wrote {:#x}",
+            live.header_image_base
+        );
+        let differing = header_differences(&live);
+        assert!(differing.is_empty(), "{}", differing.join("\n"));
+    }
+
+    /// The `DYNAMIC_BASE` case, which must stay as it is: the kernel relocated
+    /// the module and wrote the load base into its header.
+    #[test]
+    fn a_dynamic_base_dll_is_served_with_its_load_base_in_the_header() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let taken = kernel32_base();
+        let live = load_live("dynamic_taken", taken, DYNAMIC_BASE);
+        eprintln!("{}", live.line("dynamic_taken"));
+        assert_ne!(live.actual, taken, "the preferred base was free after all");
+        assert_eq!(
+            live.header_image_base, live.actual,
+            "measured: a DYNAMIC_BASE DLL's mapped header says its load base; this host wrote {:#x}",
+            live.header_image_base
+        );
+        let differing = header_differences(&live);
+        assert!(differing.is_empty(), "{}", differing.join("\n"));
+    }
+
+    /// The control: a fixed-base DLL whose preferred base is free lands there
+    /// and nothing is rewritten.
+    #[test]
+    fn a_fixed_base_dll_at_its_free_preferred_base_is_not_moved() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        assert!(
+            is_free(FREE_PREFERRED, u64::from(SIZE_OF_IMAGE)),
+            "{FREE_PREFERRED:#x} is not free in this process"
+        );
+        let live = load_live("fixed_free", FREE_PREFERRED, 0);
+        eprintln!("{}", live.line("fixed_free"));
+        assert_eq!(live.actual, FREE_PREFERRED);
+        assert_eq!(live.header_image_base, FREE_PREFERRED);
+        let differing = header_differences(&live);
+        assert!(differing.is_empty(), "{}", differing.join("\n"));
+    }
+
+    /// `PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY`.
+    const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x0002_0007;
+    /// `PROCESS_CREATION_MITIGATION_POLICY_FORCE_RELOCATE_IMAGES_ALWAYS_ON`.
+    const FORCE_RELOCATE_IMAGES_ALWAYS_ON: u64 = 0x1 << 8;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    /// Run [`forced_relocation_child`] in a child of this binary created
+    /// with Mandatory ASLR (`FORCE_RELOCATE_IMAGES_ALWAYS_ON`; this host
+    /// refuses `SetProcessMitigationPolicy(ProcessASLRPolicy, ..)` at run
+    /// time with error 5, so it is a creation attribute), and return what it
+    /// wrote. Only the child this creates is ever waited on or terminated.
+    pub(super) fn run_forced_relocation_child() -> String {
+        let out =
+            std::env::temp_dir().join(format!("rdex_imagebase_forced_{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let exe = std::env::current_exe().unwrap();
+        let mut command_line = wide(&format!(
+            "\"{}\" --exact image_base::forced_relocation_child --nocapture --test-threads=1",
+            exe.display()
+        ));
+        let mut environment: Vec<u16> = Vec::new();
+        for (key, value) in std::env::vars() {
+            if key == CHILD {
+                continue;
+            }
+            environment.extend(format!("{key}={value}").encode_utf16());
+            environment.push(0);
+        }
+        environment.extend(format!("{CHILD}={}", out.display()).encode_utf16());
+        environment.extend([0, 0]);
+        let mut size = 0usize;
+        // SAFETY: the documented size query (a null list).
+        unsafe { win32::InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size) };
+        let mut list = vec![0u64; size.div_ceil(8)];
+        let policy: u64 = FORCE_RELOCATE_IMAGES_ALWAYS_ON;
+        // SAFETY: `list` is `size` bytes, 8-aligned; `policy` outlives the
+        // list, which is deleted below before either is dropped.
+        unsafe {
+            assert_ne!(
+                win32::InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 1, 0, &mut size),
+                0
+            );
+            assert_ne!(
+                win32::UpdateProcThreadAttribute(
+                    list.as_mut_ptr().cast(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+                    (&policy as *const u64).cast(),
+                    8,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                ),
+                0
+            );
+        }
+        let startup = win32::StartupInfoExW {
+            cb: core::mem::size_of::<win32::StartupInfoExW>() as u32,
+            reserved: core::ptr::null_mut(),
+            desktop: core::ptr::null_mut(),
+            title: core::ptr::null_mut(),
+            numbers: [0; 8],
+            show_window: 0,
+            reserved2_size: 0,
+            reserved2: core::ptr::null_mut(),
+            std_input: core::ptr::null_mut(),
+            std_output: core::ptr::null_mut(),
+            std_error: core::ptr::null_mut(),
+            attribute_list: list.as_mut_ptr().cast(),
+        };
+        let mut info = win32::ProcessInformation {
+            process: core::ptr::null_mut(),
+            thread: core::ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        // SAFETY: every pointer is to a live, NUL-terminated buffer or a
+        // structure of the documented layout; the handles are closed below.
+        let created = unsafe {
+            win32::CreateProcessW(
+                core::ptr::null(),
+                command_line.as_mut_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
+                core::ptr::null(),
+                &startup,
+                &mut info,
+            )
+        };
+        // SAFETY: the list was initialised above.
+        unsafe { win32::DeleteProcThreadAttributeList(list.as_mut_ptr().cast()) };
+        assert_ne!(
+            created,
+            0,
+            "CreateProcessW with FORCE_RELOCATE_IMAGES_ALWAYS_ON failed: error {}",
+            // SAFETY: the calling thread's last error.
+            unsafe { win32::GetLastError() }
+        );
+        eprintln!("Mandatory ASLR child: pid {}", info.process_id);
+        let mut code = 0u32;
+        // SAFETY: the handles CreateProcessW returned, each closed once.
+        unsafe {
+            if win32::WaitForSingleObject(info.process, 120_000) != WAIT_OBJECT_0 {
+                win32::TerminateProcess(info.process, 1);
+                win32::WaitForSingleObject(info.process, 10_000);
+            }
+            win32::GetExitCodeProcess(info.process, &mut code);
+            win32::CloseHandle(info.thread);
+            win32::CloseHandle(info.process);
+        }
+        let written = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(
+            code, 0,
+            "the Mandatory ASLR child (pid {}) exited {code:#x}; it wrote:\n{written}",
+            info.process_id
+        );
+        assert!(
+            written.contains("IMAGEBASE-CHILD-DONE"),
+            "the child did not finish its measurement:\n{written}"
+        );
+        written
+    }
+
+    /// The value of `key=` on the measurement line of `case`.
+    fn measured(written: &str, case: &str, key: &str) -> u64 {
+        let line = written
+            .lines()
+            .find(|line| line.contains(&format!("IMAGEBASE-MEASURE case={case} ")))
+            .unwrap_or_else(|| panic!("no measurement for {case}:\n{written}"));
+        let value = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key} in {line}"));
+        u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// Mandatory ASLR, measured in a child of this binary created with it.
+    #[test]
+    fn a_fixed_base_dll_under_mandatory_aslr() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let written = run_forced_relocation_child();
+        eprintln!("{written}");
+        let differing: Vec<&str> = written
+            .lines()
+            .filter(|line| line.starts_with("IMAGEBASE-DIFFERS"))
+            .collect();
+        // Measured 2026-10-19: Mandatory ASLR moves a fixed-base image off a
+        // free preferred base, and its header keeps the file's `ImageBase`
+        // all the same; a `DYNAMIC_BASE` image's says the load base.
+        let at = |case: &str, key: &str| measured(&written, case, key);
+        assert_ne!(
+            at("forced_fixed_free", "actual"),
+            FREE_PREFERRED,
+            "Mandatory ASLR left the fixed-base image at its free preferred base: the child did not measure a forced relocation"
+        );
+        for case in ["forced_fixed_free", "forced_fixed_taken"] {
+            assert_eq!(
+                at(case, "header"),
+                at(case, "preferred"),
+                "{case}: a fixed-base image moved under Mandatory ASLR has a header ImageBase other than the file's"
+            );
+        }
+        assert_eq!(
+            at("forced_dynamic_taken", "header"),
+            at("forced_dynamic_taken", "actual"),
+            "a DYNAMIC_BASE image under Mandatory ASLR has a header ImageBase other than its load base"
+        );
+        assert!(differing.is_empty(), "{}", differing.join("\n"));
+    }
+
+    /// [`a_fixed_base_dll_under_mandatory_aslr`]'s child: a no-op unless
+    /// [`CHILD`] names the file to write the measurement to.
+    #[test]
+    fn forced_relocation_child() {
+        let Ok(out) = std::env::var(CHILD) else {
+            return;
+        };
+        let mut lines = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            forced_relocation_measurement(&mut lines)
+        }));
+        if let Err(payload) = result {
+            let why = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            lines.push(format!("IMAGEBASE-CHILD-PANICKED {why}"));
+        }
+        std::fs::write(&out, lines.join("\n")).unwrap();
+    }
+
+    fn forced_relocation_measurement(lines: &mut Vec<String>) {
+        let mut now: u32 = 0;
+        // SAFETY: a 4-byte PROCESS_MITIGATION_ASLR_POLICY out-buffer.
+        let got = unsafe {
+            win32::GetProcessMitigationPolicy(
+                win32::GetCurrentProcess(),
+                PROCESS_ASLR_POLICY,
+                (&mut now as *mut u32).cast(),
+                4,
+            )
+        };
+        assert_ne!(got, 0);
+        lines.push(format!("IMAGEBASE-POLICY aslr_flags={now:#x}"));
+        assert_ne!(
+            now & ENABLE_FORCE_RELOCATE_IMAGES,
+            0,
+            "the policy did not take"
+        );
+        assert!(is_free(FREE_PREFERRED, u64::from(SIZE_OF_IMAGE)));
+        for (case, preferred, characteristics) in [
+            ("forced_fixed_free", FREE_PREFERRED, 0),
+            ("forced_fixed_taken", kernel32_base(), 0),
+            ("forced_dynamic_taken", kernel32_base(), DYNAMIC_BASE),
+        ] {
+            let live = load_live(case, preferred, characteristics);
+            lines.push(live.line(case));
+            for difference in header_differences(&live) {
+                lines.push(format!("IMAGEBASE-DIFFERS case={case} {difference}"));
+            }
+        }
+        lines.push("IMAGEBASE-CHILD-DONE".to_string());
+    }
+}
+
 // The comparisons this file's gate claims are running must actually be
 // compiled. The condition below is the gate's own, so the two cannot drift:
 // if a comparison module's `#[cfg]` stops matching it, the path named here
 // does not resolve and the build says which one by name.
 #[cfg(all(windows, target_arch = "x86_64"))]
-const _: &[()] = &[oracle::COMPILED];
+const _: &[()] = &[oracle::COMPILED, image_base::COMPILED];
