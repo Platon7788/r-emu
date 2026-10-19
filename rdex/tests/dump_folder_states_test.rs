@@ -234,6 +234,39 @@ fn a_schema_missing_zero_or_three_is_refused() {
     }
 }
 
+/// Fix round 2, review N4 (mutation MA): a process whose bitness is absent,
+/// not a number, or neither 32 nor 64 is refused by code (`PE0280
+/// BitnessUnknown`), never read as 64-bit. The pid is not 4, so no kernel
+/// evidence decides it first.
+#[test]
+fn a_bitness_absent_or_not_32_or_64_is_refused() {
+    for (name, value) in [
+        ("absent", None),
+        ("sixteen", Some(json!(16))),
+        ("text", Some(json!("64"))),
+    ] {
+        let root = dir(&format!("states-bitness-{name}"));
+        let mut folder = v2();
+        assert_ne!(folder.manifest["process"]["pid"], json!(4));
+        let process = folder.manifest["process"].as_object_mut().unwrap();
+        match value {
+            None => {
+                process.remove("bitness");
+            }
+            Some(value) => {
+                process.insert("bitness".into(), value);
+            }
+        }
+        folder.write(&root);
+        let refused = refusal(&root);
+        assert_eq!(refused.code(), "PE0280", "{name}: {refused}");
+        assert!(
+            matches!(refused, DumpFolderRefusal::BitnessUnknown),
+            "{name}: {refused:?}"
+        );
+    }
+}
+
 /// The folder, or either manifest, opens the same folder (VectRE's
 /// `the_manifest_the_regions_file_and_the_folder_open_the_same_image`);
 /// any other path is not a folder.

@@ -393,6 +393,46 @@ fn g_a_capture_segment_is_a_piece_of_its_own() {
     );
 }
 
+/// Fix round 2, review N4 (mutation MC): a capture segment that starts
+/// before its row or ends past it is skipped by name (`PE0284`), and none of
+/// its bytes is served, inside the row or outside it.
+#[test]
+fn g2_a_capture_segment_outside_its_row_is_skipped() {
+    let row_base = 0x159a_f000u64;
+    for (name, seg_base) in [("before", row_base - 0x400), ("past", row_base + 0x800)] {
+        let root = dir(&format!("regions-g2-{name}"));
+        let mut folder = V2::new(32, false);
+        folder.module("main.bin", BASE, image(false, BASE, true), 0);
+        let row = folder.row(row_base, 0x1000, "commit", "private", 0x04, row_base, None);
+        let file = format!("region_{seg_base:016X}_00000C00_RW.bin");
+        let segment = vec![0xBBu8; 0xC00];
+        folder.manifest["regions"][row]["capture_segments"] = json!([{
+            "base": format!("{seg_base:#x}"), "size": 0xC00, "file": file.clone(),
+            "file_size": 0xC00, "sha256": fixture::sha256_hex(&segment), "holes": [], "read_provenance": "p"
+        }]);
+        folder.manifest["regions"][row]["skip_reason"] = json!("partial_capture_segments");
+        folder.file(&file, segment, "captured");
+        folder.write(&root);
+        let l = loaded(&root);
+        assert_eq!(
+            counted(
+                l.diagnostics(),
+                "PE0284",
+                "a capture segment outside its region: skipped"
+            ),
+            1,
+            "{name}: {:?}",
+            findings(l.diagnostics(), "PE0284")
+        );
+        let s = l
+            .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
+            .unwrap();
+        for addr in [seg_base, row_base, seg_base + 0xBFF] {
+            assert_eq!(read(&s, addr, 1), None, "{name}: {addr:#x} is served");
+        }
+    }
+}
+
 /// (h): a WoW64 folder with its 64-bit world captured holds both worlds:
 /// `Wow64Both`, `Bits64`, `X86` contexts; the 64-bit modules above 4 GiB and
 /// `wow64cpu` below it are of `Bits64`; the map to `0x7fffffff0000` is
