@@ -432,14 +432,26 @@ mod host {
         {
             Some(row)
                 if row.allocation_base == Some(allocation)
-                    && row.state == RegionState::Committed =>
-            {
-                Ok(())
+                    && row.state == RegionState::Committed => {}
+            other => {
+                return Err(format!(
+                    "not at the end of C1's committed part of the allocation: the row before is {}",
+                    row_phrase(other)
+                ));
             }
-            other => Err(format!(
-                "not at the end of C1's committed part of the allocation: the row before is {}",
-                row_phrase(other)
+        }
+        // The end of the committed part, not of one committed island: no
+        // committed C1 row of the allocation lies after the range (review M5).
+        match c1_rows.iter().find(|r| {
+            r.allocation_base == Some(allocation)
+                && r.state == RegionState::Committed
+                && r.base >= end
+        }) {
+            Some(later) => Err(format!(
+                "not at the end of C1's committed part of the allocation: C1 holds it committed further on, {}",
+                row_phrase(Some(later))
             )),
+            None => Ok(()),
         }
     }
 
@@ -3473,9 +3485,37 @@ mod host {
             growth_at_end(&c1, &c2, a, a + 0x35_2000, a + 0x35_3000),
             Ok(())
         );
-        // Not at the end: a page after a reserved gap.
-        let gap = growth_at_end(&c1, &c2, a, a + 0x35_3000, a + 0x35_4000);
-        assert!(gap.is_err(), "{gap:?}");
+        // Not at the end: a page after a reserved gap, committed in C2, so
+        // only the "at the end" clause can refuse it (review I1).
+        let c2_gap = [
+            row(a, 0x35_2000, Committed, 0x02, a),
+            row(a + 0x35_2000, 0x1000, Reserved, 0, a),
+            row(a + 0x35_3000, 0x1000, Committed, 0x02, a),
+            row(a + 0x35_4000, 0x010a_d000, Reserved, 0, a),
+            row(a + 0x0140_1000, 0x1000, Committed, 0x04, 0x044a_1000),
+        ];
+        let gap = growth_at_end(&c1, &c2_gap, a, a + 0x35_3000, a + 0x35_4000);
+        assert!(
+            gap.as_ref()
+                .is_err_and(|e| e.contains("not at the end of C1's committed part")),
+            "{gap:?}"
+        );
+        // Not at the end either: right after a committed row, but C1 holds
+        // committed pages of the allocation further on (review M5).
+        let c1_island = [
+            row(a, 0x35_2000, Committed, 0x02, a),
+            row(a + 0x35_2000, 0xe000, Reserved, 0, a),
+            row(a + 0x36_0000, 0x1000, Committed, 0x02, a),
+            row(a + 0x36_1000, 0x010a_0000, Reserved, 0, a),
+            row(a + 0x0140_1000, 0x1000, Committed, 0x04, 0x044a_1000),
+        ];
+        let island = growth_at_end(&c1_island, &c2, a, a + 0x35_2000, a + 0x35_3000);
+        assert!(
+            island
+                .as_ref()
+                .is_err_and(|e| e.contains("committed further on")),
+            "{island:?}"
+        );
         // Pages C1 already held committed are not growth.
         let held = growth_at_end(&c1, &c2, a, a + 0x35_1000, a + 0x35_3000);
         assert!(held.unwrap_err().contains("C1's row"));
