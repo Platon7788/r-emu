@@ -8,6 +8,43 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 
 /// The workspace root, derived from this crate's manifest directory.
+/// The variables `git rev-parse --local-env-vars` lists (git 2.x): they tie
+/// a git command to one repository whatever `-C` says. Git sets some of them
+/// for a hook (`GIT_DIR` among them, absolute in a linked worktree), so a
+/// child that inherits them and runs `git -C <scratch>` acts on the hook's
+/// repository, not the scratch one (2026-10-19: the pre-push gate from
+/// `D:\wxc2` set `core.bare` and moved `main` in the real repository). The
+/// test `the_local_env_list_is_what_git_lists` holds this list to git's.
+pub(crate) const GIT_LOCAL_ENV_VARS: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// `git -C <dir>` with every repository-local variable removed, so that the
+/// command acts on the repository at `dir` and on no other: the one way
+/// xtask starts git, production and tests alike.
+pub(crate) fn git_in(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    for var in GIT_LOCAL_ENV_VARS {
+        command.env_remove(var);
+    }
+    command.arg("-C").arg(dir);
+    command
+}
+
 pub(crate) fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

@@ -28,6 +28,15 @@ set -eu
 root=$(git rev-parse --show-toplevel) || exit 1
 cd "$root" || exit 1
 
+# Git runs a hook with its repository-local variables set (GIT_DIR among
+# them, an absolute path in a linked worktree). Every git the gate starts,
+# its tests' scratch repositories included, would inherit them and act on
+# this repository whatever its `-C` says: on 2026-10-19 the gate pushed from
+# a worktree set core.bare and moved main here. The gate finds this
+# repository from the working directory just entered, so clear them.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
 if ! command -v cargo >/dev/null 2>&1; then
     echo "pre-push: cargo is not on PATH, so the gate cannot run." >&2
     echo "pre-push: install the toolchain (rust-toolchain.toml: stable), or push with --no-verify if" >&2

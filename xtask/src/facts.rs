@@ -3,7 +3,7 @@
 
 use crate::gate::preflight::published_ref_present;
 use crate::gate::steps::Step;
-use crate::util::{os_refused_to_start_it, run_command_tee};
+use crate::util::{git_in, os_refused_to_start_it, run_command_tee};
 use std::path::Path;
 use std::process::Command;
 
@@ -112,9 +112,7 @@ impl BaselineMove {
 /// declaration?".
 fn baseline_moved(workspace: &Path, baseline: &str) -> Result<BaselineMoved, String> {
     let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(workspace)
+        git_in(workspace)
             .args(args)
             .output()
             .map_err(|error| format!("git could not be run: {error}"))
@@ -298,9 +296,7 @@ fn api_reference_for_tree(
 
 /// Whether any tracked file differs from HEAD (`git diff --quiet HEAD`).
 fn tree_differs_from_head(workspace: &Path) -> Result<bool, String> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
+    let status = git_in(workspace)
         .args(["diff", "--quiet", "HEAD"])
         .status()
         .map_err(|error| format!("git could not be run: {error}"))?;
@@ -422,6 +418,11 @@ fn semver_check(
     eprintln!("$ cargo {}", args.join(" "));
     let mut command = Command::new(cargo);
     command.args(&args).current_dir(workspace);
+    // semver-checks reads the baseline through git: by `workspace`, never by
+    // an inherited GIT_DIR naming another repository (2026-10-19).
+    for var in crate::util::GIT_LOCAL_ENV_VARS {
+        command.env_remove(var);
+    }
     let (status, captured) = run_command_tee(&mut command)
         .map_err(|error| format!("could not launch `{cargo}`: {error}"))?;
     if let Some(what) = status.code().and_then(os_refused_to_start_it) {
@@ -435,9 +436,7 @@ fn semver_check(
 
 /// `git rev-parse HEAD` in `workspace`.
 fn head_commit(workspace: &Path) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
+    let output = git_in(workspace)
         .args(["rev-parse", "HEAD"])
         .output()
         .map_err(|error| format!("git could not be run: {error}"))?;
@@ -608,9 +607,7 @@ fn facts_record_extends(published: &str, tree: &str, reference: &str) -> Result<
 /// pre-flight makes at `[1/6]`: that clone has nothing to compare with.
 fn check_facts_record(workspace: &Path) -> Result<String, String> {
     let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(workspace)
+        git_in(workspace)
             .args(args)
             .output()
             .map_err(|error| format!("git could not be run: {error}"))
@@ -694,9 +691,7 @@ pub(crate) fn advance_facts_marker(
     head_at_start: Option<&str>,
 ) -> Result<MarkerOutcome, String> {
     let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(workspace)
+        git_in(workspace)
             .args(args)
             .output()
             .map_err(|error| format!("git could not be run: {error}"))
@@ -853,8 +848,118 @@ mod tests {
     use crate::gate::gate_pass_line;
     use crate::gate::steps::GATE;
     use crate::test_support::step;
-    use crate::util::{cargo_bin, workspace_root};
+    use crate::util::{GIT_LOCAL_ENV_VARS, cargo_bin, workspace_root};
     use std::path::PathBuf;
+
+    /// The child role of `a_scratch_repo_ignores_an_inherited_repo_env`.
+    const GIT_ENV_CHILD: &str = "XTASK_GIT_ENV_CHILD";
+
+    /// `git -C <dir> <args>` through the shared helper, trimmed stdout.
+    fn git_out(dir: &Path, args: &[&str]) -> String {
+        let output = git_in(dir).args(args).output().expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// The hook leak, held hermetically (2026-10-19): a child that inherits
+    /// `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` pointing at a decoy
+    /// repository this test made runs a `ScratchRepo` and commits in it. The
+    /// decoy must come out unchanged (its HEAD, its refs, `core.bare`, its
+    /// index) and the scratch repository must hold the commit. Nothing here
+    /// names the real repository.
+    #[test]
+    fn a_scratch_repo_ignores_an_inherited_repo_env() {
+        const NAME: &str = "facts::tests::a_scratch_repo_ignores_an_inherited_repo_env";
+        if std::env::var_os(GIT_ENV_CHILD).is_some() {
+            let scratch = ScratchRepo::new("xtask-git-env-child");
+            scratch.write("rdex/file.txt", "child");
+            let head = scratch.commit("child commit");
+            // Read back with every repo variable removed: did the commit
+            // land in the scratch repository?
+            assert_eq!(git_out(&scratch.path, &["rev-parse", "HEAD"]), head);
+            return;
+        }
+        let decoy =
+            std::env::temp_dir().join(format!("xtask-git-env-decoy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&decoy);
+        std::fs::create_dir_all(&decoy).expect("decoy dir");
+        git_out(&decoy, &["init", "-q"]);
+        git_out(&decoy, &["config", "user.email", "t@t"]);
+        git_out(&decoy, &["config", "user.name", "t"]);
+        git_out(&decoy, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(decoy.join("decoy.txt"), "decoy").expect("write");
+        git_out(&decoy, &["add", "-A"]);
+        git_out(&decoy, &["commit", "-q", "-m", "decoy"]);
+        // Read leniently: a decoy the child damaged may not answer as a
+        // whole repository does, and that is the difference to report.
+        let read = |dir: &Path, args: &[&str]| {
+            let output = git_in(dir).args(args).output().expect("git runs");
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+        };
+        let state = |dir: &Path| {
+            (
+                read(dir, &["rev-parse", "HEAD"]),
+                read(dir, &["for-each-ref"]),
+                read(dir, &["config", "--get", "core.bare"]),
+                std::fs::read(dir.join(".git").join("index")).unwrap_or_default(),
+            )
+        };
+        let before = state(&decoy);
+        let git_dir = decoy.join(".git");
+        let mut child = Command::new(std::env::current_exe().expect("this test binary"));
+        for var in GIT_LOCAL_ENV_VARS {
+            child.env_remove(var);
+        }
+        let out = child
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(GIT_ENV_CHILD, "1")
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", &decoy)
+            .env("GIT_INDEX_FILE", git_dir.join("index"))
+            .output()
+            .expect("the child runs");
+        let after = state(&decoy);
+        let _ = std::fs::remove_dir_all(&decoy);
+        assert!(
+            before == after,
+            "a ScratchRepo run with GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE inherited changed the decoy those name: HEAD {} -> {}, refs {:?} -> {:?}, core.bare {} -> {}",
+            before.0,
+            after.0,
+            before.1,
+            after.1,
+            before.2,
+            after.2
+        );
+        assert!(
+            out.status.success(),
+            "the child (a ScratchRepo commit with the decoy's repo env inherited) failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// [`GIT_LOCAL_ENV_VARS`] is the list this host's git gives.
+    #[test]
+    fn the_local_env_list_is_what_git_lists() {
+        let output = Command::new("git")
+            .args(["rev-parse", "--local-env-vars"])
+            .output()
+            .expect("git runs");
+        let listed: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(listed, GIT_LOCAL_ENV_VARS, "git rev-parse --local-env-vars");
+    }
 
     /// A scratch git repository under TEMP, named per process and test,
     /// removed on drop.
@@ -877,12 +982,7 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) -> String {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&self.path)
-                .args(args)
-                .output()
-                .expect("git runs");
+            let output = git_in(&self.path).args(args).output().expect("git runs");
             assert!(
                 output.status.success(),
                 "git {args:?}: {}",
@@ -1344,9 +1444,7 @@ mod tests {
         let workspace = workspace_root();
         let baseline = read_semver_baseline(&workspace)
             .unwrap_or_else(|why| panic!("{SEMVER_BASELINE_FILE}: {why}"));
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&workspace)
+        let status = git_in(&workspace)
             .args(["merge-base", "--is-ancestor", &baseline, "HEAD"])
             .status()
             .expect("git runs");
@@ -1555,12 +1653,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
         std::fs::create_dir_all(repo.join("rdex")).expect("scratch repo");
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .output()
-                .expect("git runs");
+            let output = git_in(&repo).args(args).output().expect("git runs");
             assert!(
                 output.status.success(),
                 "git {args:?}: {}",
@@ -1653,9 +1746,7 @@ mod tests {
                 path,
             };
             scratch.discard();
-            let added = Command::new("git")
-                .arg("-C")
-                .arg(workspace)
+            let added = git_in(workspace)
                 .args(["worktree", "add", "--detach"])
                 .arg(&scratch.path)
                 .arg("HEAD")
@@ -1669,27 +1760,16 @@ mod tests {
         /// knows, and `worktree add` refuses an existing directory: remove
         /// both ways.
         fn discard(&self) {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.workspace)
+            let _ = git_in(&self.workspace)
                 .args(["worktree", "remove", "--force"])
                 .arg(&self.path)
                 .status();
             let _ = std::fs::remove_dir_all(&self.path);
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.workspace)
-                .args(["worktree", "prune"])
-                .status();
+            let _ = git_in(&self.workspace).args(["worktree", "prune"]).status();
         }
 
         fn git(&self, args: &[&str]) -> String {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(&self.path)
-                .args(args)
-                .output()
-                .expect("git runs");
+            let output = git_in(&self.path).args(args).output().expect("git runs");
             assert!(
                 output.status.success(),
                 "git {args:?}: {}",

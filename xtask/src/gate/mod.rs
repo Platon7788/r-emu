@@ -244,9 +244,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     let before = before_tree.as_ref();
     // The commit a green run on main publishes (`advance_facts_marker`),
     // read before the first step so a HEAD that moved mid-run is not it.
-    let head_at_start = Command::new("git")
-        .arg("-C")
-        .arg(&workspace)
+    let head_at_start = crate::util::git_in(&workspace)
         .args(["rev-parse", "--verify", "HEAD^{commit}"])
         .output()
         .ok()

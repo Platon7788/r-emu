@@ -20,7 +20,7 @@
 use crate::gate::room::{dir_size, gb};
 use crate::util::workspace_root;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 /// The branch a HEAD must be contained in to count as merged.
 const MERGED_INTO: &str = "main";
@@ -94,9 +94,7 @@ pub(crate) fn parse_porcelain(text: &str) -> Vec<Worktree> {
 
 /// Whether `branch` contains `head`, asked of the repository at `repo`.
 pub(crate) fn is_merged(repo: &Path, head: &str, branch: &str) -> Result<bool, String> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let status = crate::util::git_in(repo)
         .args(["merge-base", "--is-ancestor", head, branch])
         .status()
         .map_err(|e| format!("git could not be started: {e}"))?;
@@ -210,9 +208,7 @@ pub(crate) fn clean_target(worktree: &Path) -> Result<u64, String> {
 }
 
 fn git_worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let output = crate::util::git_in(repo)
         .args(["worktree", "list", "--porcelain"])
         .output()
         .map_err(|e| format!("git could not be started: {e}"))?;
@@ -416,7 +412,7 @@ pub(crate) fn make_junction(link: &Path, target: &Path) -> Result<(), String> {
     if !cfg!(windows) {
         return Err("junctions are a Windows feature".to_string());
     }
-    let status = Command::new("cmd")
+    let status = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(link)
         .arg(target)
@@ -470,9 +466,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let output = crate::util::git_in(dir)
             .args([
                 "-c",
                 "user.name=t",

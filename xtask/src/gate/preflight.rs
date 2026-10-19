@@ -329,9 +329,7 @@ pub(crate) fn room_pass_line(facts: &HostFacts) -> String {
 /// clone at `workspace` — [`HostFacts::published_ref`].
 pub(crate) fn published_ref_present(workspace: &Path) -> bool {
     FACTS_CLONE_REFS.iter().any(|reference| {
-        Command::new("git")
-            .arg("-C")
-            .arg(workspace)
+        crate::util::git_in(workspace)
             .args(["rev-parse", "--verify", "--quiet"])
             .arg(format!("{reference}^{{commit}}"))
             .output()
