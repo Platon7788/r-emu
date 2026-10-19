@@ -94,12 +94,23 @@ sha2 = "0.11.0"
 # after the join, so the output is the same either way (pinned by test once a
 # reader uses it).
 rayon = { version = "1.12.0", optional = true }
-# `Serialize`/`Deserialize` on the result types (D6), behind the `serde`
-# feature and **off by default**: a consumer that caches results opts in, and
-# nobody else pays for the derive. `rc`: `OpenReason::MissingModules` shares
-# its names as an `Arc<[String]>` (task P4 fix round 1), which serde
-# serializes by value; serde's own feature, no new crate.
-serde = { version = "1.0.229", features = ["derive", "rc"], optional = true }
+# `serde` and `serde_json` are required since task ARCH-AUDIT-2a2 (the owner's
+# ruling O1, 2026-10-19): `dump_folder` reads a vex0r dumper's manifests
+# (`dump_manifest.json`, `regions_manifest.json`, up to 256 MiB) with
+# `serde_json`'s streaming `Deserializer` and hand-written `Visitor`s, no
+# derive and no DOM, so memory stays linear in what is read and every limit
+# (the size cap, a nesting depth of 16, each collection's ceiling) is ours.
+# Both were already in the lock (through the dev-dependency below), so the
+# graph gains no package.
+#
+# The derives are still behind the `serde` feature and **off by default**:
+# `Serialize`/`Deserialize` on the result types (D6), for a consumer that
+# caches results; nobody else pays for the derive, and without the feature
+# no derive is compiled. `rc`: `OpenReason::MissingModules` shares its names
+# as an `Arc<[String]>` (task P4 fix round 1), which serde serializes by
+# value; serde's own feature, no new crate.
+serde = { version = "1.0.229", default-features = false, features = ["std", "rc"] }
+serde_json = "1.0.151"
 
 [features]
 # On by default, because every existing caller expects PDB symbolication and a
@@ -124,8 +135,10 @@ cli = ["dep:clap"]
 # single-threaded shape, which produces byte-identical output.
 parallel = ["dep:rayon"]
 # Wave 6 (D6): `serde::{Serialize, Deserialize}` on the result types so a
-# consumer can cache what a reader found. Off by default.
-serde = ["dep:serde"]
+# consumer can cache what a reader found. Off by default. Since task
+# ARCH-AUDIT-2a2 serde itself is a required dependency (the manifest reader),
+# so the feature turns on its `derive` rather than the crate.
+serde = ["serde/derive"]
 
 [dev-dependencies]
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
@@ -157,13 +170,10 @@ cc = "1.6.0"
 criterion = { version = "0.8.2", default-features = false, features = [
     "cargo_bench_support",
 ] }
-# Wave 6 task 5, fix round 1 (M1): `tests/pe_anomalies_test.rs` round-trips
-# every `Anomaly` variant through JSON under `--features serde`, the shape
-# a consumer's cache reads back (`from_slice` on an owned buffer needs
-# `DeserializeOwned`, which a `&'static str` field silently breaks). Already
-# in the lock through criterion; the latest stable on crates.io the day it
-# was added (`cargo search serde_json`, 2026-09-19: 1.0.151).
-serde_json = "1.0.151"
+# `serde_json` was a dev-dependency here (wave 6 task 5, fix round 1, M1:
+# `tests/pe_anomalies_test.rs` round-trips every `Anomaly` through JSON under
+# `--features serde`); since task ARCH-AUDIT-2a2 it is in `[dependencies]`,
+# which the tests reach too.
 
 # The two targets that need `clap` (see the `cli` feature). Without the
 # feature Cargo skips them rather than failing to compile them.

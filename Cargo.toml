@@ -87,6 +87,20 @@ opt-level = 3
 overflow-checks = true
 debug-assertions = true
 
+# The dumper folder's key and manifest reader in the test suite (task
+# ARCH-AUDIT-2a2): `rdex/tests/dump_folder_parity.rs` hashes every member
+# file of the 21 corpus folders (about 32 GB) under the gate's strict
+# variables, and the corpus tests parse manifests of up to 13.9 MB. Both are
+# dependencies' code (SHA-256 in `sha2`, the tokenizer in `serde_json`), so
+# optimizing them costs one build of two crates and no rebuild on an rdex
+# edit. Not yet measured as a before/after ratio: an owed measurement, not
+# a claim (the task's report says so).
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
 # The profile a mutation sweep builds with, and the reason it exists is that
 # `dev`'s trade runs the wrong way for one.
 #
