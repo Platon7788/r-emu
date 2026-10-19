@@ -384,6 +384,17 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // shares are often off; unset, an unreachable share would skip and the
     // gate would still be green.
     ("RDEX_REQUIRE_ADMIN_SHARE", "1"),
+    // The dumper folder door's corpus tests — task ARCH-AUDIT-2a2 (the
+    // owner's O5). `rdex/tests/dump_folder_corpus.rs`, `dump_folder_parity.rs`,
+    // `dump_folder_open_cost.rs` and the real rows of
+    // `dump_folder_states_test.rs` read the owner's read-only vex0r folders,
+    // a local corpus outside git (`RDEX_DUMP_FOLDER_CORPUS`), and the
+    // records made from them (`RDEX_DUMP_FOLDER_RECORDS`: the taxonomy and
+    // VectRE's recorded vectors of 182338d7). The pre-flight refuses a host
+    // without them by name (`XTASK_DUMP_FOLDER_CORPUS` is its seam); unset,
+    // a host without the corpus would skip every comparison and the gate
+    // would still be green.
+    ("RDEX_REQUIRE_DUMP_FOLDER_CORPUS", "1"),
     // `rdex/tests/pointer_tables_host_oracle.rs`'s gate — wave 6, task 6b
     // (VectRE item 13). Its references are this test binary's own `&dyn`
     // vtables and function pointers, the compiled fixtures' PDBs, the

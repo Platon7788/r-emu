@@ -25,6 +25,7 @@ pub(crate) const CAPABLE: HostFacts = HostFacts {
     build_room: Room::PLENTY,
     temp_room: Room::PLENTY,
     admin_share: Ok(String::new()),
+    dump_folder_corpus: Ok(String::new()),
     job: Ok(()),
 };
 

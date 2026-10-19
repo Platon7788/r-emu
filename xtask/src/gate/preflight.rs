@@ -118,6 +118,15 @@ pub(crate) struct HostFacts {
     /// I1). It needs the Server service, administrative shares not disabled
     /// (`AutoShareWks`), and the account allowed onto them over loopback.
     pub(crate) admin_share: Result<String, String>,
+    /// The local dumper-folder corpus (task ARCH-AUDIT-2a2, the owner's O5;
+    /// outside git, the owner's ruling of 2026-10-19): `Ok(root)` when
+    /// `RDEX_DUMP_FOLDER_CORPUS` names a directory and
+    /// `RDEX_DUMP_FOLDER_RECORDS` one holding `taxonomy.tsv`, `Err(why)`
+    /// naming what is missing. The dump folder's corpus and parity tests
+    /// read them, and under
+    /// `RDEX_REQUIRE_DUMP_FOLDER_CORPUS=1` its absence fails them at step 5;
+    /// the pre-flight says it at `[1/N]`.
+    pub(crate) dump_folder_corpus: Result<String, String>,
     /// Whether a process on this host can put itself in a kill-on-close job
     /// (task GATELOCK fix round 2, m2): the host lock's holder does so before
     /// its tests, and a host that refuses — a CI runner or sandbox whose job
@@ -131,6 +140,55 @@ pub(crate) struct HostFacts {
 /// name a host that does not answer.
 fn admin_share_host() -> String {
     std::env::var("XTASK_ADMIN_SHARE_HOST").unwrap_or_else(|_| "localhost".to_string())
+}
+
+/// The root the dump-folder corpus probe looks under:
+/// `XTASK_DUMP_FOLDER_CORPUS` when set (the seam a test or an injection
+/// uses to name a root that does not hold it), else
+/// `RDEX_DUMP_FOLDER_CORPUS`, the root the tests themselves read (review m5).
+/// No default: the corpus is local, outside git, and its place is the
+/// host's to say (the owner's ruling of 2026-10-19).
+fn dump_folder_corpus_root() -> Option<String> {
+    corpus_root_from(
+        std::env::var("XTASK_DUMP_FOLDER_CORPUS").ok(),
+        std::env::var("RDEX_DUMP_FOLDER_CORPUS").ok(),
+    )
+}
+
+/// [`dump_folder_corpus_root`] over the two variables' values.
+fn corpus_root_from(xtask: Option<String>, rdex: Option<String>) -> Option<String> {
+    xtask
+        .filter(|v| !v.is_empty())
+        .or(rdex.filter(|v| !v.is_empty()))
+}
+
+/// Whether this host has the local dump-folder corpus the strict tests
+/// read: `root` (the corpus) a directory, and `records`
+/// (`RDEX_DUMP_FOLDER_RECORDS`) a directory holding `taxonomy.tsv`. `Err`
+/// names what is missing.
+pub(crate) fn dump_folder_corpus_of(
+    root: Option<&str>,
+    records: Option<&str>,
+) -> Result<String, String> {
+    let mut missing = Vec::new();
+    match root {
+        None => missing.push("RDEX_DUMP_FOLDER_CORPUS is not set".to_string()),
+        Some(root) if !Path::new(root).is_dir() => missing.push(format!(
+            "{root} (RDEX_DUMP_FOLDER_CORPUS) is not a directory"
+        )),
+        Some(_) => {}
+    }
+    match records.filter(|r| !r.is_empty()) {
+        None => missing.push("RDEX_DUMP_FOLDER_RECORDS is not set".to_string()),
+        Some(records) if !Path::new(records).join("taxonomy.tsv").is_file() => missing.push(
+            format!("{records} (RDEX_DUMP_FOLDER_RECORDS) holds no taxonomy.tsv"),
+        ),
+        Some(_) => {}
+    }
+    match (missing.is_empty(), root) {
+        (true, Some(root)) => Ok(root.to_string()),
+        _ => Err(missing.join("; ")),
+    }
 }
 
 /// Whether `\\<host>\<drive>$\` of `dir`'s drive answers.
@@ -193,6 +251,10 @@ impl HostFacts {
             build_room: build_room(&workspace_root()),
             temp_room: Room::measure(&temp_dir(), 0),
             admin_share: admin_share_of(&admin_share_host(), &temp_dir()),
+            dump_folder_corpus: dump_folder_corpus_of(
+                dump_folder_corpus_root().as_deref(),
+                std::env::var("RDEX_DUMP_FOLDER_RECORDS").ok().as_deref(),
+            ),
             job: std::env::current_exe()
                 .map_err(|e| format!("cannot name this executable to probe with: {e}"))
                 .and_then(|exe| crate::job::probe_in_child(&exe)),
@@ -481,6 +543,15 @@ pub(crate) fn preflight(facts: HostFacts) -> Result<(), String> {
     if facts.admin_share.is_err() {
         missing.push(&share_line);
     }
+    let corpus_line = match &facts.dump_folder_corpus {
+        Ok(_) => String::new(),
+        Err(missing) => format!(
+            "  - the local dump-folder corpus is not on this host ({missing}): rdex/tests/dump_folder_corpus.rs and dump_folder_parity.rs read the owner's vex0r folders, read-only, outside git, under RDEX_DUMP_FOLDER_CORPUS, and the records made from them (taxonomy.tsv and the parity recordings) under RDEX_DUMP_FOLDER_RECORDS; RDEX_REQUIRE_DUMP_FOLDER_CORPUS=1 makes their skip a failure at step 5. Set both variables (XTASK_DUMP_FOLDER_CORPUS overrides the corpus root for this check alone); this leg does not skip under the gate"
+        ),
+    };
+    if facts.dump_folder_corpus.is_err() {
+        missing.push(&corpus_line);
+    }
     let job_line = match &facts.job {
         Ok(()) => String::new(),
         Err(why) => format!(
@@ -532,6 +603,48 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
         assert!(err.contains(r"\\no-such-host-2a1\D$\"), "{err}");
+    }
+
+    /// Task ARCH-AUDIT-2a2 (the owner's O5): a host without the local
+    /// dump-folder corpus is refused at the pre-flight by name, naming what
+    /// is missing and the variable that would otherwise fail step 5.
+    #[test]
+    fn a_host_without_the_dump_folder_corpus_is_refused_by_name() {
+        assert_eq!(
+            dump_folder_corpus_of(None, None),
+            Err(
+                "RDEX_DUMP_FOLDER_CORPUS is not set; RDEX_DUMP_FOLDER_RECORDS is not set"
+                    .to_string()
+            )
+        );
+        let probed = dump_folder_corpus_of(Some(r"Q:\no-such-corpus-2a2"), Some(r"Q:\no-records"));
+        assert_eq!(
+            probed,
+            Err(r"Q:\no-such-corpus-2a2 (RDEX_DUMP_FOLDER_CORPUS) is not a directory; Q:\no-records (RDEX_DUMP_FOLDER_RECORDS) holds no taxonomy.tsv".to_string())
+        );
+        let err = preflight(HostFacts {
+            dump_folder_corpus: probed,
+            ..CAPABLE
+        })
+        .unwrap_err();
+        assert!(err.contains("RDEX_REQUIRE_DUMP_FOLDER_CORPUS"), "{err}");
+        assert!(err.contains(r"Q:\no-such-corpus-2a2"), "{err}");
+        assert!(err.contains("XTASK_DUMP_FOLDER_CORPUS"), "{err}");
+    }
+
+    /// Review m5: the probe looks where the tests look. The seam first, then
+    /// the tests' own variable; an empty value is unset, and there is no
+    /// default (the corpus is local, its place the host's to say).
+    #[test]
+    fn the_corpus_probe_honours_the_tests_own_root() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(corpus_root_from(None, None), None);
+        assert_eq!(corpus_root_from(None, s(r"E:\corpus")), s(r"E:\corpus"));
+        assert_eq!(
+            corpus_root_from(s(r"Q:\seam"), s(r"E:\corpus")),
+            s(r"Q:\seam")
+        );
+        assert_eq!(corpus_root_from(s(""), s(r"E:\corpus")), s(r"E:\corpus"));
     }
 
     /// GATELOCK fix round 2, m2: a host that cannot contain a process in a
@@ -836,10 +949,12 @@ mod tests {
                 used: 0,
             },
             admin_share: Err(r"\\localhost\C$\ does not answer: refused".to_string()),
+            dump_folder_corpus: Err("RDEX_DUMP_FOLDER_CORPUS is not set".to_string()),
             job: Err("AssignProcessToJobObject(this process) failed: denied".to_string()),
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("RDEX_REQUIRE_ADMIN_SHARE"), "{err}");
+        assert!(err.contains("RDEX_REQUIRE_DUMP_FOLDER_CORPUS"), "{err}");
         assert!(err.contains("kill-on-close job"), "{err}");
         assert!(err.contains("D: has 0.0 GB free"), "{err}");
         assert!(err.contains("C: has 0.0 GB free"), "{err}");

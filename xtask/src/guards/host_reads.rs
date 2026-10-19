@@ -14,6 +14,26 @@ const HELPER: &str = "rdex/tests/host_files/mod.rs";
 /// left out of a comparison: `(file, excerpt, why)`.
 const EXEMPT: &[(&str, &str, &str)] = &[
     (
+        "rdex/tests/dump_folder_corpus.rs",
+        "let Ok(disk) = std::fs::read(Path::new(system).join(&fm.name)) else {",
+        "this host's disk file of a v1 module: a module without one is not a disk-matched module, and the floor of 100 matched is what the comparison is held to (task ARCH-AUDIT-2a2)",
+    ),
+    (
+        "rdex/tests/dump_folder_parity.rs",
+        "let text = std::fs::read_to_string(local.record(FULL_TSV)).ok()?;",
+        "VectRE's full TSV, read only to print the first differing line after the recorded hash disagreed; the hash is the authority",
+    ),
+    (
+        "rdex/tests/dump_folder_parity.rs",
+        "std::fs::read(root.join(&folder).join(\"regions_manifest.json\"))",
+        "a v1 folder's regions manifest; a v2 folder has none, and none is its answer",
+    ),
+    (
+        "rdex/tests/dump_folder_local/mod.rs",
+        "let text = match std::fs::read_to_string(&taxonomy) {",
+        "the local corpus's taxonomy: its error is the skip's or the failure's text, naming the file, never dropped",
+    ),
+    (
         "rdex/tests/api_census.rs",
         "if let Ok(extra) = std::fs::read_to_string(&candidate) {",
         "a checked-in source file that may not exist, read for its text; no host file",

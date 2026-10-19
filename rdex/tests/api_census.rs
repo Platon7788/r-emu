@@ -1436,7 +1436,12 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // forty-fourth, `RDEX_REQUIRE_ADMIN_SHARE` (fix round 2), in a unit test
     // under `src/` (`piece_memory`), outside this census's scan of `tests/`;
     // `ORACLE_STRICT_ENV` carries it, and xtask's strict-env derivation, which
-    // walks `src/` too, holds it there.
+    // walks `src/` too, holds it there. **Forty-four since task ARCH-AUDIT-2a2
+    // (2026-10-19, measured 44 on its tree over 43):**
+    // `RDEX_REQUIRE_DUMP_FOLDER_CORPUS` (a literal read in each of
+    // `dump_folder_corpus.rs`, `dump_folder_parity.rs`,
+    // `dump_folder_states_test.rs` and `dump_folder_open_cost.rs`), the gate of
+    // the dumper-folder door's tests on the owner's vex0r corpus.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1453,8 +1458,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        43,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 43. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        44,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 44. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")
