@@ -257,6 +257,16 @@ impl TableBudget {
 /// One decoded range and its index.
 pub(crate) struct Code {
     pub insns: Vec<Instruction>,
+    /// The index the dispatch analysis reads, built on first use
+    /// ([`Code::index`]).
+    index: OnceCell<CodeIndex>,
+    /// Targets of direct `call`s — function starts the code states.
+    pub calls: Vec<u64>,
+    is_64: bool,
+}
+
+/// What the dispatch analysis looks up in a [`Code`]'s instructions.
+struct CodeIndex {
     /// Per instruction: the full general-purpose registers it writes, a bit
     /// per register.
     writes: Vec<u16>,
@@ -268,9 +278,58 @@ pub(crate) struct Code {
     last_call: Vec<u32>,
     /// Conditional branches by target VA.
     branches_to: HashMap<u64, Vec<u32>>,
-    /// Targets of direct `call`s — function starts the code states.
-    pub calls: Vec<u64>,
-    is_64: bool,
+}
+
+impl CodeIndex {
+    /// The index of `insns`, in their order.
+    fn of(insns: &[Instruction]) -> CodeIndex {
+        let mut info = InstructionInfoFactory::new();
+        let mut index = CodeIndex {
+            writes: Vec::with_capacity(insns.len()),
+            writers: Default::default(),
+            last_call: Vec::with_capacity(insns.len()),
+            branches_to: HashMap::new(),
+        };
+        let mut last_call = NONE;
+        for (at, instruction) in insns.iter().enumerate() {
+            let at = at as u32;
+            let mask = info
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .filter(|used| {
+                    matches!(
+                        used.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                })
+                .fold(0u16, |mask, used| mask | gpr_bit(used.register()));
+            for bit in 0..16 {
+                if mask & (1 << bit) != 0 {
+                    index.writers[bit].push(at);
+                }
+            }
+            if instruction.is_jcc_short_or_near() {
+                index
+                    .branches_to
+                    .entry(instruction.near_branch_target())
+                    .or_default()
+                    .push(at);
+            }
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                last_call = at;
+            }
+            index.last_call.push(last_call);
+            index.writes.push(mask);
+        }
+        index
+    }
 }
 
 /// The bit for a general-purpose register's full form, or 0.
@@ -297,70 +356,52 @@ impl Code {
     /// sticky flag — refuses. A range is up to `MAX_FUNCTION_DECODE_BYTES`
     /// (a megabyte, 25 ms of decode), which a stride counted per function
     /// left in one piece between two asks (fix round 2).
+    ///
+    /// Only the instructions and the direct calls are taken here. The
+    /// register and branch index ([`CodeIndex`]) is built from the stored
+    /// instructions the first time the dispatch analysis asks for it (task
+    /// R39): most functions have no dispatch, and the instruction info the
+    /// index needs was half the scan's decode on `mshtml.dll`. Built later
+    /// from the same instructions in the same order, it is the same index.
     pub fn decode(bytes: &[u8], va: u64, is_64: bool, stride: &mut Stride<'_, '_>) -> Code {
         let mut decoder =
             Decoder::with_ip(if is_64 { 64 } else { 32 }, bytes, va, DecoderOptions::NONE);
-        let mut info = InstructionInfoFactory::new();
         let mut code = Code {
-            insns: Vec::new(),
-            writes: Vec::new(),
-            writers: Default::default(),
-            last_call: Vec::new(),
-            branches_to: HashMap::new(),
+            // About four bytes an instruction on x64 and x86 alike: sized so
+            // that a range's vector grows at most once or twice (task R39:
+            // the growth of a 40-byte-per-entry vector was a tenth of the
+            // decode).
+            insns: Vec::with_capacity(bytes.len() / 4 + 1),
+            index: OnceCell::new(),
             calls: Vec::new(),
             is_64,
         };
-        let mut last_call = NONE;
         while decoder.can_decode() {
             let instruction = decoder.decode();
             if stride.tick_by(u32::from(instruction.len() as u8)) {
                 break;
             }
-            let index = code.insns.len() as u32;
-            let mask = info
-                .info(&instruction)
-                .used_registers()
-                .iter()
-                .filter(|used| {
-                    matches!(
-                        used.access(),
-                        OpAccess::Write
-                            | OpAccess::CondWrite
-                            | OpAccess::ReadWrite
-                            | OpAccess::ReadCondWrite
-                    )
-                })
-                .fold(0u16, |mask, used| mask | gpr_bit(used.register()));
-            for bit in 0..16 {
-                if mask & (1 << bit) != 0 {
-                    code.writers[bit].push(index);
-                }
-            }
-            if instruction.is_jcc_short_or_near() {
-                code.branches_to
-                    .entry(instruction.near_branch_target())
-                    .or_default()
-                    .push(index);
-            }
             if matches!(
                 instruction.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
-            ) {
-                last_call = index;
-                if is_near_branch(&instruction) {
-                    code.calls.push(instruction.near_branch_target());
-                }
+            ) && is_near_branch(&instruction)
+            {
+                code.calls.push(instruction.near_branch_target());
             }
-            code.last_call.push(last_call);
-            code.writes.push(mask);
             code.insns.push(instruction);
         }
         code
     }
 
+    /// The register and branch index of [`insns`](Self::insns), built on
+    /// first use.
+    fn index(&self) -> &CodeIndex {
+        self.index.get_or_init(|| CodeIndex::of(&self.insns))
+    }
+
     fn writes(&self, index: usize, register: Register) -> bool {
         let bit = gpr_bit(register);
-        bit != 0 && self.writes[index] & bit != 0
+        bit != 0 && self.index().writes[index] & bit != 0
     }
 
     /// The first instruction of the straight-line run ending before `at`.
@@ -381,7 +422,7 @@ impl Code {
         if bit == 0 {
             return None;
         }
-        let list = &self.writers[bit.trailing_zeros() as usize];
+        let list = &self.index().writers[bit.trailing_zeros() as usize];
         let at = list.partition_point(|&i| (i as usize) < before);
         let index = *list.get(at.checked_sub(1)?)? as usize;
         (index >= start).then_some(index)
@@ -652,7 +693,7 @@ fn address_of(
     if volatile(register) {
         let index = code.last_write(register, 0, start)?;
         // No call between the write and the run.
-        let last_call = *code.last_call.get(start.checked_sub(1)?)?;
+        let last_call = *code.index().last_call.get(start.checked_sub(1)?)?;
         if last_call != NONE && last_call as usize > index {
             return None;
         }
@@ -665,7 +706,7 @@ fn address_of(
     *unit.agree[bit.trailing_zeros() as usize].get_or_init(|| {
         let mut value = None;
         for code in &unit.codes {
-            for &index in &code.writers[bit.trailing_zeros() as usize] {
+            for &index in &code.index().writers[bit.trailing_zeros() as usize] {
                 let instruction = &code.insns[index as usize];
                 if instruction.mnemonic() == Mnemonic::Pop {
                     continue;
@@ -1081,6 +1122,7 @@ fn guard_of(code: &Code, start: usize, register: Register, at: usize) -> Result<
             hopped = true;
             let target = code.insns[start].ip();
             let hop = code
+                .index()
                 .branches_to
                 .get(&target)
                 .into_iter()

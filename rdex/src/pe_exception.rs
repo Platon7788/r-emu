@@ -875,14 +875,20 @@ pub fn read_unwind_info(
     let codes_start = start
         .checked_add(UNWIND_INFO_HEADER_SIZE)
         .ok_or_else(|| overflow("codes"))?;
-    let mut slots = vec![0u8; usize::from(count) * UNWIND_CODE_SIZE as usize];
+    // At most 255 codes: the slots fit on the stack, and the codes' vector
+    // is sized once (task R39: the reader runs for every `.pdata` entry,
+    // more than once per map build, and its two allocations per entry
+    // showed in the build's profile).
+    let mut buffer = [0u8; 255 * UNWIND_CODE_SIZE as usize];
+    let slots = &mut buffer[..usize::from(count) * UNWIND_CODE_SIZE as usize];
     memory
-        .read(codes_start, &mut slots)
+        .read(codes_start, slots)
         .with_context(|| context(&format!("{count} unwind codes")))?;
+    let slots = &*slots;
     let slot =
         |index: usize| -> u16 { u16::from_le_bytes([slots[index * 2], slots[index * 2 + 1]]) };
 
-    let mut codes = Vec::new();
+    let mut codes = Vec::with_capacity(usize::from(count));
     let mut index = 0usize;
     while index < usize::from(count) {
         let offset = slots[index * 2];
