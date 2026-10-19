@@ -568,6 +568,19 @@ mod host {
     /// with no run over 256, which is 4.3 times this cap
     /// (`an_offset_error_in_the_desktop_heap_is_red_despite_its_row`). A
     /// helper churning about six times harder than this one would reach it.
+    ///
+    /// The other rows, each served a page late in its own region (review
+    /// I3, measured 2026-10-19 on x64, one run each):
+    /// - the USER table differs in 46,891 bytes with no run over 256, which
+    ///   is only 2.3 times its 20 KiB cap; the cap is all that holds it;
+    /// - the GDI table differs in 212,797 bytes, 17 times its cap, and also
+    ///   in runs over 256;
+    /// - the CFG bitmap differs in 57,423 bytes with no run over a page,
+    ///   12.5 times its cap.
+    ///
+    /// A page-late error confined to part of a region differs in
+    /// proportionally fewer bytes. An error in under about a third of the
+    /// USER table's committed pages would stay under its cap.
     const DESKTOP_HEAP_EVIDENCE: &str = "the desktop heap (the unnamed read-only view holding a thread's Win32ClientInfo.pDeskInfo): win32k writes its window, menu and class objects for every process on the desktop. Measured 2026-10-17 over 30 runs each: 130 to 1,114 bytes idle, 76,054 to 174,182 beside a helper creating and destroying 500 windows, menus and brushes per round (184,079 at most in the 30 churn runs after this row), runs of at most 37 bytes";
     const USER_TABLE_EVIDENCE: &str = "win32k's USER handle table (the unnamed read-only view holding user32!gSharedInfo.aheList): an entry is written for every USER object any process of the session creates or destroys. Measured 2026-10-17 over 30 runs each: 1 to 159 bytes idle, 2,754 to 12,207 beside the churn helper";
     const GDI_TABLE_EVIDENCE: &str = "win32k's GDI handle table (the unnamed read-only view at PEB.GdiSharedHandleTable): an entry is written for every GDI object any process of the session creates or deletes. Measured 2026-10-17 over 30 runs each: 0 to 129 bytes idle, 1,988 to 7,709 beside the churn helper";
@@ -3376,6 +3389,55 @@ mod host {
         let cap_failures = volatile_cap_failures(&captures, &report);
         report.failures.extend(cap_failures);
         Some(report.failures)
+    }
+
+    /// `region` served a page late (review I3) is red in its own row: by the
+    /// row's longest run, or by its byte cap ([`volatile_cap_failures`]).
+    fn assert_page_late_is_red(label: &'static str, region: SharedRegion) {
+        let Some(failures) = injected(label, Injection::Named(region)) else {
+            return;
+        };
+        let row = VOLATILE
+            .iter()
+            .find(|row| matches!(row.rule, Rule::Shared(r) if r == region))
+            .expect("every named region has its row");
+        let by_run = |f: &&String| {
+            f.starts_with("A1: C1 and C2 differ in one run")
+                && f.contains(&format!(
+                    "longer than the VOLATILE row's {} for one run: {}",
+                    row.max_run_bytes, row.evidence
+                ))
+        };
+        let by_cap = |f: &&String| is_cap_red(f, row.cap_bytes, row.evidence);
+        let (runs, caps) = (
+            failures.iter().filter(by_run).count(),
+            failures.iter().filter(by_cap).count(),
+        );
+        eprintln!(
+            "{label}: {} page late: {runs} runs over the row's limit, {caps} cap failures: {:?}",
+            region.name(),
+            failures.iter().filter(by_cap).collect::<Vec<_>>()
+        );
+        assert!(
+            runs + caps > 0,
+            "{} served a page late was refused neither by its row's longest run nor by its byte cap: {failures:#?}",
+            region.name()
+        );
+    }
+
+    #[test]
+    fn an_offset_error_in_the_user_handle_table_is_red_despite_its_row() {
+        assert_page_late_is_red("x64-offset-user-table", SharedRegion::UserHandleTable);
+    }
+
+    #[test]
+    fn an_offset_error_in_the_gdi_handle_table_is_red_despite_its_row() {
+        assert_page_late_is_red("x64-offset-gdi-table", SharedRegion::GdiHandleTable);
+    }
+
+    #[test]
+    fn an_offset_error_in_the_cfg_bitmap_is_red_despite_its_row() {
+        assert_page_late_is_red("x64-offset-cfg-bitmap", SharedRegion::CfgBitmap);
     }
 
     /// `failure` is [`volatile_cap_failures`]'s message for the row whose cap
