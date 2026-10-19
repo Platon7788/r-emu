@@ -584,7 +584,9 @@ mod host {
     ///   is only 2.3 times its 20 KiB cap; the cap is all that holds it;
     /// - the GDI table differs in 212,797 bytes, 17 times its cap, and also
     ///   in runs over 256;
-    /// - the CFG bitmap differs in 57,423 bytes with no run over a page,
+    /// - the CFG bitmap differs in 57,803 bytes (10 runs of 10 on its
+    ///   most-changed piece; 57,423 on the first measurement) with no run
+    ///   over a page,
     ///   12.5 times its cap.
     ///
     /// A page-late error confined to part of a region differs in
@@ -611,10 +613,15 @@ mod host {
     /// Every run now prints each row's bytes per mapping, so the next CFG
     /// red states its total, and the cap can be re-derived from it.
     ///
+    /// The bitmap is sparse. Its page-late control injects into the piece
+    /// a page-late serving changes most, and requires more than the cap's
+    /// bytes changed, or fails by name. An offset error confined to its zero
+    /// pages is invisible to a byte comparison; that residual is accepted.
+    ///
     /// The run limit is one page: a run longer than a page is still red
     /// (`a_cfg_bitmap_run_longer_than_a_page_is_red`). A run across A1's
     /// chunk edge counts whole (`a_run_across_a_chunk_edge_is_one_run`).
-    const CFG_BITMAP_EVIDENCE: &str = "the CFG bitmap (the mapped allocation whose base and size are the child's ntdll!LdrSystemDllInitBlock CfgBitMap pair, x64 +0xb8, the WoW64 leg +0xc8): the process is parked and the pages are read-only to it, so their writer is outside the process; an offset error in rdex's reader would show in the regions no row excuses, and one in serving this region is caught by the byte cap: served a page late it differs in 57,423 bytes against 4,608 (2026-10-19). Measured 2026-10-17 and 18: about 9 x64 runs in 300 differ here, under every condition, in single runs of 384 to 3,072 bytes, 0x400-aligned. x86: by ruling; no run over 256 bytes observed";
+    const CFG_BITMAP_EVIDENCE: &str = "the CFG bitmap (the mapped allocation whose base and size are the child's ntdll!LdrSystemDllInitBlock CfgBitMap pair, x64 +0xb8, the WoW64 leg +0xc8): the process is parked and the pages are read-only to it, so their writer is outside the process; an offset error in rdex's reader would show in the regions no row excuses, and one in serving this region is caught by the byte cap: served a page late it differs in 57,803 bytes against 4,608 (2026-10-19). An offset error confined to the bitmap's zero pages is undetectable by byte comparison, and that is accepted: a zero page served late is the same zeros and carries no information. Measured 2026-10-17 and 18: about 9 x64 runs in 300 differ here, under every condition, in single runs of 384 to 3,072 bytes, 0x400-aligned. x86: by ruling; no run over 256 bytes observed";
     const VOLATILE_CAP_CFG_BITMAP: u64 = 3072 * 3 / 2;
     const VOLATILE_MAX_RUN_CFG_BITMAP: u64 = PAGE;
     /// A2: the most pages one leg may see committed at the end of a region
@@ -1781,7 +1788,7 @@ mod host {
                         .map_err(|e| format!("reading PEB.ProcessHeap: OS error {e}"))?;
                     u64::from_le_bytes(word)
                 }
-                Injection::Named(region) | Injection::Invert(region, _) => {
+                Injection::Invert(region, _) => {
                     let n = named.iter().find(|n| n.region == region).ok_or_else(|| {
                         format!("{} was not named, so nothing to inject into", region.name())
                     })?;
@@ -1792,6 +1799,51 @@ mod host {
                         .ok_or_else(|| {
                             format!("C1 holds no piece of two pages in {}", region.name())
                         })?
+                }
+                // The piece of the region that a page-late serving changes
+                // most. The first piece of a sparse region (the CFG bitmap)
+                // can be zeros whose page-late copy is the same zeros: an
+                // offset error that changes nothing, which no check can or
+                // need see (review fix: the first-piece choice left the CFG
+                // control green in one gate).
+                Injection::Named(region) => {
+                    let n = named.iter().find(|n| n.region == region).ok_or_else(|| {
+                        format!("{} was not named, so nothing to inject into", region.name())
+                    })?;
+                    let file = std::fs::read(&pieces_path).map_err(|e| e.to_string())?;
+                    let changed = |p: &Piece| -> usize {
+                        let at = p.offset as usize;
+                        let len = p.len as usize;
+                        let late = file.get(at + PAGE as usize..at + PAGE as usize + len);
+                        late.map_or(0, |late| {
+                            late.iter()
+                                .zip(&file[at..at + len])
+                                .filter(|(a, b)| a != b)
+                                .count()
+                        })
+                    };
+                    // The floor: the page-late copy must change more bytes
+                    // than the row's cap, so that the control asks something
+                    // the cap can answer. A capture with no such piece is a
+                    // failure by name, not a pass.
+                    let floor = VOLATILE
+                        .iter()
+                        .find(|row| matches!(row.rule, Rule::Shared(r) if r == region))
+                        .map_or(0, |row| row.cap_bytes as usize)
+                        + 1;
+                    let (bytes, base) = honest_pieces
+                        .iter()
+                        .filter(|p| n.start <= p.base && p.base < n.end && p.len >= 2 * PAGE)
+                        .map(|p| (changed(p), p.base))
+                        .max()
+                        .unwrap_or((0, 0));
+                    if bytes < floor {
+                        return Err(format!(
+                            "no piece of {} in C1 changes at least {floor} bytes when served a page late (the most is {bytes}), so this capture cannot hold the row's cap to an offset error",
+                            region.name()
+                        ));
+                    }
+                    base
                 }
             };
             let mut pieces = honest_pieces.clone();
