@@ -1710,7 +1710,14 @@ hint `MappedSection` → `Mapped`; `None` when neither says.
 | `release_state` other than `confirmed` | refused, `PE0280 NotReleased { state }` |
 
 The fuzz target `dump_folder_manifest` (rdex/fuzz) holds the reader to no
-panic and memory and time linear in the input.
+panic, and to its oracle's memory and CPU bounds, linear in the input, on
+the inputs it ran (64 KiB at most). Past that, `load`'s time is measured,
+not proven: `dump_folder_scaling.rs` (in the gate, under the host lock)
+loads two shapes at n and 2n, declared counts over an empty folder and
+overlapping region rows over present files, and holds least(2n) /
+least(n) of the thread's CPU to 3 at most (1.84 and 2.04 measured on
+2026-10-20; quadratic work reads 4). A shape it does not build is not
+covered by it.
 
 **The key's versions (your A3, A4).** `SnapshotKeyVersion` is
 `#[non_exhaustive]`: `V1` is your 182338d7 formula and membership (prefix
