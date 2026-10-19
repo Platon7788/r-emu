@@ -1,0 +1,410 @@
+//! What both schemas' builders share (task ARCH-AUDIT-2a2): the loader's
+//! state (the folder's paths, the findings, the bytes read), the plan they
+//! produce, and the pieces of a file split by permission and holes.
+
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use remu64::Permission;
+
+use super::findings::Findings;
+use super::legacy;
+use super::paths::{Paths, Resolved};
+use super::pe::Headers;
+use crate::cancel::Checkpoint;
+use crate::diagnostics::{
+    DUMP_FOLDER_ENTRIES_OVERLAP, DUMP_FOLDER_ENTRY_UNSETTLED, DUMP_FOLDER_FILE_LENGTH,
+    DUMP_FOLDER_FILE_UNUSABLE,
+};
+use crate::pe_image::characteristics_to_permission;
+use crate::piece_memory::{AddressWidth, Piece};
+use crate::process_snapshot::{
+    FolderPassport, KeyFile, ModulePart, ProcessWorlds, SnapshotRegion, ThreadPart,
+};
+use crate::thread_context::ProcessArchitecture;
+
+/// The parts of the snapshot, before any piece is opened.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub(crate) architecture: ProcessArchitecture,
+    pub(crate) width: AddressWidth,
+    pub(crate) worlds: ProcessWorlds,
+    pub(crate) pieces: Vec<Piece>,
+    pub(crate) modules: Vec<ModulePart>,
+    pub(crate) threads: Vec<ThreadPart>,
+    pub(crate) regions: Option<Vec<SnapshotRegion>>,
+    pub(crate) declared_peb: (Option<u64>, Option<u64>),
+    /// The `V2` key's members: every file that holds a byte of the pieces.
+    pub(crate) key_v2: Vec<KeyFile>,
+}
+
+/// What a builder hands back.
+pub(crate) struct Built {
+    pub(crate) plan: Plan,
+    pub(crate) passport: FolderPassport,
+    pub(crate) legacy: legacy::Input,
+    /// Bytes read outside the loader's counted reads (the regions manifest).
+    pub(crate) extra_bytes_read: u64,
+}
+
+/// The loader's state.
+pub(crate) struct Loader<'a, 'p> {
+    pub(crate) folder: PathBuf,
+    pub(crate) paths: Paths,
+    pub(crate) findings: Findings,
+    pub(crate) bitness: u32,
+    pub(crate) bytes_read: u64,
+    pub(crate) checkpoint: &'a Checkpoint<'p>,
+}
+
+/// How much of a module file's start is read for its headers: the header
+/// page, more only when its section table runs past it, never past 64 KiB.
+const HEAD_PAGE: usize = 0x1000;
+const HEAD_MAX: usize = 64 << 10;
+
+impl<'a, 'p> Loader<'a, 'p> {
+    pub(crate) fn new(folder: &Path, bitness: u32, checkpoint: &'a Checkpoint<'p>) -> Self {
+        Loader {
+            folder: folder.to_path_buf(),
+            paths: Paths::new(folder),
+            findings: Findings::default(),
+            bitness,
+            bytes_read: 0,
+            checkpoint,
+        }
+    }
+
+    /// `name` resolved under the folder, or `None` with a `PE0282`.
+    pub(crate) fn file(&mut self, name: &str, what: &str) -> Option<Resolved> {
+        match self.paths.file(name) {
+            Ok(resolved) if resolved.len == 0 => {
+                self.findings.degraded(
+                    DUMP_FOLDER_FILE_UNUSABLE,
+                    format!("{what}'s file is empty, so it holds no byte"),
+                    name,
+                );
+                None
+            }
+            Ok(resolved) => Some(resolved),
+            Err(why) => {
+                self.findings.degraded(
+                    DUMP_FOLDER_FILE_UNUSABLE,
+                    format!("{what}'s file is not used"),
+                    why,
+                );
+                None
+            }
+        }
+    }
+
+    /// `len` bytes of `path` at `offset` (fewer at the file's end), counted.
+    pub(crate) fn read_range(&mut self, path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let mut file = std::fs::File::open(path).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut out = Vec::new();
+        file.take(len as u64).read_to_end(&mut out).ok()?;
+        self.bytes_read += out.len() as u64;
+        Some(out)
+    }
+
+    /// A module file's headers: its first page, and up to 64 KiB when the
+    /// section table needs more. The bytes, and the parsed headers when they
+    /// are a PE's.
+    pub(crate) fn head(&mut self, path: &Path) -> Option<(Vec<u8>, Option<Headers>)> {
+        let mut bytes = self.read_range(path, 0, HEAD_PAGE)?;
+        if let Some(needed) = Headers::needed(&bytes)
+            && needed > bytes.len()
+            && bytes.len() == HEAD_PAGE
+        {
+            let more = needed.min(HEAD_MAX) - HEAD_PAGE;
+            if let Some(rest) = self.read_range(path, HEAD_PAGE as u64, more) {
+                bytes.extend_from_slice(&rest);
+            }
+        }
+        let headers = Headers::parse(&bytes);
+        Some((bytes, headers))
+    }
+
+    /// A file's declared length against its real one: the shorter governs
+    /// (`PE0283`).
+    pub(crate) fn governed(
+        &mut self,
+        what: &str,
+        name: &str,
+        declared: Option<u64>,
+        real: u64,
+    ) -> u64 {
+        match declared {
+            Some(declared) if declared != real => {
+                self.findings.degraded(
+                    DUMP_FOLDER_FILE_LENGTH,
+                    format!(
+                        "{what}'s file length differs from its declared size: the shorter governs, and the rest is Absent"
+                    ),
+                    format!("{name}: file {real}, declared {declared}"),
+                );
+                declared.min(real)
+            }
+            _ => real,
+        }
+    }
+
+    pub(crate) fn unsettled(&mut self, reason: impl Into<String>, example: impl Into<String>) {
+        self.findings
+            .degraded(DUMP_FOLDER_ENTRY_UNSETTLED, reason, example);
+    }
+
+    pub(crate) fn unsettled_note(&mut self, reason: impl Into<String>, example: impl Into<String>) {
+        self.findings
+            .note(DUMP_FOLDER_ENTRY_UNSETTLED, reason, example);
+    }
+
+    pub(crate) fn overlap(&mut self, reason: impl Into<String>, example: impl Into<String>) {
+        self.findings
+            .degraded(DUMP_FOLDER_ENTRIES_OVERLAP, reason, example);
+    }
+}
+
+/// `[s, e)` minus the sorted, disjoint `cut` ranges.
+pub(crate) fn minus(s: u64, e: u64, cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = s;
+    let first = cut.partition_point(|c| c.1 <= s);
+    for &(cs, ce) in &cut[first..] {
+        if cs >= e {
+            break;
+        }
+        if cs > at {
+            out.push((at, cs));
+        }
+        at = at.max(ce);
+    }
+    if at < e {
+        out.push((at, e));
+    }
+    out
+}
+
+/// Sorted ranges merged.
+pub(crate) fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|(s, e)| s < e);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in ranges {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Pieces of `path` mapped at `base`: each of `spans` (`(rva, end, rights)`,
+/// sorted, disjoint, inside `[0, len)`) minus the absolute `holes`. Returns
+/// the bytes mapped.
+pub(crate) fn emit(
+    pieces: &mut Vec<Piece>,
+    base: u64,
+    path: &Path,
+    spans: &[(u64, u64, Permission)],
+    holes: &[(u64, u64)],
+) -> u64 {
+    let mut mapped = 0;
+    for &(s, e, rights) in spans {
+        // The callers refuse an entry whose end has no u64 before they get
+        // here; a span past the address space maps nothing rather than wrap
+        // (review C1).
+        let (Some(start), Some(end)) = (base.checked_add(s), base.checked_add(e)) else {
+            continue;
+        };
+        for (from, to) in minus(start, end, holes) {
+            pieces.push(Piece::new(from, to - from, path, from - base, rights));
+            mapped += to - from;
+        }
+    }
+    mapped
+}
+
+/// A module's spans by its section table: the headers and every gap read
+/// as `R`, each section by its characteristics; every span readable (the
+/// capture proves read access, RGN0023's floor).
+pub(crate) fn section_spans(headers: Option<&Headers>, len: u64) -> Vec<(u64, u64, Permission)> {
+    let mut spans: Vec<(u64, u64, Permission)> = Vec::new();
+    let mut at = 0u64;
+    if let Some(headers) = headers {
+        let mut sections: Vec<(u64, u64, u32)> = headers
+            .sections
+            .iter()
+            .map(|s| {
+                let end = s.aligned_end(headers.section_alignment);
+                (u64::from(s.va), end, s.characteristics)
+            })
+            .collect();
+        sections.sort_unstable();
+        for (s, e, ch) in sections {
+            let (s, e) = (s.max(at), e.min(len));
+            if s >= e {
+                continue;
+            }
+            if at < s {
+                spans.push((at, s, Permission::READ));
+            }
+            spans.push((s, e, characteristics_to_permission(ch) | Permission::READ));
+            at = e;
+        }
+    }
+    if at < len {
+        spans.push((at, len, Permission::READ));
+    }
+    spans
+}
+
+/// A `PAGE_*` protection's rights (`PAGE_GUARD`, `PAGE_NOCACHE` and
+/// `PAGE_WRITECOMBINE` set aside); `None` for an unknown value.
+pub(crate) fn protect_rights(protect: u64) -> Option<Permission> {
+    let r = Permission::READ;
+    let w = Permission::WRITE;
+    let x = Permission::EXEC;
+    Some(match protect & 0xff {
+        0x01 => Permission::NONE,
+        0x02 => r,
+        0x04 | 0x08 => r | w,
+        0x10 => x,
+        0x20 => r | x,
+        0x40 | 0x80 => r | w | x,
+        _ => return None,
+    })
+}
+
+/// A dumper's protection spelling (`R`, `RW`, `RX`, `RWX`, `WC`, `WCX`, `X`,
+/// `NA`); `None` when unknown.
+pub(crate) fn protection_rights(text: &str) -> Option<Permission> {
+    let t = text.trim().to_ascii_uppercase();
+    let mut p = Permission::NONE;
+    match t.as_str() {
+        "NA" | "NOACCESS" | "-" => return Some(p),
+        "" => return None,
+        _ => {}
+    }
+    let mut rest = t.as_str();
+    if let Some(r) = rest.strip_prefix("WC") {
+        p |= Permission::READ | Permission::WRITE;
+        rest = r;
+    }
+    for c in rest.chars() {
+        p |= match c {
+            'R' => Permission::READ,
+            'W' => Permission::WRITE | Permission::READ,
+            'X' => Permission::EXEC,
+            _ => return None,
+        };
+    }
+    Some(p)
+}
+
+/// A GUID as the manifest spells it (`5cea1886-2169-2d0a-b698-70a5c31168cf`)
+/// in `RSDS` byte order: `Data1..3` little-endian, `Data4` as written.
+pub(crate) fn guid_bytes(text: &str) -> Option<[u8; 16]> {
+    let t = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let parts: Vec<&str> = t.split('-').collect();
+    if parts.len() != 5
+        || [8, 4, 4, 4, 12]
+            .iter()
+            .zip(&parts)
+            .any(|(n, p)| p.len() != *n || !p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let d1 = u32::from_str_radix(parts[0], 16).ok()?;
+    let d2 = u16::from_str_radix(parts[1], 16).ok()?;
+    let d3 = u16::from_str_radix(parts[2], 16).ok()?;
+    let rest = format!("{}{}", parts[3], parts[4]);
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    for i in 0..8 {
+        out[8 + i] = u8::from_str_radix(&rest[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Pieces sorted, and any that overlap an earlier one cut (`PE0285`): the
+/// builders keep modules first, so a module's bytes win. Within each kind
+/// the builders order their entries by `(base, file name)` (A5), so which
+/// of two entries over one byte is "earlier" never depends on the
+/// manifest's order.
+pub(crate) fn disjoint(loader: &mut Loader<'_, '_>, pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    let mut claimed = Extents::default();
+    for piece in pieces {
+        // `emit` made every piece, and its end has a u64.
+        let Some(e) = piece.base.checked_add(piece.len) else {
+            continue;
+        };
+        let s = piece.base;
+        let overlapping = claimed.overlapping(s, e);
+        if overlapping.is_empty() {
+            claimed.insert(s, e);
+            out.push(piece);
+            continue;
+        }
+        loader.overlap(
+            "a piece over bytes an earlier entry holds: the earlier one's bytes are kept",
+            format!("{:#x}+{:#x} of {}", s, e - s, piece.file.display()),
+        );
+        for (from, to) in minus(s, e, &overlapping) {
+            claimed.insert(from, to);
+            out.push(Piece::new(
+                from,
+                to - from,
+                piece.file.clone(),
+                piece.offset + (from - s),
+                piece.permissions,
+            ));
+        }
+    }
+    out.sort_by_key(|p| p.base);
+    out
+}
+
+/// Claimed extents `[start, end)`, disjoint, by start (review I2): a claim
+/// and a lookup are `O(log n)`, where the sorted `Vec` they replace moved
+/// every later extent on each insert, quadratic when entries arrive in
+/// descending order.
+#[derive(Default)]
+pub(crate) struct Extents(std::collections::BTreeMap<u64, u64>);
+
+impl Extents {
+    /// Claims `[start, end)` and answers `true` when it overlaps no claimed
+    /// extent; otherwise claims nothing and answers `false`.
+    pub(crate) fn claim(&mut self, start: u64, end: u64) -> bool {
+        if !self.overlapping(start, end).is_empty() {
+            return false;
+        }
+        self.insert(start, end);
+        true
+    }
+
+    /// The claimed extents that overlap `[start, end)`, by start.
+    pub(crate) fn overlapping(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        if start >= end {
+            return out;
+        }
+        if let Some((&s, &e)) = self.0.range(..start).next_back()
+            && e > start
+        {
+            out.push((s, e));
+        }
+        out.extend(self.0.range(start..end).map(|(&s, &e)| (s, e)));
+        out
+    }
+
+    /// Claims `[start, end)`, which the caller knows overlaps nothing.
+    pub(crate) fn insert(&mut self, start: u64, end: u64) {
+        if start < end {
+            self.0.insert(start, end);
+        }
+    }
+}

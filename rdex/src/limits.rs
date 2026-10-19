@@ -2101,6 +2101,84 @@ pub const MAX_SNAPSHOT_MODULES: usize = 1 << 17;
 /// about 85 MB at the ceiling. Refused past it (`SnapshotRefusal::TooManyThreads`).
 pub const MAX_SNAPSHOT_THREADS: usize = 1 << 16;
 
+/// The largest dumper manifest `dump_folder::DumpFolder::load` reads (task
+/// ARCH-AUDIT-2a2): 256 MiB, refused by its size before a byte is read.
+///
+/// Sized (2026-10-19) from the corpus: 1,011 to 1,099 bytes per listed
+/// region, everything included; the largest seen is 13,876,172 bytes for
+/// 13,628 rows (the local corpus's largest v2 folder). VectRE's big-dump track's
+/// 10^5 regions are about 110 MB, so the cap is a 2.3x margin over it, and it
+/// is VectRE's own cap. Cost: the manifest is streamed (64 KiB buffer), so
+/// the memory a read takes is what it keeps, not the file.
+pub const MAX_DUMP_MANIFEST_BYTES: u64 = 256 << 20;
+
+/// The most region rows one dumper manifest lists (task ARCH-AUDIT-2a2):
+/// 2^18 = 262,144, refused past it (`PE0280`).
+///
+/// Sized (2026-10-19): 2.6 times VectRE's big-dump track's 10^5 regions; the
+/// largest seen is 13,628. Cost per row: its record (about 300 bytes with its
+/// strings), then a `SnapshotRegion` (about 56 bytes) and a `FolderRegion`
+/// (about 120 bytes and its strings).
+pub const MAX_DUMP_REGION_ROWS: usize = 1 << 18;
+
+/// The most holes all of one manifest's entries declare together (task
+/// ARCH-AUDIT-2a2): 2^18, refused past it (`PE0280`).
+///
+/// Sized (2026-10-19): the largest seen is 403 in one folder; a hole splits
+/// a piece, so this bounds the pieces the holes add (each 16 bytes as read).
+pub const MAX_DUMP_HOLES: usize = 1 << 18;
+
+/// The most artifacts one manifest lists (task ARCH-AUDIT-2a2): 2^19,
+/// refused past it (`PE0280`).
+///
+/// Sized (2026-10-19): about one per file of the folder; the largest seen
+/// is 9,804. About 200 bytes each with their strings.
+pub const MAX_DUMP_ARTIFACTS: usize = 1 << 19;
+
+/// The most module observations one manifest lists (task ARCH-AUDIT-2a2):
+/// 2^18, refused past it (`PE0280`).
+///
+/// Sized (2026-10-19): twice `MAX_SNAPSHOT_MODULES` (the loader lists a
+/// module twice at most, seen: the main image at one base); the largest seen is
+/// 170. About 64 bytes each and their strings.
+pub const MAX_DUMP_OBSERVATIONS: usize = 1 << 18;
+
+/// The most distinct producer warning codes one folder's `PE0287` note
+/// keeps apart (task ARCH-AUDIT-2a2): 256; warnings of further codes are
+/// counted together.
+///
+/// Sized (2026-10-19): 4 to 6 distinct codes per folder seen. Cost: a count
+/// and four examples per code.
+pub const MAX_DUMP_PRODUCER_WARNING_CODES: usize = 256;
+
+/// The most bytes of one module's producer appendix (`.idata2`, the
+/// derived image extension) kept off the address space (task
+/// ARCH-AUDIT-2a2): 16 MiB; a longer one is not kept (`PE0284`).
+///
+/// Sized (2026-10-19): the largest seen is 100 KiB (one module), 1.9 MB for
+/// all 152 of the largest v1 folder's together, so 160 times the largest. Held in
+/// memory, per module.
+pub const MAX_PRODUCER_APPENDIX_BYTES: usize = 16 << 20;
+
+/// The deepest nesting of objects and arrays the dumper manifest reader
+/// (`dump_folder/json.rs`) follows (task ARCH-AUDIT-2a2, design §4.4); a
+/// deeper manifest is refused (`PE0280`).
+///
+/// Sized (2026-10-19): the deepest path seen is 7 levels over the corpus's
+/// manifests, so 16 is a margin of more than two. Cost: one stack frame of
+/// the reader per level.
+pub(crate) const MAX_DUMP_JSON_DEPTH: u32 = 16;
+
+/// The most elements a dumper manifest list with no ceiling of its own may
+/// hold (hints, header changes, the holes of one entry, a context's groups),
+/// enforced by `dump_folder/json.rs` (task ARCH-AUDIT-2a2); past it the
+/// manifest is refused (`PE0280`).
+///
+/// Sized (2026-10-19): the region rows' ceiling, 2^18. Each element is at
+/// least two bytes of the manifest, so the manifest's own size bounds it far
+/// below this; the ceiling is the guarantee.
+pub(crate) const MAX_DUMP_SMALL_LIST: usize = 1 << 18;
+
 /// How many ranges `loader_written::loader_written_ranges_with` derives from one image at
 /// most (review 2a1 A I9). Sized 2026-10-16: a module's ranges are its IAT
 /// and delay-IAT slots (each held to `MAX_IAT_SLOTS`, 2^20, already), a

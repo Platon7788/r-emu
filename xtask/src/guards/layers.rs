@@ -75,6 +75,11 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // One process, as captured, by any producer; memory asked by origin (task
     // ARCH-AUDIT-2a1).
     ("process_snapshot", 1),
+    // A dumper's folder opened as the parts of one process snapshot, the
+    // snapshot's third producer (task ARCH-AUDIT-2a2). It fills the
+    // snapshot's passport and key inputs, which `process_snapshot` defines,
+    // so `process_snapshot` does not reference it.
+    ("dump_folder", 1),
     // Rebuilds an import directory from memory; reads, does not execute.
     ("pe_imports_rebuild", 1),
     // The process a reader answers for: a minidump (`minidump_loader`) implements

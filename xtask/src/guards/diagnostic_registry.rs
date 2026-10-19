@@ -238,6 +238,18 @@ const NOT_WRITES: &[(&str, &str, usize, &str)] = &[
         1,
         "the code an Err(SnapshotRefusal) names in its Display (PE0277, or its PieceRefusal's); from_parts and of_minidump return it and write no Diagnostics (task ARCH-AUDIT-2a1)",
     ),
+    (
+        "dump_folder.rs",
+        "DumpFolderRefusal::code",
+        2,
+        "PE0280 and PE0281 are named in DumpFolderRefusal's Display (or its pieces' and parts' codes); DumpFolder::load and into_parts return it and write no Diagnostics (task ARCH-AUDIT-2a2)",
+    ),
+    (
+        "process_snapshot/key.rs",
+        "KeyMismatch::code",
+        1,
+        "PE0289 names a KeyMismatch of SnapshotKey::mismatches; the key is computed after the snapshot, so it writes no Diagnostics (task ARCH-AUDIT-2a2 fix round 1, review I6)",
+    ),
 ];
 
 /// Where a [`FORWARDS`] constructor's pairs come from.
@@ -281,6 +293,12 @@ const FORWARDS: &[(&str, &str, usize, Source)] = &[
         "SigError::to_refusal",
         1,
         Source::Map("SigError::code", Refused),
+    ),
+    (
+        "dump_folder/findings.rs",
+        "Findings::into_diagnostics",
+        2,
+        Source::Callers,
     ),
     ("diagnostics.rs", "Refusal::new", 1, Source::Callers),
     ("diagnostics.rs", "Refusal::degraded", 1, Source::Callers),

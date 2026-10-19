@@ -215,6 +215,13 @@ fn is_compile_time_size(size: &str) -> bool {
 /// present is `SparseImage::to_flat`, which says so and which no reader
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
+    // --- dump_folder/ (task ARCH-AUDIT-2a2) ---
+    (
+        "dump_folder/manifest.rs",
+        "READ_BUFFER, file.take(limit)",
+        1,
+        "BufReader::with_capacity(capacity, reader): the capacity is READ_BUFFER, a fixed 64 KiB; the second argument is the reader, not a size",
+    ),
     // --- clr_metadata/ (task R9 slice T2) ---
     (
         "clr_metadata/interop.rs",
