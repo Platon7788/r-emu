@@ -220,7 +220,14 @@ fn every_class_of_the_rule_is_where_the_fixture_put_it() {
 #[test]
 fn a_relocated_headers_image_base_is_inferred_because_the_mapping_already_holds_it() {
     const DYNAMIC_BASE: u16 = 0x40;
-    for (characteristics, kept) in [(DYNAMIC_BASE, false), (0, true)] {
+    // Realistic sets too (fix round 1, I1): only bit 0x40 decides.
+    for (characteristics, kept) in [
+        (DYNAMIC_BASE, false),
+        (0x8160, false),
+        (0, true),
+        (0x8100, true),
+        (0x8120, true),
+    ] {
         let mut fixture = Fixture::x64()
             .section(Section::text(vec![0xC3; 0x100]))
             .reloc_block(0x1000, &[(0, 0)]);

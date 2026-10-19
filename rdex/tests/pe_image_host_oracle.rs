@@ -1556,9 +1556,10 @@ mod oracle {
 ///   loads a fixed-base image whose preferred base is free.
 ///
 /// The live header page, below `SizeOfHeaders`, must equal `PeImage::load_at`'s
-/// at the base the module landed at; and a copy of the live module read back
-/// through `PeImage::from_mapped_memory` must serve the header the process
-/// held.
+/// at the base the module landed at. Each case is loaded with realistic
+/// `DllCharacteristics` sets as well as the bare bit (fix round 1, I1): a
+/// `/DYNAMICBASE:NO` link still carries `NX_COMPAT` and
+/// `TERMINAL_SERVER_AWARE` (`0x8100`), and only bit `0x40` may decide.
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod image_base {
     pub(super) const COMPILED: () = ();
@@ -1673,6 +1674,14 @@ mod image_base {
     /// `PROCESS_MITIGATION_ASLR_POLICY.EnableForceRelocateImages`.
     const ENABLE_FORCE_RELOCATE_IMAGES: u32 = 0x2;
     const DYNAMIC_BASE: u16 = 0x40;
+    /// Fixed-base `DllCharacteristics` sets: none, the usual
+    /// `/DYNAMICBASE:NO` link (`TERMINAL_SERVER_AWARE | NX_COMPAT`), and that
+    /// with `HIGH_ENTROPY_VA` (fix round 1, I1: a mask other than bit `0x40`
+    /// alone must go red here).
+    const FIXED_BASE_FLAGS: [u16; 3] = [0, 0x8100, 0x8120];
+    /// `DYNAMIC_BASE` sets: the bare bit, and the usual `/DYNAMICBASE` link
+    /// (`TERMINAL_SERVER_AWARE | NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA`).
+    const DYNAMIC_BASE_FLAGS: [u16; 2] = [DYNAMIC_BASE, 0x8160];
     /// The environment variable that makes [`forced_relocation_child`] the
     /// measurement rather than a no-op.
     const CHILD: &str = "RDEX_IMAGE_BASE_FORCED_RELOCATION_CHILD";
@@ -1851,13 +1860,23 @@ mod image_base {
                 ));
             }
         };
-        // `PeImage::from_mapped_memory` is not a door here: it hands the
-        // loader a file whose section raw fields and `ImageBase` it rewrote
-        // to the layout and the base the bytes are relocated for (measured:
-        // `SizeOfRawData` at header byte 0x158 differs in every case), so
-        // its header is the loader's input, not a copy of the process's.
         let loaded = rdex::PeImage::load_at(&live.file, live.actual).unwrap();
         compare("PeImage::load_at", &loaded.image().get(0..headers).unwrap());
+        // `PeImage::from_mapped_memory` over the live pages is compared on
+        // the `ImageBase` field only: its header also carries the section
+        // raw fields rewritten to the memory layout (measured: `SizeOfRawData`
+        // at header byte 0x158 differs in every case), by design. Its
+        // `ImageBase` must be the process's (fix round 1, M3).
+        let read_back = rdex::PeImage::from_mapped_memory(&live.memory, live.actual).unwrap();
+        let (field, width) = read_back.image_base_field();
+        let ours = read_back.image().get(field..field + width).unwrap();
+        if ours[..] != held[field..field + width] {
+            differing.push(format!(
+                "PeImage::from_mapped_memory: ImageBase served {:02x?}, the process held {:02x?}",
+                &ours[..],
+                &held[field..field + width]
+            ));
+        }
         differing
     }
 
@@ -1869,16 +1888,22 @@ mod image_base {
             return;
         }
         let taken = kernel32_base();
-        let live = load_live("fixed_taken", taken, 0);
-        eprintln!("{}", live.line("fixed_taken"));
-        assert_ne!(live.actual, taken, "the preferred base was free after all");
-        assert_eq!(
-            live.header_image_base, taken,
-            "measured: a fixed-base DLL relocated in user mode keeps its preferred ImageBase in the mapped header; this host wrote {:#x}",
-            live.header_image_base
-        );
-        let differing = header_differences(&live);
-        assert!(differing.is_empty(), "{}", differing.join("\n"));
+        for flags in FIXED_BASE_FLAGS {
+            let case = format!("fixed_taken_{flags:#x}");
+            let live = load_live(&case, taken, flags);
+            eprintln!("{}", live.line(&case));
+            assert_ne!(
+                live.actual, taken,
+                "{case}: the preferred base was free after all"
+            );
+            assert_eq!(
+                live.header_image_base, taken,
+                "measured: a fixed-base DLL (DllCharacteristics {flags:#x}) relocated in user mode keeps its preferred ImageBase in the mapped header; this host wrote {:#x}",
+                live.header_image_base
+            );
+            let differing = header_differences(&live);
+            assert!(differing.is_empty(), "{case}: {}", differing.join("\n"));
+        }
     }
 
     /// The `DYNAMIC_BASE` case, which must stay as it is: the kernel relocated
@@ -1889,16 +1914,22 @@ mod image_base {
             return;
         }
         let taken = kernel32_base();
-        let live = load_live("dynamic_taken", taken, DYNAMIC_BASE);
-        eprintln!("{}", live.line("dynamic_taken"));
-        assert_ne!(live.actual, taken, "the preferred base was free after all");
-        assert_eq!(
-            live.header_image_base, live.actual,
-            "measured: a DYNAMIC_BASE DLL's mapped header says its load base; this host wrote {:#x}",
-            live.header_image_base
-        );
-        let differing = header_differences(&live);
-        assert!(differing.is_empty(), "{}", differing.join("\n"));
+        for flags in DYNAMIC_BASE_FLAGS {
+            let case = format!("dynamic_taken_{flags:#x}");
+            let live = load_live(&case, taken, flags);
+            eprintln!("{}", live.line(&case));
+            assert_ne!(
+                live.actual, taken,
+                "{case}: the preferred base was free after all"
+            );
+            assert_eq!(
+                live.header_image_base, live.actual,
+                "measured: a DYNAMIC_BASE DLL's (DllCharacteristics {flags:#x}) mapped header says its load base; this host wrote {:#x}",
+                live.header_image_base
+            );
+            let differing = header_differences(&live);
+            assert!(differing.is_empty(), "{case}: {}", differing.join("\n"));
+        }
     }
 
     /// The control: a fixed-base DLL whose preferred base is free lands there
@@ -1952,6 +1983,25 @@ mod image_base {
         }
         environment.extend(format!("{CHILD}={}", out.display()).encode_utf16());
         environment.extend([0, 0]);
+        let (pid, code) = spawn_force_relocated(&mut command_line, Some(environment.as_slice()));
+        let written = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(
+            code, 0,
+            "the Mandatory ASLR child (pid {pid}) exited {code:#x}; it wrote:\n{written}"
+        );
+        assert!(
+            written.contains("IMAGEBASE-CHILD-DONE"),
+            "the child did not finish its measurement:\n{written}"
+        );
+        written
+    }
+
+    /// Create `command_line` as a process with Mandatory ASLR
+    /// (`FORCE_RELOCATE_IMAGES_ALWAYS_ON`), with `environment` (a Unicode
+    /// block) or this process's, wait for it (two minutes, then terminate
+    /// this one child by its handle), and return its pid and exit code.
+    fn spawn_force_relocated(command_line: &mut [u16], environment: Option<&[u16]>) -> (u32, u32) {
         let mut size = 0usize;
         // SAFETY: the documented size query (a null list).
         unsafe { win32::InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &mut size) };
@@ -2007,7 +2057,7 @@ mod image_base {
                 core::ptr::null(),
                 0,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                environment.as_ptr().cast(),
+                environment.map_or(core::ptr::null(), |block| block.as_ptr().cast()),
                 core::ptr::null(),
                 &startup,
                 &mut info,
@@ -2034,18 +2084,7 @@ mod image_base {
             win32::CloseHandle(info.thread);
             win32::CloseHandle(info.process);
         }
-        let written = std::fs::read_to_string(&out).unwrap_or_default();
-        let _ = std::fs::remove_file(&out);
-        assert_eq!(
-            code, 0,
-            "the Mandatory ASLR child (pid {}) exited {code:#x}; it wrote:\n{written}",
-            info.process_id
-        );
-        assert!(
-            written.contains("IMAGEBASE-CHILD-DONE"),
-            "the child did not finish its measurement:\n{written}"
-        );
-        written
+        (info.process_id, code)
     }
 
     /// The value of `key=` on the measurement line of `case`.
@@ -2077,23 +2116,39 @@ mod image_base {
         // free preferred base, and its header keeps the file's `ImageBase`
         // all the same; a `DYNAMIC_BASE` image's says the load base.
         let at = |case: &str, key: &str| measured(&written, case, key);
-        assert_ne!(
-            at("forced_fixed_free", "actual"),
-            FREE_PREFERRED,
-            "Mandatory ASLR left the fixed-base image at its free preferred base: the child did not measure a forced relocation"
-        );
-        for case in ["forced_fixed_free", "forced_fixed_taken"] {
+        // Every case moved (fix round 1, M2): the free ones by the policy,
+        // the taken ones because kernel32 holds their base.
+        for case in [
+            "forced_fixed_free",
+            "forced_fixed_free_nx",
+            "forced_fixed_taken",
+            "forced_dynamic_taken",
+            "forced_dynamic_taken_nx",
+        ] {
+            assert_ne!(
+                at(case, "actual"),
+                at(case, "preferred"),
+                "{case}: the image stayed at its preferred base, so the child did not measure a moved image"
+            );
+        }
+        for case in [
+            "forced_fixed_free",
+            "forced_fixed_free_nx",
+            "forced_fixed_taken",
+        ] {
             assert_eq!(
                 at(case, "header"),
                 at(case, "preferred"),
                 "{case}: a fixed-base image moved under Mandatory ASLR has a header ImageBase other than the file's"
             );
         }
-        assert_eq!(
-            at("forced_dynamic_taken", "header"),
-            at("forced_dynamic_taken", "actual"),
-            "a DYNAMIC_BASE image under Mandatory ASLR has a header ImageBase other than its load base"
-        );
+        for case in ["forced_dynamic_taken", "forced_dynamic_taken_nx"] {
+            assert_eq!(
+                at(case, "header"),
+                at(case, "actual"),
+                "{case}: a DYNAMIC_BASE image under Mandatory ASLR has a header ImageBase other than its load base"
+            );
+        }
         assert!(differing.is_empty(), "{}", differing.join("\n"));
     }
 
@@ -2140,8 +2195,10 @@ mod image_base {
         assert!(is_free(FREE_PREFERRED, u64::from(SIZE_OF_IMAGE)));
         for (case, preferred, characteristics) in [
             ("forced_fixed_free", FREE_PREFERRED, 0),
+            ("forced_fixed_free_nx", FREE_PREFERRED, 0x8100),
             ("forced_fixed_taken", kernel32_base(), 0),
             ("forced_dynamic_taken", kernel32_base(), DYNAMIC_BASE),
+            ("forced_dynamic_taken_nx", kernel32_base(), 0x8160),
         ] {
             let live = load_live(case, preferred, characteristics);
             lines.push(live.line(case));
@@ -2150,6 +2207,266 @@ mod image_base {
             }
         }
         lines.push("IMAGEBASE-CHILD-DONE".to_string());
+    }
+
+    // --- PE32, in a WoW64 child (fix round 1, I2) ---------------------------
+
+    /// A preferred base a WoW64 process does not map by default; the
+    /// control's load asserts it was free.
+    const FREE_PREFERRED_32: u64 = 0x6660_0000;
+
+    /// The PE32 twin of [`fixture`]: one `HIGHLOW` site at `DATA_RVA`.
+    fn fixture32(preferred: u64, dll_characteristics: u16) -> Vec<u8> {
+        let mut data = vec![0u8; 0x100];
+        data[..4].copy_from_slice(&((preferred + u64::from(TEXT_RVA)) as u32).to_le_bytes());
+        let mut fixture = Fixture::x86()
+            .host_loadable()
+            .image_base(preferred)
+            .section(Section::text(vec![0xC3; 0x10]))
+            .section(Section::rdata(vec![0; 0x10]))
+            .section(Section::data(data))
+            .reloc_block(DATA_RVA, &[(IMAGE_REL_BASED_HIGHLOW, 0)]);
+        fixture.dll_characteristics = dll_characteristics;
+        fixture.build()
+    }
+
+    /// `win32_fixture/imagebase32.rs`, built once for `i686-pc-windows-msvc`.
+    fn child32() -> &'static std::path::Path {
+        static CHILD32: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        CHILD32.get_or_init(|| {
+            let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("win32_fixture")
+                .join("imagebase32.rs");
+            let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("rdex-imagebase32-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("imagebase32.exe");
+            let output = std::process::Command::new("rustc")
+                .args(["--edition", "2024", "--target", "i686-pc-windows-msvc", "-O"])
+                .args(["-C", "debuginfo=0", "-C", "link-arg=/DEBUG:NONE"])
+                .arg(&source)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .expect("rustc runs");
+            assert!(
+                output.status.success(),
+                "rustc could not build the PE32 image-base child; `rustup target add i686-pc-windows-msvc` (a gate requirement since task R38.2) is what it wants:\n{}{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
+            exe
+        })
+    }
+
+    /// Run the PE32 child with `args` after its output file, plainly or under
+    /// Mandatory ASLR, and return what it wrote.
+    fn run32(args: &[String], forced: bool) -> String {
+        let out = std::env::temp_dir().join(format!(
+            "rdex_imagebase32_{}_{}.txt",
+            std::process::id(),
+            u8::from(forced)
+        ));
+        let _ = std::fs::remove_file(&out);
+        let exe = child32();
+        let code = if forced {
+            let mut line = format!("\"{}\" \"{}\"", exe.display(), out.display());
+            for arg in args {
+                line.push_str(&format!(" \"{arg}\""));
+            }
+            spawn_force_relocated(&mut wide(&line), None).1
+        } else {
+            let status = std::process::Command::new(exe)
+                .arg(&out)
+                .args(args)
+                .status()
+                .expect("the PE32 child starts");
+            status.code().unwrap_or(-1) as u32
+        };
+        let written = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        assert!(
+            code == 0 && written.contains("IB done"),
+            "the PE32 child exited {code:#x} (forced: {forced}) and wrote:\n{written}"
+        );
+        written
+    }
+
+    fn field32<'a>(line: &'a str, key: &str) -> &'a str {
+        line.split_whitespace()
+            .find_map(|field| field.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+    }
+
+    fn hex32(value: &str) -> u64 {
+        u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// One PE32 case: its name, preferred base, flags, and what its header
+    /// must say (`true`: the load base; `false`: the file's value).
+    type Case32 = (&'static str, u64, u16, bool);
+
+    /// Load `cases` in one WoW64 child and hold each to the measured rule and
+    /// to `PeImage::load_at`; return the measurement lines.
+    fn measure32(cases: &[Case32], forced: bool) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!(
+            "rdex_imagebase32_dlls_{}_{}",
+            std::process::id(),
+            u8::from(forced)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = vec!["load".to_string()];
+        let mut files = Vec::new();
+        for (name, preferred, flags, _) in cases {
+            let file = fixture32(*preferred, *flags);
+            let path = dir.join(format!("{name}.dll"));
+            std::fs::write(&path, &file).unwrap();
+            args.push(path.display().to_string());
+            files.push(file);
+        }
+        let written = run32(&args, forced);
+        let _ = std::fs::remove_dir_all(&dir);
+        let policy = written
+            .lines()
+            .find(|line| line.starts_with("IB policy="))
+            .expect("the child reports its policy");
+        let aslr = hex32(field32(policy, "policy"));
+        assert_eq!(
+            aslr & u64::from(ENABLE_FORCE_RELOCATE_IMAGES) != 0,
+            forced,
+            "the PE32 child's ASLR policy is {aslr:#x}, forced: {forced}"
+        );
+        let mut measured = vec![policy.to_string()];
+        for (index, ((name, preferred, flags, says_load_base), file)) in
+            cases.iter().zip(&files).enumerate()
+        {
+            let line = written
+                .lines()
+                .find(|line| line.starts_with(&format!("IB dll={index} ")))
+                .unwrap_or_else(|| panic!("{name}: no line:\n{written}"));
+            assert!(
+                !line.contains("error="),
+                "{name}: the WoW64 loader refused it: {line}"
+            );
+            let actual = hex32(field32(line, "actual"));
+            let header = hex32(field32(line, "header"));
+            let slot = hex32(field32(line, "slot"));
+            measured.push(format!(
+                "IMAGEBASE32 case={name} flags={flags:#x} forced={forced} preferred={preferred:#x} actual={actual:#x} header={header:#x} slot={slot:#x}"
+            ));
+            assert_eq!(
+                slot,
+                actual + u64::from(TEXT_RVA),
+                "{name}: the loader did not relocate it"
+            );
+            let expected = if *says_load_base { actual } else { *preferred };
+            assert_eq!(
+                header, expected,
+                "measured: {name} (PE32, DllCharacteristics {flags:#x}, preferred {preferred:#x}, loaded at {actual:#x}) has ImageBase {header:#x} in its mapped header"
+            );
+            let live: Vec<u8> = (0..SIZE_OF_HEADERS as usize)
+                .map(|i| u8::from_str_radix(&field32(line, "bytes")[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            let loaded = rdex::PeImage::load_at(file, actual).unwrap();
+            let ours = loaded.image().get(0..SIZE_OF_HEADERS as usize).unwrap();
+            if let Some(at) = (0..live.len()).find(|&i| ours[i] != live[i]) {
+                panic!(
+                    "{name}: PeImage::load_at's header byte {at:#x} is {:#04x}, the WoW64 process held {:#04x}",
+                    ours[at], live[at]
+                );
+            }
+        }
+        measured
+    }
+
+    /// PE32 in a WoW64 process: a fixed-base DLL over the process's own
+    /// `kernel32.dll` keeps the file's `ImageBase`, a `DYNAMIC_BASE` one says
+    /// its load base, and a fixed-base DLL at a free base is the control.
+    #[test]
+    fn pe32_dlls_in_a_wow64_process_keep_or_rewrite_image_base_by_dynamic_base() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let kernel32 = run32(&["kernel32".to_string()], false);
+        let taken = hex32(field32(
+            kernel32
+                .lines()
+                .find(|l| l.starts_with("IB kernel32="))
+                .unwrap(),
+            "kernel32",
+        ));
+        assert!(
+            taken != 0 && taken < 1 << 32,
+            "the WoW64 kernel32 at {taken:#x}"
+        );
+        let measured = measure32(
+            &[
+                ("fixed_free", FREE_PREFERRED_32, 0, false),
+                ("fixed_taken", taken, 0, false),
+                ("fixed_taken_nx", taken, 0x8100, false),
+                ("dynamic_taken", taken, DYNAMIC_BASE, true),
+                ("dynamic_taken_nx", taken, 0x8140, true),
+            ],
+            false,
+        );
+        eprintln!("{}", measured.join("\n"));
+        let actual = |name: &str| {
+            hex32(field32(
+                measured
+                    .iter()
+                    .find(|l| l.contains(&format!("case={name} ")))
+                    .unwrap(),
+                "actual",
+            ))
+        };
+        assert_eq!(actual("fixed_free"), FREE_PREFERRED_32, "the control moved");
+        for name in [
+            "fixed_taken",
+            "fixed_taken_nx",
+            "dynamic_taken",
+            "dynamic_taken_nx",
+        ] {
+            assert_ne!(
+                actual(name),
+                taken,
+                "{name}: the preferred base was free after all"
+            );
+        }
+    }
+
+    /// PE32 under Mandatory ASLR: the WoW64 child is created with
+    /// `FORCE_RELOCATE_IMAGES_ALWAYS_ON`, as the PE32+ one is.
+    #[test]
+    fn pe32_dlls_under_mandatory_aslr() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let kernel32 = run32(&["kernel32".to_string()], false);
+        let taken = hex32(field32(
+            kernel32
+                .lines()
+                .find(|l| l.starts_with("IB kernel32="))
+                .unwrap(),
+            "kernel32",
+        ));
+        let measured = measure32(
+            &[
+                ("forced_fixed_free", FREE_PREFERRED_32, 0, false),
+                ("forced_fixed_free_nx", FREE_PREFERRED_32, 0x8100, false),
+                ("forced_fixed_taken", taken, 0x8100, false),
+                ("forced_dynamic_taken", taken, 0x8140, true),
+            ],
+            true,
+        );
+        eprintln!("{}", measured.join("\n"));
+        for line in &measured[1..] {
+            assert_ne!(
+                field32(line, "actual"),
+                field32(line, "preferred"),
+                "under Mandatory ASLR every case moved: {line}"
+            );
+        }
     }
 }
 

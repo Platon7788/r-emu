@@ -810,12 +810,49 @@ fn loading_at_a_second_base_moves_every_relocated_site_and_nothing_else() {
 /// test above and the PE32 one below.
 #[test]
 fn a_relocated_fixed_base_image_keeps_the_files_image_base() {
-    for (file, moved_to) in [
-        (relocatable_image(), 0x2_0000_0000u64),
-        (relocatable_image_x86(), 0x2000_0000u64),
-    ] {
-        let preferred = PeImage::load(&file).unwrap();
-        let moved = PeImage::load_at(&file, moved_to).expect("this image carries relocations");
+    // Realistic flag sets too (fix round 1, I1): a `/DYNAMICBASE:NO` link
+    // carries `TERMINAL_SERVER_AWARE | NX_COMPAT` (0x8100), and only bit 0x40
+    // may decide.
+    for flags in [0u16, 0x8100, 0x8120] {
+        for (file, moved_to) in [
+            (relocatable_image(), 0x2_0000_0000u64),
+            (relocatable_image_x86(), 0x2000_0000u64),
+        ] {
+            let file = with_dll_characteristics(file, flags);
+            a_relocated_fixed_base_image_keeps(&file, moved_to, flags);
+        }
+    }
+}
+
+/// The DYNAMIC_BASE side of the same rule, with the bit alone and with a
+/// usual `/DYNAMICBASE` link's set (`0x8160`): the moved header says the load
+/// base at both widths (fix round 1, I1).
+#[test]
+fn a_relocated_dynamic_base_image_says_its_load_base_whatever_else_is_set() {
+    for flags in [DYNAMIC_BASE, 0x8160] {
+        for (file, moved_to) in [
+            (relocatable_image(), 0x2_0000_0000u64),
+            (relocatable_image_x86(), 0x2000_0000u64),
+        ] {
+            let file = with_dll_characteristics(file, flags);
+            let moved = PeImage::load_at(&file, moved_to).expect("this image carries relocations");
+            let (field, width) = moved.image_base_field();
+            let mut bytes = [0u8; 8];
+            bytes[..width].copy_from_slice(&moved.image().get(field..field + width).unwrap());
+            assert_eq!(
+                u64::from_le_bytes(bytes),
+                moved_to,
+                "a DYNAMIC_BASE image (DllCharacteristics {flags:#x}) moved to {moved_to:#x} says its load base"
+            );
+        }
+    }
+}
+
+/// One fixed-base image of [`a_relocated_fixed_base_image_keeps_the_files_image_base`].
+fn a_relocated_fixed_base_image_keeps(file: &[u8], moved_to: u64, flags: u16) {
+    {
+        let preferred = PeImage::load(file).unwrap();
+        let moved = PeImage::load_at(file, moved_to).expect("this image carries relocations");
         let (field, width) = moved.image_base_field();
         let read = |image: &PeImage| {
             let mut bytes = [0u8; 8];
@@ -825,7 +862,7 @@ fn a_relocated_fixed_base_image_keeps_the_files_image_base() {
         assert_eq!(
             read(&moved),
             preferred.preferred_base(),
-            "a fixed-base image moved to {moved_to:#x} keeps the file's ImageBase in its header"
+            "a fixed-base image (DllCharacteristics {flags:#x}) moved to {moved_to:#x} keeps the file's ImageBase in its header"
         );
         assert_eq!(moved.base(), moved_to);
         assert!(
@@ -844,38 +881,76 @@ fn a_relocated_fixed_base_image_keeps_the_files_image_base() {
     }
 }
 
-/// `from_mapped_memory_moved` keeps its own convention for a fixed-base image
-/// too (task IMAGEBASE-FIXED-COLLISION): the header of a moved copy says the
-/// base its bytes are now relocated for, whatever `DllCharacteristics` says,
-/// and its sites are relocated there.
+/// The doors that read a module back out of memory serve the header the
+/// loader would leave at that base, as `load_at` does (task
+/// IMAGEBASE-FIXED-COLLISION fix round 1, M3, the controller's ruling: one
+/// rule for every door). A fixed-base image keeps the `ImageBase` its pages
+/// hold (the file's, which no loader rewrites), whether it is read in place
+/// (`from_mapped_memory`) or as a moved copy (`from_mapped_memory_moved`); a
+/// `DYNAMIC_BASE` one says the base it is served at. Its sites are relocated
+/// for that base either way.
 #[test]
-fn a_moved_copy_of_a_fixed_base_image_says_its_new_base() {
-    let file = relocatable_image();
-    let held = PeImage::load(&file).unwrap();
-    let preferred = held.preferred_base();
+fn the_memory_doors_serve_the_header_the_loader_would_leave() {
     let at = 0x3_0000_0000u64;
-    let bytes = held.image().to_flat();
-    let mut memory = OwnedMemory::new();
-    memory
-        .map(at, bytes.len().next_multiple_of(0x1000), Permission::READ)
-        .unwrap();
-    memory.write_code(at, &bytes).unwrap();
-    let moved = PeImage::from_mapped_memory_moved(&memory, at, preferred).unwrap();
-    let (field, width) = moved.image_base_field();
-    assert_eq!(width, 8);
-    let read = |rva: usize| {
-        u64::from_le_bytes(
-            moved.image().get(rva..rva + 8).unwrap()[..]
-                .try_into()
-                .unwrap(),
-        )
-    };
-    assert_eq!(read(field), at, "the moved copy's header says its new base");
-    assert_eq!(
-        read(0x1010),
-        0x1_4000_1234 - preferred + at,
-        "and its sites are relocated for it"
-    );
+    for flags in [0u16, 0x8100, DYNAMIC_BASE, 0x8160] {
+        let dynamic = flags & DYNAMIC_BASE != 0;
+        let file = with_dll_characteristics(relocatable_image(), flags);
+        let preferred = PeImage::load(&file).unwrap().preferred_base();
+        let expected = if dynamic { at } else { preferred };
+        let in_memory = |image: &PeImage| {
+            let bytes = image.image().to_flat();
+            let mut memory = OwnedMemory::new();
+            memory
+                .map(at, bytes.len().next_multiple_of(0x1000), Permission::READ)
+                .unwrap();
+            memory.write_code(at, &bytes).unwrap();
+            memory
+        };
+        let image_base = |image: &PeImage| {
+            let (field, width) = image.image_base_field();
+            assert_eq!(width, 8);
+            u64::from_le_bytes(
+                image.image().get(field..field + 8).unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let slot = |image: &PeImage| {
+            u64::from_le_bytes(
+                image.image().get(0x1010..0x1018).unwrap()[..]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        // In place: the pages of the image as the loader leaves it at `at`.
+        let loaded = PeImage::load_at(&file, at).unwrap();
+        let read_back = PeImage::from_mapped_memory(&in_memory(&loaded), at).unwrap();
+        assert_eq!(
+            image_base(&read_back),
+            expected,
+            "from_mapped_memory (DllCharacteristics {flags:#x}) serves the ImageBase the process held"
+        );
+        assert_eq!(slot(&read_back), 0x1_4000_1234 - preferred + at);
+        // A moved copy: the pages of the image at its preferred base, placed
+        // at `at`.
+        let held = PeImage::load(&file).unwrap();
+        let moved = PeImage::from_mapped_memory_moved(&in_memory(&held), at, preferred).unwrap();
+        assert_eq!(
+            image_base(&moved),
+            expected,
+            "from_mapped_memory_moved (DllCharacteristics {flags:#x}) serves what load_at serves at the new base"
+        );
+        assert_eq!(
+            image_base(&moved),
+            image_base(&loaded),
+            "and that is load_at's answer"
+        );
+        assert_eq!(
+            slot(&moved),
+            0x1_4000_1234 - preferred + at,
+            "its sites are relocated for it"
+        );
+    }
 }
 
 /// The 32-bit half of the same check. `HIGHLOW` is what every PE32 image uses,
