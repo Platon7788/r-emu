@@ -977,7 +977,8 @@ fn a_pe32_image_rebases_through_highlow_relocations() {
     );
     assert_eq!(second.relocations()[0].kind, RelocationKind::HighLow);
     // A `DYNAMIC_BASE` PE32 image's header says its load base, four bytes
-    // wide (2a2 design E12: 156 such modules of a WoW64 process, all equal).
+    // wide (measured in a WoW64 child by `pe_image_host_oracle.rs`'s
+    // `image_base` module; 2a2 design E12, one capture folder, agrees).
     let (field, width) = second.image_base_field();
     assert_eq!(width, 4);
     assert_eq!(

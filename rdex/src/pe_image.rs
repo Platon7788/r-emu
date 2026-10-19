@@ -1124,8 +1124,11 @@ impl PeImage {
     ///
     /// **No relocation is applied.** Bytes read where a process holds them
     /// are already relocated for `base`, whatever the header says: the
-    /// header's `ImageBase` is written as `base` and the relocation table is
-    /// not walked. The header is **not** evidence of the base the bytes are
+    /// loader is told `base` and the relocation table is not walked. The
+    /// served header's `ImageBase` is what the loader leaves at `base`, as
+    /// [`load_at`](Self::load_at) serves it: `base` for a `DYNAMIC_BASE`
+    /// image, the value the pages hold for a fixed-base one (task
+    /// IMAGEBASE-FIXED-COLLISION fix round 1). The header is **not** evidence of the base the bytes are
     /// relocated for (fix round 1, I3): a kernel-relocated ASLR module
     /// carries its load address there (`kernel32.dll`, `ntdll.dll` on this
     /// host, 2026-09-22), but a DLL without `DYNAMIC_BASE` whose preferred
@@ -1170,7 +1173,9 @@ impl PeImage {
     /// own `.reloc` from `relocated_for` to `base` (refused by name when it
     /// has none and the two differ). The caller states where the bytes were
     /// relocated for; nothing in the pages can say it reliably (see
-    /// [`from_mapped_memory`](Self::from_mapped_memory)).
+    /// [`from_mapped_memory`](Self::from_mapped_memory)). The served header's
+    /// `ImageBase` is [`load_at`](Self::load_at)'s at `base`: `base` for a
+    /// `DYNAMIC_BASE` image, the value the pages hold for a fixed-base one.
     pub fn from_mapped_memory_moved(
         memory: &dyn MemoryTrait,
         base: u64,
@@ -1361,6 +1366,14 @@ impl PeImage {
         // caller's statement for a moved copy.
         let bytes_are_for = relocated_for.unwrap_or(base);
         let no_image_base = || anyhow!("the module mapped at {base:#x} has no ImageBase field");
+        // What the pages hold there, before it is overwritten: a fixed-base
+        // image is served with it (below).
+        let image_base_at = optional + if headers.is_64_bit { 24 } else { 28 };
+        let image_base_width = if headers.is_64_bit { 8 } else { 4 };
+        let held_image_base = file
+            .get(image_base_at..image_base_at + image_base_width)
+            .map(|bytes| bytes.into_owned())
+            .ok_or_else(no_image_base)?;
         if headers.is_64_bit {
             if !file.write(optional + 24, &bytes_are_for.to_le_bytes()) {
                 return Err(no_image_base());
@@ -1394,21 +1407,17 @@ impl PeImage {
         let (mut image, _) = loaded.map_err(|error| {
             anyhow!("the module mapped at {base:#x} could not be loaded from its pages: {error}")
         })?;
-        if bytes_are_for != base {
-            // This header is the loader's input, and its `ImageBase` says the
-            // base the bytes are relocated for — `base`, now. The load wrote
-            // it only for a `DYNAMIC_BASE` image (task
-            // IMAGEBASE-FIXED-COLLISION); a moved copy says it for either.
-            let (at, width) = image.image_base_field;
-            let written = if width == 8 {
-                image.image.write(at, &base.to_le_bytes())
-            } else {
-                // `base` fits: the load refused a PE32 above 4 GiB.
-                image.image.write(at, &(base as u32).to_le_bytes())
-            };
-            if !written {
-                return Err(no_image_base());
-            }
+        // The served header is what the loader would leave at `base`, as
+        // `load_at` serves it (task IMAGEBASE-FIXED-COLLISION fix round 1,
+        // M3). The `ImageBase` written above was only the loader's input. A
+        // `DYNAMIC_BASE` image already says `base`: in place the input said
+        // it, and a moved copy's load rewrote it. A fixed-base image keeps
+        // the value its pages hold, which is the file's: no loader rewrites
+        // it (measured, `tests/pe_image_host_oracle.rs::image_base`).
+        if image.dll_characteristics & pe::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE.0 == 0
+            && !image.image.write(image_base_at, &held_image_base)
+        {
+            return Err(no_image_base());
         }
         image.source = ImageSource::Mapped;
         image.absent = absent.clone();
@@ -1829,13 +1838,18 @@ impl PeImage {
     /// **An image without `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` keeps the
     /// file's `ImageBase` wherever it lands** (task IMAGEBASE-FIXED-COLLISION,
     /// measured on this host 2026-10-19 by `tests/pe_image_host_oracle.rs`'s
-    /// `image_base` module, and in a WoW64 process on 9 PE32 modules × 7
-    /// vex0r captures, 2a2 design E12): relocated by `ntdll` because its
-    /// preferred base was taken, and equally when Mandatory ASLR
-    /// (`FORCE_RELOCATE_IMAGES_ALWAYS_ON`) moved it off a free preferred base.
-    /// So the header alone decides: `DYNAMIC_BASE` set, the load base; not
-    /// set, the file's value. Before this, a fixed-base module moved by a
-    /// collision was served with a header the process never held.
+    /// `image_base` module, PE32+ in this process and PE32 in a WoW64 child,
+    /// each with the bare bit and with a realistic flag set): relocated by
+    /// `ntdll` because its preferred base was taken, and equally when
+    /// Mandatory ASLR (`FORCE_RELOCATE_IMAGES_ALWAYS_ON`) moved it off a free
+    /// preferred base. Only bit `0x40` decides: `0x8100` and `0x8120` keep the
+    /// file's value, `0x8160` says the load base. A vex0r capture of a WoW64
+    /// process agrees in the direction it can show (2a2 design E12, one
+    /// folder, 17_05_49: 9 non-`DYNAMIC_BASE` modules whose header differs
+    /// from the load base; every `DYNAMIC_BASE` one equal). So the header
+    /// alone decides: `DYNAMIC_BASE` set, the load base; not set, the file's
+    /// value. Before this, a fixed-base module moved by a collision was served
+    /// with a header the process never held.
     ///
     /// It matters beyond fidelity. Guest code reads this field: position-
     /// independent shellcode and packers recover their own base from it, and
