@@ -333,10 +333,18 @@ pub(crate) fn scan(
         .enumerate()
         .filter_map(|(i, t)| module.rtti_pointer_value(t.va).map(|k| (k, i)))
         .collect();
+    // Every 4-byte word of every scanned section, code included, is looked
+    // up here: a word outside the keys' span cannot be one, and the range
+    // test spares the hash of nearly all of them (task R39).
+    let (key_lo, key_hi) = span_of(td_by_key.keys().copied()).unwrap_or((u32::MAX, 0));
     let hits: Vec<(u64, usize)> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
         for (offset, value) in words(&section.bytes, 4, checkpoint) {
-            if let Some(&td) = td_by_key.get(&(value as u32)) {
+            let key = value as u32;
+            if key < key_lo || key > key_hi {
+                continue;
+            }
+            if let Some(&td) = td_by_key.get(&key) {
                 out.push((module.base + u64::from(section.rva) + offset as u64, td));
                 if out.len() >= MAX_RTTI_CANDIDATES {
                     break;
@@ -549,9 +557,14 @@ pub(crate) fn scan(
 
     // ---- 6. vftables: the word holding a COL's address --------------------
     let col_by_va: HashMap<u64, usize> = cols.iter().enumerate().map(|(i, c)| (c.va, i)).collect();
+    // As for the descriptors' keys above: the span first (task R39).
+    let (col_lo, col_hi) = span_of(col_by_va.keys().copied()).unwrap_or((u64::MAX, 0));
     let col_refs: Vec<(u64, usize)> = over_sections(module, Scope::DataAndCode, |section| {
         let mut out = Vec::new();
         for (offset, value) in words(&section.bytes, width, checkpoint) {
+            if value < col_lo || value > col_hi {
+                continue;
+            }
             if let Some(&col) = col_by_va.get(&value) {
                 out.push((
                     module.base + u64::from(section.rva) + offset as u64 + w,
@@ -1084,6 +1097,15 @@ pub(crate) fn walk(
 // ===========================================================================
 // Pieces
 // ===========================================================================
+
+/// The least and the greatest of `keys`, `None` when there are none: a word
+/// scan that looks each word up in a set of keys tests the span first.
+fn span_of<T: Ord + Copy>(keys: impl Iterator<Item = T>) -> Option<(T, T)> {
+    keys.fold(None, |span, key| match span {
+        None => Some((key, key)),
+        Some((lo, hi)) => Some((lo.min(key), hi.max(key))),
+    })
+}
 
 /// `type_info`'s vftable address point: the vftable whose own COL names
 /// the `.?AVtype_info@@` descriptor; failing that, the vftable the most
