@@ -3775,5 +3775,17 @@ mod host {
         // Still reserved in C2: nothing appeared.
         let none = growth_at_end(&c1, &c1, a, a + 0x35_2000, a + 0x35_3000);
         assert!(none.unwrap_err().contains("C2's row"));
+        // Committed and read-only in C2 but Private, not the mapped view
+        // (controller's probe: the kind clause had no case).
+        let mut c2_private = c2.clone();
+        c2_private[0] = SnapshotRegion::new(a, 0x35_3000, Committed)
+            .kind(RegionKind::Private)
+            .protect(0x02)
+            .allocation_base(a);
+        let private = growth_at_end(&c1, &c2_private, a, a + 0x35_2000, a + 0x35_3000);
+        assert!(
+            private.as_ref().is_err_and(|e| e.contains("C2's row")),
+            "{private:?}"
+        );
     }
 }
