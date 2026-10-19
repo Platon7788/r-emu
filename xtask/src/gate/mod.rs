@@ -5,6 +5,7 @@
 
 mod metadata_store;
 pub(crate) mod preflight;
+pub(crate) mod records;
 pub(crate) mod room;
 pub(crate) mod sha256;
 pub(crate) mod steps;
@@ -31,18 +32,20 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 /// The gate's pass line when every step passed and the tree is unchanged
-/// across the run, then what the host lock cost, ending with what the facts
-/// marker did.
+/// across the run, then the local records' digest (task ARCH-AUDIT-2a2 fix
+/// round 2, review N5: [`records`]), then what the host lock cost, ending
+/// with what the facts marker did.
 pub(crate) fn gate_pass_line(
     total: usize,
     elapsed: f64,
     hash: u64,
     counted: &str,
+    records: &str,
     lock: &str,
     marker: &MarkerOutcome,
 ) -> String {
     format!(
-        "gate: all {total} steps passed in {elapsed:.1}s (tree {hash:016x}, {counted}, unchanged across the run), {lock}, {}",
+        "gate: all {total} steps passed in {elapsed:.1}s (tree {hash:016x}, {counted}, unchanged across the run), {records}, {lock}, {}",
         marker.brief
     )
 }
@@ -242,6 +245,10 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     // is spelled identically — `every_step_failure_names_the_tree_it_was_about`
     // counts those call sites in the source.
     let before = before_tree.as_ref();
+    // The local records the dump-folder tests are held to, outside git, so
+    // outside the tree digest (task ARCH-AUDIT-2a2 fix round 2, review N5):
+    // digested now and after the last step, and named in the pass line.
+    let before_records = records::records_dir().map(|dir| records::records_digest(&dir));
     // The commit a green run on main publishes (`advance_facts_marker`),
     // read before the first step so a HEAD that moved mid-run is not it.
     let head_at_start = crate::util::git_in(&workspace)
@@ -443,6 +450,12 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
 
     let lock = lock_brief(mode, lock_waited, test_runs, &locks);
     let elapsed = started.elapsed().as_secs_f64();
+    // Records that moved under the tests are a red gate, before any marker
+    // moves (review N5).
+    let records = match records::records_after_the_run(before_records.as_ref()) {
+        Ok(records) => records,
+        Err(why) => return fail("records", &why, 1),
+    };
     match (before, tree_digest(&workspace)) {
         (Some(was), Ok(now)) if was.same_as(&now) => {
             let (hash, counted) = (was.hash, was.counted());
@@ -466,7 +479,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
             eprintln!("{}", marker.line);
             eprintln!(
                 "\n{}",
-                gate_pass_line(total, elapsed, hash, &counted, &lock, &marker)
+                gate_pass_line(total, elapsed, hash, &counted, &records, &lock, &marker)
             );
         }
         (Some(was), Ok(now)) => {
@@ -494,7 +507,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
         _ => {
             eprintln!(
                 "\ngate: all {total} steps passed in {elapsed:.1}s \
-                 (tree not digested — see the note above; this result is not pinned to a tree), {lock}"
+                 (tree not digested — see the note above; this result is not pinned to a tree), {records}, {lock}"
             );
         }
     }
