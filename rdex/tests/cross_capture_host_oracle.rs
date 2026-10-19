@@ -2094,35 +2094,32 @@ mod host {
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
             let both = intersect(named[i].1.captured_ranges(), named[j].1.captured_ranges());
             for (start, end) in both {
-                let mut at = start;
-                while at < end {
-                    let stop = (at + 0x10_0000).min(end);
-                    let (Some(x), Some(y)) = (
-                        read_all(named[i].1, OriginSet::CURRENT, at, stop),
-                        read_all(named[j].1, OriginSet::CURRENT, at, stop),
-                    ) else {
-                        report.failures.push(format!(
-                            "A1: [{at:#x}, {stop:#x}) is captured by {} and {} and a CURRENT read of it failed",
-                            named[i].0, named[j].0
-                        ));
-                        at = stop;
-                        continue;
-                    };
-                    report.a1_bytes += x.len() as u64;
-                    let mut k = 0;
-                    while k < x.len() {
-                        if x[k] == y[k] {
-                            k += 1;
-                            continue;
-                        }
-                        let run_start = k;
-                        while k < x.len() && x[k] != y[k] {
-                            k += 1;
-                        }
-                        let address = at + run_start as u64;
+                let mut unreadable = Vec::new();
+                let runs = differing_runs(
+                    start,
+                    end,
+                    A1_CHUNK,
+                    |at, stop| {
+                        Some((
+                            read_all(named[i].1, OriginSet::CURRENT, at, stop)?,
+                            read_all(named[j].1, OriginSet::CURRENT, at, stop)?,
+                        ))
+                    },
+                    &mut unreadable,
+                );
+                for (at, stop) in unreadable {
+                    report.failures.push(format!(
+                        "A1: [{at:#x}, {stop:#x}) is captured by {} and {} and a CURRENT read of it failed",
+                        named[i].0, named[j].0
+                    ));
+                }
+                report.a1_bytes += runs.compared;
+                for run in runs.runs {
+                    {
+                        let address = run.address;
                         match volatile_row(c, address) {
                             Some(row) => {
-                                let run = (k - run_start) as u64;
+                                let run = run.len;
                                 report.a1_volatile_hits[row] += 1;
                                 report.a1_volatile_bytes[row] += run;
                                 report.a1_volatile_longest[row] =
@@ -2150,17 +2147,125 @@ mod host {
                                 "A1: {} and {} differ at [{address:#x}, {:#x}) ({}): {:02x?} against {:02x?}",
                                 named[i].0,
                                 named[j].0,
-                                at + k as u64,
+                                address + run.len,
                                 region_and_mapping(c, address),
-                                &x[run_start..k.min(run_start + 16)],
-                                &y[run_start..k.min(run_start + 16)]
+                                run.first_x,
+                                run.first_y
                             )),
                         }
                     }
-                    at = stop;
                 }
             }
         }
+    }
+
+    /// A1 compares in chunks of this many bytes.
+    const A1_CHUNK: u64 = 0x10_0000;
+
+    /// One run of differing bytes: its address, its length, and its first
+    /// (at most 16) bytes on each side.
+    #[derive(Debug, PartialEq)]
+    struct DiffRun {
+        address: u64,
+        len: u64,
+        first_x: Vec<u8>,
+        first_y: Vec<u8>,
+    }
+
+    /// What [`differing_runs`] found over a range.
+    struct Runs {
+        runs: Vec<DiffRun>,
+        /// Bytes compared.
+        compared: u64,
+    }
+
+    /// The runs of differing bytes over `[start, end)`, read `chunk` bytes at
+    /// a time by `read` (both sides, or `None` where a side cannot be read,
+    /// pushed to `unreadable`).
+    fn differing_runs(
+        start: u64,
+        end: u64,
+        chunk: u64,
+        mut read: impl FnMut(u64, u64) -> Option<(Vec<u8>, Vec<u8>)>,
+        unreadable: &mut Vec<(u64, u64)>,
+    ) -> Runs {
+        let mut out = Runs {
+            runs: Vec::new(),
+            compared: 0,
+        };
+        let mut at = start;
+        while at < end {
+            let stop = (at + chunk).min(end);
+            let Some((x, y)) = read(at, stop) else {
+                unreadable.push((at, stop));
+                at = stop;
+                continue;
+            };
+            out.compared += x.len() as u64;
+            let mut k = 0;
+            while k < x.len() {
+                if x[k] == y[k] {
+                    k += 1;
+                    continue;
+                }
+                let run_start = k;
+                while k < x.len() && x[k] != y[k] {
+                    k += 1;
+                }
+                // A run that began in the chunk before and reached its edge
+                // goes on here: one run, not two (review M1).
+                if run_start == 0
+                    && let Some(open) = out.runs.last_mut()
+                    && open.address + open.len == at
+                {
+                    open.len += k as u64;
+                    continue;
+                }
+                out.runs.push(DiffRun {
+                    address: at + run_start as u64,
+                    len: (k - run_start) as u64,
+                    first_x: x[run_start..k.min(run_start + 16)].to_vec(),
+                    first_y: y[run_start..k.min(run_start + 16)].to_vec(),
+                });
+            }
+            at = stop;
+        }
+        out
+    }
+
+    /// A run that crosses a chunk edge is one run (review M1): an 8 KiB run
+    /// straddling an edge reads as one run of 8,192 bytes, not two of
+    /// 4,096 that a one-page run limit would let through.
+    #[test]
+    fn a_run_across_a_chunk_edge_is_one_run() {
+        let (start, chunk) = (0x7ff5_bc00_0000u64, 0x1000u64);
+        let x = vec![0u8; 0x4000];
+        let mut y = x.clone();
+        for byte in &mut y[0x800..0x2800] {
+            *byte = 0xff;
+        }
+        let mut unreadable = Vec::new();
+        let runs = differing_runs(
+            start,
+            start + 0x4000,
+            chunk,
+            |at, stop| {
+                let range = (at - start) as usize..(stop - start) as usize;
+                Some((x[range.clone()].to_vec(), y[range].to_vec()))
+            },
+            &mut unreadable,
+        );
+        assert!(unreadable.is_empty());
+        assert_eq!(runs.compared, 0x4000);
+        assert_eq!(
+            runs.runs,
+            [DiffRun {
+                address: start + 0x800,
+                len: 8192,
+                first_x: vec![0; 16],
+                first_y: vec![0xff; 16],
+            }]
+        );
     }
 
     /// A2: C3's captured bytes are C2's; C1's and C2's are the same set.
