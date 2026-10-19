@@ -308,8 +308,9 @@ mod host {
         /// read live by C1) to the next page boundary: the thread's
         /// `WOW64_CPURESERVED` area, which WoW64 keeps above the 64-bit stack.
         Wow64CpuArea,
-        /// One of win32k's shared GUI mappings, **named** by the pointer the
-        /// process keeps to it (task XCAP-VOLATILE): the allocation holding
+        /// One of the shared mappings of [`SharedRegion`] (win32k's GUI
+        /// mappings and the kernel's CFG bitmap), **named** by the pointer
+        /// the process keeps to it (task XCAP-VOLATILE): the allocation holding
         /// that pointer in C1's map, an unnamed `MEM_MAPPED` view, and
         /// `PAGE_READONLY` in C2's. Never by address alone.
         Shared(SharedRegion),
@@ -466,10 +467,14 @@ mod host {
         /// three pairs (review B I6: counted in bytes, capped near the
         /// measured figure).
         cap_bytes: u64,
-        /// The longest single run of differing bytes the row may excuse
-        /// (fix round 2: the defect a row must not hide, an offset error in
-        /// serving a region, differs in long runs, whole pages; what the
-        /// writers outside the process change is a few bytes at a time).
+        /// The longest single run of differing bytes the row may excuse.
+        ///
+        /// Fix round 2: what the writers outside the process change is a few
+        /// bytes at a time, so a long run is a defect. But an offset error
+        /// does **not** always differ in long runs. Measured by task
+        /// XCAP-VOLATILE: heap-like data served a page late differs field by
+        /// field, in runs under 256. For such a region it is the byte cap,
+        /// not this limit, that holds an offset error out.
         max_run_bytes: u64,
     }
 
@@ -481,8 +486,9 @@ mod host {
             cap_bytes: VOLATILE_CAP_KUSER,
             max_run_bytes: VOLATILE_CAP_KUSER,
         },
-        // The three named shared GUI mappings come before the unnamed row,
-        // so a run in one of them is counted there and only there.
+        // The four named shared mappings (win32k's three GUI mappings and
+        // the kernel's CFG bitmap) come before the unnamed row, so a run in
+        // one of them is counted there and only there.
         Volatile {
             rule: Rule::Shared(SharedRegion::DesktopHeap),
             evidence: DESKTOP_HEAP_EVIDENCE,
@@ -513,7 +519,7 @@ mod host {
         },
         Volatile {
             rule: Rule::UnnamedMappedReadOnly,
-            evidence: "views of pagefile-backed shared sections mapped PAGE_READONLY into the process change while every thread of the process is suspended: the process cannot write them, so their writer is outside it. Measured (2a1 and its fix round 1): regions of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs (win32k's and csrss's shared GUI state, mapped read-only into every GUI process), and on x64 one 0x5d000 row of the allocation at 0x7df5... (the CFG bitmap, which the kernel writes when any process maps an image that shares it). A view of a file (GetMappedFileNameW names one: the *.nls tables, the locale data) is not in this row",
+            evidence: "views of pagefile-backed shared sections mapped PAGE_READONLY into the process change while every thread of the process is suspended: the process cannot write them, so their writer is outside it. Measured (2a1 and its fix round 1): regions of 0x2f000, 0x181000 and 0x1f5000 bytes in both legs (win32k's and csrss's shared GUI state, mapped read-only into every GUI process). Since task XCAP-VOLATILE, win32k's three GUI mappings and the CFG bitmap have rows of their own before this one, so this row no longer sees their bytes. A view of a file (GetMappedFileNameW names one: the *.nls tables, the locale data) is not in this row",
             written_by: "another process or the kernel, through the shared section",
             cap_bytes: VOLATILE_CAP_MAPPED,
             max_run_bytes: VOLATILE_MAX_RUN_MAPPED,
@@ -531,17 +537,20 @@ mod host {
     /// round 1 from its runs of 2026-10-16: `KUSER_SHARED_DATA` 45 to 56
     /// bytes; the shared sections 519 (x86) and 647 (x64); the WoW64 CPU
     /// area 24 (x86). Each cap is a few times the figure: the clock and the
-    /// GUI state move with what the rest of the machine does, and a defect in
-    /// how a mapped region is served (an offset error) differs in whole
-    /// pages, far past these.
+    /// GUI state move with what the rest of the machine does. It was
+    /// believed that a defect in how a mapped region is served (an offset
+    /// error) differs in whole pages, far past these. Task XCAP-VOLATILE
+    /// measured that this does not hold for heap-like data.
     ///
     /// Fix round 2: the shared sections' total moves with the load on the
     /// rest of the machine: 2,472 bytes on the x86 leg of the merged gate's
     /// run (2026-10-16), beside the other census siblings and VectRE's
-    /// gates, against a cap of 2,048. So that row's total is raised to four
-    /// pages, and what keeps an offset error out is the longest run: at most
-    /// 256 bytes, a sixteenth of a page (every measured run so far is a few
-    /// bytes: 283 runs held 629 bytes).
+    /// gates, against a cap of 2,048. So that row's total was raised to four
+    /// pages, and its longest run was limited to 256 bytes, a sixteenth of a
+    /// page (every measured run so far is a few bytes: 283 runs held 629
+    /// bytes). That limit catches an offset error that differs in long
+    /// runs. One in heap-like data differs in short runs, which only the
+    /// 16 KiB total catches (task XCAP-VOLATILE).
     const VOLATILE_CAP_KUSER: u64 = 256;
     const VOLATILE_CAP_MAPPED: u64 = 16 * 1024;
     const VOLATILE_MAX_RUN_MAPPED: u64 = 256;
@@ -595,11 +604,17 @@ mod host {
     /// worst x64 total known is 3,072 bytes, the one run of `idle-19`
     /// (2026-10-17); gate 3's three runs held 2,368. The cap is 1.5 times
     /// 3,072. The x86 leg's WoW64 bitmap has never differed by a run over
-    /// 256 bytes, and it gets the same row.
+    /// 256 bytes, and it gets the same row by ruling, not by measurement
+    /// (review M3).
+    ///
+    /// The 3,072 figure's logs were deleted before the ruling (review M6).
+    /// Every run now prints each row's bytes per mapping, so the next CFG
+    /// red states its total, and the cap can be re-derived from it.
     ///
     /// The run limit is one page: a run longer than a page is still red
-    /// (`a_cfg_bitmap_run_longer_than_a_page_is_red`).
-    const CFG_BITMAP_EVIDENCE: &str = "the CFG bitmap (the mapped allocation whose base and size are the child's ntdll!LdrSystemDllInitBlock CfgBitMap pair, x64 +0xb8, the WoW64 leg +0xc8): the process is parked and the pages are read-only to it, so their writer is outside the process; an offset error in rdex's reader would show in the regions no row excuses. Measured 2026-10-17 and 18: about 9 x64 runs in 300 differ here, under every condition, in single runs of 384 to 3,072 bytes, 0x400-aligned";
+    /// (`a_cfg_bitmap_run_longer_than_a_page_is_red`). A run across A1's
+    /// chunk edge counts whole (`a_run_across_a_chunk_edge_is_one_run`).
+    const CFG_BITMAP_EVIDENCE: &str = "the CFG bitmap (the mapped allocation whose base and size are the child's ntdll!LdrSystemDllInitBlock CfgBitMap pair, x64 +0xb8, the WoW64 leg +0xc8): the process is parked and the pages are read-only to it, so their writer is outside the process; an offset error in rdex's reader would show in the regions no row excuses, and one in serving this region is caught by the byte cap: served a page late it differs in 57,423 bytes against 4,608 (2026-10-19). Measured 2026-10-17 and 18: about 9 x64 runs in 300 differ here, under every condition, in single runs of 384 to 3,072 bytes, 0x400-aligned. x86: by ruling; no run over 256 bytes observed";
     const VOLATILE_CAP_CFG_BITMAP: u64 = 3072 * 3 / 2;
     const VOLATILE_MAX_RUN_CFG_BITMAP: u64 = PAGE;
     /// A2: the most pages one leg may see committed at the end of a region
