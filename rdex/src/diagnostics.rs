@@ -243,6 +243,16 @@
 //! | `PE0277` | `snapshot-refused` | Refused | a process snapshot's parts refused as a whole: modules overlapping, a module or stack past the address width, a thread id twice, more modules or threads than their ceilings, or the pieces' own refusal |
 //! | `PE0278` | `snapshot-fact-unsettled` | Degraded / Note | a fact of a snapshot's module or process its producer's data could not settle: the loader's ranges of a file not derivable (the file is not used), no identity to check a file against, the loader's entry point not captured, a declared PEB the TEBs contradict (the proof wins), a declared PEB used where no TEB proves or refuses it (its `teb` names none: a Note), a producer edit not wholly captured, overlapping modules or modules past the width, duplicate thread ids |
 //! | `PE0279` | `structure-on-absent-page` | Degraded / Note | a structure a reader dropped because a page it lies on is not held by the memory it read (task ARCH-AUDIT-2a1, item (c)) |
+//! | `PE0280` | `dump-folder-refused` | Refused | a dumper folder refused as a whole by `DumpFolder::load`: no manifest (naming a published sibling or a `.tmp` manifest), too large, syntax (line and column), shape, a duplicate key, the schema, the bitness, not released, a generation mismatch, mixed generations, too many entries, v2 memory-map rows overlapping, nothing captured (task ARCH-AUDIT-2a2) |
+//! | `PE0281` | `dump-folder-kernel-capture` | Refused | a kernel-driver capture, named by its evidence; deferred (ARCH-KERNEL) |
+//! | `PE0282` | `dump-folder-file-unusable` | Degraded | a listed file not used: its path unsafe (`..`, absolute, a drive, a stream, a device, a link out of the folder), missing, not a file, empty, its role not `captured`, `layout: file`, v1 non-resident bytes at unknown positions, the regions manifest missing |
+//! | `PE0283` | `dump-folder-file-length` | Degraded | a file's length differs from its declared size: the shorter governs, and the rest is Absent, never padded |
+//! | `PE0284` | `dump-folder-entry-unsettled` | Degraded / Note | an entry or one of its facts not settled: an address that is not one, past the snapshot's width, not a PE (v1), a bad hole, a bitness contradiction (the header wins), an unknown protection (read as R, a Note), an unknown state or type, an observation in conflict, a base without its `MEM_IMAGE` row, captured bytes under an uncommitted row, a cross-check of `preferred_base` / `checksum` / `original_header_size` failing |
+//! | `PE0285` | `dump-folder-entries-overlap` | Degraded | two entries claim one thing: modules at one base or with overlapping original extents (the later listed dropped), v1 region files overlapping (the later-starting cut), a region over a module (the module kept), a thread listed twice (the first kept), observations at one base disagreeing on the entry |
+//! | `PE0286` | `dump-folder-producer-edits` | Note | per folder: the producer's edits by kind and count, how they were declared (the v2 list, the v1 profile), which were restored and which not, and the appendices kept apart |
+//! | `PE0287` | `dump-folder-producer-finding` | Note / Degraded | the producer's own statements: `dump_status`, `capture.*` partial, not suspended (Degraded), skipped modules, uncaptured committed rows by `skip_reason`, `warnings[]` aggregated by the producer's code (a count and four examples), a context group claimed and not written |
+//! | `PE0288` | `dump-folder-field-unknown` | Note | a manifest field neither read, refused nor ignored by name, per path with a count; the census cap over the corpus is 0 |
+//! | `PE0289` | `dump-folder-file-hash-differs` | Degraded | in `SnapshotKey::mismatches` only, each `KeyMismatch::code()`: a file's computed SHA-256 differs from the one its manifest declares; the key is the computed one |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1131,6 +1141,32 @@ pub const SNAPSHOT_FACT_UNSETTLED: &str = "PE0278";
 /// `PE0279`. A structure a reader dropped because a page it lies on is not
 /// held by the memory it read (task ARCH-AUDIT-2a1, item (c)).
 pub const STRUCTURE_ON_ABSENT_PAGE: &str = "PE0279";
+
+// Task ARCH-AUDIT-2a2: the dumper folder, the upper half of item 2's
+// `PE0270`..`PE0289`.
+
+/// `PE0280`. A dumper folder refused as a whole (`DumpFolderRefusal`).
+pub const DUMP_FOLDER_REFUSED: &str = "PE0280";
+/// `PE0281`. A kernel-driver capture, refused by its evidence.
+pub const DUMP_FOLDER_KERNEL_CAPTURE: &str = "PE0281";
+/// `PE0282`. A file the manifest lists, not used.
+pub const DUMP_FOLDER_FILE_UNUSABLE: &str = "PE0282";
+/// `PE0283`. A file's length differs from its declared size.
+pub const DUMP_FOLDER_FILE_LENGTH: &str = "PE0283";
+/// `PE0284`. An entry, or one of its facts, not settled.
+pub const DUMP_FOLDER_ENTRY_UNSETTLED: &str = "PE0284";
+/// `PE0285`. Two entries claim one thing.
+pub const DUMP_FOLDER_ENTRIES_OVERLAP: &str = "PE0285";
+/// `PE0286`. The producer's edits, per folder.
+pub const DUMP_FOLDER_PRODUCER_EDITS: &str = "PE0286";
+/// `PE0287`. The producer's own statements.
+pub const DUMP_FOLDER_PRODUCER_FINDING: &str = "PE0287";
+/// `PE0288`. A manifest field the reader does not know.
+pub const DUMP_FOLDER_FIELD_UNKNOWN: &str = "PE0288";
+/// `PE0289`. A file's SHA-256 differs from the manifest's: written by
+/// [`KeyMismatch::code`](crate::process_snapshot::KeyMismatch::code), never
+/// into a snapshot's diagnostics (the key is computed after the snapshot).
+pub const DUMP_FOLDER_FILE_HASH_DIFFERS: &str = "PE0289";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2177,6 +2213,56 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: STRUCTURE_ON_ABSENT_PAGE,
         name: "structure-on-absent-page",
         severities: &[Severity::Degraded, Severity::Note],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_REFUSED,
+        name: "dump-folder-refused",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_KERNEL_CAPTURE,
+        name: "dump-folder-kernel-capture",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_FILE_UNUSABLE,
+        name: "dump-folder-file-unusable",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_FILE_LENGTH,
+        name: "dump-folder-file-length",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_ENTRY_UNSETTLED,
+        name: "dump-folder-entry-unsettled",
+        severities: &[Severity::Degraded, Severity::Note],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_ENTRIES_OVERLAP,
+        name: "dump-folder-entries-overlap",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_PRODUCER_EDITS,
+        name: "dump-folder-producer-edits",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_PRODUCER_FINDING,
+        name: "dump-folder-producer-finding",
+        severities: &[Severity::Note, Severity::Degraded],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_FIELD_UNKNOWN,
+        name: "dump-folder-field-unknown",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: DUMP_FOLDER_FILE_HASH_DIFFERS,
+        name: "dump-folder-file-hash-differs",
+        severities: &[Severity::Degraded],
     },
 ];
 

@@ -1460,6 +1460,92 @@ mod oracle {
         );
     }
 
+    /// Task ARCH-AUDIT-2a2 step 0b (d), the owner's O6: the snapshot of each
+    /// view says which worlds it holds, and nothing else it answered moves
+    /// (width and architecture here; modules, origins and searches are
+    /// pinned by the 2a1 parity, Q1 and `old_disk_view.recorded` tests). The
+    /// 32-bit writer's dump holds the guest only; the 64-bit writer's both,
+    /// each module's world read from its captured header; a dump of this
+    /// 64-bit test process one.
+    #[test]
+    fn each_views_snapshot_says_which_worlds_it_holds_and_answers_as_before() {
+        use rdex::DiskImageOptions;
+        use rdex::origin::OriginSet;
+        use rdex::piece_memory::AddressWidth;
+        use rdex::process_snapshot::ProcessWorlds;
+        use remu64::memory::MemoryTrait;
+        let Some(fixture) = fixture() else { return };
+        let files = DiskImageOptions::new().nt_symbol_path(false);
+
+        let guest = loader32()
+            .snapshot(&files)
+            .expect("of_minidump, 32-bit writer");
+        assert_eq!(guest.worlds(), ProcessWorlds::Wow64GuestOnly);
+        assert_eq!(guest.address_width(), AddressWidth::Bits32);
+        assert_eq!(guest.architecture(), ProcessArchitecture::X86);
+
+        let native_view = MinidumpLoader::load_native_view_of_wow64(&fixture.dump64_full)
+            .expect("the native view");
+        let both = native_view
+            .snapshot(&files)
+            .expect("of_minidump, 64-bit writer");
+        assert_eq!(both.worlds(), ProcessWorlds::Wow64Both);
+        assert_eq!(both.address_width(), AddressWidth::Bits64);
+        assert_eq!(both.architecture(), ProcessArchitecture::X64);
+        let guest_modules: Vec<&str> = both
+            .modules_in(TebWidth::Bits32)
+            .map(|m| m.name.as_str())
+            .collect();
+        let host_modules: Vec<(&str, u64)> = both
+            .modules_in(TebWidth::Bits64)
+            .map(|m| (m.name.as_str(), m.base))
+            .collect();
+        assert!(
+            guest_modules
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("kernel32.dll")),
+            "the 32-bit world's kernel32: {guest_modules:?}"
+        );
+        assert!(
+            host_modules
+                .iter()
+                .any(|(name, base)| name.eq_ignore_ascii_case("ntdll.dll") && *base >= 1 << 32),
+            "the 64-bit world's ntdll above 4 GiB: {host_modules:?}"
+        );
+        assert!(
+            host_modules
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("wow64cpu.dll")),
+            "wow64cpu.dll is a 64-bit PE: {host_modules:?}"
+        );
+        // The 32-bit world of the native view cannot address the 64-bit ntdll.
+        let (_, high) = host_modules
+            .iter()
+            .copied()
+            .find(|(_, base)| *base >= 1 << 32)
+            .expect("a module above 4 GiB");
+        let mut byte = [0u8; 1];
+        assert!(
+            both.memory(OriginSet::CURRENT)
+                .read(high, &mut byte)
+                .is_ok()
+        );
+        assert!(
+            both.memory_in(TebWidth::Bits32, OriginSet::CURRENT)
+                .read(high, &mut byte)
+                .is_err()
+        );
+
+        let path = fixture.dump64.with_file_name("native-worlds.dmp");
+        dump_fixture::write_dump(&path, MINIDUMP_NORMAL, Vec::new());
+        let native = MinidumpLoader::load(&path)
+            .expect("a dump of this process")
+            .snapshot(&files)
+            .expect("of_minidump, native");
+        assert_eq!(native.worlds(), ProcessWorlds::Native);
+        assert_eq!(native.address_width(), AddressWidth::Bits64);
+    }
+
     // =======================================================================
     // Task WOW64-CTX: the 32-bit context out of a 64-bit writer's dump.
     // =======================================================================

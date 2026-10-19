@@ -82,12 +82,14 @@ use crate::limits::MAX_SNAPSHOT_PIECES;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum AddressWidth {
-    /// A 32-bit process, or the 32-bit view of a WoW64 one: every address
-    /// below 2^32.
+    /// A 32-bit process, or the 32-bit (guest-only) view of a WoW64 one:
+    /// every address below 2^32.
     Bits32,
-    /// A 64-bit process: every address below 2^57, the user half of an
-    /// address space with five-level paging (the owner's ruling Q6,
-    /// 2026-10-16), which holds every real capture.
+    /// A 64-bit process, or a WoW64 process with both of its worlds in one
+    /// snapshot (`ProcessWorlds::Wow64Both`, task ARCH-AUDIT-2a2): every
+    /// address below 2^57, the user half of an address space with
+    /// five-level paging (the owner's ruling Q6, 2026-10-16), which holds
+    /// every real capture.
     Bits64,
 }
 

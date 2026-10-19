@@ -41,7 +41,7 @@ use crate::disk_image::{
     search_for_identity,
 };
 use crate::limits::{MAX_MEMORY_INFO_ROWS, MAX_SNAPSHOT_MODULES, MAX_SNAPSHOT_THREADS};
-use crate::minidump_loader::MinidumpLoader;
+use crate::minidump_loader::{MinidumpLoader, Wow64View};
 use crate::module_source::{MappedModule, ModuleSource};
 use crate::origin::{
     Origin, OriginSet, OriginSpan, OriginTable, ProducerEdit, ProducerEditKind, TableRefusal,
@@ -57,9 +57,38 @@ use crate::teb_worlds::{
 };
 use crate::thread_context::{ProcessArchitecture, ThreadContext};
 
+pub(crate) mod folder;
+mod key;
+
+pub(crate) use folder::{FolderPassport, KeyFile, KeyInputs, LegacyPlan};
+pub use key::{KeyMismatch, KeyRefusal, SnapshotKey, SnapshotKeyVersion};
+
 // ===========================================================================
 // The public vocabulary
 // ===========================================================================
+
+/// Which groups of registers a thread's context really carries (task
+/// ARCH-AUDIT-2a2, design §5.5): what the producer wrote, not what it
+/// claims. vex0r lists `floating_point` and writes no FP or XMM value, so a
+/// folder's context says `floating_point: false`, and `ThreadContext::xmm`
+/// is zero filler it disowns. `None` on `SnapshotThread` when the producer
+/// does not say (the minidump producer, for now).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub struct ContextGroups {
+    /// The instruction pointer and flags (`EIP`/`RIP`, `EFLAGS`), and the
+    /// stack pointer's group in the producer's terms.
+    pub control: bool,
+    /// The general-purpose registers.
+    pub integer: bool,
+    /// The segment selectors.
+    pub segments: bool,
+    /// The debug registers.
+    pub debug: bool,
+    /// The x87, MXCSR and XMM state.
+    pub floating_point: bool,
+}
 
 /// Which producer made a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +101,26 @@ pub enum SnapshotProducer {
     Pieces,
     /// A dumper's folder (task 2a2).
     DumpFolder,
+}
+
+/// Which worlds a snapshot's process has, and which it holds (task
+/// ARCH-AUDIT-2a2, the owner's O6). A world is a property of modules and of
+/// process structures (`SnapshotModule::world`, the two PEBs), not of an
+/// address range: a WoW64 process's PEB64, TEB64s and `wow64cpu.dll` lie
+/// below 4 GiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum ProcessWorlds {
+    /// One world: a native process (x86 on 32-bit Windows, x64, ARM64).
+    Native,
+    /// A WoW64 process seen through its 32-bit world only: the 64-bit world
+    /// exists and was not captured (a 32-bit writer's minidump, a vex0r v1
+    /// folder). `address_width()` is `Bits32`.
+    Wow64GuestOnly,
+    /// A WoW64 process with both worlds in one address space (a vex0r v2
+    /// folder, a 64-bit writer's minidump). `address_width()` is `Bits64`.
+    Wow64Both,
 }
 
 /// The identity a producer read of a module **before its own edits**.
@@ -129,6 +178,8 @@ pub struct ModulePart {
     edits: Vec<ProducerEdit>,
     appendix: Option<(u32, PieceRef)>,
     entry_point: Option<u64>,
+    restores: Vec<(u32, PieceRef, ProducerEditKind)>,
+    world: Option<TebWidth>,
 }
 
 impl ModulePart {
@@ -143,7 +194,30 @@ impl ModulePart {
             edits: Vec::new(),
             appendix: None,
             entry_point: None,
+            restores: Vec::new(),
+            world: None,
         }
+    }
+
+    /// The world the module belongs to, as the producer knows it (task
+    /// ARCH-AUDIT-2a2, the owner's O6): a 32-bit or a 64-bit PE of a WoW64
+    /// process. Without it the world is read from the captured header's
+    /// `FileHeader.Machine`, or is `None` when the header is not captured.
+    pub fn world(mut self, world: TebWidth) -> Self {
+        self.world = Some(world);
+        self
+    }
+
+    /// The original bytes of part of a producer's edit, at `rva`, that the
+    /// producer's own evidence gives (task ARCH-AUDIT-2a2): served over the
+    /// captured edit as [`Origin::Restored`]`(kind)`, which
+    /// [`OriginSet::IMAGE_STATIC`] and [`OriginSet::IMAGE`] accept and
+    /// [`OriginSet::CURRENT`] does not. `[rva, rva + len)` must lie inside a
+    /// declared [`edit`](Self::edit) of the same `kind`, or `from_parts`
+    /// refuses the parts ([`SnapshotRefusal::RestoreOutsideEdit`]).
+    pub fn restore(mut self, rva: u32, bytes: PieceRef, kind: ProducerEditKind) -> Self {
+        self.restores.push((rva, bytes, kind));
+        self
     }
 
     /// The path the process loaded it from, for the disk-image search
@@ -204,6 +278,7 @@ pub struct ThreadPart {
     stack: Option<(u64, u64)>,
     start_address: Option<u64>,
     context: Option<ThreadContext>,
+    context_groups: Option<ContextGroups>,
 }
 
 impl ThreadPart {
@@ -216,7 +291,15 @@ impl ThreadPart {
             stack: None,
             start_address: None,
             context: None,
+            context_groups: None,
         }
+    }
+
+    /// The register groups the context really carries (the folder
+    /// producer).
+    pub(crate) fn context_groups(mut self, groups: ContextGroups) -> Self {
+        self.context_groups = Some(groups);
+        self
     }
 
     /// Its TEB in the snapshot's world (a TEB32 for a 32-bit snapshot).
@@ -346,9 +429,32 @@ pub struct SnapshotParts {
     files: DiskImageOptions,
     diagnostics: Diagnostics,
     producer: SnapshotProducer,
+    worlds: Option<ProcessWorlds>,
+    passport: Option<Arc<FolderPassport>>,
+    key_inputs: Option<KeyInputs>,
 }
 
 impl SnapshotParts {
+    /// The folder producer's passport and key inputs, and its name (task
+    /// ARCH-AUDIT-2a2): only `dump_folder` builds these.
+    pub(crate) fn folder(mut self, passport: FolderPassport, key_inputs: KeyInputs) -> Self {
+        self.producer = SnapshotProducer::DumpFolder;
+        self.passport = Some(Arc::new(passport));
+        self.key_inputs = Some(key_inputs);
+        self
+    }
+
+    /// Which worlds the process has and the parts hold (task ARCH-AUDIT-2a2,
+    /// O6). Without it the parts are [`ProcessWorlds::Native`] and meet the
+    /// architecture-and-width check of task 2a1 exactly: x86 is `Bits32`,
+    /// every 64-bit architecture `Bits64`. `Wow64GuestOnly` requires `X86` and
+    /// `Bits32`; `Wow64Both` requires `Bits64` with `X86` or `X64` contexts.
+    /// Anything else is [`SnapshotRefusal::WorldsDisagree`].
+    pub fn worlds(mut self, worlds: ProcessWorlds) -> Self {
+        self.worlds = Some(worlds);
+        self
+    }
+
     /// The parts of a process of `architecture`, its addresses held to
     /// `width`.
     pub fn new(architecture: ProcessArchitecture, width: AddressWidth) -> Self {
@@ -363,6 +469,9 @@ impl SnapshotParts {
             files: DiskImageOptions::default(),
             diagnostics: Diagnostics::new(),
             producer: SnapshotProducer::Pieces,
+            worlds: None,
+            passport: None,
+            key_inputs: None,
         }
     }
 
@@ -531,7 +640,10 @@ pub enum SnapshotRefusal {
         second: u64,
     },
     /// The architecture is not one the address width holds: x86 is
-    /// `Bits32`, every 64-bit architecture `Bits64`.
+    /// `Bits32`, every 64-bit architecture `Bits64`. Parts that say
+    /// `.worlds(Wow64Both)` are held to that rule instead (`Bits64`, with
+    /// `X86` or `X64` contexts) and refused as `WorldsDisagree` (task
+    /// ARCH-AUDIT-2a2); parts that say no worlds meet this check unchanged.
     #[non_exhaustive]
     ArchitectureAndWidthDisagree {
         /// The architecture.
@@ -546,6 +658,31 @@ pub enum SnapshotRefusal {
         /// The declared address.
         peb: u64,
         /// The world's width.
+        width: AddressWidth,
+    },
+    /// A restore (`ModulePart::restore`) is empty, or does not lie inside a
+    /// declared producer edit of its kind, or shares a byte with another
+    /// restore of the module (task ARCH-AUDIT-2a2).
+    #[non_exhaustive]
+    RestoreOutsideEdit {
+        /// The module's base.
+        base: u64,
+        /// The restore's RVA.
+        rva: u32,
+        /// Its length.
+        len: u32,
+    },
+    /// The parts' worlds (`SnapshotParts::worlds`) are not ones their
+    /// architecture and width hold: a guest-only WoW64 snapshot is `X86` and
+    /// `Bits32`, a two-world one `Bits64` with `X86` or `X64` contexts (task
+    /// ARCH-AUDIT-2a2).
+    #[non_exhaustive]
+    WorldsDisagree {
+        /// The worlds handed in.
+        worlds: ProcessWorlds,
+        /// The architecture.
+        architecture: ProcessArchitecture,
+        /// The width.
         width: AddressWidth,
     },
 }
@@ -629,6 +766,18 @@ impl std::fmt::Display for SnapshotRefusal {
                 f,
                 "{code}: the producer declares a PEB at {peb:#x}, zero or past the {width:?} address width"
             ),
+            SnapshotRefusal::RestoreOutsideEdit { base, rva, len } => write!(
+                f,
+                "{code}: the restore of {len:#x} bytes at RVA {rva:#x} of the module at {base:#x} is empty, lies outside every producer edit of its kind, or shares a byte with another restore"
+            ),
+            SnapshotRefusal::WorldsDisagree {
+                worlds,
+                architecture,
+                width,
+            } => write!(
+                f,
+                "{code}: a {worlds:?} snapshot is not a {architecture:?} process held to the {width:?} address width (a guest-only WoW64 snapshot is X86 and Bits32, a two-world one Bits64 with X86 or X64 contexts)"
+            ),
         }
     }
 }
@@ -654,10 +803,32 @@ pub struct SnapshotModule {
     /// The entry point the loader observed (`LDR_DATA_TABLE_ENTRY.EntryPoint`),
     /// never the header's `AddressOfEntryPoint` (VectRE's amendment 1).
     pub entry_point: Option<u64>,
+    /// The world the module belongs to (task ARCH-AUDIT-2a2, O6): the
+    /// producer's statement (`ModulePart::world`), else the captured
+    /// header's `FileHeader.Machine` (i386 `Bits32`, AMD64 `Bits64`); `None`
+    /// when neither says, or the module is not an x86 world's (ARM64).
+    pub world: Option<TebWidth>,
     /// What the search is held to; `None` when nothing gives an identity.
     identity: Option<ModuleIdentity>,
     appendix: Option<(u32, Arc<[u8]>)>,
+    /// The producer's restores (`ModulePart::restore`), sorted by RVA and
+    /// disjoint, each inside an edit of its kind.
+    restores: Vec<Restore>,
     file: OnceLock<ModuleFile>,
+}
+
+/// One restore of a module: the original bytes of part of a producer edit.
+#[derive(Debug, Clone)]
+struct Restore {
+    rva: u32,
+    bytes: Arc<[u8]>,
+    kind: ProducerEditKind,
+}
+
+impl Restore {
+    fn end(&self) -> u64 {
+        u64::from(self.rva) + self.bytes.len() as u64
+    }
 }
 
 impl SnapshotModule {
@@ -706,6 +877,10 @@ pub struct SnapshotThread {
     pub start_address: Option<u64>,
     /// Its register context.
     pub context: Option<ThreadContext>,
+    /// Which register groups the context really carries (task
+    /// ARCH-AUDIT-2a2): the folder producer's answer; `None` for the
+    /// minidump and pieces producers (unknown).
+    pub context_groups: Option<ContextGroups>,
 }
 
 // ===========================================================================
@@ -747,6 +922,16 @@ struct Inner {
     regions: Option<Vec<SnapshotRegion>>,
     diagnostics: Diagnostics,
     plan: SearchPlan,
+    worlds: ProcessWorlds,
+    /// The folder producer's passport.
+    passport: Option<Arc<FolderPassport>>,
+    /// The folder producer's key inputs.
+    key_inputs: Option<KeyInputs>,
+    /// Each version's key once computed (`V1`, `V2`); a cancelled or
+    /// failed computation caches nothing.
+    keys: [OnceLock<SnapshotKey>; 2],
+    /// Each member file's digest once read, shared by the versions.
+    digests: key::DigestCache,
 }
 
 /// A module's file as the snapshot uses it, after identity and layout, and
@@ -854,8 +1039,10 @@ impl ProcessSnapshot {
                 edits: Vec::new(),
                 declared_identity: None,
                 entry_point,
+                world: header_world(&*captured_memory, base),
                 identity: Some(identity),
                 appendix: None,
+                restores: Vec::new(),
                 file: OnceLock::new(),
             });
         }
@@ -924,6 +1111,7 @@ impl ProcessSnapshot {
                         .then(|| (stack_start, stack_start.saturating_add(stack_len))),
                     start_address: starts.get(&id).copied(),
                     context: loader.get_thread_context(id).ok(),
+                    context_groups: None,
                 });
             }
         }
@@ -942,6 +1130,18 @@ impl ProcessSnapshot {
                 diagnostics,
                 plan: SearchPlan::of(files)
                     .redirecting_wow64(architecture == ProcessArchitecture::X86),
+                // Which view of a WoW64 process the writer took (task
+                // ARCH-AUDIT-2a2, O6): a new answer only; the width, the
+                // architecture and the search rule above are 2a1's.
+                worlds: match loader.wow64_view() {
+                    Wow64View::Emulated32 => ProcessWorlds::Wow64GuestOnly,
+                    Wow64View::NativeOfWow64 => ProcessWorlds::Wow64Both,
+                    _ => ProcessWorlds::Native,
+                },
+                passport: None,
+                key_inputs: None,
+                keys: [OnceLock::new(), OnceLock::new()],
+                digests: Default::default(),
             }),
         })
     }
@@ -962,6 +1162,9 @@ impl ProcessSnapshot {
             files,
             mut diagnostics,
             producer,
+            worlds,
+            passport,
+            key_inputs,
         } = parts;
         if modules.len() > MAX_SNAPSHOT_MODULES {
             return Err(SnapshotRefusal::TooManyModules {
@@ -975,15 +1178,42 @@ impl ProcessSnapshot {
                 limit: MAX_SNAPSHOT_THREADS,
             });
         }
-        let holds = match architecture {
-            ProcessArchitecture::X86 => width == AddressWidth::Bits32,
-            _ => width == AddressWidth::Bits64,
-        };
-        if !holds {
-            return Err(SnapshotRefusal::ArchitectureAndWidthDisagree {
-                architecture,
-                width,
-            });
+        match worlds {
+            // Task 2a1's check, exactly, for parts that do not say their
+            // worlds (and for `Native`).
+            None | Some(ProcessWorlds::Native) => {
+                let holds = match architecture {
+                    ProcessArchitecture::X86 => width == AddressWidth::Bits32,
+                    _ => width == AddressWidth::Bits64,
+                };
+                if !holds {
+                    return Err(SnapshotRefusal::ArchitectureAndWidthDisagree {
+                        architecture,
+                        width,
+                    });
+                }
+            }
+            Some(worlds) => {
+                let holds = match worlds {
+                    ProcessWorlds::Wow64GuestOnly => {
+                        architecture == ProcessArchitecture::X86 && width == AddressWidth::Bits32
+                    }
+                    ProcessWorlds::Wow64Both => {
+                        matches!(
+                            architecture,
+                            ProcessArchitecture::X86 | ProcessArchitecture::X64
+                        ) && width == AddressWidth::Bits64
+                    }
+                    _ => false,
+                };
+                if !holds {
+                    return Err(SnapshotRefusal::WorldsDisagree {
+                        worlds,
+                        architecture,
+                        width,
+                    });
+                }
+            }
         }
         for module in &mut modules {
             if module.size == 0 {
@@ -1023,6 +1253,32 @@ impl ProcessSnapshot {
                         first: pair[0].rva,
                         second: pair[1].rva,
                     });
+                }
+            }
+            // A restore lies inside an edit of its own kind, and no two
+            // share a byte (task ARCH-AUDIT-2a2).
+            module.restores.sort_by_key(|(rva, _, _)| *rva);
+            let outside = |rva: u32, len: usize| SnapshotRefusal::RestoreOutsideEdit {
+                base: module.base,
+                rva,
+                len: u32::try_from(len).unwrap_or(u32::MAX),
+            };
+            for (rva, bytes, kind) in &module.restores {
+                let len = bytes.bytes.len();
+                let end = u64::from(*rva) + len as u64;
+                let inside = len != 0
+                    && module.edits.iter().any(|edit| {
+                        edit.kind == *kind
+                            && edit.rva <= *rva
+                            && end <= u64::from(edit.rva) + u64::from(edit.len)
+                    });
+                if !inside {
+                    return Err(outside(*rva, len));
+                }
+            }
+            for pair in module.restores.windows(2) {
+                if u64::from(pair[1].0) < u64::from(pair[0].0) + pair[0].1.bytes.len() as u64 {
+                    return Err(outside(pair[1].0, pair[1].1.bytes.len()));
                 }
             }
         }
@@ -1133,10 +1389,22 @@ impl ProcessSnapshot {
                 edits: module.edits,
                 declared_identity: module.identity,
                 entry_point: module.entry_point,
+                world: module
+                    .world
+                    .or_else(|| header_world(&*captured_memory, module.base)),
                 identity,
                 appendix: module
                     .appendix
                     .map(|(rva, piece)| (rva, Arc::clone(&piece.bytes))),
+                restores: module
+                    .restores
+                    .into_iter()
+                    .map(|(rva, piece, kind)| Restore {
+                        rva,
+                        bytes: piece.bytes,
+                        kind,
+                    })
+                    .collect(),
                 file: OnceLock::new(),
             });
         }
@@ -1149,6 +1417,7 @@ impl ProcessSnapshot {
                 stack: thread.stack,
                 start_address: thread.start_address,
                 context: thread.context,
+                context_groups: thread.context_groups,
             })
             .collect();
         Ok(ProcessSnapshot {
@@ -1165,6 +1434,11 @@ impl ProcessSnapshot {
                 diagnostics,
                 plan: SearchPlan::of(&files)
                     .redirecting_wow64(architecture == ProcessArchitecture::X86),
+                worlds: worlds.unwrap_or(ProcessWorlds::Native),
+                passport,
+                key_inputs,
+                keys: [OnceLock::new(), OnceLock::new()],
+                digests: Default::default(),
             }),
         })
     }
@@ -1179,9 +1453,153 @@ impl ProcessSnapshot {
         self.inner.architecture
     }
 
-    /// The address width the snapshot's addresses are held to.
+    /// The address width the snapshot's addresses are held to: `Bits32` for
+    /// a native x86 process or a WoW64 guest-only view, `Bits64` for a
+    /// 64-bit process and for a WoW64 snapshot that holds both worlds
+    /// (`worlds() == Wow64Both`, task ARCH-AUDIT-2a2: "x86 means `Bits32`"
+    /// holds unless the snapshot holds both worlds; read `module.world`
+    /// there, a folder's `ntdll` of the 64-bit world is a 64-bit PE in an
+    /// `X86` snapshot). No snapshot of the minidump producer changed its
+    /// answer.
     pub fn address_width(&self) -> AddressWidth {
         self.inner.width
+    }
+
+    /// Which worlds the process has and the snapshot holds (task
+    /// ARCH-AUDIT-2a2, O6).
+    pub fn worlds(&self) -> ProcessWorlds {
+        self.inner.worlds
+    }
+
+    /// The snapshot's key ([`key_with`](Self::key_with)`(V2, ..)`): `None`
+    /// for the minidump and pieces producers, whose identity is their
+    /// file's hash or has no file-level key.
+    pub fn key(&self, options: &ReadOptions) -> Result<Option<SnapshotKey>, KeyRefusal> {
+        self.key_with(SnapshotKeyVersion::V2, options)
+    }
+
+    /// The snapshot's key of `version` (task ARCH-AUDIT-2a2, VectRE's A4):
+    /// one read of every member file, computed once and kept; a cancelled
+    /// or failed computation keeps nothing. `None` for a snapshot that is
+    /// not a dumper folder's.
+    pub fn key_with(
+        &self,
+        version: SnapshotKeyVersion,
+        options: &ReadOptions,
+    ) -> Result<Option<SnapshotKey>, KeyRefusal> {
+        let Some(inputs) = &self.inner.key_inputs else {
+            return Ok(None);
+        };
+        let slot = match version {
+            SnapshotKeyVersion::V1 => &self.inner.keys[0],
+            _ => &self.inner.keys[1],
+        };
+        if let Some(key) = slot.get() {
+            return Ok(Some(key.clone()));
+        }
+        let checkpoint = options.checkpoint();
+        let legacy;
+        let files = match version {
+            SnapshotKeyVersion::V1 => {
+                // The replay's only refusals are VectRE's own RGN codes: a
+                // folder its plan would not open, not a file that cannot be
+                // read.
+                legacy = (inputs.v1)().map_err(|rgn| KeyRefusal::NoLegacyKey { rgn })?;
+                &legacy.files
+            }
+            _ => &inputs.v2,
+        };
+        let key = match key::compute(version, files, &self.inner.digests, &checkpoint) {
+            Ok(key) => key,
+            Err(refusal) => {
+                // A cancelled or failed key keeps nothing, not even the
+                // digests of the files it had read.
+                self.inner
+                    .digests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return Err(refusal);
+            }
+        };
+        let _ = slot.set(key);
+        Ok(slot.get().cloned())
+    }
+
+    /// What the dumper said of the capture, for a folder snapshot.
+    pub fn folder_passport(&self) -> Option<&FolderPassport> {
+        self.inner.passport.as_deref()
+    }
+
+    /// VectRE's plan of this folder at 182338d7, replayed: its entries in
+    /// VectRE's recorded `P` format and its `RGN` counts. **A test hook** for
+    /// the dump folder's parity oracle, `#[doc(hidden)]`, not in
+    /// `rdex::facts` and not a supported item.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn legacy_plan_for_oracle(
+        &self,
+    ) -> Option<
+        Result<
+            (
+                Vec<String>,
+                Vec<(String, u64)>,
+                Vec<(u64, u64, std::path::PathBuf, u64)>,
+            ),
+            String,
+        >,
+    > {
+        let inputs = self.inner.key_inputs.as_ref()?;
+        Some((inputs.v1)().map(|plan| (plan.p_lines, plan.rgn.into_iter().collect(), plan.pieces)))
+    }
+
+    /// The `V2` key's member files, `(base, size, path)`, as the key sorts
+    /// them. **A test hook** for the parity oracle, `#[doc(hidden)]`.
+    #[doc(hidden)]
+    pub fn key_members_for_oracle(&self) -> Option<Vec<(u64, u64, std::path::PathBuf)>> {
+        let inputs = self.inner.key_inputs.as_ref()?;
+        let mut out: Vec<_> = inputs
+            .v2
+            .iter()
+            .map(|f| (f.base, f.size, f.path.clone()))
+            .collect();
+        out.sort();
+        Some(out)
+    }
+
+    /// The modules of one world (`SnapshotModule::world == Some(world)`),
+    /// sorted by base.
+    pub fn modules_in(&self, world: TebWidth) -> impl Iterator<Item = &SnapshotModule> {
+        self.inner
+            .modules
+            .iter()
+            .filter(move |module| module.world == Some(world))
+    }
+
+    /// [`memory`](Self::memory) as the world can address it (task
+    /// ARCH-AUDIT-2a2, O6). For a two-world snapshot (`Wow64Both`), `Bits32`
+    /// answers every address at or past 2^32 as unmapped, and its
+    /// `stretch_at` is `Absent` to `u64::MAX` there: exactly the old 32-bit
+    /// view, the PEB64 and TEB64 bytes below 4 GiB included, which are real
+    /// memory there; `Bits64` is `memory(accept)` itself. For a one-world
+    /// snapshot, the world of its width is `memory(accept)` and the other
+    /// refuses everything.
+    pub fn memory_in(&self, world: TebWidth, accept: OriginSet) -> SnapshotMemory {
+        let held = match self.inner.width {
+            AddressWidth::Bits32 => TebWidth::Bits32,
+            _ => TebWidth::Bits64,
+        };
+        let below = match (self.inner.worlds, world) {
+            (ProcessWorlds::Wow64Both, TebWidth::Bits32) => 1 << 32,
+            (ProcessWorlds::Wow64Both, TebWidth::Bits64) => u64::MAX,
+            _ if world == held => u64::MAX,
+            _ => 0,
+        };
+        SnapshotMemory {
+            snapshot: self.clone(),
+            accept,
+            below,
+        }
     }
 
     /// Memory that answers a byte only when its origin is in `accept`,
@@ -1191,6 +1609,7 @@ impl ProcessSnapshot {
         SnapshotMemory {
             snapshot: self.clone(),
             accept,
+            below: u64::MAX,
         }
     }
 
@@ -1643,6 +2062,22 @@ fn identity_of_part(
     })
 }
 
+/// The world of the module whose headers are at `base` in `memory`, by its
+/// `FileHeader.Machine` (task ARCH-AUDIT-2a2): i386 is `Bits32`, AMD64
+/// `Bits64`; any other machine, or headers not captured, `None`.
+pub(crate) fn header_world(memory: &dyn MemoryTrait, base: u64) -> Option<TebWidth> {
+    let e_lfanew = memory.read_u32(base.checked_add(0x3c)?).ok()?;
+    let nt = base.checked_add(u64::from(e_lfanew))?;
+    if memory.read_u32(nt).ok()? != 0x0000_4550 {
+        return None;
+    }
+    match memory.read_u16(nt.checked_add(4)?).ok()? {
+        0x014c => Some(TebWidth::Bits32),
+        0x8664 => Some(TebWidth::Bits64),
+        _ => None,
+    }
+}
+
 /// `IMAGE_FILE_HEADER.TimeDateStamp` of the module whose headers are at
 /// `base` in `memory`.
 fn header_time_date_stamp(memory: &dyn MemoryTrait, base: u64) -> Option<u32> {
@@ -1695,7 +2130,25 @@ impl ProcessSnapshot {
         let Some(identity) = &module.identity else {
             return Ok(no_file(DiskImageOutcome::NoIdentity, None, diagnostics));
         };
-        let search = search_for_identity(identity, &self.inner.plan, checkpoint)?;
+        // A two-world snapshot of the pieces producers searches each module
+        // where its own world's loader found it (task ARCH-AUDIT-2a2, O6):
+        // a 32-bit module's `System32` path under `SysWOW64` first, a 64-bit
+        // module's as recorded. Every other snapshot, the minidump's
+        // `NativeOfWow64` included, keeps the snapshot-wide rule of task 2a1.
+        let per_world;
+        let plan = if self.inner.worlds == ProcessWorlds::Wow64Both
+            && self.inner.producer != SnapshotProducer::Minidump
+        {
+            per_world = self
+                .inner
+                .plan
+                .clone()
+                .redirecting_wow64(module.world != Some(TebWidth::Bits64));
+            &per_world
+        } else {
+            &self.inner.plan
+        };
+        let search = search_for_identity(identity, plan, checkpoint)?;
         diagnostics = search.diagnostics;
         let image = match search.image {
             Ok(Some(image)) => image,
@@ -2004,12 +2457,24 @@ impl ProcessSnapshot {
 // The one resolution
 // ===========================================================================
 
-/// What [`ProcessSnapshot::resolve`] answers: the span, and the module the
-/// bytes come from when they are the file's.
+/// What [`ProcessSnapshot::resolve`] answers: the span, and where its bytes
+/// come from.
 struct Resolved {
     span: OriginSpan,
-    /// The module index, for a file origin.
-    file_module: Option<usize>,
+    /// Where a byte-bearing span's bytes are read.
+    source: Source,
+}
+
+/// Where the bytes of a resolved span are read.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The captured memory (a captured byte, or a producer's edit over one;
+    /// also the answer for a span that bears no bytes).
+    Captured,
+    /// The file of module `index`.
+    File(usize),
+    /// Restore `restore` of module `module` (task ARCH-AUDIT-2a2).
+    Restored { module: usize, restore: usize },
 }
 
 impl ProcessSnapshot {
@@ -2093,7 +2558,7 @@ impl ProcessSnapshot {
                         Origin::Captured,
                         None,
                     ),
-                    file_module: None,
+                    source: Source::Captured,
                 };
             }
             let (row, row_start, row_end) = self.row_at(addr);
@@ -2107,7 +2572,7 @@ impl ProcessSnapshot {
             let end = next_captured.min(next_module).min(row_end);
             return Resolved {
                 span: span(start, end, origin, None),
-                file_module: None,
+                source: Source::Captured,
             };
         };
 
@@ -2119,8 +2584,37 @@ impl ProcessSnapshot {
             u64::from(edit.rva) <= rva && rva < u64::from(edit.rva) + u64::from(edit.len)
         });
         if let (Some(edit), Some((cap_start, cap_end))) = (edit_at, captured) {
-            let edit_start = base + u64::from(edit.rva);
-            let edit_end = (edit_start + u64::from(edit.len)).min(end);
+            let mut edit_start = base + u64::from(edit.rva);
+            let mut edit_end = (edit_start + u64::from(edit.len)).min(end);
+            // A restore inside the edit is served as the original (task
+            // ARCH-AUDIT-2a2); the rest of the edit is the producer's, cut
+            // at the restores around `addr`. Restores are sorted, disjoint,
+            // and each inside an edit (from_parts).
+            let at = module.restores.partition_point(|r| u64::from(r.rva) <= rva);
+            if let Some(which) = at.checked_sub(1)
+                && rva < module.restores[which].end()
+            {
+                let restore = &module.restores[which];
+                let from = base + u64::from(restore.rva);
+                return Resolved {
+                    span: span(
+                        from.max(cap_start),
+                        (base + restore.end()).min(cap_end),
+                        Origin::Restored(restore.kind),
+                        Some(base),
+                    ),
+                    source: Source::Restored {
+                        module: index,
+                        restore: which,
+                    },
+                };
+            }
+            if let Some(before) = at.checked_sub(1) {
+                edit_start = edit_start.max(base + module.restores[before].end());
+            }
+            if let Some(after) = module.restores.get(at) {
+                edit_end = edit_end.min(base + u64::from(after.rva));
+            }
             return Resolved {
                 span: span(
                     edit_start.max(cap_start),
@@ -2128,7 +2622,7 @@ impl ProcessSnapshot {
                     Origin::ProducerEdit(edit.kind),
                     Some(base),
                 ),
-                file_module: None,
+                source: Source::Captured,
             };
         }
         // The edits' bounds around `addr`, for the spans that are not edits.
@@ -2151,7 +2645,7 @@ impl ProcessSnapshot {
                     Origin::Captured,
                     Some(base),
                 ),
-                file_module: None,
+                source: Source::Captured,
             };
         }
         let left = left.max(prev_captured_end);
@@ -2166,7 +2660,7 @@ impl ProcessSnapshot {
                         Origin::Reserved,
                         Some(base),
                     ),
-                    file_module: None,
+                    source: Source::Captured,
                 };
             }
             Some(RegionState::Free) => {
@@ -2177,7 +2671,7 @@ impl ProcessSnapshot {
                         Origin::Free,
                         Some(base),
                     ),
-                    file_module: None,
+                    source: Source::Captured,
                 };
             }
             _ => {}
@@ -2194,7 +2688,7 @@ impl ProcessSnapshot {
         let Some(file) = file else {
             return Resolved {
                 span: span(left, right, Origin::FileNotSearchedYet, Some(base)),
-                file_module: None,
+                source: Source::Captured,
             };
         };
         let (table_start, table_end, origin) = file.table.span_at(rva as u32).unwrap_or((
@@ -2206,7 +2700,11 @@ impl ProcessSnapshot {
         let stop = right.min(base + u64::from(table_end));
         Resolved {
             span: span(start, stop, origin, Some(base)),
-            file_module: (file.image.is_some() && origin.has_bytes()).then_some(index),
+            source: if file.image.is_some() && origin.has_bytes() {
+                Source::File(index)
+            } else {
+                Source::Captured
+            },
         }
     }
 }
@@ -2232,6 +2730,10 @@ impl ProcessSnapshot {
 pub struct SnapshotMemory {
     snapshot: ProcessSnapshot,
     accept: OriginSet,
+    /// Every address at or past this is unmapped (`memory_in`'s world):
+    /// `u64::MAX` for the whole snapshot, 2^32 for the 32-bit world of a
+    /// two-world snapshot, 0 for a world the snapshot does not hold.
+    below: u64,
 }
 
 impl std::fmt::Debug for SnapshotMemory {
@@ -2256,15 +2758,18 @@ impl SnapshotMemory {
 
     /// The region at `addr` the set accepts, cut at its span's end.
     fn region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        if addr >= self.below {
+            return None;
+        }
         let resolved = self.snapshot.resolve(addr, Search::Yes);
         let span = resolved.span;
         if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
             return None;
         }
-        let limit = usize::try_from(span.end - addr).unwrap_or(usize::MAX);
+        let limit = usize::try_from(span.end.min(self.below) - addr).unwrap_or(usize::MAX);
         let inner = &*self.snapshot.inner;
-        match resolved.file_module {
-            None => {
+        match resolved.source {
+            Source::Captured => {
                 // Captured bytes (or a producer's edit over them).
                 let region = inner.captured_memory.find_region(addr)?;
                 let offset = region.offset(addr);
@@ -2275,7 +2780,19 @@ impl SnapshotMemory {
                     permissions: region.permissions,
                 })
             }
-            Some(index) => {
+            Source::Restored { module, restore } => {
+                // The original bytes, with the captured page's rights.
+                let module = &inner.modules[module];
+                let restore = &module.restores[restore];
+                let offset = usize::try_from(addr - module.base - u64::from(restore.rva)).ok()?;
+                let data = restore.bytes.get(offset..)?;
+                Some(MemoryRegionRef {
+                    address: addr,
+                    data: &data[..data.len().min(limit)],
+                    permissions: inner.captured_memory.permissions(addr).ok()?,
+                })
+            }
+            Source::File(index) => {
                 let module = &inner.modules[index];
                 let file = module.file.get()?;
                 let image = file.image.as_deref()?;
@@ -2328,17 +2845,20 @@ impl MemoryTrait for SnapshotMemory {
                 size: rest,
                 kind: AccessKind::Read,
             };
+            if at >= self.below {
+                return Err(unmapped());
+            }
             let resolved = self.snapshot.resolve(at, Search::Yes);
             let span = resolved.span;
             if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) || span.end <= at {
                 return Err(unmapped());
             }
-            let n = usize::try_from(span.end - at)
+            let n = usize::try_from(span.end.min(self.below) - at)
                 .unwrap_or(usize::MAX)
                 .min(rest);
-            match resolved.file_module {
-                None => inner.captured_memory.read(at, &mut buf[done..done + n])?,
-                Some(_) => {
+            match resolved.source {
+                Source::Captured => inner.captured_memory.read(at, &mut buf[done..done + n])?,
+                Source::Restored { .. } | Source::File(_) => {
                     let region = self.region(at).ok_or_else(unmapped)?;
                     if !region.permissions.contains(Permission::READ) {
                         return Err(EmulatorError::PermissionDenied {
@@ -2362,15 +2882,19 @@ impl MemoryTrait for SnapshotMemory {
     }
 
     fn stretch_at(&self, addr: u64) -> Stretch {
+        if addr >= self.below {
+            return Stretch::Absent { end: u64::MAX };
+        }
         let span = self.snapshot.resolve(addr, Search::Yes).span;
+        let end = span.end.min(self.below);
         if span.origin.has_bytes() && self.accept.accepts(span.origin) {
             if span.origin == Origin::ZeroFill {
-                Stretch::Zero { end: span.end }
+                Stretch::Zero { end }
             } else {
-                Stretch::Held { end: span.end }
+                Stretch::Held { end }
             }
         } else {
-            Stretch::Absent { end: span.end }
+            Stretch::Absent { end }
         }
     }
 
@@ -2386,14 +2910,19 @@ impl MemoryTrait for SnapshotMemory {
             size: 1,
             kind: AccessKind::Read,
         };
+        if addr >= self.below {
+            return Err(unmapped());
+        }
         let resolved = self.snapshot.resolve(addr, Search::Yes);
         let span = resolved.span;
         if !(span.origin.has_bytes() && self.accept.accepts(span.origin)) {
             return Err(unmapped());
         }
-        match resolved.file_module {
-            None => self.snapshot.inner.captured_memory.permissions(addr),
-            Some(_) => self
+        match resolved.source {
+            Source::Captured | Source::Restored { .. } => {
+                self.snapshot.inner.captured_memory.permissions(addr)
+            }
+            Source::File(_) => self
                 .region(addr)
                 .map(|region| region.permissions)
                 .ok_or_else(unmapped),

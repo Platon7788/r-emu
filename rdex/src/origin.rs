@@ -87,11 +87,18 @@ pub enum Origin {
     Free,
     /// No memory map, no capture, no module: nothing says what is here.
     Unknown,
+    /// A byte the producer edited, served as its original, which the
+    /// producer's own evidence gives (task ARCH-AUDIT-2a2): a vex0r v1
+    /// module's `SizeOfImage` (the appended `.idata2` section's RVA) and
+    /// `NumberOfSections` (one fewer). Bytes exist; accepted by
+    /// [`OriginSet::IMAGE_STATIC`] and [`OriginSet::IMAGE`], never by
+    /// [`OriginSet::CURRENT`]: the process held the producer's value.
+    Restored(ProducerEditKind),
 }
 
 impl Origin {
     /// Whether bytes exist at an address of this origin (the first five
-    /// variants), whether or not a set accepts them.
+    /// variants and [`Origin::Restored`]), whether or not a set accepts them.
     pub fn has_bytes(self) -> bool {
         matches!(
             self,
@@ -100,6 +107,7 @@ impl Origin {
                 | Origin::FileInitial(_)
                 | Origin::ZeroFill
                 | Origin::ProducerEdit(_)
+                | Origin::Restored(_)
         )
     }
 }
@@ -125,6 +133,10 @@ impl fmt::Display for Origin {
             Origin::Reserved => f.write_str("reserved, no bytes"),
             Origin::Free => f.write_str("free"),
             Origin::Unknown => f.write_str("unknown"),
+            Origin::Restored(kind) => write!(
+                f,
+                "edited by the producer, served as the original its evidence gives ({kind:?})"
+            ),
         }
     }
 }
@@ -179,6 +191,8 @@ pub enum OriginClass {
     FileInitialLoaderWritten,
     /// [`Origin::ProducerEdit`].
     ProducerEdit,
+    /// [`Origin::Restored`] (task ARCH-AUDIT-2a2).
+    Restored,
 }
 
 impl OriginClass {
@@ -189,6 +203,7 @@ impl OriginClass {
             OriginClass::FileInitialWritable => 4,
             OriginClass::FileInitialLoaderWritten => 8,
             OriginClass::ProducerEdit => 16,
+            OriginClass::Restored => 32,
         }
     }
 }
@@ -208,11 +223,14 @@ impl OriginSet {
     /// "What the process held": captured bytes only.
     pub const CURRENT: OriginSet = OriginSet { classes: 0 };
     /// "What the module is, with nothing the process or loader changed":
-    /// `CURRENT` + `FileInferred` + `ZeroFill`. Also the set emulation of a
-    /// Normal dump wants for code.
+    /// `CURRENT` + `FileInferred` + `ZeroFill` + `Restored(_)` (a producer's
+    /// edit served as the original its evidence gives, task ARCH-AUDIT-2a2;
+    /// no snapshot of the minidump or pieces producers holds one). Also the
+    /// set emulation of a Normal dump wants for code.
     pub const IMAGE_STATIC: OriginSet = OriginSet::CURRENT
         .with(OriginClass::FileInferred)
-        .with(OriginClass::ZeroFill);
+        .with(OriginClass::ZeroFill)
+        .with(OriginClass::Restored);
     /// "What the module is": `IMAGE_STATIC` + `FileInitial(_)` +
     /// `ProducerEdit(_)`, the origin visible through `origin_at`. Function
     /// recovery, RTTI, pointer tables, the static data map.
@@ -239,6 +257,7 @@ impl OriginSet {
                 OriginClass::FileInitialLoaderWritten
             }
             Origin::ProducerEdit(_) => OriginClass::ProducerEdit,
+            Origin::Restored(_) => OriginClass::Restored,
             _ => return false,
         };
         self.classes & class.bit() != 0
@@ -286,6 +305,16 @@ pub enum ProducerEditKind {
     SectionRawOffsets,
     /// `AddressOfEntryPoint` rewritten.
     EntryPoint,
+    /// `OptionalHeader.CheckSum` rewritten (vex0r v1 always; v2
+    /// `header_changes: ["checksum"]`; task ARCH-AUDIT-2a2).
+    Checksum,
+    /// Data directory 12 (the IAT) rewritten (v2 `iat_directory`).
+    IatDirectory,
+    /// Data directory 13 (delay imports) rewritten or zeroed.
+    DelayImportDirectory,
+    /// Data directory 4 (the security directory) rewritten or zeroed (v2
+    /// `security_table`).
+    SecurityDirectory,
 }
 
 // ---------------------------------------------------------------------------
