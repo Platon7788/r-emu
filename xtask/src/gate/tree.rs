@@ -631,6 +631,8 @@ mod tests {
             "xtask/src/corpus/fixtures/cdb_heap_walk.txt",
             "xtask/src/corpus/fixtures/truth_excerpt.json",
             "rdex/tests/dump_corpus/matrix.tsv",
+            // Task R39: the pinned reopen outputs of the blind fixtures.
+            "rdex/tests/reopen_identity.expected",
         ] {
             assert!(
                 tree.files.iter().any(|(rel, _)| rel == want),
