@@ -108,6 +108,10 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("call_stack", 2),
     ("minidump_modules", 2),
     ("unwind", 2),
+    // What a function's `UNWIND_INFO` proves about its frame, its chain
+    // folded (task FACADE4): reads through `pe_exception`, walks the
+    // version-2 epilogues with `unwind`'s own rule.
+    ("frame_facts", 2),
     // 3 execution: a process the engine runs, and the calls into it.
     ("address_space", 3),
     ("winapi", 3),

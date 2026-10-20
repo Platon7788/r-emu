@@ -393,11 +393,41 @@
 //!   [`ResourceId`] stays exhaustive, because a resource type or name is
 //!   an integer or a string and nothing else (and it was public, at
 //!   `rdex::ResourceId`, before it entered the facade).
+//! * **Since version 27 (task FACADE4, VectRE requests R19′, R20 and the R8
+//!   repeat; written as 26 on its branch and renumbered 27 when it was
+//!   rebased onto R40's 26):** a function's frame from its `UNWIND_INFO` through one door,
+//!   [`frame_facts`] (and [`frame_facts_resolving`], which also asks a
+//!   handler-name resolver), its answer [`FrameFacts`] — the chain folded
+//!   ([`ChainLink`]), every save with its slot ([`SavedRegister`],
+//!   [`SaveHow`]), the frame register ([`FrameRegister`]), a machine frame
+//!   ([`MachineFrame`]), the version-2 epilogues ([`Epilogs`]) and the
+//!   primary's handler with its [`HandlerKind`] ([`Handler`]) — and its coded
+//!   refusal [`FrameFactsError`]; beside the door, the readers it is made
+//!   of, so a consumer can render `UNWIND_INFO` without a decoder of its own
+//!   (R19′'s alternative): [`read_unwind_info`], its typed door
+//!   [`read_unwind_info_typed`] with [`UnwindInfoError`] and
+//!   [`UnwindInfoPart`] (`PE0310`..`PE0316`), [`UnwindInfo`],
+//!   [`UnwindCode`], the three `UNW_FLAG_*` constants and
+//!   [`RUNTIME_FUNCTION_INDIRECT`], [`identify_handler_by_code`],
+//!   [`resolve_handler_kind`], [`MAX_CHAIN_DEPTH`], and the unwinder
+//!   [`virtual_unwind`] with what its signature names ([`HandlerType`],
+//!   [`Unwound`], [`ContextPointers`]) and [`epilogue_at`] with its answer
+//!   ([`Epilogue`], [`StackAdjust`], [`Terminator`]). A mapped module's
+//!   section table read out of its headers alone, [`mapped_sections`], and
+//!   its refusal [`MappedSectionsError`] (R20). The rebuilds out of a dump
+//!   under a cancel probe, [`rebuild_imports_from_memory_with`] and
+//!   [`rebuild_delay_imports_from_memory_with`], and the inherent
+//!   `MinidumpLoader::thread_stacks_all_with` (the R8 repeat). The new enums
+//!   and every new struct with public fields are `#[non_exhaustive]`;
+//!   [`UnwindInfo`], [`ContextPointers`] and [`Unwound`] stay plain structs
+//!   of public fields and [`UnwindCode`], [`HandlerType`], [`Epilogue`],
+//!   [`StackAdjust`] and [`Terminator`] exhaustive enums, as they were before
+//!   they entered the facade: the unwinder's fixtures build them, and the
+//!   `x64` unwind format they mirror is fixed. Codes `PE0310`..`PE0328`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
-//!   [`TableShape`] or a [`TypeInfo`], the jump-table sites, the unwind
-//!   codes), the managed metadata's own types
+//!   [`TableShape`] or a [`TypeInfo`], the jump-table sites), the managed metadata's own types
 //!   (`clr_metadata::ManagedImage` and the rows under it, behind
 //!   `FunctionMap::managed`), the emulator and the executor (VectRE does not run guest code
 //!   through rdex) and their surface, such as the synthetic PEB
@@ -446,8 +476,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 26);`.
-pub const FACTS_VERSION: u32 = 26;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 27);`.
+pub const FACTS_VERSION: u32 = 27;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -730,3 +760,29 @@ pub use crate::process_snapshot::{
 
 // ── The digest of the code that produced this rdex, for a consumer's cache (R39) ─────
 pub use crate::producer::PRODUCER_DIGEST;
+
+// ── A function's frame from its `UNWIND_INFO`, the chain folded (FACADE4, R19′) ──────
+pub use crate::frame_facts::{
+    ChainLink, Epilogs, FrameFacts, FrameFactsError, FrameRegister, Handler, MachineFrame, SaveHow,
+    SavedRegister, frame_facts, frame_facts_resolving,
+};
+// The readers under the door, so a consumer renders `UNWIND_INFO` without a
+// decoder of its own (R19′'s alternative, kept beside the door)
+pub use crate::limits::MAX_CHAIN_DEPTH;
+pub use crate::pe_exception::{
+    HandlerKind, RUNTIME_FUNCTION_INDIRECT, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
+    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, UnwindInfoError, UnwindInfoPart,
+    identify_handler_by_code, read_unwind_info, read_unwind_info_typed, resolve_handler_kind,
+};
+pub use crate::unwind::{
+    ContextPointers, Epilogue, HandlerType, StackAdjust, Terminator, Unwound, epilogue_at,
+    virtual_unwind,
+};
+
+// ── A mapped module's section table without a copy of the image (FACADE4, R20) ───────
+pub use crate::pe_image::{MappedSectionsError, mapped_sections};
+
+// ── The rebuilds out of a dump, cancellable (FACADE4, R8 repeat) ───────────────────
+pub use crate::pe_imports_rebuild::{
+    rebuild_delay_imports_from_memory_with, rebuild_imports_from_memory_with,
+};

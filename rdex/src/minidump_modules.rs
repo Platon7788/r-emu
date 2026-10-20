@@ -656,10 +656,39 @@ impl MinidumpLoader<'_> {
     /// start (no context) is left out; every other thread is present with
     /// its stop on its last frame.
     pub fn thread_stacks_all(&self, max_frames: usize) -> Vec<(u32, Vec<Frame>)> {
+        crate::cancel::uncancelled(self.stacks_under(max_frames, &Checkpoint::never()))
+    }
+
+    /// [`thread_stacks_all`](Self::thread_stacks_all) under `options` (task
+    /// FACADE4, VectRE's R8 repeat): the same stacks, or
+    /// [`Cancelled`](crate::cancel::Cancelled) once the options' probe
+    /// answers `true` — never the stacks of some of the threads. The probe
+    /// is asked before each thread's walk (on every worker under the
+    /// `parallel` feature); a walk, its module tables read once and shared,
+    /// is not asked inside.
+    pub fn thread_stacks_all_with(
+        &self,
+        max_frames: usize,
+        options: &ReadOptions,
+    ) -> std::result::Result<Vec<(u32, Vec<Frame>)>, crate::cancel::Cancelled> {
+        let checkpoint = options.checkpoint();
+        let stacks = self.stacks_under(max_frames, &checkpoint);
+        checkpoint.settle(stacks)
+    }
+
+    /// The body of the two doors.
+    fn stacks_under(
+        &self,
+        max_frames: usize,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<Vec<(u32, Vec<Frame>)>, crate::cancel::Cancelled> {
         let memory = DumpWithDiskImages::layout_checked(self);
         let tables = UnwindTables::new();
         let ids = self.thread_ids();
         let walk = |&thread_id: &u32| {
+            if checkpoint.poll() {
+                return None;
+            }
             self.walk_thread(
                 &memory,
                 &tables,
@@ -670,14 +699,13 @@ impl MinidumpLoader<'_> {
             .map(|frames| (thread_id, frames))
         };
         #[cfg(feature = "parallel")]
-        {
+        let stacks = {
             use rayon::prelude::*;
             ids.par_iter().filter_map(walk).collect()
-        }
+        };
         #[cfg(not(feature = "parallel"))]
-        {
-            ids.iter().filter_map(walk).collect()
-        }
+        let stacks = ids.iter().filter_map(walk).collect();
+        Ok(stacks)
     }
 
     /// The one call a "where it crashed" view makes: `None` for a dump with

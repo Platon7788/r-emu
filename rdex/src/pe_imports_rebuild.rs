@@ -84,7 +84,7 @@ use object::pe;
 use remu64::memory::MemoryTrait;
 
 use crate::byte_source::{Chunk, Chunks};
-use crate::cancel::{Checkpoint, ReadOptions};
+use crate::cancel::{self, Checkpoint, ReadOptions};
 use crate::diagnostics::{self, Diagnostics, Refusal};
 use crate::limits::{MAX_IAT_CANDIDATES, MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS};
 use crate::module_source::{MappedModule, ModuleSource, read_rva};
@@ -229,7 +229,9 @@ pub enum PeImportsRebuildError {
     },
     /// The caller's probe answered `true`
     /// ([`crate::cancel::ReadOptions::with_cancel`], task R8): the scan
-    /// returns no candidates.
+    /// returns no candidates, and since task FACADE4 the rebuild doors
+    /// ([`rebuild_imports_from_memory_with`],
+    /// [`rebuild_delay_imports_from_memory_with`]) no imports.
     Cancelled,
     /// The delay-load directory, refused by the import walk that reads it —
     /// the refusal [`crate::pe_imports::read_pe_delay_imports_from_memory_typed`]
@@ -307,7 +309,9 @@ impl fmt::Display for PeImportsRebuildError {
                 f,
                 "the rebuilt import directory laid out from RVA {rva:#x} does not fit: {what}"
             ),
-            E::Cancelled => f.write_str("the IAT candidate scan was cancelled"),
+            E::Cancelled => f.write_str(
+                "the IAT candidate scan or the import rebuild was cancelled: the caller's probe answered true, and nothing it had read is returned",
+            ),
             E::DelayDirectory(error) => write!(f, "{error}"),
         }
     }
@@ -476,10 +480,16 @@ enum Outcome {
 
 /// Resolve `slots` (`(iat_rva, value)`, every value non-zero) through the
 /// modules' exports: the per-module fan-out, joined and sorted by slot.
+///
+/// `checkpoint` is asked before each owning module's exports are asked of
+/// `exports_of` — one export walk per module, the fan-out's unit of work; a
+/// cancelled module resolves nothing, and the door settles the call as
+/// `Cancelled` (task FACADE4).
 fn resolve_slots(
     slots: Vec<(u32, u64)>,
     modules: &ModuleTable<'_>,
     exports_of: &ExportsOf<'_>,
+    checkpoint: &Checkpoint<'_>,
 ) -> Vec<Resolved> {
     // Group by owning module on this thread; the fan-out below reads no
     // guest memory.
@@ -497,6 +507,9 @@ fn resolve_slots(
     }
     let work: Vec<(usize, Vec<(u32, u64)>)> = per_module.into_iter().collect();
     let resolve_one = |(index, slots): &(usize, Vec<(u32, u64)>)| -> Vec<Resolved> {
+        if checkpoint.poll() {
+            return Vec::new();
+        }
         let module = modules.get(*index);
         let library = bare_name(module);
         let index = exports_of(module.base_address).map(AddressIndex::build);
@@ -683,10 +696,44 @@ pub fn rebuild_imports_from_memory_typed(
     modules: &[ModuleInfo],
     exports_of: &ExportsOf<'_>,
 ) -> RebuildResult<RebuiltImports> {
+    rebuild_under(memory, base, iat, modules, exports_of, &Checkpoint::never())
+}
+
+/// [`rebuild_imports_from_memory_typed`] under `options` (task FACADE4,
+/// VectRE's R8 repeat): the same answer, or
+/// [`PeImportsRebuildError::Cancelled`] once the options' probe answers
+/// `true` — never the slots of a part of the IAT, never the imports of a
+/// part of its modules. The probe is asked between the IAT's page reads and
+/// before each owning module's exports are asked of `exports_of` (the
+/// rebuild's cost on a dump of hundreds of modules), not inside the
+/// caller's `exports_of`.
+pub fn rebuild_imports_from_memory_with(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    iat: (u32, u32),
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+    options: &ReadOptions,
+) -> RebuildResult<RebuiltImports> {
+    let checkpoint = options.checkpoint();
+    let rebuilt = rebuild_under(memory, base, iat, modules, exports_of, &checkpoint);
+    checkpoint.settle(rebuilt)
+}
+
+/// The body of the IAT-range doors.
+fn rebuild_under(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    iat: (u32, u32),
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+    checkpoint: &Checkpoint<'_>,
+) -> RebuildResult<RebuiltImports> {
     let module = module_at(memory, base)?;
-    let slots = read_iat_slots(&module, iat)?;
+    checkpoint.check()?;
+    let slots = read_iat_slots(&module, iat, checkpoint)?;
     let table = ModuleTable::new(modules);
-    Ok(fold(resolve_slots(slots, &table, exports_of)))
+    Ok(fold(resolve_slots(slots, &table, exports_of, checkpoint)))
 }
 
 /// [`rebuild_imports_from_memory`] with every unresolved slot as a
@@ -726,6 +773,7 @@ pub fn rebuild_imports_from_memory_with_diagnostics(
 fn read_iat_slots<S: ModuleSource + ?Sized>(
     source: &S,
     (iat_rva, iat_size): (u32, u32),
+    checkpoint: &Checkpoint<'_>,
 ) -> RebuildResult<Vec<(u32, u64)>> {
     let base = source.base();
     let size_of_image = source.size_of_image();
@@ -768,7 +816,13 @@ fn read_iat_slots<S: ModuleSource + ?Sized>(
     // module declares, and reserving it whole before a slot was read held
     // 8 MiB for a module whose memory held its headers only (task FUZZ, the
     // structural guard's review).
+    // A page read out of a dump is about 2 µs (task R8): the probe is asked
+    // every `PER_READ` pages.
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     let bytes = crate::read_in_pieces::read_in_pieces(iat_size as usize, |done, into| {
+        if stride.tick() {
+            return Err(PeImportsRebuildError::Cancelled);
+        }
         // `iat_rva + done` lies below the checked end.
         read_at(source, iat_rva + done as u32, into, &|| {
             "the import address table".to_string()
@@ -1008,7 +1062,7 @@ fn candidates_in<S: ModuleSource + ?Sized>(
     // module).
     let slots: Vec<(u32, u64)> = hits.into_iter().collect();
     checkpoint.check()?;
-    let resolving: Vec<u32> = resolve_slots(slots, &table, exports_of)
+    let resolving: Vec<u32> = resolve_slots(slots, &table, exports_of, checkpoint)
         .into_iter()
         .filter(|slot| matches!(slot.outcome, Outcome::Import(..)))
         .map(|slot| slot.iat_rva)
@@ -1108,7 +1162,27 @@ pub fn rebuild_delay_imports_from_memory_typed(
     exports_of: &ExportsOf<'_>,
 ) -> RebuildResult<RebuiltImports> {
     let module = module_at(memory, base)?;
-    rebuild_delay_imports(&module, modules, exports_of)
+    rebuild_delay_imports(&module, modules, exports_of, &Checkpoint::never())
+}
+
+/// [`rebuild_delay_imports_from_memory_typed`] under `options` (task
+/// FACADE4, VectRE's R8 repeat): the same answer, or
+/// [`PeImportsRebuildError::Cancelled`] once the options' probe answers
+/// `true`, never the imports of a part of the directory. The probe is asked
+/// between the delay-load IAT's slot reads and before each owning module's
+/// exports are asked of `exports_of`; the directory walk itself is bounded
+/// by [`MAX_IAT_SLOTS`] and is not asked inside.
+pub fn rebuild_delay_imports_from_memory_with(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    modules: &[ModuleInfo],
+    exports_of: &ExportsOf<'_>,
+    options: &ReadOptions,
+) -> RebuildResult<RebuiltImports> {
+    let checkpoint = options.checkpoint();
+    let rebuilt = module_at(memory, base)
+        .and_then(|module| rebuild_delay_imports(&module, modules, exports_of, &checkpoint));
+    checkpoint.settle(rebuilt)
 }
 
 /// The body of the delay-load doors, over the module source.
@@ -1116,6 +1190,7 @@ fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
     source: &S,
     modules: &[ModuleInfo],
     exports_of: &ExportsOf<'_>,
+    checkpoint: &Checkpoint<'_>,
 ) -> RebuildResult<RebuiltImports> {
     let base = source.base();
     let Some(directory_rva) = source
@@ -1134,6 +1209,7 @@ fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
     // the walk leaves out (no library name or no IAT, task R38.2) has no
     // slot here either; `read_pe_delay_imports_from_memory_with_diagnostics`
     // is the door that names it (`PE0122`).
+    checkpoint.check()?;
     let walked = walk_delay_imports(source, width, directory_rva)
         .map_err(PeImportsRebuildError::DelayDirectory)?
         .imports;
@@ -1143,7 +1219,12 @@ fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
     let image_end = checked_va(base, u64::from(source.size_of_image()), "SizeOfImage")?;
     let mut slots: Vec<(u32, u64)> = Vec::new();
     let mut fallback: BTreeMap<u32, PeImport> = BTreeMap::new();
+    // One slot read out of guest memory per import, about a microsecond.
+    let mut stride = checkpoint.stride(cancel::PER_READ);
     for import in walked {
+        if stride.tick() {
+            return Err(PeImportsRebuildError::Cancelled);
+        }
         // The walk held the slot inside `SizeOfImage`.
         let value = read_slot(source, import.iat_rva, width, &|| {
             format!("`{}`'s delay-load IAT", import.library)
@@ -1159,7 +1240,7 @@ fn rebuild_delay_imports<S: ModuleSource + ?Sized>(
     // Snapped slots by address; anything that does not resolve by address
     // falls back to the descriptor's table when it has an entry there.
     let table = ModuleTable::new(modules);
-    let mut resolved = resolve_slots(slots, &table, exports_of);
+    let mut resolved = resolve_slots(slots, &table, exports_of, checkpoint);
     for slot in &mut resolved {
         if !matches!(slot.outcome, Outcome::Import(..))
             && let Some(from_table) = fallback.remove(&slot.iat_rva)

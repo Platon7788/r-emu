@@ -817,6 +817,223 @@ pub struct UnwindInfo {
     pub language_data_rva: Option<u32>,
 }
 
+/// Which part of an `UNWIND_INFO` a [`UnwindInfoError`] is about.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnwindInfoPart {
+    /// The four header bytes: version and flags, `SizeOfProlog`,
+    /// `CountOfCodes`, frame register and offset.
+    Header,
+    /// The `CountOfCodes` unwind-code slots after the header.
+    Codes {
+        /// `CountOfCodes`.
+        count: u8,
+    },
+    /// What follows the codes at an even slot: a handler RVA or a chained
+    /// `RUNTIME_FUNCTION`.
+    Trailer,
+    /// The chained `RUNTIME_FUNCTION` of a `UNW_FLAG_CHAININFO` info.
+    ChainedFunction,
+    /// The `ExceptionHandler` RVA of an info with a handler flag.
+    ExceptionHandler,
+    /// The language-specific data after `ExceptionHandler`.
+    LanguageData,
+}
+
+impl UnwindInfoPart {
+    /// The part's name in a sentence.
+    fn describe(self) -> String {
+        match self {
+            UnwindInfoPart::Header => "header".to_string(),
+            UnwindInfoPart::Codes { count } => format!("{count} unwind codes"),
+            UnwindInfoPart::Trailer => "trailer".to_string(),
+            UnwindInfoPart::ChainedFunction => "chained RUNTIME_FUNCTION".to_string(),
+            UnwindInfoPart::ExceptionHandler => "ExceptionHandler".to_string(),
+            UnwindInfoPart::LanguageData => "language-specific data".to_string(),
+        }
+    }
+}
+
+/// Why [`read_unwind_info_typed`] refused an `UNWIND_INFO` (task FACADE4,
+/// VectRE R19′): one variant per refusal the reader makes, each with its
+/// registry code ([`code`](Self::code), `PE0310`..`PE0316`). `Display` is
+/// the sentence the `anyhow` door [`read_unwind_info`] printed before this
+/// enum existed, with the memory's own sentence after it for a read that
+/// failed; the `anyhow` door's error downcasts to this.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnwindInfoError {
+    /// `PE0310`: the RVA carries [`RUNTIME_FUNCTION_INDIRECT`]. It names a
+    /// `RUNTIME_FUNCTION` to unwind with instead, which the lookup follows
+    /// (`RtlLookupFunctionEntry`); read as an info, the entry's bytes would
+    /// be taken for a header.
+    Indirect {
+        /// The module's base.
+        base: u64,
+        /// The RVA as handed in, the bit set.
+        rva: u32,
+    },
+    /// `PE0311`: the address of a part does not fit in 64 bits, or an RVA
+    /// the info implies does not fit in 32.
+    AddressOverflow {
+        /// The module's base.
+        base: u64,
+        /// The info's RVA.
+        rva: u32,
+        /// Which part's address.
+        part: UnwindInfoPart,
+    },
+    /// `PE0312`: the memory did not hold a part — for a dump, a page it did
+    /// not capture; for any memory, an info that runs off its last page.
+    Unreadable {
+        /// The module's base.
+        base: u64,
+        /// The info's RVA.
+        rva: u32,
+        /// Which part.
+        part: UnwindInfoPart,
+        /// Where the read was made.
+        address: u64,
+        /// The memory's own sentence.
+        reason: String,
+    },
+    /// `PE0313`: `Version` is neither 1 nor 2.
+    Version {
+        /// The module's base.
+        base: u64,
+        /// The info's RVA.
+        rva: u32,
+        /// The version declared.
+        version: u8,
+    },
+    /// `PE0314`: a code's operand slots run past `CountOfCodes`.
+    CodesPastCount {
+        /// The module's base.
+        base: u64,
+        /// The info's RVA.
+        rva: u32,
+        /// The slot the code starts at.
+        slot: usize,
+        /// Its op.
+        op: u8,
+        /// How many slots it needs.
+        needs: usize,
+        /// `CountOfCodes`.
+        count: u8,
+    },
+    /// `PE0315`: a code is `UWOP_SPARE_CODE` (7), which no compiler emits
+    /// and whose effect on the host has not been measured.
+    SpareCode {
+        /// The module's base.
+        base: u64,
+        /// The info's RVA.
+        rva: u32,
+        /// The slot.
+        slot: usize,
+    },
+    /// `PE0316`: a code's op is above `UWOP_PUSH_MACHFRAME` (10).
+    UnknownOp {
+        /// The module's base.
+        base: u64,
+        /// The info's RVA.
+        rva: u32,
+        /// The slot.
+        slot: usize,
+        /// The op.
+        op: u8,
+    },
+}
+
+impl UnwindInfoError {
+    /// The registry code (`crate::diagnostics`), `PE0310`..`PE0316`.
+    pub fn code(&self) -> &'static str {
+        use crate::diagnostics as codes;
+        match self {
+            UnwindInfoError::Indirect { .. } => codes::UNWIND_INFO_INDIRECT,
+            UnwindInfoError::AddressOverflow { .. } => codes::UNWIND_INFO_ADDRESS_OVERFLOW,
+            UnwindInfoError::Unreadable { .. } => codes::UNWIND_INFO_UNREADABLE,
+            UnwindInfoError::Version { .. } => codes::UNWIND_INFO_VERSION,
+            UnwindInfoError::CodesPastCount { .. } => codes::UNWIND_CODES_PAST_COUNT,
+            UnwindInfoError::SpareCode { .. } => codes::UNWIND_SPARE_CODE,
+            UnwindInfoError::UnknownOp { .. } => codes::UNWIND_UNKNOWN_OP,
+        }
+    }
+}
+
+impl fmt::Display for UnwindInfoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UnwindInfoError::Indirect { base, rva } => write!(
+                f,
+                "UNWIND_INFO RVA {rva:#x} of the module at {base:#x} carries RUNTIME_FUNCTION_INDIRECT: it names a RUNTIME_FUNCTION at RVA {:#x} to unwind with instead, which is the lookup's job to follow, not the reader's",
+                rva & !RUNTIME_FUNCTION_INDIRECT
+            ),
+            UnwindInfoError::AddressOverflow {
+                base,
+                rva,
+                part: UnwindInfoPart::Trailer,
+            } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x}: its trailer is more than 4 GiB above the base, or its address does not fit in 64 bits"
+            ),
+            UnwindInfoError::AddressOverflow {
+                base,
+                rva,
+                part: UnwindInfoPart::LanguageData,
+            } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x}: its language-specific data would start past RVA 0xffffffff"
+            ),
+            UnwindInfoError::AddressOverflow { base, rva, part } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x}: the address of its {} does not fit in 64 bits",
+                part.describe()
+            ),
+            UnwindInfoError::Unreadable {
+                base,
+                rva,
+                part,
+                address,
+                reason,
+            } => write!(
+                f,
+                "reading the {} of UNWIND_INFO at RVA {rva:#x} of the module at {base:#x} (at {address:#x}): {reason}",
+                part.describe()
+            ),
+            UnwindInfoError::Version { base, rva, version } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x} declares version {version}; the x64 unwinder knows versions 1 and 2"
+            ),
+            UnwindInfoError::CodesPastCount {
+                base,
+                rva,
+                slot,
+                op,
+                needs,
+                count,
+            } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x}: the code at slot {slot} (op {op}) needs {needs} slots and CountOfCodes is {count}"
+            ),
+            UnwindInfoError::SpareCode { base, rva, slot } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x}: the code at slot {slot} is UWOP_SPARE_CODE (7), which no compiler emits and whose effect on the host has not been measured"
+            ),
+            UnwindInfoError::UnknownOp {
+                base,
+                rva,
+                slot,
+                op,
+            } => write!(
+                f,
+                "UNWIND_INFO at RVA {rva:#x} of the module at {base:#x}: the code at slot {slot} has op {op}, above UWOP_PUSH_MACHFRAME (10), the last op the x64 unwinder knows"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UnwindInfoError {}
+
 /// The `UNWIND_INFO` at `base + unwind_info_rva` in guest memory.
 ///
 /// Every number that comes out of the guest — the RVA, `CountOfCodes`, the
@@ -831,35 +1048,46 @@ pub struct UnwindInfo {
 /// operand slots run past `CountOfCodes` is an error naming the slot
 /// rather than a short read. `CountOfCodes` is a byte, so the one
 /// allocation here is at most 510 bytes and needs no cap.
+///
+/// The error downcasts to [`UnwindInfoError`]; [`read_unwind_info_typed`]
+/// is the same reader with it typed.
 pub fn read_unwind_info(
     memory: &dyn MemoryTrait,
     base: u64,
     unwind_info_rva: u32,
 ) -> Result<UnwindInfo> {
+    read_unwind_info_typed(memory, base, unwind_info_rva).map_err(anyhow::Error::from)
+}
+
+/// [`read_unwind_info`] with its refusal typed and coded (task FACADE4):
+/// the one decoder of the `UWOP_*` slots, the anyhow door's body.
+pub fn read_unwind_info_typed(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    unwind_info_rva: u32,
+) -> std::result::Result<UnwindInfo, UnwindInfoError> {
+    let rva = unwind_info_rva;
     if unwind_info_rva & RUNTIME_FUNCTION_INDIRECT != 0 {
-        bail!(
-            "UNWIND_INFO RVA {unwind_info_rva:#x} of the module at {base:#x} carries RUNTIME_FUNCTION_INDIRECT: it names a RUNTIME_FUNCTION at RVA {:#x} to unwind with instead, which is the lookup's job to follow, not the reader's",
-            unwind_info_rva & !RUNTIME_FUNCTION_INDIRECT
-        );
+        return Err(UnwindInfoError::Indirect { base, rva });
     }
-    let context = |what: &str| {
-        format!(
-            "reading the {what} of UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}"
-        )
-    };
-    let overflow = |what: &str| {
-        anyhow::anyhow!(
-            "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the address of its {what} does not fit in 64 bits"
-        )
+    let overflow = |part: UnwindInfoPart| UnwindInfoError::AddressOverflow { base, rva, part };
+    let unreadable = |part: UnwindInfoPart, address: u64, error: remu64::error::EmulatorError| {
+        UnwindInfoError::Unreadable {
+            base,
+            rva,
+            part,
+            address,
+            reason: error.to_string(),
+        }
     };
     let start = base
         .checked_add(u64::from(unwind_info_rva))
-        .ok_or_else(|| overflow("header"))?;
+        .ok_or(overflow(UnwindInfoPart::Header))?;
 
     let mut header = [0u8; UNWIND_INFO_HEADER_SIZE as usize];
     memory
         .read(start, &mut header)
-        .with_context(|| context("header"))?;
+        .map_err(|error| unreadable(UnwindInfoPart::Header, start, error))?;
     let version = header[0] & 7;
     let flags = header[0] >> 3;
     let size_of_prolog = header[1];
@@ -867,14 +1095,13 @@ pub fn read_unwind_info(
     let frame_register = header[3] & 0xf;
     let frame_offset = header[3] >> 4;
     if version != 1 && version != 2 {
-        bail!(
-            "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x} declares version {version}; the x64 unwinder knows versions 1 and 2"
-        );
+        return Err(UnwindInfoError::Version { base, rva, version });
     }
 
+    let codes_part = UnwindInfoPart::Codes { count };
     let codes_start = start
         .checked_add(UNWIND_INFO_HEADER_SIZE)
-        .ok_or_else(|| overflow("codes"))?;
+        .ok_or(overflow(codes_part))?;
     // At most 255 codes: the slots fit on the stack, and the codes' vector
     // is sized once (task R39: the reader runs for every `.pdata` entry,
     // more than once per map build, and its two allocations per entry
@@ -883,7 +1110,7 @@ pub fn read_unwind_info(
     let slots = &mut buffer[..usize::from(count) * UNWIND_CODE_SIZE as usize];
     memory
         .read(codes_start, slots)
-        .with_context(|| context(&format!("{count} unwind codes")))?;
+        .map_err(|error| unreadable(codes_part, codes_start, error))?;
     let slots = &*slots;
     let slot =
         |index: usize| -> u16 { u16::from_le_bytes([slots[index * 2], slots[index * 2 + 1]]) };
@@ -894,12 +1121,17 @@ pub fn read_unwind_info(
         let offset = slots[index * 2];
         let op = slots[index * 2 + 1] & 0xf;
         let info = slots[index * 2 + 1] >> 4;
-        let operand = |slots_used: usize| -> Result<u32> {
+        let operand = |slots_used: usize| -> std::result::Result<u32, UnwindInfoError> {
             let last = index + slots_used - 1;
             if last >= usize::from(count) {
-                bail!(
-                    "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the code at slot {index} (op {op}) needs {slots_used} slots and CountOfCodes is {count}"
-                );
+                return Err(UnwindInfoError::CodesPastCount {
+                    base,
+                    rva,
+                    slot: index,
+                    op,
+                    needs: slots_used,
+                    count,
+                });
             }
             Ok(match slots_used {
                 1 => 0,
@@ -980,12 +1212,21 @@ pub fn read_unwind_info(
                 },
                 1,
             ),
-            UWOP_SPARE_CODE => bail!(
-                "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the code at slot {index} is UWOP_SPARE_CODE (7), which no compiler emits and whose effect on the host has not been measured"
-            ),
-            other => bail!(
-                "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the code at slot {index} has op {other}, above UWOP_PUSH_MACHFRAME (10), the last op the x64 unwinder knows"
-            ),
+            UWOP_SPARE_CODE => {
+                return Err(UnwindInfoError::SpareCode {
+                    base,
+                    rva,
+                    slot: index,
+                });
+            }
+            other => {
+                return Err(UnwindInfoError::UnknownOp {
+                    base,
+                    rva,
+                    slot: index,
+                    op: other,
+                });
+            }
         };
         codes.push(code);
         index += width;
@@ -994,12 +1235,9 @@ pub fn read_unwind_info(
     // The trailer sits after the codes at an even slot index.
     let trailer = codes_start
         .checked_add(u64::from(count).next_multiple_of(2) * UNWIND_CODE_SIZE)
-        .ok_or_else(|| overflow("trailer"))?;
-    let trailer_rva = u32::try_from(trailer - base).map_err(|_| {
-        anyhow::anyhow!(
-            "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: its trailer at {trailer:#x} is more than 4 GiB above the base"
-        )
-    })?;
+        .ok_or(overflow(UnwindInfoPart::Trailer))?;
+    let trailer_rva =
+        u32::try_from(trailer - base).map_err(|_| overflow(UnwindInfoPart::Trailer))?;
     let mut info = UnwindInfo {
         version,
         flags,
@@ -1014,18 +1252,18 @@ pub fn read_unwind_info(
         let mut bytes = [0u8; RUNTIME_FUNCTION_SIZE];
         memory
             .read(trailer, &mut bytes)
-            .with_context(|| context("chained RUNTIME_FUNCTION"))?;
+            .map_err(|error| unreadable(UnwindInfoPart::ChainedFunction, trailer, error))?;
         info.chained = Some(PeRuntimeFunction::from_bytes(&bytes));
     } else if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
         let handler = memory
             .read_u32(trailer)
-            .with_context(|| context("ExceptionHandler"))?;
+            .map_err(|error| unreadable(UnwindInfoPart::ExceptionHandler, trailer, error))?;
         info.handler_rva = Some(handler);
-        info.language_data_rva = Some(trailer_rva.checked_add(4).ok_or_else(|| {
-            anyhow::anyhow!(
-                "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: its language-specific data would start past RVA 0xffffffff"
-            )
-        })?);
+        info.language_data_rva = Some(
+            trailer_rva
+                .checked_add(4)
+                .ok_or(overflow(UnwindInfoPart::LanguageData))?,
+        );
     }
     Ok(info)
 }

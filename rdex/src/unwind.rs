@@ -908,6 +908,42 @@ fn described_epilogue_at(
     function: &PeRuntimeFunction,
     info: &UnwindInfo,
 ) -> Result<Option<Epilogue>> {
+    let Some(regions) = described_epilogues(function, info).map_err(anyhow::Error::msg)? else {
+        return Ok(None);
+    };
+    // Inside the entry by `virtual_unwind`'s check, so this fits a u32.
+    let offset_in_function = image_base
+        .checked_add(u64::from(function.begin))
+        .and_then(|function_start| control_pc.checked_sub(function_start))
+        .and_then(|delta| u32::try_from(delta).ok());
+    let Some(offset_in_function) = offset_in_function else {
+        return Ok(None);
+    };
+    for start in regions.starts {
+        if offset_in_function >= start && offset_in_function - start < regions.size {
+            return Ok(Some(Epilogue::Described {
+                offset: offset_in_function - start,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The epilogue regions a version-2 info's `UWOP_EPILOG` slots describe, by
+/// the host's reading of them ([`described_epilogue_at`]'s rule, the one
+/// walk of those slots): every region's size, and the regions' starts as
+/// offsets into `function`, in the order the host tries them — the at-end
+/// region first when the first slot's bit 0 is set, then one per distance
+/// slot that describes something. `Ok(None)` when the info's first code is
+/// not `UWOP_EPILOG` (or it has no codes); `Err` names a function that ends
+/// before it begins, or an at-end epilogue larger than the function.
+///
+/// Shared with [`crate::frame_facts`] (task FACADE4), so the facts a
+/// consumer is told and the regions the unwinder honours are one walk.
+pub(crate) fn described_epilogues(
+    function: &PeRuntimeFunction,
+    info: &UnwindInfo,
+) -> std::result::Result<Option<DescribedEpilogues>, String> {
     let mut codes = info.codes.iter().map_while(|code| match *code {
         UnwindCode::Epilog {
             offset,
@@ -923,20 +959,12 @@ fn described_epilogue_at(
     let length = function
         .end
         .checked_sub(function.begin)
-        .ok_or_else(|| anyhow::anyhow!("RUNTIME_FUNCTION {function:?} ends before it begins"))?;
-    // Inside the entry by `virtual_unwind`'s check, so this fits a u32.
-    let offset_in_function = image_base
-        .checked_add(u64::from(function.begin))
-        .and_then(|function_start| control_pc.checked_sub(function_start))
-        .and_then(|delta| u32::try_from(delta).ok());
-    let Some(offset_in_function) = offset_in_function else {
-        return Ok(None);
-    };
+        .ok_or_else(|| format!("RUNTIME_FUNCTION {function:?} ends before it begins"))?;
 
     let mut starts = Vec::new();
     if bits & 1 != 0 {
         starts.push(length.checked_sub(size).ok_or_else(|| {
-            anyhow::anyhow!(
+            format!(
                 "RUNTIME_FUNCTION {function:?}: its UWOP_EPILOG code declares an epilogue of {size} bytes at the end of a {length}-byte function"
             )
         })?);
@@ -955,14 +983,15 @@ fn described_epilogue_at(
             starts.push(start);
         }
     }
-    for start in starts {
-        if offset_in_function >= start && offset_in_function - start < size {
-            return Ok(Some(Epilogue::Described {
-                offset: offset_in_function - start,
-            }));
-        }
-    }
-    Ok(None)
+    Ok(Some(DescribedEpilogues { size, starts }))
+}
+
+/// What [`described_epilogues`] reads: one size, and the starts.
+pub(crate) struct DescribedEpilogues {
+    /// Every region's size in bytes: the first slot's `CodeOffset`.
+    pub(crate) size: u32,
+    /// The regions' starts, offsets into the function, in the host's order.
+    pub(crate) starts: Vec<u32>,
 }
 
 /// The op nibble of an `UWOP_EPILOG` slot.

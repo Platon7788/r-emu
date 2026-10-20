@@ -268,6 +268,25 @@
 //! | `PE0302` | `version-info-key` | Refused | [`PeResourceError::VersionKey`](crate::pe_resources::PeResourceError) — the root key is not `VS_VERSION_INFO`, or a key is not NUL-terminated inside its block |
 //! | `PE0303` | `version-translation-odd-length` | Refused | [`PeResourceError::TranslationOddLength`](crate::pe_resources::PeResourceError) — a `Translation` value whose length is not a whole number of four-byte (LANGID, codepage) pairs |
 //! | `PE0304` | `resource-directories-overlap` | Refused | [`PeResourceError::DirectoriesOverlap`](crate::pe_resources::PeResourceError) — a directory's header and entry table overlap another's: the two would share entries and the leaves would outgrow the directory (found by the `pe_resources` fuzz target, task R40) |
+//! | `PE0310` | `unwind-info-indirect` | Refused | [`UnwindInfoError::Indirect`](crate::pe_exception::UnwindInfoError) — an `UNWIND_INFO` RVA carrying `RUNTIME_FUNCTION_INDIRECT`, handed to the reader unresolved (task FACADE4, VectRE R19′; `PE0305`..`PE0309` are left to task R40's range) |
+//! | `PE0311` | `unwind-info-address-overflow` | Refused | [`UnwindInfoError::AddressOverflow`](crate::pe_exception::UnwindInfoError) — the address of a part of an `UNWIND_INFO` does not fit in 64 bits, or an RVA it implies does not fit in 32 |
+//! | `PE0312` | `unwind-info-unreadable` | Refused | [`UnwindInfoError::Unreadable`](crate::pe_exception::UnwindInfoError) — the memory does not hold a part of an `UNWIND_INFO`: its header, its codes, its handler or its chained `RUNTIME_FUNCTION` |
+//! | `PE0313` | `unwind-info-version` | Refused | [`UnwindInfoError::Version`](crate::pe_exception::UnwindInfoError) — an `UNWIND_INFO` version other than 1 and 2 |
+//! | `PE0314` | `unwind-codes-past-count` | Refused | [`UnwindInfoError::CodesPastCount`](crate::pe_exception::UnwindInfoError) — an unwind code whose operand slots run past `CountOfCodes` |
+//! | `PE0315` | `unwind-spare-code` | Refused | [`UnwindInfoError::SpareCode`](crate::pe_exception::UnwindInfoError) — `UWOP_SPARE_CODE` (7), which no compiler emits |
+//! | `PE0316` | `unwind-unknown-op` | Refused | [`UnwindInfoError::UnknownOp`](crate::pe_exception::UnwindInfoError) — an unwind op above `UWOP_PUSH_MACHFRAME` (10) |
+//! | `PE0317` | `frame-facts-no-unwind-info` | Refused | [`FrameFactsError::NoUnwindInfo`](crate::frame_facts::FrameFactsError) — a `RUNTIME_FUNCTION` whose `UnwindInfoAddress` is zero: no `UNWIND_INFO` to read, which is neither an unreadable one nor a refused one |
+//! | `PE0318` | `frame-facts-indirect-unresolved` | Refused | [`FrameFactsError::IndirectUnresolved`](crate::frame_facts::FrameFactsError) — a `RUNTIME_FUNCTION_INDIRECT` entry whose target cannot be read, or whose target is indirect again |
+//! | `PE0319` | `frame-facts-chained-indirect` | Refused | [`FrameFactsError::ChainedIndirect`](crate::frame_facts::FrameFactsError) — a chain whose parent carries `RUNTIME_FUNCTION_INDIRECT`, which the unwinder refuses unmeasured |
+//! | `PE0320` | `frame-facts-chain-cycle` | Refused | [`FrameFactsError::ChainCycle`](crate::frame_facts::FrameFactsError) — a `UNW_FLAG_CHAININFO` chain that names an `UNWIND_INFO` it already passed |
+//! | `PE0321` | `frame-facts-chain-too-deep` | Refused | [`FrameFactsError::ChainTooDeep`](crate::frame_facts::FrameFactsError) — a chain longer than `MAX_CHAIN_DEPTH`, the unwinder's own bound |
+//! | `PE0322` | `frame-facts-epilog-in-version-1` | Refused | [`FrameFactsError::EpilogInVersion1`](crate::frame_facts::FrameFactsError) — op 6 in a version-1 `UNWIND_INFO`, where it is the retired `UWOP_SAVE_XMM` of old documentation and a no-op to the host: what it saved is not stated |
+//! | `PE0323` | `frame-facts-set-fpreg-without-frame-register` | Refused | [`FrameFactsError::SetFpregWithoutFrameRegister`](crate::frame_facts::FrameFactsError) — `UWOP_SET_FPREG` in an info whose `FrameRegister` is zero |
+//! | `PE0324` | `frame-facts-frame-register-never-set` | Refused | [`FrameFactsError::FrameRegisterNeverSet`](crate::frame_facts::FrameFactsError) — an info that declares a frame register no `UWOP_SET_FPREG` of its chain establishes, so its frame base is the caller's register |
+//! | `PE0325` | `frame-facts-epilog-outside-function` | Refused | [`FrameFactsError::EpilogOutsideFunction`](crate::frame_facts::FrameFactsError) — a version-2 `UWOP_EPILOG` that puts an epilogue past the function's beginning, or a function that ends before it begins |
+//! | `PE0326` | `mapped-sections-headers` | Refused | [`MappedSectionsError::Headers`](crate::pe_image::MappedSectionsError) — `mapped_headers` refused the module's headers, or the optional-header fields the section table needs could not be read |
+//! | `PE0327` | `mapped-sections-table-outside-headers` | Refused | [`MappedSectionsError::TableOutsideHeaders`](crate::pe_image::MappedSectionsError) — the section table runs past `SizeOfHeaders`: past the mapped headers, its bytes are section data |
+//! | `PE0328` | `mapped-sections-unreadable` | Refused | [`MappedSectionsError::Unreadable`](crate::pe_image::MappedSectionsError) — the memory does not hold a section header inside `SizeOfHeaders` |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1217,6 +1236,50 @@ pub const VERSION_INFO_KEY: &str = "PE0302";
 pub const VERSION_TRANSLATION_ODD_LENGTH: &str = "PE0303";
 /// `PE0304`. Two resource directories' tables overlap.
 pub const RESOURCE_DIRECTORIES_OVERLAP: &str = "PE0304";
+
+// Task FACADE4 (VectRE R19′ and R20): the `UNWIND_INFO` reader's refusals
+// (`PE0310`..`PE0316`), the frame-facts door's (`PE0317`..`PE0325`) and the
+// mapped section table's (`PE0326`..`PE0328`). `PE0305`..`PE0309` are left
+// to task R40, whose range ends at `PE0304`.
+
+/// `PE0310`. An `UNWIND_INFO` RVA carrying `RUNTIME_FUNCTION_INDIRECT`.
+pub const UNWIND_INFO_INDIRECT: &str = "PE0310";
+/// `PE0311`. An address of an `UNWIND_INFO` part that does not fit.
+pub const UNWIND_INFO_ADDRESS_OVERFLOW: &str = "PE0311";
+/// `PE0312`. A part of an `UNWIND_INFO` the memory does not hold.
+pub const UNWIND_INFO_UNREADABLE: &str = "PE0312";
+/// `PE0313`. An `UNWIND_INFO` version other than 1 and 2.
+pub const UNWIND_INFO_VERSION: &str = "PE0313";
+/// `PE0314`. An unwind code whose slots run past `CountOfCodes`.
+pub const UNWIND_CODES_PAST_COUNT: &str = "PE0314";
+/// `PE0315`. `UWOP_SPARE_CODE`.
+pub const UNWIND_SPARE_CODE: &str = "PE0315";
+/// `PE0316`. An unwind op above `UWOP_PUSH_MACHFRAME`.
+pub const UNWIND_UNKNOWN_OP: &str = "PE0316";
+/// `PE0317`. A `RUNTIME_FUNCTION` with no `UNWIND_INFO`.
+pub const FRAME_FACTS_NO_UNWIND_INFO: &str = "PE0317";
+/// `PE0318`. An indirect `RUNTIME_FUNCTION` that does not resolve.
+pub const FRAME_FACTS_INDIRECT_UNRESOLVED: &str = "PE0318";
+/// `PE0319`. A chain whose parent is indirect.
+pub const FRAME_FACTS_CHAINED_INDIRECT: &str = "PE0319";
+/// `PE0320`. A chain that comes back to an info it passed.
+pub const FRAME_FACTS_CHAIN_CYCLE: &str = "PE0320";
+/// `PE0321`. A chain past `MAX_CHAIN_DEPTH`.
+pub const FRAME_FACTS_CHAIN_TOO_DEEP: &str = "PE0321";
+/// `PE0322`. Op 6 in a version-1 `UNWIND_INFO`.
+pub const FRAME_FACTS_EPILOG_IN_VERSION_1: &str = "PE0322";
+/// `PE0323`. `UWOP_SET_FPREG` with no frame register.
+pub const FRAME_FACTS_SET_FPREG_WITHOUT_FRAME_REGISTER: &str = "PE0323";
+/// `PE0324`. A frame register no `UWOP_SET_FPREG` establishes.
+pub const FRAME_FACTS_FRAME_REGISTER_NEVER_SET: &str = "PE0324";
+/// `PE0325`. A version-2 epilogue outside its function.
+pub const FRAME_FACTS_EPILOG_OUTSIDE_FUNCTION: &str = "PE0325";
+/// `PE0326`. A mapped module's headers, refused for its section table.
+pub const MAPPED_SECTIONS_HEADERS: &str = "PE0326";
+/// `PE0327`. A section table past `SizeOfHeaders`.
+pub const MAPPED_SECTIONS_TABLE_OUTSIDE_HEADERS: &str = "PE0327";
+/// `PE0328`. A section header the memory does not hold.
+pub const MAPPED_SECTIONS_UNREADABLE: &str = "PE0328";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2387,6 +2450,101 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: RESOURCE_DIRECTORIES_OVERLAP,
         name: "resource-directories-overlap",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_INFO_INDIRECT,
+        name: "unwind-info-indirect",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_INFO_ADDRESS_OVERFLOW,
+        name: "unwind-info-address-overflow",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_INFO_UNREADABLE,
+        name: "unwind-info-unreadable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_INFO_VERSION,
+        name: "unwind-info-version",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_CODES_PAST_COUNT,
+        name: "unwind-codes-past-count",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_SPARE_CODE,
+        name: "unwind-spare-code",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: UNWIND_UNKNOWN_OP,
+        name: "unwind-unknown-op",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_NO_UNWIND_INFO,
+        name: "frame-facts-no-unwind-info",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_INDIRECT_UNRESOLVED,
+        name: "frame-facts-indirect-unresolved",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_CHAINED_INDIRECT,
+        name: "frame-facts-chained-indirect",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_CHAIN_CYCLE,
+        name: "frame-facts-chain-cycle",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_CHAIN_TOO_DEEP,
+        name: "frame-facts-chain-too-deep",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_EPILOG_IN_VERSION_1,
+        name: "frame-facts-epilog-in-version-1",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_SET_FPREG_WITHOUT_FRAME_REGISTER,
+        name: "frame-facts-set-fpreg-without-frame-register",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_FRAME_REGISTER_NEVER_SET,
+        name: "frame-facts-frame-register-never-set",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_EPILOG_OUTSIDE_FUNCTION,
+        name: "frame-facts-epilog-outside-function",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MAPPED_SECTIONS_HEADERS,
+        name: "mapped-sections-headers",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MAPPED_SECTIONS_TABLE_OUTSIDE_HEADERS,
+        name: "mapped-sections-table-outside-headers",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: MAPPED_SECTIONS_UNREADABLE,
+        name: "mapped-sections-unreadable",
         severities: &[Severity::Refused],
     },
 ];

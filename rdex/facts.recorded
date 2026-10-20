@@ -733,3 +733,51 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 # outside the facade); read_pe_resources' and walk_resource_directory's anyhow errors now
 # downcast to PeResourceError, each with the sentence it printed before except PE0298's (a
 # byte source's refusal is wrapped); codes PE0290..PE0304
+
+version 27 additive 2026-10-20 (task FACADE4, VectRE requests R19′, R20 and the R8 repeat; written as 26 on its branch and renumbered 27 when it was rebased onto task R40's 26; unpublished)
+baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
+# R19′: a function's frame from its UNWIND_INFO through one door, the chain folded
++ frame_facts::frame_facts
++ frame_facts::frame_facts_resolving
++ frame_facts::FrameFacts
++ frame_facts::FrameFactsError
++ frame_facts::ChainLink
++ frame_facts::SavedRegister
++ frame_facts::SaveHow
++ frame_facts::FrameRegister
++ frame_facts::MachineFrame
++ frame_facts::Epilogs
++ frame_facts::Handler
+# R19′'s alternative, kept beside the door: the readers it is made of, so a consumer
+# renders UNWIND_INFO without a decoder of its own
++ pe_exception::read_unwind_info
++ pe_exception::read_unwind_info_typed
++ pe_exception::UnwindInfoError
++ pe_exception::UnwindInfoPart
++ pe_exception::UnwindInfo
++ pe_exception::UnwindCode
++ pe_exception::UNW_FLAG_EHANDLER
++ pe_exception::UNW_FLAG_UHANDLER
++ pe_exception::UNW_FLAG_CHAININFO
++ pe_exception::RUNTIME_FUNCTION_INDIRECT
++ pe_exception::HandlerKind
++ pe_exception::identify_handler_by_code
++ pe_exception::resolve_handler_kind
++ limits::MAX_CHAIN_DEPTH
++ unwind::virtual_unwind
++ unwind::HandlerType
++ unwind::Unwound
++ unwind::ContextPointers
++ unwind::epilogue_at
++ unwind::Epilogue
++ unwind::StackAdjust
++ unwind::Terminator
+# R20: a mapped module's section table out of its headers alone
++ pe_image::mapped_sections
++ pe_image::MappedSectionsError
+# The R8 repeat: the rebuilds out of a dump under a cancel probe (and the inherent
+# MinidumpLoader::thread_stacks_all_with, not an item)
++ pe_imports_rebuild::rebuild_imports_from_memory_with
++ pe_imports_rebuild::rebuild_delay_imports_from_memory_with
+# Not items: PeImportsRebuildError::Cancelled's sentence names the rebuild too; codes
+# PE0310..PE0328 (PE0305..PE0309 left to task R40's range)

@@ -124,6 +124,13 @@ const CODE_MAPS: &[(&str, &str, usize, &[Sev], &str)] = &[
         "a heap refusal is one heap's, the walk of the others goes on: the registry rows say Degraded and rdex builds no Refusal from it",
     ),
     (
+        "frame_facts.rs",
+        "FrameFactsError::code",
+        9,
+        &[Refused],
+        "the frame-facts door's Err: no facts are answered, and rdex builds no Refusal from it; its Info variant answers the reader's code, UnwindInfoError::code's (task FACADE4)",
+    ),
+    (
         "pe_anomalies.rs",
         "Anomaly::code",
         11,
@@ -136,6 +143,13 @@ const CODE_MAPS: &[(&str, &str, usize, &[Sev], &str)] = &[
         8,
         &[Refused],
         "PeDebugError::to_refusal writes it Severity::Refused",
+    ),
+    (
+        "pe_exception.rs",
+        "UnwindInfoError::code",
+        7,
+        &[Refused],
+        "the UNWIND_INFO reader's Err: no info is answered, and rdex builds no Refusal from it (task FACADE4)",
     ),
     (
         "pe_exports.rs",
@@ -157,6 +171,13 @@ const CODE_MAPS: &[(&str, &str, usize, &[Sev], &str)] = &[
         14,
         &[Refused],
         "PeLoadError::to_refusal writes it Severity::Refused; the Degraded subset is FORWARDS' PeLoadError::to_degraded",
+    ),
+    (
+        "pe_image.rs",
+        "MappedSectionsError::code",
+        3,
+        &[Refused],
+        "mapped_sections' Err: no table is answered, and rdex builds no Refusal from it; its Geometry variant answers the loader's code, PeLoadError::code's (task FACADE4)",
     ),
     (
         "pe_load_note.rs",

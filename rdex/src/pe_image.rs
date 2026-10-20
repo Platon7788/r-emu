@@ -3069,6 +3069,251 @@ pub fn mapped_headers(memory: &dyn MemoryTrait, base: u64) -> Result<MappedHeade
     })
 }
 
+/// Why [`mapped_sections`] gave no section table (task FACADE4, VectRE R20).
+/// One variant per refusal; [`code`](Self::code) is the registry code.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MappedSectionsError {
+    /// `PE0326`: [`mapped_headers`] refused the headers at `base`, or an
+    /// optional-header field the table needs (`SizeOfOptionalHeader`,
+    /// `SectionAlignment`, `FileAlignment`, `SizeOfHeaders`) could not be
+    /// read.
+    Headers {
+        /// The module's base.
+        base: u64,
+        /// The sentence, with its causes.
+        reason: String,
+    },
+    /// `PE0327`: the section table runs past `SizeOfHeaders`. The memory
+    /// manager maps a module's headers as its first `SizeOfHeaders` bytes
+    /// and the sections after them, so bytes past that are section data, not
+    /// section headers.
+    TableOutsideHeaders {
+        /// The module's base.
+        base: u64,
+        /// The table's RVA: the optional header's plus
+        /// `SizeOfOptionalHeader`.
+        table_rva: u64,
+        /// `NumberOfSections`.
+        count: u16,
+        /// `SizeOfHeaders`.
+        size_of_headers: u32,
+    },
+    /// `PE0328`: the memory does not hold section header `index`, inside
+    /// `SizeOfHeaders` — a dump that did not capture the page, or a header
+    /// page shorter than its `SizeOfHeaders`.
+    Unreadable {
+        /// The module's base.
+        base: u64,
+        /// The header's index.
+        index: usize,
+        /// Its address.
+        address: u64,
+        /// The memory's own sentence.
+        reason: String,
+    },
+    /// A section the loader would refuse to map, with the loader's own
+    /// refusal and code: a section past `SizeOfImage` (`PE0003`), two that
+    /// overlap or one inside the headers (`PE0004`), a section or raw pointer
+    /// off its alignment and the other header-geometry faults (`PE0013`), a
+    /// `SectionAlignment` below the page (`PE0015`).
+    Geometry {
+        /// The module's base.
+        base: u64,
+        /// The loader's refusal.
+        error: PeLoadError,
+    },
+}
+
+impl MappedSectionsError {
+    /// The registry code: `PE0326`..`PE0328`, or the loader's for
+    /// [`Geometry`](Self::Geometry).
+    pub fn code(&self) -> &'static str {
+        use crate::diagnostics as codes;
+        match self {
+            MappedSectionsError::Headers { .. } => codes::MAPPED_SECTIONS_HEADERS,
+            MappedSectionsError::TableOutsideHeaders { .. } => {
+                codes::MAPPED_SECTIONS_TABLE_OUTSIDE_HEADERS
+            }
+            MappedSectionsError::Unreadable { .. } => codes::MAPPED_SECTIONS_UNREADABLE,
+            MappedSectionsError::Geometry { error, .. } => error.code(),
+        }
+    }
+}
+
+impl fmt::Display for MappedSectionsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MappedSectionsError::Headers { base, reason } => write!(
+                f,
+                "the section table of the module mapped at {base:#x} is not read: {reason}"
+            ),
+            MappedSectionsError::TableOutsideHeaders {
+                base,
+                table_rva,
+                count,
+                size_of_headers,
+            } => write!(
+                f,
+                "the section table of the module mapped at {base:#x} is {count} headers at RVA {table_rva:#x}, ending at RVA {:#x}, past its SizeOfHeaders {size_of_headers:#x}: past the mapped headers the bytes are section data, not section headers",
+                table_rva + u64::from(*count) * SECTION_HEADER_SIZE as u64
+            ),
+            MappedSectionsError::Unreadable {
+                base,
+                index,
+                address,
+                reason,
+            } => write!(
+                f,
+                "section header {index} of the module mapped at {base:#x}, at {address:#x}, could not be read: {reason}"
+            ),
+            MappedSectionsError::Geometry { base, error } => write!(
+                f,
+                "the section table of the module mapped at {base:#x}: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MappedSectionsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            MappedSectionsError::Geometry { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// `IMAGE_OPTIONAL_HEADER.SectionAlignment`, at the same offset in both.
+const SECTION_ALIGNMENT_OFFSET: u64 = 0x20;
+/// `IMAGE_OPTIONAL_HEADER.FileAlignment`, at the same offset in both.
+const FILE_ALIGNMENT_OFFSET: u64 = 0x24;
+
+/// The section table of the module mapped at `base` in guest memory, read
+/// out of its headers alone — **without** copying `SizeOfImage` the way
+/// [`PeImage::from_mapped_memory`] does (task FACADE4, VectRE R20: a third of
+/// a gigabyte for `msedge.dll`, to read 40 bytes a section).
+///
+/// The headers are [`mapped_headers`]'s, refused as it refuses them
+/// ([`MappedSectionsError::Headers`]). The table is `NumberOfSections`
+/// 40-byte headers at the optional header plus `SizeOfOptionalHeader`, and
+/// must lie inside `SizeOfHeaders` ([`MappedSectionsError::TableOutsideHeaders`]):
+/// in a mapped module the bytes past the headers are its first section's.
+/// Each header is read on its own (a stack buffer, nothing reserved from
+/// the declared count), so the cost is the table's, at most 65,535 reads of
+/// 40 bytes inside a `SizeOfHeaders` the module bounds; a header the memory
+/// does not hold is [`MappedSectionsError::Unreadable`], never zeros.
+///
+/// Each section is mapped by the loader's own rule — the one body
+/// [`PeImage::load`] maps a file's table with, alignment checks and overlap
+/// check included — so the answer equals [`PeImage::sections`] of the file
+/// the module was mapped from (pinned over System32 and SysWOW64 in
+/// `tests/mapped_sections_host_oracle.rs`), and a table the loader would
+/// refuse is refused with the loader's refusal and code
+/// ([`MappedSectionsError::Geometry`]).
+pub fn mapped_sections(
+    memory: &dyn MemoryTrait,
+    base: u64,
+) -> std::result::Result<Vec<MappedSection>, MappedSectionsError> {
+    let headers = mapped_headers(memory, base).map_err(|error| MappedSectionsError::Headers {
+        base,
+        reason: format!("{error:#}"),
+    })?;
+    // `mapped_headers` read the optional header at `base + rva` and its
+    // fields past it, so these sums are addresses it already formed; each is
+    // checked anyway rather than trusted from another function's body.
+    let field_at = |offset: u64, what: &str| -> std::result::Result<u64, MappedSectionsError> {
+        (base + u64::from(headers.optional_header_rva))
+            .checked_add(offset)
+            .ok_or_else(|| MappedSectionsError::Headers {
+                base,
+                reason: format!("the address of its {what} does not fit in 64 bits"),
+            })
+    };
+    let read_u32 = |offset: u64, what: &str| -> std::result::Result<u32, MappedSectionsError> {
+        let at = field_at(offset, what)?;
+        memory
+            .read_u32(at)
+            .map_err(|error| MappedSectionsError::Headers {
+                base,
+                reason: format!("reading its {what} at {at:#x}: {error}"),
+            })
+    };
+    let section_alignment = read_u32(SECTION_ALIGNMENT_OFFSET, "SectionAlignment")?;
+    let file_alignment = read_u32(FILE_ALIGNMENT_OFFSET, "FileAlignment")?;
+    let size_of_headers = read_u32(SIZE_OF_HEADERS_OFFSET, "SizeOfHeaders")?;
+    // `SizeOfOptionalHeader` is the file header's last field but one, the
+    // four bytes before the optional header (`mapped_headers` read the
+    // fields around it).
+    let size_of_optional_at = (base + u64::from(headers.optional_header_rva))
+        .checked_sub(4)
+        .ok_or_else(|| MappedSectionsError::Headers {
+            base,
+            reason: "its optional header begins less than four bytes into the address space"
+                .to_string(),
+        })?;
+    let size_of_optional =
+        memory
+            .read_u16(size_of_optional_at)
+            .map_err(|error| MappedSectionsError::Headers {
+                base,
+                reason: format!(
+                    "reading its SizeOfOptionalHeader at {size_of_optional_at:#x}: {error}"
+                ),
+            })?;
+    check_alignments(section_alignment, file_alignment)
+        .map_err(|error| MappedSectionsError::Geometry { base, error })?;
+
+    let count = headers.section_count;
+    let table_rva = u64::from(headers.optional_header_rva) + u64::from(size_of_optional);
+    let table_end = table_rva + u64::from(count) * SECTION_HEADER_SIZE as u64;
+    if table_end > u64::from(size_of_headers) {
+        return Err(MappedSectionsError::TableOutsideHeaders {
+            base,
+            table_rva,
+            count,
+            size_of_headers,
+        });
+    }
+    let size_of_image = u64::from(headers.size_of_image);
+    let mut sections = Vec::new();
+    for index in 0..usize::from(count) {
+        // Inside SizeOfHeaders, which `mapped_headers` held inside a
+        // SizeOfImage the module reached: `base + table_end` was not
+        // checked to be an address, so each sum is.
+        let rva = table_rva + (index * SECTION_HEADER_SIZE) as u64;
+        let Some(address) = base.checked_add(rva) else {
+            return Err(MappedSectionsError::Unreadable {
+                base,
+                index,
+                address: rva,
+                reason: "the header's address does not fit in 64 bits".to_string(),
+            });
+        };
+        let mut bytes = [0u8; SECTION_HEADER_SIZE];
+        memory
+            .read(address, &mut bytes)
+            .map_err(|error| MappedSectionsError::Unreadable {
+                base,
+                index,
+                address,
+                reason: error.to_string(),
+            })?;
+        let section = map_section_header(
+            index,
+            &SectionHeaderFields::from_bytes(&bytes),
+            size_of_image,
+            section_alignment,
+            file_alignment,
+        )
+        .map_err(|error| MappedSectionsError::Geometry { base, error })?;
+        sections.push(section);
+    }
+    check_no_overlap(&sections, size_of_headers)
+        .map_err(|error| MappedSectionsError::Geometry { base, error })?;
+    Ok(sections)
+}
+
 /// Data directory `index` of the module mapped at `base`, as `(rva, size)`
 /// exactly as the slot holds them, or `None` when the optional header
 /// declares fewer than `index + 1` slots or the slot is `(0, 0)`.
@@ -3329,6 +3574,35 @@ pub(crate) fn check_header_geometry(
             ),
         });
     }
+    check_alignments(section_alignment, file_alignment)?;
+
+    let mut sections = Vec::with_capacity(section_table.len());
+    for (index, header) in section_table.iter().enumerate() {
+        sections.push(map_section_header(
+            index,
+            &SectionHeaderFields {
+                name: header.name,
+                virtual_size: header.virtual_size.get(LE),
+                rva: header.virtual_address.get(LE),
+                raw_size: header.size_of_raw_data.get(LE),
+                raw_ptr: header.pointer_to_raw_data.get(LE),
+                characteristics: header.characteristics.get(LE).0,
+            },
+            size_of_image,
+            section_alignment,
+            file_alignment,
+        )?);
+    }
+    check_no_overlap(&sections, size_of_headers)?;
+    Ok(sections)
+}
+
+/// The loader's two alignment rules, applied before any section is mapped
+/// — one body for the file loader and [`mapped_sections`] (task FACADE4).
+fn check_alignments(
+    section_alignment: u32,
+    file_alignment: u32,
+) -> std::result::Result<(), PeLoadError> {
     // Every section gets its own mapping, and a mapping is page-granular.
     // An image built with a sub-page SectionAlignment is mapped raw by
     // Windows, with one protection for the whole thing, and pretending
@@ -3350,85 +3624,124 @@ pub(crate) fn check_header_geometry(
             ),
         });
     }
+    Ok(())
+}
 
-    let mut sections = Vec::with_capacity(section_table.len());
-    for (index, header) in section_table.iter().enumerate() {
-        let name = String::from_utf8_lossy(&header.name)
-            .trim_end_matches('\0')
-            .to_string();
-        // The name a refusal carries: `section 3` for a nameless one.
-        let named = if name.is_empty() {
-            format!("section {index}")
-        } else {
-            name.clone()
+/// The fields of one 40-byte `IMAGE_SECTION_HEADER` the loader reads.
+struct SectionHeaderFields {
+    name: [u8; 8],
+    virtual_size: u32,
+    rva: u32,
+    raw_size: u32,
+    raw_ptr: u32,
+    characteristics: u32,
+}
+
+impl SectionHeaderFields {
+    /// The fields out of the header's 40 bytes, little-endian.
+    fn from_bytes(bytes: &[u8; SECTION_HEADER_SIZE]) -> Self {
+        let field = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
-        let label = section_label(&named);
-
-        let rva = header.virtual_address.get(LE);
-        let virtual_size = header.virtual_size.get(LE);
-        let raw_size = header.size_of_raw_data.get(LE);
-        let raw_ptr = header.pointer_to_raw_data.get(LE);
-        let characteristics = header.characteristics.get(LE).0;
-
-        // A section with no VirtualSize occupies its raw data. That is what
-        // an object-file-style section table means by zero, and several
-        // linkers still emit it.
-        let declared = if virtual_size == 0 {
-            raw_size
-        } else {
-            virtual_size
-        };
-        let mapped_size = declared
-            .checked_next_multiple_of(section_alignment)
-            .ok_or_else(|| PeLoadError::SectionPastImage {
-                name: named.clone(),
-                rva,
-                size: declared,
-                size_of_image,
-            })?;
-        let end = u64::from(rva) + u64::from(mapped_size);
-        if end > size_of_image {
-            return Err(PeLoadError::SectionPastImage {
-                name: named,
-                rva,
-                size: mapped_size,
-                size_of_image,
-            });
-        }
-        if !rva.is_multiple_of(section_alignment) {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment {section_alignment:#x}. Sections that do not start on an alignment boundary cannot be given independent page rights"
-                ),
-            });
-        }
-        if raw_size > 0 && raw_ptr != 0 && !raw_ptr.is_multiple_of(file_alignment) {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a hostile table slides file bytes onto the wrong RVAs"
-                ),
-            });
-        }
-        let copied = raw_size.min(mapped_size) as usize;
-        if copied > 0 && (raw_ptr as usize).checked_add(copied).is_none() {
-            return Err(PeLoadError::HeaderGeometry {
-                reason: format!(
-                    "{label} declares raw data at file offset {raw_ptr:#x} for {copied:#x} bytes, which overflows a file offset"
-                ),
-            });
-        }
-        sections.push(MappedSection {
+        let mut name = [0u8; 8];
+        name.copy_from_slice(&bytes[..8]);
+        SectionHeaderFields {
             name,
+            virtual_size: field(8),
+            rva: field(12),
+            raw_size: field(16),
+            raw_ptr: field(20),
+            characteristics: field(36),
+        }
+    }
+}
+
+/// `sizeof(IMAGE_SECTION_HEADER)`.
+const SECTION_HEADER_SIZE: usize = 40;
+
+/// Section `index` as the loader maps it, or the refusal it is mapped with
+/// — one body for the file loader and [`mapped_sections`] (task FACADE4),
+/// so a section table answers the same out of a file and out of memory.
+fn map_section_header(
+    index: usize,
+    header: &SectionHeaderFields,
+    size_of_image: u64,
+    section_alignment: u32,
+    file_alignment: u32,
+) -> std::result::Result<MappedSection, PeLoadError> {
+    let name = String::from_utf8_lossy(&header.name)
+        .trim_end_matches('\0')
+        .to_string();
+    // The name a refusal carries: `section 3` for a nameless one.
+    let named = if name.is_empty() {
+        format!("section {index}")
+    } else {
+        name.clone()
+    };
+    let label = section_label(&named);
+
+    let rva = header.rva;
+    let virtual_size = header.virtual_size;
+    let raw_size = header.raw_size;
+    let raw_ptr = header.raw_ptr;
+    let characteristics = header.characteristics;
+
+    // A section with no VirtualSize occupies its raw data. That is what
+    // an object-file-style section table means by zero, and several
+    // linkers still emit it.
+    let declared = if virtual_size == 0 {
+        raw_size
+    } else {
+        virtual_size
+    };
+    let mapped_size = declared
+        .checked_next_multiple_of(section_alignment)
+        .ok_or_else(|| PeLoadError::SectionPastImage {
+            name: named.clone(),
             rva,
-            mapped_size,
-            virtual_size,
-            raw_size,
-            characteristics,
-            permission: characteristics_to_permission(characteristics),
+            size: declared,
+            size_of_image,
+        })?;
+    let end = u64::from(rva) + u64::from(mapped_size);
+    if end > size_of_image {
+        return Err(PeLoadError::SectionPastImage {
+            name: named,
+            rva,
+            size: mapped_size,
+            size_of_image,
         });
     }
-    check_no_overlap(&sections, size_of_headers)?;
-    Ok(sections)
+    if !rva.is_multiple_of(section_alignment) {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment {section_alignment:#x}. Sections that do not start on an alignment boundary cannot be given independent page rights"
+            ),
+        });
+    }
+    if raw_size > 0 && raw_ptr != 0 && !raw_ptr.is_multiple_of(file_alignment) {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a hostile table slides file bytes onto the wrong RVAs"
+            ),
+        });
+    }
+    let copied = raw_size.min(mapped_size) as usize;
+    if copied > 0 && (raw_ptr as usize).checked_add(copied).is_none() {
+        return Err(PeLoadError::HeaderGeometry {
+            reason: format!(
+                "{label} declares raw data at file offset {raw_ptr:#x} for {copied:#x} bytes, which overflows a file offset"
+            ),
+        });
+    }
+    Ok(MappedSection {
+        name,
+        rva,
+        mapped_size,
+        virtual_size,
+        raw_size,
+        characteristics,
+        permission: characteristics_to_permission(characteristics),
+    })
 }
 
 /// Refuse — or, under [`DirectoryPolicy::Lenient`], drop whole and name —
