@@ -129,7 +129,10 @@ fn the_producer_digest_reads_every_path_dependency() {
     // has stopped reading the manifests, and agrees with a short list.
     let mut built = BTreeSet::new();
     path_crates(&root.join("rdex"), &mut built);
-    assert!(built.len() >= 4, "the walk of rdex's manifests found only {built:?}");
+    assert!(
+        built.len() >= 4,
+        "the walk of rdex's manifests found only {built:?}"
+    );
 }
 
 /// The parser reads the dependency tables and nothing else.

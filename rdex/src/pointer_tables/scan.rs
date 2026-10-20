@@ -2198,6 +2198,146 @@ mod tests {
             .build()
     }
 
+    /// Task R39: the units planned (`Unit::plan`), decoded ahead
+    /// (`Unit::decode_ahead`) and replayed in order (`Unit::decode_replayed`)
+    /// are the units `Unit::decode_under` decodes one after the other — the
+    /// same instructions and calls, the same budget charges and skips, the
+    /// same diagnostics, the same asks of the probe — under budgets that pay
+    /// for everything, run out inside the run, and pay for nothing; with a
+    /// range past `MAX_FUNCTION_DECODE_BYTES` (the cap's diagnostic), one
+    /// past the code section's end and one outside any section.
+    #[test]
+    fn units_decoded_ahead_answer_as_units_decoded_in_order() {
+        use crate::cancel::CancelProbe;
+        use crate::limits::MAX_FUNCTION_DECODE_BYTES;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 0x60 functions of 0x40 bytes: a `call` to the next, a `jmp rax`
+        // in every third, then a NOP sled to past the decode cap.
+        let mut code = Vec::new();
+        for i in 0..0x60u32 {
+            let mut body = vec![0x90u8; 0x40];
+            body[0] = 0xE8;
+            body[1..5].copy_from_slice(&(0x40i32 - 5).to_le_bytes());
+            if i % 3 == 0 {
+                body[5..7].copy_from_slice(&[0xFF, 0xE0]);
+            }
+            body[0x3F] = 0xC3;
+            code.extend_from_slice(&body);
+        }
+        let sled = code.len() as u32;
+        code.resize(
+            sled as usize + MAX_FUNCTION_DECODE_BYTES as usize + 0x100,
+            0x90,
+        );
+        let text_len = code.len() as u32;
+        let file = Fixture::x64()
+            .size_of_image((TEXT_RVA + text_len).next_multiple_of(0x1000) + 0x4000)
+            .section(Section::text(code))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let never = Checkpoint::never();
+        let parsed = ParsedImage::new(&image);
+        let module = Module::from_parsed_under(&parsed, &module_options(None), &never).unwrap();
+        let mut units: Vec<Vec<(u32, u32)>> = (0..0x60u32)
+            .map(|i| vec![(TEXT_RVA + i * 0x40, TEXT_RVA + i * 0x40 + 0x40)])
+            .collect();
+        units.insert(
+            5,
+            vec![
+                (TEXT_RVA, TEXT_RVA + 0x80),
+                (TEXT_RVA + 0x100, TEXT_RVA + 0x140),
+            ],
+        );
+        units.push(vec![(TEXT_RVA + sled, TEXT_RVA + text_len)]);
+        units.push(vec![(
+            TEXT_RVA + text_len - 0x10,
+            TEXT_RVA + text_len + 0x1000,
+        )]);
+        units.push(vec![(0x10, 0x20)]);
+        units.extend((0..0x10u32).map(|i| vec![(TEXT_RVA + i * 0x40, TEXT_RVA + i * 0x40 + 0x40)]));
+        let total: u64 = {
+            let budget = DecodeBudget::new();
+            let mut sink = Sink::new();
+            for ranges in &units {
+                let _ = Unit::decode(&module, ranges, &budget, &mut sink);
+            }
+            budget.decoded()
+        };
+        assert!(total > u64::from(MAX_FUNCTION_DECODE_BYTES), "{total}");
+
+        let counting = || -> (CancelProbe, Arc<AtomicUsize>) {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let seen = asked.clone();
+            (
+                Arc::new(move || {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+                asked,
+            )
+        };
+        type Seen = (
+            Vec<(Vec<iced_x86::Instruction>, Vec<u64>)>,
+            u64,
+            usize,
+            String,
+            usize,
+        );
+        let seen =
+            |units: &[Unit], budget: &DecodeBudget, sink: Sink, asked: &AtomicUsize| -> Seen {
+                (
+                    units
+                        .iter()
+                        .flat_map(|u| u.codes.iter().map(|c| (c.insns.clone(), c.calls.clone())))
+                        .collect(),
+                    budget.decoded(),
+                    budget.skipped.get(),
+                    format!("{:?}", sink.finish()),
+                    asked.load(Ordering::Relaxed),
+                )
+            };
+        for limit in [u64::MAX, total, total / 2, 0x1000 + 7, 3, 0] {
+            let (probe, asked) = counting();
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
+            let budget = DecodeBudget::with_limit(limit);
+            let mut sink = Sink::new();
+            let decoded: Vec<Unit> = units
+                .iter()
+                .map(|ranges| Unit::decode_under(&module, ranges, &budget, &mut sink, &mut stride))
+                .collect();
+            let in_order = seen(&decoded, &budget, sink, &asked);
+
+            let (probe, asked) = counting();
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
+            let budget = DecodeBudget::with_limit(limit);
+            let mut sink = Sink::new();
+            let mut left = budget.left();
+            let plans: Vec<_> = units
+                .iter()
+                .map(|r| Unit::plan(&module, r, &mut left))
+                .collect();
+            let ahead: Vec<_> = plans
+                .iter()
+                .map(|p| Unit::decode_ahead(&module, p))
+                .collect();
+            let replayed: Vec<Unit> = units
+                .iter()
+                .zip(ahead)
+                .map(|(ranges, codes)| {
+                    Unit::decode_replayed(&module, ranges, &budget, &mut sink, &mut stride, codes)
+                })
+                .collect();
+            assert!(
+                seen(&replayed, &budget, sink, &asked) == in_order,
+                "limit {limit}: the units decoded ahead differ from the units decoded in order"
+            );
+        }
+    }
+
     /// E5 (task ARCH-AUDIT-3d): the caller's budgets reach the memory door
     /// as they reach the file door — one slot allowed, and a table of four
     /// refused whole on both.

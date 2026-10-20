@@ -176,7 +176,7 @@ impl DecodeBudget {
     /// The bytes left: where [`Unit::plan`] starts its account of what the
     /// decodes it plans will be charged.
     #[cfg_attr(
-        not(feature = "parallel"),
+        all(not(feature = "parallel"), not(test)),
         expect(dead_code, reason = "units are decoded ahead under `parallel` only")
     )]
     pub fn left(&self) -> u64 {
@@ -187,7 +187,7 @@ impl DecodeBudget {
 /// [`DecodeBudget::spend`] on a plain count of bytes left: the same answer,
 /// the same count after it.
 #[cfg_attr(
-    not(feature = "parallel"),
+    all(not(feature = "parallel"), not(test)),
     expect(dead_code, reason = "units are decoded ahead under `parallel` only")
 )]
 fn spend_from(left: &mut u64, bytes: u64) -> bool {
@@ -596,7 +596,7 @@ impl Unit {
     /// budget, so a run of plans made in the order of the decodes says what
     /// each decode will be paid for.
     #[cfg_attr(
-        not(feature = "parallel"),
+        all(not(feature = "parallel"), not(test)),
         expect(dead_code, reason = "units are decoded ahead under `parallel` only")
     )]
     pub fn plan(
@@ -628,7 +628,7 @@ impl Unit {
     /// checkpoint: what [`Code::decode`] makes of each, before any tick.
     /// Pure, so a run of units is decoded on as many threads as there are.
     #[cfg_attr(
-        not(feature = "parallel"),
+        all(not(feature = "parallel"), not(test)),
         expect(dead_code, reason = "units are decoded ahead under `parallel` only")
     )]
     pub fn decode_ahead(module: &Module<'_>, plan: &[Option<(u64, usize)>]) -> Vec<Option<Code>> {
