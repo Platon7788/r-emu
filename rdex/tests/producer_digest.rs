@@ -8,7 +8,7 @@ mod producer_digest;
 
 use std::path::{Path, PathBuf};
 
-use producer_digest::{PRODUCER_ROOTS, digest};
+use producer_digest::{PRODUCER_ROOTS, digest, missing_roots};
 
 /// A scratch directory of this process and `name`, empty.
 fn scratch(name: &str) -> PathBuf {
@@ -51,6 +51,7 @@ fn of(at: &Path) -> [u8; 32] {
         &["a".into(), "b".into()],
         "rustc 1.0\n",
         "x86_64-pc-windows-msvc",
+        "",
     )
 }
 
@@ -118,7 +119,7 @@ fn the_digest_moves_with_every_input_it_covers_and_not_with_the_rest() {
     // The features (in any order), the compiler, the target, a root.
     let other = |features: &[&str], rustc: &str, target: &str, roots: &[(&str, &str)]| {
         let features: Vec<String> = features.iter().map(|f| f.to_string()).collect();
-        digest(&crate_dir, roots, &features, rustc, target)
+        digest(&crate_dir, roots, &features, rustc, target, "")
     };
     let target = "x86_64-pc-windows-msvc";
     assert_eq!(
@@ -151,6 +152,71 @@ fn the_digest_moves_with_every_input_it_covers_and_not_with_the_rest() {
         base,
         "a root left out"
     );
+    // The compiler's flags (fix round 1, review M3).
+    let features: Vec<String> = vec!["a".into(), "b".into()];
+    assert_ne!(
+        digest(
+            &crate_dir,
+            ROOTS,
+            &features,
+            "rustc 1.0\n",
+            target,
+            "-Ctarget-cpu=native"
+        ),
+        base,
+        "a compiler flag"
+    );
+    let _ = std::fs::remove_dir_all(&at);
+}
+
+/// Fix round 1, review M1: outside this workspace a path dependency's root
+/// is not beside rdex. The build script names each absent root, and the
+/// digest records each by name: an absent root is not the root present,
+/// and two layouts that lack different roots are not one layout. Red
+/// first: before, an absent root hashed as a root with no files, nothing
+/// named it, and the build script ran silent (the report quotes the run).
+#[test]
+fn an_absent_root_is_named_and_recorded() {
+    let at = scratch("absent");
+    lay_out(&at, "\n");
+    std::fs::create_dir_all(at.join("dep2/src")).unwrap();
+    std::fs::write(at.join("dep2/Cargo.toml"), "[package]\nname = \"e\"\n").unwrap();
+    std::fs::write(at.join("dep2/src/lib.rs"), "pub fn e() {}\n").unwrap();
+    let crate_dir = at.join("crate");
+    // A layout without a root is the same labels with that root's path
+    // leading nowhere.
+    let full: &[(&str, &str)] = &[("crate", "."), ("dep", "../dep"), ("dep2", "../dep2")];
+    let no_dep: &[(&str, &str)] = &[("crate", "."), ("dep", "../gone"), ("dep2", "../dep2")];
+    let no_dep2: &[(&str, &str)] = &[("crate", "."), ("dep", "../dep"), ("dep2", "../gone")];
+    let of = |roots: &[(&str, &str)]| {
+        digest(
+            &crate_dir,
+            roots,
+            &["a".into()],
+            "rustc 1.0\n",
+            "x86_64-pc-windows-msvc",
+            "",
+        )
+    };
+    assert!(
+        missing_roots(&crate_dir, full).is_empty(),
+        "the full layout"
+    );
+    assert_eq!(missing_roots(&crate_dir, no_dep), [("dep", "../gone")]);
+    assert_eq!(missing_roots(&crate_dir, no_dep2), [("dep2", "../gone")]);
+    assert_ne!(of(no_dep), of(full), "dep absent is not the full layout");
+    assert_ne!(of(no_dep2), of(full), "dep2 absent is not the full layout");
+    assert_ne!(
+        of(no_dep),
+        of(no_dep2),
+        "two partial layouts are two digests"
+    );
+
+    // A root without its Cargo.toml is absent, whatever else is there, and
+    // is not a root whose files are all present.
+    std::fs::remove_file(at.join("dep/Cargo.toml")).unwrap();
+    assert_eq!(missing_roots(&crate_dir, full), [("dep", "../dep")]);
+    assert_eq!(of(full), of(no_dep), "a root without Cargo.toml is absent");
     let _ = std::fs::remove_dir_all(&at);
 }
 
@@ -182,7 +248,19 @@ fn the_compiled_digest_is_the_digest_of_this_tree() {
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .expect("rustc -vV");
     let target = env!("RDEX_PRODUCER_TARGET");
-    let now = digest(manifest, PRODUCER_ROOTS, &features, &version, target);
+    let rustflags = env!("RDEX_PRODUCER_RUSTFLAGS");
+    assert!(
+        missing_roots(manifest, PRODUCER_ROOTS).is_empty(),
+        "in this workspace every root is beside rdex"
+    );
+    let now = digest(
+        manifest,
+        PRODUCER_ROOTS,
+        &features,
+        &version,
+        target,
+        rustflags,
+    );
     assert_eq!(
         now,
         rdex::producer::PRODUCER_DIGEST,

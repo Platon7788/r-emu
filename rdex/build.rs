@@ -1,18 +1,42 @@
 //! Computes `PRODUCER_DIGEST` (task R39): the SHA-256 of rdex's sources, of
-//! every path dependency's, of the enabled features and of the compiler —
-//! `build/producer_digest.rs` says what is hashed and what is not.
+//! every path dependency's, of the enabled features, of the compiler and of
+//! its flags — `build/producer_digest.rs` says what is hashed and what is
+//! not.
 //!
-//! Re-run only when a hashed path changes (`rerun-if-changed` names each),
-//! when the features change (Cargo re-runs a build script for that by
-//! itself), or when the compiler does.
+//! Re-run only when a hashed path changes (`rerun-if-changed` names each
+//! that exists; the xtask guard `the_producer_digest_reads_every_path_dependency`
+//! refuses a path dependency with a `build.rs` or `build/`, which would be
+//! one that did not), when the features change (Cargo re-runs a build
+//! script for that by itself), or when the compiler or the flags in the
+//! environment do.
+//!
+//! Nothing it hashes falls back to a default (fix round 1, review M3): a
+//! compiler that does not answer `-vV`, or a `TARGET` or
+//! `CARGO_ENCODED_RUSTFLAGS` cargo did not set, fails the build by name, and
+//! a path dependency that is not beside rdex is named in a `cargo:warning`.
 
 #[path = "build/producer_digest.rs"]
 mod producer_digest;
 
 use std::path::PathBuf;
 
+/// The value of the variable `name`, which cargo sets for every build
+/// script; the build fails naming it when it is unset.
+fn cargo_set(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|error| {
+        panic!("rdex/build.rs: the producer digest hashes `{name}`, which cargo sets for a build script, and it is unusable here ({error})")
+    })
+}
+
 fn main() {
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let manifest = PathBuf::from(cargo_set("CARGO_MANIFEST_DIR"));
+    for (label, relative) in
+        producer_digest::missing_roots(&manifest, producer_digest::PRODUCER_ROOTS)
+    {
+        println!(
+            "cargo:warning=rdex's producer digest: the path dependency `{label}` is not at `{relative}` beside rdex (a packaged or partial layout), so PRODUCER_DIGEST records that it is absent and does not cover its sources"
+        );
+    }
     for (_, relative) in producer_digest::PRODUCER_ROOTS {
         let root = manifest.join(relative);
         for watched in ["Cargo.toml", "build.rs", "build", "src"] {
@@ -22,32 +46,49 @@ fn main() {
             }
         }
     }
-    println!("cargo:rerun-if-env-changed=RUSTC");
+    for variable in ["RUSTC", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
     let features: Vec<String> = std::env::vars()
         .filter_map(|(key, _)| {
             key.strip_prefix("CARGO_FEATURE_")
                 .map(str::to_ascii_lowercase)
         })
         .collect();
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let version = std::process::Command::new(&rustc)
+    let rustc = cargo_set("RUSTC");
+    let output = std::process::Command::new(&rustc)
         .arg("-vV")
         .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    let target = std::env::var("TARGET").unwrap_or_default();
+        .unwrap_or_else(|error| {
+            panic!("rdex/build.rs: the producer digest hashes `{rustc} -vV`, which did not run: {error}")
+        });
+    if !output.status.success() || output.stdout.is_empty() {
+        panic!(
+            "rdex/build.rs: the producer digest hashes `{rustc} -vV`, which exited {} with {} byte(s) of output: {}",
+            output.status,
+            output.stdout.len(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let version = String::from_utf8(output.stdout).unwrap_or_else(|_| {
+        panic!("rdex/build.rs: the producer digest hashes `{rustc} -vV`, whose output is not UTF-8")
+    });
+    let target = cargo_set("TARGET");
+    let rustflags = cargo_set("CARGO_ENCODED_RUSTFLAGS");
     // For `tests/producer_digest.rs`, which recomputes the digest and has no
-    // `TARGET` of its own.
+    // `TARGET` or `CARGO_ENCODED_RUSTFLAGS` of its own.
     println!("cargo:rustc-env=RDEX_PRODUCER_TARGET={target}");
+    println!("cargo:rustc-env=RDEX_PRODUCER_RUSTFLAGS={rustflags}");
     let digest = producer_digest::digest(
         &manifest,
         producer_digest::PRODUCER_ROOTS,
         &features,
         &version,
         &target,
+        &rustflags,
     );
     let literal: Vec<String> = digest.iter().map(|b| format!("{b:#04x}")).collect();
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets it"));
+    let out = PathBuf::from(cargo_set("OUT_DIR"));
     std::fs::write(
         out.join("producer_digest.rs"),
         format!("[{}]\n", literal.join(", ")),
