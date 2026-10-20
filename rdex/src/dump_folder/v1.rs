@@ -38,7 +38,8 @@ use super::json::{Cx, Num};
 use super::manifest::{self, DumpManifest, RegionsManifest, V1Module};
 use super::pe::{DYNAMIC_BASE, Headers, align_up};
 use super::plan::{
-    Built, Extents, Loader, Plan, Source, disjoint, emit, place, protection_rights, section_spans,
+    Built, Extents, Governs, Loader, Plan, Source, disjoint, emit, place, protection_rights,
+    section_spans,
 };
 use super::{DumpFolderRefusal, REGIONS_MANIFEST, legacy};
 use crate::diagnostics::{
@@ -227,7 +228,9 @@ struct V1Cand<'m> {
     file_name: String,
     file: super::paths::Resolved,
     h: Headers,
+    /// The governed length (`PE0283`), and by which rule.
     len: u64,
+    governs: Governs,
 }
 
 /// The v1 folder's plan.
@@ -317,7 +320,15 @@ pub(crate) fn build(
             );
             continue;
         };
-        let len = loader.governed("a module", &file_name, num(&entry.bytes), file.len);
+        // The header's extent is the witness between `bytes` and the file
+        // (task R42): `SizeOfImage` as written, the appendix included.
+        let (len, governs) = loader.governed_by_header(
+            "a module",
+            &file_name,
+            num(&entry.bytes),
+            file.len,
+            h.mapped_extent(),
+        );
         cands.push(V1Cand {
             entry,
             is_main: *is_main,
@@ -326,6 +337,7 @@ pub(crate) fn build(
             file,
             h,
             len,
+            governs,
         });
     }
     // A5 (review I1): the modules in `(base, name, file, length)` order, so
@@ -348,6 +360,7 @@ pub(crate) fn build(
         file,
         h,
         len,
+        governs,
     } in cands
     {
         loader.checkpoint.check()?;
@@ -437,10 +450,18 @@ pub(crate) fn build(
             );
         }
         let mut appendix = None;
+        // The appendix runs to the file's end, except where the header and
+        // the manifest agree on an end before it (task R42): those bytes are
+        // nobody's. Under the other rules it is as before.
+        let held = if governs == Governs::Declared {
+            len
+        } else {
+            file.len
+        };
         if let Some(rva) = p.appendix_rva
-            && u64::from(rva) < file.len
+            && u64::from(rva) < held
         {
-            let tail = (file.len - u64::from(rva)) as usize;
+            let tail = (held - u64::from(rva)) as usize;
             if tail > MAX_PRODUCER_APPENDIX_BYTES {
                 loader.unsettled(
                     "a producer appendix past MAX_PRODUCER_APPENDIX_BYTES: not kept",

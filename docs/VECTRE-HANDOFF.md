@@ -1734,6 +1734,34 @@ file's tail and dropped files are `Absent`, never zeros. A v2 row without a
 file is served by its origin (`NotCaptured`, `Reserved`, `Free`); v1 has no
 map (`Unknown`).
 
+**A module length the manifest gets wrong (task R42, your cross-check of
+2026-10-20; a behaviour change at the door, no item and no signature
+changed).** When a module entry's declared size (v1 `bytes`, v2
+`file_size`) differs from its file's length, the module's own PE header
+decides, as the header beats the passport elsewhere (`PE0284`). The witness
+is the header's mapped extent: `SizeOfImage` as written, which for a v1 or
+passport-dialect module is the restored `SizeOfImage` plus the `.idata2`
+appendix (a header whose `.idata2` end disagrees with it gives none).
+
+| the header's extent is | served | `PE0283` |
+|---|---|---|
+| the file's length | the whole file: the image to `min(size, file)` (v1: the restored `SizeOfImage`), the appendix past it | Note: "the header wins, the whole file is served, and the declared size is the producer's defect", with the file's, the manifest's and the header's numbers |
+| the declared size | the declared size, never more than the file holds; a v1 appendix ends there too | Note when the file is longer (its extra bytes are not served), Degraded when it is shorter (the bytes past its end are `Absent`); both name the file's length |
+| neither, or no readable header (not a PE) | the shorter, as before | Degraded, as before |
+
+A region or capture segment never consults a header. On the local corpus
+this serves the module your cross-check named whole in both of its folders,
+its exports readable (none were); the figures are in the task's local
+report, not here (no capture-derived data is tracked). Two other module
+findings of the corpus become Notes with the bytes they served unchanged.
+What changes for you: the bytes and the `PE0283` severity and sentence of
+such a module. The `V2` key does not: its member for a module file is the
+whole file (v1) or the manifest's size (v2), and the membership rule,
+"every file that holds a byte of the memory", is unchanged (its pins hold on
+every corpus folder). `PRODUCER_DIGEST` moves, as it does for any source
+change: key your cache epoch on it. `FACTS_VERSION` does not move (§6: no
+item added or removed, no declared break).
+
 **Two declared contract changes (not visible to semver):**
 
 - **"x86 means `Bits32`" now holds unless `worlds() == Wow64Both`.**
@@ -1761,7 +1789,7 @@ on any count the table calls equal and is not:
 | 0005 | nothing mapped | kept | `PE0280 NothingCaptured` |
 | 0010 | path leaves the folder | kept, stricter (streams, devices, a junction or link out) | `PE0282` (equal on the corpus) |
 | 0011 | file missing | kept | `PE0282` (equal: 1) |
-| 0012 | length differs from size | kept; the shorter governs, the rest Absent | `PE0283` (equal: 4) |
+| 0012 | length differs from size | changed for a module file (task R42): its PE header decides ("A module length the manifest gets wrong", above); a region or segment, and a module whose header agrees with neither number, keep "the shorter governs, the rest Absent" | `PE0283`, Note or Degraded (equal: 4, all four module findings of the corpus now Notes, the file governing) |
 | 0013 | not a PE: module skipped | changed for v2: listed and mapped, identity from the manifest; v1 kept | `PE0284` |
 | 0014 | manifest base differs from the header | replaced: normal for a fixed-base module (9 per folder of one v2 sample); ours checks the `MEM_IMAGE` row at the base | `PE0284` (0) |
 | 0015 | not an address | kept | `PE0284` |

@@ -207,6 +207,24 @@ impl V1 {
         self
     }
 
+    /// The module entry whose file is `file` declares `bytes` (task R42: a
+    /// manifest `bytes` that differs from the file's length).
+    pub fn declare(mut self, file: &str, bytes: u64) -> V1 {
+        let mut found = false;
+        if self.manifest["main"]["file"] == file {
+            self.manifest["main"]["bytes"] = json!(bytes);
+            found = true;
+        }
+        for entry in self.manifest["sidecars"].as_array_mut().unwrap() {
+            if entry["file"] == file {
+                entry["bytes"] = json!(bytes);
+                found = true;
+            }
+        }
+        assert!(found, "no module entry has the file {file}");
+        self
+    }
+
     pub fn skipped(mut self, name: &str, reason: &str) -> V1 {
         self.manifest["sidecars"].as_array_mut().unwrap().push(json!({
             "name": name, "file": null, "bytes": 0, "status": "skipped", "warnings": 0, "skip_reason": reason
@@ -372,6 +390,31 @@ impl V2 {
             write(&dir.join(name), bytes);
         }
     }
+}
+
+/// A passport-dialect v2 folder (no file roles, no memory map) of one
+/// module, `name` at `base`: its file `bytes`, the manifest's `size`, and
+/// its `file_size` when given (task R42).
+pub fn passport(
+    dir: &Path,
+    name: &str,
+    base: u64,
+    bytes: &[u8],
+    size: u64,
+    file_size: Option<u64>,
+) {
+    write(&dir.join(name), bytes);
+    let mut module = json!({"name": name, "base": hex(base), "size": size, "file": name});
+    if let Some(file_size) = file_size {
+        module["file_size"] = json!(file_size);
+    }
+    write_json(
+        &dir.join("dump_manifest.json"),
+        &json!({
+            "schema_version": 2, "process": {"name": name, "bitness": 32},
+            "image_base_main": hex(base), "modules": [module], "regions": []
+        }),
+    );
 }
 
 /// SHA-256 in lowercase hex, with `sha2` (rdex's own dependency), for the

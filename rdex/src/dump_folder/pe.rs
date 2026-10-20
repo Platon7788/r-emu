@@ -148,6 +148,28 @@ impl Headers {
         })
     }
 
+    /// How many bytes of a module file in memory layout its own header
+    /// accounts for (task R42): `SizeOfImage` as written. A producer that
+    /// appends `.idata2` (last, raw = VA: the v1 profile's evidence, and the
+    /// passport dialect's appendix) writes `SizeOfImage` as the restored one
+    /// plus the appendix, so the two must agree: that section's aligned end
+    /// is `SizeOfImage` as written, or the header contradicts itself and
+    /// gives no extent. `None` too for a `SizeOfImage` of 0. A number to
+    /// compare with the file's length and the manifest's, never a size to
+    /// reserve or read by.
+    pub(crate) fn mapped_extent(&self) -> Option<u64> {
+        let size = u64::from(self.size_of_image);
+        if size == 0 {
+            return None;
+        }
+        match self.sections.last() {
+            Some(s) if s.name_is(b".idata2") && s.raw_ptr == s.va => {
+                (s.aligned_end(self.section_alignment) == size).then_some(size)
+            }
+            _ => Some(size),
+        }
+    }
+
     /// `(offset, len)` of `OptionalHeader.ImageBase`.
     pub(crate) fn image_base_field(&self) -> (u32, u32) {
         if self.wide {

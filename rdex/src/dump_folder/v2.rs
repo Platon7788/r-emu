@@ -383,10 +383,18 @@ pub(crate) fn build(
                 format!("{name}: {role:?}"),
             );
         } else if let Some(resolved) = loader.file(&file_name, "a module") {
-            let len = loader.governed("a module", &file_name, num(&e.file_size), resolved.len);
             if let Some((_, h)) = loader.head(&resolved.path) {
                 headers = h;
             }
+            // The header's extent is the witness between `file_size` and
+            // the file (task R42).
+            let (len, _) = loader.governed_by_header(
+                "a module",
+                &file_name,
+                num(&e.file_size),
+                resolved.len,
+                headers.as_ref().and_then(Headers::mapped_extent),
+            );
             file = Some((resolved.path, len));
         }
         let header_world = headers

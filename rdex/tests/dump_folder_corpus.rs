@@ -22,7 +22,9 @@
 //! * a `codeview.guid` is the captured `RSDS` (the largest folder's
 //!   KERNEL32);
 //! * the largest folder keeps fewer than 64 diagnostics, with no `PE0278`
-//!   contradiction of its declared PEBs.
+//!   contradiction of its declared PEBs;
+//! * a v1 module whose header's mapped extent is its file's length, against
+//!   a manifest `bytes` that differs, is served whole (task R42).
 
 #[path = "dump_folder_local/mod.rs"]
 mod dump_folder_local;
@@ -93,6 +95,96 @@ fn no_piece_of_a_v1_module_file_lies_past_its_original_size_of_image() {
     assert!(
         checked >= 1000 && longer >= 1000,
         "{checked} v1 modules checked, {longer} of them with a file longer than the original SizeOfImage: the corpus's v1 folders hold more"
+    );
+}
+
+/// Task R42: a v1 module whose manifest `bytes` differs from its file's
+/// length while its header's mapped extent (`SizeOfImage` as written, the
+/// `.idata2` appendix included) is the file's length is served whole: its
+/// pieces to the restored `SizeOfImage` and its appendix past it hold every
+/// byte of the file, and its exports read through `memory(IMAGE)`. Each
+/// such module is printed with its export count and its executable bytes.
+/// Floor: one module (the local corpus holds such entries; before R42 the
+/// shorter governed and none was served whole).
+#[test]
+fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
+    let Some(local) = corpus() else { return };
+    let mut seen = 0u32;
+    let mut wrong = Vec::new();
+    for folder in local.opens() {
+        if schema_of(&local.root, folder) != 1 {
+            continue;
+        }
+        let loaded = DumpFolder::load(&local.root.join(folder), &ReadOptions::new())
+            .unwrap_or_else(|e| panic!("{folder}: {e}"));
+        // Every module file a `PE0283` names, and whether its header won.
+        let mut named: Vec<(String, bool)> = Vec::new();
+        for finding in loaded.diagnostics().by_code("PE0283") {
+            if !finding.message.starts_with("a module's") {
+                continue;
+            }
+            let whole = finding.message.contains("the whole file is served");
+            let (_, rest) = finding.message.rsplit_once(" (").unwrap();
+            let (count, examples) = rest.split_once(": ").unwrap();
+            let examples: Vec<&str> = examples.trim_end_matches(')').split("; ").collect();
+            assert_eq!(
+                count.parse::<usize>().unwrap(),
+                examples.len(),
+                "{folder}: more than four examples"
+            );
+            named.extend(
+                examples
+                    .iter()
+                    .map(|e| (e.split(':').next().unwrap().to_string(), whole)),
+            );
+        }
+        let pieces = loaded.pieces_for_oracle();
+        let s = loaded
+            .into_snapshot(&files())
+            .unwrap_or_else(|e| panic!("{folder}: {e}"));
+        let passport = s.folder_passport().unwrap();
+        for (file, whole) in named {
+            let path = local.root.join(folder).join(&file);
+            let len = std::fs::metadata(&path).unwrap().len();
+            let Some(module) = passport
+                .modules
+                .iter()
+                .find(|m| m.in_snapshot && m.captured_file.as_deref() == Some(path.as_path()))
+            else {
+                wrong.push(format!("{folder}: {file} is not a module in the snapshot"));
+                continue;
+            };
+            let mapped: u64 = pieces.iter().filter(|p| p.2 == path).map(|p| p.1).sum();
+            let appendix = module.appendix.map_or(0, |(_, n)| u64::from(n));
+            seen += u32::from(whole);
+            if whole && mapped + appendix != len {
+                wrong.push(format!("{folder}: {file} maps {mapped} and keeps an appendix of {appendix}, its file holds {len}"));
+            }
+            let memory = s.memory(OriginSet::IMAGE);
+            let exports = rdex::pe_exports::read_pe_exports_from_memory(&memory, module.base)
+                .map_or(0, |e| e.len());
+            let current = s.memory(OriginSet::CURRENT);
+            let code: u64 = (0..module.size.div_ceil(0x1000))
+                .map(|page| module.base + page * 0x1000)
+                .filter(|&at| {
+                    current
+                        .permissions(at)
+                        .is_ok_and(|p| p.contains(remu64::Permission::EXEC))
+                })
+                .count() as u64
+                * 0x1000;
+            println!(
+                "{folder}: {file}: header won {whole}, file {len}, mapped {mapped}, appendix {appendix}, {exports} exports, {code} executable bytes"
+            );
+            if whole && exports == 0 {
+                wrong.push(format!("{folder}: {file}: no export reads"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(
+        seen >= 1,
+        "{seen} v1 modules served whole by their header: the corpus holds such entries"
     );
 }
 

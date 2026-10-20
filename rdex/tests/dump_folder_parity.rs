@@ -251,8 +251,11 @@ fn rule(
             counted(d, "PE0282", "a module's file is not used")
                 + counted(d, "PE0282", "a region's file is not used"),
         ),
+        // Every length that differs, whichever rule decided it (task R42: a
+        // module's header can make it a note).
         "RGN0012" => Equal(
-            counted(d, "PE0283", "the shorter governs") + counted(d, "PE0282", "file is empty"),
+            counted(d, "PE0283", "differs from its declared size")
+                + counted(d, "PE0282", "file is empty"),
         ),
         "RGN0013" if schema == 1 => Equal(counted(d, "PE0284", "no PE header")),
         "RGN0014" => Changed(
@@ -769,7 +772,7 @@ fn every_byte_vectre_maps_is_ours_or_a_declared_difference() {
                             f.ends_with(file.as_str()) && s >= base + bytes
                         }) =>
                     {
-                        "VectRE maps a v1 module file past the bytes its first entry declares; the shorter governs ours (PE0283)"
+                        "VectRE maps a v1 module file past the bytes its first entry declares; the shorter governs ours (PE0283, no header witness: task R42)"
                     }
                     (None, _) if non_resident.iter().any(|n| f.ends_with(n.as_str())) => {
                         "VectRE serves a v1 region with non-resident bytes; ours drops it"

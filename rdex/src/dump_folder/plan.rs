@@ -57,6 +57,21 @@ pub(crate) struct Loader<'a, 'p> {
     pub(crate) checkpoint: &'a Checkpoint<'p>,
 }
 
+/// Which length governs a file whose manifest declares one (`PE0283`, task
+/// R42): [`Loader::governed_by_header`]'s rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Governs {
+    /// No declared size, or it is the file's length.
+    Agreed,
+    /// The header's extent is the file's length: the file, whole.
+    File,
+    /// The header's extent is the declared size: the declared size, at most
+    /// the file's length.
+    Declared,
+    /// No witness: the shorter of the two.
+    Shorter,
+}
+
 /// How much of a module file's start is read for its headers: the header
 /// page, more only when its section table runs past it, never past 64 KiB.
 const HEAD_PAGE: usize = 0x1000;
@@ -125,8 +140,8 @@ impl<'a, 'p> Loader<'a, 'p> {
         Some((bytes, headers))
     }
 
-    /// A file's declared length against its real one: the shorter governs
-    /// (`PE0283`).
+    /// A file's declared length against its real one, with no header to
+    /// consult (a region, a capture segment): the shorter governs (`PE0283`).
     pub(crate) fn governed(
         &mut self,
         what: &str,
@@ -134,8 +149,65 @@ impl<'a, 'p> Loader<'a, 'p> {
         declared: Option<u64>,
         real: u64,
     ) -> u64 {
-        match declared {
-            Some(declared) if declared != real => {
+        self.governed_by_header(what, name, declared, real, None).0
+    }
+
+    /// A module file's declared length against its real one, with its PE
+    /// header's mapped extent ([`Headers::mapped_extent`]) as the witness
+    /// (task R42; the owner's rule: the module's own header beats the
+    /// passport, as in `PE0284`). Every answer is at most `real`.
+    ///
+    /// * The extent is the file's length: the file governs, served whole,
+    ///   and `PE0283` is a note naming the manifest's defect.
+    /// * The extent is the declared size: the declared size governs, a note
+    ///   naming the file's length when the file is longer, `Degraded` when it
+    ///   is shorter (the bytes past its end are `Absent`).
+    /// * Neither, or no extent (not a PE, a header that contradicts itself,
+    ///   a region): the shorter governs, `PE0283` `Degraded` as before.
+    pub(crate) fn governed_by_header(
+        &mut self,
+        what: &str,
+        name: &str,
+        declared: Option<u64>,
+        real: u64,
+        extent: Option<u64>,
+    ) -> (u64, Governs) {
+        let Some(declared) = declared.filter(|&declared| declared != real) else {
+            return (real, Governs::Agreed);
+        };
+        let example =
+            |extent: u64| format!("{name}: file {real}, declared {declared}, header {extent}");
+        match extent {
+            Some(extent) if extent == real => {
+                self.findings.note(
+                    DUMP_FOLDER_FILE_LENGTH,
+                    format!(
+                        "{what}'s file length differs from its declared size, and its PE header's mapped extent is the file length: the header wins, the whole file is served, and the declared size is the producer's defect"
+                    ),
+                    example(extent),
+                );
+                (real, Governs::File)
+            }
+            Some(extent) if extent == declared => {
+                let reason = format!(
+                    "{what}'s file length differs from its declared size, and its PE header's mapped extent is the declared size: the declared size governs, and"
+                );
+                if real > declared {
+                    self.findings.note(
+                        DUMP_FOLDER_FILE_LENGTH,
+                        format!("{reason} the file's bytes past it are not served"),
+                        example(extent),
+                    );
+                } else {
+                    self.findings.degraded(
+                        DUMP_FOLDER_FILE_LENGTH,
+                        format!("{reason} the bytes past the file's end are Absent"),
+                        example(extent),
+                    );
+                }
+                (declared.min(real), Governs::Declared)
+            }
+            _ => {
                 self.findings.degraded(
                     DUMP_FOLDER_FILE_LENGTH,
                     format!(
@@ -143,9 +215,8 @@ impl<'a, 'p> Loader<'a, 'p> {
                     ),
                     format!("{name}: file {real}, declared {declared}"),
                 );
-                declared.min(real)
+                (declared.min(real), Governs::Shorter)
             }
-            _ => real,
         }
     }
 

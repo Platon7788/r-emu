@@ -246,7 +246,7 @@
 //! | `PE0280` | `dump-folder-refused` | Refused | a dumper folder refused as a whole by `DumpFolder::load`: no manifest (naming a published sibling or a `.tmp` manifest), too large, syntax (line and column), shape, a duplicate key, the schema, the bitness, not released, a generation mismatch, mixed generations, too many entries, v2 memory-map rows overlapping, nothing captured (task ARCH-AUDIT-2a2) |
 //! | `PE0281` | `dump-folder-kernel-capture` | Refused | a kernel-driver capture, named by its evidence; deferred (ARCH-KERNEL) |
 //! | `PE0282` | `dump-folder-file-unusable` | Degraded | a listed file not used: its path unsafe (`..`, absolute, a drive, a stream, a device, a link out of the folder), missing, not a file, empty, its role not `captured`, `layout: file`, v1 non-resident bytes at unknown positions, the regions manifest missing |
-//! | `PE0283` | `dump-folder-file-length` | Degraded | a file's length differs from its declared size: the shorter governs, and the rest is Absent, never padded |
+//! | `PE0283` | `dump-folder-file-length` | Degraded / Note | a file's length differs from its declared size. A module file's PE header decides (task R42): when its mapped extent (`SizeOfImage` as written, the appendix included) is the file's length, the whole file is served and this is a Note naming the manifest's defect; when it is the declared size, the declared size governs (a Note when the file is longer, Degraded when shorter); otherwise, and for a region or capture segment, the shorter governs, and the rest is Absent, never padded (Degraded) |
 //! | `PE0284` | `dump-folder-entry-unsettled` | Degraded / Note | an entry or one of its facts not settled: an address that is not one, past the snapshot's width, not a PE (v1), a bad hole, a bitness contradiction (the header wins), an unknown protection (read as R, a Note), an unknown state or type, an observation in conflict, a base without its `MEM_IMAGE` row, captured bytes under an uncommitted row, a cross-check of `preferred_base` / `checksum` / `original_header_size` failing |
 //! | `PE0285` | `dump-folder-entries-overlap` | Degraded | two entries claim one thing: modules at one base or with overlapping original extents (the later by base, then name, file and size, dropped), region files or capture segments overlapping (the later by base, then file name, cut), region files or segments at one base from one file with different protections (none mapped: no rule picks one; ARCH-AUDIT-2a2 fix round 2), a region over a module (the module kept), a thread listed twice (the first kept), observations at one base disagreeing on the entry |
 //! | `PE0286` | `dump-folder-producer-edits` | Note | per folder: the producer's edits by kind and count, how they were declared (the v2 list, the v1 profile), which were restored and which not, and the appendices kept apart |
@@ -2282,7 +2282,7 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: DUMP_FOLDER_FILE_LENGTH,
         name: "dump-folder-file-length",
-        severities: &[Severity::Degraded],
+        severities: &[Severity::Degraded, Severity::Note],
     },
     CodeEntry {
         code: DUMP_FOLDER_ENTRY_UNSETTLED,
