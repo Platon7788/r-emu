@@ -253,6 +253,20 @@
 //! | `PE0287` | `dump-folder-producer-finding` | Note / Degraded | the producer's own statements: `dump_status`, `capture.*` partial, not suspended (Degraded), skipped modules, uncaptured committed rows by `skip_reason`, `warnings[]` aggregated by the producer's code (a count and four examples), a context group claimed and not written |
 //! | `PE0288` | `dump-folder-field-unknown` | Note | a manifest field neither read, refused nor ignored by name, per path with a count; the census cap over the corpus is 0 |
 //! | `PE0289` | `dump-folder-file-hash-differs` | Degraded | in `SnapshotKey::mismatches` only, each `KeyMismatch::code()`: a file's computed SHA-256 differs from the one its manifest declares; the key is the computed one |
+//! | `PE0290` | `resource-directory-past-image` | Refused | [`PeResourceError::DirectoryOutsideImage`](crate::pe_resources::PeResourceError) — the resource directory's RVA and size overflow 32 bits or run past the mapped image (task R40, VectRE R40) |
+//! | `PE0291` | `resource-offset-past-directory` | Refused | [`PeResourceError::OffsetOutsideDirectory`](crate::pe_resources::PeResourceError) — a directory header, entry table, entry, name or data entry the tree names lies past the directory's declared size |
+//! | `PE0292` | `resource-directory-loop` | Refused | [`PeResourceError::Loop`](crate::pe_resources::PeResourceError) — a subdirectory reached a second time: the tree has no bottom |
+//! | `PE0293` | `resource-tree-too-deep` | Refused | [`PeResourceError::TooDeep`](crate::pe_resources::PeResourceError) — a subdirectory below the language level; the format's three levels are the depth cap |
+//! | `PE0294` | `resource-data-entry-misplaced` | Refused | [`PeResourceError::DataEntryAboveLanguage`](crate::pe_resources::PeResourceError) — a data entry at the type or name level, where a subdirectory belongs |
+//! | `PE0295` | `resource-id-too-wide` | Refused | [`PeResourceError::IdTooWide`](crate::pe_resources::PeResourceError) — an integer id that does not fit the format's 16 bits |
+//! | `PE0296` | `resource-language-named` | Refused | [`PeResourceError::NamedLanguage`](crate::pe_resources::PeResourceError) — a string name at the language level, where a `LANGID` belongs |
+//! | `PE0297` | `resource-data-past-image` | Refused | [`PeResourceError::DataPastImage`](crate::pe_resources::PeResourceError) — a leaf whose data runs past the mapped image |
+//! | `PE0298` | `resource-unreadable` | Refused | [`PeResourceError::Unreadable`](crate::pe_resources::PeResourceError) — the byte source would not hand out bytes the tree or the version block names (guest memory, a source R31 feeds) |
+//! | `PE0299` | `resource-walk-ceiling` | Refused | [`PeResourceError::Ceiling`](crate::pe_resources::PeResourceError) — the walk reached `MAX_RESOURCE_ENTRIES` entries or `MAX_RESOURCE_NAME_UNITS` name units; refused, never a prefix |
+//! | `PE0300` | `version-info-truncated` | Refused | [`PeResourceError::VersionTruncated`](crate::pe_resources::PeResourceError) — the `VS_VERSIONINFO` leaf ends before the header or the length its root block declares |
+//! | `PE0301` | `version-info-length-lies` | Refused | [`PeResourceError::VersionLengthLies`](crate::pe_resources::PeResourceError) — a block's `wLength` is shorter than its own header or runs past its parent, or its `wValueLength` runs past its block |
+//! | `PE0302` | `version-info-key` | Refused | [`PeResourceError::VersionKey`](crate::pe_resources::PeResourceError) — the root key is not `VS_VERSION_INFO`, or a key is not NUL-terminated inside its block |
+//! | `PE0303` | `version-translation-odd-length` | Refused | [`PeResourceError::TranslationOddLength`](crate::pe_resources::PeResourceError) — a `Translation` value whose length is not a whole number of four-byte (LANGID, codepage) pairs |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1167,6 +1181,39 @@ pub const DUMP_FOLDER_FIELD_UNKNOWN: &str = "PE0288";
 /// [`KeyMismatch::code`](crate::process_snapshot::KeyMismatch::code), never
 /// into a snapshot's diagnostics (the key is computed after the snapshot).
 pub const DUMP_FOLDER_FILE_HASH_DIFFERS: &str = "PE0289";
+
+// Task R40 (VectRE request R40, the first slice of R31): the resource tree's
+// refusals and the `VS_VERSIONINFO` block's, one per `PeResourceError`
+// variant, `PE0290`..`PE0303`.
+
+/// `PE0290`. The resource directory runs past the mapped image.
+pub const RESOURCE_DIRECTORY_PAST_IMAGE: &str = "PE0290";
+/// `PE0291`. Something the resource tree names lies past the directory.
+pub const RESOURCE_OFFSET_PAST_DIRECTORY: &str = "PE0291";
+/// `PE0292`. The resource tree loops.
+pub const RESOURCE_DIRECTORY_LOOP: &str = "PE0292";
+/// `PE0293`. A subdirectory below the language level.
+pub const RESOURCE_TREE_TOO_DEEP: &str = "PE0293";
+/// `PE0294`. A data entry where a subdirectory belongs.
+pub const RESOURCE_DATA_ENTRY_MISPLACED: &str = "PE0294";
+/// `PE0295`. An integer id wider than 16 bits.
+pub const RESOURCE_ID_TOO_WIDE: &str = "PE0295";
+/// `PE0296`. A string name at the language level.
+pub const RESOURCE_LANGUAGE_NAMED: &str = "PE0296";
+/// `PE0297`. A leaf's data runs past the mapped image.
+pub const RESOURCE_DATA_PAST_IMAGE: &str = "PE0297";
+/// `PE0298`. The byte source would not hand out bytes the tree names.
+pub const RESOURCE_UNREADABLE: &str = "PE0298";
+/// `PE0299`. The walk reached one of its ceilings.
+pub const RESOURCE_WALK_CEILING: &str = "PE0299";
+/// `PE0300`. The `VS_VERSIONINFO` leaf is shorter than its root declares.
+pub const VERSION_INFO_TRUNCATED: &str = "PE0300";
+/// `PE0301`. A version block's `wLength` or `wValueLength` lies.
+pub const VERSION_INFO_LENGTH_LIES: &str = "PE0301";
+/// `PE0302`. The version block's root key is wrong, or a key unterminated.
+pub const VERSION_INFO_KEY: &str = "PE0302";
+/// `PE0303`. A `Translation` value that is not whole four-byte pairs.
+pub const VERSION_TRANSLATION_ODD_LENGTH: &str = "PE0303";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2264,6 +2311,76 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "dump-folder-file-hash-differs",
         severities: &[Severity::Degraded],
     },
+    CodeEntry {
+        code: RESOURCE_DIRECTORY_PAST_IMAGE,
+        name: "resource-directory-past-image",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_OFFSET_PAST_DIRECTORY,
+        name: "resource-offset-past-directory",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_DIRECTORY_LOOP,
+        name: "resource-directory-loop",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_TREE_TOO_DEEP,
+        name: "resource-tree-too-deep",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_DATA_ENTRY_MISPLACED,
+        name: "resource-data-entry-misplaced",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_ID_TOO_WIDE,
+        name: "resource-id-too-wide",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_LANGUAGE_NAMED,
+        name: "resource-language-named",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_DATA_PAST_IMAGE,
+        name: "resource-data-past-image",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_UNREADABLE,
+        name: "resource-unreadable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: RESOURCE_WALK_CEILING,
+        name: "resource-walk-ceiling",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: VERSION_INFO_TRUNCATED,
+        name: "version-info-truncated",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: VERSION_INFO_LENGTH_LIES,
+        name: "version-info-length-lies",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: VERSION_INFO_KEY,
+        name: "version-info-key",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: VERSION_TRANSLATION_ODD_LENGTH,
+        name: "version-translation-odd-length",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -2476,6 +2593,13 @@ mod tests {
             known_code("PE0219"),
             None,
             "MODSRC's block starts at PE0220; PE0190..PE0197 (K2) and PE0200..PE0212 (WOW64-CTX) belong to other strands and PE0213..PE0219 are unissued"
+        );
+        assert_eq!(known_code("PE0290"), Some("PE0290"));
+        assert_eq!(known_code("PE0303"), Some("PE0303"));
+        assert_eq!(
+            known_code("PE0304"),
+            None,
+            "R40 issued PE0290..PE0303, one per PeResourceError variant, nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

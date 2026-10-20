@@ -166,6 +166,13 @@ const CODE_MAPS: &[(&str, &str, usize, &[Sev], &str)] = &[
         "RELOCATION_SITES_CAPPED, the one PE0xxx code a LoadNote carries; From<LoadNote> writes it Severity::Degraded",
     ),
     (
+        "pe_resources.rs",
+        "PeResourceError::code",
+        14,
+        &[Refused],
+        "PeResourceError::to_refusal writes it Severity::Refused; a refused version block is VersionInfoState::Refused, which carries the error and writes no Diagnostics (task R40)",
+    ),
+    (
         "teb_worlds.rs",
         "TebRefusal::code",
         10,
@@ -322,6 +329,12 @@ const FORWARDS: &[(&str, &str, usize, Source)] = &[
         "PeDebugError::to_refusal",
         1,
         Source::Map("PeDebugError::code", Refused),
+    ),
+    (
+        "pe_resources.rs",
+        "PeResourceError::to_refusal",
+        1,
+        Source::Map("PeResourceError::code", Refused),
     ),
     (
         "pe_image.rs",

@@ -358,6 +358,36 @@ pub const MAX_EMBEDDED_IMAGE_SCAN_BYTES: u64 = 256 << 20;
 ///
 /// Enforced by `pe_resources.rs` (`embedded_images`).
 pub const MAX_EMBEDDED_IMAGES: usize = 4096;
+
+/// The most directory entries one walk of a resource tree visits:
+/// 1,048,576 (task R40).
+///
+/// Each entry is eight bytes the directory holds, and a directory is
+/// visited once (a second visit is the `PE0292` loop), so the count is
+/// already bounded by the directory's size; the cap bounds the *work* of a
+/// directory that declares many megabytes of entries, refused as `PE0299`
+/// rather than walked or cut short. The most entries on this host's
+/// System32 and SysWOW64 are in the host oracle's printout
+/// (`tests/pe_resource_facts_host_oracle.rs`), far under the cap.
+///
+/// Enforced by `pe_resources.rs` (`walk_resource_directory` and every door
+/// over it).
+pub const MAX_RESOURCE_ENTRIES: u32 = 1 << 20;
+
+/// The most UTF-16 units of type and name strings one walk of a resource
+/// tree decodes and hands out, summed over every leaf: 1,048,576 (task R40).
+///
+/// A leaf carries its type's and its name's string, and one string of up
+/// to 65,535 units can be named by every entry of a directory, so the names
+/// a walk hands out are not bounded by the directory's size: 16 leaves
+/// under one 65,535-unit type name are a million units from a few
+/// kilobytes. This cap is that memory and work bound, refused as `PE0299`.
+/// The most any image of this host's System32 and SysWOW64 hands out is in
+/// the host oracle's printout (`tests/pe_resource_facts_host_oracle.rs`).
+///
+/// Enforced by `pe_resources.rs` (`walk_resource_directory` and every door
+/// over it).
+pub const MAX_RESOURCE_NAME_UNITS: u64 = 1 << 20;
 /// The most EH states (unwind-map entries) a C++ `FuncInfo` is read with:
 /// 65,536.
 ///
@@ -2387,6 +2417,9 @@ mod tests {
             "MAX_STRING_TABLE_BLOCK_SIZE",
             "MAX_EMBEDDED_IMAGE_SCAN_BYTES",
             "MAX_EMBEDDED_IMAGES",
+            // Task R40: the resource walk's work and name ceilings.
+            "MAX_RESOURCE_ENTRIES",
+            "MAX_RESOURCE_NAME_UNITS",
             // Wave 6 task 7 (imports out of a dump, forwarders, the API
             // set). Appended for the convention's sake rather than for a
             // ratchet: this list is an anti-vacuity floor, and

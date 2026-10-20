@@ -73,10 +73,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use object::pe;
 
-use crate::diagnostics::{self, Diagnostics, Refusal};
+use crate::diagnostics::{self, Diagnostics, Refusal, Severity};
 use crate::pe_image::{PeImage, SparseImage};
 
 /// `RT_STRING`: string-table blocks of sixteen strings each.
@@ -236,49 +236,53 @@ pub struct PeResource {
 /// three levels Windows walks, or loops back on itself is an error naming the
 /// offset, never a shorter list.
 pub fn read_pe_resources(image: &PeImage) -> Result<Vec<PeResource>> {
+    read_pe_resources_typed(image).map_err(anyhow::Error::from)
+}
+
+/// [`read_pe_resources`] with its refusal typed and coded
+/// ([`PeResourceError`], `PE0290`..`PE0299`; task R40). The `anyhow` door's
+/// error is this one, downcastable, with the same sentence.
+pub fn read_pe_resources_typed(image: &PeImage) -> Result<Vec<PeResource>, PeResourceError> {
     let Some((directory_rva, directory_size)) =
         image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_RESOURCE)
     else {
         return Ok(Vec::new());
     };
-    let start = directory_rva as usize;
-    let end = start.checked_add(directory_size as usize).ok_or_else(|| {
-        anyhow::anyhow!(
-            "resource directory size {directory_size:#x} at RVA {directory_rva:#x} overflows"
-        )
-    })?;
     let bytes = image.image();
-    if end > bytes.len() {
-        bail!(
-            "resource directory at RVA {directory_rva:#x} size {directory_size:#x} runs past the mapped image ({} bytes)",
-            bytes.len()
-        );
+    let image_len = bytes.len() as u64;
+    if u64::from(directory_rva) + u64::from(directory_size) > image_len {
+        return Err(PeResourceError::DirectoryOutsideImage {
+            rva: directory_rva,
+            size: directory_size,
+            image_len: Some(image_len),
+        });
     }
-    let resources = walk_resource_directory(directory_rva, directory_size, &mut |rva, buffer| {
-        // The walker has already checked that `[rva, rva + len)` lies inside
-        // the directory, which lies inside the image, so the read cannot
-        // fail; read through the image, the directory is never copied whole
-        // (task FUZZ-F1: its size is a number the file declares).
-        let read = bytes.copy_into(rva as usize, buffer);
-        debug_assert!(read, "inside the directory");
-        Ok(())
-    })?;
+    let resources =
+        walk_resource_directory_typed(directory_rva, directory_size, &mut |rva, buffer| {
+            // The walker has already checked that `[rva, rva + len)` lies
+            // inside the directory, which lies inside the image, so the read
+            // cannot fail; read through the image, the directory is never
+            // copied whole (task FUZZ-F1: its size is a number the file
+            // declares).
+            let read = bytes.copy_into(rva as usize, buffer);
+            debug_assert!(read, "inside the directory");
+            Ok(())
+        })?;
     // A data entry's bytes are what a caller slices the image with, so an
     // entry whose data runs past the image is refused here rather than
     // returned for the slice to panic on.
     for resource in &resources {
         let data_end = u64::from(resource.data_rva) + u64::from(resource.size);
-        if data_end > bytes.len() as u64 {
-            bail!(
-                "the resource {} / {} / language {:#06x} has its IMAGE_RESOURCE_DATA_ENTRY at RVA {:#x} pointing at {} bytes of data at RVA {:#x}, which runs past the mapped image ({} bytes)",
-                resource.kind,
-                resource.name,
-                resource.language,
-                resource.entry_rva,
-                resource.size,
-                resource.data_rva,
-                bytes.len()
-            );
+        if data_end > image_len {
+            return Err(PeResourceError::DataPastImage {
+                kind: resource.kind.clone(),
+                name: resource.name.clone(),
+                language: resource.language,
+                entry_rva: resource.entry_rva,
+                data_rva: resource.data_rva,
+                size: resource.size,
+                image_len,
+            });
         }
     }
     Ok(resources)
@@ -289,23 +293,47 @@ pub fn read_pe_resources(image: &PeImage) -> Result<Vec<PeResource>> {
 /// and is only ever asked for ranges inside the directory.
 ///
 /// This is the one walker behind both [`read_pe_resources`] (the mapped
-/// image) and the `FindResource` shims (guest memory). Every offset the tree
-/// names is checked against `directory_size` **before** it is read, so `read`
-/// never sees a range the directory did not declare; a directory offset seen
-/// twice is a loop and is refused naming it.
+/// image) and the `FindResource` shims (guest memory), and behind
+/// [`resource_facts`] and [`resource_facts_from`] (task R40). Every offset
+/// the tree names is checked against `directory_size` **before** it is
+/// read, so `read` never sees a range the directory did not declare; a
+/// directory offset seen twice is a loop and is refused naming it. The
+/// error downcasts to [`PeResourceError`];
+/// [`walk_resource_directory_typed`] answers it typed.
 pub fn walk_resource_directory(
     directory_rva: u32,
     directory_size: u32,
     read: &mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
 ) -> Result<Vec<PeResource>> {
+    walk_resource_directory_typed(directory_rva, directory_size, read).map_err(anyhow::Error::from)
+}
+
+/// [`walk_resource_directory`] with its refusal typed and coded.
+///
+/// The walk's bounds, each a coded refusal and never a shorter list: the
+/// format's three levels are the depth cap (`PE0293`, `PE0294`); a
+/// directory visited twice is a loop (`PE0292`); every offset is held to
+/// the directory's declared size before it is read (`PE0291`); and the
+/// work is capped at [`MAX_RESOURCE_ENTRIES`](crate::limits::MAX_RESOURCE_ENTRIES)
+/// entries visited and
+/// [`MAX_RESOURCE_NAME_UNITS`](crate::limits::MAX_RESOURCE_NAME_UNITS)
+/// name units handed out (`PE0299`). A `read` that fails is `PE0298`,
+/// carrying `read`'s own sentence.
+pub fn walk_resource_directory_typed(
+    directory_rva: u32,
+    directory_size: u32,
+    read: &mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
+) -> Result<Vec<PeResource>, PeResourceError> {
     // Every RVA the walk forms is `directory_rva + offset` with
     // `offset + len <= directory_size`, so this one check is what keeps the
     // rest of the arithmetic below inside `u32` — the guest path takes both
     // numbers straight from the guest's own data directory.
     if directory_rva.checked_add(directory_size).is_none() {
-        bail!(
-            "the resource directory at RVA {directory_rva:#x} declares a size of {directory_size:#x}, which runs past the 32-bit address space"
-        );
+        return Err(PeResourceError::DirectoryOutsideImage {
+            rva: directory_rva,
+            size: directory_size,
+            image_len: None,
+        });
     }
     let mut walk = Walk {
         directory_rva,
@@ -313,6 +341,8 @@ pub fn walk_resource_directory(
         read,
         visited: BTreeSet::new(),
         out: Vec::new(),
+        entries: 0,
+        name_units: 0,
     };
     walk.directory(0, 0, None, None)?;
     Ok(walk.out)
@@ -326,47 +356,89 @@ struct Walk<'r> {
     read: &'r mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
     visited: BTreeSet<u32>,
     out: Vec<PeResource>,
+    /// Directory entries visited so far, against `MAX_RESOURCE_ENTRIES`.
+    entries: u32,
+    /// UTF-16 units of names decoded and handed out so far, against
+    /// `MAX_RESOURCE_NAME_UNITS`.
+    name_units: u64,
+}
+
+/// The UTF-16 units of `id` when it is a name: what a leaf carrying it
+/// costs against `MAX_RESOURCE_NAME_UNITS`.
+fn name_units(id: Option<&ResourceId>) -> u64 {
+    match id {
+        Some(ResourceId::Name(text)) => text.encode_utf16().count() as u64,
+        _ => 0,
+    }
 }
 
 impl Walk<'_> {
     /// `len` bytes at root-relative `offset`, refused if they do not fit in
     /// the directory.
-    fn bytes(&mut self, offset: u32, len: u32, what: &str) -> Result<Vec<u8>> {
+    fn bytes(
+        &mut self,
+        offset: u32,
+        len: u32,
+        what: ResourcePart,
+    ) -> Result<Vec<u8>, PeResourceError> {
         self.check(offset, len, what)?;
         let mut buffer = vec![0u8; len as usize];
-        (self.read)(self.directory_rva + offset, &mut buffer)?;
+        let rva = self.directory_rva + offset;
+        (self.read)(rva, &mut buffer).map_err(|error| PeResourceError::Unreadable {
+            rva,
+            len,
+            reason: format!("{error:#}"),
+        })?;
         Ok(buffer)
     }
 
     /// Refuse `[offset, offset + len)` unless it lies inside the directory.
-    fn check(&self, offset: u32, len: u32, what: &str) -> Result<()> {
+    fn check(&self, offset: u32, len: u32, what: ResourcePart) -> Result<(), PeResourceError> {
         let inside = offset
             .checked_add(len)
             .is_some_and(|end| end <= self.directory_size);
         if !inside {
-            bail!(
-                "the resource directory at RVA {:#x} names {what} at offset {offset:#x} ({len} bytes), past its declared size of {:#x}",
-                self.directory_rva,
-                self.directory_size
-            );
+            return Err(PeResourceError::OffsetOutsideDirectory {
+                directory_rva: self.directory_rva,
+                directory_size: self.directory_size,
+                what,
+                offset,
+                len,
+            });
         }
         Ok(())
     }
 
-    fn u16_at(&mut self, offset: u32, what: &str) -> Result<u16> {
-        let bytes = self.bytes(offset, 2, what)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn u32_at(&mut self, offset: u32, what: &str) -> Result<u32> {
+    fn u32_at(&mut self, offset: u32, what: ResourcePart) -> Result<u32, PeResourceError> {
         let bytes = self.bytes(offset, 4, what)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
+    /// Charge `units` name units to the walk, refusing past the ceiling.
+    fn charge_names(&mut self, units: u64) -> Result<(), PeResourceError> {
+        self.name_units = self.name_units.saturating_add(units);
+        let cap = crate::limits::MAX_RESOURCE_NAME_UNITS;
+        if self.name_units > cap {
+            return Err(PeResourceError::Ceiling {
+                ceiling: ResourceCeiling::NameUnits,
+                cap,
+            });
+        }
+        Ok(())
+    }
+
     /// The `IMAGE_RESOURCE_DIR_STRING_U` at `offset`.
-    fn string_at(&mut self, offset: u32) -> Result<String> {
-        let length = self.u16_at(offset, "a resource name's length")?;
-        let bytes = self.bytes(offset + 2, 2 * u32::from(length), "a resource name")?;
+    fn string_at(&mut self, offset: u32) -> Result<String, PeResourceError> {
+        let length = self.bytes(offset, 2, ResourcePart::NameLength)?;
+        let length = u16::from_le_bytes([length[0], length[1]]);
+        // Charged before the units are read, so a name the ceiling refuses
+        // costs nothing.
+        self.charge_names(u64::from(length))?;
+        let bytes = self.bytes(
+            offset.saturating_add(2),
+            2 * u32::from(length),
+            ResourcePart::Name,
+        )?;
         let units: Vec<u16> = bytes
             .as_chunks::<2>()
             .0
@@ -377,7 +449,7 @@ impl Walk<'_> {
     }
 
     /// The id or name an entry's `Name` field carries.
-    fn id_at(&mut self, value: u32, offset: u32) -> Result<ResourceId> {
+    fn id_at(&mut self, value: u32, offset: u32) -> Result<ResourceId, PeResourceError> {
         if value & RESOURCE_HIGH_BIT != 0 {
             return Ok(ResourceId::Name(
                 self.string_at(value & !RESOURCE_HIGH_BIT)?,
@@ -385,10 +457,11 @@ impl Walk<'_> {
         }
         match u16::try_from(value) {
             Ok(id) => Ok(ResourceId::Id(id)),
-            Err(_) => bail!(
-                "the resource directory entry at offset {offset:#x} (RVA {:#x}) carries id {value:#x}, which does not fit the 16-bit id the format defines",
-                self.directory_rva + offset
-            ),
+            Err(_) => Err(PeResourceError::IdTooWide {
+                directory_rva: self.directory_rva,
+                entry: offset,
+                value,
+            }),
         }
     }
 
@@ -400,15 +473,14 @@ impl Walk<'_> {
         level: u8,
         kind: Option<ResourceId>,
         name: Option<ResourceId>,
-    ) -> Result<()> {
+    ) -> Result<(), PeResourceError> {
         if !self.visited.insert(offset) {
-            bail!(
-                "the resource directory at RVA {:#x} loops: the subdirectory at offset {offset:#x} (RVA {:#x}) is reached a second time, through its own descendants, so the tree has no bottom and is refused rather than followed",
-                self.directory_rva,
-                self.directory_rva + offset
-            );
+            return Err(PeResourceError::Loop {
+                directory_rva: self.directory_rva,
+                offset,
+            });
         }
-        let header = self.bytes(offset, DIRECTORY_HEADER_SIZE, "a directory header")?;
+        let header = self.bytes(offset, DIRECTORY_HEADER_SIZE, ResourcePart::DirectoryHeader)?;
         let named = u16::from_le_bytes([header[12], header[13]]);
         let ids = u16::from_le_bytes([header[14], header[15]]);
         let entries = u32::from(named) + u32::from(ids);
@@ -419,13 +491,23 @@ impl Walk<'_> {
         self.check(
             offset + DIRECTORY_HEADER_SIZE,
             entries * DIRECTORY_ENTRY_SIZE,
-            "a directory's entry table",
+            ResourcePart::EntryTable,
         )?;
+        // The work ceiling, charged for the whole table before any of it is
+        // walked.
+        self.entries = self.entries.saturating_add(entries);
+        let cap = crate::limits::MAX_RESOURCE_ENTRIES;
+        if self.entries > cap {
+            return Err(PeResourceError::Ceiling {
+                ceiling: ResourceCeiling::Entries,
+                cap: u64::from(cap),
+            });
+        }
 
         for index in 0..entries {
             let at = offset + DIRECTORY_HEADER_SIZE + index * DIRECTORY_ENTRY_SIZE;
-            let id_value = self.u32_at(at, "a directory entry")?;
-            let target = self.u32_at(at + 4, "a directory entry")?;
+            let id_value = self.u32_at(at, ResourcePart::Entry)?;
+            let target = self.u32_at(at + 4, ResourcePart::Entry)?;
             let id = self.id_at(id_value, at)?;
             let is_subdirectory = target & RESOURCE_HIGH_BIT != 0;
             let target = target & !RESOURCE_HIGH_BIT;
@@ -436,15 +518,21 @@ impl Walk<'_> {
                 (2, false) => {
                     let language = match id {
                         ResourceId::Id(language) => language,
-                        ResourceId::Name(text) => bail!(
-                            "the resource directory entry at offset {at:#x} (RVA {:#x}) sits at the language level and carries the string name {text:?}; a language is an integer id",
-                            self.directory_rva + at
-                        ),
+                        ResourceId::Name(text) => {
+                            return Err(PeResourceError::NamedLanguage {
+                                directory_rva: self.directory_rva,
+                                entry: at,
+                                name: text,
+                            });
+                        }
                     };
-                    let entry = self.bytes(target, DATA_ENTRY_SIZE, "a data entry")?;
+                    let entry = self.bytes(target, DATA_ENTRY_SIZE, ResourcePart::DataEntry)?;
                     let field = |at: usize| {
                         u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
                     };
+                    // Each leaf carries its own copy of its type's and its
+                    // name's string: charged here, before the copy.
+                    self.charge_names(name_units(kind.as_ref()) + name_units(name.as_ref()))?;
                     self.out.push(PeResource {
                         kind: kind.clone().expect("level 2 is under a type"),
                         name: name.clone().expect("level 2 is under a name"),
@@ -455,18 +543,892 @@ impl Walk<'_> {
                         entry_rva: self.directory_rva + target,
                     });
                 }
-                (_, true) => bail!(
-                    "the resource directory entry at offset {at:#x} (RVA {:#x}) names a subdirectory at offset {target:#x} below the language level; the format has {LEVELS} levels — type, name, language — and Windows walks no further",
-                    self.directory_rva + at
-                ),
-                (_, false) => bail!(
-                    "the resource directory entry at offset {at:#x} (RVA {:#x}) names a data entry at offset {target:#x} at level {level} of the tree, where a subdirectory belongs; a resource has a type, a name and a language before it has data",
-                    self.directory_rva + at
-                ),
+                (_, true) => {
+                    return Err(PeResourceError::TooDeep {
+                        directory_rva: self.directory_rva,
+                        entry: at,
+                        target,
+                    });
+                }
+                (_, false) => {
+                    return Err(PeResourceError::DataEntryAboveLanguage {
+                        directory_rva: self.directory_rva,
+                        entry: at,
+                        target,
+                        level,
+                    });
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Which bytes of a resource directory a [`PeResourceError::OffsetOutsideDirectory`]
+/// is about.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ResourcePart {
+    /// A sixteen-byte `IMAGE_RESOURCE_DIRECTORY`.
+    DirectoryHeader,
+    /// A directory's table of eight-byte entries, as its counts declare it.
+    EntryTable,
+    /// One `IMAGE_RESOURCE_DIRECTORY_ENTRY`.
+    Entry,
+    /// An `IMAGE_RESOURCE_DIR_STRING_U`'s `u16` length.
+    NameLength,
+    /// An `IMAGE_RESOURCE_DIR_STRING_U`'s characters.
+    Name,
+    /// A sixteen-byte `IMAGE_RESOURCE_DATA_ENTRY`.
+    DataEntry,
+}
+
+impl fmt::Display for ResourcePart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ResourcePart::DirectoryHeader => "a directory header",
+            ResourcePart::EntryTable => "a directory's entry table",
+            ResourcePart::Entry => "a directory entry",
+            ResourcePart::NameLength => "a resource name's length",
+            ResourcePart::Name => "a resource name",
+            ResourcePart::DataEntry => "a data entry",
+        })
+    }
+}
+
+/// Which work ceiling a [`PeResourceError::Ceiling`] names.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ResourceCeiling {
+    /// [`MAX_RESOURCE_ENTRIES`](crate::limits::MAX_RESOURCE_ENTRIES)
+    /// directory entries visited.
+    Entries,
+    /// [`MAX_RESOURCE_NAME_UNITS`](crate::limits::MAX_RESOURCE_NAME_UNITS)
+    /// UTF-16 units of names handed out.
+    NameUnits,
+}
+
+/// Why a resource tree, or its `VS_VERSIONINFO` block, was refused — one
+/// variant per refusal, each with its own diagnostics code
+/// ([`PeResourceError::code`], `PE0290`..`PE0303`; task R40, VectRE request
+/// R40).
+///
+/// `PE0290`..`PE0299` refuse the tree: [`read_pe_resources_typed`],
+/// [`walk_resource_directory_typed`], [`resource_facts`] and
+/// [`resource_facts_from`] answer no leaf. `PE0300`..`PE0303` — and a
+/// `PE0298` while the version block is read — refuse only the version
+/// block: [`resource_facts`] answers the languages beside
+/// [`VersionInfoState::Refused`].
+///
+/// `Display` for the tree's variants is the sentence the `anyhow` doors
+/// printed before task R40, so text a caller matched still matches; the
+/// `anyhow` doors' errors downcast to this type.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PeResourceError {
+    /// `PE0290`: the directory's `rva + size` overflows a 32-bit RVA
+    /// (`image_len` is `None`) or runs past the mapped image.
+    #[non_exhaustive]
+    DirectoryOutsideImage {
+        /// The directory's RVA.
+        rva: u32,
+        /// Its declared size.
+        size: u32,
+        /// The mapped image's length, when the refusal is against one.
+        image_len: Option<u64>,
+    },
+    /// `PE0291`: something the tree names lies past the directory's
+    /// declared size — an entry pointing outside the section.
+    #[non_exhaustive]
+    OffsetOutsideDirectory {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// Its declared size.
+        directory_size: u32,
+        /// What was named.
+        what: ResourcePart,
+        /// Its root-relative offset.
+        offset: u32,
+        /// Its length in bytes.
+        len: u32,
+    },
+    /// `PE0292`: a subdirectory reached a second time.
+    #[non_exhaustive]
+    Loop {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// The subdirectory's root-relative offset.
+        offset: u32,
+    },
+    /// `PE0293`: a subdirectory below the language level.
+    #[non_exhaustive]
+    TooDeep {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// The entry's root-relative offset.
+        entry: u32,
+        /// The subdirectory it names.
+        target: u32,
+    },
+    /// `PE0294`: a data entry at the type or name level.
+    #[non_exhaustive]
+    DataEntryAboveLanguage {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// The entry's root-relative offset.
+        entry: u32,
+        /// The data entry it names.
+        target: u32,
+        /// 0 (type) or 1 (name).
+        level: u8,
+    },
+    /// `PE0295`: an integer id that does not fit 16 bits.
+    #[non_exhaustive]
+    IdTooWide {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// The entry's root-relative offset.
+        entry: u32,
+        /// The id it carries.
+        value: u32,
+    },
+    /// `PE0296`: a string name at the language level.
+    #[non_exhaustive]
+    NamedLanguage {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// The entry's root-relative offset.
+        entry: u32,
+        /// The name it carries.
+        name: String,
+    },
+    /// `PE0297`: a leaf whose data runs past the mapped image.
+    #[non_exhaustive]
+    DataPastImage {
+        /// The leaf's type.
+        kind: ResourceId,
+        /// The leaf's name.
+        name: ResourceId,
+        /// The leaf's language.
+        language: u16,
+        /// The RVA of its `IMAGE_RESOURCE_DATA_ENTRY`.
+        entry_rva: u32,
+        /// The RVA of its data.
+        data_rva: u32,
+        /// Its declared size.
+        size: u32,
+        /// The mapped image's length.
+        image_len: u64,
+    },
+    /// `PE0298`: the byte source would not hand out `len` bytes at `rva`.
+    #[non_exhaustive]
+    Unreadable {
+        /// The RVA asked for.
+        rva: u32,
+        /// The bytes asked for.
+        len: u32,
+        /// The source's own sentence.
+        reason: String,
+    },
+    /// `PE0299`: the walk reached a work ceiling.
+    #[non_exhaustive]
+    Ceiling {
+        /// Which.
+        ceiling: ResourceCeiling,
+        /// Its value.
+        cap: u64,
+    },
+    /// `PE0300`: the `VS_VERSIONINFO` leaf holds `available` bytes, fewer
+    /// than the `needed` its header (six bytes) or its root `wLength`
+    /// declares.
+    #[non_exhaustive]
+    VersionTruncated {
+        /// The leaf's data RVA.
+        data_rva: u32,
+        /// The leaf's size.
+        available: u32,
+        /// What the block needs.
+        needed: u32,
+    },
+    /// `PE0301`: the block at offset `at` of the version data declares a
+    /// `wLength` shorter than its own six-byte header or longer than the
+    /// `room` its parent leaves it, or a `wValueLength` whose value runs
+    /// past its block.
+    #[non_exhaustive]
+    VersionLengthLies {
+        /// The leaf's data RVA.
+        data_rva: u32,
+        /// The block's offset in the version data.
+        at: u32,
+        /// Its `wLength`.
+        length: u16,
+        /// Its `wValueLength`.
+        value_length: u16,
+        /// The bytes its parent has left for it.
+        room: u32,
+    },
+    /// `PE0302`: the root block's key is not `VS_VERSION_INFO`, or the key
+    /// of the block at `at` is not NUL-terminated inside its block
+    /// (`terminated` false).
+    #[non_exhaustive]
+    VersionKey {
+        /// The leaf's data RVA.
+        data_rva: u32,
+        /// The block's offset in the version data.
+        at: u32,
+        /// The key as read.
+        found: String,
+        /// Whether a NUL ended it inside the block.
+        terminated: bool,
+    },
+    /// `PE0303`: the `Translation` value at `at` is `length` bytes, not a
+    /// whole number of four-byte (LANGID, codepage) pairs.
+    #[non_exhaustive]
+    TranslationOddLength {
+        /// The leaf's data RVA.
+        data_rva: u32,
+        /// The `Var` block's offset in the version data.
+        at: u32,
+        /// Its `wValueLength`, in bytes.
+        length: u16,
+    },
+}
+
+impl PeResourceError {
+    /// The diagnostics code, one per variant: `PE0290`..`PE0303`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            PeResourceError::DirectoryOutsideImage { .. } => {
+                diagnostics::RESOURCE_DIRECTORY_PAST_IMAGE
+            }
+            PeResourceError::OffsetOutsideDirectory { .. } => {
+                diagnostics::RESOURCE_OFFSET_PAST_DIRECTORY
+            }
+            PeResourceError::Loop { .. } => diagnostics::RESOURCE_DIRECTORY_LOOP,
+            PeResourceError::TooDeep { .. } => diagnostics::RESOURCE_TREE_TOO_DEEP,
+            PeResourceError::DataEntryAboveLanguage { .. } => {
+                diagnostics::RESOURCE_DATA_ENTRY_MISPLACED
+            }
+            PeResourceError::IdTooWide { .. } => diagnostics::RESOURCE_ID_TOO_WIDE,
+            PeResourceError::NamedLanguage { .. } => diagnostics::RESOURCE_LANGUAGE_NAMED,
+            PeResourceError::DataPastImage { .. } => diagnostics::RESOURCE_DATA_PAST_IMAGE,
+            PeResourceError::Unreadable { .. } => diagnostics::RESOURCE_UNREADABLE,
+            PeResourceError::Ceiling { .. } => diagnostics::RESOURCE_WALK_CEILING,
+            PeResourceError::VersionTruncated { .. } => diagnostics::VERSION_INFO_TRUNCATED,
+            PeResourceError::VersionLengthLies { .. } => diagnostics::VERSION_INFO_LENGTH_LIES,
+            PeResourceError::VersionKey { .. } => diagnostics::VERSION_INFO_KEY,
+            PeResourceError::TranslationOddLength { .. } => {
+                diagnostics::VERSION_TRANSLATION_ODD_LENGTH
+            }
+        }
+    }
+
+    /// The refusal as a [`Refusal`]: `Refused`, subject `resource
+    /// directory` (or `VS_VERSIONINFO` for `PE0300`..`PE0303`), this
+    /// sentence and [`code`](Self::code).
+    pub fn to_refusal(&self) -> Refusal {
+        let subject = match self {
+            PeResourceError::VersionTruncated { .. }
+            | PeResourceError::VersionLengthLies { .. }
+            | PeResourceError::VersionKey { .. }
+            | PeResourceError::TranslationOddLength { .. } => "VS_VERSIONINFO",
+            _ => "resource directory",
+        };
+        Refusal::new(Severity::Refused, subject, self.to_string(), self.code())
+    }
+}
+
+impl fmt::Display for PeResourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use PeResourceError as E;
+        match self {
+            E::DirectoryOutsideImage {
+                rva,
+                size,
+                image_len: None,
+            } => write!(
+                f,
+                "the resource directory at RVA {rva:#x} declares a size of {size:#x}, which runs past the 32-bit address space"
+            ),
+            E::DirectoryOutsideImage {
+                rva,
+                size,
+                image_len: Some(len),
+            } => write!(
+                f,
+                "resource directory at RVA {rva:#x} size {size:#x} runs past the mapped image ({len} bytes)"
+            ),
+            E::OffsetOutsideDirectory {
+                directory_rva,
+                directory_size,
+                what,
+                offset,
+                len,
+            } => write!(
+                f,
+                "the resource directory at RVA {directory_rva:#x} names {what} at offset {offset:#x} ({len} bytes), past its declared size of {directory_size:#x}"
+            ),
+            E::Loop {
+                directory_rva,
+                offset,
+            } => write!(
+                f,
+                "the resource directory at RVA {directory_rva:#x} loops: the subdirectory at offset {offset:#x} (RVA {:#x}) is reached a second time, through its own descendants, so the tree has no bottom and is refused rather than followed",
+                u64::from(*directory_rva) + u64::from(*offset)
+            ),
+            E::TooDeep {
+                directory_rva,
+                entry,
+                target,
+            } => write!(
+                f,
+                "the resource directory entry at offset {entry:#x} (RVA {:#x}) names a subdirectory at offset {target:#x} below the language level; the format has {LEVELS} levels — type, name, language — and Windows walks no further",
+                u64::from(*directory_rva) + u64::from(*entry)
+            ),
+            E::DataEntryAboveLanguage {
+                directory_rva,
+                entry,
+                target,
+                level,
+            } => write!(
+                f,
+                "the resource directory entry at offset {entry:#x} (RVA {:#x}) names a data entry at offset {target:#x} at level {level} of the tree, where a subdirectory belongs; a resource has a type, a name and a language before it has data",
+                u64::from(*directory_rva) + u64::from(*entry)
+            ),
+            E::IdTooWide {
+                directory_rva,
+                entry,
+                value,
+            } => write!(
+                f,
+                "the resource directory entry at offset {entry:#x} (RVA {:#x}) carries id {value:#x}, which does not fit the 16-bit id the format defines",
+                u64::from(*directory_rva) + u64::from(*entry)
+            ),
+            E::NamedLanguage {
+                directory_rva,
+                entry,
+                name,
+            } => write!(
+                f,
+                "the resource directory entry at offset {entry:#x} (RVA {:#x}) sits at the language level and carries the string name {name:?}; a language is an integer id",
+                u64::from(*directory_rva) + u64::from(*entry)
+            ),
+            E::DataPastImage {
+                kind,
+                name,
+                language,
+                entry_rva,
+                data_rva,
+                size,
+                image_len,
+            } => write!(
+                f,
+                "the resource {kind} / {name} / language {language:#06x} has its IMAGE_RESOURCE_DATA_ENTRY at RVA {entry_rva:#x} pointing at {size} bytes of data at RVA {data_rva:#x}, which runs past the mapped image ({image_len} bytes)"
+            ),
+            E::Unreadable { rva, len, reason } => write!(
+                f,
+                "the resource bytes at RVA {rva:#x} ({len} bytes) could not be read: {reason}"
+            ),
+            E::Ceiling { ceiling, cap } => match ceiling {
+                ResourceCeiling::Entries => write!(
+                    f,
+                    "the resource directory declares more than MAX_RESOURCE_ENTRIES ({cap}) directory entries in all; the walk stopped and refused rather than return a prefix"
+                ),
+                ResourceCeiling::NameUnits => write!(
+                    f,
+                    "the resource directory's type and name strings come to more than MAX_RESOURCE_NAME_UNITS ({cap}) UTF-16 units over its leaves; the walk stopped and refused rather than return a prefix"
+                ),
+            },
+            E::VersionTruncated {
+                data_rva,
+                available,
+                needed,
+            } => write!(
+                f,
+                "the VS_VERSIONINFO resource at RVA {data_rva:#x} holds {available} bytes, fewer than the {needed} its header declares"
+            ),
+            E::VersionLengthLies {
+                data_rva,
+                at,
+                length,
+                value_length,
+                room,
+            } => write!(
+                f,
+                "the version block at offset {at:#x} of the VS_VERSIONINFO resource at RVA {data_rva:#x} declares wLength {length} and wValueLength {value_length}, which do not fit: a block is at least its six-byte header, at most the {room} bytes its parent leaves it, and its value lies inside it"
+            ),
+            E::VersionKey {
+                data_rva,
+                at,
+                found,
+                terminated: true,
+            } => write!(
+                f,
+                "the VS_VERSIONINFO resource at RVA {data_rva:#x} has the root key {found:?} at offset {at:#x}, not \"VS_VERSION_INFO\""
+            ),
+            E::VersionKey {
+                data_rva,
+                at,
+                found,
+                terminated: false,
+            } => write!(
+                f,
+                "the version block at offset {at:#x} of the VS_VERSIONINFO resource at RVA {data_rva:#x} has a key ({found:?}) that no NUL ends inside the block"
+            ),
+            E::TranslationOddLength {
+                data_rva,
+                at,
+                length,
+            } => write!(
+                f,
+                "the Translation value of the Var block at offset {at:#x} of the VS_VERSIONINFO resource at RVA {data_rva:#x} is {length} bytes, not a whole number of four-byte (LANGID, codepage) pairs"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeResourceError {}
+
+// ---------------------------------------------------------------------------
+// Resource facts — task R40 (VectRE request R40, the first slice of R31)
+// ---------------------------------------------------------------------------
+
+/// What an image's resources say about its language: every language the
+/// tree uses, with counts, and the `Translation` pairs of its
+/// `VS_VERSIONINFO` — what [`resource_facts`] and [`resource_facts_from`]
+/// answer (task R40).
+///
+/// An image with no resource directory is `leaves: 0`, no languages, and
+/// [`VersionInfoState::Absent`]. A refused **tree** is no `ResourceFacts`
+/// at all (the door's `Err`); a refused **version block** is
+/// [`VersionInfoState::Refused`] beside the languages, which do not depend
+/// on it. The languages are not mapped to code pages: that is the
+/// consumer's.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResourceFacts {
+    /// Every leaf of the tree, in all.
+    pub leaves: u32,
+    /// The languages at the tree's third level, ascending by `LANGID`, each
+    /// with its leaves; `LANG_NEUTRAL` (0) is a language like any other.
+    pub languages: Vec<LanguageCount>,
+    /// The `VS_VERSIONINFO` the loader would hand `GetFileVersionInfoW`.
+    pub version: VersionInfoState,
+}
+
+/// One language of the tree, with how many leaves carry it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LanguageCount {
+    /// The `LANGID` at the third level.
+    pub language: u16,
+    /// Leaves in this language, over every type.
+    pub leaves: u32,
+    /// Per type: integer types ascending, then string types by name.
+    pub types: Vec<TypeCount>,
+}
+
+/// How many leaves of one type carry one language.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeCount {
+    /// The type — `RT_VERSION`, `RT_STRING`, a string type.
+    pub kind: ResourceId,
+    /// Leaves of this type in the language.
+    pub leaves: u32,
+}
+
+/// The `VS_VERSIONINFO` resource: there and read, there by design not at
+/// all, or there and refused — never two of these under one answer.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum VersionInfoState {
+    /// No `RT_VERSION` leaf named `1` (`VS_VERSION_INFO`): the image has no
+    /// version resource — an answer, not a refusal.
+    Absent,
+    /// The leaf the loader picks, read.
+    Read(VersionInfo),
+    /// The leaf is there and could not be read as a `VS_VERSIONINFO`:
+    /// `PE0298` or `PE0300`..`PE0303`.
+    Refused(PeResourceError),
+}
+
+/// A `VS_VERSIONINFO` read: which leaf, and its `Translation` pairs.
+///
+/// R40 reads the `VarFileInfo` branch only; `VS_FIXEDFILEINFO` and
+/// `StringFileInfo` are later slices of R31, and their blocks are walked
+/// past by their `wLength` (so a lying length there is still `PE0301`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VersionInfo {
+    /// The leaf's language.
+    pub language: u16,
+    /// The leaf's data RVA.
+    pub data_rva: u32,
+    /// The leaf's size.
+    pub size: u32,
+    /// What `VerQueryValueW(L"\\VarFileInfo\\Translation")` would find.
+    pub translations: Translations,
+}
+
+/// The `Translation` value of a `VS_VERSIONINFO`, by the path
+/// `VerQueryValueW` takes: the first `VarFileInfo` child, then its first
+/// `Translation` child.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Translations {
+    /// The block has no `VarFileInfo` child.
+    NoVarFileInfo,
+    /// Its `VarFileInfo` has no `Translation` child.
+    NoTranslation,
+    /// The pairs, in the block's order; empty for a zero-length value.
+    #[non_exhaustive]
+    Listed {
+        /// Each four-byte pair.
+        pairs: Vec<Translation>,
+    },
+}
+
+/// One `Translation` pair: a `LANGID` and the code page its strings are in.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Translation {
+    /// The low word: the `LANGID`.
+    pub language: u16,
+    /// The high word: the code page.
+    pub code_page: u16,
+}
+
+/// The resource facts of `image`: its tree read by [`read_pe_resources_typed`]
+/// (so refused by the same codes, `PE0290`..`PE0299`), counted, and its
+/// version block read out of the mapped image.
+pub fn resource_facts(image: &PeImage) -> Result<ResourceFacts, PeResourceError> {
+    let leaves = read_pe_resources_typed(image)?;
+    let bytes = image.image();
+    // Every leaf's data is inside the mapped image (`PE0297` refused the
+    // tree otherwise), so the version block's reads cannot fail.
+    Ok(facts_of_leaves(&leaves, &mut |rva, buffer| {
+        anyhow::ensure!(
+            bytes.copy_into(rva as usize, buffer),
+            "RVA {rva:#x} ({} bytes) is past the mapped image",
+            buffer.len()
+        );
+        Ok(())
+    }))
+}
+
+/// The resource facts of the directory at `directory_rva`, `directory_size`
+/// bytes long, read through `read` — the narrow byte seam for any source
+/// (task R31's bounded file reader maps an RVA to its file offset there).
+/// `read` is handed an RVA and a buffer to fill: for the tree, only ranges
+/// inside the directory; for the version block, ranges of its leaf's data.
+/// A failing `read` is `PE0298` — the tree's refusal while the tree is
+/// walked, [`VersionInfoState::Refused`] while the version block is read.
+pub fn resource_facts_from(
+    directory_rva: u32,
+    directory_size: u32,
+    read: &mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
+) -> Result<ResourceFacts, PeResourceError> {
+    let leaves = walk_resource_directory_typed(directory_rva, directory_size, read)?;
+    Ok(facts_of_leaves(&leaves, read))
+}
+
+/// The facts of a tree already walked: the counts, then the version block
+/// read through `read`.
+fn facts_of_leaves(
+    leaves: &[PeResource],
+    read: &mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
+) -> ResourceFacts {
+    use std::collections::BTreeMap;
+    /// A type as it sorts: integer types first, ascending, then string types
+    /// by name.
+    type TypeKey<'a> = (u8, u16, &'a str);
+    fn type_key(kind: &ResourceId) -> TypeKey<'_> {
+        match kind {
+            ResourceId::Id(id) => (0, *id, ""),
+            ResourceId::Name(name) => (1, 0, name.as_str()),
+        }
+    }
+    // (language, type) -> leaves. The keys borrow the leaves' types, so the
+    // map costs no copy of a name; a type is cloned once per language.
+    let mut counts: BTreeMap<(u16, TypeKey), (&ResourceId, u32)> = BTreeMap::new();
+    for leaf in leaves {
+        counts
+            .entry((leaf.language, type_key(&leaf.kind)))
+            .or_insert((&leaf.kind, 0))
+            .1 += 1;
+    }
+    let mut languages: Vec<LanguageCount> = Vec::new();
+    for ((language, _), (kind, count)) in counts {
+        if languages
+            .last()
+            .is_none_or(|last| last.language != language)
+        {
+            languages.push(LanguageCount {
+                language,
+                leaves: 0,
+                types: Vec::new(),
+            });
+        }
+        let last = languages.last_mut().expect("pushed above");
+        last.leaves += count;
+        last.types.push(TypeCount {
+            kind: kind.clone(),
+            leaves: count,
+        });
+    }
+    // The leaf `GetFileVersionInfoW` reads: `FindResourceW(module,
+    // MAKEINTRESOURCE(VS_VERSION_INFO), VS_FILE_INFO)`, a neutral request,
+    // on the emulated thread.
+    let version = match find_resource(
+        leaves,
+        &ResourceId::Id(RT_VERSION),
+        &ResourceId::Id(VS_VERSION_INFO_ID),
+        None,
+    ) {
+        None => VersionInfoState::Absent,
+        Some(leaf) => match read_version_info(leaf, read) {
+            Ok(translations) => VersionInfoState::Read(VersionInfo {
+                language: leaf.language,
+                data_rva: leaf.data_rva,
+                size: leaf.size,
+                translations,
+            }),
+            Err(error) => VersionInfoState::Refused(error),
+        },
+    };
+    ResourceFacts {
+        // At most MAX_RESOURCE_ENTRIES, so it fits.
+        leaves: u32::try_from(leaves.len()).unwrap_or(u32::MAX),
+        languages,
+        version,
+    }
+}
+
+/// `VS_VERSION_INFO`: the name of the one `RT_VERSION` resource.
+const VS_VERSION_INFO_ID: u16 = 1;
+/// A version block's header: `wLength`, `wValueLength`, `wType`.
+const VERSION_HEADER: u32 = 6;
+/// The bytes the version block is read in, through a fixed buffer, so
+/// nothing is reserved from a size the file declares.
+const VERSION_READ_CHUNK: usize = 4096;
+
+/// The `VS_VERSIONINFO` of `leaf`, read through `read`: its header first,
+/// then the `wLength` its root declares (at most 65,535 bytes: a `u16`),
+/// then the `Translation` value by the path `VerQueryValueW` takes.
+fn read_version_info(
+    leaf: &PeResource,
+    read: &mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
+) -> Result<Translations, PeResourceError> {
+    let data_rva = leaf.data_rva;
+    let truncated = |needed: u32| PeResourceError::VersionTruncated {
+        data_rva,
+        available: leaf.size,
+        needed,
+    };
+    if leaf.size < VERSION_HEADER {
+        return Err(truncated(VERSION_HEADER));
+    }
+    let mut fetch = |offset: u32, buffer: &mut [u8]| -> Result<(), PeResourceError> {
+        let len = buffer.len() as u32;
+        let unreadable = |reason: String| PeResourceError::Unreadable {
+            rva: data_rva.wrapping_add(offset),
+            len,
+            reason,
+        };
+        let rva = data_rva
+            .checked_add(offset)
+            .ok_or_else(|| unreadable("the RVA overflows 32 bits".to_owned()))?;
+        read(rva, buffer).map_err(|error| unreadable(format!("{error:#}")))
+    };
+    let mut header = [0u8; VERSION_HEADER as usize];
+    fetch(0, &mut header)?;
+    let length = u16::from_le_bytes([header[0], header[1]]);
+    if u32::from(length) < VERSION_HEADER {
+        return Err(PeResourceError::VersionLengthLies {
+            data_rva,
+            at: 0,
+            length,
+            value_length: u16::from_le_bytes([header[2], header[3]]),
+            room: leaf.size,
+        });
+    }
+    let length = u32::from(length);
+    if length > leaf.size {
+        return Err(truncated(length));
+    }
+    // The block, grown as it is read: never reserved from `wLength`.
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; VERSION_READ_CHUNK];
+    while (bytes.len() as u32) < length {
+        let take = (length as usize - bytes.len()).min(VERSION_READ_CHUNK);
+        fetch(bytes.len() as u32, &mut chunk[..take])?;
+        bytes.extend_from_slice(&chunk[..take]);
+    }
+    parse_version_info(&bytes, data_rva)
+}
+
+/// One version block's header, read at `at` with `room` bytes its parent
+/// leaves it.
+struct VersionBlock {
+    /// Its offset in the version data.
+    at: usize,
+    /// Its end: `at + wLength`.
+    end: usize,
+    /// Its key, as read.
+    key: String,
+    /// Where its value starts and how many bytes it is.
+    value: (usize, usize),
+    /// Where its children start (4-aligned after the value).
+    children: usize,
+}
+
+fn version_block(
+    bytes: &[u8],
+    at: usize,
+    room: usize,
+    data_rva: u32,
+) -> Result<VersionBlock, PeResourceError> {
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let lies = |length: u16, value_length: u16| PeResourceError::VersionLengthLies {
+        data_rva,
+        at: at as u32,
+        length,
+        value_length,
+        room: room as u32,
+    };
+    // `room` is at least the header here: a parent stops before less.
+    let length = u16_at(at);
+    let value_length = u16_at(at + 2);
+    let kind = u16_at(at + 4);
+    if u32::from(length) < VERSION_HEADER || usize::from(length) > room {
+        return Err(lies(length, value_length));
+    }
+    let end = at + usize::from(length);
+    let mut key_units = Vec::new();
+    let mut cursor = at + VERSION_HEADER as usize;
+    let mut terminated = false;
+    while cursor + 2 <= end {
+        let unit = u16_at(cursor);
+        cursor += 2;
+        if unit == 0 {
+            terminated = true;
+            break;
+        }
+        key_units.push(unit);
+    }
+    let key = String::from_utf16_lossy(&key_units);
+    if !terminated {
+        return Err(PeResourceError::VersionKey {
+            data_rva,
+            at: at as u32,
+            found: key,
+            terminated: false,
+        });
+    }
+    // A text value (`wType` 1) counts its length in UTF-16 units, a binary
+    // one in bytes.
+    let value_bytes = if kind == 1 {
+        2 * usize::from(value_length)
+    } else {
+        usize::from(value_length)
+    };
+    let value_at = cursor.next_multiple_of(4);
+    if value_bytes > 0 && value_at + value_bytes > end {
+        return Err(lies(length, value_length));
+    }
+    Ok(VersionBlock {
+        at,
+        end,
+        key,
+        value: (value_at.min(end), value_bytes),
+        children: (value_at + value_bytes).next_multiple_of(4),
+    })
+}
+
+/// The children of `parent`, in order: each block's header, its `wLength`
+/// held to what the parent has left. Trailing padding shorter than a
+/// header ends the list.
+fn version_children(
+    bytes: &[u8],
+    parent: &VersionBlock,
+    data_rva: u32,
+) -> impl Iterator<Item = Result<VersionBlock, PeResourceError>> {
+    let mut at = parent.children;
+    let end = parent.end;
+    let mut failed = false;
+    std::iter::from_fn(move || {
+        if failed || at + VERSION_HEADER as usize > end {
+            return None;
+        }
+        let child = version_block(bytes, at, end - at, data_rva);
+        match &child {
+            // Every child is at least its header long, so the walk moves.
+            Ok(block) => at = block.end.next_multiple_of(4),
+            Err(_) => failed = true,
+        }
+        Some(child)
+    })
+}
+
+/// The `Translation` of a `VS_VERSIONINFO`, `bytes` being its root block:
+/// the root key must be `VS_VERSION_INFO`; then the first `VarFileInfo`
+/// child, then its first `Translation` child — the path
+/// `VerQueryValueW(L"\\VarFileInfo\\Translation")` takes. Keys compare
+/// without regard to ASCII case. Blocks before the one wanted are walked
+/// past by their `wLength`, which is held to their parent's.
+fn parse_version_info(bytes: &[u8], data_rva: u32) -> Result<Translations, PeResourceError> {
+    let root = version_block(bytes, 0, bytes.len(), data_rva)?;
+    if !root.key.eq_ignore_ascii_case("VS_VERSION_INFO") {
+        return Err(PeResourceError::VersionKey {
+            data_rva,
+            at: 0,
+            found: root.key,
+            terminated: true,
+        });
+    }
+    for child in version_children(bytes, &root, data_rva) {
+        let child = child?;
+        if !child.key.eq_ignore_ascii_case("VarFileInfo") {
+            continue;
+        }
+        for var in version_children(bytes, &child, data_rva) {
+            let var = var?;
+            if !var.key.eq_ignore_ascii_case("Translation") {
+                continue;
+            }
+            let (value_at, value_len) = var.value;
+            if !value_len.is_multiple_of(4) {
+                return Err(PeResourceError::TranslationOddLength {
+                    data_rva,
+                    at: var.at as u32,
+                    length: value_len as u16,
+                });
+            }
+            let pairs = bytes[value_at..value_at + value_len]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pair| Translation {
+                    language: u16::from_le_bytes([pair[0], pair[1]]),
+                    code_page: u16::from_le_bytes([pair[2], pair[3]]),
+                })
+                .collect();
+            return Ok(Translations::Listed { pairs });
+        }
+        return Ok(Translations::NoTranslation);
+    }
+    Ok(Translations::NoVarFileInfo)
 }
 
 /// The languages the loader tries for one request, in order, and whether it
