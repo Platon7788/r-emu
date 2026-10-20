@@ -458,10 +458,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     };
     match (before, tree_digest(&workspace)) {
         (Some(was), Ok(now)) if was.same_as(&now) => {
-            let (hash, counted) = (
-                was.hash,
-                format!("{}{}", was.counted(), now.untracked_clause()),
-            );
+            let (hash, counted) = (was.hash, now.pass_counted());
             // Every step passed and the tree is the one they ran on: the one
             // place the facts marker may move (R11 fix round 4) — and only
             // if the gate held the host lock (GATELOCK fix round 1, M8), and
@@ -720,6 +717,14 @@ mod tests {
             .expect("the tree-moved arm follows")
             .0;
         assert!(arm.contains(call), "in the green, unchanged-tree arm");
+        // Fix round 1, m5: and the pass line it prints names the untracked
+        // inputs that stopped the marker (`Tree::pass_counted`, tested in
+        // `tree.rs` against `gate_pass_line`).
+        assert!(
+            arm.contains("let (hash, counted) = (was.hash, now.pass_counted());")
+                && arm.contains("gate_pass_line(total, elapsed, hash, &counted,"),
+            "the green arm's pass line carries now.pass_counted()"
+        );
     }
 
     /// A failing gate has to say which tree it was about.

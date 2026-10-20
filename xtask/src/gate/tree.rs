@@ -230,6 +230,12 @@ impl Tree {
         }
     }
 
+    /// What the gate's pass line says the digest covered: [`Tree::counted`]
+    /// and then [`Tree::untracked_clause`].
+    pub(crate) fn pass_counted(&self) -> String {
+        format!("{}{}", self.counted(), self.untracked_clause())
+    }
+
     /// The digested files git does not track, or why git could not say.
     pub(crate) fn untracked_inputs(&self) -> Result<&[String], &str> {
         match &self.untracked {
@@ -276,6 +282,17 @@ impl Tree {
 /// checkouts of the same commit digest the same, whatever their location or
 /// line endings, and a digest quoted in one place can be compared against
 /// one quoted in another.
+///
+/// The digest is therefore of git's view of the content, not of the bytes
+/// on disk: **a change of line endings alone is not a change**, and a
+/// mid-run edit that only turns a file's LF into CRLF is not detected (fix
+/// round 1, m1). That is acceptable because nothing the gate runs reads a
+/// digested text file byte for byte: rustc normalises CRLF in source, the
+/// data files (`isa_surface.expected`, the `.recorded` files) are read with
+/// `read_to_string` and then `lines()`, and `bench::engine_digest` hashes
+/// `lines()`. A reader that compares a text input's raw bytes would make
+/// this blind spot real, and would need its extension in
+/// [`BINARY_EXTENSIONS`].
 ///
 /// The set is walked from the filesystem, so a digested file git does not
 /// track is still digested (cargo builds it); it is named in
@@ -346,6 +363,19 @@ pub(crate) fn tree_digest(workspace: &Path) -> Result<Tree, String> {
 /// LF ([`lf`]), the rule `rdex`'s `PRODUCER_DIGEST` uses. The test
 /// `the_digests_binary_rule_is_gits` holds this list to `git ls-files --eol`.
 pub(crate) const BINARY_EXTENSIONS: &[&str] = &["bin", "root"];
+
+/// Whether git normalises a file's line endings on commit, from its
+/// `git ls-files --eol` index class (`i/…`) and attribute (`attr/…`): an
+/// explicit `text`, or `text=auto` on content git detects as text and whose
+/// index copy holds no CRLF (`i/crlf`, `i/mixed`: git's "CRLF already in
+/// the index" rule keeps such a blob as it is; fix round 1, m2). What the
+/// test `the_digests_binary_rule_is_gits` holds [`BINARY_EXTENSIONS`] to.
+#[cfg(test)]
+fn git_normalises(index: &str, attr: &str) -> bool {
+    let explicit_text = attr == "text" || attr.starts_with("text ");
+    let auto = attr.starts_with("text=auto");
+    explicit_text || (auto && !matches!(index, "i/-text" | "i/crlf" | "i/mixed"))
+}
 
 /// Whether `rel` is hashed raw rather than with CRLF read as LF.
 fn is_binary(rel: &str) -> bool {
@@ -882,6 +912,50 @@ mod tests {
             file_hash(FNV_OFFSET, "a.rs", b"xb.rsy"),
             "two files must not hash as one file whose content is the second"
         );
+        // Fix round 1, m3: one pair of inputs per prefix, each colliding
+        // when only that prefix is gone, so removing either one is red.
+        let le = |n: usize| (n as u64).to_le_bytes().to_vec();
+        let (r1, c1, r2, c2) = ("a.rs", &b"x"[..], "b.rs", &b"y"[..]);
+        let two = file_hash(file_hash(FNV_OFFSET, r1, c1), r2, c2);
+        // Without the path's length: one file whose path swallows the first
+        // file's content length, content and the second path.
+        let mut path = r1.as_bytes().to_vec();
+        path.extend(le(c1.len()));
+        path.extend(c1);
+        path.extend(r2.as_bytes());
+        let path = String::from_utf8(path).expect("ASCII and small lengths are UTF-8");
+        assert_ne!(
+            two,
+            file_hash(FNV_OFFSET, &path, c2),
+            "without the path-length prefix these collide"
+        );
+        // Without the content's length: one file whose content swallows the
+        // second file's path length, path and content.
+        let mut content = c1.to_vec();
+        content.extend(le(r2.len()));
+        content.extend(r2.as_bytes());
+        content.extend(c2);
+        assert_ne!(
+            two,
+            file_hash(FNV_OFFSET, r1, &content),
+            "without the content-length prefix these collide"
+        );
+    }
+
+    /// Fix round 1, m2: git's rule, modelled as git applies it. Under
+    /// `text=auto`, a blob already holding CRLF in the index is left as it
+    /// is (the "CRLF already in index" rule), so git does not normalise it.
+    #[test]
+    fn the_model_of_gits_normalisation_keeps_a_crlf_blob_under_text_auto() {
+        assert!(git_normalises("i/lf", "text eol=lf"));
+        assert!(git_normalises("i/-text", "text eol=lf"));
+        assert!(git_normalises("i/crlf", "text eol=lf"));
+        assert!(git_normalises("i/lf", "text=auto eol=lf"));
+        assert!(!git_normalises("i/-text", "text=auto eol=lf"));
+        assert!(!git_normalises("i/crlf", "text=auto eol=lf"));
+        assert!(!git_normalises("i/mixed", "text=auto eol=lf"));
+        assert!(!git_normalises("i/lf", "-text"));
+        assert!(!git_normalises("i/lf", ""));
     }
 
     /// The digest's binary rule is git's. For every digested file whose
@@ -921,9 +995,7 @@ mod tests {
                 .split_once("attr/")
                 .map(|(_, attr)| attr.trim())
                 .unwrap_or("");
-            let explicit_text = attr == "text" || attr.starts_with("text ");
-            let auto = attr.starts_with("text=auto");
-            let git_normalises = explicit_text || (auto && index != "i/-text");
+            let git_normalises = git_normalises(index, attr);
             let binary = is_binary(rel);
             if binary {
                 checked.1 += 1;
@@ -974,6 +1046,43 @@ mod tests {
         assert_eq!(
             digest.untracked_clause(),
             ", 1 untracked input(s): remu64/src/untracked.rs"
+        );
+
+        // Fix round 1, m5: the clause reaches the gate's pass line.
+        let marker = crate::facts::MarkerOutcome {
+            line: String::new(),
+            brief: "facts marker not moved".to_string(),
+        };
+        let pass = crate::gate::gate_pass_line(
+            6,
+            1.0,
+            digest.hash,
+            &digest.pass_counted(),
+            "r",
+            "l",
+            &marker,
+        );
+        assert!(
+            pass.contains(
+                ", 1 untracked input(s): remu64/src/untracked.rs, unchanged across the run)"
+            ),
+            "{pass}"
+        );
+
+        // A tree nested inside another checkout is not a checkout of its
+        // own: git's answer there would be about the outer one (fix round 1,
+        // probe P3).
+        let nested = tree.0.join("nested");
+        std::fs::create_dir_all(nested.join("remu64").join("src")).expect("nested tree");
+        std::fs::write(
+            nested.join("remu64").join("src").join("a.rs"),
+            b"fn a() {}\n",
+        )
+        .expect("write");
+        let inner = tree_digest(&nested).expect("digest");
+        assert_eq!(
+            inner.untracked_inputs(),
+            Err("the workspace is not the top of its git checkout")
         );
 
         // Outside a git checkout of its own, git cannot answer: a note, not
