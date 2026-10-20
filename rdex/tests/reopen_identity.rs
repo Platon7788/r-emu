@@ -17,6 +17,7 @@
 //!   update, so that file is kept outside the repository and compared by
 //!   `diff` across revisions, as `function_map_digest.rs` is.
 
+mod host_files;
 mod jump_table_fixture;
 mod parsed_image_corpus;
 mod pe_fixture;
@@ -72,7 +73,7 @@ fn the_reopen_outputs_of_the_fixtures_are_pinned() {
         .lines()
         .zip(recorded.lines())
         .filter(|(a, b)| a != b)
-        .map(|(a, b)| format!("now      {a}\nrecorded {b}"))
+        .map(|(a, b)| format!("now: {a}\nrecorded: {b}"))
         .collect();
     assert!(
         moved.is_empty() && now.lines().count() == recorded.lines().count(),
@@ -100,9 +101,12 @@ fn reopen_outputs_of_shipped_images() {
     }
     let mut out = String::new();
     for path in &paths {
-        let Ok(file) = std::fs::read(path) else {
-            writeln!(out, "{path}: not readable").unwrap();
-            continue;
+        let file = match host_files::read(path) {
+            Ok(file) => file,
+            Err(failure) => {
+                writeln!(out, "{path}: not read: {failure}").unwrap();
+                continue;
+            }
         };
         let started = std::time::Instant::now();
         match reopen_outputs::outputs(&file) {

@@ -313,6 +313,16 @@ fn a_cache_hit_and_how_it_is_filled_are_found() {
 /// the line, why)`.
 const REVIEWED_RENAMES: &[(&str, &str, &str)] = &[
     (
+        "rdex/tests/producer_digest.rs",
+        "std::fs::rename(crate_dir.join(\"src/lib.rs\"), crate_dir.join(\"src/lib2.rs\"))",
+        "renames a file of the test's own scratch tree to see the digest move; publishes nothing",
+    ),
+    (
+        "rdex/tests/producer_digest.rs",
+        "std::fs::rename(crate_dir.join(\"src/lib2.rs\"), crate_dir.join(\"src/lib.rs\"))",
+        "renames the scratch tree's file back; publishes nothing",
+    ),
+    (
         "rdex/tests/cxx_fixture/mod.rs",
         "std::fs::rename(path, &taken)",
         "takes a stale lock file; one taker wins, the others retry create_new",

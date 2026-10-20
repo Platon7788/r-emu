@@ -215,6 +215,25 @@ fn is_compile_time_size(size: &str) -> bool {
 /// present is `SparseImage::to_flat`, which says so and which no reader
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
+    // --- the decodes of task R39 Phase A ---
+    (
+        "pe_exception.rs",
+        "usize::from(count)",
+        1,
+        "UNWIND_INFO's CountOfCodes is a u8: at most 255 codes, whose slots were read into the stack buffer before this",
+    ),
+    (
+        "pointer_tables/jump.rs",
+        "insns.len()",
+        2,
+        "CodeIndex::of sizes its per-instruction lists from the instructions already decoded: a list already read",
+    ),
+    (
+        "pointer_tables/jump.rs",
+        "bytes.len() / 4 + 1",
+        1,
+        "the range's bytes are present (bytes_at lent or copied them) and at most MAX_FUNCTION_DECODE_BYTES: a quarter of their count in instructions, proportional to the bytes present",
+    ),
     // --- dump_folder/ (task ARCH-AUDIT-2a2) ---
     (
         "dump_folder/manifest.rs",
@@ -787,12 +806,6 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "expected",
         1,
         "a disk image's length as the filesystem stated it, held to MAX_DISK_IMAGE_FILE_SIZE before the read (and the read holds that ceiling itself): one buffer for the file, reserved once so a chunked, cancellable read never copies what it has read (task K3h-f)",
-    ),
-    (
-        "pe_exception.rs",
-        "usize::from(count) * UNWIND_CODE_SIZE as usize",
-        1,
-        "UNWIND_INFO's CountOfCodes, a u8: at most 255 two-byte slots, 510 bytes",
     ),
     (
         "pe_exports.rs",
