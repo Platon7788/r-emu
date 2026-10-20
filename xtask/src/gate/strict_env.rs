@@ -478,6 +478,13 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // a second process of its width. Windows x86-64 with MSVC only; unset
     // elsewhere both legs would skip and the gate would still be green.
     ("RDEX_REQUIRE_HEAP_ORACLE", "1"),
+    // `rdex/tests/pe_resource_facts_host_oracle.rs`'s gate — task R40. Its
+    // references are this host's resource loader (`EnumResourceLanguagesExW`
+    // over every image of System32 and SysWOW64) and its version API
+    // (`GetFileVersionInfoW` / `VerQueryValueW`). Windows x86-64 only; unset
+    // elsewhere every comparison would skip and the gate would still be
+    // green.
+    ("RDEX_REQUIRE_RESOURCE_FACTS_ORACLE", "1"),
     // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
     // leg that reads Microsoft's Win32 and WDK metadata opens it through that
     // module, which returns a file only when its SHA-256 is the pinned one;
