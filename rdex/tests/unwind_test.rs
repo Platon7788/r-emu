@@ -827,3 +827,34 @@ fn a_stack_page_the_memory_does_not_hold_is_an_error_naming_the_address() {
     .to_string();
     assert!(error.contains("0x60000000"), "{error}");
 }
+
+/// The reader reads `CountOfCodes` slots and not one byte more (task R39
+/// fix round 1, review M5: the codes are read into a stack buffer since
+/// R39, and a slice of it two bytes too long survived every test, because
+/// no `UNWIND_INFO` sat flush against the end of readable memory). Here
+/// each one does: its last code slot is the last mapped word, with no
+/// alignment slot after an odd count and no trailer, so a read past the
+/// codes is a read of unmapped memory and an error.
+#[test]
+fn the_reader_reads_no_byte_past_the_codes() {
+    let slots = [
+        fx::code(4, fx::UWOP_ALLOC_SMALL, 3),
+        fx::code(2, fx::UWOP_PUSH_NONVOL, fx::RBX),
+        fx::code(1, fx::UWOP_PUSH_NONVOL, fx::RBP),
+    ];
+    for count in 1..=slots.len() {
+        let mut memory = OwnedMemory::new();
+        memory
+            .map(IMAGE, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
+        let blob = fx::unwind_info(1, 0, 4, None, &slots[..count], Trailer::None);
+        // Header and codes only: an odd count's alignment slot is left off.
+        let blob = &blob[..4 + 2 * count];
+        let rva = 0x1000 - blob.len() as u32;
+        memory.write(IMAGE + u64::from(rva), blob).unwrap();
+        let decoded = read_unwind_info(&memory, IMAGE, rva).unwrap_or_else(|error| {
+            panic!("{count} code(s) ending at the last mapped byte: {error:#}")
+        });
+        assert_eq!(decoded.codes.len(), count, "{count} code(s)");
+    }
+}

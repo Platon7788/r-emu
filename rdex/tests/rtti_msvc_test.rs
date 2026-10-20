@@ -278,12 +278,76 @@ fn recovery_is_deterministic() {
     }
 }
 
+/// The MSVC scan tests every word against the span of its descriptor keys
+/// before it hashes it (task R39). The words that name the descriptor at
+/// either end of that span are inside it: a span test that is off by one
+/// at the top (`key >= key_hi`) drops every reference to the highest
+/// descriptor, and with it that class's locators.
+///
+/// The fixture lays its non-class descriptors and the decoy after the
+/// classes, and no locator names any of them, so the edge is not asked on
+/// the image as built. Here each descriptor above the last class with a
+/// vftable has its name unmade (one byte), which leaves that class's
+/// descriptor as the highest key, and the class must keep every vftable.
+#[test]
+fn the_class_whose_descriptor_is_the_highest_key_keeps_its_vftables() {
+    for width in [Width::X64, Width::X86] {
+        let mut image = rtti_fixture::msvc_image(width);
+        let top = image
+            .classes
+            .iter()
+            .filter(|class| !class.vtable_vas.is_empty())
+            .max_by_key(|class| class.type_descriptor_va)
+            .expect("classes with vftables")
+            .clone();
+        let decoys = image
+            .decoys
+            .iter()
+            .filter(|d| d.what.starts_with("TypeDescriptor"));
+        let above: Vec<u64> = image
+            .type_descriptors
+            .iter()
+            .map(|td| td.va)
+            .chain(decoys.map(|d| d.va))
+            .filter(|&va| va > top.type_descriptor_va)
+            .collect();
+        assert!(
+            !above.is_empty(),
+            "{}: nothing is laid above the last class, so the image as built asks the edge and this test is moot",
+            image.name
+        );
+        for va in above {
+            let name = injections::file_offset(&image.file, image.rva(va) + 2 * width.0 as u32);
+            assert_eq!(
+                image.file[name], b'.',
+                "{}: a descriptor's name",
+                image.name
+            );
+            image.file[name] = 0;
+        }
+
+        let info = rtti_check::recover(&image);
+        let recovered = rtti_check::class_of(&image, &info, &top.raw_name);
+        let vas: BTreeSet<u64> = recovered
+            .vtables
+            .iter()
+            .map(|id| info.vtable(*id).va)
+            .collect();
+        let expected: BTreeSet<u64> = top.vtable_vas.iter().copied().collect();
+        assert_eq!(
+            vas, expected,
+            "{}: `{}`, whose descriptor is the highest key of the span, lost vftables: the span test drops the words at its top",
+            image.name, top.raw_name
+        );
+    }
+}
+
 /// Rule 3 — every injection is a byte flipped in the fixture's own image
 /// (never in the fixture source), and the recovery must go red on it.
 mod injections {
     use super::*;
 
-    fn file_offset(file: &[u8], rva: u32) -> usize {
+    pub(super) fn file_offset(file: &[u8], rva: u32) -> usize {
         let pe = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
         let sections = u16::from_le_bytes(file[pe + 6..pe + 8].try_into().unwrap()) as usize;
         let optional = u16::from_le_bytes(file[pe + 20..pe + 22].try_into().unwrap()) as usize;

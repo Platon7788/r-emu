@@ -1296,3 +1296,81 @@ pub(super) fn x86_candidates(
     }
     candidates
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function_map::test_image::{self, CODE, RDATA};
+
+    /// `E8 rel32` at `at` (an RVA in `.text` at 0x1000) calling `target`.
+    fn put_call(code: &mut [u8], at: u32, target: u32) {
+        let o = (at - 0x1000) as usize;
+        code[o] = 0xE8;
+        let rel = (i64::from(target) - i64::from(at + 5)) as i32;
+        code[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    /// Task R39 fix round 1, review I2: the call-target walk decodes a
+    /// range through one decoder over the range's bytes, and the bytes it
+    /// lends that decoder end at the range's end, so an instruction that
+    /// starts inside a range and ends past it is not decoded — as
+    /// [`decode_at`], bounded by the same end, does not decode it — even
+    /// though the image holds its tail. A decoder lent the bytes past the
+    /// end reads the whole `call` and records a target the walk never
+    /// reached.
+    ///
+    /// Two functions in one `.text`: `[0x1000, 0x1010)`, whose last bytes
+    /// are a `call 0x1100` starting at 0x100D and ending at 0x1012, and
+    /// `[0x1020, 0x1030)`, whose `call 0x1180` lies inside it — the control
+    /// that shows the walk records a call in this image.
+    #[test]
+    fn an_instruction_crossing_the_end_of_its_range_is_not_decoded() {
+        let mut code = vec![0x90u8; 0x200];
+        put_call(&mut code, 0x100D, 0x1100);
+        code[0x12] = 0xC3;
+        put_call(&mut code, 0x1020, 0x1180);
+        code[0x25] = 0xC3;
+        code[0x100] = 0xC3;
+        code[0x180] = 0xC3;
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let pdata = test_image::pdata(&[(0x1000, 0x1010, 0x2000), (0x1020, 0x1030, 0x2000)]);
+        let image = test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", 0x2000, RDATA, unwind),
+                (".pdata", 0x3000, RDATA, pdata.clone()),
+            ],
+            &[(3, 0x3000, pdata.len() as u32)],
+            0,
+        );
+        assert!(
+            image.image().lend(0x1000..0x1200).is_some(),
+            "the image lends `.text` in one run, so the walk decodes through its own decoder, not through decode_at"
+        );
+        assert!(
+            decode_at(&image, 64, 0x100D, 0x1010).is_none(),
+            "decode_at bounded by the range's end does not decode the call that crosses it"
+        );
+        assert!(
+            decode_at(&image, 64, 0x100D, 0x1200).is_some(),
+            "the call's tail is in the image: unbounded, it decodes"
+        );
+
+        let mut functions = FunctionRanges::with_capacity(2);
+        functions.push(std::iter::once(0x1000..0x1010));
+        functions.push(std::iter::once(0x1020..0x1030));
+        let mut budget = Budget::for_image(&image);
+        let targets = call_targets(&image, &functions, &mut budget, &Checkpoint::never());
+        assert_eq!(
+            targets.get(&0x1180),
+            Some(&0x1020),
+            "the control: the call inside its range is recorded"
+        );
+        assert!(
+            !targets.contains_key(&0x1100),
+            "the call at 0x100D crosses its range's end at 0x1010 and was decoded anyway: the walk's decoder was lent bytes past the range ({targets:#x?})"
+        );
+    }
+}
