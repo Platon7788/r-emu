@@ -3622,9 +3622,13 @@ fn hand_written_census() -> &'static HandWritten {
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !ran_a_suite(&stdout) && !ran_a_suite(&stderr) {
                         silent.push(stem.clone());
-                    } else if let Some(why) =
-                        crate::census_sibling::child_failed(out.status.success(), &stdout, &stderr)
-                    {
+                    } else if let Some(why) = crate::census_sibling::child_failed_saved(
+                        "remu64-handwritten-census",
+                        stem,
+                        out.status.success(),
+                        &stdout,
+                        &stderr,
+                    ) {
                         failed.push(format!("{stem}: {why}"));
                     }
                     lost = census_lost_rows(&stderr);

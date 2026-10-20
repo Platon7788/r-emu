@@ -751,7 +751,9 @@ fn api_census() -> &'static Called {
                     match tests_in_summary(&out.stdout).or_else(|| tests_in_summary(&out.stderr)) {
                         Some(n) => {
                             tests_run.insert(stem.clone(), n);
-                            if let Some(why) = census_sibling::child_failed(
+                            if let Some(why) = census_sibling::child_failed_saved(
+                                "rdex-api-census",
+                                stem,
                                 out.status.success(),
                                 &out.stdout,
                                 &out.stderr,

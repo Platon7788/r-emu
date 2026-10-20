@@ -22,8 +22,12 @@
 /// once (a child's panic can quote a grandchild's `test … FAILED` line for
 /// the same test, which the merge gate's message showed twice), followed by
 /// [`failure_excerpt`] of its output.
+///
+/// Stderr is quoted before stdout (task CENSUS-EXCERPT): an abort or a
+/// fail-fast writes its one line there, and a sibling's stdout can be long
+/// enough to fill the excerpt first.
 pub fn child_failed(success: bool, stdout: &str, stderr: &str) -> Option<String> {
-    let text = format!("{stdout}\n{stderr}");
+    let text = format!("{stderr}\n{stdout}");
     let passed = text.lines().any(|line| line.starts_with("test result: ok"));
     let failed_result = text
         .lines()
@@ -70,38 +74,79 @@ pub fn child_failed(success: bool, stdout: &str, stderr: &str) -> Option<String>
     ))
 }
 
+/// [`child_failed`], and when the child failed, its whole stdout and stderr
+/// saved to `<temp>/<census>-failed-<pid>-<stem>.txt`, whose path ends the
+/// message (task CENSUS-EXCERPT). The excerpt is bounded; the file is not,
+/// so the evidence a bound cut is still on disk after the census returns.
+pub fn child_failed_saved(
+    census: &str,
+    stem: &str,
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    let why = child_failed(success, stdout, stderr)?;
+    let path =
+        std::env::temp_dir().join(format!("{census}-failed-{}-{stem}.txt", std::process::id()));
+    let whole = format!("== stderr ==\n{stderr}\n== stdout ==\n{stdout}");
+    Some(match std::fs::write(&path, whole) {
+        Ok(()) => format!("{why}\n      full output: {}", path.display()),
+        Err(error) => format!(
+            "{why}\n      full output could not be saved to {}: {error}",
+            path.display()
+        ),
+    })
+}
+
 /// The part of a failed child's output that says why it failed: every
 /// `panicked at` line and the lines after it, up to the next blank line or
 /// `----` header. At most [`EXCERPT_LINES_PER_PANIC`] lines per panic and
 /// [`EXCERPT_LINES`] in all, and then one `[... the rest is cut ...]` line;
 /// each line is cut at [`EXCERPT_LINE_CHARS`].
 ///
+/// Before those, every line of the **whole** text that carries an abort or
+/// fail-fast signature ([`ABORT_SIGNATURES`]) and is not already inside a
+/// panic's lines, at most [`EXCERPT_ABORT_LINES`] of them (task
+/// CENSUS-EXCERPT). A process that aborts prints no `panicked at`: Rust's
+/// `memory allocation of N bytes failed` ends in a fail-fast (0xc0000409)
+/// with that one line on stderr. And a panic that quotes a grandchild's
+/// output stops at the first blank line, which libtest's own output starts
+/// with, so the grandchild's abort line came after the cut: seh_host_oracle's
+/// 0xc0000409 under api_census reached the log as a panic with nothing after
+/// `(exit code: 0xc0000409):`. First, so the cut never hides them.
+///
 /// A child's panic message can quote a grandchild's whole output, which is
 /// how a failure that shows up only in context carries its reason. The
 /// bounds keep one sibling from burying the rest. "Run it on its own" is no
 /// answer to a failure that does not happen on its own.
 pub fn failure_excerpt(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut lines = text.lines().peekable();
-    'panics: while let Some(line) = lines.next() {
+    let cut_line = |line: &str| {
+        let line = line.trim_end();
+        if line.chars().count() > EXCERPT_LINE_CHARS {
+            line.chars().take(EXCERPT_LINE_CHARS).collect::<String>() + " [...]"
+        } else {
+            line.to_string()
+        }
+    };
+    let mut panics = Vec::new();
+    let mut quoted = std::collections::BTreeSet::new();
+    let mut lines = text.lines().enumerate().peekable();
+    'panics: while let Some((at, line)) = lines.next() {
         if !line.contains("panicked at") {
             continue;
         }
         let mut in_this_panic = 0;
-        let mut next = Some(line);
-        while let Some(line) = next {
-            if out.len() >= EXCERPT_LINES {
-                out.push(CUT.to_string());
+        let mut next = Some((at, line));
+        while let Some((at, line)) = next {
+            if panics.len() >= EXCERPT_LINES {
+                panics.push(CUT.to_string());
                 break 'panics;
             }
-            let mut line = line.trim_end().to_string();
-            if line.chars().count() > EXCERPT_LINE_CHARS {
-                line = line.chars().take(EXCERPT_LINE_CHARS).collect::<String>() + " [...]";
-            }
-            out.push(line);
+            panics.push(cut_line(line));
+            quoted.insert(at);
             in_this_panic += 1;
             next = match lines.peek() {
-                Some(peeked)
+                Some((_, peeked))
                     if !peeked.trim().is_empty()
                         && !peeked.starts_with("---- ")
                         && in_this_panic < EXCERPT_LINES_PER_PANIC =>
@@ -112,8 +157,33 @@ pub fn failure_excerpt(text: &str) -> Vec<String> {
             };
         }
     }
+    let mut out: Vec<String> = text
+        .lines()
+        .enumerate()
+        .filter(|(at, line)| {
+            !quoted.contains(at) && ABORT_SIGNATURES.iter().any(|sig| line.contains(sig))
+        })
+        .map(|(_, line)| cut_line(line))
+        .take(EXCERPT_ABORT_LINES)
+        .collect();
+    out.extend(panics);
     out
 }
+
+/// What a line that says a process aborted or was failed fast carries,
+/// quoted by [`failure_excerpt`] wherever it is in the output.
+pub const ABORT_SIGNATURES: &[&str] = &[
+    "memory allocation of",
+    "fatal runtime error",
+    "has overflowed its stack",
+    "STATUS_",
+    "exit code: 0xc",
+    "exit code: 0xC",
+    "error: process didn't exit successfully",
+];
+
+/// At most this many abort lines lead an excerpt.
+pub const EXCERPT_ABORT_LINES: usize = 10;
 
 /// The line [`failure_excerpt`] ends with when it stopped at [`EXCERPT_LINES`].
 pub const CUT: &str = "[... the rest is cut ...]";
@@ -176,5 +246,79 @@ mod tests {
         assert!(!why.contains("failing: b, b"), "{why}");
         assert!(child_failed(true, failed, "").is_some());
         assert!(child_failed(false, ok, "").is_some());
+    }
+
+    /// Task CENSUS-EXCERPT, the shape of seh_host_oracle's 0xc0000409 under
+    /// api_census: a child's panic quotes a grandchild's output, which starts
+    /// with a blank line, and the grandchild's abort line comes after it.
+    /// The panic's own lines stop at that blank line; the abort line must be
+    /// quoted anyway.
+    #[test]
+    fn an_abort_line_after_a_blank_line_is_quoted() {
+        let output = "\nrunning 1 test\ntest every_case ... FAILED\n\nfailures:\n\n---- every_case stdout ----\n\nthread 'every_case' (25080) panicked at rdex\\tests\\seh_host_oracle.rs:211:5:\nwith every arena away from its preferred address, the oracle did not pass (exit code: 0xc0000409):\n\nrunning 30 tests\ntest a ... ok\nmemory allocation of 64 bytes failed\n\n\ntest result: FAILED. 0 passed; 1 failed\n";
+        let why = failure_excerpt(output);
+        assert_eq!(
+            why,
+            vec![
+                "memory allocation of 64 bytes failed".to_string(),
+                "thread 'every_case' (25080) panicked at rdex\\tests\\seh_host_oracle.rs:211:5:"
+                    .to_string(),
+                "with every arena away from its preferred address, the oracle did not pass (exit code: 0xc0000409):".to_string(),
+            ],
+            "the abort line leads, and the exit-code line is quoted once, inside its panic"
+        );
+        // With no panic at all: the abort alone, after a leading blank line.
+        let aborted = "\nmemory allocation of 8 bytes failed\nerror: process didn't exit successfully: `x.exe` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)\n";
+        assert_eq!(
+            failure_excerpt(aborted),
+            vec![
+                "memory allocation of 8 bytes failed".to_string(),
+                "error: process didn't exit successfully: `x.exe` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)".to_string(),
+            ]
+        );
+        // And the abort lines have their own bound.
+        let flood = "fatal runtime error: x\n".repeat(EXCERPT_ABORT_LINES * 3);
+        assert_eq!(failure_excerpt(&flood).len(), EXCERPT_ABORT_LINES);
+    }
+
+    /// Stderr is quoted first: it is where an abort writes, and a child's
+    /// stdout can fill the excerpt before it.
+    #[test]
+    fn a_failed_childs_stderr_is_quoted_before_its_stdout() {
+        let stdout = "running 1 test\ntest a ... FAILED\n\n---- a stdout ----\nthread 'a' (1) panicked at a.rs:1:1:\nfrom stdout\n\ntest result: FAILED. 0 passed; 1 failed\n";
+        let stderr = "thread 'b' (2) panicked at b.rs:2:2:\nfrom stderr\n";
+        let why = child_failed(false, stdout, stderr).expect("a failed child");
+        let (from_stderr, from_stdout) = (
+            why.find("from stderr").expect("stderr is quoted"),
+            why.find("from stdout").expect("stdout is quoted"),
+        );
+        assert!(from_stderr < from_stdout, "{why}");
+    }
+
+    /// A failed sibling's whole output is saved under TEMP, and the census
+    /// message names the file.
+    #[test]
+    fn a_failed_siblings_whole_output_is_saved_and_named() {
+        let stdout =
+            "running 1 test\ntest a ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\n";
+        let stderr = "\nmemory allocation of 64 bytes failed\n";
+        let why = child_failed_saved("census-sibling-selftest", "stem", false, stdout, stderr)
+            .expect("a failed child");
+        let path = std::env::temp_dir().join(format!(
+            "census-sibling-selftest-failed-{}-stem.txt",
+            std::process::id()
+        ));
+        assert!(
+            why.ends_with(&format!("full output: {}", path.display())),
+            "{why}"
+        );
+        let saved = std::fs::read_to_string(&path).expect("the saved output");
+        let _ = std::fs::remove_file(&path);
+        assert!(saved.contains(stdout) && saved.contains(stderr), "{saved}");
+        let ok = "test result: ok. 1 passed; 0 failed\n";
+        assert_eq!(
+            child_failed_saved("census-sibling-selftest", "ok", true, ok, ""),
+            None
+        );
     }
 }
