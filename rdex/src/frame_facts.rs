@@ -12,7 +12,9 @@
 //! [`frame_facts`] reads the same bytes through the same reader
 //! ([`read_unwind_info_typed`], the one `UWOP_*` decoder) and answers in the
 //! unwinder's terms. **The invariant: for a program counter in the body of
-//! the function — at or past its `SizeOfProlog`, outside every epilogue —
+//! the function — at or past its `SizeOfProlog` and every `CodeOffset` of
+//! its own codes (one offset on any compiler's output), outside every
+//! epilogue —
 //! [`crate::unwind::virtual_unwind`] restores each register in
 //! [`FrameFacts::saved_integers`] and [`FrameFacts::saved_xmm`] from the slot
 //! stated here, and leaves `Rsp` at the entry's stack pointer plus eight**,

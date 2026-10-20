@@ -26,6 +26,11 @@ const IMAGE_SIZE: usize = 0x1_0000;
 const STACK_LOW: u64 = 0x7_0000_0000;
 const STACK_SIZE: usize = 0x10_0000;
 const ENTRY_RSP: u64 = STACK_LOW + STACK_SIZE as u64 - 0x1000;
+const STACK: frame_check::Stack = frame_check::Stack {
+    low: STACK_LOW,
+    high: STACK_LOW + STACK_SIZE as u64,
+    entry: ENTRY_RSP,
+};
 
 const RAX: u8 = 0;
 const RBX: u8 = 3;
@@ -149,7 +154,7 @@ const UNW_FLAG_CHAININFO: u8 = 4;
 /// The facts of `function`, held to rdex's unwinder over the same bytes.
 fn facts_agreeing(memory: &OwnedMemory, function: &PeRuntimeFunction) -> FrameFacts {
     let facts = frame_facts(memory, BASE, function).expect("the fixture's facts");
-    let verdict = frame_check::against_virtual_unwind(memory, BASE, &facts, STACK_LOW, ENTRY_RSP);
+    let verdict = frame_check::against_virtual_unwind(memory, BASE, &facts, &STACK);
     assert_eq!(verdict, Verdict::Agrees, "{facts:#?}");
     facts
 }
@@ -375,7 +380,7 @@ fn a_machine_frame_is_stated_and_moves_nothing() {
     assert!(machine.error_code);
     assert_eq!(facts.stack_allocation, 8);
     assert!(matches!(
-        frame_check::against_virtual_unwind(&memory, BASE, &facts, STACK_LOW, ENTRY_RSP),
+        frame_check::against_virtual_unwind(&memory, BASE, &facts, &STACK),
         Verdict::CouldNotCompare(_)
     ));
 }

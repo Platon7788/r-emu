@@ -50,6 +50,18 @@ pub enum Verdict {
     Disagrees(String),
 }
 
+/// The counting-pattern stack a comparison builds its frame on: `[low,
+/// high)`, the function entered at `entry` inside it.
+#[derive(Debug, Clone, Copy)]
+pub struct Stack {
+    /// The first byte.
+    pub low: u64,
+    /// One past the last.
+    pub high: u64,
+    /// The stack pointer the function is entered with.
+    pub entry: u64,
+}
+
 /// The frame a comparison hands an unwinder.
 #[derive(Debug, Clone)]
 pub struct Probe {
@@ -68,8 +80,17 @@ pub fn body_pc(memory: &dyn MemoryTrait, base: u64, facts: &FrameFacts) -> Resul
     let function = &facts.resolved;
     let length = function.end.saturating_sub(function.begin);
     let info = &facts.chain[0].info;
+    // Past `SizeOfProlog` and past every code of the entry's own: the same
+    // offset on every compiler's output, and the body by both rules.
+    let start = info
+        .codes
+        .iter()
+        .map(|code| code.offset())
+        .chain([facts.size_of_prolog])
+        .max()
+        .unwrap_or(0);
     for extra in 0..BODY_PC_TRIES {
-        let offset = u32::from(facts.size_of_prolog) + extra;
+        let offset = u32::from(start) + extra;
         if offset >= length {
             break;
         }
@@ -94,28 +115,33 @@ pub fn probe(
     memory: &dyn MemoryTrait,
     base: u64,
     facts: &FrameFacts,
-    stack_low: u64,
-    entry_rsp: u64,
+    stack: &Stack,
 ) -> Result<Probe, String> {
+    let entry_rsp = stack.entry;
     if facts.machine_frame.is_some() {
         return Err(
             "a machine frame: the return address is the CPU's, not at the entry's stack pointer"
                 .to_string(),
         );
     }
-    let reach = facts
+    let below = (entry_rsp - stack.low) as i128;
+    let above = (stack.high - entry_rsp) as i128;
+    let slots = facts
         .saved_integers
         .iter()
         .chain(&facts.saved_xmm)
-        .map(|saved| saved.slot)
-        .chain([facts.establisher_frame, -(facts.stack_allocation as i64)])
-        .min()
-        .unwrap_or(0);
-    if reach < -((entry_rsp - stack_low) as i64) + 64 {
+        .map(|saved| i128::from(saved.slot))
+        .chain([
+            i128::from(facts.establisher_frame),
+            -i128::from(facts.stack_allocation),
+            facts.frame.map_or(0, |frame| i128::from(frame.value)),
+        ]);
+    let (lowest, highest) = slots.fold((0i128, 0i128), |(low, high), slot| {
+        (low.min(slot), high.max(slot))
+    });
+    if lowest < -below + 64 || highest + 16 > above {
         return Err(format!(
-            "the frame reaches {} bytes below the entry's stack pointer, past the {:#x}-byte pattern stack",
-            -reach,
-            entry_rsp - stack_low
+            "the frame reaches from {lowest} to {highest} bytes around the entry's stack pointer, past the pattern stack's {below:#x} below and {above:#x} above it"
         ));
     }
     let pc = body_pc(memory, base, facts)?;
@@ -202,10 +228,9 @@ pub fn against_virtual_unwind(
     memory: &dyn MemoryTrait,
     base: u64,
     facts: &FrameFacts,
-    stack_low: u64,
-    entry_rsp: u64,
+    stack: &Stack,
 ) -> Verdict {
-    let probe = match probe(memory, base, facts, stack_low, entry_rsp) {
+    let probe = match probe(memory, base, facts, stack) {
         Ok(probe) => probe,
         Err(why) => return Verdict::CouldNotCompare(why),
     };
