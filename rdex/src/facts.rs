@@ -373,6 +373,26 @@
 //!   carries an [`RttiKind`], and `rdex::facts::RttiObject` is type
 //!   recovery's struct. [`TableEnd`], the third type VectRE named, has been
 //!   here since version 1.
+//! * **Since version 26 (task R40, VectRE request R40, the first slice of
+//!   R31; written as 26 after R39's 25):** an image's language, as its
+//!   resources state it — [`resource_facts`] (a [`PeImage`]) and
+//!   [`resource_facts_from`] (any bytes, through a read closure: the seam
+//!   R31's bounded file reader will feed), answering [`ResourceFacts`]: the
+//!   `LANGID`s at the tree's third level with their leaves, per language
+//!   and per type ([`LanguageCount`], [`TypeCount`], [`ResourceId`]), and
+//!   the `VS_VERSIONINFO` the loader would read ([`VersionInfoState`]:
+//!   absent, read, or refused — never conflated) with its `Translation`
+//!   pairs ([`VersionInfo`], [`Translations`], [`Translation`]). Every
+//!   refusal is a [`PeResourceError`] whose `code()` is one of
+//!   `PE0290`..`PE0303`, naming the bytes with a [`ResourcePart`] or the
+//!   ceiling with a [`ResourceCeiling`]; the walk's two ceilings are
+//!   [`MAX_RESOURCE_ENTRIES`] and [`MAX_RESOURCE_NAME_UNITS`]. Every enum
+//!   and every struct with public fields is `#[non_exhaustive]`, and so is
+//!   every variant that carries fields except [`VersionInfoState`]'s two
+//!   tuple variants, whose payloads are `#[non_exhaustive]`;
+//!   [`ResourceId`] stays exhaustive, because a resource type or name is
+//!   an integer or a string and nothing else (and it was public, at
+//!   `rdex::ResourceId`, before it entered the facade).
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -426,8 +446,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 25);`.
-pub const FACTS_VERSION: u32 = 25;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 26);`.
+pub const FACTS_VERSION: u32 = 26;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -483,6 +503,14 @@ pub use crate::pe_debug::{
 pub use crate::pe_debug::{
     DebugRange, PeDebugError, read_pe_debug_directory_from_memory_typed,
     read_pe_debug_directory_typed,
+};
+
+// ── Resources: the languages a tree uses, the Translation pairs (R40) ──────
+pub use crate::limits::{MAX_RESOURCE_ENTRIES, MAX_RESOURCE_NAME_UNITS};
+pub use crate::pe_resources::{
+    LanguageCount, PeResourceError, ResourceCeiling, ResourceFacts, ResourceId, ResourcePart,
+    Translation, Translations, TypeCount, VersionInfo, VersionInfoState, resource_facts,
+    resource_facts_from,
 };
 
 // ── Exception directory: `.pdata`, chains, handler names ───────────────────
