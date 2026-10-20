@@ -306,6 +306,8 @@ const PE_TABLE: [Row; 16] = [
         readers: &[
             reader("src/pe_resources.rs", "read_pe_resources"),
             reader("src/pe_resources.rs", "walk_resource_directory"),
+            reader("src/pe_resources.rs", "resource_facts"),
+            reader("src/pe_resources.rs", "resource_facts_from"),
         ],
         compared_by: &[
             oracle(
@@ -320,10 +322,18 @@ const PE_TABLE: [Row; 16] = [
                 "tests/pe_resources_host_oracle.rs",
                 "the_language_the_host_falls_back_to_is_the_one_we_fall_back_to_on_every_telling_set",
             ),
+            oracle(
+                "tests/pe_resource_facts_host_oracle.rs",
+                "system32_pe32_plus_resource_facts_are_the_hosts",
+            ),
+            oracle(
+                "tests/pe_resource_facts_host_oracle.rs",
+                "syswow64_pe32_resource_facts_are_the_hosts",
+            ),
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the tree is walked by walk_resource_directory through either byte source — read_pe_resources on the file, winapi/resources.rs's FindResource shims in guest memory — and both are compared with the host's own FindResourceW/LoadResource/SizeofResource/LockResource on the same DLLs: the HRSRC is the entry's address and the sixteen bytes there, the size and the data bytes agree, every miss carries the host's error code, and the language fallback is measured on fixtures under three thread UI languages. A type the host serves from a .mui companion (winhttp.dll's RT_STRING on this host) lands outside the module and is counted, not compared. On the shipped sample every entry found on both sides is RT_VERSION/1 (the four System32 DLLs, and three SysWOW64 ones through the 32-bit call path); string names, several languages and the failure codes are compared on fixtures the oracle builds and the host maps",
+        note: "the tree is walked by walk_resource_directory through either byte source — read_pe_resources on the file, winapi/resources.rs's FindResource shims in guest memory — and both are compared with the host's own FindResourceW/LoadResource/SizeofResource/LockResource on the same DLLs: the HRSRC is the entry's address and the sixteen bytes there, the size and the data bytes agree, every miss carries the host's error code, and the language fallback is measured on fixtures under three thread UI languages. A type the host serves from a .mui companion (winhttp.dll's RT_STRING on this host) lands outside the module and is counted, not compared. On the shipped sample every entry found on both sides is RT_VERSION/1 (the four System32 DLLs, and three SysWOW64 ones through the 32-bit call path); string names, several languages and the failure codes are compared on fixtures the oracle builds and the host maps. Since task R40 (2026-10-20) resource_facts and resource_facts_from (the same walk: the languages per type and the VS_VERSIONINFO Translation pairs) are compared over every image of System32 and SysWOW64 by pe_resource_facts_host_oracle.rs: the (type, name, language) triples against EnumResourceLanguagesExW (a .mun-redirected image through its .mun), the version leaf against FindResourceW, the Translation parse against VerQueryValueW over the same bytes, and GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL) where it reads the file's own block",
     },
     Row {
         id: 3,

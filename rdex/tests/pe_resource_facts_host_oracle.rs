@@ -28,11 +28,24 @@
 //! 2. **The `Translation` pairs.** `VerQueryValueW(L"\\VarFileInfo\\Translation")`
 //!    over a copy of the very bytes of the `VS_VERSIONINFO` leaf rdex read:
 //!    Windows' own parser on the same block, so the comparison is of the
-//!    parse. `GetFileVersionInfoW` is asked too, with the thread's UI
-//!    language pinned to `en-US`; its buffer begins with the block it read,
-//!    and where that is the file's leaf its pairs must agree as well. On a
-//!    MUI-split image it reads the language-specific companion's block,
-//!    which the file does not hold, and that is counted.
+//!    parse. Every "none" is kept apart (no `VarFileInfo`, no
+//!    `Translation`), and a block rdex refuses (`PE0301`..`PE0303`) is held
+//!    to what the host's parser makes of the same bytes: a `Translation` the
+//!    host reads there is counted in a capped bucket — rdex's strictness,
+//!    measured (review M3). `GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, ..)`
+//!    is asked too, with the thread's UI language pinned to `en-US` (fix
+//!    round 1, review I2: the plain `GetFileVersionInfoW` read a MUI
+//!    companion's block on 5,540 of 6,059 images); its buffer begins with
+//!    the block it read, and where that is the file's leaf its pairs must
+//!    agree. The rest is split into capped buckets by name: the host found
+//!    none, the host read another `RT_VERSION` leaf of the file, the host
+//!    read a block the file does not hold (a MUI companion's). An image with
+//!    no version resource is held to the host reading none.
+//! 2a. **The version leaf picked.** The host's `FindResourceW(module, 1,
+//!    RT_VERSION)` on the `en-US` thread, over the module mapped as a data
+//!    file, must answer the `IMAGE_RESOURCE_DATA_ENTRY` of the leaf rdex
+//!    picks; a pick the host served from outside the file's tree (a `.mun`)
+//!    is a capped bucket.
 //! 3. **The byte seam.** Every image is also read by
 //!    `resource_facts_from` through a file-offset mapping written here —
 //!    the shape task R31's bounded reader will have — and must answer what
@@ -115,7 +128,7 @@ mod oracle {
     use rdex::PeImage;
     use rdex::pe_resources::{
         LANG_ENGLISH_US, PeResource, ResourceFacts, ResourceId, Translations, VersionInfoState,
-        read_pe_resources_typed, resource_facts, resource_facts_from,
+        find_resource, read_pe_resources_typed, resource_facts, resource_facts_from,
         walk_resource_directory_typed,
     };
 
@@ -158,12 +171,18 @@ mod oracle {
                 flags: u32,
                 language: u16,
             ) -> i32;
+            pub fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> Handle;
         }
 
         #[link(name = "version")]
         unsafe extern "system" {
-            pub fn GetFileVersionInfoSizeW(name: *const u16, handle: *mut u32) -> u32;
-            pub fn GetFileVersionInfoW(
+            pub fn GetFileVersionInfoSizeExW(
+                flags: u32,
+                name: *const u16,
+                handle: *mut u32,
+            ) -> u32;
+            pub fn GetFileVersionInfoExW(
+                flags: u32,
                 name: *const u16,
                 handle: u32,
                 len: u32,
@@ -385,21 +404,34 @@ mod oracle {
     /// `Translation` pairs, `(LANGID, code page)`.
     type Pairs = Vec<(u16, u16)>;
 
-    /// What `GetFileVersionInfoW` reads for `path`: the bytes of the block
-    /// (its buffer's first `wLength`) and the pairs `VerQueryValueW` finds
-    /// there; `None` when the host reads no version resource.
+    /// `FILE_VER_GET_NEUTRAL`: the language-neutral file's own version
+    /// resource, not a MUI companion's (review I2).
+    const FILE_VER_GET_NEUTRAL: u32 = 0x02;
+
+    /// What `GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, ..)` reads for
+    /// `path`: the bytes of the block (its buffer's first `wLength`) and the
+    /// pairs `VerQueryValueW` finds there; `None` when the host reads no
+    /// version resource.
     fn host_file_version(path: &Path) -> Option<(Vec<u8>, Option<Pairs>)> {
         let name = wide(&path.to_string_lossy());
         let mut handle = 0u32;
         // SAFETY: `wide` NUL-terminates; `handle` is written.
-        let size = unsafe { win32::GetFileVersionInfoSizeW(name.as_ptr(), &mut handle) };
+        let size = unsafe {
+            win32::GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, name.as_ptr(), &mut handle)
+        };
         if size == 0 {
             return None;
         }
         let mut buffer = vec![0u32; (size as usize).div_ceil(4)];
         // SAFETY: the buffer holds `size` bytes, as asked.
         let ok = unsafe {
-            win32::GetFileVersionInfoW(name.as_ptr(), 0, size, buffer.as_mut_ptr().cast())
+            win32::GetFileVersionInfoExW(
+                FILE_VER_GET_NEUTRAL,
+                name.as_ptr(),
+                0,
+                size,
+                buffer.as_mut_ptr().cast(),
+            )
         };
         if ok == 0 {
             return None;
@@ -410,6 +442,37 @@ mod oracle {
             unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size as usize) };
         let length = usize::from(u16::from_le_bytes([bytes[0], bytes[1]])).min(bytes.len());
         Some((bytes[..length].to_vec(), pairs))
+    }
+
+    /// The `RT_VERSION` leaf the host's `FindResourceW(module, 1,
+    /// RT_VERSION)` picks on this (`en-US`) thread, for the module mapped as
+    /// a data file: the RVA of the `IMAGE_RESOURCE_DATA_ENTRY` it answers,
+    /// relative to the mapping's base (review I2, M9). `None` when it finds
+    /// none; `Err` when the module does not map.
+    fn host_version_pick(path: &Path) -> Result<Option<u64>, u32> {
+        let name = wide(&path.to_string_lossy());
+        // SAFETY: `wide` NUL-terminates; the module is freed below.
+        let module = unsafe {
+            win32::LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            )
+        };
+        if module.is_null() {
+            // SAFETY: reading the calling thread's last error.
+            return Err(unsafe { win32::GetLastError() });
+        }
+        // SAFETY: `MAKEINTRESOURCEW` integers, a live module.
+        let found = unsafe {
+            win32::FindResourceW(module, 1usize as *const u16, 16usize as *const u16)
+        };
+        // A data-file mapping's handle carries its kind in the low bits.
+        let base = module as usize & !0xFFFF;
+        let pick = (!found.is_null()).then(|| (found as usize).wrapping_sub(base) as u64);
+        // SAFETY: the module was mapped above.
+        unsafe { win32::FreeLibrary(module) };
+        Ok(pick)
     }
 
     // ── The byte seam: a file-offset mapping, the shape R31's reader has ──
@@ -552,12 +615,33 @@ mod oracle {
         parse_compared: usize,
         parse_listed: usize,
         parse_multiple: usize,
-        parse_none: usize,
+        /// The two "none" answers, kept apart (review M8): no `VarFileInfo`,
+        /// and a `VarFileInfo` without a `Translation`.
+        parse_no_var_file_info: usize,
+        parse_no_translation: usize,
+        /// No version resource, and the host's `FILE_VER_GET_NEUTRAL` read
+        /// none either (review M8); and where it did read one.
         version_absent: usize,
-        /// `GetFileVersionInfoW`: agreements where it read the file's own
-        /// block, and images where it read another block.
+        absent_host_reads: Vec<String>,
+        /// `GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL)`: agreements where it
+        /// read the file's own block; then, apart (review I2), where it read
+        /// none, another leaf of the same file, or bytes the file does not
+        /// hold (a MUI companion's block).
         file_api_agreed: usize,
-        file_api_other_block: usize,
+        host_found_none: Vec<String>,
+        different_leaf: Vec<String>,
+        mui_companion: Vec<String>,
+        /// The leaf pick against the host's `FindResourceW`: agreements, and
+        /// picks the host served from outside the file's own tree (a `.mun`
+        /// or a MUI companion).
+        pick_agreed: usize,
+        pick_elsewhere: Vec<String>,
+        /// Version blocks rdex refuses (PE0301..PE0303) and the host's parser
+        /// reads a `Translation` out of (review M3): the strictness, counted.
+        refused_host_accepts: Vec<String>,
+        /// Version blocks rdex refuses and the host's parser finds no
+        /// `Translation` in either.
+        refused_host_none: usize,
         /// Left out, with why.
         not_parsed: Vec<String>,
         not_mapped: Vec<String>,
@@ -802,31 +886,71 @@ mod oracle {
                 .sum();
             tally.most_name_units = tally.most_name_units.max(name_units);
 
-            // 2. The Translation pairs: the host's parser over the file's own
+            // 2. The version leaf rdex picks against the one the host's
+            // `FindResourceW` picks on this en-US thread (review I2, M9).
+            let version_leaves: Vec<&PeResource> = leaves
+                .iter()
+                .filter(|leaf| leaf.kind == ResourceId::Id(16))
+                .collect();
+            let our_pick = find_resource(&leaves, &ResourceId::Id(16), &ResourceId::Id(1), None);
+            match host_version_pick(path) {
+                Err(code) => tally
+                    .not_mapped
+                    .push(format!("{shown}: GetLastError {code} asking for its version leaf")),
+                Ok(host_pick) => match (our_pick, host_pick) {
+                    (None, None) => {}
+                    (Some(leaf), Some(at)) if u64::from(leaf.entry_rva) == at => {
+                        tally.pick_agreed += 1
+                    }
+                    (_, Some(at))
+                        if !version_leaves
+                            .iter()
+                            .any(|leaf| u64::from(leaf.entry_rva) == at) =>
+                    {
+                        tally.pick_elsewhere.push(format!(
+                            "{shown}: the host's FindResourceW answered RVA {at:#x}, no RT_VERSION leaf of the file"
+                        ))
+                    }
+                    (ours, host) => tally.disagreements.push(format!(
+                        "{shown}: rdex picks the version leaf at {:?}, the host's FindResourceW the one at {host:?}",
+                        ours.map(|leaf| leaf.entry_rva)
+                    )),
+                },
+            }
+
+            // 3. The Translation pairs: the host's parser over the file's own
             // block.
+            let read_leaf = |data_rva: u32, size: u32| -> Option<Vec<u8>> {
+                let mut block = vec![0u8; size as usize];
+                match (&image, FileMap::parse(&bytes)) {
+                    (Some(image), _) => image
+                        .image()
+                        .get(data_rva as usize..data_rva as usize + size as usize)
+                        .map(|b| block.copy_from_slice(&b))?,
+                    (None, Some(map)) => map.read(data_rva, &mut block).ok()?,
+                    _ => return None,
+                }
+                Some(block)
+            };
             let Some(facts) = &facts else {
                 tally.version_absent += 1;
                 continue;
             };
             match &facts.version {
-                VersionInfoState::Absent => tally.version_absent += 1,
+                VersionInfoState::Absent => match host_file_version(path) {
+                    None => tally.version_absent += 1,
+                    Some((block, pairs)) => tally.absent_host_reads.push(format!(
+                        "{shown}: no RT_VERSION #1 in the file; FILE_VER_GET_NEUTRAL read a {}-byte block ({pairs:?})",
+                        block.len()
+                    )),
+                },
                 VersionInfoState::Read(info) => {
-                    let mut map_read = FileMap::parse(&bytes);
-                    let mut block = vec![0u8; info.size as usize];
-                    let got = match (&image, &mut map_read) {
-                        (Some(image), _) => image
-                            .image()
-                            .get(info.data_rva as usize..(info.data_rva + info.size) as usize)
-                            .map(|b| block.copy_from_slice(&b)),
-                        (None, Some(map)) => map.read(info.data_rva, &mut block).ok(),
-                        _ => None,
-                    };
-                    if got.is_none() {
+                    let Some(block) = read_leaf(info.data_rva, info.size) else {
                         tally.disagreements.push(format!(
                             "{shown}: the version leaf rdex read cannot be read back"
                         ));
                         continue;
-                    }
+                    };
                     let ours: Option<Vec<(u16, u16)>> = match &info.translations {
                         Translations::Listed { pairs, .. } => {
                             Some(pairs.iter().map(|p| (p.language, p.code_page)).collect())
@@ -842,27 +966,64 @@ mod oracle {
                         continue;
                     }
                     tally.parse_compared += 1;
-                    match &ours {
-                        Some(pairs) => {
+                    match &info.translations {
+                        Translations::Listed { pairs, .. } => {
                             tally.parse_listed += 1;
                             if pairs.len() > 1 {
                                 tally.parse_multiple += 1;
                             }
                         }
-                        None => tally.parse_none += 1,
+                        Translations::NoVarFileInfo => tally.parse_no_var_file_info += 1,
+                        Translations::NoTranslation => tally.parse_no_translation += 1,
+                        other => tally
+                            .disagreements
+                            .push(format!("{shown}: a Translations this oracle does not know: {other:?}")),
                     }
-                    // GetFileVersionInfoW, where it reads the file's block.
+                    // GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL): the file's
+                    // own block, or one of three named elsewheres.
                     match host_file_version(path) {
                         Some((host_block, host_pairs)) if block.starts_with(&host_block) => {
                             if host_pairs != ours {
                                 tally.disagreements.push(format!(
-                                    "{shown}: GetFileVersionInfoW read the file's own block and its Translation is {host_pairs:?}, rdex's {ours:?}"
+                                    "{shown}: GetFileVersionInfoExW read the file's own block and its Translation is {host_pairs:?}, rdex's {ours:?}"
                                 ));
                                 continue;
                             }
                             tally.file_api_agreed += 1;
                         }
-                        _ => tally.file_api_other_block += 1,
+                        None => tally.host_found_none.push(format!(
+                            "{shown}: rdex reads a version block at RVA {:#x}; FILE_VER_GET_NEUTRAL reads none",
+                            info.data_rva
+                        )),
+                        Some((host_block, _))
+                            if version_leaves.iter().any(|leaf| {
+                                read_leaf(leaf.data_rva, leaf.size)
+                                    .is_some_and(|other| other.starts_with(&host_block))
+                            }) =>
+                        {
+                            tally.different_leaf.push(format!(
+                                "{shown}: the host read another RT_VERSION leaf of the file ({} bytes)",
+                                host_block.len()
+                            ))
+                        }
+                        Some((host_block, _)) => tally.mui_companion.push(format!(
+                            "{shown}: the host read a {}-byte block the file does not hold",
+                            host_block.len()
+                        )),
+                    }
+                }
+                VersionInfoState::Refused(error)
+                    if matches!(error.code(), "PE0301" | "PE0302" | "PE0303") =>
+                {
+                    // The strictness (review M3): what the host's parser does
+                    // with the same bytes.
+                    let pick = our_pick.and_then(|leaf| read_leaf(leaf.data_rva, leaf.size));
+                    match pick.as_deref().and_then(host_translation) {
+                        Some((pairs, len)) => tally.refused_host_accepts.push(format!(
+                            "{shown}: refused ({}: {error}); VerQueryValueW reads {len} bytes, {pairs:?}",
+                            error.code()
+                        )),
+                        None => tally.refused_host_none += 1,
                     }
                 }
                 VersionInfoState::Refused(error) => {
@@ -881,7 +1042,7 @@ mod oracle {
 
     fn report(name: &str, tally: &Tally, files: &HostFiles) {
         eprintln!(
-            "{name}: {} images; languages compared on {} ({} of them through the .mun the loader redirects to, {} through the byte seam alone; {} leaves, the most in one tree {} and the most name units {}; {} leaves of a `#` type left out of both sides); the byte seam agreed with the PeImage door on {}; Translation parse compared on {} ({} listing pairs, {} more than one, {} with none), {} with no version resource; GetFileVersionInfoW agreed on {} and read another block on {}; could not compare: {} unread, {} not parsed as a PE, {} not mapped by the host; {} disagreements",
+            "{name}: {} images; languages compared on {} ({} of them through the .mun the loader redirects to, {} through the byte seam alone; {} leaves, the most in one tree {} and the most name units {}; {} leaves of a `#` type left out of both sides); the byte seam agreed with the PeImage door on {}; the version leaf pick agreed with FindResourceW on {} and was served elsewhere on {}; Translation parse compared on {} ({} listing pairs, {} more than one, {} with no VarFileInfo, {} with no Translation), {} with no version resource (and {} where FILE_VER_GET_NEUTRAL reads one); refused by rdex: {} where VerQueryValueW reads a Translation, {} where it reads none; GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL) agreed on {}, found none on {}, read another leaf on {}, read a block the file does not hold on {}; could not compare: {} unread, {} not parsed as a PE, {} not mapped by the host; {} disagreements",
             tally.images,
             tally.languages_compared,
             tally.languages_via_mun,
@@ -891,13 +1052,21 @@ mod oracle {
             tally.most_name_units,
             tally.unaskable_leaves,
             tally.seam_compared,
+            tally.pick_agreed,
+            tally.pick_elsewhere.len(),
             tally.parse_compared,
             tally.parse_listed,
             tally.parse_multiple,
-            tally.parse_none,
+            tally.parse_no_var_file_info,
+            tally.parse_no_translation,
             tally.version_absent,
+            tally.absent_host_reads.len(),
+            tally.refused_host_accepts.len(),
+            tally.refused_host_none,
             tally.file_api_agreed,
-            tally.file_api_other_block,
+            tally.host_found_none.len(),
+            tally.different_leaf.len(),
+            tally.mui_companion.len(),
             files.count(),
             tally.not_parsed.len(),
             tally.not_mapped.len(),
@@ -905,6 +1074,20 @@ mod oracle {
         );
         for line in tally.not_parsed.iter().chain(&tally.not_mapped) {
             eprintln!("  could not compare: {line}");
+        }
+        for (bucket, lines) in [
+            ("pick served elsewhere", &tally.pick_elsewhere),
+            ("absent, the host reads one", &tally.absent_host_reads),
+            ("refused, the host reads a Translation", &tally.refused_host_accepts),
+            ("the host found none", &tally.host_found_none),
+            ("the host read another leaf", &tally.different_leaf),
+        ] {
+            for line in lines.iter().take(10) {
+                eprintln!("  {bucket}: {line}");
+            }
+        }
+        for line in tally.mui_companion.iter().take(5) {
+            eprintln!("  MUI companion: {line}");
         }
     }
 
@@ -915,8 +1098,16 @@ mod oracle {
         seam_only: usize,
         parse_listed: usize,
         file_api_agreed: usize,
+        pick_agreed: usize,
         /// The could-not-compare bucket: unread, not parsed, not mapped.
         could_not_compare: usize,
+        /// The named buckets' caps (review I2, M3, M8).
+        pick_elsewhere: usize,
+        absent_host_reads: usize,
+        refused_host_accepts: usize,
+        host_found_none: usize,
+        different_leaf: usize,
+        mui_companion: usize,
     }
 
     fn check(name: &str, directory: &str, bounds: Bounds) {
@@ -951,14 +1142,58 @@ mod oracle {
                 bounds.parse_listed,
             ),
             (
-                "GetFileVersionInfoW agreements",
+                "GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL) agreements",
                 tally.file_api_agreed,
                 bounds.file_api_agreed,
+            ),
+            (
+                "version leaf picks agreeing with FindResourceW",
+                tally.pick_agreed,
+                bounds.pick_agreed,
             ),
         ] {
             assert!(
                 got >= floor,
                 "{name}: {what} on {got} images, below the floor of {floor} measured"
+            );
+        }
+        for (what, lines, cap) in [
+            (
+                "whose version leaf the host's FindResourceW served from outside the file's tree",
+                &tally.pick_elsewhere,
+                bounds.pick_elsewhere,
+            ),
+            (
+                "with no version resource where FILE_VER_GET_NEUTRAL reads one",
+                &tally.absent_host_reads,
+                bounds.absent_host_reads,
+            ),
+            (
+                "whose version block rdex refuses and VerQueryValueW reads a Translation out of",
+                &tally.refused_host_accepts,
+                bounds.refused_host_accepts,
+            ),
+            (
+                "where rdex reads a version block and FILE_VER_GET_NEUTRAL reads none",
+                &tally.host_found_none,
+                bounds.host_found_none,
+            ),
+            (
+                "where FILE_VER_GET_NEUTRAL read another RT_VERSION leaf of the file",
+                &tally.different_leaf,
+                bounds.different_leaf,
+            ),
+            (
+                "where FILE_VER_GET_NEUTRAL read a block the file does not hold (a MUI companion's)",
+                &tally.mui_companion,
+                bounds.mui_companion,
+            ),
+        ] {
+            assert!(
+                lines.len() <= cap,
+                "{name}: {} images {what}, above the cap of {cap}:\n{}",
+                lines.len(),
+                lines.join("\n")
             );
         }
         let could_not = files.count() + tally.not_parsed.len() + tally.not_mapped.len();
@@ -986,13 +1221,26 @@ mod oracle {
             // one), GetFileVersionInfoW agreeing on 273 and reading a MUI
             // block on 3,444, nothing left out. The floors are ~90% of that,
             // for the next Windows update; the bucket's cap is as measured.
+            // Fix round 1 (review I2, M3, M8), PROVISIONAL until the build
+            // slot measures them: the pick floor ~90% of the 3,717 version
+            // blocks, the .mun images (121) the cap of picks served elsewhere,
+            // 0 for every bucket that names a disagreement in all but name,
+            // and the plain GetFileVersionInfoW's 3,444 the ceiling of the
+            // MUI bucket under FILE_VER_GET_NEUTRAL.
             Bounds {
                 languages_compared: 3_300,
                 languages_via_mun: 100,
                 seam_only: 30,
                 parse_listed: 3_300,
                 file_api_agreed: 240,
+                pick_agreed: 3_300,
                 could_not_compare: 0,
+                pick_elsewhere: 121,
+                absent_host_reads: 0,
+                refused_host_accepts: 0,
+                host_found_none: 0,
+                different_leaf: 0,
+                mui_companion: 3_444,
             },
         );
     }
@@ -1010,14 +1258,22 @@ mod oracle {
             // alone, 4 leaves of a `#INCLUDE` type left out of both sides),
             // the parse on 2,342 (each listing pairs, none more than one),
             // GetFileVersionInfoW agreeing on 246 and reading a MUI block on
-            // 2,096, nothing left out.
+            // 2,096, nothing left out. Fix round 1's buckets PROVISIONAL, as
+            // for System32 (119 .mun images; 2,096 the MUI ceiling).
             Bounds {
                 languages_compared: 2_100,
                 languages_via_mun: 100,
                 seam_only: 8,
                 parse_listed: 2_100,
                 file_api_agreed: 220,
+                pick_agreed: 2_100,
                 could_not_compare: 0,
+                pick_elsewhere: 119,
+                absent_host_reads: 0,
+                refused_host_accepts: 0,
+                host_found_none: 0,
+                different_leaf: 0,
+                mui_companion: 2_096,
             },
         );
     }
