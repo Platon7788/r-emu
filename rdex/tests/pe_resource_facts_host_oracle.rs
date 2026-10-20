@@ -41,7 +41,8 @@
 //!    none, the host read another `RT_VERSION` leaf of the file, the host
 //!    read a block the file does not hold (a MUI companion's). An image with
 //!    no version resource is held to the host reading none.
-//! 2a. **The version leaf picked.** The host's `FindResourceW(module, 1,
+//!
+//!    **The version leaf picked.** The host's `FindResourceW(module, 1,
 //!    RT_VERSION)` on the `en-US` thread, over the module mapped as a data
 //!    file, must answer the `IMAGE_RESOURCE_DATA_ENTRY` of the leaf rdex
 //!    picks; a pick the host served from outside the file's tree (a `.mun`)
@@ -441,6 +442,12 @@ mod oracle {
         Some((bytes[..length].to_vec(), pairs))
     }
 
+    /// `MAKEINTRESOURCEW(id)`: an integer resource id where a string
+    /// pointer goes.
+    fn int_resource(id: u16) -> *const u16 {
+        usize::from(id) as *const u16
+    }
+
     /// The `RT_VERSION` leaf the host's `FindResourceW(module, 1,
     /// RT_VERSION)` picks on this (`en-US`) thread, for the module mapped as
     /// a data file: the RVA of the `IMAGE_RESOURCE_DATA_ENTRY` it answers,
@@ -461,8 +468,7 @@ mod oracle {
             return Err(unsafe { win32::GetLastError() });
         }
         // SAFETY: `MAKEINTRESOURCEW` integers, a live module.
-        let found =
-            unsafe { win32::FindResourceW(module, 1usize as *const u16, 16usize as *const u16) };
+        let found = unsafe { win32::FindResourceW(module, int_resource(1), int_resource(16)) };
         // A data-file mapping's handle carries its kind in the low bits.
         let base = module as usize & !0xFFFF;
         let pick = (!found.is_null()).then(|| (found as usize).wrapping_sub(base) as u64);
