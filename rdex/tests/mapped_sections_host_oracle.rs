@@ -192,7 +192,9 @@ mod oracle {
             .ok_or_else(|| format!("the table ends past the {} bytes read", bytes.len()))?
             .to_vec();
         let parsed = table_bytes
-            .chunks_exact(40)
+            .as_chunks::<40>()
+            .0
+            .iter()
             .map(|header| {
                 let field = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
                 let virtual_size = field(8);
