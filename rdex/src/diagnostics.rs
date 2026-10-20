@@ -1239,8 +1239,9 @@ pub const VERSION_TRANSLATION_ODD_LENGTH: &str = "PE0303";
 pub const RESOURCE_DIRECTORIES_OVERLAP: &str = "PE0304";
 
 // Task FACADE4 (VectRE R19′ and R20): the `UNWIND_INFO` reader's refusals
-// (`PE0310`..`PE0316`), the frame-facts door's (`PE0317`..`PE0325`) and the
-// mapped section table's (`PE0326`..`PE0328`). `PE0305`..`PE0309` are left
+// (`PE0310`..`PE0316`), the frame-facts door's (`PE0317`..`PE0325`, and
+// `PE0329` from the fuzz target's finding) and the mapped section table's
+// (`PE0326`..`PE0328`). `PE0305`..`PE0309` are left
 // to task R40, whose range ends at `PE0304`.
 
 /// `PE0310`. An `UNWIND_INFO` RVA carrying `RUNTIME_FUNCTION_INDIRECT`.
