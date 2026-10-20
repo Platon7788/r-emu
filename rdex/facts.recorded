@@ -731,4 +731,5 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 + limits::MAX_RESOURCE_NAME_UNITS
 # Not items: pe_resources::read_pe_resources_typed and walk_resource_directory_typed (new,
 # outside the facade); read_pe_resources' and walk_resource_directory's anyhow errors now
-# downcast to PeResourceError, each with the sentence it printed before; codes PE0290..PE0304
+# downcast to PeResourceError, each with the sentence it printed before except PE0298's (a
+# byte source's refusal is wrapped); codes PE0290..PE0304

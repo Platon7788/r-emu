@@ -347,6 +347,7 @@ pub fn walk_resource_directory_typed(
         directory_size,
         read,
         claimed: BTreeMap::new(),
+        path: Vec::new(),
         out: Vec::new(),
         entries: 0,
         name_units: 0,
@@ -364,6 +365,9 @@ struct Walk<'r> {
     /// Every directory walked, as its root-relative `start -> end` (its
     /// header and entry table): disjoint, each claimed once.
     claimed: BTreeMap<u32, u32>,
+    /// The directories from the root to the one being walked — at most the
+    /// format's three — to tell a loop from a shared child.
+    path: Vec<u32>,
     out: Vec<PeResource>,
     /// Directory entries visited so far, against `MAX_RESOURCE_ENTRIES`.
     entries: u32,
@@ -487,6 +491,7 @@ impl Walk<'_> {
             return Err(PeResourceError::Loop {
                 directory_rva: self.directory_rva,
                 offset,
+                through_ancestor: self.path.contains(&offset),
             });
         }
         let header = self.bytes(offset, DIRECTORY_HEADER_SIZE, ResourcePart::DirectoryHeader)?;
@@ -521,6 +526,7 @@ impl Walk<'_> {
             });
         }
         self.claimed.insert(offset, end);
+        self.path.push(offset);
         // The work ceiling, charged for the whole table before any of it is
         // walked.
         self.entries = self.entries.saturating_add(entries);
@@ -588,6 +594,7 @@ impl Walk<'_> {
                 }
             }
         }
+        self.path.pop();
         Ok(())
     }
 }
@@ -651,8 +658,10 @@ pub enum ResourceCeiling {
 /// [`VersionInfoState::Refused`].
 ///
 /// `Display` for the tree's variants is the sentence the `anyhow` doors
-/// printed before task R40, so text a caller matched still matches; the
-/// `anyhow` doors' errors downcast to this type.
+/// printed before task R40, so text a caller matched still matches — except
+/// `PE0298`'s, which wraps the byte source's own sentence, whose error type
+/// no longer downcasts out (review M5); the `anyhow` doors' errors downcast
+/// to this type.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -683,13 +692,20 @@ pub enum PeResourceError {
         /// Its length in bytes.
         len: u32,
     },
-    /// `PE0292`: a subdirectory reached a second time.
+    /// `PE0292`: a subdirectory reached a second time — through its own
+    /// descendants (a loop, `through_ancestor`), or as the child of a second
+    /// parent (two entries sharing one directory, which every directory
+    /// being walked once refuses too).
     #[non_exhaustive]
     Loop {
         /// The directory's RVA.
         directory_rva: u32,
         /// The subdirectory's root-relative offset.
         offset: u32,
+        /// Whether the offset is an ancestor on the path that reached it
+        /// again (a loop), rather than a directory another parent already
+        /// named (task R40 fix round 1, M4).
+        through_ancestor: bool,
     },
     /// `PE0293`: a subdirectory below the language level.
     #[non_exhaustive]
@@ -919,9 +935,19 @@ impl fmt::Display for PeResourceError {
             E::Loop {
                 directory_rva,
                 offset,
+                through_ancestor: true,
             } => write!(
                 f,
                 "the resource directory at RVA {directory_rva:#x} loops: the subdirectory at offset {offset:#x} (RVA {:#x}) is reached a second time, through its own descendants, so the tree has no bottom and is refused rather than followed",
+                u64::from(*directory_rva) + u64::from(*offset)
+            ),
+            E::Loop {
+                directory_rva,
+                offset,
+                through_ancestor: false,
+            } => write!(
+                f,
+                "the resource directory at RVA {directory_rva:#x} names the subdirectory at offset {offset:#x} (RVA {:#x}) from two parents: two entries share one directory, so its leaves would be handed out twice, and it is refused rather than walked again",
                 u64::from(*directory_rva) + u64::from(*offset)
             ),
             E::TooDeep {
@@ -1071,7 +1097,12 @@ pub struct ResourceFacts {
     /// The languages at the tree's third level, ascending by `LANGID`, each
     /// with its leaves; `LANG_NEUTRAL` (0) is a language like any other.
     pub languages: Vec<LanguageCount>,
-    /// The `VS_VERSIONINFO` the loader would hand `GetFileVersionInfoW`.
+    /// The file's own `VS_VERSIONINFO`: the `RT_VERSION` leaf named 1 that
+    /// the loader's language fallback picks for a neutral request on the
+    /// emulated `en-US` thread ([`find_resource`]), parsed by the path
+    /// `VerQueryValueW` takes. Not what `GetFileVersionInfoW` answers on a
+    /// MUI-split image, which reads the language companion's block instead
+    /// (measured on 5,540 of 6,059 inbox images, 2026-10-20).
     pub version: VersionInfoState,
 }
 
@@ -1164,22 +1195,42 @@ pub struct Translation {
     pub code_page: u16,
 }
 
-/// The resource facts of `image`: its tree read by [`read_pe_resources_typed`]
-/// (so refused by the same codes, `PE0290`..`PE0299` and `PE0304`), counted, and its
-/// version block read out of the mapped image.
+/// The resource facts of `image`: exactly [`resource_facts_from`] over the
+/// image's resource directory slot, reading the mapped image — so the two
+/// doors answer the same on the same bytes (task R40 fix round 1, I1).
+///
+/// **The one rule of both doors.** The languages and their counts come
+/// from the directory's structure alone: the walk reads directory headers,
+/// entries, names and data entries, never a leaf's data. A malformed
+/// structure refuses the whole answer (`PE0290`..`PE0296`, `PE0298`,
+/// `PE0299`, `PE0304`). The only leaf data read is the `VS_VERSIONINFO`
+/// leaf's, and its failure — data past the image or otherwise unreadable
+/// (`PE0298`), or a malformed block (`PE0300`..`PE0303`) — is
+/// [`VersionInfoState::Refused`] beside the languages. Another leaf whose
+/// data runs past the image changes nothing here; [`read_pe_resources`]
+/// still refuses it (`PE0297`), because its callers slice the image with
+/// every leaf. A directory slot past the image is `PE0298` here (the read
+/// fails), where [`read_pe_resources`] says `PE0290`.
 pub fn resource_facts(image: &PeImage) -> Result<ResourceFacts, PeResourceError> {
-    let leaves = read_pe_resources_typed(image)?;
+    let Some((directory_rva, directory_size)) =
+        image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_RESOURCE)
+    else {
+        return Ok(ResourceFacts {
+            leaves: 0,
+            languages: Vec::new(),
+            version: VersionInfoState::Absent,
+        });
+    };
     let bytes = image.image();
-    // Every leaf's data is inside the mapped image (`PE0297` refused the
-    // tree otherwise), so the version block's reads cannot fail.
-    Ok(facts_of_leaves(&leaves, &mut |rva, buffer| {
+    resource_facts_from(directory_rva, directory_size, &mut |rva, buffer| {
         anyhow::ensure!(
             bytes.copy_into(rva as usize, buffer),
-            "RVA {rva:#x} ({} bytes) is past the mapped image",
-            buffer.len()
+            "{} bytes at RVA {rva:#x} run past the mapped image ({} bytes)",
+            buffer.len(),
+            bytes.len()
         );
         Ok(())
-    }))
+    })
 }
 
 /// The resource facts of the directory at `directory_rva`, `directory_size`
@@ -1241,9 +1292,10 @@ fn facts_of_leaves(
             leaves: count,
         });
     }
-    // The leaf `GetFileVersionInfoW` reads: `FindResourceW(module,
-    // MAKEINTRESOURCE(VS_VERSION_INFO), VS_FILE_INFO)`, a neutral request,
-    // on the emulated thread.
+    // The leaf `FindResourceW(module, MAKEINTRESOURCE(VS_VERSION_INFO),
+    // VS_FILE_INFO)` picks — a neutral request — on the emulated thread; the
+    // host oracle holds the pick to the host's `FindResourceW` on an `en-US`
+    // thread.
     let version = match find_resource(
         leaves,
         &ResourceId::Id(RT_VERSION),
@@ -1341,9 +1393,17 @@ struct VersionBlock {
     end: usize,
     /// Its key, as read.
     key: String,
-    /// Where its value starts and how many bytes it is.
+    /// Its `wLength`, `wValueLength`, and the bytes its parent left it, for
+    /// a refusal that names them.
+    length: u16,
+    value_length: u16,
+    room: usize,
+    /// Where its value starts (clamped to `end`), and `wValueLength` as a
+    /// byte count — what `VerQueryValueW` hands out for a binary value.
     value: (usize, usize),
-    /// Where its children start (4-aligned after the value).
+    /// Where its children start: 4-aligned after the value, whose extent
+    /// is `wValueLength` units of two bytes when `wType` is not 0 (text),
+    /// else bytes (task R40 fix round 1, M1: Wine's and ReactOS's rule).
     children: usize,
 }
 
@@ -1390,23 +1450,27 @@ fn version_block(
             terminated: false,
         });
     }
-    // A text value (`wType` 1) counts its length in UTF-16 units, a binary
-    // one in bytes.
-    let value_bytes = if kind == 1 {
+    // Where the children start: past the value, whose extent is
+    // `wValueLength` UTF-16 units when `wType` is not 0 (text) and bytes
+    // when it is 0 — `VerQueryValueW`'s rule (Wine, ReactOS:
+    // `wValueLength * (wType ? 2 : 1)`). The extent is not refused here: a
+    // value is read only where the path asks for it (`Translation`), and
+    // held to its block there; children past the block's end are none.
+    let value_at = cursor.next_multiple_of(4);
+    let extent = if kind != 0 {
         2 * usize::from(value_length)
     } else {
         usize::from(value_length)
     };
-    let value_at = cursor.next_multiple_of(4);
-    if value_bytes > 0 && value_at + value_bytes > end {
-        return Err(lies(length, value_length));
-    }
     Ok(VersionBlock {
         at,
         end,
         key,
-        value: (value_at.min(end), value_bytes),
-        children: (value_at + value_bytes).next_multiple_of(4),
+        length,
+        value_length,
+        room,
+        value: (value_at.min(end), usize::from(value_length)),
+        children: (value_at + extent).next_multiple_of(4),
     })
 }
 
@@ -1441,6 +1505,15 @@ fn version_children(
 /// `VerQueryValueW(L"\\VarFileInfo\\Translation")` takes. Keys compare
 /// without regard to ASCII case. Blocks before the one wanted are walked
 /// past by their `wLength`, which is held to their parent's.
+///
+/// It **refuses where that path is lenient** (task R40 fix round 1, M2 and
+/// M3), by design: a root key other than `VS_VERSION_INFO` (`PE0302`), a
+/// child whose `wLength` is below its header or past its parent — including
+/// a run of six or more zero bytes after the last child, where the host
+/// stops at the `wLength` of 0 (`PE0301`), and a malformed sibling before
+/// `VarFileInfo` (`PE0301`) — and a `Translation` value that is not whole
+/// four-byte pairs, where the host hands out the bytes and its callers
+/// read `len / 4` pairs (`PE0303`). Each is a refusal, never a guess.
 fn parse_version_info(bytes: &[u8], data_rva: u32) -> Result<Translations, PeResourceError> {
     let root = version_block(bytes, 0, bytes.len(), data_rva)?;
     if !root.key.eq_ignore_ascii_case("VS_VERSION_INFO") {
@@ -1461,7 +1534,19 @@ fn parse_version_info(bytes: &[u8], data_rva: u32) -> Result<Translations, PeRes
             if !var.key.eq_ignore_ascii_case("Translation") {
                 continue;
             }
+            // `wValueLength` bytes, whatever the `wType`: what
+            // `VerQueryValueW` answers as the value's length (M1). They must
+            // lie inside the block.
             let (value_at, value_len) = var.value;
+            if value_len > 0 && value_at + value_len > var.end {
+                return Err(PeResourceError::VersionLengthLies {
+                    data_rva,
+                    at: var.at as u32,
+                    length: var.length,
+                    value_length: var.value_length,
+                    room: var.room as u32,
+                });
+            }
             if !value_len.is_multiple_of(4) {
                 return Err(PeResourceError::TranslationOddLength {
                     data_rva,

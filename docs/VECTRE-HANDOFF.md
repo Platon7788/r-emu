@@ -279,17 +279,43 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     `Absent` (no `RT_VERSION` leaf named 1 — an answer), `Read(VersionInfo
     { language, data_rva, size, translations })`, or `Refused(PeResourceError)`
     (the leaf is there and is no readable `VS_VERSIONINFO`). The leaf is the
-    one `GetFileVersionInfoW` asks the loader for, on the emulated `en-US`
-    thread. `translations` is `NoVarFileInfo`, `NoTranslation`, or `Listed
+    file's own `RT_VERSION`/1 that `FindResourceW` picks for a neutral
+    request on the emulated `en-US` thread (neutral, then `en-US`, then
+    English, then the first listed; the oracle holds the pick to the host's
+    `FindResourceW`) — **not** what `GetFileVersionInfoW` answers on a
+    MUI-split image (see the last bullet). `translations` is `NoVarFileInfo`, `NoTranslation`, or `Listed
     { pairs }` — each `Translation { language, code_page }`, in the block's
     order, possibly several, empty for a zero-length value — by the path
     `VerQueryValueW(L"\\VarFileInfo\\Translation")` takes (the first
-    `VarFileInfo`, its first `Translation`).
-  - A refused **tree** is the `Err` (`PE0290`..`PE0299` and `PE0304`: past
-    the image, an entry past the directory, a loop, a fourth level, a data
-    entry above the language level, a 32-bit id, a named language, a leaf's
-    data past the image, unreadable bytes, a walk ceiling, two directory
-    tables that overlap). A refused **version
+    `VarFileInfo`, its first `Translation`; keys without regard to ASCII
+    case; a value's extent `wValueLength` units of two bytes when `wType` is
+    not 0, and the `Translation` read as `wValueLength` bytes whatever its
+    `wType`, as Wine's and ReactOS's `VerQueryValueW` do).
+  - **Where the parse is stricter than the host, by design** (fix round 1,
+    review M2/M3): each of these is a refusal here where `VerQueryValueW` is
+    lenient — a `Translation` that is not whole four-byte pairs (`PE0303`;
+    the host hands out the bytes and its callers read `len / 4` pairs), a
+    root key other than `VS_VERSION_INFO` (`PE0302`), trailing padding of
+    six or more zero bytes after the last child (`PE0301`; the host stops
+    at the `wLength` of 0 and answers "not found"), and a malformed sibling
+    before `VarFileInfo` (`PE0301`). Read none of them as "the host would
+    fail too". The oracle counts the blocks rdex refuses where the host's
+    parser reads a `Translation` (0 on this host).
+  - **One rule for both doors** (fix round 1, review I1): the languages
+    and their counts come from the directory's structure alone — no leaf's
+    data is read for them — so `resource_facts(&image)` is exactly
+    `resource_facts_from` over the image and both answer the same on the
+    same bytes. A malformed structure refuses the whole answer; the only
+    leaf data read is the version leaf's, whose failure is
+    `VersionInfoState::Refused` beside the languages. A leaf whose data runs
+    past the image (`PE0297`) refuses `read_pe_resources` — whose callers
+    slice the image with every leaf — and not the facts.
+  - A refused **tree** is the `Err` (`PE0290`..`PE0296`, `PE0298`,
+    `PE0299` and `PE0304`: past the address space, an entry past the
+    directory, a loop or a directory shared by two parents, a fourth level,
+    a data entry above the language level, a 32-bit id, a named language,
+    unreadable bytes — a directory slot past the image among them — a walk
+    ceiling, two directory tables that overlap). A refused **version
     block** (`PE0298`, `PE0300`..`PE0303`: unreadable, truncated, a
     `wLength`/`wValueLength` that lies, a wrong or unterminated key, a
     `Translation` that is not whole four-byte pairs) is
@@ -302,6 +328,21 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     same answer over any bytes, through a closure handed an RVA and a buffer
     to fill — for a module `PeImage::load` refuses (a managed image is
     refused there, `PE0006`; its resources are read through this door).
+  - **The existing resource doors changed too** (fix round 1, review M5 and
+    M6). They share the one walker, so its new refusals reach every door
+    over it: an overlapping directory table (`PE0304`), a directory shared
+    by two parents (`PE0292`), and the two walk ceilings (`PE0299`). Those
+    doors are `read_pe_resources`, and so `embedded_images` and the
+    `string_tables*` / `string_table*` inputs; `lookup_resource` and
+    `find_resource` over the walked list; and the guest `FindResource*` /
+    `LoadResource` shims, which now fail the call on such a tree. No image
+    of this host's System32 or SysWOW64 meets any of these (0 disagreements
+    over 6,119 images; the maxima are far under the caps). Every refusal
+    keeps its pre-R40 sentence **except `PE0298`**: a read the byte source
+    refuses is wrapped as "the resource bytes at RVA … (N bytes) could not
+    be read: <the source's sentence>", and the source's own error type no
+    longer downcasts out of `walk_resource_directory`'s error (no in-tree
+    caller relied on it: the shims keep the guest fault apart).
   - Measured on 2026-10-20 against the host on every image of System32
     (3,765) and SysWOW64 (2,354): the `(type, name, language)` triples of
     `EnumResourceLanguagesExW` on all of them, and the Translation pairs of
@@ -312,6 +353,10 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     tree is not what the loader serves), and `GetFileVersionInfoW` on a
     MUI-split image reads the language companion's block (5,540 of 6,059),
     whose `Translation` names the companion's language, not the file's.
+    The oracle now asks `GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, ..)`,
+    holds the version leaf rdex picks to the host's `FindResourceW`, and
+    keeps the host's other answers in named, capped buckets (fix round 1,
+    review I2; the figures are in task R40's report).
 - **Block A of your request list (wave 5 T7, 2026-09-18 — delete your copies;
   `docs/VECTRE-REQUESTS-STATUS.md` is the ledger for all 29 items):**
   - item 1: `read_pe_exports_from_memory(&dyn MemoryTrait, base) -> Vec<PeExport>` —
@@ -2138,7 +2183,7 @@ facade test is what catches such a removal.
 | 23 | 2026-10-16 | additive, +31 items, 429 items, not yet published (task ARCH-AUDIT-2a1; written as 22 on its branch, renumbered 23 when it merged after task R38's 22): the process snapshot, its origins, the pieces and their ceilings (the row above); `DiskImageOutcome::SetAsideByLayout`, `IdentityCheck::RsdsMatchedSizeOfImageEdited`, `DiskImageRefusal::IdentityUndecidable` and `TebProof::DeclaredByProducer` added at the ends of their enums; `MinidumpLoader::memory_with_disk_images` deprecated, its answers pinned exactly; the behaviour changes O3, D1, D2 and (c) in §1.4; fix round 1 added `DiskImageOutcome::NoIdentity` at the end of its enum, and `SnapshotRefusal`'s variants past `DumpMemory` |
 | 24 | 2026-10-19 | additive, +23 items, 452 items, not yet published (task ARCH-AUDIT-2a2): the dumper folder door, the snapshot's key, its worlds and the folder's ceilings (the row above); `Origin::Restored`, `OriginClass::Restored`, four `ProducerEditKind`s, `SnapshotRefusal::{RestoreOutsideEdit, WorldsDisagree}` added at the ends of their enums; the two declared contract changes of §1.6; serde and serde_json required (the owner's O1) |
 | 25 | 2026-10-20 | additive, +1 item, 453 items, not yet published (task R39 Phase A, your request): `producer::PRODUCER_DIGEST`, the digest of the code that produced this rdex (the row above), computed by `rdex/build.rs`; baseline `428cf9c` unmoved |
-| 26 | 2026-10-20 | additive, +15 items, 468 items with R39's 25, not yet published (task R40, your R40; written as 26 after R39's 25): `pe_resources::{resource_facts, resource_facts_from, ResourceFacts, LanguageCount, TypeCount, ResourceId, VersionInfoState, VersionInfo, Translations, Translation, PeResourceError, ResourcePart, ResourceCeiling}` and `limits::{MAX_RESOURCE_ENTRIES, MAX_RESOURCE_NAME_UNITS}` — an image's languages and its `VS_VERSIONINFO` `Translation` pairs (§1.4), codes `PE0290`..`PE0304`; `read_pe_resources`' and `walk_resource_directory`'s `anyhow` errors now downcast to `PeResourceError`, sentences unchanged; baseline `428cf9c` unmoved |
+| 26 | 2026-10-20 | additive, +15 items, 468 items with R39's 25, not yet published (task R40, your R40; written as 26 after R39's 25): `pe_resources::{resource_facts, resource_facts_from, ResourceFacts, LanguageCount, TypeCount, ResourceId, VersionInfoState, VersionInfo, Translations, Translation, PeResourceError, ResourcePart, ResourceCeiling}` and `limits::{MAX_RESOURCE_ENTRIES, MAX_RESOURCE_NAME_UNITS}` — an image's languages and its `VS_VERSIONINFO` `Translation` pairs (§1.4), codes `PE0290`..`PE0304`; `read_pe_resources`' and `walk_resource_directory`'s `anyhow` errors now downcast to `PeResourceError`, sentences unchanged except `PE0298`'s (a byte source's refusal is wrapped, §1.4); the walker's new refusals reach every resource door (§1.4, fix round 1); baseline `428cf9c` unmoved |
 
 **Version 19, in one place** (unpublished; additive at baseline `22516bd`; +44 items, 298 in all). Three tasks, folded into one number because none was published before the next was ready: **K2, the object census** (29 items: `census_of_dump` and its parts, the typed words of a reported object, its lifecycle, `TypesReason`; codes `PE0190`..`PE0197`); **WOW64-CTX, a thread's context at a width** (3 items: `ContextOfWidth`, `ContextSource`, `Wow64ContextRefusal`; codes `PE0200`..`PE0212`; the census reads every world's stack pointer through it); **MODSRC, the authoritative module set** (12 items: `ModuleSet` and its parts, two limits; codes `PE0220`..`PE0235`; the census reads its modules from it, and `hidden_modules` shares its judgement of a header). No facade item changed signature, so no `breaking:` line and no baseline move; `hidden_modules`' changed refusals are behaviour, said in §1.1's row and in §0's MODSRC row.
 
