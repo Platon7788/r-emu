@@ -78,6 +78,12 @@ pub fn child_failed(success: bool, stdout: &str, stderr: &str) -> Option<String>
 /// saved to `<temp>/<census>-failed-<pid>-<stem>.txt`, whose path ends the
 /// message (task CENSUS-EXCERPT). The excerpt is bounded; the file is not,
 /// so the evidence a bound cut is still on disk after the census returns.
+///
+/// **Bound (fix round 1, m10): one file per census and stem.** Saving
+/// first removes that census's earlier files for the same stem, whichever
+/// process wrote them (`<census>-failed-<any pid>-<stem>.txt`), so TEMP
+/// holds at most one per sibling that has ever failed, the latest; nothing
+/// else in TEMP is touched.
 pub fn child_failed_saved(
     census: &str,
     stem: &str,
@@ -86,8 +92,21 @@ pub fn child_failed_saved(
     stderr: &str,
 ) -> Option<String> {
     let why = child_failed(success, stdout, stderr)?;
-    let path =
-        std::env::temp_dir().join(format!("{census}-failed-{}-{stem}.txt", std::process::id()));
+    let temp = std::env::temp_dir();
+    let (prefix, suffix) = (format!("{census}-failed-"), format!("-{stem}.txt"));
+    if let Ok(entries) = std::fs::read_dir(&temp) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let earlier = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+            if earlier {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let path = temp.join(format!("{census}-failed-{}-{stem}.txt", std::process::id()));
     let whole = format!("== stderr ==\n{stderr}\n== stdout ==\n{stdout}");
     Some(match std::fs::write(&path, whole) {
         Ok(()) => format!("{why}\n      full output: {}", path.display()),
@@ -107,7 +126,8 @@ pub fn child_failed_saved(
 /// Before those, every line of the **whole** text that carries an abort or
 /// fail-fast signature ([`ABORT_SIGNATURES`]) and is not already inside a
 /// panic's lines, at most [`EXCERPT_ABORT_LINES`] of them (task
-/// CENSUS-EXCERPT). A process that aborts prints no `panicked at`: Rust's
+/// CENSUS-EXCERPT), then at most [`EXCERPT_GENERIC_ABORT_LINES`] of the
+/// [`GENERIC_ABORT_SIGNATURES`] (fix round 1, m8). A process that aborts prints no `panicked at`: Rust's
 /// `memory allocation of N bytes failed` ends in a fail-fast (0xc0000409)
 /// with that one line on stderr. And a panic that quotes a grandchild's
 /// output stops at the first blank line, which libtest's own output starts
@@ -157,33 +177,60 @@ pub fn failure_excerpt(text: &str) -> Vec<String> {
             };
         }
     }
-    let mut out: Vec<String> = text
-        .lines()
-        .enumerate()
-        .filter(|(at, line)| {
-            !quoted.contains(at) && ABORT_SIGNATURES.iter().any(|sig| line.contains(sig))
-        })
-        .map(|(_, line)| cut_line(line))
+    // Fix round 1, m8: the specific signatures first, under a cap of their
+    // own, then the generic ones under theirs, so a list of NTSTATUS names
+    // in an assertion cannot push out the allocation failure after it. A
+    // line is quoted once, in the first class it matches.
+    let has = |line: &str, signatures: &[&str]| signatures.iter().any(|sig| line.contains(sig));
+    let unquoted = || {
+        text.lines()
+            .enumerate()
+            .filter(|(at, _)| !quoted.contains(at))
+            .map(|(_, line)| line)
+    };
+    let mut out: Vec<String> = unquoted()
+        .filter(|line| has(line, ABORT_SIGNATURES))
+        .map(cut_line)
         .take(EXCERPT_ABORT_LINES)
         .collect();
+    out.extend(
+        unquoted()
+            .filter(|line| !has(line, ABORT_SIGNATURES) && has(line, GENERIC_ABORT_SIGNATURES))
+            .map(cut_line)
+            .take(EXCERPT_GENERIC_ABORT_LINES),
+    );
     out.extend(panics);
     out
 }
 
 /// What a line that says a process aborted or was failed fast carries,
-/// quoted by [`failure_excerpt`] wherever it is in the output.
+/// quoted by [`failure_excerpt`] wherever it is in the output, ahead of
+/// [`GENERIC_ABORT_SIGNATURES`]: Rust's own abort messages, the fail-fast
+/// code they end in, and a `panicked at` line past the panic excerpts' cut.
 pub const ABORT_SIGNATURES: &[&str] = &[
     "memory allocation of",
     "fatal runtime error",
     "has overflowed its stack",
+    "panicked at",
+    "0xc0000409",
+    "STATUS_STACK_BUFFER_OVERRUN",
+];
+
+/// Lines that may say a process was ended by the OS, and may also be an
+/// assertion naming an NTSTATUS: quoted after [`ABORT_SIGNATURES`], under
+/// their own cap.
+pub const GENERIC_ABORT_SIGNATURES: &[&str] = &[
     "STATUS_",
     "exit code: 0xc",
     "exit code: 0xC",
     "error: process didn't exit successfully",
 ];
 
-/// At most this many abort lines lead an excerpt.
+/// At most this many specific abort lines lead an excerpt.
 pub const EXCERPT_ABORT_LINES: usize = 10;
+
+/// At most this many generic abort lines follow the specific ones.
+pub const EXCERPT_GENERIC_ABORT_LINES: usize = 4;
 
 /// The line [`failure_excerpt`] ends with when it stopped at [`EXCERPT_LINES`].
 pub const CUT: &str = "[... the rest is cut ...]";
@@ -225,11 +272,17 @@ mod tests {
         );
         let many = panic.repeat(20);
         let why = failure_excerpt(&many);
-        assert_eq!(why.len(), EXCERPT_LINES + 1, "{why:?}");
+        // The panics past the cut lead as abort lines, under their own cap
+        // (fix round 1, m8), so the whole stays bounded.
+        assert_eq!(
+            why.len(),
+            EXCERPT_ABORT_LINES + EXCERPT_LINES + 1,
+            "{why:?}"
+        );
         assert_eq!(why.last().map(String::as_str), Some(CUT));
         assert_eq!(
             why.iter().filter(|l| l.contains("panicked at")).count(),
-            EXCERPT_LINES.div_ceil(EXCERPT_LINES_PER_PANIC)
+            EXCERPT_ABORT_LINES + EXCERPT_LINES.div_ceil(EXCERPT_LINES_PER_PANIC)
         );
     }
 
@@ -281,6 +334,35 @@ mod tests {
         assert_eq!(failure_excerpt(&flood).len(), EXCERPT_ABORT_LINES);
     }
 
+    /// Fix round 1, m8: a real abort outranks a generic `STATUS_` mention.
+    /// A failed host-oracle child can list many NTSTATUS names outside its
+    /// panic's lines; they must not push out the allocation failure that
+    /// comes after them.
+    #[test]
+    fn a_real_abort_outranks_generic_status_mentions() {
+        let mentions = "case STATUS_ACCESS_VIOLATION expected\n".repeat(12);
+        let output = format!(
+            "{mentions}thread 'a' (1) panicked at a.rs:1:1:\nthe oracle disagreed\n\nmemory allocation of 64 bytes failed\n"
+        );
+        let why = failure_excerpt(&output);
+        assert_eq!(
+            why.first().map(String::as_str),
+            Some("memory allocation of 64 bytes failed"),
+            "{why:?}"
+        );
+        assert!(
+            why.iter().any(|l| l.contains("panicked at a.rs:1:1")),
+            "{why:?}"
+        );
+        assert_eq!(
+            why.iter()
+                .filter(|l| l.contains("STATUS_ACCESS_VIOLATION"))
+                .count(),
+            EXCERPT_GENERIC_ABORT_LINES,
+            "the generic mentions have a cap of their own: {why:?}"
+        );
+    }
+
     /// Stderr is quoted first: it is where an abort writes, and a child's
     /// stdout can fill the excerpt before it.
     #[test]
@@ -319,6 +401,42 @@ mod tests {
         assert_eq!(
             child_failed_saved("census-sibling-selftest", "ok", true, ok, ""),
             None
+        );
+    }
+
+    /// Fix round 1, m10: one saved file per census and stem. Saving removes
+    /// that census's earlier files for the same stem (another process's),
+    /// and touches no other stem's and no other census's.
+    #[test]
+    fn a_saved_failure_replaces_the_earlier_one_for_its_census_and_stem() {
+        let temp = std::env::temp_dir();
+        let census = "census-sibling-bound";
+        let older = temp.join(format!("{census}-failed-1-the_stem.txt"));
+        let other_stem = temp.join(format!("{census}-failed-1-x_the_stem.txt"));
+        let other_census = temp.join("census-sibling-other-failed-1-the_stem.txt");
+        for path in [&older, &other_stem, &other_census] {
+            std::fs::write(path, "old").expect("an earlier saved failure");
+        }
+        let failed = "test result: FAILED. 0 passed; 1 failed\n";
+        let why = child_failed_saved(census, "the_stem", false, failed, "").expect("failed");
+        let mine = temp.join(format!(
+            "{census}-failed-{}-the_stem.txt",
+            std::process::id()
+        ));
+        let (older_gone, kept) = (
+            !older.exists(),
+            other_stem.exists() && other_census.exists() && mine.exists(),
+        );
+        for path in [&older, &other_stem, &other_census, &mine] {
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(
+            older_gone,
+            "the earlier file for this census and stem stays: {why}"
+        );
+        assert!(
+            kept,
+            "another stem's or census's file, or this one, went: {why}"
         );
     }
 }
