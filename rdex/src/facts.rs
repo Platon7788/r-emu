@@ -426,8 +426,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 24);`.
-pub const FACTS_VERSION: u32 = 24;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 25);`.
+pub const FACTS_VERSION: u32 = 25;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -699,3 +699,6 @@ pub use crate::limits::{
 pub use crate::process_snapshot::{
     ContextGroups, KeyMismatch, KeyRefusal, ProcessWorlds, SnapshotKey, SnapshotKeyVersion,
 };
+
+// ── The digest of the code that produced this rdex, for a consumer's cache (R39) ─────
+pub use crate::producer::PRODUCER_DIGEST;

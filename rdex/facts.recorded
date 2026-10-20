@@ -698,3 +698,10 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 # PE0280..PE0289. Declared contract changes (docs/VECTRE-HANDOFF.md section 1): "x86 means
 # Bits32" holds unless worlds() == Wow64Both, and from_parts accepts X86 + Bits64 for parts
 # that say Wow64Both. Dependencies: serde and serde_json are now required (the owner, O1)
+
+version 25 additive 2026-10-20 (task R39 Phase A, VectRE's request: the digest of the code that produced this rdex, for their cache epoch; unpublished)
+baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
+# SHA-256 of rdex's, remu64's and the vendored demanglers' sources (CRLF read as LF),
+# the enabled features, rustc -vV and the target, computed by rdex/build.rs; not the
+# exact crates.io dependency versions, which are the consumer's Cargo.lock
++ producer::PRODUCER_DIGEST
