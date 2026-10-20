@@ -10,6 +10,7 @@ mod eager_errors;
 mod escaped_newlines;
 mod host_reads;
 mod layers;
+mod producer;
 mod reservations;
 mod shared_host_state;
 mod strict_env_derivation;

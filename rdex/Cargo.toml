@@ -140,6 +140,12 @@ parallel = ["dep:rayon"]
 # so the feature turns on its `derive` rather than the crate.
 serde = ["serde/derive"]
 
+[build-dependencies]
+# Task R39: `build.rs` hashes rdex's sources and its path dependencies' into
+# `producer::PRODUCER_DIGEST` — the SHA-256 rdex already depends on, at the
+# same version, so the lock gains no crate.
+sha2 = "0.11.0"
+
 [dev-dependencies]
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
 # already decodes with, so this adds a feature rather than a dependency.

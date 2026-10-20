@@ -30,6 +30,8 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // Captured memory as pieces of files, mapped (task ARCH-AUDIT-2a1, R37.1).
     ("piece_memory", 0),
     ("byte_source", 0),
+    // The digest of the code that produced this rdex (task R39).
+    ("producer", 0),
     // 1 readers: one format each, from bytes or from memory.
     ("pe_file", 1),
     ("pe_image", 1),
