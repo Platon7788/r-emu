@@ -68,16 +68,6 @@ const DIRECTORY_LOAD_CONFIG: usize = 10;
 /// `IMAGE_DIRECTORY_ENTRY_IAT`.
 const DIRECTORY_IAT: usize = 12;
 
-/// The most functions of a run decoded ahead of their analysis (task R39,
-/// under `parallel`).
-#[cfg(feature = "parallel")]
-const UNITS_AHEAD: usize = 256;
-/// The most bytes a run hands the decoder ahead: the run's instructions
-/// are held until the run is replayed, about ten bytes each per byte of
-/// code, so 4 MiB of code is some 40 MB held at once.
-#[cfg(feature = "parallel")]
-const BYTES_AHEAD: usize = 4 << 20;
-
 fn module_error(error: PeRttiError) -> PointerTablesError {
     match error {
         PeRttiError::UnsupportedMachine { machine } => {
@@ -1432,143 +1422,65 @@ fn run<S: ModuleSource + ?Sized>(
         // The same weighing as the branch above: a function 1 KiB up front,
         // then every instruction inside the decode (fix round 2).
         let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
-        // Under `parallel` the functions go in runs: a run's units are
-        // planned in order (`Unit::plan`, which charges an account of the
-        // budget as the decodes will charge the budget), decoded on every
-        // thread (`Unit::decode_ahead`), and then taken in order below
-        // exactly as one after the other, each decode's charges, ticks and
-        // diagnostics replayed (`Unit::decode_replayed`) — task R39. Without
-        // it, one run of every function, nothing decoded ahead.
-        let decode = |ranges: &[(u32, u32)],
-                      ahead: Option<Vec<Option<super::jump::Code>>>,
-                      sink: &mut Sink,
-                      stride: &mut cancel::Stride<'_, '_>|
-         -> Unit {
-            match ahead {
-                Some(codes) => {
-                    Unit::decode_replayed(module, ranges, decode_budget, sink, stride, codes)
-                }
-                None => Unit::decode_under(module, ranges, decode_budget, sink, stride),
+        for function in functions {
+            if stride.tick_by(1 << 10) {
+                break;
             }
-        };
-        let mut next = 0usize;
-        'runs: while next < functions.len() {
-            let run = next;
-            #[cfg(feature = "parallel")]
-            let mut ahead = {
-                use rayon::prelude::*;
-                let never = Checkpoint::never();
-                let mut quiet = never.stride(u32::MAX);
-                let mut left = decode_budget.left();
-                let mut claimed: HashSet<usize> = HashSet::new();
-                let mut plans = Vec::new();
-                let mut planned_bytes = 0usize;
-                while next < functions.len()
-                    && plans.len() < UNITS_AHEAD
-                    && planned_bytes < BYTES_AHEAD
-                {
-                    let function = &functions[next];
-                    let ranges = match entry_at(module, function.begin) {
-                        Some(index) => {
-                            let unit = fold.owner[index] as usize;
-                            (!seen.contains(&unit) && claimed.insert(unit)).then(|| {
-                                fold.ranges(
-                                    &chains,
-                                    &module.functions,
-                                    &layout.ends,
-                                    unit,
-                                    &never,
-                                    &mut quiet,
-                                )
-                            })
-                        }
-                        None => Some(vec![(function.begin, function.end)]),
+            if let Some(b) = va_of(module, function.begin) {
+                entries.push(b);
+            }
+            match entry_at(module, function.begin) {
+                Some(index) => {
+                    // The entry's primary first, then the fold (the review's
+                    // M-1): the unit the empty door decodes it in.
+                    let unit = fold.owner[index] as usize;
+                    if !seen.insert(unit) {
+                        continue;
+                    }
+                    let ranges = fold.ranges(
+                        &chains,
+                        &module.functions,
+                        &layout.ends,
+                        unit,
+                        checkpoint,
+                        &mut stride,
+                    );
+                    let unit =
+                        Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
+                    if checkpoint.was_cancelled() {
+                        break;
+                    }
+                    decoded_units += 1;
+                    calls.extend(unit.calls());
+                    tally(analyse(
+                        module,
+                        &unit,
+                        &Extents::Pdata(va_ranges(module, &ranges)),
+                        &mut registry,
+                        &mut sink,
+                        &mut stride,
+                    )?);
+                }
+                None => {
+                    let ranges = [(function.begin, function.end)];
+                    let unit =
+                        Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
+                    if checkpoint.was_cancelled() {
+                        break;
+                    }
+                    decoded_units += 1;
+                    calls.extend(unit.calls());
+                    let Some(&range) = va_ranges(module, &ranges).first() else {
+                        continue;
                     };
-                    let plan = ranges.map(|ranges| Unit::plan(module, &ranges, &mut left));
-                    planned_bytes += plan
-                        .iter()
-                        .flatten()
-                        .flatten()
-                        .map(|&(_, len)| len)
-                        .sum::<usize>();
-                    plans.push(plan);
-                    next += 1;
-                }
-                plans
-                    .par_iter()
-                    .map(|plan| plan.as_ref().map(|plan| Unit::decode_ahead(module, plan)))
-                    .collect::<Vec<_>>()
-                    .into_iter()
-            };
-            #[cfg(not(feature = "parallel"))]
-            let mut ahead = {
-                next = functions.len();
-                std::iter::empty::<Option<Vec<Option<super::jump::Code>>>>()
-            };
-            for function in &functions[run..next] {
-                let decoded = ahead.next().flatten();
-                if stride.tick_by(1 << 10) {
-                    break 'runs;
-                }
-                if let Some(b) = va_of(module, function.begin) {
-                    entries.push(b);
-                }
-                match entry_at(module, function.begin) {
-                    Some(index) => {
-                        // The entry's primary first, then the fold (the review's
-                        // M-1): the unit the empty door decodes it in.
-                        let unit = fold.owner[index] as usize;
-                        if !seen.insert(unit) {
-                            continue;
-                        }
-                        let ranges = fold.ranges(
-                            &chains,
-                            &module.functions,
-                            &layout.ends,
-                            unit,
-                            checkpoint,
-                            &mut stride,
-                        );
-                        // Cut short by a cancel, the ranges are not the ones
-                        // planned: the call is refused below either way.
-                        if decoded.is_some() && checkpoint.was_cancelled() {
-                            break 'runs;
-                        }
-                        let unit = decode(&ranges, decoded, &mut sink, &mut stride);
-                        if checkpoint.was_cancelled() {
-                            break 'runs;
-                        }
-                        decoded_units += 1;
-                        calls.extend(unit.calls());
-                        tally(analyse(
-                            module,
-                            &unit,
-                            &Extents::Pdata(va_ranges(module, &ranges)),
-                            &mut registry,
-                            &mut sink,
-                            &mut stride,
-                        )?);
-                    }
-                    None => {
-                        let ranges = [(function.begin, function.end)];
-                        let unit = decode(&ranges, decoded, &mut sink, &mut stride);
-                        if checkpoint.was_cancelled() {
-                            break 'runs;
-                        }
-                        decoded_units += 1;
-                        calls.extend(unit.calls());
-                        let Some(&range) = va_ranges(module, &ranges).first() else {
-                            continue;
-                        };
-                        tally(analyse(
-                            module,
-                            &unit,
-                            &Extents::Caller(range),
-                            &mut registry,
-                            &mut sink,
-                            &mut stride,
-                        )?);
-                    }
+                    tally(analyse(
+                        module,
+                        &unit,
+                        &Extents::Caller(range),
+                        &mut registry,
+                        &mut sink,
+                        &mut stride,
+                    )?);
                 }
             }
         }
@@ -2196,146 +2108,6 @@ mod tests {
             .section(Section::text(vec![0xC3; 0x40]))
             .section(Section::data(data))
             .build()
-    }
-
-    /// Task R39: the units planned (`Unit::plan`), decoded ahead
-    /// (`Unit::decode_ahead`) and replayed in order (`Unit::decode_replayed`)
-    /// are the units `Unit::decode_under` decodes one after the other — the
-    /// same instructions and calls, the same budget charges and skips, the
-    /// same diagnostics, the same asks of the probe — under budgets that pay
-    /// for everything, run out inside the run, and pay for nothing; with a
-    /// range past `MAX_FUNCTION_DECODE_BYTES` (the cap's diagnostic), one
-    /// past the code section's end and one outside any section.
-    #[test]
-    fn units_decoded_ahead_answer_as_units_decoded_in_order() {
-        use crate::cancel::CancelProbe;
-        use crate::limits::MAX_FUNCTION_DECODE_BYTES;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // 0x60 functions of 0x40 bytes: a `call` to the next, a `jmp rax`
-        // in every third, then a NOP sled to past the decode cap.
-        let mut code = Vec::new();
-        for i in 0..0x60u32 {
-            let mut body = vec![0x90u8; 0x40];
-            body[0] = 0xE8;
-            body[1..5].copy_from_slice(&(0x40i32 - 5).to_le_bytes());
-            if i % 3 == 0 {
-                body[5..7].copy_from_slice(&[0xFF, 0xE0]);
-            }
-            body[0x3F] = 0xC3;
-            code.extend_from_slice(&body);
-        }
-        let sled = code.len() as u32;
-        code.resize(
-            sled as usize + MAX_FUNCTION_DECODE_BYTES as usize + 0x100,
-            0x90,
-        );
-        let text_len = code.len() as u32;
-        let file = Fixture::x64()
-            .size_of_image((TEXT_RVA + text_len).next_multiple_of(0x1000) + 0x4000)
-            .section(Section::text(code))
-            .build();
-        let image = PeImage::load(&file).unwrap();
-        let never = Checkpoint::never();
-        let parsed = ParsedImage::new(&image);
-        let module = Module::from_parsed_under(&parsed, &module_options(None), &never).unwrap();
-        let mut units: Vec<Vec<(u32, u32)>> = (0..0x60u32)
-            .map(|i| vec![(TEXT_RVA + i * 0x40, TEXT_RVA + i * 0x40 + 0x40)])
-            .collect();
-        units.insert(
-            5,
-            vec![
-                (TEXT_RVA, TEXT_RVA + 0x80),
-                (TEXT_RVA + 0x100, TEXT_RVA + 0x140),
-            ],
-        );
-        units.push(vec![(TEXT_RVA + sled, TEXT_RVA + text_len)]);
-        units.push(vec![(
-            TEXT_RVA + text_len - 0x10,
-            TEXT_RVA + text_len + 0x1000,
-        )]);
-        units.push(vec![(0x10, 0x20)]);
-        units.extend((0..0x10u32).map(|i| vec![(TEXT_RVA + i * 0x40, TEXT_RVA + i * 0x40 + 0x40)]));
-        let total: u64 = {
-            let budget = DecodeBudget::new();
-            let mut sink = Sink::new();
-            for ranges in &units {
-                let _ = Unit::decode(&module, ranges, &budget, &mut sink);
-            }
-            budget.decoded()
-        };
-        assert!(total > u64::from(MAX_FUNCTION_DECODE_BYTES), "{total}");
-
-        let counting = || -> (CancelProbe, Arc<AtomicUsize>) {
-            let asked = Arc::new(AtomicUsize::new(0));
-            let seen = asked.clone();
-            (
-                Arc::new(move || {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                    false
-                }),
-                asked,
-            )
-        };
-        type Seen = (
-            Vec<(Vec<iced_x86::Instruction>, Vec<u64>)>,
-            u64,
-            usize,
-            String,
-            usize,
-        );
-        let seen =
-            |units: &[Unit], budget: &DecodeBudget, sink: Sink, asked: &AtomicUsize| -> Seen {
-                (
-                    units
-                        .iter()
-                        .flat_map(|u| u.codes.iter().map(|c| (c.insns.clone(), c.calls.clone())))
-                        .collect(),
-                    budget.decoded(),
-                    budget.skipped.get(),
-                    format!("{:?}", sink.finish()),
-                    asked.load(Ordering::Relaxed),
-                )
-            };
-        for limit in [u64::MAX, total, total / 2, 0x1000 + 7, 3, 0] {
-            let (probe, asked) = counting();
-            let checkpoint = Checkpoint::new(Some(&probe));
-            let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
-            let budget = DecodeBudget::with_limit(limit);
-            let mut sink = Sink::new();
-            let decoded: Vec<Unit> = units
-                .iter()
-                .map(|ranges| Unit::decode_under(&module, ranges, &budget, &mut sink, &mut stride))
-                .collect();
-            let in_order = seen(&decoded, &budget, sink, &asked);
-
-            let (probe, asked) = counting();
-            let checkpoint = Checkpoint::new(Some(&probe));
-            let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
-            let budget = DecodeBudget::with_limit(limit);
-            let mut sink = Sink::new();
-            let mut left = budget.left();
-            let plans: Vec<_> = units
-                .iter()
-                .map(|r| Unit::plan(&module, r, &mut left))
-                .collect();
-            let ahead: Vec<_> = plans
-                .iter()
-                .map(|p| Unit::decode_ahead(&module, p))
-                .collect();
-            let replayed: Vec<Unit> = units
-                .iter()
-                .zip(ahead)
-                .map(|(ranges, codes)| {
-                    Unit::decode_replayed(&module, ranges, &budget, &mut sink, &mut stride, codes)
-                })
-                .collect();
-            assert!(
-                seen(&replayed, &budget, sink, &asked) == in_order,
-                "limit {limit}: the units decoded ahead differ from the units decoded in order"
-            );
-        }
     }
 
     /// E5 (task ARCH-AUDIT-3d): the caller's budgets reach the memory door
