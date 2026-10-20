@@ -172,6 +172,31 @@ impl DecodeBudget {
         self.decoded.set(self.decoded.get() + bytes);
         true
     }
+
+    /// The bytes left: where [`Unit::plan`] starts its account of what the
+    /// decodes it plans will be charged.
+    #[cfg_attr(
+        not(feature = "parallel"),
+        expect(dead_code, reason = "units are decoded ahead under `parallel` only")
+    )]
+    pub fn left(&self) -> u64 {
+        self.left.get()
+    }
+}
+
+/// [`DecodeBudget::spend`] on a plain count of bytes left: the same answer,
+/// the same count after it.
+#[cfg_attr(
+    not(feature = "parallel"),
+    expect(dead_code, reason = "units are decoded ahead under `parallel` only")
+)]
+fn spend_from(left: &mut u64, bytes: u64) -> bool {
+    if *left < bytes {
+        *left = 0;
+        return false;
+    }
+    *left -= bytes;
+    true
 }
 
 /// The image's table and slot budget: every table and every slot is
@@ -399,6 +424,32 @@ impl Code {
         self.index.get_or_init(|| CodeIndex::of(&self.insns))
     }
 
+    /// A range decoded ahead ([`Unit::decode_replayed`]), with `stride`
+    /// ticked by every instruction's length as [`decode`](Self::decode)
+    /// ticks it: where the stride says the call is cancelled, the code is
+    /// cut there, as the decode stops there.
+    fn replayed(mut self, stride: &mut Stride<'_, '_>) -> Code {
+        let stop = self
+            .insns
+            .iter()
+            .position(|instruction| stride.tick_by(u32::from(instruction.len() as u8)));
+        if let Some(stop) = stop {
+            self.insns.truncate(stop);
+            self.calls = self
+                .insns
+                .iter()
+                .filter(|instruction| {
+                    matches!(
+                        instruction.flow_control(),
+                        FlowControl::Call | FlowControl::IndirectCall
+                    ) && is_near_branch(instruction)
+                })
+                .map(Instruction::near_branch_target)
+                .collect();
+        }
+        self
+    }
+
     fn writes(&self, index: usize, register: Register) -> bool {
         let bit = gpr_bit(register);
         bit != 0 && self.index().writes[index] & bit != 0
@@ -530,6 +581,120 @@ impl Unit {
                 continue;
             };
             codes.push(Code::decode(&bytes, va, module.is_64, stride));
+        }
+        Unit {
+            codes,
+            agree: Default::default(),
+        }
+    }
+
+    /// What [`decode_under`](Self::decode_under) will decode of `ranges`,
+    /// decided without decoding and without charging anything (task R39,
+    /// under `parallel`): per range, the address and length it will hand
+    /// to the decoder, or `None` where it skips the range. `left` is the
+    /// budget's account, charged here as `decode_under` will charge the
+    /// budget, so a run of plans made in the order of the decodes says what
+    /// each decode will be paid for.
+    #[cfg_attr(
+        not(feature = "parallel"),
+        expect(dead_code, reason = "units are decoded ahead under `parallel` only")
+    )]
+    pub fn plan(
+        module: &Module<'_>,
+        ranges: &[(u32, u32)],
+        left: &mut u64,
+    ) -> Vec<Option<(u64, usize)>> {
+        ranges
+            .iter()
+            .map(|&(begin, end)| {
+                let section = module.section_of_rva(begin)?;
+                if !section.is_code {
+                    return None;
+                }
+                let len = end
+                    .saturating_sub(begin)
+                    .min(section.end_rva() - begin)
+                    .min(MAX_FUNCTION_DECODE_BYTES);
+                if !spend_from(left, u64::from(len)) {
+                    return None;
+                }
+                let va = module.base.checked_add(u64::from(begin))?;
+                Some((va, len as usize))
+            })
+            .collect()
+    }
+
+    /// The ranges of a [`plan`](Self::plan) decoded, with no budget and no
+    /// checkpoint: what [`Code::decode`] makes of each, before any tick.
+    /// Pure, so a run of units is decoded on as many threads as there are.
+    #[cfg_attr(
+        not(feature = "parallel"),
+        expect(dead_code, reason = "units are decoded ahead under `parallel` only")
+    )]
+    pub fn decode_ahead(module: &Module<'_>, plan: &[Option<(u64, usize)>]) -> Vec<Option<Code>> {
+        let never = Checkpoint::never();
+        let mut stride = never.stride(u32::MAX);
+        plan.iter()
+            .map(|range| {
+                let (va, len) = (*range)?;
+                let bytes = module.bytes_at(va, len)?;
+                Some(Code::decode(&bytes, va, module.is_64, &mut stride))
+            })
+            .collect()
+    }
+
+    /// [`decode_under`](Self::decode_under) with each range's code already
+    /// decoded ([`decode_ahead`](Self::decode_ahead) of the
+    /// [`plan`](Self::plan) of these `ranges`): the same diagnostics, the
+    /// same charges to `budget`, the same ticks of `stride`, and the same
+    /// unit.
+    pub fn decode_replayed(
+        module: &Module<'_>,
+        ranges: &[(u32, u32)],
+        budget: &DecodeBudget,
+        sink: &mut Sink,
+        stride: &mut Stride<'_, '_>,
+        ahead: Vec<Option<Code>>,
+    ) -> Unit {
+        debug_assert_eq!(ahead.len(), ranges.len(), "a plan is one entry per range");
+        let mut codes = Vec::new();
+        for (&(begin, end), decoded) in ranges.iter().zip(ahead) {
+            let Some(section) = module.section_of_rva(begin) else {
+                continue;
+            };
+            if !section.is_code {
+                continue;
+            }
+            let mut len = end.saturating_sub(begin).min(section.end_rva() - begin);
+            if len > MAX_FUNCTION_DECODE_BYTES {
+                sink.degraded(
+                    diagnostics::POINTER_TABLE_CEILING,
+                    "function decode cap",
+                    format!("function at RVA {begin:#x}"),
+                    format!(
+                        "the range RVA {begin:#x}..{end:#x} is {} bytes; MAX_FUNCTION_DECODE_BYTES ({MAX_FUNCTION_DECODE_BYTES}) of it were decoded for jump tables",
+                        end.saturating_sub(begin)
+                    ),
+                );
+                len = MAX_FUNCTION_DECODE_BYTES;
+            }
+            if !budget.spend(u64::from(len)) {
+                budget.skipped.set(budget.skipped.get() + 1);
+                debug_assert!(
+                    decoded.is_none(),
+                    "the plan charged what the budget charges"
+                );
+                continue;
+            }
+            if module.base.checked_add(u64::from(begin)).is_none() {
+                continue;
+            }
+            // `None` here is a range whose bytes the module could not lend
+            // (`bytes_at`), which `decode_under` skips too.
+            let Some(code) = decoded else {
+                continue;
+            };
+            codes.push(code.replayed(stride));
         }
         Unit {
             codes,

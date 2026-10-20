@@ -68,6 +68,16 @@ const DIRECTORY_LOAD_CONFIG: usize = 10;
 /// `IMAGE_DIRECTORY_ENTRY_IAT`.
 const DIRECTORY_IAT: usize = 12;
 
+/// The most functions of a run decoded ahead of their analysis (task R39,
+/// under `parallel`).
+#[cfg(feature = "parallel")]
+const UNITS_AHEAD: usize = 256;
+/// The most bytes a run hands the decoder ahead: the run's instructions
+/// are held until the run is replayed, about ten bytes each per byte of
+/// code, so 4 MiB of code is some 40 MB held at once.
+#[cfg(feature = "parallel")]
+const BYTES_AHEAD: usize = 4 << 20;
+
 fn module_error(error: PeRttiError) -> PointerTablesError {
     match error {
         PeRttiError::UnsupportedMachine { machine } => {
@@ -1422,65 +1432,143 @@ fn run<S: ModuleSource + ?Sized>(
         // The same weighing as the branch above: a function 1 KiB up front,
         // then every instruction inside the decode (fix round 2).
         let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
-        for function in functions {
-            if stride.tick_by(1 << 10) {
-                break;
-            }
-            if let Some(b) = va_of(module, function.begin) {
-                entries.push(b);
-            }
-            match entry_at(module, function.begin) {
-                Some(index) => {
-                    // The entry's primary first, then the fold (the review's
-                    // M-1): the unit the empty door decodes it in.
-                    let unit = fold.owner[index] as usize;
-                    if !seen.insert(unit) {
-                        continue;
-                    }
-                    let ranges = fold.ranges(
-                        &chains,
-                        &module.functions,
-                        &layout.ends,
-                        unit,
-                        checkpoint,
-                        &mut stride,
-                    );
-                    let unit =
-                        Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
-                    if checkpoint.was_cancelled() {
-                        break;
-                    }
-                    decoded_units += 1;
-                    calls.extend(unit.calls());
-                    tally(analyse(
-                        module,
-                        &unit,
-                        &Extents::Pdata(va_ranges(module, &ranges)),
-                        &mut registry,
-                        &mut sink,
-                        &mut stride,
-                    )?);
+        // Under `parallel` the functions go in runs: a run's units are
+        // planned in order (`Unit::plan`, which charges an account of the
+        // budget as the decodes will charge the budget), decoded on every
+        // thread (`Unit::decode_ahead`), and then taken in order below
+        // exactly as one after the other, each decode's charges, ticks and
+        // diagnostics replayed (`Unit::decode_replayed`) — task R39. Without
+        // it, one run of every function, nothing decoded ahead.
+        let decode = |ranges: &[(u32, u32)],
+                      ahead: Option<Vec<Option<super::jump::Code>>>,
+                      sink: &mut Sink,
+                      stride: &mut cancel::Stride<'_, '_>|
+         -> Unit {
+            match ahead {
+                Some(codes) => {
+                    Unit::decode_replayed(module, ranges, decode_budget, sink, stride, codes)
                 }
-                None => {
-                    let ranges = [(function.begin, function.end)];
-                    let unit =
-                        Unit::decode_under(module, &ranges, decode_budget, &mut sink, &mut stride);
-                    if checkpoint.was_cancelled() {
-                        break;
-                    }
-                    decoded_units += 1;
-                    calls.extend(unit.calls());
-                    let Some(&range) = va_ranges(module, &ranges).first() else {
-                        continue;
+                None => Unit::decode_under(module, ranges, decode_budget, sink, stride),
+            }
+        };
+        let mut next = 0usize;
+        'runs: while next < functions.len() {
+            let run = next;
+            #[cfg(feature = "parallel")]
+            let mut ahead = {
+                use rayon::prelude::*;
+                let never = Checkpoint::never();
+                let mut quiet = never.stride(u32::MAX);
+                let mut left = decode_budget.left();
+                let mut claimed: HashSet<usize> = HashSet::new();
+                let mut plans = Vec::new();
+                let mut planned_bytes = 0usize;
+                while next < functions.len()
+                    && plans.len() < UNITS_AHEAD
+                    && planned_bytes < BYTES_AHEAD
+                {
+                    let function = &functions[next];
+                    let ranges = match entry_at(module, function.begin) {
+                        Some(index) => {
+                            let unit = fold.owner[index] as usize;
+                            (!seen.contains(&unit) && claimed.insert(unit)).then(|| {
+                                fold.ranges(
+                                    &chains,
+                                    &module.functions,
+                                    &layout.ends,
+                                    unit,
+                                    &never,
+                                    &mut quiet,
+                                )
+                            })
+                        }
+                        None => Some(vec![(function.begin, function.end)]),
                     };
-                    tally(analyse(
-                        module,
-                        &unit,
-                        &Extents::Caller(range),
-                        &mut registry,
-                        &mut sink,
-                        &mut stride,
-                    )?);
+                    let plan = ranges.map(|ranges| Unit::plan(module, &ranges, &mut left));
+                    planned_bytes += plan
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .map(|&(_, len)| len)
+                        .sum::<usize>();
+                    plans.push(plan);
+                    next += 1;
+                }
+                plans
+                    .par_iter()
+                    .map(|plan| plan.as_ref().map(|plan| Unit::decode_ahead(module, plan)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+            };
+            #[cfg(not(feature = "parallel"))]
+            let mut ahead = {
+                next = functions.len();
+                std::iter::empty::<Option<Vec<Option<super::jump::Code>>>>()
+            };
+            for function in &functions[run..next] {
+                let decoded = ahead.next().flatten();
+                if stride.tick_by(1 << 10) {
+                    break 'runs;
+                }
+                if let Some(b) = va_of(module, function.begin) {
+                    entries.push(b);
+                }
+                match entry_at(module, function.begin) {
+                    Some(index) => {
+                        // The entry's primary first, then the fold (the review's
+                        // M-1): the unit the empty door decodes it in.
+                        let unit = fold.owner[index] as usize;
+                        if !seen.insert(unit) {
+                            continue;
+                        }
+                        let ranges = fold.ranges(
+                            &chains,
+                            &module.functions,
+                            &layout.ends,
+                            unit,
+                            checkpoint,
+                            &mut stride,
+                        );
+                        // Cut short by a cancel, the ranges are not the ones
+                        // planned: the call is refused below either way.
+                        if decoded.is_some() && checkpoint.was_cancelled() {
+                            break 'runs;
+                        }
+                        let unit = decode(&ranges, decoded, &mut sink, &mut stride);
+                        if checkpoint.was_cancelled() {
+                            break 'runs;
+                        }
+                        decoded_units += 1;
+                        calls.extend(unit.calls());
+                        tally(analyse(
+                            module,
+                            &unit,
+                            &Extents::Pdata(va_ranges(module, &ranges)),
+                            &mut registry,
+                            &mut sink,
+                            &mut stride,
+                        )?);
+                    }
+                    None => {
+                        let ranges = [(function.begin, function.end)];
+                        let unit = decode(&ranges, decoded, &mut sink, &mut stride);
+                        if checkpoint.was_cancelled() {
+                            break 'runs;
+                        }
+                        decoded_units += 1;
+                        calls.extend(unit.calls());
+                        let Some(&range) = va_ranges(module, &ranges).first() else {
+                            continue;
+                        };
+                        tally(analyse(
+                            module,
+                            &unit,
+                            &Extents::Caller(range),
+                            &mut registry,
+                            &mut sink,
+                            &mut stride,
+                        )?);
+                    }
                 }
             }
         }

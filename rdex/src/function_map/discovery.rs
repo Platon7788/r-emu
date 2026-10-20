@@ -512,6 +512,36 @@ pub(super) fn call_targets(
     budget: &mut Budget,
     checkpoint: &Checkpoint<'_>,
 ) -> BTreeMap<u32, u32> {
+    #[cfg(feature = "parallel")]
+    {
+        call_targets_ahead(functions, budget, checkpoint, &|chunk, cap| {
+            use rayon::prelude::*;
+            chunk
+                .into_par_iter()
+                .map_init(WalkScratch::default, |scratch, index| {
+                    trace_walk(image, functions.get(index), cap, scratch)
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        call_targets_in_order(image, functions, budget, checkpoint)
+    }
+}
+
+/// [`call_targets`] one walk after another, each charged and ticked as it
+/// decodes.
+#[cfg_attr(
+    all(feature = "parallel", not(test)),
+    expect(dead_code, reason = "under `parallel` the walks are recorded ahead")
+)]
+fn call_targets_in_order(
+    image: &PeImage,
+    functions: &FunctionRanges,
+    budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
+) -> BTreeMap<u32, u32> {
     let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
     let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
     let mut scratch = WalkScratch::default();
@@ -524,7 +554,14 @@ pub(super) fn call_targets(
             budget.walks_not_made += functions.len() - index;
             break;
         }
-        if walk_extent(image, ranges, budget, &mut targets, &mut stride, &mut scratch) {
+        if walk_extent(
+            image,
+            ranges,
+            budget,
+            &mut targets,
+            &mut stride,
+            &mut scratch,
+        ) {
             break;
         }
     }
@@ -637,10 +674,7 @@ fn walk_extent(
                     .lend(range.start as usize..end.max(range.start as usize))
                     .and_then(|lent| {
                         let ip = base.checked_add(u64::from(range.start))?;
-                        Some((
-                            index,
-                            Decoder::with_ip(64, lent, ip, DecoderOptions::NONE),
-                        ))
+                        Some((index, Decoder::with_ip(64, lent, ip, DecoderOptions::NONE)))
                     });
             }
             let decoded = match &mut current {
@@ -702,6 +736,360 @@ fn walk_extent(
         }
     }
     false
+}
+
+// ===========================================================================
+// x64: the call walks decoded ahead (task R39, under `parallel`)
+// ===========================================================================
+
+/// One function's walk as [`walk_extent`] would make it, recorded instead
+/// of charged: the length of every instruction it decodes, in order, and the
+/// call targets with the instruction that found each. No budget is charged
+/// and no checkpoint is asked here; [`replay`] does both, in the walk's
+/// order, so the targets, the budget's counts and the asks are
+/// [`walk_extent`]'s exactly.
+#[cfg_attr(
+    all(not(feature = "parallel"), not(test)),
+    expect(
+        dead_code,
+        reason = "the walks are recorded ahead under `parallel` only"
+    )
+)]
+struct WalkTrace {
+    /// Every decoded instruction's length, in the walk's order.
+    lens: Vec<u8>,
+    /// `(instruction index into lens, target, call site)`, ascending.
+    calls: Vec<(u32, u32, u32)>,
+    /// The last instruction recorded is the one that crosses
+    /// [`MAX_FUNCTION_DECODE_BYTES`]: ticked, then the walk is cut.
+    cut_at_last: bool,
+}
+
+/// [`walk_extent`]'s walk, recorded ([`WalkTrace`]). `cap` is the image
+/// budget left when the walk is recorded, which only falls before the walk
+/// is replayed: a walk that has decoded more than `cap` bytes is one the
+/// replay's budget stops at that instruction or before, so the recording
+/// stops there too — the work recorded for a function is never more than
+/// what the budget could still pay for.
+#[cfg_attr(
+    all(not(feature = "parallel"), not(test)),
+    expect(
+        dead_code,
+        reason = "the walks are recorded ahead under `parallel` only"
+    )
+)]
+fn trace_walk(
+    image: &PeImage,
+    ranges: &[Range<u32>],
+    cap: u64,
+    scratch: &mut WalkScratch,
+) -> WalkTrace {
+    let mut trace = WalkTrace {
+        lens: Vec::new(),
+        calls: Vec::new(),
+        cut_at_last: false,
+    };
+    scratch.reset();
+    let range_index = |rva: u32| -> Option<usize> {
+        let at = ranges.partition_point(|r| r.start <= rva);
+        at.checked_sub(1).filter(|&i| rva < ranges[i].end)
+    };
+    let range_of = |rva: u32| -> Option<&Range<u32>> { range_index(rva).map(|i| &ranges[i]) };
+    let bytes = image.image();
+    let base = image.base();
+    let mut current: Option<(usize, Decoder<'_>)> = None;
+    let WalkScratch { visited, pending } = scratch;
+    pending.extend(ranges.iter().map(|r| r.start));
+    let mut decoded_here: u64 = 0;
+    while let Some(mut at) = pending.pop() {
+        while let Some(index) = range_index(at) {
+            let range = &ranges[index];
+            if !visited.insert(at) {
+                break;
+            }
+            if current.as_ref().is_none_or(|(i, _)| *i != index) {
+                let end = (range.end as usize).min(bytes.len());
+                current = bytes
+                    .lend(range.start as usize..end.max(range.start as usize))
+                    .and_then(|lent| {
+                        let ip = base.checked_add(u64::from(range.start))?;
+                        Some((index, Decoder::with_ip(64, lent, ip, DecoderOptions::NONE)))
+                    });
+            }
+            let decoded = match &mut current {
+                Some((_, decoder)) => decode_in(decoder, base, range.start, at),
+                None => decode_at(image, 64, at, range.end),
+            };
+            let Some(instruction) = decoded else {
+                break;
+            };
+            let len = instruction.len() as u32;
+            trace.lens.push(len as u8);
+            if decoded_here + u64::from(len) > u64::from(MAX_FUNCTION_DECODE_BYTES) {
+                trace.cut_at_last = true;
+                return trace;
+            }
+            if decoded_here + u64::from(len) > cap {
+                return trace;
+            }
+            decoded_here += u64::from(len);
+            let Some(next) = at.checked_add(len) else {
+                break;
+            };
+            match instruction.flow_control() {
+                FlowControl::Call => {
+                    if let Some(target) = near_target(image, &instruction)
+                        && target != next
+                        && image.is_code_rva(target)
+                    {
+                        trace
+                            .calls
+                            .push(((trace.lens.len() - 1) as u32, target, at));
+                    }
+                    at = next;
+                }
+                FlowControl::ConditionalBranch => {
+                    if let Some(target) = near_target(image, &instruction)
+                        && range_of(target).is_some()
+                    {
+                        pending.push(target);
+                    }
+                    at = next;
+                }
+                FlowControl::UnconditionalBranch => {
+                    match near_target(image, &instruction).filter(|&t| range_of(t).is_some()) {
+                        Some(target) => at = target,
+                        None => break,
+                    }
+                }
+                FlowControl::Next | FlowControl::IndirectCall | FlowControl::XbeginXabortXend => {
+                    at = next
+                }
+                FlowControl::Return
+                | FlowControl::IndirectBranch
+                | FlowControl::Interrupt
+                | FlowControl::Exception => break,
+            }
+        }
+    }
+    trace
+}
+
+/// A recorded walk charged and ticked as [`walk_extent`] charges and ticks
+/// it, instruction by instruction: `true` when `stride` said the call is
+/// cancelled.
+#[cfg_attr(
+    all(not(feature = "parallel"), not(test)),
+    expect(
+        dead_code,
+        reason = "the walks are recorded ahead under `parallel` only"
+    )
+)]
+fn replay(
+    trace: &WalkTrace,
+    budget: &mut Budget,
+    targets: &mut BTreeMap<u32, u32>,
+    stride: &mut cancel::Stride<'_, '_>,
+) -> bool {
+    let mut calls = trace.calls.iter().peekable();
+    let last = trace.lens.len().wrapping_sub(1);
+    for (index, &len) in trace.lens.iter().enumerate() {
+        let len = u32::from(len);
+        if stride.tick_by(len) {
+            return true;
+        }
+        if trace.cut_at_last && index == last {
+            budget.long_walks += 1;
+            return false;
+        }
+        if !budget.charge(u64::from(len)) {
+            budget.walks_not_made += 1;
+            return false;
+        }
+        while let Some(&&(at, target, site)) = calls.peek() {
+            if at as usize != index {
+                break;
+            }
+            let recorded = targets.entry(target).or_insert(site);
+            *recorded = (*recorded).min(site);
+            calls.next();
+        }
+    }
+    false
+}
+
+/// The most walks recorded ahead of their replay at once.
+#[cfg_attr(
+    all(not(feature = "parallel"), not(test)),
+    expect(
+        dead_code,
+        reason = "the walks are recorded ahead under `parallel` only"
+    )
+)]
+const WALKS_AHEAD: usize = 1024;
+
+/// [`call_targets`] with the walks recorded ahead, `traces` recording a run
+/// of them (in parallel under `parallel`), and replayed in order. The
+/// budget's left bytes bound what a run may record: each walk at most that
+/// many bytes, and a run as many walks as four times the budget left pays
+/// for at [`MAX_FUNCTION_DECODE_BYTES`] each — so the work recorded past
+/// what the budget pays is at most four times the budget left when the
+/// last run began, however the image is laid out.
+#[cfg_attr(
+    all(not(feature = "parallel"), not(test)),
+    expect(
+        dead_code,
+        reason = "the walks are recorded ahead under `parallel` only"
+    )
+)]
+fn call_targets_ahead(
+    functions: &FunctionRanges,
+    budget: &mut Budget,
+    checkpoint: &Checkpoint<'_>,
+    traces: &dyn Fn(Range<usize>, u64) -> Vec<WalkTrace>,
+) -> BTreeMap<u32, u32> {
+    let mut targets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut stride = checkpoint.stride(cancel::PER_DECODED_KIB << 10);
+    let mut index = 0;
+    while index < functions.len() {
+        let cap = budget.left;
+        let per_walk = cap.min(u64::from(MAX_FUNCTION_DECODE_BYTES)).max(1);
+        let walks = usize::try_from(cap.saturating_mul(4) / per_walk)
+            .unwrap_or(WALKS_AHEAD)
+            .clamp(1, WALKS_AHEAD);
+        let run = index..(index + walks).min(functions.len());
+        let recorded = traces(run.clone(), cap);
+        for (at, trace) in run.clone().zip(&recorded) {
+            if stride.tick_by(1 << 10) {
+                return targets;
+            }
+            if budget.spent() {
+                budget.walks_not_made += functions.len() - at;
+                return targets;
+            }
+            if replay(trace, budget, &mut targets, &mut stride) {
+                return targets;
+            }
+        }
+        index = run.end;
+    }
+    targets
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+    use crate::cancel::CancelProbe;
+    use crate::function_map::test_image::{self, CODE, RDATA};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `count` functions of `0x20` bytes, each a `call` to the next one's
+    /// start, a short forward `jcc`, NOPs and a `ret`; the fourth `long`
+    /// bytes (a NOP sled, for the per-walk cut).
+    fn image(count: u32, long: u32) -> (PeImage, FunctionRanges) {
+        let mut code = Vec::new();
+        let mut entries = Vec::new();
+        let mut functions = FunctionRanges::with_capacity(count as usize);
+        for i in 0..count {
+            let at = 0x1000 + code.len() as u32;
+            let size = if i == 3 { long } else { 0x20 };
+            let mut body = vec![0x90u8; size as usize];
+            body[0] = 0xE8;
+            let target = at + size;
+            let rel = (i64::from(target) - i64::from(at + 5)) as i32;
+            body[1..5].copy_from_slice(&rel.to_le_bytes());
+            body[5] = 0x74; // je +2
+            body[6] = 0x02;
+            *body.last_mut().unwrap() = 0xC3;
+            code.extend_from_slice(&body);
+            entries.push((at, at + size));
+            functions.push(std::iter::once(at..at + size));
+        }
+        code.resize(code.len().next_multiple_of(0x1000), 0xCC);
+        let unwind_rva = 0x1000 + code.len() as u32;
+        let mut unwind = vec![0u8; 0x10];
+        unwind[..4].copy_from_slice(&[1, 0, 0, 0]);
+        let entries: Vec<(u32, u32, u32)> =
+            entries.iter().map(|&(b, e)| (b, e, unwind_rva)).collect();
+        let pdata = test_image::pdata(&entries);
+        let pdata_rva = unwind_rva + 0x1000;
+        let image = test_image::build(
+            true,
+            &[
+                (".text", 0x1000, CODE, code),
+                (".xdata", unwind_rva, RDATA, unwind),
+                (".pdata", pdata_rva, RDATA, pdata.clone()),
+            ],
+            &[(3, pdata_rva, pdata.len() as u32)],
+            0,
+        );
+        (image, functions)
+    }
+
+    fn counting() -> (CancelProbe, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        let probe: CancelProbe = Arc::new(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        (probe, asked)
+    }
+
+    type Outcome = (BTreeMap<u32, u32>, u64, u64, usize, usize, usize);
+
+    fn outcome(targets: BTreeMap<u32, u32>, budget: &Budget, asked: &AtomicUsize) -> Outcome {
+        (
+            targets,
+            budget.left,
+            budget.decoded,
+            budget.long_walks,
+            budget.walks_not_made,
+            asked.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The walks recorded ahead and replayed give the walk in order's
+    /// targets, budget counts and asks — under a budget that pays for
+    /// everything, one that runs out inside a walk, one that runs out
+    /// between runs, and none — through both recorders: one after the
+    /// other, and (under `parallel`) the one `call_targets` uses.
+    #[test]
+    fn the_walks_recorded_ahead_answer_as_the_walks_in_order() {
+        let (image, functions) = image(3000, MAX_FUNCTION_DECODE_BYTES + 0x100);
+        let total = {
+            let mut budget = Budget::with_limits(u64::MAX, MAX_FUNCTION_CANDIDATES);
+            call_targets_in_order(&image, &functions, &mut budget, &Checkpoint::never());
+            assert_eq!(budget.long_walks, 1, "the long function's walk is cut");
+            budget.decoded
+        };
+        assert!(total > 1 << 20, "the fixture decodes {total} bytes");
+        for limit in [u64::MAX, total, total / 2, total / 3 + 7, 100_000, 77, 0] {
+            let (probe, asked) = counting();
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let mut budget = Budget::with_limits(limit, MAX_FUNCTION_CANDIDATES);
+            let targets = call_targets_in_order(&image, &functions, &mut budget, &checkpoint);
+            let in_order = outcome(targets, &budget, &asked);
+
+            let serial = |run: Range<usize>, cap: u64| -> Vec<WalkTrace> {
+                let mut scratch = WalkScratch::default();
+                run.map(|i| trace_walk(&image, functions.get(i), cap, &mut scratch))
+                    .collect()
+            };
+            let (probe, asked) = counting();
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let mut budget = Budget::with_limits(limit, MAX_FUNCTION_CANDIDATES);
+            let targets = call_targets_ahead(&functions, &mut budget, &checkpoint, &serial);
+            assert_eq!(outcome(targets, &budget, &asked), in_order, "limit {limit}");
+
+            let (probe, asked) = counting();
+            let checkpoint = Checkpoint::new(Some(&probe));
+            let mut budget = Budget::with_limits(limit, MAX_FUNCTION_CANDIDATES);
+            let targets = call_targets(&image, &functions, &mut budget, &checkpoint);
+            assert_eq!(outcome(targets, &budget, &asked), in_order, "limit {limit}");
+        }
+    }
 }
 
 // ===========================================================================
