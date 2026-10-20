@@ -1442,6 +1442,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `dump_folder_corpus.rs`, `dump_folder_parity.rs`,
     // `dump_folder_states_test.rs` and `dump_folder_open_cost.rs`), the gate of
     // the dumper-folder door's tests on the owner's vex0r corpus.
+    // **Forty-five since task R40 (2026-10-20, measured 45 on its tree over
+    // 44):** `RDEX_REQUIRE_RESOURCE_FACTS_ORACLE` (a literal read in
+    // `pe_resource_facts_host_oracle.rs`), the gate of the resource languages
+    // and `Translation` pairs held to the host's loader and `VerQueryValueW`
+    // over System32 and SysWOW64.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1458,8 +1463,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        44,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 44. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        45,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 45. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")
