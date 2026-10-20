@@ -458,12 +458,16 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
     };
     match (before, tree_digest(&workspace)) {
         (Some(was), Ok(now)) if was.same_as(&now) => {
-            let (hash, counted) = (was.hash, was.counted());
+            let (hash, counted) = (
+                was.hash,
+                format!("{}{}", was.counted(), now.untracked_clause()),
+            );
             // Every step passed and the tree is the one they ran on: the one
             // place the facts marker may move (R11 fix round 4) — and only
-            // if the gate held the host lock (GATELOCK fix round 1, M8).
+            // if the gate held the host lock (GATELOCK fix round 1, M8), and
+            // no digested input is untracked (TREE-DIGEST-WORKTREE).
             let marker = match marker_after_green(mode, || {
-                advance_facts_marker(&workspace, head_at_start.as_deref())
+                advance_facts_marker(&workspace, head_at_start.as_deref(), now.untracked_inputs())
             }) {
                 Ok(outcome) => outcome,
                 Err(why) => {
@@ -703,7 +707,8 @@ mod tests {
     #[test]
     fn only_a_green_gate_with_an_unchanged_tree_moves_the_marker() {
         let source = production_sources();
-        let call = "advance_facts_marker(&workspace, head_at_start.as_deref())";
+        let call =
+            "advance_facts_marker(&workspace, head_at_start.as_deref(), now.untracked_inputs())";
         assert_eq!(source.matches(call).count(), 1, "one call site");
         let gate = run_gate_body(&source);
         let (before_the_arm, arm) = gate

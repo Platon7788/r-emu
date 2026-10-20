@@ -123,6 +123,10 @@ const DIGESTED_DIRS: &[&str] = &["xtask/src/corpus/fixtures"];
 /// dependency-free by design.
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
+/// FNV-1a-style, with a non-standard multiplier (`0x1000_0000_01b3`, where
+/// FNV-64's prime is `0x100_0000_01b3`). It works as a change detector and
+/// stays as it is: the `engine-digest:` line of `remu64/benches/perf.recorded`
+/// (`bench.rs`) is computed with it.
 pub(crate) fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -134,7 +138,8 @@ pub(crate) fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 /// One digest of the tree, with enough kept beside it to say what moved.
 #[derive(Clone, Debug)]
 pub(crate) struct Tree {
-    /// FNV-1a over every digested path and its bytes, in sorted order.
+    /// The FNV-1a-style hash ([`fnv1a`]) over every digested path and its
+    /// content, length-prefixed, in sorted order.
     pub(crate) hash: u64,
     /// How many of those files were `.rs`.
     rs: usize,
@@ -145,6 +150,10 @@ pub(crate) struct Tree {
     /// hash. Kept so that "the tree changed" can name a file rather than only
     /// assert the fact. Sorted by path.
     files: Vec<(String, u64)>,
+    /// The digested files git does not track, sorted; `Err` with the reason
+    /// when git could not answer (a tree that is not a git checkout of its
+    /// own, as the scratch trees of the tests below are).
+    untracked: Result<Vec<String>, String>,
 }
 
 impl Tree {
@@ -220,15 +229,57 @@ impl Tree {
             moved.join(", ")
         }
     }
+
+    /// The digested files git does not track, or why git could not say.
+    pub(crate) fn untracked_inputs(&self) -> Result<&[String], &str> {
+        match &self.untracked {
+            Ok(list) => Ok(list),
+            Err(why) => Err(why),
+        }
+    }
+
+    /// The pass line's clause on untracked inputs: empty when there are
+    /// none, the files named (capped) when there are, and a note when git
+    /// could not answer.
+    pub(crate) fn untracked_clause(&self) -> String {
+        const NAMED: usize = 6;
+        match &self.untracked {
+            Ok(list) if list.is_empty() => String::new(),
+            Ok(list) => {
+                let named = list
+                    .iter()
+                    .take(NAMED)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = if list.len() > NAMED {
+                    format!(" and {} more", list.len() - NAMED)
+                } else {
+                    String::new()
+                };
+                format!(", {} untracked input(s): {named}{more}", list.len())
+            }
+            Err(why) => format!(", untracked inputs not checked ({why})"),
+        }
+    }
 }
 
 /// A content digest of every input under [`DIGESTED_ROOTS`] whose extension is
 /// in [`DIGESTED_EXTENSIONS`], plus [`DIGESTED_FILES`] and every file of
 /// [`DIGESTED_DIRS`].
 ///
-/// Paths are fed to the hash in their **workspace-relative** spelling, so two
-/// worktrees of the same commit digest the same and a digest quoted in one
-/// place can be compared against one quoted in another.
+/// Paths are fed to the hash in their **workspace-relative** spelling, and
+/// contents with every CRLF read as LF except the [`BINARY_EXTENSIONS`],
+/// which are hashed raw (task TREE-DIGEST-WORKTREE: a `core.autocrlf`
+/// checkout and a linked worktree of one commit used to digest apart). Each
+/// path and each content is length-prefixed ([`file_hash`]). So two
+/// checkouts of the same commit digest the same, whatever their location or
+/// line endings, and a digest quoted in one place can be compared against
+/// one quoted in another.
+///
+/// The set is walked from the filesystem, so a digested file git does not
+/// track is still digested (cargo builds it); it is named in
+/// [`Tree::untracked_inputs`], and the facts marker refuses to move over it.
 pub(crate) fn tree_digest(workspace: &Path) -> Result<Tree, String> {
     let mut paths = Vec::new();
     for root in DIGESTED_ROOTS {
@@ -271,24 +322,99 @@ pub(crate) fn tree_digest(workspace: &Path) -> Result<Tree, String> {
     for (rel, path) in &named {
         let bytes =
             std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        hash = fnv1a(hash, rel.as_bytes());
-        hash = fnv1a(hash, &bytes);
+        let content = if is_binary(rel) { bytes } else { lf(&bytes) };
+        hash = file_hash(hash, rel, &content);
         if rel.ends_with(".rs") {
             rs += 1;
         } else {
             data += 1;
         }
-        files.push((
-            rel.clone(),
-            fnv1a(fnv1a(FNV_OFFSET, rel.as_bytes()), &bytes),
-        ));
+        files.push((rel.clone(), file_hash(FNV_OFFSET, rel, &content)));
     }
     Ok(Tree {
         hash,
         rs,
         data,
         files,
+        untracked: untracked_of(workspace, &named),
     })
+}
+
+/// The extensions whose files are hashed as their raw bytes.
+///
+/// Every other digested file is text, and is hashed with every CRLF read as
+/// LF ([`lf`]), the rule `rdex`'s `PRODUCER_DIGEST` uses. The test
+/// `the_digests_binary_rule_is_gits` holds this list to `git ls-files --eol`.
+pub(crate) const BINARY_EXTENSIONS: &[&str] = &["bin", "root"];
+
+/// Whether `rel` is hashed raw rather than with CRLF read as LF.
+fn is_binary(rel: &str) -> bool {
+    rel.rsplit_once('.')
+        .is_some_and(|(_, ext)| BINARY_EXTENSIONS.contains(&ext))
+}
+
+/// `bytes` with every CRLF made LF: a copy of `lf` in
+/// `rdex/build/producer_digest.rs`.
+fn lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// One file fed to the digest: its path's length, its path, its content's
+/// length, its content. Lengths first, so where a path ends and its content
+/// begins, and where one file ends and the next begins, is part of what is
+/// hashed.
+fn file_hash(hash: u64, rel: &str, content: &[u8]) -> u64 {
+    let hash = fnv1a(hash, &(rel.len() as u64).to_le_bytes());
+    let hash = fnv1a(hash, rel.as_bytes());
+    let hash = fnv1a(hash, &(content.len() as u64).to_le_bytes());
+    fnv1a(hash, content)
+}
+
+/// Which of `named` (workspace-relative paths) git does not track in the
+/// checkout at `workspace`, sorted; `Err` when `workspace` is not the top
+/// of a git checkout or git cannot be run.
+fn untracked_of(workspace: &Path, named: &[(String, PathBuf)]) -> Result<Vec<String>, String> {
+    let prefix = crate::util::git_in(workspace)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .map_err(|e| format!("git could not be run: {e}"))?;
+    if !prefix.status.success() {
+        return Err("not a git checkout".to_string());
+    }
+    if !String::from_utf8_lossy(&prefix.stdout).trim().is_empty() {
+        return Err("the workspace is not the top of its git checkout".to_string());
+    }
+    let listed = crate::util::git_in(workspace)
+        .args(["ls-files", "-z", "--"])
+        .args(DIGESTED_ROOTS)
+        .args(DIGESTED_FILES)
+        .output()
+        .map_err(|e| format!("git could not be run: {e}"))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let tracked: std::collections::BTreeSet<&str> =
+        stdout.split('\0').filter(|p| !p.is_empty()).collect();
+    Ok(named
+        .iter()
+        .map(|(rel, _)| rel)
+        .filter(|rel| !tracked.contains(rel.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// A path under the workspace, spelled the same on every platform.
@@ -646,6 +772,222 @@ mod tests {
             tree.rs > 0 && tree.data > 0,
             "both halves of {} must be non-empty on this tree",
             tree.counted()
+        );
+    }
+
+    /// A scratch directory under TEMP, named per process and thread, removed
+    /// on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path = std::env::temp_dir().join(format!(
+                "{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("scratch tree");
+            Scratch(path)
+        }
+
+        fn put(&self, rel: &str, bytes: &[u8]) {
+            let path = rel
+                .split('/')
+                .fold(self.0.clone(), |path, part| path.join(part));
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("scratch tree");
+            std::fs::write(&path, bytes).expect("write");
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Task TREE-DIGEST-WORKTREE: the same commit checked out twice, once
+    /// with LF on disk and once with CRLF (a `core.autocrlf` checkout made
+    /// before `.gitattributes` pinned LF), at paths of different length,
+    /// digests alike. It did not: the main checkout and a linked worktree of
+    /// one commit printed `35e409e002207b67` and `935072b3d66572a1`. A
+    /// binary input is not normalised, so a byte of it still moves the
+    /// digest even when that byte is a `\r` before a `\n`.
+    #[test]
+    fn two_checkouts_of_one_commit_digest_alike_whatever_their_line_endings() {
+        let lf_tree = Scratch::new("xtask-eol-a");
+        let crlf_tree = Scratch::new("xtask-eol-checkout-b");
+        let text: [(&str, &[u8]); 3] = [
+            ("remu64/src/a.rs", b"fn a() {}\nfn b() {}\n"),
+            (
+                "remu64/tests/x.expected",
+                b"CODE64 Nop_rm16 Executes\nCODE32 Nop_rm16 Executes\n",
+            ),
+            ("Cargo.toml", b"[workspace]\nmembers = []\n"),
+        ];
+        let crlf = |bytes: &[u8]| -> Vec<u8> {
+            bytes
+                .iter()
+                .flat_map(|&b| {
+                    if b == b'\n' {
+                        vec![b'\r', b'\n']
+                    } else {
+                        vec![b]
+                    }
+                })
+                .collect()
+        };
+        for (rel, bytes) in text {
+            lf_tree.put(rel, bytes);
+            crlf_tree.put(rel, &crlf(bytes));
+        }
+        let binary = "rdex/tests/fuzz_seeds/t/s.bin";
+        let binary_bytes = b"\x00MZ\r\n\x1a\r\n\xff";
+        lf_tree.put(binary, binary_bytes);
+        crlf_tree.put(binary, binary_bytes);
+
+        let a = tree_digest(&lf_tree.0).expect("digest");
+        let b = tree_digest(&crlf_tree.0).expect("digest");
+        assert_eq!((a.rs, a.data), (1, 3), "{:?}", a.files);
+        assert!(
+            a.same_as(&b),
+            "one commit checked out with LF and with CRLF must digest alike, but {:016x} against {:016x}; what moved: {}",
+            a.hash,
+            b.hash,
+            a.what_moved(&b)
+        );
+        assert_eq!(a.files, b.files, "and so must every file's own hash");
+
+        // The binary's CRLF made LF is a different binary.
+        crlf_tree.put(binary, b"\x00MZ\n\x1a\n\xff");
+        let moved = tree_digest(&crlf_tree.0).expect("digest");
+        assert!(
+            !b.same_as(&moved),
+            "a binary input is hashed raw, so its `\\r\\n` made `\\n` must move the digest"
+        );
+        assert_eq!(b.what_moved(&moved), format!("{binary} changed"));
+    }
+
+    /// Every path and every content is fed with its length first, so where
+    /// one ends and the next begins is part of what is hashed.
+    #[test]
+    fn a_path_and_its_content_are_length_prefixed() {
+        assert_ne!(
+            file_hash(FNV_OFFSET, "remu64/ab.rs", b"c"),
+            file_hash(FNV_OFFSET, "remu64/a", b"b.rsc"),
+            "a path and its content run together must not hash alike"
+        );
+        assert_ne!(
+            file_hash(file_hash(FNV_OFFSET, "a.rs", b"x"), "b.rs", b"y"),
+            file_hash(FNV_OFFSET, "a.rs", b"xb.rsy"),
+            "two files must not hash as one file whose content is the second"
+        );
+    }
+
+    /// The digest's binary rule is git's. For every digested file whose
+    /// content has a line ending at all (`git ls-files --eol` `i/` not
+    /// `none`), git normalises it on commit exactly when the digest does:
+    /// `attr/text` (set explicitly), or `attr/text=auto` with content git
+    /// detects as text. A new binary fixture kind, or a text file named
+    /// `.bin`, is then red here rather than silently hashed the wrong way.
+    #[test]
+    fn the_digests_binary_rule_is_gits() {
+        let workspace = workspace_root();
+        let tree = tree_digest(&workspace).expect("digesting the real workspace");
+        let output = crate::util::git_in(&workspace)
+            .args(["ls-files", "--eol", "-z", "--"])
+            .args(DIGESTED_ROOTS)
+            .args(DIGESTED_FILES)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git ls-files --eol failed");
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let mut classes = std::collections::BTreeMap::new();
+        for record in listing.split('\0').filter(|r| !r.is_empty()) {
+            let (fields, path) = record.split_once('\t').expect("<classes>\\t<path>");
+            classes.insert(path.to_string(), fields.to_string());
+        }
+        let mut checked = (0usize, 0usize);
+        let mut wrong = Vec::new();
+        for (rel, _) in &tree.files {
+            let Some(fields) = classes.get(rel) else {
+                continue; // untracked: named by `untracked_inputs`, not here
+            };
+            let index = fields.split_whitespace().next().unwrap_or("");
+            if index == "i/none" {
+                continue; // no line ending: either rule hashes it alike
+            }
+            let attr = fields
+                .split_once("attr/")
+                .map(|(_, attr)| attr.trim())
+                .unwrap_or("");
+            let explicit_text = attr == "text" || attr.starts_with("text ");
+            let auto = attr.starts_with("text=auto");
+            let git_normalises = explicit_text || (auto && index != "i/-text");
+            let binary = is_binary(rel);
+            if binary {
+                checked.1 += 1;
+            } else {
+                checked.0 += 1;
+            }
+            if git_normalises == binary {
+                wrong.push(format!("{rel} ({fields})"));
+            }
+        }
+        let shown = &wrong[..wrong.len().min(8)];
+        assert!(
+            wrong.is_empty(),
+            "the digest's binary rule ({BINARY_EXTENSIONS:?}) disagrees with git on {} file(s), first: {shown:?}",
+            wrong.len()
+        );
+        assert!(
+            checked.0 > 0 && checked.1 > 0,
+            "both rules must have been exercised: {checked:?}"
+        );
+    }
+
+    /// A digested file git does not track is named, so a published green
+    /// run cannot be about an input that is not in the commit.
+    #[test]
+    fn an_untracked_input_under_a_root_is_named() {
+        let tree = Scratch::new("xtask-untracked");
+        let git = |args: &[&str]| {
+            let output = crate::util::git_in(&tree.0)
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        tree.put("remu64/src/tracked.rs", b"fn a() {}\n");
+        git(&["add", "remu64/src/tracked.rs"]);
+        tree.put("remu64/src/untracked.rs", b"fn b() {}\n");
+        let digest = tree_digest(&tree.0).expect("digest");
+        assert_eq!(
+            digest.untracked_inputs(),
+            Ok(&["remu64/src/untracked.rs".to_string()][..])
+        );
+        assert_eq!(
+            digest.untracked_clause(),
+            ", 1 untracked input(s): remu64/src/untracked.rs"
+        );
+
+        // Outside a git checkout of its own, git cannot answer: a note, not
+        // a failure, and no file is claimed untracked.
+        let bare = Scratch::new("xtask-untracked-nogit");
+        bare.put("remu64/src/a.rs", b"fn a() {}\n");
+        let digest = tree_digest(&bare.0).expect("digest");
+        assert!(digest.untracked_inputs().is_err(), "{:?}", digest.untracked);
+        assert!(
+            digest
+                .untracked_clause()
+                .starts_with(", untracked inputs not checked ("),
+            "{}",
+            digest.untracked_clause()
         );
     }
 }

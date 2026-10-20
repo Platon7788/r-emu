@@ -689,6 +689,7 @@ fn check_facts_record(workspace: &Path) -> Result<String, String> {
 pub(crate) fn advance_facts_marker(
     workspace: &Path,
     head_at_start: Option<&str>,
+    untracked: Result<&[String], &str>,
 ) -> Result<MarkerOutcome, String> {
     let git = |args: &[&str]| {
         git_in(workspace)
@@ -757,6 +758,33 @@ pub(crate) fn advance_facts_marker(
                 "tracked files differ from {head}: the gate measured the working tree, not that commit. Commit, re-run the gate"
             ),
         );
+    }
+    // Task TREE-DIGEST-WORKTREE: `--untracked-files=no` above cannot see a
+    // digested input git does not track, and cargo builds it all the same.
+    match untracked {
+        Ok([]) => {}
+        Ok(files) => {
+            let named = files.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+            let more = if files.len() > 6 {
+                format!(" and {} more", files.len() - 6)
+            } else {
+                String::new()
+            };
+            return not_moved(
+                format!("untracked inputs under the digested roots ({named}{more})"),
+                format!(
+                    "untracked inputs under the digested roots ({named}{more}): the gate measured files {head} does not hold. Commit or remove them, re-run the gate"
+                ),
+            );
+        }
+        Err(why) => {
+            return not_moved(
+                "untracked inputs not checked".to_string(),
+                format!(
+                    "whether any digested input is untracked could not be checked ({why}), so the gate may have measured files {head} does not hold"
+                ),
+            );
+        }
     }
     let marker = git(&[
         "rev-parse",
@@ -1017,7 +1045,8 @@ mod tests {
 
     fn green_gate_outcome(repo: &ScratchRepo) -> MarkerOutcome {
         let head = repo.git(&["rev-parse", "HEAD"]);
-        advance_facts_marker(&repo.path, Some(&head)).expect("git works in the scratch repo")
+        advance_facts_marker(&repo.path, Some(&head), Ok(&[]))
+            .expect("git works in the scratch repo")
     }
 
     /// The pass line a green gate in `repo` prints, with fixed timings.
@@ -1259,18 +1288,47 @@ mod tests {
         // HEAD, is not the commit that was gated.
         repo.git(&["checkout", "-q", "main"]);
         repo.git(&["merge", "-q", "--ff-only", "task"]);
-        let moved_mid_run = advance_facts_marker(&repo.path, Some(&base)).unwrap().line;
+        let moved_mid_run = advance_facts_marker(&repo.path, Some(&base), Ok(&[]))
+            .unwrap()
+            .line;
         assert!(
             moved_mid_run.contains("HEAD moved during the run"),
             "{moved_mid_run}"
         );
-        let unread = advance_facts_marker(&repo.path, None).unwrap().line;
+        let unread = advance_facts_marker(&repo.path, None, Ok(&[]))
+            .unwrap()
+            .line;
         assert!(unread.contains("not moved"), "{unread}");
         repo.write("a.txt", "dirty");
         let dirty = green_gate(&repo);
         assert!(dirty.contains("tracked files differ"), "{dirty}");
         assert_eq!(marker(&repo), base);
         repo.git(&["checkout", "--", "a.txt"]);
+
+        // Task TREE-DIGEST-WORKTREE: a digested input git does not track is
+        // not in the commit, so the gate did not measure that commit; nor
+        // when git could not say whether there was one.
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let untracked = ["rdex/tests/new_test.rs".to_string()];
+        let outcome = advance_facts_marker(&repo.path, Some(&head), Ok(&untracked)).unwrap();
+        assert!(
+            outcome.line.contains(
+                "not moved, untracked inputs under the digested roots (rdex/tests/new_test.rs)"
+            ),
+            "{}",
+            outcome.line
+        );
+        assert_eq!(
+            outcome.brief,
+            "facts marker not moved: untracked inputs under the digested roots (rdex/tests/new_test.rs)"
+        );
+        let unchecked =
+            advance_facts_marker(&repo.path, Some(&head), Err("not a git checkout")).unwrap();
+        assert_eq!(
+            unchecked.brief,
+            "facts marker not moved: untracked inputs not checked"
+        );
+        assert_eq!(marker(&repo), base);
 
         let forward = green_gate(&repo);
         assert!(
