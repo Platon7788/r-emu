@@ -555,6 +555,50 @@ fn every_frame_facts_finding_and_seed_holds_to_its_oracle() {
     eprintln!("frame_facts: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
+/// Task FACADE4, off-line: every input of a saved `frame_facts` corpus or
+/// artifacts directory (`RDEX_FUZZ_CORPUS=<dir>`, one input per file)
+/// through the `frame_facts` oracle.
+#[test]
+#[ignore = "off-line: RDEX_FUZZ_CORPUS=<dir> names a saved frame_facts corpus"]
+fn every_saved_frame_facts_corpus_input_holds_to_its_oracle() {
+    let dir = std::env::var_os("RDEX_FUZZ_CORPUS").expect("RDEX_FUZZ_CORPUS names the corpus");
+    let mut inputs = 0usize;
+    let mut findings = Vec::new();
+    let mut reached: std::collections::BTreeMap<String, usize> = Default::default();
+    for path in inputs_in(Path::new(&dir)) {
+        let bytes = std::fs::read(&path).unwrap();
+        inputs += 1;
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        match std::panic::catch_unwind(|| fuzz_oracles::frame::frame_facts(&bytes)) {
+            Ok(Ok((_, what))) => {
+                let class = what.split([':', ',']).next().unwrap_or("").to_string();
+                *reached.entry(class).or_default() += 1;
+            }
+            Ok(Err(finding)) => findings.push(format!(
+                "{}: {}",
+                path.display(),
+                finding.lines().next().unwrap_or("")
+            )),
+            Err(_) => findings.push(format!("{}: panicked", path.display())),
+        }
+    }
+    eprintln!(
+        "frame_facts corpus: {inputs} inputs, {} findings, reached {reached:?}",
+        findings.len()
+    );
+    assert!(inputs > 0, "the corpus is empty");
+    assert!(
+        findings.is_empty(),
+        "{}",
+        findings
+            .iter()
+            .take(30)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
 /// Writes `fuzz_oracles::frame::seeds()` under
 /// `tests/fuzz_seeds/frame_facts/`: run by hand after a deliberate change.
 #[test]

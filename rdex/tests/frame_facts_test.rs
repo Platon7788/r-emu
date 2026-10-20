@@ -743,6 +743,38 @@ fn a_frame_register_no_code_sets_is_refused() {
     assert_eq!(error.code(), "PE0324");
 }
 
+/// The fuzz target's first finding (task FACADE4): two `UWOP_SET_FPREG`s
+/// around a push of the frame register. Forward, the frame register ends at
+/// the second's value; undone from the body, the push restores it before
+/// the first `SET_FPREG` is undone, so the unwinder's frame is another one.
+#[test]
+fn codes_that_state_two_frames_are_refused() {
+    let mut memory = memory();
+    put(
+        &mut memory,
+        0x3000,
+        &info(
+            1,
+            0,
+            8,
+            (RBP, 0),
+            &[
+                set_fpreg(8),
+                alloc_small(7, 0x10),
+                push(2, RBP),
+                set_fpreg(1),
+            ],
+            &[],
+        ),
+    );
+    let error = refusal(&memory, BASE, entry(0x1000, 0x1040, 0x3000));
+    assert!(
+        matches!(error, FrameFactsError::Inconsistent { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0329");
+}
+
 #[test]
 fn a_version_two_epilogue_larger_than_its_function_is_refused() {
     let mut memory = memory();

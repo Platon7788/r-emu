@@ -190,7 +190,12 @@ pub fn compare(
                 "register {register}: the facts say {expected:#x?}, the unwinder restored it from {actual:#x?}"
             ));
         }
+        // The pattern makes an aligned slot's value its address; a slot off
+        // the 8-byte grid (an `ALLOC_LARGE` of any byte count can put one
+        // there) reads two halves of neighbours, so only where it is from
+        // is compared.
         if let Some(slot) = expected
+            && slot % 8 == 0
             && gpr[usize::from(register)] != slot
         {
             return Verdict::Disagrees(format!(

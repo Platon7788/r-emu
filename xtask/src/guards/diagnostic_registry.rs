@@ -126,7 +126,7 @@ const CODE_MAPS: &[(&str, &str, usize, &[Sev], &str)] = &[
     (
         "frame_facts.rs",
         "FrameFactsError::code",
-        9,
+        10,
         &[Refused],
         "the frame-facts door's Err: no facts are answered, and rdex builds no Refusal from it; its Info variant answers the reader's code, UnwindInfoError::code's (task FACADE4)",
     ),

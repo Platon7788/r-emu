@@ -287,6 +287,7 @@
 //! | `PE0326` | `mapped-sections-headers` | Refused | [`MappedSectionsError::Headers`](crate::pe_image::MappedSectionsError) — `mapped_headers` refused the module's headers, or the optional-header fields the section table needs could not be read |
 //! | `PE0327` | `mapped-sections-table-outside-headers` | Refused | [`MappedSectionsError::TableOutsideHeaders`](crate::pe_image::MappedSectionsError) — the section table runs past `SizeOfHeaders`: past the mapped headers, its bytes are section data |
 //! | `PE0328` | `mapped-sections-unreadable` | Refused | [`MappedSectionsError::Unreadable`](crate::pe_image::MappedSectionsError) — the memory does not hold a section header inside `SizeOfHeaders` |
+//! | `PE0329` | `frame-facts-inconsistent` | Refused | [`FrameFactsError::Inconsistent`](crate::frame_facts::FrameFactsError) — an `UNWIND_INFO` whose codes, read forward, state one frame and, undone in the unwinder's order, another (found by the `frame_facts` fuzz target) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1280,6 +1281,8 @@ pub const MAPPED_SECTIONS_HEADERS: &str = "PE0326";
 pub const MAPPED_SECTIONS_TABLE_OUTSIDE_HEADERS: &str = "PE0327";
 /// `PE0328`. A section header the memory does not hold.
 pub const MAPPED_SECTIONS_UNREADABLE: &str = "PE0328";
+/// `PE0329`. An `UNWIND_INFO` whose codes state two frames.
+pub const FRAME_FACTS_INCONSISTENT: &str = "PE0329";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2545,6 +2548,11 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: MAPPED_SECTIONS_UNREADABLE,
         name: "mapped-sections-unreadable",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_INCONSISTENT,
+        name: "frame-facts-inconsistent",
         severities: &[Severity::Refused],
     },
 ];

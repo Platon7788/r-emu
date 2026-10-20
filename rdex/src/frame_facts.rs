@@ -267,7 +267,7 @@ impl FrameFacts {
 /// Why [`frame_facts`] gave no answer. One variant per refusal, each with
 /// its registry code ([`code`](Self::code)): the reader's own refusals
 /// arrive as [`Info`](Self::Info) with theirs (`PE0310`..`PE0316`), the
-/// door's are `PE0317`..`PE0325`.
+/// door's are `PE0317`..`PE0325` and `PE0329`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameFactsError {
@@ -370,6 +370,18 @@ pub enum FrameFactsError {
         /// The register.
         register: u8,
     },
+    /// `PE0329`: the codes read forward state one frame and, undone in the
+    /// unwinder's order from the body, another — no compiler's prologue,
+    /// but a hostile one can (two `UWOP_SET_FPREG`s around a push of the
+    /// frame register, a save of the stack pointer itself).
+    Inconsistent {
+        /// The module's base.
+        base: u64,
+        /// The entry.
+        function: PeRuntimeFunction,
+        /// Where the two readings part.
+        reason: String,
+    },
     /// `PE0325`: the entry's version-2 `UWOP_EPILOG` puts an epilogue past
     /// the function's beginning, or the function ends before it begins.
     EpilogOutsideFunction {
@@ -384,7 +396,7 @@ pub enum FrameFactsError {
 
 impl FrameFactsError {
     /// The registry code (`crate::diagnostics`): the reader's for
-    /// [`Info`](Self::Info), `PE0317`..`PE0325` for the rest.
+    /// [`Info`](Self::Info), `PE0317`..`PE0325` and `PE0329` for the rest.
     pub fn code(&self) -> &'static str {
         use crate::diagnostics as codes;
         match self {
@@ -404,6 +416,7 @@ impl FrameFactsError {
             FrameFactsError::EpilogOutsideFunction { .. } => {
                 codes::FRAME_FACTS_EPILOG_OUTSIDE_FUNCTION
             }
+            FrameFactsError::Inconsistent { .. } => codes::FRAME_FACTS_INCONSISTENT,
         }
     }
 }
@@ -511,6 +524,15 @@ impl fmt::Display for FrameFactsError {
             } => write!(
                 f,
                 "RUNTIME_FUNCTION {} of the module at {base:#x}: {reason}",
+                describe(function)
+            ),
+            E::Inconsistent {
+                base,
+                function,
+                reason,
+            } => write!(
+                f,
+                "RUNTIME_FUNCTION {} of the module at {base:#x}: its UNWIND_INFO states two frames: {reason}",
                 describe(function)
             ),
         }
@@ -759,7 +781,7 @@ pub fn frame_facts_resolving(
         _ => None,
     };
 
-    Ok(FrameFacts {
+    let facts = FrameFacts {
         function: entry,
         resolved,
         version: own.version,
@@ -773,7 +795,109 @@ pub fn frame_facts_resolving(
         epilogs,
         handler,
         chain,
-    })
+    };
+    replay_agrees(&facts).map_err(|reason| FrameFactsError::Inconsistent {
+        base,
+        function: entry,
+        reason,
+    })?;
+    Ok(facts)
+}
+
+/// A register's value during [`replay_agrees`]: the entry's stack pointer
+/// plus a known offset, or anything else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Value {
+    At(i64),
+    Other,
+}
+
+/// The facts, read forward from the prologue, against the unwinder's own
+/// replay of the same codes, read backward from the body (`rdex::unwind`,
+/// step 3): from the body's stack pointer and frame register, every code
+/// undone in the unwinder's order must land the stack pointer on the
+/// entry's and restore each register from the slot the facts name. A
+/// prologue no compiler emits — two `UWOP_SET_FPREG`s with the frame
+/// register pushed between them, a save of the stack pointer itself — can
+/// state two different frames this way; that is refused, not answered with
+/// one of them (found by the `frame_facts` fuzz target, task FACADE4). A
+/// machine frame ends the replay: the stack pointer comes from the frame.
+fn replay_agrees(facts: &FrameFacts) -> Result<(), String> {
+    const RSP: usize = 4;
+    let mut gpr = [Value::Other; 16];
+    gpr[RSP] = Value::At(-(facts.stack_allocation as i64));
+    if let Some(frame) = &facts.frame {
+        gpr[usize::from(frame.register)] = Value::At(frame.value);
+    }
+    let mut integer: [Option<i64>; 16] = [None; 16];
+    let mut xmm: [Option<i64>; 16] = [None; 16];
+    let at = |value: Value, what: &str| match value {
+        Value::At(offset) => Ok(offset),
+        Value::Other => Err(format!(
+            "replayed backward, {what} is not a known offset from the entry's stack pointer"
+        )),
+    };
+    for (depth, link) in facts.chain.iter().enumerate() {
+        for code in &link.info.codes {
+            match *code {
+                UnwindCode::PushNonvol { reg, .. } => {
+                    let slot = at(gpr[RSP], "the stack pointer at a push")?;
+                    integer[usize::from(reg)] = Some(slot);
+                    gpr[usize::from(reg)] = Value::Other;
+                    gpr[RSP] = Value::At(slot + 8);
+                }
+                UnwindCode::AllocLarge { size, .. } | UnwindCode::AllocSmall { size, .. } => {
+                    gpr[RSP] = Value::At(
+                        at(gpr[RSP], "the stack pointer at an allocation")? + i64::from(size),
+                    );
+                }
+                UnwindCode::SetFpreg { .. } => {
+                    let (register, offset) = link
+                        .info
+                        .frame_register
+                        .expect("SET_FPREG without a frame register was refused");
+                    let value = at(
+                        gpr[usize::from(register)],
+                        &format!("frame register {register} at the UWOP_SET_FPREG of link {depth}"),
+                    )?;
+                    gpr[RSP] = Value::At(value - 16 * i64::from(offset));
+                }
+                UnwindCode::SaveNonvol { reg, disp, .. } => {
+                    integer[usize::from(reg)] = Some(facts.establisher_frame + i64::from(disp));
+                    gpr[usize::from(reg)] = Value::Other;
+                }
+                UnwindCode::SaveXmm128 { reg, disp, .. } => {
+                    xmm[usize::from(reg)] = Some(facts.establisher_frame + i64::from(disp));
+                }
+                UnwindCode::PushMachframe { .. } => return Ok(()),
+                UnwindCode::Epilog { .. } => {}
+            }
+        }
+    }
+    if gpr[RSP] != Value::At(0) {
+        return Err(
+            "replayed backward, the codes do not bring the stack pointer back to the entry's: the allocation they state forward is not the frame they undo".to_string(),
+        );
+    }
+    for register in 0..16u8 {
+        if usize::from(register) != RSP
+            && integer[usize::from(register)] != facts.integer_slot(register)
+        {
+            return Err(format!(
+                "replayed backward, register {register} is restored from {:?}, not from the slot {:?} its first save states",
+                integer[usize::from(register)],
+                facts.integer_slot(register)
+            ));
+        }
+        if xmm[usize::from(register)] != facts.xmm_slot(register) {
+            return Err(format!(
+                "replayed backward, xmm{register} is restored from {:?}, not from the slot {:?} its first save states",
+                xmm[usize::from(register)],
+                facts.xmm_slot(register)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One save as the walk meets it: a push's slot is known at once, a move's
