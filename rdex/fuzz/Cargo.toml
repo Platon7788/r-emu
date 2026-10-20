@@ -110,3 +110,10 @@ path = "fuzz_targets/pe_resources.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "frame_facts"
+path = "fuzz_targets/frame_facts.rs"
+test = false
+doc = false
+bench = false

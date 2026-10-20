@@ -713,7 +713,8 @@ mod tests {
                 "pe_image",
                 "data_map",
                 "dump_folder_manifest",
-                "pe_resources"
+                "pe_resources",
+                "frame_facts"
             ]
         );
         for target in &targets {

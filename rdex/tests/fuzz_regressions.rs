@@ -512,6 +512,61 @@ fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
     }
 }
 
+/// `frame_facts` (task FACADE4): each finding and seed through
+/// `fuzz_oracles::frame::frame_facts`. The seeds hold both answers — facts
+/// that agree with `virtual_unwind` and refusals by code — so a replay that
+/// answered nothing, or refused everything, is red; and the committed seeds
+/// are the ones the oracle's `seeds()` builds.
+#[test]
+fn every_frame_facts_finding_and_seed_holds_to_its_oracle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let agreed = AtomicUsize::new(0);
+    let refused = AtomicUsize::new(0);
+    let (regressions, seeds) = replay("frame_facts", |bytes| {
+        fuzz_oracles::frame::frame_facts(bytes).map(|(usage, reached)| {
+            if reached.contains("agreed") {
+                agreed.fetch_add(1, Ordering::Relaxed);
+            }
+            if reached.starts_with("refused") {
+                refused.fetch_add(1, Ordering::Relaxed);
+            }
+            format!("{reached}; peak {} B", usage.peak)
+        })
+    });
+    let committed = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/frame_facts");
+    for (name, bytes) in fuzz_oracles::frame::seeds() {
+        let on_disk = std::fs::read(committed.join(name)).unwrap_or_else(|error| {
+            panic!(
+                "the seed {name} is not committed ({error}); bless_the_frame_facts_seeds writes it"
+            )
+        });
+        assert_eq!(
+            on_disk, bytes,
+            "the committed seed {name} is not what seeds() builds"
+        );
+    }
+    assert!(seeds >= fuzz_oracles::frame::seeds().len());
+    assert!(
+        agreed.load(Ordering::Relaxed) >= 3 && refused.load(Ordering::Relaxed) >= 5,
+        "{} agreed, {} refused",
+        agreed.load(Ordering::Relaxed),
+        refused.load(Ordering::Relaxed)
+    );
+    eprintln!("frame_facts: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
+/// Writes `fuzz_oracles::frame::seeds()` under
+/// `tests/fuzz_seeds/frame_facts/`: run by hand after a deliberate change.
+#[test]
+#[ignore = "writes the committed seeds: cargo test -p rdex --test fuzz_regressions bless_the_frame_facts_seeds -- --ignored"]
+fn bless_the_frame_facts_seeds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/frame_facts");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in fuzz_oracles::frame::seeds() {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
 /// `dump_folder_manifest` (task ARCH-AUDIT-2a2): each finding and seed
 /// through `fuzz_oracles::dump_folder::dump_folder_manifest`, over the
 /// oracle's fixed folder. The seeds hold both answers: five synthetic
