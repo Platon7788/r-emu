@@ -24,6 +24,8 @@ pub use dump_folder_fixture::pe_fixture;
 
 pub mod pdata;
 
+pub mod resources;
+
 #[path = "../thread_clock/mod.rs"]
 pub mod thread_clock;
 

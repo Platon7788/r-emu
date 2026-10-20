@@ -330,7 +330,8 @@ mod tests {
                 "demangle",
                 "pe_image",
                 "data_map",
-                "dump_folder_manifest"
+                "dump_folder_manifest",
+                "pe_resources"
             ]
         );
         for target in &targets {

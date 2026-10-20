@@ -503,6 +503,77 @@ fn bless_the_dump_folder_manifest_seeds() {
     }
 }
 
+/// `pe_resources` (task R40): each finding and seed through
+/// `fuzz_oracles::resources::resources`, and the committed seeds are the
+/// synthetic recipe's, byte for byte — so a seed nobody can rebuild is red.
+#[test]
+fn every_pe_resources_finding_and_seed_holds_to_its_oracle() {
+    let (regressions, seeds) = replay("pe_resources", |bytes| {
+        let (usage, cpu) = {
+            let start = std::time::Instant::now();
+            let usage = fuzz_oracles::resources::resources(bytes)?;
+            (usage, start.elapsed())
+        };
+        Ok(format!(
+            "peak {} B, {} B in {} allocations, {cpu:?} wall",
+            usage.peak, usage.total, usage.calls
+        ))
+    });
+    let recipe = fuzz_oracles::resources::seeds();
+    assert_eq!(
+        seeds,
+        recipe.len(),
+        "rdex/tests/fuzz_seeds/pe_resources holds {seeds} seed(s) and the recipe makes {}: bless them again",
+        recipe.len()
+    );
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/pe_resources");
+    // What each seed reaches: an answer, or the refusal it was built for.
+    let expected = [
+        ("two_languages_two_translations", "listed 2"),
+        ("no_var_file_info", "NoVarFileInfo"),
+        ("translation_odd_length", "version PE0303"),
+        ("cyclic_directory", "tree PE0292"),
+        ("entry_past_the_directory", "tree PE0291"),
+        ("version_data_unreadable", "version PE0298"),
+        ("version_truncated", "version PE0300"),
+        ("version_length_lies", "version PE0301"),
+        ("name_ceiling", "tree PE0299"),
+    ];
+    for (name, bytes) in recipe {
+        let path = dir.join(name);
+        let committed =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        assert!(
+            committed == bytes,
+            "{} is not the recipe's: bless the seeds again",
+            path.display()
+        );
+        let reached = fuzz_oracles::resources::outcome(&bytes);
+        let wanted = expected
+            .iter()
+            .find(|(seed, _)| *seed == name)
+            .map(|(_, what)| *what);
+        assert_eq!(Some(reached.as_str()), wanted, "{name}");
+    }
+    eprintln!("pe_resources: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
+/// `rdex/tests/fuzz_seeds/pe_resources/`: `fuzz_oracles::resources::seeds`,
+/// every byte synthetic. Run by hand after a change to the recipe:
+/// `cargo test -p rdex --test fuzz_regressions bless_the_pe_resources_seeds -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes rdex/tests/fuzz_seeds/pe_resources; run by hand after a change to the seed recipe"]
+fn bless_the_pe_resources_seeds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/pe_resources");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
+    for (name, bytes) in fuzz_oracles::resources::seeds() {
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
+        eprintln!("{name}: {} bytes", bytes.len());
+    }
+}
+
 /// Task DEMANGLE-SIG, off-line: every input of a saved `demangle` fuzz
 /// corpus (`RDEX_FUZZ_CORPUS=<dir>`, one input per file; the undname fork's
 /// run of task DEMANGLE-UNDNAME kept its corpus in `D:\wund\fuzz\corpus`)
