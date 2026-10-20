@@ -1,6 +1,6 @@
 //! `cargo xtask fuzz`: rdex's fuzz targets, off-line.
 
-use crate::util::{exit_code_byte, fail_with, run_command_tee, workspace_root};
+use crate::util::{fail_with, run_command_tee, workspace_root};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -230,10 +230,11 @@ fn fuzz_args(run: &FuzzRun, root: &Path) -> Vec<String> {
 /// run.
 ///
 /// Success is read from the run's own output, not from the exit status
-/// alone (task FUZZ-SILENT, [`verdict`]): a build that failed is exit 3, a
-/// run whose workers never reported is exit 4, one under
-/// [`FUZZ_EXEC_FLOOR_PER_S`] executions per second asked is exit 5, each
-/// under its own banner; findings are the artifacts this run created.
+/// alone (task FUZZ-SILENT, [`verdict`]). Every red verdict exits with a code
+/// of its own, 200 to 205 ([`FUZZ_EXIT_NOT_LAUNCHED`] …
+/// [`FUZZ_EXIT_RUN_FAILED`]), never the child's, under its own banner that
+/// names the child's exit status and this run's new artifacts; findings are
+/// the artifacts this run created.
 pub(crate) fn run_fuzz(args: &[String]) -> ExitCode {
     let root = workspace_root();
     let targets = match fuzz_targets(&root) {
@@ -298,18 +299,51 @@ const FUZZ_EXEC_FLOOR_PER_S: u64 = 1;
 /// call a run that never started.
 const FUZZ_MIN_SECONDS: u64 = 10;
 
+/// `cargo xtask fuzz`'s own exit codes for a red run (task FUZZ-SILENT fix
+/// round 1, m6). A child's code is never passed through: in fork mode
+/// libFuzzer exits with the code of whichever worker job ended last (70 for
+/// a timeout, 77 for a crash, under `-ignore_*`), cargo exits 101, rustup 1,
+/// and any of them could be any byte. So every red verdict exits with one of
+/// these, the child's code is named in the banner's text, and a code here
+/// always means this verdict and nothing a child chose. 2 stays the usage
+/// error and 1 a failure before launch.
+const FUZZ_EXIT_NOT_LAUNCHED: u8 = 200;
+/// cargo-fuzz or the nightly toolchain did not start the build at all.
+const FUZZ_EXIT_TOOL_FAILED: u8 = 201;
+/// The fuzz target did not build.
+const FUZZ_EXIT_BUILD_FAILED: u8 = 202;
+/// It built, and libFuzzer never started a worker that reported.
+const FUZZ_EXIT_NEVER_STARTED: u8 = 203;
+/// It ran fewer executions than the floor, and exited 0 with no artifact.
+const FUZZ_EXIT_TOO_FEW: u8 = 204;
+/// It ran and exited non-zero, or left artifacts in a run under the floor.
+const FUZZ_EXIT_RUN_FAILED: u8 = 205;
+
 /// What a fuzz run's own output says happened (task FUZZ-SILENT), read by
 /// [`verdict`]. Only [`FuzzVerdict::Ran`] is a success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FuzzVerdict {
+    /// `rustup`/cargo-fuzz failed before any build began (cargo-fuzz not
+    /// installed, no nightly toolchain); `error` is its first error line.
+    ToolFailed { error: String },
     /// The fuzz target did not build; `error` is the first compiler error.
     BuildFailed { error: String },
     /// It built, but libFuzzer never started a worker that reported.
     NeverStarted { why: String },
-    /// Workers reported, with fewer executions than the floor.
+    /// Workers reported fewer executions than the floor, the child exited 0
+    /// and the run left no artifact.
     NoExecutions { execs: u64, floor: u64 },
-    /// It ran, and then exited non-zero.
-    Failed { code: i32, execs: u64, cov: u64 },
+    /// It ran, and exited non-zero (`code`), or left artifacts though it
+    /// ran under the floor (`code` 0, `under_floor`). Both outrank
+    /// [`FuzzVerdict::NoExecutions`] (fix round 1, I1): a run that crashed
+    /// on nearly every input reaches few executions, and its exit code and
+    /// its crash files are the evidence.
+    Failed {
+        code: i32,
+        execs: u64,
+        cov: u64,
+        under_floor: bool,
+    },
     /// It ran, at least the floor, and exited 0. `reported` is libFuzzer's
     /// own `oom/timeout/crash` sum.
     Ran { execs: u64, cov: u64, reported: u64 },
@@ -348,31 +382,56 @@ fn fuzz_status_line(line: &str) -> Option<FuzzStatus> {
 }
 
 /// What happened, from the exit `status` of `rustup run nightly cargo fuzz
-/// run …`, its captured output `out` (stdout and stderr), and the
-/// `seconds` asked for. Pure, so every case is a test on text.
+/// run …`, its captured output `out` (stdout and stderr), the `seconds`
+/// asked for, and how many artifacts appeared during the run (`found`).
+/// Pure, so every case is a test on text.
 ///
 /// The exit status alone is not evidence: a build failure read through a
 /// pipe exits 0 (R40), and a fork-mode parent whose every worker died at
 /// start exits 0 at `-max_total_time` with nothing saved.
-fn verdict(status: Option<i32>, out: &str, seconds: u64) -> FuzzVerdict {
+///
+/// The build's signatures are looked for only in the build phase: the
+/// lines before the first one cargo-fuzz or libFuzzer prints once the
+/// target runs (``Running ` ``, `INFO:`, `WARNING:`, `#`). A crashed worker's
+/// log, which the fork parent dumps, can quote input-derived text that
+/// starts `error:` (fix round 1, m7).
+fn verdict(status: Option<i32>, out: &str, seconds: u64, found: usize) -> FuzzVerdict {
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
     let code = status.unwrap_or(1);
     let has = |prefix: &str| lines.iter().any(|line| line.starts_with(prefix));
-    let build_failed = lines.iter().any(|line| {
+    let run_starts = lines
+        .iter()
+        .position(|line| {
+            ["Running `", "INFO:", "WARNING:", "#"]
+                .iter()
+                .any(|p| line.starts_with(p))
+        })
+        .unwrap_or(lines.len());
+    let build = &lines[..run_starts];
+    let build_failed = build.iter().any(|line| {
         line.contains("failed to build fuzz script")
             || line.starts_with("error: could not compile")
             || line.starts_with("error[E")
     });
-    let launched = has("Running `");
-    let seeded = has("INFO: Seed:");
-    if build_failed || (!launched && !seeded && code != 0) {
-        let error = lines
+    let first_error = || {
+        build
             .iter()
             .find(|line| line.starts_with("error[") || line.starts_with("error:"))
-            .or_else(|| lines.iter().find(|line| line.starts_with("Error:")))
+            .or_else(|| build.iter().find(|line| line.starts_with("Error:")))
             .map(|line| line.to_string())
-            .unwrap_or_else(|| format!("no error line in the output; exit status {code}"));
-        return FuzzVerdict::BuildFailed { error };
+            .unwrap_or_else(|| format!("no error line in the output; exit status {code}"))
+    };
+    if build_failed {
+        return FuzzVerdict::BuildFailed {
+            error: first_error(),
+        };
+    }
+    let launched = has("Running `");
+    let seeded = has("INFO: Seed:");
+    if !launched && !seeded && code != 0 {
+        return FuzzVerdict::ToolFailed {
+            error: first_error(),
+        };
     }
     if !seeded {
         return FuzzVerdict::NeverStarted {
@@ -393,17 +452,19 @@ fn verdict(status: Option<i32>, out: &str, seconds: u64) -> FuzzVerdict {
         };
     };
     let floor = seconds * FUZZ_EXEC_FLOOR_PER_S;
-    if last.execs == 0 || last.execs < floor {
-        return FuzzVerdict::NoExecutions {
-            execs: last.execs,
-            floor,
-        };
-    }
-    if code != 0 {
+    let under_floor = last.execs == 0 || last.execs < floor;
+    if code != 0 || (under_floor && found > 0) {
         return FuzzVerdict::Failed {
             code,
             execs: last.execs,
             cov: last.cov,
+            under_floor,
+        };
+    }
+    if under_floor {
+        return FuzzVerdict::NoExecutions {
+            execs: last.execs,
+            floor,
         };
     }
     FuzzVerdict::Ran {
@@ -457,7 +518,7 @@ fn run_fuzz_with(mut command: Command, run: &FuzzRun, artifacts: &Path) -> FuzzO
         Ok(result) => result,
         Err(err) => {
             return FuzzOutcome {
-                code: 1,
+                code: FUZZ_EXIT_NOT_LAUNCHED,
                 banner: Some("FUZZ COULD NOT LAUNCH".to_string()),
                 detail: format!(
                     "could not launch {:?}: {err} (cargo-fuzz and a nightly toolchain are needed). Nothing was fuzzed; 0 findings means nothing here.",
@@ -472,8 +533,27 @@ fn run_fuzz_with(mut command: Command, run: &FuzzRun, artifacts: &Path) -> FuzzO
         .collect();
     let (slow, found): (Vec<&String>, Vec<&String>) =
         new.iter().partition(|name| name.starts_with("slow-unit-"));
-    let nothing = "Nothing was fuzzed; 0 findings means nothing here.";
     let target = &run.target;
+    let child = status
+        .code()
+        .map_or_else(|| "no exit code".to_string(), |c| c.to_string());
+    // What every red banner carries (fix round 1, I1): the child's exit
+    // status and the artifacts this run created, named.
+    let evidence = if new.is_empty() {
+        format!("child exit status {child}; 0 new artifact(s) this run")
+    } else {
+        format!(
+            "child exit status {child}; {} new artifact(s) this run: {} (in {})",
+            new.len(),
+            new.join(", "),
+            artifacts.display()
+        )
+    };
+    let nothing = if new.is_empty() {
+        "Nothing was fuzzed; 0 findings means nothing here."
+    } else {
+        "Yet artifacts appeared during the run: read them before believing nothing ran."
+    };
     let findings = |reported: Option<u64>| {
         let names = if found.is_empty() {
             "crash-*, timeout-*, oom-*".to_string()
@@ -511,42 +591,82 @@ fn run_fuzz_with(mut command: Command, run: &FuzzRun, artifacts: &Path) -> FuzzO
         }
         text
     };
-    match verdict(status.code(), &out, run.seconds) {
+    match verdict(status.code(), &out, run.seconds, found.len()) {
+        FuzzVerdict::ToolFailed { error } => FuzzOutcome {
+            code: FUZZ_EXIT_TOOL_FAILED,
+            banner: Some("FUZZ TOOLCHAIN DID NOT START (cargo-fuzz or nightly)".to_string()),
+            detail: format!(
+                "fuzz {target}: `rustup run nightly cargo fuzz` failed before any build began: {error}. Install a nightly toolchain and cargo-fuzz. {evidence}. {nothing}"
+            ),
+        },
         FuzzVerdict::BuildFailed { error } => FuzzOutcome {
-            code: 3,
+            code: FUZZ_EXIT_BUILD_FAILED,
             banner: Some("FUZZ BUILD FAILED".to_string()),
             detail: format!(
-                "fuzz {target}: the fuzz target did not build: {error} (exit status {}). {nothing}",
-                status.code().unwrap_or(1)
+                "fuzz {target}: the fuzz target did not build: {error}. {evidence}. {nothing}"
             ),
         },
         FuzzVerdict::NeverStarted { why } => FuzzOutcome {
-            code: 4,
+            code: FUZZ_EXIT_NEVER_STARTED,
             banner: Some("FUZZ NEVER STARTED A WORKER".to_string()),
-            detail: format!(
-                "fuzz {target}: {why} (exit status {}). {nothing}",
-                status.code().unwrap_or(1)
-            ),
+            detail: format!("fuzz {target}: {why}. {evidence}. {nothing}"),
         },
         FuzzVerdict::NoExecutions { execs, floor } => FuzzOutcome {
-            code: 5,
+            code: FUZZ_EXIT_TOO_FEW,
             banner: Some("FUZZ RAN NO (OR TOO FEW) EXECUTIONS".to_string()),
             detail: format!(
-                "fuzz {target}: {} execution(s) in a {} s run, under the floor of {} ({FUZZ_EXEC_FLOOR_PER_S}/s). {nothing}",
-                thousands(execs),
+                "fuzz {target}: {} in a {} s run, under the floor of {} ({FUZZ_EXEC_FLOOR_PER_S}/s). {evidence}. {}",
+                if execs == 0 {
+                    "no execution".to_string()
+                } else {
+                    format!("ran only {} execution(s)", thousands(execs))
+                },
                 run.seconds,
-                thousands(floor)
+                thousands(floor),
+                if execs == 0 {
+                    nothing
+                } else {
+                    "That is not a fuzzing run; its 0 findings mean little."
+                }
             ),
         },
-        FuzzVerdict::Failed { code, execs, cov } => FuzzOutcome {
-            code: exit_code_byte(code),
-            banner: Some(format!("FUZZ RUN EXITED WITH {code}")),
-            detail: format!(
-                "fuzz {target}: the run started and reached {} executions (cov {cov}), then exited {code}; {}",
-                thousands(execs),
-                findings(None)
-            ),
-        },
+        FuzzVerdict::Failed {
+            code,
+            execs,
+            cov,
+            under_floor,
+        } => {
+            let (banner, why) = if code != 0 {
+                (
+                    format!("FUZZ RUN EXITED WITH {code}"),
+                    format!(
+                        "then exited {code}. In fork mode libFuzzer exits with the code of the worker job that ended last (70: that job timed out; 77: it crashed or ran out of memory), so this names how the last job ended, not that the run broke"
+                    ),
+                )
+            } else {
+                (
+                    "FUZZ RUN LEFT ARTIFACTS IN TOO FEW EXECUTIONS".to_string(),
+                    "then exited 0 with artifacts, under the execution floor: the target fails on nearly every input".to_string(),
+                )
+            };
+            FuzzOutcome {
+                code: FUZZ_EXIT_RUN_FAILED,
+                banner: Some(banner),
+                detail: format!(
+                    "fuzz {target}: the run started and reached {} executions{} (cov {cov}), {why}. {evidence}. {}",
+                    thousands(execs),
+                    if under_floor {
+                        format!(
+                            ", under the floor of {}",
+                            thousands(run.seconds * FUZZ_EXEC_FLOOR_PER_S)
+                        )
+                    } else {
+                        String::new()
+                    },
+                    findings(None)
+                ),
+            }
+        }
         FuzzVerdict::Ran {
             execs,
             cov,
@@ -749,7 +869,7 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
     #[test]
     fn a_fuzz_run_that_ran_is_green_with_its_count() {
         assert_eq!(
-            verdict(Some(0), RAN, 3655),
+            verdict(Some(0), RAN, 3655, 5),
             FuzzVerdict::Ran {
                 execs: 4_006_171,
                 cov: 4054,
@@ -764,14 +884,109 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
             error: "error[E0432]: unresolved import `anyhow`".to_string(),
         };
         // As cargo-fuzz exits (1), and as R40 reported it (0): both red.
-        assert_eq!(verdict(Some(1), BUILD_FAILED, 900), named);
-        assert_eq!(verdict(Some(0), BUILD_FAILED, 900), named);
-        // A non-zero exit with no sign of a launch is a build failure too,
-        // named by whatever error line there is.
+        assert_eq!(verdict(Some(1), BUILD_FAILED, 900, 0), named);
+        assert_eq!(verdict(Some(0), BUILD_FAILED, 900, 0), named);
+        // Each signature on its own is enough (fix round 1, probe P5): a
+        // build failure is never read as a toolchain that did not start.
+        for (alone, error) in [
+            (
+                "error[E0432]: unresolved import `anyhow`\n",
+                "error[E0432]: unresolved import `anyhow`",
+            ),
+            (
+                "error: could not compile `rdex-fuzz` (bin \"x\") due to 1 previous error\n",
+                "error: could not compile `rdex-fuzz` (bin \"x\") due to 1 previous error",
+            ),
+            (
+                "Error: failed to build fuzz script: \"cargo\" \"build\"\n",
+                "Error: failed to build fuzz script: \"cargo\" \"build\"",
+            ),
+        ] {
+            assert_eq!(
+                verdict(Some(1), alone, 900, 0),
+                FuzzVerdict::BuildFailed {
+                    error: error.to_string()
+                },
+                "{alone}"
+            );
+        }
+    }
+
+    /// A missing cargo-fuzz or nightly is its own verdict, not a build
+    /// failure (fix round 1, m7).
+    #[test]
+    fn a_toolchain_that_did_not_start_is_named_apart_from_a_build() {
+        for (out, error) in [
+            (
+                "error: no such command: `fuzz`\n",
+                "error: no such command: `fuzz`",
+            ),
+            (
+                "error: toolchain 'nightly-x86_64-pc-windows-msvc' is not installed\n",
+                "error: toolchain 'nightly-x86_64-pc-windows-msvc' is not installed",
+            ),
+        ] {
+            assert_eq!(
+                verdict(Some(1), out, 900, 0),
+                FuzzVerdict::ToolFailed {
+                    error: error.to_string()
+                }
+            );
+        }
+    }
+
+    /// A crashed worker's log, dumped by the fork parent after the run
+    /// started, can carry a line that starts like a compiler error. It is
+    /// not one (fix round 1, m7).
+    #[test]
+    fn a_build_signature_after_the_run_started_is_not_a_build_failure() {
+        let dumped = RAN.replace(
+            "==84892== ERROR: libFuzzer: deadly signal",
+            "==84892== ERROR: libFuzzer: deadly signal\nerror: could not compile `quoted from the input`\nerror[E0001]: also quoted\nError: failed to build fuzz script (quoted)",
+        );
         assert_eq!(
-            verdict(Some(101), "error: no such command: `fuzz`\n", 900),
-            FuzzVerdict::BuildFailed {
-                error: "error: no such command: `fuzz`".to_string()
+            verdict(Some(0), &dumped, 3655, 5),
+            FuzzVerdict::Ran {
+                execs: 4_006_171,
+                cov: 4054,
+                reported: 5
+            }
+        );
+    }
+
+    /// Fix round 1, I1: a run that crashed on nearly every input reaches
+    /// few executions and exits 77 with crash files. Its exit code and its
+    /// artifacts outrank "too few executions".
+    #[test]
+    fn a_crash_heavy_run_under_the_floor_is_failed_with_its_code() {
+        let crashing = format!(
+            "{}==1== ERROR: libFuzzer: deadly signal\n#400: cov: 900 ft: 1000 corp: 12 exec/s: 1 oom/timeout/crash: 0/0/37 time: 600s job: 40 dft_time: 0\nINFO: fuzzed for 600 seconds, wrapping up soon\nINFO: exiting: 77 time: 601s\n",
+            ran_until_the_fork_banner()
+        );
+        let failed = FuzzVerdict::Failed {
+            code: 77,
+            execs: 400,
+            cov: 900,
+            under_floor: true,
+        };
+        assert_eq!(verdict(Some(77), &crashing, 600, 3), failed);
+        assert_eq!(verdict(Some(77), &crashing, 600, 0), failed);
+        // Exit 0 with artifacts under the floor: still not "nothing ran".
+        assert_eq!(
+            verdict(Some(0), &crashing, 600, 3),
+            FuzzVerdict::Failed {
+                code: 0,
+                execs: 400,
+                cov: 900,
+                under_floor: true
+            }
+        );
+        // Exit 0, no artifact: too few.
+        assert_eq!(
+            verdict(Some(0), &crashing, 600, 0),
+            FuzzVerdict::NoExecutions {
+                execs: 400,
+                floor: 600
             }
         );
     }
@@ -779,7 +994,7 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
     #[test]
     fn a_fuzz_run_that_never_started_a_worker_is_red_by_name() {
         for status in [Some(0), Some(1)] {
-            let cut = verdict(status, ran_until_the_fork_banner(), 3655);
+            let cut = verdict(status, ran_until_the_fork_banner(), 3655, 0);
             assert!(
                 matches!(&cut, FuzzVerdict::NeverStarted { why } if why.contains("no worker ever reported")),
                 "{cut:?}"
@@ -787,14 +1002,14 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
         }
         // Built and launched, and libFuzzer never spoke.
         let launched_only = RAN.split("WARNING:").next().expect("the cargo lines");
-        let silent = verdict(Some(0), launched_only, 3655);
+        let silent = verdict(Some(0), launched_only, 3655, 0);
         assert!(
             matches!(&silent, FuzzVerdict::NeverStarted { why } if why.contains("INFO: Seed:")),
             "{silent:?}"
         );
         // Seeded, and the fork-mode parent never forked.
         let unforked = RAN.replace("INFO: -fork=", "INFO: -something=");
-        let unforked = verdict(Some(0), &unforked, 3655);
+        let unforked = verdict(Some(0), &unforked, 3655, 0);
         assert!(
             matches!(&unforked, FuzzVerdict::NeverStarted { why } if why.contains("-fork=")),
             "{unforked:?}"
@@ -808,7 +1023,7 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
             ran_until_the_fork_banner()
         );
         assert_eq!(
-            verdict(Some(0), &zero, 60),
+            verdict(Some(0), &zero, 60, 0),
             FuzzVerdict::NoExecutions {
                 execs: 0,
                 floor: 60
@@ -821,7 +1036,7 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
             ran_until_the_fork_banner()
         );
         assert_eq!(
-            verdict(Some(0), &five_k, 36_000),
+            verdict(Some(0), &five_k, 36_000, 0),
             FuzzVerdict::NoExecutions {
                 execs: 5943,
                 floor: 36_000
@@ -832,13 +1047,40 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
     #[test]
     fn a_fuzz_run_that_started_and_exited_non_zero_is_failed_with_its_count() {
         assert_eq!(
-            verdict(Some(70), RAN, 3655),
+            verdict(Some(70), RAN, 3655, 5),
             FuzzVerdict::Failed {
                 code: 70,
                 execs: 4_006_171,
-                cov: 4054
+                cov: 4054,
+                under_floor: false
             }
         );
+    }
+
+    /// Fix round 1, m6: every red exits with a code of this crate's own,
+    /// outside anything a child returns through it, and each verdict has
+    /// its own.
+    #[test]
+    fn the_red_exit_codes_are_this_crates_own_and_distinct() {
+        let codes = [
+            FUZZ_EXIT_NOT_LAUNCHED,
+            FUZZ_EXIT_TOOL_FAILED,
+            FUZZ_EXIT_BUILD_FAILED,
+            FUZZ_EXIT_NEVER_STARTED,
+            FUZZ_EXIT_TOO_FEW,
+            FUZZ_EXIT_RUN_FAILED,
+        ];
+        let distinct: BTreeSet<u8> = codes.iter().copied().collect();
+        assert_eq!(distinct.len(), codes.len());
+        for code in codes {
+            // The band 200..=205 is this verdict's alone; below it are 0
+            // success, 1 and 2 this crate's own, 70 and 77 libFuzzer's, 101
+            // cargo's, and the small codes any tool returns.
+            assert!(
+                (200..=205).contains(&code),
+                "{code} is outside the band 200..=205 the fuzz verdicts own"
+            );
+        }
     }
 
     #[test]
@@ -870,8 +1112,24 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
         command
     }
 
+    /// A scratch run home under TEMP, removed on drop, so a red assertion
+    /// leaves nothing behind (fix round 1, m9).
     #[cfg(windows)]
-    fn scratch_run(name: &str, seconds: u64) -> (FuzzRun, PathBuf) {
+    struct ScratchHome {
+        home: PathBuf,
+        run: FuzzRun,
+        artifacts: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drop for ScratchHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[cfg(windows)]
+    fn scratch_run(name: &str, seconds: u64) -> ScratchHome {
         let home = std::env::temp_dir().join(format!(
             "xtask-fuzz-{name}-{}-{:?}",
             std::process::id(),
@@ -886,23 +1144,65 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
             jobs: 4,
             corpus: home.join("corpus"),
         };
-        (run, artifacts)
+        ScratchHome {
+            home,
+            run,
+            artifacts,
+        }
+    }
+
+    /// I1 end to end: a crash-heavy run, 400 executions in 600 s, exit 77,
+    /// two crash files written during it. Red, naming 77 and both files.
+    #[cfg(windows)]
+    #[test]
+    fn a_crash_heavy_run_is_red_naming_its_exit_code_and_its_artifacts() {
+        let scratch = scratch_run("crashheavy", 600);
+        let script = format!(
+            "echo x> \"{}\" & echo y> \"{}\" & echo INFO: Seed: 1 1>&2 & echo INFO: -fork=4: fuzzing in separate process(s) 1>&2 & echo #400: cov: 900 ft: 1000 corp: 12 exec/s: 1 oom/timeout/crash: 0/0/37 time: 600s job: 40 dft_time: 0 1>&2 & echo INFO: fuzzed for 600 seconds, wrapping up soon 1>&2 & exit /b 77",
+            scratch.artifacts.join("crash-aaa").display(),
+            scratch.artifacts.join("crash-bbb").display()
+        );
+        let outcome = run_fuzz_with(stand_in(&script), &scratch.run, &scratch.artifacts);
+        assert_eq!(outcome.code, FUZZ_EXIT_RUN_FAILED, "{outcome:?}");
+        assert_eq!(
+            outcome.banner.as_deref(),
+            Some("FUZZ RUN EXITED WITH 77"),
+            "{outcome:?}"
+        );
+        for want in [
+            "child exit status 77",
+            "2 new artifact(s) this run: crash-aaa, crash-bbb",
+            "reached 400 executions, under the floor of 600",
+            "77: it crashed",
+        ] {
+            assert!(outcome.detail.contains(want), "{want}: {}", outcome.detail);
+        }
+        assert!(
+            !outcome.detail.contains("Nothing was fuzzed"),
+            "{}",
+            outcome.detail
+        );
     }
 
     /// The injected failing build, end to end through [`run_fuzz_with`]: the
     /// fuzz target does not compile (R40's missing `anyhow`), with cargo-fuzz's
-    /// exit 1 and with the exit 0 R40 reported. Both are exit 3, under a
-    /// banner that names the error and says nothing was fuzzed.
+    /// exit 1 and with the exit 0 R40 reported. Both are
+    /// [`FUZZ_EXIT_BUILD_FAILED`], under a banner that names the error and
+    /// says nothing was fuzzed.
     #[cfg(windows)]
     #[test]
     fn cargo_xtask_fuzz_is_red_when_the_target_does_not_build() {
         for exit in [1, 0] {
-            let (run, artifacts) = scratch_run(&format!("build{exit}"), 900);
+            let scratch = scratch_run(&format!("build{exit}"), 900);
+            let (run, artifacts) = (&scratch.run, &scratch.artifacts);
             let script = format!(
                 "echo error[E0432]: unresolved import `anyhow` 1>&2 & echo Error: failed to build fuzz script 1>&2 & exit /b {exit}"
             );
-            let outcome = run_fuzz_with(stand_in(&script), &run, &artifacts);
-            assert_eq!(outcome.code, 3, "exit {exit}: {outcome:?}");
+            let outcome = run_fuzz_with(stand_in(&script), run, artifacts);
+            assert_eq!(
+                outcome.code, FUZZ_EXIT_BUILD_FAILED,
+                "exit {exit}: {outcome:?}"
+            );
             assert_eq!(
                 outcome.banner.as_deref(),
                 Some("FUZZ BUILD FAILED"),
@@ -916,7 +1216,12 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
                 "{outcome:?}"
             );
             assert!(!outcome.detail.contains("finding(s)"), "{outcome:?}");
-            let _ = std::fs::remove_dir_all(artifacts.parent().expect("home"));
+            assert!(
+                outcome
+                    .detail
+                    .contains(&format!("child exit status {exit}; 0 new artifact(s)")),
+                "{outcome:?}"
+            );
         }
     }
 
@@ -926,13 +1231,14 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
     #[cfg(windows)]
     #[test]
     fn findings_are_this_runs() {
-        let (run, artifacts) = scratch_run("findings", 10);
+        let scratch = scratch_run("findings", 10);
+        let (run, artifacts) = (&scratch.run, &scratch.artifacts);
         std::fs::write(artifacts.join("crash-old"), b"x").expect("an old finding");
         let script = format!(
             "echo x> \"{}\" & echo INFO: Seed: 1 1>&2 & echo INFO: -fork=4: fuzzing in separate process(s) 1>&2 & echo #100: cov: 5 ft: 5 corp: 1 exec/s: 10 oom/timeout/crash: 0/0/1 time: 10s job: 1 dft_time: 0 1>&2 & echo INFO: fuzzed for 10 seconds, wrapping up soon 1>&2 & exit /b 0",
             artifacts.join("crash-new").display()
         );
-        let outcome = run_fuzz_with(stand_in(&script), &run, &artifacts);
+        let outcome = run_fuzz_with(stand_in(&script), run, artifacts);
         assert_eq!(outcome.code, 0, "{outcome:?}");
         assert_eq!(outcome.banner, None, "{outcome:?}");
         assert!(
@@ -943,7 +1249,6 @@ Error: failed to build fuzz script: ASAN_OPTIONS=\"detect_odr_violation=0\" RUST
             outcome.detail
         );
         assert!(!outcome.detail.contains("crash-old"), "{}", outcome.detail);
-        let _ = std::fs::remove_dir_all(artifacts.parent().expect("home"));
     }
 
     /// Fuzzing is open-ended: the gate replays the committed findings
