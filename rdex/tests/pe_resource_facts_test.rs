@@ -300,6 +300,95 @@ fn a_translation_may_name_a_language_the_tree_does_not_use() {
     assert_eq!(facts.languages[0].language, LANG_ENGLISH_US);
 }
 
+/// Review M1: a `Translation` marked text (`wType` 1) with `wValueLength`
+/// 4 — `VerQueryValueW` hands out `wValueLength` bytes, one pair.
+#[test]
+fn a_translation_marked_text_is_read_as_its_value_length_in_bytes() {
+    let var = block("Translation", 1, &pairs(&[(LANG_GERMAN, 1252)]), 4, &[]);
+    let facts = facts_of(&[version_leaf(
+        LANG_ENGLISH_US,
+        &version_info(&[var_file_info(&[var])]),
+    )])
+    .unwrap();
+    assert_eq!(listed(&facts), vec![(LANG_GERMAN, 1252)]);
+}
+
+/// Review M1: any non-zero `wType` is text for where the children start —
+/// `wValueLength * 2` bytes of value — as Wine's and ReactOS's
+/// `VerQueryValueW` place them.
+#[test]
+fn a_non_zero_type_other_than_one_places_the_children_after_a_text_value() {
+    let var = translation(&pairs(&[(LANG_RUSSIAN, 1251)]));
+    let vfi = block("VarFileInfo", 2, &[0x41, 0, 0x42, 0, 0x43, 0, 0, 0], 4, &[var]);
+    let facts = facts_of(&[version_leaf(LANG_ENGLISH_US, &version_info(&[vfi]))]).unwrap();
+    assert_eq!(listed(&facts), vec![(LANG_RUSSIAN, 1251)]);
+}
+
+/// Review M9: several `RT_VERSION`/1 leaves; the one picked is the loader's
+/// neutral-request fallback on the `en-US` thread (neutral first, then
+/// `en-US`, then English, then the first listed) — the rule the host
+/// oracle holds to the host's `FindResourceW`.
+#[test]
+fn several_version_leaves_are_picked_by_the_loaders_fallback() {
+    let tagged = |page: u16| {
+        version_info(&[var_file_info(&[translation(&pairs(&[(0x0409, page)]))])])
+    };
+    let pick = |leaves: &[(u16, u16)]| {
+        let resources: Vec<Resource> = leaves
+            .iter()
+            .map(|&(language, page)| version_leaf(language, &tagged(page)))
+            .collect();
+        let facts = facts_of(&resources).unwrap();
+        let VersionInfoState::Read(info) = &facts.version else {
+            panic!("{:?}", facts.version)
+        };
+        (info.language, listed(&facts)[0].1)
+    };
+    assert_eq!(pick(&[(LANG_GERMAN, 1), (LANG_ENGLISH_US, 2)]), (LANG_ENGLISH_US, 2));
+    assert_eq!(pick(&[(0x0000, 3), (LANG_ENGLISH_US, 4)]), (0x0000, 3));
+    // None of neutral, en-US or English: the first listed (the directory
+    // lists languages ascending).
+    assert_eq!(pick(&[(LANG_GERMAN, 5), (0x0809, 6)]), (LANG_GERMAN, 5));
+    assert_eq!(pick(&[(0x0009, 7), (LANG_GERMAN, 8)]), (0x0009, 7));
+}
+
+/// Review M9: the first `VarFileInfo` and the first `Translation` win —
+/// a first `VarFileInfo` without a `Translation` is `NoTranslation`, even
+/// when a later one has one.
+#[test]
+fn the_first_var_file_info_and_the_first_translation_win() {
+    let first = var_file_info(&[
+        translation(&pairs(&[(LANG_GERMAN, 1252)])),
+        translation(&pairs(&[(LANG_RUSSIAN, 1251)])),
+    ]);
+    let second = var_file_info(&[translation(&pairs(&[(LANG_ENGLISH_US, 1200)]))]);
+    let facts = facts_of(&[version_leaf(
+        LANG_ENGLISH_US,
+        &version_info(&[first, second.clone()]),
+    )])
+    .unwrap();
+    assert_eq!(listed(&facts), vec![(LANG_GERMAN, 1252)]);
+
+    let empty = var_file_info(&[block("Other", 0, &[1, 2, 3, 4], 4, &[])]);
+    let facts = facts_of(&[version_leaf(
+        LANG_ENGLISH_US,
+        &version_info(&[empty, second]),
+    )])
+    .unwrap();
+    assert_eq!(translations_of(&facts), &Translations::NoTranslation);
+}
+
+/// Review M9: keys compare without regard to ASCII case, as
+/// `VerQueryValueW`'s do.
+#[test]
+fn keys_compare_without_regard_to_ascii_case() {
+    let var = block("TRANSLATION", 0, &pairs(&[(LANG_GERMAN, 850)]), 4, &[]);
+    let vfi = block("varfileinfo", 1, &[], 0, &[var]);
+    let root = block("vs_version_info", 0, &fixed_file_info(), 52, &[vfi]);
+    let facts = facts_of(&[version_leaf(LANG_ENGLISH_US, &root)]).unwrap();
+    assert_eq!(listed(&facts), vec![(LANG_GERMAN, 850)]);
+}
+
 // ── The refusals, each reached ────────────────────────────────────────────
 
 /// The registry line of `code` says `Refused`, and the error writes it so.
@@ -449,6 +538,45 @@ fn pe0304_directory_tables_that_overlap_are_refused() {
     assert_refused(&error, "PE0304");
 }
 
+/// Review M4: two parents naming one child is no loop, and says so — the
+/// same code (every directory is walked once), its own sentence.
+#[test]
+fn pe0292_two_parents_sharing_one_child_are_refused_as_shared_not_as_a_loop() {
+    let mut bytes = vec![0u8; 0x100];
+    directory(&mut bytes, 0x00, 0, 2);
+    entry(&mut bytes, 0x10, 16, HIGH | 0x20);
+    entry(&mut bytes, 0x18, 24, HIGH | 0x20);
+    directory(&mut bytes, 0x20, 0, 1);
+    entry(&mut bytes, 0x30, 1, HIGH | 0x38);
+    directory(&mut bytes, 0x38, 0, 1);
+    entry(&mut bytes, 0x48, LANG_ENGLISH_US.into(), 0x60);
+    put32(&mut bytes, 0x60, RAW_RVA + 0x80);
+    put32(&mut bytes, 0x64, 4);
+    let error = facts_of_raw(&bytes).unwrap_err();
+    assert_refused(&error, "PE0292");
+    let sentence = error.to_string();
+    assert!(sentence.contains("from two parents"), "{sentence}");
+    assert!(!sentence.contains("descendants"), "{sentence}");
+}
+
+/// Review M4: a child whose header lies inside its own ancestor's entry
+/// table — the root's type entry naming offset 8 — overlaps the root.
+#[test]
+fn pe0304_a_child_inside_its_ancestors_table_is_refused() {
+    // The child's counts are the root entry's target bytes (0x8000_0008:
+    // 8 named, 0x8000 ids), so the directory is sized to hold that table
+    // and the overlap, not the size, is what refuses it.
+    let mut bytes = vec![0u8; 0x50000];
+    directory(&mut bytes, 0x00, 0, 1);
+    entry(&mut bytes, 0x10, 16, HIGH | 0x08);
+    let error = facts_of_raw(&bytes).unwrap_err();
+    assert!(
+        matches!(error, PeResourceError::DirectoriesOverlap { .. }),
+        "{error:?}"
+    );
+    assert_refused(&error, "PE0304");
+}
+
 #[test]
 fn pe0293_a_fourth_level_is_refused() {
     let error = facts_of_raw(&three_levels(LANG_ENGLISH_US.into(), HIGH | 0x80)).unwrap_err();
@@ -479,14 +607,76 @@ fn pe0296_a_named_language_is_refused() {
 }
 
 #[test]
-fn pe0297_a_leaf_whose_data_runs_past_the_image_is_refused() {
-    let blob = build_resource_blob(RSRC_RVA, &[version_leaf(LANG_ENGLISH_US, b"x")])
-        .with_data_of(0, 0x7FFF_0000);
+fn pe0297_a_leaf_whose_data_runs_past_the_image_refuses_the_leaf_list_and_not_the_facts() {
+    // Review I1: an unrelated leaf whose data runs past the image. The leaf
+    // list its slicing callers get is refused (PE0297); the facts, which
+    // read no leaf's data but the version's, keep the languages and the
+    // version — through both doors alike.
+    let version = version_info(&[var_file_info(&[translation(&pairs(&[(
+        LANG_ENGLISH_US,
+        1200,
+    )]))])]);
+    let blob = build_resource_blob(
+        RSRC_RVA,
+        &[
+            Resource::new(ResName::Id(10), ResName::Id(5), LANG_RUSSIAN, b"rcdata"),
+            version_leaf(LANG_ENGLISH_US, &version),
+        ],
+    )
+    .with_data_of(0, 0x7FFF_0000);
     let image = PeImage::load(&image_with(&blob)).unwrap();
     assert_refused(
-        &resource_facts(&image).expect_err("past the image"),
+        &read_pe_resources_typed(&image).expect_err("past the image"),
         "PE0297",
     );
+    let facts = resource_facts(&image).expect("the structure is sound");
+    assert_eq!(facts.leaves, 2);
+    assert_eq!(
+        facts.languages.iter().map(|l| l.language).collect::<Vec<_>>(),
+        vec![LANG_ENGLISH_US, LANG_RUSSIAN]
+    );
+    assert_eq!(listed(&facts), vec![(LANG_ENGLISH_US, 1200)]);
+    assert_eq!(facts_through_the_seam(&image), Ok(facts));
+}
+
+/// [`resource_facts_from`] over the same mapped image as
+/// [`resource_facts`]: the directory slot, and a reader of the image's
+/// bytes that fails past its end.
+fn facts_through_the_seam(image: &PeImage) -> Result<ResourceFacts, PeResourceError> {
+    let (rva, size) = image.data_directory(2).expect("a resource directory");
+    let bytes = image.image();
+    resource_facts_from(rva, size, &mut |at, buffer| {
+        let start = at as usize;
+        let got = bytes
+            .get(start..start + buffer.len())
+            .ok_or_else(|| anyhow::anyhow!("past the image"))?;
+        buffer.copy_from_slice(&got);
+        Ok(())
+    })
+}
+
+#[test]
+fn both_doors_answer_the_same_on_the_same_bytes_when_the_version_leaf_is_past_the_image() {
+    // Review I1: the version leaf's own data past the image refuses the
+    // version (PE0298), never the languages, through either door.
+    let blob = build_resource_blob(
+        RSRC_RVA,
+        &[
+            Resource::new(ResName::Id(RT_STRING), ResName::Id(1), LANG_GERMAN, b"s"),
+            version_leaf(LANG_ENGLISH_US, &version_info(&[])),
+        ],
+    )
+    .with_data_of(1, 0x7FFF_0000);
+    let image = PeImage::load(&image_with(&blob)).unwrap();
+    let facts = resource_facts(&image).expect("the structure is sound");
+    assert_eq!(facts.languages.len(), 2);
+    assert_refused(refused_version(&facts), "PE0298");
+    // The same answer through the seam; only the reader's own sentence
+    // inside the PE0298 differs, as each reader words its failure.
+    let seam = facts_through_the_seam(&image).expect("the structure is sound");
+    assert_eq!(seam.leaves, facts.leaves);
+    assert_eq!(seam.languages, facts.languages);
+    assert_refused(refused_version(&seam), "PE0298");
 }
 
 #[test]
