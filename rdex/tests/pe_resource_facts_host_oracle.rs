@@ -176,11 +176,8 @@ mod oracle {
 
         #[link(name = "version")]
         unsafe extern "system" {
-            pub fn GetFileVersionInfoSizeExW(
-                flags: u32,
-                name: *const u16,
-                handle: *mut u32,
-            ) -> u32;
+            pub fn GetFileVersionInfoSizeExW(flags: u32, name: *const u16, handle: *mut u32)
+            -> u32;
             pub fn GetFileVersionInfoExW(
                 flags: u32,
                 name: *const u16,
@@ -464,9 +461,8 @@ mod oracle {
             return Err(unsafe { win32::GetLastError() });
         }
         // SAFETY: `MAKEINTRESOURCEW` integers, a live module.
-        let found = unsafe {
-            win32::FindResourceW(module, 1usize as *const u16, 16usize as *const u16)
-        };
+        let found =
+            unsafe { win32::FindResourceW(module, 1usize as *const u16, 16usize as *const u16) };
         // A data-file mapping's handle carries its kind in the low bits.
         let base = module as usize & !0xFFFF;
         let pick = (!found.is_null()).then(|| (found as usize).wrapping_sub(base) as u64);
@@ -1078,7 +1074,10 @@ mod oracle {
         for (bucket, lines) in [
             ("pick served elsewhere", &tally.pick_elsewhere),
             ("absent, the host reads one", &tally.absent_host_reads),
-            ("refused, the host reads a Translation", &tally.refused_host_accepts),
+            (
+                "refused, the host reads a Translation",
+                &tally.refused_host_accepts,
+            ),
             ("the host found none", &tally.host_found_none),
             ("the host read another leaf", &tally.different_leaf),
         ] {

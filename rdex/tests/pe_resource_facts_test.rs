@@ -319,7 +319,13 @@ fn a_translation_marked_text_is_read_as_its_value_length_in_bytes() {
 #[test]
 fn a_non_zero_type_other_than_one_places_the_children_after_a_text_value() {
     let var = translation(&pairs(&[(LANG_RUSSIAN, 1251)]));
-    let vfi = block("VarFileInfo", 2, &[0x41, 0, 0x42, 0, 0x43, 0, 0, 0], 4, &[var]);
+    let vfi = block(
+        "VarFileInfo",
+        2,
+        &[0x41, 0, 0x42, 0, 0x43, 0, 0, 0],
+        4,
+        &[var],
+    );
     let facts = facts_of(&[version_leaf(LANG_ENGLISH_US, &version_info(&[vfi]))]).unwrap();
     assert_eq!(listed(&facts), vec![(LANG_RUSSIAN, 1251)]);
 }
@@ -330,9 +336,8 @@ fn a_non_zero_type_other_than_one_places_the_children_after_a_text_value() {
 /// oracle holds to the host's `FindResourceW`.
 #[test]
 fn several_version_leaves_are_picked_by_the_loaders_fallback() {
-    let tagged = |page: u16| {
-        version_info(&[var_file_info(&[translation(&pairs(&[(0x0409, page)]))])])
-    };
+    let tagged =
+        |page: u16| version_info(&[var_file_info(&[translation(&pairs(&[(0x0409, page)]))])]);
     let pick = |leaves: &[(u16, u16)]| {
         let resources: Vec<Resource> = leaves
             .iter()
@@ -344,7 +349,10 @@ fn several_version_leaves_are_picked_by_the_loaders_fallback() {
         };
         (info.language, listed(&facts)[0].1)
     };
-    assert_eq!(pick(&[(LANG_GERMAN, 1), (LANG_ENGLISH_US, 2)]), (LANG_ENGLISH_US, 2));
+    assert_eq!(
+        pick(&[(LANG_GERMAN, 1), (LANG_ENGLISH_US, 2)]),
+        (LANG_ENGLISH_US, 2)
+    );
     assert_eq!(pick(&[(0x0000, 3), (LANG_ENGLISH_US, 4)]), (0x0000, 3));
     // None of neutral, en-US or English: the first listed (the directory
     // lists languages ascending).
@@ -632,7 +640,11 @@ fn pe0297_a_leaf_whose_data_runs_past_the_image_refuses_the_leaf_list_and_not_th
     let facts = resource_facts(&image).expect("the structure is sound");
     assert_eq!(facts.leaves, 2);
     assert_eq!(
-        facts.languages.iter().map(|l| l.language).collect::<Vec<_>>(),
+        facts
+            .languages
+            .iter()
+            .map(|l| l.language)
+            .collect::<Vec<_>>(),
         vec![LANG_ENGLISH_US, LANG_RUSSIAN]
     );
     assert_eq!(listed(&facts), vec![(LANG_ENGLISH_US, 1200)]);
