@@ -356,7 +356,10 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
     The oracle now asks `GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, ..)`,
     holds the version leaf rdex picks to the host's `FindResourceW`, and
     keeps the host's other answers in named, capped buckets (fix round 1,
-    review I2; the figures are in task R40's report).
+    review I2): the pick agreed on all 6,059; `FILE_VER_GET_NEUTRAL` read
+    the file's own block on 621 and a block the file does not hold on 5,438
+    (the flag still takes the strings' block from the MUI companion), never
+    none and never another leaf.
 - **Block A of your request list (wave 5 T7, 2026-09-18 — delete your copies;
   `docs/VECTRE-REQUESTS-STATUS.md` is the ledger for all 29 items):**
   - item 1: `read_pe_exports_from_memory(&dyn MemoryTrait, base) -> Vec<PeExport>` —

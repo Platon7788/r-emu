@@ -1220,26 +1220,28 @@ mod oracle {
             // one), GetFileVersionInfoW agreeing on 273 and reading a MUI
             // block on 3,444, nothing left out. The floors are ~90% of that,
             // for the next Windows update; the bucket's cap is as measured.
-            // Fix round 1 (review I2, M3, M8), PROVISIONAL until the build
-            // slot measures them: the pick floor ~90% of the 3,717 version
-            // blocks, the .mun images (121) the cap of picks served elsewhere,
-            // 0 for every bucket that names a disagreement in all but name,
-            // and the plain GetFileVersionInfoW's 3,444 the ceiling of the
-            // MUI bucket under FILE_VER_GET_NEUTRAL.
+            // Fix round 1 (review I2, M3, M8), measured 2026-10-20: the leaf
+            // pick agreed with FindResourceW on all 3,717 version blocks (0
+            // served elsewhere, the .mun images included); 0 NoVarFileInfo, 0
+            // NoTranslation; 0 absent where the host reads one; 0 refused;
+            // GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL) agreed on 354, found
+            // none on 0, read another leaf on 0, and read a block the file
+            // does not hold on 3,363 (the flag still takes the strings' block
+            // from the MUI companion). Floors ~90%; caps as measured.
             Bounds {
                 languages_compared: 3_300,
                 languages_via_mun: 100,
                 seam_only: 30,
                 parse_listed: 3_300,
-                file_api_agreed: 240,
+                file_api_agreed: 320,
                 pick_agreed: 3_300,
                 could_not_compare: 0,
-                pick_elsewhere: 121,
+                pick_elsewhere: 0,
                 absent_host_reads: 0,
                 refused_host_accepts: 0,
                 host_found_none: 0,
                 different_leaf: 0,
-                mui_companion: 3_444,
+                mui_companion: 3_363,
             },
         );
     }
@@ -1257,22 +1259,24 @@ mod oracle {
             // alone, 4 leaves of a `#INCLUDE` type left out of both sides),
             // the parse on 2,342 (each listing pairs, none more than one),
             // GetFileVersionInfoW agreeing on 246 and reading a MUI block on
-            // 2,096, nothing left out. Fix round 1's buckets PROVISIONAL, as
-            // for System32 (119 .mun images; 2,096 the MUI ceiling).
+            // 2,096, nothing left out. Fix round 1, measured 2026-10-20: the
+            // pick agreed on all 2,342 (0 elsewhere); every other new bucket
+            // 0; FILE_VER_GET_NEUTRAL agreed on 267 and read a block the file
+            // does not hold on 2,075.
             Bounds {
                 languages_compared: 2_100,
                 languages_via_mun: 100,
                 seam_only: 8,
                 parse_listed: 2_100,
-                file_api_agreed: 220,
+                file_api_agreed: 240,
                 pick_agreed: 2_100,
                 could_not_compare: 0,
-                pick_elsewhere: 119,
+                pick_elsewhere: 0,
                 absent_host_reads: 0,
                 refused_host_accepts: 0,
                 host_found_none: 0,
                 different_leaf: 0,
-                mui_companion: 2_096,
+                mui_companion: 2_075,
             },
         );
     }
