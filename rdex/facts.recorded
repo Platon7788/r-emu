@@ -722,7 +722,7 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 + pe_resources::VersionInfo
 + pe_resources::Translations
 + pe_resources::Translation
-# The refusal, coded PE0290..PE0303, and what it names
+# The refusal, coded PE0290..PE0304, and what it names
 + pe_resources::PeResourceError
 + pe_resources::ResourcePart
 + pe_resources::ResourceCeiling
@@ -731,4 +731,4 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 + limits::MAX_RESOURCE_NAME_UNITS
 # Not items: pe_resources::read_pe_resources_typed and walk_resource_directory_typed (new,
 # outside the facade); read_pe_resources' and walk_resource_directory's anyhow errors now
-# downcast to PeResourceError, each with the sentence it printed before; codes PE0290..PE0303
+# downcast to PeResourceError, each with the sentence it printed before; codes PE0290..PE0304

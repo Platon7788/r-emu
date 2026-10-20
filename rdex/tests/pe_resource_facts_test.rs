@@ -422,6 +422,33 @@ fn pe0292_a_cyclic_directory_is_refused_by_both_doors_with_one_code() {
     assert!(format!("{error}").contains("loops"), "{error}");
 }
 
+/// Found by the `pe_resources` fuzz target (task R40,
+/// `tests/fuzz_regressions/pe_resources/overlapping_directories_share_entries`):
+/// directories whose tables overlap share their entries, so a tree laid out
+/// eight bytes apart has more leaves than its directory has entries — up to
+/// quadratically many. Each table claims its bytes once.
+#[test]
+fn pe0304_directory_tables_that_overlap_are_refused() {
+    let mut bytes = vec![0u8; 0x1000];
+    directory(&mut bytes, 0x00, 0, 1);
+    entry(&mut bytes, 0x10, 16, HIGH | 0x20);
+    // The type's two names: one directory at 0x40, the other at 0x48,
+    // inside the first one's table.
+    directory(&mut bytes, 0x20, 0, 2);
+    entry(&mut bytes, 0x30, 1, HIGH | 0x40);
+    entry(&mut bytes, 0x38, 2, HIGH | 0x48);
+    directory(&mut bytes, 0x40, 0, 1);
+    entry(&mut bytes, 0x50, LANG_ENGLISH_US.into(), 0x80);
+    put32(&mut bytes, 0x80, RAW_RVA + 0x90);
+    put32(&mut bytes, 0x84, 4);
+    let error = facts_of_raw(&bytes).unwrap_err();
+    assert!(
+        matches!(error, PeResourceError::DirectoriesOverlap { .. }),
+        "{error:?}"
+    );
+    assert_refused(&error, "PE0304");
+}
+
 #[test]
 fn pe0293_a_fourth_level_is_refused() {
     let error = facts_of_raw(&three_levels(LANG_ENGLISH_US.into(), HIGH | 0x80)).unwrap_err();

@@ -384,7 +384,7 @@
 //!   absent, read, or refused — never conflated) with its `Translation`
 //!   pairs ([`VersionInfo`], [`Translations`], [`Translation`]). Every
 //!   refusal is a [`PeResourceError`] whose `code()` is one of
-//!   `PE0290`..`PE0303`, naming the bytes with a [`ResourcePart`] or the
+//!   `PE0290`..`PE0304`, naming the bytes with a [`ResourcePart`] or the
 //!   ceiling with a [`ResourceCeiling`]; the walk's two ceilings are
 //!   [`MAX_RESOURCE_ENTRIES`] and [`MAX_RESOURCE_NAME_UNITS`]. Every enum
 //!   and every struct with public fields is `#[non_exhaustive]`, and so is

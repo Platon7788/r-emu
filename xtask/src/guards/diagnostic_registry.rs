@@ -168,7 +168,7 @@ const CODE_MAPS: &[(&str, &str, usize, &[Sev], &str)] = &[
     (
         "pe_resources.rs",
         "PeResourceError::code",
-        14,
+        15,
         &[Refused],
         "PeResourceError::to_refusal writes it Severity::Refused; a refused version block is VersionInfoState::Refused, which carries the error and writes no Diagnostics (task R40)",
     ),

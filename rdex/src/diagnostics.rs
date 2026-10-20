@@ -267,6 +267,7 @@
 //! | `PE0301` | `version-info-length-lies` | Refused | [`PeResourceError::VersionLengthLies`](crate::pe_resources::PeResourceError) — a block's `wLength` is shorter than its own header or runs past its parent, or its `wValueLength` runs past its block |
 //! | `PE0302` | `version-info-key` | Refused | [`PeResourceError::VersionKey`](crate::pe_resources::PeResourceError) — the root key is not `VS_VERSION_INFO`, or a key is not NUL-terminated inside its block |
 //! | `PE0303` | `version-translation-odd-length` | Refused | [`PeResourceError::TranslationOddLength`](crate::pe_resources::PeResourceError) — a `Translation` value whose length is not a whole number of four-byte (LANGID, codepage) pairs |
+//! | `PE0304` | `resource-directories-overlap` | Refused | [`PeResourceError::DirectoriesOverlap`](crate::pe_resources::PeResourceError) — a directory's header and entry table overlap another's: the two would share entries and the leaves would outgrow the directory (found by the `pe_resources` fuzz target, task R40) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1184,7 +1185,7 @@ pub const DUMP_FOLDER_FILE_HASH_DIFFERS: &str = "PE0289";
 
 // Task R40 (VectRE request R40, the first slice of R31): the resource tree's
 // refusals and the `VS_VERSIONINFO` block's, one per `PeResourceError`
-// variant, `PE0290`..`PE0303`.
+// variant, `PE0290`..`PE0304` (`PE0304` from the fuzz target's finding).
 
 /// `PE0290`. The resource directory runs past the mapped image.
 pub const RESOURCE_DIRECTORY_PAST_IMAGE: &str = "PE0290";
@@ -1214,6 +1215,8 @@ pub const VERSION_INFO_LENGTH_LIES: &str = "PE0301";
 pub const VERSION_INFO_KEY: &str = "PE0302";
 /// `PE0303`. A `Translation` value that is not whole four-byte pairs.
 pub const VERSION_TRANSLATION_ODD_LENGTH: &str = "PE0303";
+/// `PE0304`. Two resource directories' tables overlap.
+pub const RESOURCE_DIRECTORIES_OVERLAP: &str = "PE0304";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2381,6 +2384,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         name: "version-translation-odd-length",
         severities: &[Severity::Refused],
     },
+    CodeEntry {
+        code: RESOURCE_DIRECTORIES_OVERLAP,
+        name: "resource-directories-overlap",
+        severities: &[Severity::Refused],
+    },
 ];
 
 /// The first code of the range reserved for wave 6 task 10.
@@ -2596,10 +2604,11 @@ mod tests {
         );
         assert_eq!(known_code("PE0290"), Some("PE0290"));
         assert_eq!(known_code("PE0303"), Some("PE0303"));
+        assert_eq!(known_code("PE0304"), Some("PE0304"));
         assert_eq!(
-            known_code("PE0304"),
+            known_code("PE0305"),
             None,
-            "R40 issued PE0290..PE0303, one per PeResourceError variant, nothing past it"
+            "R40 issued PE0290..PE0304, one per PeResourceError variant, nothing past it"
         );
         assert_eq!(known_code("PE2001"), None, "reserved, not yet issued");
     }

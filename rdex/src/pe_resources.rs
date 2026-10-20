@@ -42,9 +42,13 @@
 //! The third is a loop. A subdirectory offset is just a number, and a
 //! malformed — or hostile — image can point one at its own ancestor. A reader
 //! that follows offsets without remembering where it has been never returns.
-//! The walk keeps a visited set of directory offsets and refuses the second
-//! visit naming the offset; `tests/pe_resources_test.rs` builds that image and
-//! requires the refusal.
+//! The walk keeps the range of every directory it has walked — its header
+//! and its entry table — and refuses the second visit naming the offset;
+//! `tests/pe_resources_test.rs` builds that image and requires the refusal.
+//! A directory whose range overlaps one already walked is refused too
+//! (`PE0304`, task R40): the two would share entries, and a tree of tables
+//! eight bytes apart hands out quadratically many leaves without ever
+//! visiting one offset twice.
 //!
 //! # What an `HRSRC` is
 //!
@@ -69,7 +73,7 @@
 //! languages, which is a property of the loader and not of the machine. See
 //! [`language_fallback`] for the order and for how it was measured.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -240,7 +244,7 @@ pub fn read_pe_resources(image: &PeImage) -> Result<Vec<PeResource>> {
 }
 
 /// [`read_pe_resources`] with its refusal typed and coded
-/// ([`PeResourceError`], `PE0290`..`PE0299`; task R40). The `anyhow` door's
+/// ([`PeResourceError`], `PE0290`..`PE0299` and `PE0304`; task R40). The `anyhow` door's
 /// error is this one, downcastable, with the same sentence.
 pub fn read_pe_resources_typed(image: &PeImage) -> Result<Vec<PeResource>, PeResourceError> {
     let Some((directory_rva, directory_size)) =
@@ -312,7 +316,10 @@ pub fn walk_resource_directory(
 ///
 /// The walk's bounds, each a coded refusal and never a shorter list: the
 /// format's three levels are the depth cap (`PE0293`, `PE0294`); a
-/// directory visited twice is a loop (`PE0292`); every offset is held to
+/// directory visited twice is a loop (`PE0292`), and one whose header and
+/// table overlap another's is `PE0304`, so every entry is walked at most
+/// once and the leaves are at most the directory's size over eight; every
+/// offset is held to
 /// the directory's declared size before it is read (`PE0291`); and the
 /// work is capped at [`MAX_RESOURCE_ENTRIES`](crate::limits::MAX_RESOURCE_ENTRIES)
 /// entries visited and
@@ -339,7 +346,7 @@ pub fn walk_resource_directory_typed(
         directory_rva,
         directory_size,
         read,
-        visited: BTreeSet::new(),
+        claimed: BTreeMap::new(),
         out: Vec::new(),
         entries: 0,
         name_units: 0,
@@ -354,7 +361,9 @@ struct Walk<'r> {
     directory_rva: u32,
     directory_size: u32,
     read: &'r mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
-    visited: BTreeSet<u32>,
+    /// Every directory walked, as its root-relative `start -> end` (its
+    /// header and entry table): disjoint, each claimed once.
+    claimed: BTreeMap<u32, u32>,
     out: Vec<PeResource>,
     /// Directory entries visited so far, against `MAX_RESOURCE_ENTRIES`.
     entries: u32,
@@ -474,7 +483,7 @@ impl Walk<'_> {
         kind: Option<ResourceId>,
         name: Option<ResourceId>,
     ) -> Result<(), PeResourceError> {
-        if !self.visited.insert(offset) {
+        if self.claimed.contains_key(&offset) {
             return Err(PeResourceError::Loop {
                 directory_rva: self.directory_rva,
                 offset,
@@ -493,6 +502,25 @@ impl Walk<'_> {
             entries * DIRECTORY_ENTRY_SIZE,
             ResourcePart::EntryTable,
         )?;
+        // Each directory claims its header and table once (task R40): two
+        // tables that overlap would share entries, and a tree laid out eight
+        // bytes apart would hand out more leaves than its directory has
+        // entries — quadratically many. The claimed ranges are disjoint, so
+        // the one with the greatest start below this table's end is the only
+        // one that can overlap it.
+        let end = offset + DIRECTORY_HEADER_SIZE + entries * DIRECTORY_ENTRY_SIZE;
+        if let Some((&other, &other_end)) = self.claimed.range(..end).next_back()
+            && other_end > offset
+        {
+            return Err(PeResourceError::DirectoriesOverlap {
+                directory_rva: self.directory_rva,
+                offset,
+                len: end - offset,
+                other,
+                other_len: other_end - other,
+            });
+        }
+        self.claimed.insert(offset, end);
         // The work ceiling, charged for the whole table before any of it is
         // walked.
         self.entries = self.entries.saturating_add(entries);
@@ -612,10 +640,10 @@ pub enum ResourceCeiling {
 
 /// Why a resource tree, or its `VS_VERSIONINFO` block, was refused — one
 /// variant per refusal, each with its own diagnostics code
-/// ([`PeResourceError::code`], `PE0290`..`PE0303`; task R40, VectRE request
+/// ([`PeResourceError::code`], `PE0290`..`PE0304`; task R40, VectRE request
 /// R40).
 ///
-/// `PE0290`..`PE0299` refuse the tree: [`read_pe_resources_typed`],
+/// `PE0290`..`PE0299` and `PE0304` refuse the tree: [`read_pe_resources_typed`],
 /// [`walk_resource_directory_typed`], [`resource_facts`] and
 /// [`resource_facts_from`] answer no leaf. `PE0300`..`PE0303` — and a
 /// `PE0298` while the version block is read — refuse only the version
@@ -795,10 +823,26 @@ pub enum PeResourceError {
         /// Its `wValueLength`, in bytes.
         length: u16,
     },
+    /// `PE0304`: the directory at `offset`, `len` bytes of header and
+    /// entry table, overlaps the one already walked at `other` — two
+    /// tables sharing entries (found by the `pe_resources` fuzz target).
+    #[non_exhaustive]
+    DirectoriesOverlap {
+        /// The directory's RVA.
+        directory_rva: u32,
+        /// The subdirectory's root-relative offset.
+        offset: u32,
+        /// Its header and table, in bytes.
+        len: u32,
+        /// The directory it overlaps.
+        other: u32,
+        /// That one's header and table, in bytes.
+        other_len: u32,
+    },
 }
 
 impl PeResourceError {
-    /// The diagnostics code, one per variant: `PE0290`..`PE0303`.
+    /// The diagnostics code, one per variant: `PE0290`..`PE0304`.
     pub fn code(&self) -> &'static str {
         match self {
             PeResourceError::DirectoryOutsideImage { .. } => {
@@ -823,6 +867,7 @@ impl PeResourceError {
             PeResourceError::TranslationOddLength { .. } => {
                 diagnostics::VERSION_TRANSLATION_ODD_LENGTH
             }
+            PeResourceError::DirectoriesOverlap { .. } => diagnostics::RESOURCE_DIRECTORIES_OVERLAP,
         }
     }
 
@@ -986,6 +1031,16 @@ impl fmt::Display for PeResourceError {
                 f,
                 "the Translation value of the Var block at offset {at:#x} of the VS_VERSIONINFO resource at RVA {data_rva:#x} is {length} bytes, not a whole number of four-byte (LANGID, codepage) pairs"
             ),
+            E::DirectoriesOverlap {
+                directory_rva,
+                offset,
+                len,
+                other,
+                other_len,
+            } => write!(
+                f,
+                "the resource directory at RVA {directory_rva:#x} has a subdirectory at offset {offset:#x} ({len} bytes of header and entries) overlapping the one at offset {other:#x} ({other_len} bytes): two tables would share entries, so it is refused rather than walked"
+            ),
         }
     }
 }
@@ -1110,7 +1165,7 @@ pub struct Translation {
 }
 
 /// The resource facts of `image`: its tree read by [`read_pe_resources_typed`]
-/// (so refused by the same codes, `PE0290`..`PE0299`), counted, and its
+/// (so refused by the same codes, `PE0290`..`PE0299` and `PE0304`), counted, and its
 /// version block read out of the mapped image.
 pub fn resource_facts(image: &PeImage) -> Result<ResourceFacts, PeResourceError> {
     let leaves = read_pe_resources_typed(image)?;
@@ -1149,7 +1204,6 @@ fn facts_of_leaves(
     leaves: &[PeResource],
     read: &mut dyn FnMut(u32, &mut [u8]) -> Result<()>,
 ) -> ResourceFacts {
-    use std::collections::BTreeMap;
     /// A type as it sorts: integer types first, ascending, then string types
     /// by name.
     type TypeKey<'a> = (u8, u16, &'a str);
