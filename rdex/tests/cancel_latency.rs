@@ -1929,6 +1929,130 @@ fn hidden_modules() -> Vec<Door> {
     }]
 }
 
+/// Task FACADE4 (VectRE's R8 repeat): the imports of a dump module rebuilt
+/// from its IAT, over every dump target. Found, not pinned: a dump of this
+/// process is not the same bytes twice.
+fn rebuild_imports() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let iat = rdex::pe_imports::iat_range_from_memory(&*dumped.memory, base)
+            .expect("the target's headers")
+            .expect("the target declares an IAT");
+        let plain = dumped.clone();
+        let is_cancel = |error: &rdex::pe_imports_rebuild::PeImportsRebuildError| {
+            matches!(
+                error,
+                rdex::pe_imports_rebuild::PeImportsRebuildError::Cancelled
+            )
+        };
+        Door::new(
+            "pe_imports_rebuild::rebuild_imports_from_memory_with",
+            &format!("{name} in a full dump"),
+            move || {
+                let exports_of =
+                    |module: u64| rdex::read_pe_exports_from_memory(&*plain.memory, module).ok();
+                from_typed(
+                    rdex::facts::rebuild_imports_from_memory_typed(
+                        &*plain.memory,
+                        base,
+                        iat,
+                        &plain.modules,
+                        &exports_of,
+                    ),
+                    is_cancel,
+                    digest,
+                )
+            },
+            move |probe| {
+                let exports_of =
+                    |module: u64| rdex::read_pe_exports_from_memory(&*dumped.memory, module).ok();
+                from_typed(
+                    rdex::facts::rebuild_imports_from_memory_with(
+                        &*dumped.memory,
+                        base,
+                        iat,
+                        &dumped.modules,
+                        &exports_of,
+                        &read_options(probe),
+                    ),
+                    is_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+/// Task FACADE4: the delay-load imports of a dump module, likewise.
+fn rebuild_delay_imports() -> Vec<Door> {
+    over_dump(|dumped, name, base| {
+        let plain = dumped.clone();
+        let is_cancel = |error: &rdex::pe_imports_rebuild::PeImportsRebuildError| {
+            matches!(
+                error,
+                rdex::pe_imports_rebuild::PeImportsRebuildError::Cancelled
+            )
+        };
+        Door::new(
+            "pe_imports_rebuild::rebuild_delay_imports_from_memory_with",
+            &format!("{name} in a full dump"),
+            move || {
+                let exports_of =
+                    |module: u64| rdex::read_pe_exports_from_memory(&*plain.memory, module).ok();
+                from_typed(
+                    rdex::facts::rebuild_delay_imports_from_memory_typed(
+                        &*plain.memory,
+                        base,
+                        &plain.modules,
+                        &exports_of,
+                    ),
+                    is_cancel,
+                    digest,
+                )
+            },
+            move |probe| {
+                let exports_of =
+                    |module: u64| rdex::read_pe_exports_from_memory(&*dumped.memory, module).ok();
+                from_typed(
+                    rdex::facts::rebuild_delay_imports_from_memory_with(
+                        &*dumped.memory,
+                        base,
+                        &dumped.modules,
+                        &exports_of,
+                        &read_options(probe),
+                    ),
+                    is_cancel,
+                    digest,
+                )
+            },
+        )
+    })
+}
+
+/// Task FACADE4: every thread's call stack of the full dump.
+fn thread_stacks_all() -> Vec<Door> {
+    let Some(dumped) = dumped() else {
+        return Vec::new();
+    };
+    let plain = dumped.clone();
+    vec![Door {
+        dump: true,
+        ..Door::new(
+            "MinidumpLoader::thread_stacks_all_with",
+            "a full dump",
+            move || Outcome::Done(Digest::later(plain.loader.thread_stacks_all(256), digest)),
+            move |probe| {
+                from_typed(
+                    dumped
+                        .loader
+                        .thread_stacks_all_with(256, &read_options(probe)),
+                    |_: &rdex::cancel::Cancelled| true,
+                    digest,
+                )
+            },
+        )
+    }]
+}
+
 /// Task MODSRC: the authoritative module set, whose expensive half is the same
 /// header sweep `hidden_modules` pays for.
 fn module_set() -> Vec<Door> {
@@ -2250,6 +2374,21 @@ door_tests!(
     module_set,
     module_set_is_unchanged_and_never_partial,
     module_set_stops_within_100_ms
+);
+door_tests!(
+    rebuild_imports,
+    rebuild_imports_is_unchanged_and_never_partial,
+    rebuild_imports_stops_within_100_ms
+);
+door_tests!(
+    rebuild_delay_imports,
+    rebuild_delay_imports_is_unchanged_and_never_partial,
+    rebuild_delay_imports_stops_within_100_ms
+);
+door_tests!(
+    thread_stacks_all,
+    thread_stacks_all_is_unchanged_and_never_partial,
+    thread_stacks_all_stops_within_100_ms
 );
 door_tests!(
     dump_heaps,
@@ -2654,6 +2793,9 @@ fn where_the_largest_gaps_are() {
         type_recovery_from_memory,
         pointer_tables_from_memory,
         iat_candidates,
+        rebuild_imports,
+        rebuild_delay_imports,
+        thread_stacks_all,
         hidden_modules,
         census_of_dump,
         module_set,

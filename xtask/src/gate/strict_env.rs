@@ -485,6 +485,19 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // elsewhere every comparison would skip and the gate would still be
     // green.
     ("RDEX_REQUIRE_RESOURCE_FACTS_ORACLE", "1"),
+    // `rdex/tests/frame_facts_host_oracle.rs`'s gate — task FACADE4. Its
+    // references are this host's `RtlVirtualUnwind` over System32 modules
+    // loaded into the test process, and `seh.c` built by this host's
+    // `cl.exe` for the `/GS` witness. Windows x86-64 with MSVC only; unset
+    // elsewhere every comparison would skip and the gate would still be
+    // green.
+    ("RDEX_REQUIRE_FRAME_FACTS_ORACLE", "1"),
+    // `rdex/tests/mapped_sections_host_oracle.rs`'s gate — task FACADE4. Its
+    // reference is this host's memory manager mapping System32 and SysWOW64
+    // DLLs as images (`LOAD_LIBRARY_AS_IMAGE_RESOURCE`). Windows x86-64 only;
+    // unset elsewhere every comparison would skip and the gate would still
+    // be green.
+    ("RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE", "1"),
     // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
     // leg that reads Microsoft's Win32 and WDK metadata opens it through that
     // module, which returns a file only when its SHA-256 is the pinned one;
