@@ -11,7 +11,7 @@ use super::findings::Findings;
 use super::legacy;
 use super::paths::{Paths, Resolved};
 use super::pe::Headers;
-use crate::cancel::Checkpoint;
+use crate::cancel::{Cancelled, Checkpoint};
 use crate::diagnostics::{
     DUMP_FOLDER_ENTRIES_OVERLAP, DUMP_FOLDER_ENTRY_UNSETTLED, DUMP_FOLDER_FILE_LENGTH,
     DUMP_FOLDER_FILE_UNUSABLE,
@@ -149,7 +149,7 @@ impl<'a, 'p> Loader<'a, 'p> {
         declared: Option<u64>,
         real: u64,
     ) -> u64 {
-        self.governed_by_header(what, name, declared, real, None).0
+        self.decide(what, name, declared, real, None, false).0
     }
 
     /// A module file's declared length against its real one, with its PE
@@ -158,7 +158,11 @@ impl<'a, 'p> Loader<'a, 'p> {
     /// passport, as in `PE0284`). Every answer is at most `real`.
     ///
     /// * The extent is the file's length: the file governs, served whole,
-    ///   and `PE0283` is a note naming the manifest's defect.
+    ///   and `PE0283` is a note naming the manifest's defect. Except when the
+    ///   file is longer than declared and every byte past the declared size
+    ///   is zero (review I1): that tail is taken as not captured (a pre-sized
+    ///   or zero-extended file), and the shorter governs, `Degraded`, so the
+    ///   2a2 promise "Absent, never zeros" holds.
     /// * The extent is the declared size: the declared size governs, a note
     ///   naming the file's length when the file is longer, `Degraded` when it
     ///   is shorter (the bytes past its end are `Absent`).
@@ -168,9 +172,60 @@ impl<'a, 'p> Loader<'a, 'p> {
         &mut self,
         what: &str,
         name: &str,
+        path: &Path,
         declared: Option<u64>,
         real: u64,
         extent: Option<u64>,
+    ) -> Result<(u64, Governs), Cancelled> {
+        let zero_tail = match (declared, extent) {
+            (Some(declared), Some(extent)) if extent == real && real > declared => {
+                self.all_zero(path, declared, real)?
+            }
+            _ => false,
+        };
+        Ok(self.decide(what, name, declared, real, extent, zero_tail))
+    }
+
+    /// Whether every byte of `path` in `[from, to)` is zero, read through a
+    /// fixed 64 KiB buffer (never one sized by a declared number), counted,
+    /// the probe asked per chunk, stopping at the first byte that is not
+    /// zero. A file that cannot be read answers `false`: its pieces are
+    /// refused later by the reader that maps them.
+    fn all_zero(&mut self, path: &Path, from: u64, to: u64) -> Result<bool, Cancelled> {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return Ok(false);
+        };
+        if file.seek(SeekFrom::Start(from)).is_err() {
+            return Ok(false);
+        }
+        let mut buf = [0u8; 64 << 10];
+        let mut left = to - from;
+        while left > 0 {
+            self.checkpoint.check()?;
+            let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = match file.read(&mut buf[..want]) {
+                Ok(0) | Err(_) => return Ok(false),
+                Ok(n) => n,
+            };
+            self.bytes_read += n as u64;
+            if buf[..n].iter().any(|&b| b != 0) {
+                return Ok(false);
+            }
+            left -= n as u64;
+        }
+        Ok(true)
+    }
+
+    /// The rule of [`Loader::governed_by_header`], given whether the tail
+    /// past the declared size is all zero.
+    fn decide(
+        &mut self,
+        what: &str,
+        name: &str,
+        declared: Option<u64>,
+        real: u64,
+        extent: Option<u64>,
+        zero_tail: bool,
     ) -> (u64, Governs) {
         let Some(declared) = declared.filter(|&declared| declared != real) else {
             return (real, Governs::Agreed);
@@ -178,6 +233,16 @@ impl<'a, 'p> Loader<'a, 'p> {
         let example =
             |extent: u64| format!("{name}: file {real}, declared {declared}, header {extent}");
         match extent {
+            Some(extent) if extent == real && zero_tail => {
+                self.findings.degraded(
+                    DUMP_FOLDER_FILE_LENGTH,
+                    format!(
+                        "{what}'s file length differs from its declared size, and its PE header's mapped extent is the file length, but every byte past the declared size is zero: that tail is taken as not captured, so the shorter governs, and the rest is Absent"
+                    ),
+                    example(extent),
+                );
+                (declared, Governs::Shorter)
+            }
             Some(extent) if extent == real => {
                 self.findings.note(
                     DUMP_FOLDER_FILE_LENGTH,

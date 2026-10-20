@@ -148,25 +148,56 @@ impl Headers {
         })
     }
 
+    /// The producer's appended `.idata2`, the one definition of that
+    /// evidence (the v1 profile's and [`Headers::mapped_extent`]'s; task R42
+    /// review M1): the last of at least two sections, named `.idata2`, raw =
+    /// VA. With it, whether it is *placed*: it starts at the aligned end of
+    /// the section before it (by that section's virtual size, or by the
+    /// larger of its sizes), which is where the profile restores it.
+    pub(crate) fn appended_idata2(&self) -> Option<(&Section, bool)> {
+        let count = self.sections.len();
+        let last = self
+            .sections
+            .last()
+            .filter(|s| count >= 2 && s.name_is(b".idata2") && s.raw_ptr == s.va)?;
+        let prev = &self.sections[count - 2];
+        let align = u64::from(self.section_alignment.max(1));
+        let placed = u64::from(last.va)
+            == align_up(u64::from(prev.va) + u64::from(prev.virtual_size), align)
+            || u64::from(last.va) == prev.aligned_end(self.section_alignment);
+        Some((last, placed))
+    }
+
     /// How many bytes of a module file in memory layout its own header
     /// accounts for (task R42): `SizeOfImage` as written. A producer that
-    /// appends `.idata2` (last, raw = VA: the v1 profile's evidence, and the
-    /// passport dialect's appendix) writes `SizeOfImage` as the restored one
-    /// plus the appendix, so the two must agree: that section's aligned end
-    /// is `SizeOfImage` as written, or the header contradicts itself and
-    /// gives no extent. `None` too for a `SizeOfImage` of 0. A number to
-    /// compare with the file's length and the manifest's, never a size to
-    /// reserve or read by.
+    /// appends `.idata2` ([`Headers::appended_idata2`]: the v1 profile's
+    /// evidence, and the passport dialect's appendix) writes `SizeOfImage`
+    /// as the restored one plus the appendix, so the two must agree: that
+    /// section's aligned end is `SizeOfImage` as written, or the header
+    /// contradicts itself and gives no extent. An `.idata2` that is not
+    /// placed where the profile restores it gives none either (review M1:
+    /// its appended bytes would otherwise be mapped into the address space).
+    /// `None` too for a `SizeOfImage` of 0. A number to compare with the
+    /// file's length and the manifest's, never a size to reserve or read by.
     pub(crate) fn mapped_extent(&self) -> Option<u64> {
         let size = u64::from(self.size_of_image);
         if size == 0 {
             return None;
         }
-        match self.sections.last() {
-            Some(s) if s.name_is(b".idata2") && s.raw_ptr == s.va => {
-                (s.aligned_end(self.section_alignment) == size).then_some(size)
-            }
-            _ => Some(size),
+        match self.appended_idata2() {
+            Some((s, true)) => (s.aligned_end(self.section_alignment) == size).then_some(size),
+            Some((_, false)) => None,
+            None => Some(size),
+        }
+    }
+
+    /// The `SizeOfImage` this header's module had before the producer
+    /// appended `.idata2` (its RVA, when placed), else `SizeOfImage` as
+    /// written: the passport dialect's cross-check of `size` (review M4).
+    pub(crate) fn restored_size(&self) -> u64 {
+        match self.appended_idata2() {
+            Some((s, true)) => u64::from(s.va),
+            _ => u64::from(self.size_of_image),
         }
     }
 

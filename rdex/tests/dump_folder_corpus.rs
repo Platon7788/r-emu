@@ -104,12 +104,29 @@ fn no_piece_of_a_v1_module_file_lies_past_its_original_size_of_image() {
 /// pieces to the restored `SizeOfImage` and its appendix past it hold every
 /// byte of the file, and its exports read through `memory(IMAGE)`. Each
 /// such module is printed with its export count and its executable bytes.
-/// Floor: one module (the local corpus holds such entries; before R42 the
-/// shorter governed and none was served whole).
+///
+/// Fix round 1 (review I1, M2):
+/// * each module whose file is longer than its `bytes` has the tail it now
+///   serves compared, in its disk file's read-only sections and outside the
+///   IAT, against this host's disk file of the same `TimeDateStamp` and
+///   restored `SizeOfImage` (`System32`, `SysWOW64`, or a `WinSxS`
+///   component, where a side-by-side DLL such as the v6 common controls
+///   lives), mapped and relocated to the module's base by `PeImage::load_at`;
+///   every byte must agree. A module with no such disk file is counted as
+///   could-not-compare, capped at 0 on this host;
+/// * the floors are the measured counts, per kind: 2 modules whose file is
+///   longer than their `bytes` (one module, two folders) and 2 whose file
+///   is shorter.
+///
+/// The examples are parsed from the finding's text, `<reason> (<count>:
+/// <example>; ...)`, the reason holding no ` (`, each example
+/// `<file>: file N, declared M, header E`: a file name holding `"; "` or
+/// `": file "` would not parse (none in the corpus).
 #[test]
 fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
     let Some(local) = corpus() else { return };
-    let mut seen = 0u32;
+    let (mut longer, mut shorter, mut compared_modules, mut uncomparable) =
+        (0u32, 0u32, 0u32, 0u32);
     let mut wrong = Vec::new();
     for folder in local.opens() {
         if schema_of(&local.root, folder) != 1 {
@@ -117,33 +134,40 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
         }
         let loaded = DumpFolder::load(&local.root.join(folder), &ReadOptions::new())
             .unwrap_or_else(|e| panic!("{folder}: {e}"));
-        // Every module file a `PE0283` names, and whether its header won.
-        let mut named: Vec<(String, bool)> = Vec::new();
+        // Every module file a `PE0283` names, its declared size, and whether
+        // its header won.
+        let mut named: Vec<(String, u64, bool)> = Vec::new();
         for finding in loaded.diagnostics().by_code("PE0283") {
             if !finding.message.starts_with("a module's") {
                 continue;
             }
             let whole = finding.message.contains("the whole file is served");
-            let (_, rest) = finding.message.rsplit_once(" (").unwrap();
+            let (_, rest) = finding.message.split_once(" (").unwrap();
+            let rest = rest.strip_suffix(')').unwrap();
             let (count, examples) = rest.split_once(": ").unwrap();
-            let examples: Vec<&str> = examples.trim_end_matches(')').split("; ").collect();
+            let examples: Vec<&str> = examples.split("; ").collect();
             assert_eq!(
                 count.parse::<usize>().unwrap(),
                 examples.len(),
                 "{folder}: more than four examples"
             );
-            named.extend(
-                examples
-                    .iter()
-                    .map(|e| (e.split(':').next().unwrap().to_string(), whole)),
-            );
+            for e in examples {
+                let (file, numbers) = e.rsplit_once(": file ").unwrap();
+                let declared: u64 = numbers
+                    .split(", declared ")
+                    .nth(1)
+                    .and_then(|d| d.split(',').next())
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or_else(|| panic!("{folder}: {e}"));
+                named.push((file.to_string(), declared, whole));
+            }
         }
         let pieces = loaded.pieces_for_oracle();
         let s = loaded
             .into_snapshot(&files())
             .unwrap_or_else(|e| panic!("{folder}: {e}"));
         let passport = s.folder_passport().unwrap();
-        for (file, whole) in named {
+        for (file, declared, whole) in named {
             let path = local.root.join(folder).join(&file);
             let len = std::fs::metadata(&path).unwrap().len();
             let Some(module) = passport
@@ -156,9 +180,41 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
             };
             let mapped: u64 = pieces.iter().filter(|p| p.2 == path).map(|p| p.1).sum();
             let appendix = module.appendix.map_or(0, |(_, n)| u64::from(n));
-            seen += u32::from(whole);
+            if whole && len > declared {
+                longer += 1;
+            }
+            if whole && len < declared {
+                shorter += 1;
+            }
             if whole && mapped + appendix != len {
                 wrong.push(format!("{folder}: {file} maps {mapped} and keeps an appendix of {appendix}, its file holds {len}"));
+            }
+            // I1: the newly served tail against the disk file.
+            if whole && len > declared {
+                let captured = std::fs::read(&path).unwrap();
+                match disk_twin(&file, &captured, module.size) {
+                    None => {
+                        uncomparable += 1;
+                        println!(
+                            "{folder}: {file}: no disk file of its TimeDateStamp and SizeOfImage: could not compare"
+                        );
+                    }
+                    Some(disk_path) => {
+                        compared_modules += 1;
+                        let (bytes, differing) =
+                            compare_tail(&s, module.base, module.size, declared, &disk_path);
+                        println!(
+                            "{folder}: {file}: the tail past {declared} in read-only sections, outside the IAT, against {}: {bytes} bytes compared, {differing} differ",
+                            disk_path.display()
+                        );
+                        if bytes == 0 || differing != 0 {
+                            wrong.push(format!(
+                                "{folder}: {file}: {bytes} tail bytes compared with {}, {differing} differ",
+                                disk_path.display()
+                            ));
+                        }
+                    }
+                }
             }
             let memory = s.memory(OriginSet::IMAGE);
             let exports = rdex::pe_exports::read_pe_exports_from_memory(&memory, module.base)
@@ -183,9 +239,94 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(
-        seen >= 1,
-        "{seen} v1 modules served whole by their header: the corpus holds such entries"
+        longer >= 2 && shorter >= 2,
+        "{longer} modules served whole with a file longer than their bytes, {shorter} with one shorter: the corpus holds 2 of each"
     );
+    assert!(
+        compared_modules >= 2 && uncomparable == 0,
+        "{compared_modules} tails compared with a disk file, {uncomparable} could not be (the cap is 0 on this host)"
+    );
+}
+
+/// This host's disk file of `name` whose `TimeDateStamp` is `captured`'s and
+/// whose `SizeOfImage` is `size` (the module's restored one): `System32`,
+/// `SysWOW64`, then every `WinSxS` component directory that holds the name.
+fn disk_twin(name: &str, captured: &[u8], size: u64) -> Option<std::path::PathBuf> {
+    let tds = fields(captured)?.tds;
+    let windows = Path::new(r"C:\Windows");
+    let mut dirs = vec![windows.join("System32"), windows.join("SysWOW64")];
+    if let Ok(entries) = std::fs::read_dir(windows.join("WinSxS")) {
+        dirs.extend(entries.flatten().map(|e| e.path()));
+    }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| {
+        std::fs::read(p)
+            .ok()
+            .and_then(|b| fields(&b))
+            .is_some_and(|f| f.tds == tds && f.size.1 == size)
+    })
+}
+
+/// The bytes the snapshot serves (`CURRENT`) at `base + [declared, size)`,
+/// in the disk file's read-only sections and outside its IAT directory,
+/// against the disk file mapped and relocated to `base`: `(compared,
+/// differing)`.
+fn compare_tail(
+    s: &ProcessSnapshot,
+    base: u64,
+    size: u64,
+    declared: u64,
+    disk: &Path,
+) -> (u64, u64) {
+    let bytes = std::fs::read(disk).unwrap();
+    let image = rdex::PeImage::load_at(&bytes, base).expect("the disk file maps");
+    let mapped = image
+        .image()
+        .get(0..size as usize)
+        .expect("the disk image")
+        .into_owned();
+    let e = u32_at(&bytes, 0x3c) as usize;
+    let count = u16_at(&bytes, e + 6) as usize;
+    let optional = e + 24;
+    let wide = u16_at(&bytes, optional) == 0x20b;
+    let dirs = optional + if wide { 112 } else { 96 };
+    let (iat, iat_len) = (
+        u64::from(u32_at(&bytes, dirs + 8 * 12)),
+        u64::from(u32_at(&bytes, dirs + 8 * 12 + 4)),
+    );
+    let table = optional + u16_at(&bytes, e + 20) as usize;
+    let current = s.memory(OriginSet::CURRENT);
+    let (mut compared, mut differing) = (0u64, 0u64);
+    for i in 0..count {
+        let at = table + 40 * i;
+        let vsize = u64::from(u32_at(&bytes, at + 8));
+        let va = u64::from(u32_at(&bytes, at + 12));
+        let characteristics = u32_at(&bytes, at + 36);
+        if characteristics & 0x8000_0000 != 0 {
+            continue;
+        }
+        let (from, to) = (va.max(declared), (va + vsize).min(size));
+        let mut buf = vec![0u8; 0x1000];
+        let mut rva = from;
+        while rva < to {
+            let n = (to - rva).min(0x1000);
+            let ours = &mut buf[..n as usize];
+            current
+                .read(base + rva, ours)
+                .expect("the served tail reads");
+            for (k, &b) in ours.iter().enumerate() {
+                let r = rva + k as u64;
+                if r >= iat && r < iat + iat_len {
+                    continue;
+                }
+                compared += 1;
+                if b != mapped[r as usize] {
+                    differing += 1;
+                }
+            }
+            rva += n;
+        }
+    }
+    (compared, differing)
 }
 
 /// Review m3: the manifests' `totals.*`, against what the door read (design

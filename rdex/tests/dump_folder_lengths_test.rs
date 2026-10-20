@@ -39,7 +39,19 @@ const BASE: u64 = 0x1000_0000;
 struct Opened {
     mapped: u64,
     lengths: Vec<(Severity, String)>,
+    /// Every finding, as `(code, severity, message)`.
+    all: Vec<(&'static str, Severity, String)>,
     snapshot: ProcessSnapshot,
+}
+
+impl Opened {
+    fn coded(&self, code: &str) -> Vec<(Severity, String)> {
+        self.all
+            .iter()
+            .filter(|(c, _, _)| *c == code)
+            .map(|(_, s, m)| (*s, m.clone()))
+            .collect()
+    }
 }
 
 fn open(root: &Path, file: &str) -> Opened {
@@ -56,12 +68,18 @@ fn open(root: &Path, file: &str) -> Opened {
         .iter()
         .map(|r| (r.severity, r.message.clone()))
         .collect();
+    let all = loaded
+        .diagnostics()
+        .iter()
+        .map(|r| (r.code, r.severity, r.message.clone()))
+        .collect();
     let snapshot = loaded
         .into_snapshot(&DiskImageOptions::new().nt_symbol_path(false))
         .expect("the snapshot");
     Opened {
         mapped,
         lengths,
+        all,
         snapshot,
     }
 }
@@ -93,6 +111,7 @@ const FILE_GOVERNS: &str = "a module's file length differs from its declared siz
 const DECLARED_GOVERNS_LONGER: &str = "a module's file length differs from its declared size, and its PE header's mapped extent is the declared size: the declared size governs, and the file's bytes past it are not served";
 const DECLARED_GOVERNS_SHORTER: &str = "a module's file length differs from its declared size, and its PE header's mapped extent is the declared size: the declared size governs, and the bytes past the file's end are Absent";
 const SHORTER_GOVERNS: &str = "a module's file length differs from its declared size: the shorter governs, and the rest is Absent";
+const ZERO_TAIL: &str = "a module's file length differs from its declared size, and its PE header's mapped extent is the file length, but every byte past the declared size is zero: that tail is taken as not captured, so the shorter governs, and the rest is Absent";
 
 fn finding(reason: &str, example: &str) -> String {
     format!("{reason} (1: {example})")
@@ -254,6 +273,9 @@ fn v1_c_the_header_matches_neither_so_the_shorter_governs() {
     let o = open(&root, "main.bin");
     assert_eq!(o.mapped, 0x2000);
     assert_eq!(byte(&o.snapshot, BASE + 0x2000), None);
+    // Under (c) the appendix runs to the file's end, as before R42 (review
+    // probe P5): 0x800 bytes from the restored SizeOfImage.
+    assert_eq!(appendix(&o.snapshot), Some((SIZE, 0x800, vec![0x1D])));
     assert_eq!(
         o.lengths,
         vec![(
@@ -488,4 +510,370 @@ fn passport_b_the_header_matches_the_manifest_and_the_file_is_longer() {
             )
         )]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 (review R42): the zero tail (I1), a region in the tail (I2),
+// the rest of the grid (I3), one `.idata2` definition (M1), the passport's
+// `size` (M4), the order of two entries of one file (M5).
+// ---------------------------------------------------------------------------
+
+/// I1, v1: (a) with every byte past the declared size zero. The tail is taken
+/// as not captured: the shorter governs, `Degraded`, and no zero is served.
+/// (The `.data` section's bytes end at 0x3200; the image is zero from there
+/// to its `SizeOfImage`, the file's length.)
+#[test]
+fn i1_v1_an_all_zero_tail_is_not_taken_as_captured() {
+    let root = dir("lengths-i1-v1");
+    let file = image(false, BASE, true);
+    assert!(file[0x3200..].iter().all(|&b| b == 0));
+    let len = file.len() as u64;
+    V1::new(32, BASE)
+        .module("main.bin", file)
+        .declare("main.bin", 0x3200)
+        .write(&root);
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, 0x3200);
+    assert_eq!(
+        byte(&o.snapshot, BASE + 0x3200),
+        None,
+        "Absent, never zeros"
+    );
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Degraded,
+            finding(
+                ZERO_TAIL,
+                &format!("main.bin: file {len}, declared 12800, header {len}")
+            )
+        )]
+    );
+}
+
+/// I1, v2: the same, and one nonzero byte in the tail serves it whole.
+#[test]
+fn i1_v2_an_all_zero_tail_falls_back_and_a_nonzero_tail_is_served() {
+    let root = dir("lengths-i1-v2-zero");
+    let file = v2(
+        &root,
+        image(false, BASE, true),
+        u64::from(SIZE),
+        0x3200,
+        false,
+    );
+    let o = open(&root, &file);
+    assert_eq!(o.mapped, 0x3200);
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Degraded,
+            finding(
+                ZERO_TAIL,
+                &format!("{file}: file 16384, declared 12800, header 16384")
+            )
+        )]
+    );
+    let root = dir("lengths-i1-v2-nonzero");
+    let mut captured = image(false, BASE, true);
+    captured[0x3FFF] = 0x01;
+    let file = v2(&root, captured, u64::from(SIZE), 0x3200, false);
+    let o = open(&root, &file);
+    assert_eq!(o.mapped, u64::from(SIZE));
+    assert_eq!(byte(&o.snapshot, BASE + 0x3FFF), Some(0x01));
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Note,
+            finding(
+                FILE_GOVERNS,
+                &format!("{file}: file 16384, declared 12800, header 16384")
+            )
+        )]
+    );
+}
+
+const CUT: &str = "a piece over bytes an earlier entry holds: the earlier one's bytes are kept";
+
+/// I2, v1: a region file inside a module's newly served bytes. The module's
+/// bytes win, the region's piece is cut (`PE0285` Degraded), and, cut whole,
+/// the region file is no longer a `V2` key member: the key has the module's
+/// file only (before R42 the region served its own bytes and was a member,
+/// two files).
+#[test]
+fn i2_v1_a_region_inside_the_served_tail_is_cut_by_the_module() {
+    let root = dir("lengths-i2-v1");
+    let at = BASE + 0x3000;
+    let folder = V1::new(32, BASE)
+        .module("main.bin", v1_file())
+        .declare("main.bin", 0x2000)
+        .region(at, vec![0xAB; 0x1000], "RW", "DataMemoryWritable");
+    let region = folder.regions["regions"][0]["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    folder.write(&root);
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, u64::from(SIZE));
+    assert_eq!(byte(&o.snapshot, at), Some(0x44), "the module's .data");
+    let cut = o.coded("PE0285");
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert_eq!(cut[0].0, Severity::Degraded);
+    assert!(
+        cut[0].1.starts_with(CUT) && cut[0].1.contains(&region),
+        "{cut:?}"
+    );
+    assert_eq!(key(&o.snapshot).files, 1, "the region file left the key");
+}
+
+/// I2, v2: the module's image row split in two, the second row's file
+/// inside the module's newly served bytes; the same outcome.
+#[test]
+fn i2_v2_a_row_file_inside_the_served_tail_is_cut_by_the_module() {
+    let root = dir("lengths-i2-v2");
+    let at = BASE + 0x3000;
+    let mut folder = V2::new(32, false);
+    folder.module("main.bin", BASE, image(false, BASE, true), 0);
+    folder.manifest["modules"][0]["file_size"] = json!(0x2000);
+    let file = folder.manifest["modules"][0]["capture_file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    folder.manifest["regions"] = json!([]);
+    folder.row(BASE, 0x3000, "commit", "image", 0x20, BASE, None);
+    let row = folder.row(
+        at,
+        0x1000,
+        "commit",
+        "image",
+        0x04,
+        BASE,
+        Some(vec![0xAB; 0x1000]),
+    );
+    let region = folder.manifest["regions"][row]["file"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    folder.write(&root);
+    let o = open(&root, &file);
+    assert_eq!(o.mapped, u64::from(SIZE));
+    assert_eq!(byte(&o.snapshot, at), Some(0x44));
+    let cut = o.coded("PE0285");
+    assert_eq!(cut.len(), 1, "{cut:?}");
+    assert_eq!(cut[0].0, Severity::Degraded);
+    assert!(
+        cut[0].1.starts_with(CUT) && cut[0].1.contains(&region),
+        "{cut:?}"
+    );
+    assert_eq!(key(&o.snapshot).files, 1, "the row's file left the key");
+}
+
+/// I3: (a) with the file shorter than declared (a manifest that
+/// over-reports, the header agreeing with the file): the file governs, a
+/// note, the image and the appendix whole.
+#[test]
+fn i3_v1_a_the_file_is_shorter_than_declared() {
+    let root = dir("lengths-i3-v1-a-shorter");
+    let file = v1_file();
+    let len = file.len() as u64;
+    V1::new(32, BASE)
+        .module("main.bin", file)
+        .declare("main.bin", 0x8000)
+        .write(&root);
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, u64::from(SIZE));
+    assert_eq!(
+        appendix(&o.snapshot),
+        Some((SIZE, IDATA2 as usize, vec![0x1D]))
+    );
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Note,
+            finding(
+                FILE_GOVERNS,
+                &format!("main.bin: file {len}, declared 32768, header {len}")
+            )
+        )]
+    );
+}
+
+/// I3: the passport dialect, (b) with the file shorter: `Degraded`, the
+/// bytes past its end `Absent`.
+#[test]
+fn i3_passport_b_the_file_is_shorter() {
+    let root = dir("lengths-i3-passport-b-shorter");
+    let mut file = v1_file();
+    let declared = file.len() as u64;
+    file.truncate(0x3000);
+    passport(
+        &root,
+        "main.bin",
+        BASE,
+        &file,
+        u64::from(SIZE),
+        Some(declared),
+    );
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, 0x3000);
+    assert_eq!(byte(&o.snapshot, BASE + 0x3000), None);
+    assert_eq!(appendix(&o.snapshot), None);
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Degraded,
+            finding(
+                DECLARED_GOVERNS_SHORTER,
+                &format!("main.bin: file 12288, declared {declared}, header {declared}")
+            )
+        )]
+    );
+}
+
+/// I3: the passport dialect, (c): neither number is the header's.
+#[test]
+fn i3_passport_c_the_header_matches_neither() {
+    let root = dir("lengths-i3-passport-c");
+    let mut file = v1_file();
+    file.truncate(0x4800);
+    passport(
+        &root,
+        "main.bin",
+        BASE,
+        &file,
+        u64::from(SIZE),
+        Some(0x2000),
+    );
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, 0x2000);
+    assert_eq!(
+        appendix(&o.snapshot),
+        None,
+        "the tail past size is past the governed length"
+    );
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Degraded,
+            finding(SHORTER_GOVERNS, "main.bin: file 18432, declared 8192")
+        )]
+    );
+}
+
+/// I3: a header whose `.idata2` contradicts its `SizeOfImage`: `SizeOfImage`
+/// as written is the file's length, `.idata2`'s aligned end is not. The
+/// header gives no extent, so (c).
+#[test]
+fn i3_a_contradicted_idata2_gives_no_extent() {
+    let root = dir("lengths-i3-contradicted");
+    let mut file = v1_file();
+    file.extend(std::iter::repeat_n(0xEE, 0x1000));
+    let l = fixture::layout(&file);
+    let len = file.len() as u32;
+    fixture::put_u32(&mut file, l.optional + 56, len);
+    V1::new(32, BASE)
+        .module("main.bin", file)
+        .declare("main.bin", 0x2000)
+        .write(&root);
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, 0x2000);
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Degraded,
+            finding(SHORTER_GOVERNS, "main.bin: file 24576, declared 8192")
+        )]
+    );
+}
+
+/// M1: an `.idata2` that is not where the v1 profile restores it (a gap
+/// before it), its aligned end `SizeOfImage` as written and the file's
+/// length: the one definition of the evidence gives no extent, so the
+/// short `bytes` governs and none of the producer's appended bytes is
+/// mapped into the address space.
+#[test]
+fn m1_a_misplaced_idata2_never_maps_its_appended_bytes() {
+    let root = dir("lengths-m1");
+    let mut file = v1_file();
+    let l = fixture::layout(&file);
+    let idata2 = l.sections_at + 40 * (l.count - 1);
+    let moved = SIZE + 0x1000;
+    fixture::put_u32(&mut file, idata2 + 12, moved);
+    fixture::put_u32(&mut file, idata2 + 20, moved);
+    fixture::put_u32(&mut file, l.optional + 56, moved + IDATA2);
+    let tail = file.split_off(SIZE as usize);
+    file.extend(std::iter::repeat_n(0x5A, 0x1000));
+    file.extend(tail);
+    V1::new(32, BASE)
+        .module("main.bin", file)
+        .declare("main.bin", 0x2000)
+        .write(&root);
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, 0x2000);
+    for at in [SIZE, moved] {
+        assert_eq!(byte(&o.snapshot, BASE + u64::from(at)), None, "{at:#x}");
+    }
+    assert_eq!(
+        o.lengths,
+        vec![(
+            Severity::Degraded,
+            finding(SHORTER_GOVERNS, "main.bin: file 24576, declared 8192")
+        )]
+    );
+}
+
+/// M4: a passport module whose `size` is not its header's restored
+/// `SizeOfImage` (`.idata2`'s RVA): the manifest's size is kept, named by a
+/// `PE0284` note.
+#[test]
+fn m4_a_passport_size_its_header_does_not_restore_to_is_named() {
+    let root = dir("lengths-m4");
+    passport(&root, "main.bin", BASE, &v1_file(), 0x3000, None);
+    let o = open(&root, "main.bin");
+    assert_eq!(o.mapped, 0x3000, "the manifest's size is kept");
+    let unsettled = o.coded("PE0284");
+    assert!(
+        unsettled.contains(&(
+            Severity::Note,
+            finding(
+                "a passport-dialect module's size differs from its header's restored SizeOfImage: the manifest's size is kept",
+                "main.bin: size 0x3000, header 0x4000"
+            )
+        )),
+        "{unsettled:?}"
+    );
+}
+
+/// M5: two entries of one v1 file at one base, differing only in `bytes`
+/// and `status`, both governing to the file's length: the one kept, and so
+/// the passport's `status`, is the first by `(declared bytes, status)` in
+/// both manifest orders, never the listing's.
+#[test]
+fn m5_two_entries_of_one_file_are_ordered_by_their_own_fields() {
+    let lib = BASE + 0x10_0000;
+    let kept = |reverse: bool| {
+        let root = dir(&format!("lengths-m5-{reverse}"));
+        let file = v1_module(image(false, lib, true), 0x2D);
+        let len = file.len() as u64;
+        let mut folder = V1::new(32, BASE)
+            .module("main.bin", v1_file())
+            .module("lib.dll", file);
+        let mut entries = vec![
+            json!({"name": "lib.dll", "file": "lib.dll", "bytes": 0x2000, "status": "ok", "warnings": 1}),
+            json!({"name": "lib.dll", "file": "lib.dll", "bytes": len, "warnings": 1}),
+        ];
+        if reverse {
+            entries.reverse();
+        }
+        folder.manifest["sidecars"] = json!(entries);
+        folder.write(&root);
+        let o = open(&root, "lib.dll");
+        assert_eq!(o.mapped, u64::from(SIZE), "served whole either way");
+        let passport = o.snapshot.folder_passport().unwrap();
+        let module = passport.modules.iter().find(|m| m.base == lib).unwrap();
+        (module.status.clone(), o.coded("PE0285").len())
+    };
+    let (a, b) = (kept(false), kept(true));
+    assert_eq!(a, b, "the same entry is kept in both orders");
+    assert_eq!(a.1, 1, "the other is dropped as the later (PE0285)");
 }

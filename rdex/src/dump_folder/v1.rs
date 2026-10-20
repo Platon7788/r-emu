@@ -36,7 +36,7 @@ use remu64::Permission;
 
 use super::json::{Cx, Num};
 use super::manifest::{self, DumpManifest, RegionsManifest, V1Module};
-use super::pe::{DYNAMIC_BASE, Headers, align_up};
+use super::pe::{DYNAMIC_BASE, Headers};
 use super::plan::{
     Built, Extents, Governs, Loader, Plan, Source, disjoint, emit, place, protection_rights,
     section_spans,
@@ -85,14 +85,11 @@ pub(crate) fn profile(h: &Headers, file_len: u64) -> Profile {
         ..Profile::default()
     };
     let count = h.sections.len();
-    let last = h.sections.last();
-    let appended = last.filter(|s| s.name_is(b".idata2") && s.raw_ptr == s.va && count >= 2);
-    let at_aligned_end = appended.is_some_and(|s| {
-        let prev = &h.sections[count - 2];
-        let align = u64::from(h.section_alignment.max(1));
-        u64::from(s.va) == align_up(u64::from(prev.va) + u64::from(prev.virtual_size), align)
-            || u64::from(s.va) == prev.aligned_end(h.section_alignment)
-    });
+    // The one definition of the `.idata2` evidence (review M1), shared
+    // with `Headers::mapped_extent`.
+    let found = h.appended_idata2();
+    let appended = found.map(|(s, _)| s);
+    let at_aligned_end = found.is_some_and(|(_, placed)| placed);
     edit(&mut p.edits, h.checksum_field(), ProducerEditKind::Checksum);
     if let Some(field) = h.directory_field(4)
         && h.directories[4] == (0, 0)
@@ -325,10 +322,11 @@ pub(crate) fn build(
         let (len, governs) = loader.governed_by_header(
             "a module",
             &file_name,
+            &file.path,
             num(&entry.bytes),
             file.len,
             h.mapped_extent(),
-        );
+        )?;
         cands.push(V1Cand {
             entry,
             is_main: *is_main,
@@ -340,17 +338,31 @@ pub(crate) fn build(
             governs,
         });
     }
-    // A5 (review I1): the modules in `(base, name, file, length)` order, so
+    // A5 (review I1): the modules in `(base, name, file, length, declared
+    // bytes, status)` order, so
     // which of two overlapping modules is kept never depends on the
     // manifest's order. A v1 module's base is its header's, so the order
     // is known only once every head is read.
+    // Task R42 review M5: two entries of one file can now govern to one
+    // length, so the manifest's own `bytes` and `status` are the final
+    // keys, and a full tie is two identical entries.
     cands.sort_by(|a, b| {
-        (a.h.image_base, &a.name, &a.file_name, a.len).cmp(&(
-            b.h.image_base,
-            &b.name,
-            &b.file_name,
-            b.len,
-        ))
+        (
+            a.h.image_base,
+            &a.name,
+            &a.file_name,
+            a.len,
+            num(&a.entry.bytes),
+            &a.entry.status,
+        )
+            .cmp(&(
+                b.h.image_base,
+                &b.name,
+                &b.file_name,
+                b.len,
+                num(&b.entry.bytes),
+                &b.entry.status,
+            ))
     });
     for V1Cand {
         entry,

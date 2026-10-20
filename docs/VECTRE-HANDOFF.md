@@ -1741,15 +1741,24 @@ changed).** When a module entry's declared size (v1 `bytes`, v2
 decides, as the header beats the passport elsewhere (`PE0284`). The witness
 is the header's mapped extent: `SizeOfImage` as written, which for a v1 or
 passport-dialect module is the restored `SizeOfImage` plus the `.idata2`
-appendix (a header whose `.idata2` end disagrees with it gives none).
+appendix. A header gives no extent when its `.idata2` end disagrees with
+`SizeOfImage`, or when its `.idata2` is not where the v1 profile restores it
+(the one definition of that evidence, shared with the profile).
 
 | the header's extent is | served | `PE0283` |
 |---|---|---|
 | the file's length | the whole file: the image to `min(size, file)` (v1: the restored `SizeOfImage`), the appendix past it | Note: "the header wins, the whole file is served, and the declared size is the producer's defect", with the file's, the manifest's and the header's numbers |
+| the file's length, the file longer than declared, and every byte past the declared size zero | the shorter: a zero tail is taken as not captured, so it stays `Absent`, never zeros | Degraded, the sentence naming the all-zero tail |
 | the declared size | the declared size, never more than the file holds; a v1 appendix ends there too | Note when the file is longer (its extra bytes are not served), Degraded when it is shorter (the bytes past its end are `Absent`); both name the file's length |
 | neither, or no readable header (not a PE) | the shorter, as before | Degraded, as before |
 
-A region or capture segment never consults a header. On the local corpus
+A region or capture segment never consults a header. A region file that
+lies inside a module's newly served bytes is cut by them, the module's
+bytes kept (`PE0285` Degraded, as for any region over a module); cut whole,
+it is no longer a `V2` key member, so such a folder's key changes (a safe
+miss). A passport-dialect module's `size` stays the manifest's: the header
+decides the file's length only, and a `size` that differs from the header's
+restored `SizeOfImage` is a `PE0284` note. On the local corpus
 this serves the module your cross-check named whole in both of its folders,
 its exports readable (none were); the figures are in the task's local
 report, not here (no capture-derived data is tracked). Two other module
@@ -1758,9 +1767,12 @@ What changes for you: the bytes and the `PE0283` severity and sentence of
 such a module. The `V2` key does not: its member for a module file is the
 whole file (v1) or the manifest's size (v2), and the membership rule,
 "every file that holds a byte of the memory", is unchanged (its pins hold on
-every corpus folder). `PRODUCER_DIGEST` moves, as it does for any source
-change: key your cache epoch on it. `FACTS_VERSION` does not move (§6: no
-item added or removed, no declared break).
+every corpus folder). So for such a folder **the same `V2` key now serves
+different bytes**, and a cache keyed on the `V2` key alone returns pre-R42
+results. `PRODUCER_DIGEST`, the part of your epoch that names the code,
+is what moves (as it does for any source change). `FACTS_VERSION` does not
+move: §6 moves it on facade membership or a declared break, and R42 adds or
+removes no item and changes no signature.
 
 **Two declared contract changes (not visible to semver):**
 

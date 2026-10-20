@@ -391,10 +391,11 @@ pub(crate) fn build(
             let (len, _) = loader.governed_by_header(
                 "a module",
                 &file_name,
+                &resolved.path,
                 num(&e.file_size),
                 resolved.len,
                 headers.as_ref().and_then(Headers::mapped_extent),
-            );
+            )?;
             file = Some((resolved.path, len));
         }
         let header_world = headers
@@ -581,6 +582,15 @@ pub(crate) fn build(
             }
         }
         if let Some(h) = &cand.headers {
+            // Task R42 review M4: the header decides a passport module's
+            // file length, never its `size`, which stays the manifest's; a
+            // `size` its header does not restore to is named.
+            if cand.passport_dialect && h.restored_size() != size {
+                loader.unsettled_note(
+                    "a passport-dialect module's size differs from its header's restored SizeOfImage: the manifest's size is kept",
+                    format!("{name}: size {size:#x}, header {:#x}", h.restored_size()),
+                );
+            }
             if let Some(preferred) = num(&e.preferred_base)
                 && preferred != h.image_base
             {
