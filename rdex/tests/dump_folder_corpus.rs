@@ -28,6 +28,7 @@
 
 #[path = "dump_folder_local/mod.rs"]
 mod dump_folder_local;
+mod host_files;
 
 use std::path::Path;
 
@@ -128,6 +129,9 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
     let (mut longer, mut shorter, mut compared_modules, mut uncomparable) =
         (0u32, 0u32, 0u32, 0u32);
     let mut wrong = Vec::new();
+    // Every disk candidate that is there and could not be read: each is a
+    // twin this test may have missed, so each keeps its path and OS error.
+    let mut unread = host_files::HostFiles::new();
     for folder in local.opens() {
         if schema_of(&local.root, folder) != 1 {
             continue;
@@ -192,7 +196,7 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
             // I1: the newly served tail against the disk file.
             if whole && len > declared {
                 let captured = std::fs::read(&path).unwrap();
-                match disk_twin(&file, &captured, module.size) {
+                match disk_twin(&file, &captured, module.size, &mut unread) {
                     None => {
                         uncomparable += 1;
                         println!(
@@ -244,14 +248,24 @@ fn a_v1_module_whose_header_matches_its_file_is_served_whole() {
     );
     assert!(
         compared_modules >= 2 && uncomparable == 0,
-        "{compared_modules} tails compared with a disk file, {uncomparable} could not be (the cap is 0 on this host)"
+        "{compared_modules} tails compared with a disk file, {uncomparable} could not be (the cap is 0 on this host); disk candidates: {}",
+        unread.report()
     );
 }
 
 /// This host's disk file of `name` whose `TimeDateStamp` is `captured`'s and
 /// whose `SizeOfImage` is `size` (the module's restored one): `System32`,
 /// `SysWOW64`, then every `WinSxS` component directory that holds the name.
-fn disk_twin(name: &str, captured: &[u8], size: u64) -> Option<std::path::PathBuf> {
+///
+/// A candidate that is not there is no candidate; one that is there and
+/// cannot be read is kept in `unread`, with its path and OS error, for the
+/// message that judges `uncomparable`.
+fn disk_twin(
+    name: &str,
+    captured: &[u8],
+    size: u64,
+    unread: &mut host_files::HostFiles,
+) -> Option<std::path::PathBuf> {
     let tds = fields(captured)?.tds;
     let windows = Path::new(r"C:\Windows");
     let mut dirs = vec![windows.join("System32"), windows.join("SysWOW64")];
@@ -259,10 +273,16 @@ fn disk_twin(name: &str, captured: &[u8], size: u64) -> Option<std::path::PathBu
         dirs.extend(entries.flatten().map(|e| e.path()));
     }
     dirs.into_iter().map(|d| d.join(name)).find(|p| {
-        std::fs::read(p)
-            .ok()
-            .and_then(|b| fields(&b))
-            .is_some_and(|f| f.tds == tds && f.size.1 == size)
+        let bytes = match host_files::read(p) {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                if !failure.is_absent() {
+                    unread.leave_out(failure);
+                }
+                return false;
+            }
+        };
+        fields(&bytes).is_some_and(|f| f.tds == tds && f.size.1 == size)
     })
 }
 
