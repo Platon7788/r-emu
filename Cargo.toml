@@ -101,6 +101,41 @@ opt-level = 3
 [profile.dev.package.serde_json]
 opt-level = 3
 
+# iced-x86's own arithmetic wraps, and a debug build must let it (pub-0421).
+#
+# iced-x86 1.21.0 takes an instruction's length as `self.data_ptr as u32 -
+# data_ptr as u32` (`src/decoder.rs`, in `decode_out_ptr` for a decoded
+# instruction and again for an invalid one): two pointers into the slice
+# being decoded, each truncated to 32 bits. For an instruction whose bytes
+# cross an address that is a multiple of 4 GiB the truncated end is the
+# smaller number, and with overflow checks on (`dev`'s default) the
+# subtraction panicked: `cancel_latency` went red on the gate inside iced,
+# at a place set only by where the allocator happened to put an image.
+#
+# **Why turning the check off is the fix and not a cover for one.** The two
+# pointers are the instruction's start and end inside one slice, and iced
+# never lets the end run more than `MAX_INSTRUCTION_LENGTH` (15) bytes past
+# the start (`max_data_ptr` is the smaller of start + 15 and the slice's
+# end). So the true difference is 0..=15, and a difference taken modulo
+# 2^32 of the two values each reduced modulo 2^32 is that difference
+# exactly: the wrapped `u32` is the length, as a release build, which wraps,
+# has always computed. iced writes the same idea out explicitly where it
+# keeps the displacement's offset (`displ_index.wrapping_sub(
+# instr_start_data_ptr as u8)`), and every other pointer difference in its
+# decoder is taken in `usize`. Nothing else is wrong with such an
+# instruction: `rdex/tests/decode_across_4gib_test.rs` commits memory
+# across a 4 GiB multiple and checks the length, the next IP, the immediate,
+# the constant offsets and the invalid-instruction length there, through a
+# bare decoder and through a whole `FunctionMap`, in this profile.
+#
+# The cost is the overflow check over all of iced's arithmetic in a debug
+# build, which is what every release build of it already runs without;
+# `debug-assertions` stay on, and its `instr_len <= 15` assertion with them.
+# `test` and `sweep` inherit `dev`'s package overrides, so this one block
+# covers them; `release` has no overflow checks to turn off.
+[profile.dev.package.iced-x86]
+overflow-checks = false
+
 # The profile a mutation sweep builds with, and the reason it exists is that
 # `dev`'s trade runs the wrong way for one.
 #

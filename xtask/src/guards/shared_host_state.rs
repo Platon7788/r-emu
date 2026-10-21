@@ -43,6 +43,11 @@ fn rdex_test_sources() -> Vec<(String, String)> {
 /// one process in two thousand) was there first.
 const REVIEWED_ADDRESSES: &[(&str, &str, &str)] = &[
     (
+        "rdex/tests/decode_across_4gib_test.rs",
+        "(line - HALF) as *mut c_void",
+        "a commit inside this process's own reservation, which the host placed and nothing else can take",
+    ),
+    (
         "rdex/tests/hidden_modules_test.rs",
         "header.add(SPAN).cast()",
         "the neighbour of a fresh allocation; a taken address is retried at a fresh pair, 64 times",
