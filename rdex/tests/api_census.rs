@@ -1449,6 +1449,14 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `pe_resource_facts_host_oracle.rs`), the gate of the resource languages
     // and `Translation` pairs held to the host's loader and `VerQueryValueW`
     // over System32 and SysWOW64.
+    // **Forty-seven since task FACADE4 (2026-10-21, not yet measured: the
+    // host was held while it was written; 45 plus two):**
+    // `RDEX_REQUIRE_FRAME_FACTS_ORACLE` (a `const` in
+    // `frame_facts_host_oracle.rs`), the frame facts against rdex's and the
+    // host's unwinders and the `/GS` witness, and
+    // `RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE` (a `const` in
+    // `mapped_sections_host_oracle.rs`), the mapped section table against the
+    // files System32 and SysWOW64 modules were mapped from.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1465,8 +1473,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        45,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 45. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        47,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 47. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")
