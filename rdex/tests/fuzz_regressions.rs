@@ -522,10 +522,14 @@ fn every_frame_facts_finding_and_seed_holds_to_its_oracle() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let agreed = AtomicUsize::new(0);
     let refused = AtomicUsize::new(0);
+    let unwinder_refused = AtomicUsize::new(0);
     let (regressions, seeds) = replay("frame_facts", |bytes| {
         fuzz_oracles::frame::frame_facts(bytes).map(|(usage, reached)| {
             if reached.contains("agreed") {
                 agreed.fetch_add(1, Ordering::Relaxed);
+            }
+            if reached.contains("unwinder refused") {
+                unwinder_refused.fetch_add(1, Ordering::Relaxed);
             }
             if reached.starts_with("refused") {
                 refused.fetch_add(1, Ordering::Relaxed);
@@ -552,7 +556,41 @@ fn every_frame_facts_finding_and_seed_holds_to_its_oracle() {
         agreed.load(Ordering::Relaxed),
         refused.load(Ordering::Relaxed)
     );
+    // Review M3: facts answered where rdex's own unwinder refuses the same
+    // bytes are two readers disagreeing; on the committed inputs, none.
+    assert_eq!(
+        unwinder_refused.load(Ordering::Relaxed),
+        0,
+        "committed inputs whose facts were answered and whose unwind was refused"
+    );
     eprintln!("frame_facts: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
+/// `mapped_sections` (task FACADE4 fix round 1, review M6): each finding and
+/// seed through `fuzz_oracles::sections::mapped_sections`. The seeds hold
+/// both answers — tables read and tables refused by code.
+#[test]
+fn every_mapped_sections_finding_and_seed_holds_to_its_oracle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let answered = AtomicUsize::new(0);
+    let refused = AtomicUsize::new(0);
+    let (regressions, seeds) = replay("mapped_sections", |bytes| {
+        fuzz_oracles::sections::mapped_sections(bytes).map(|(usage, reached)| {
+            if reached.starts_with("refused") {
+                refused.fetch_add(1, Ordering::Relaxed);
+            } else {
+                answered.fetch_add(1, Ordering::Relaxed);
+            }
+            format!("{reached}; peak {} B", usage.peak)
+        })
+    });
+    assert!(
+        answered.load(Ordering::Relaxed) >= 1 && refused.load(Ordering::Relaxed) >= 3,
+        "{} answered, {} refused",
+        answered.load(Ordering::Relaxed),
+        refused.load(Ordering::Relaxed)
+    );
+    eprintln!("mapped_sections: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
 /// Task FACADE4, off-line: every input of a saved `frame_facts` corpus or
@@ -565,12 +603,14 @@ fn every_saved_frame_facts_corpus_input_holds_to_its_oracle() {
     let mut inputs = 0usize;
     let mut findings = Vec::new();
     let mut reached: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut unwinder_refused = 0usize;
     for path in inputs_in(Path::new(&dir)) {
         let bytes = std::fs::read(&path).unwrap();
         inputs += 1;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         match std::panic::catch_unwind(|| fuzz_oracles::frame::frame_facts(&bytes)) {
             Ok(Ok((_, what))) => {
+                unwinder_refused += usize::from(what.contains("unwinder refused"));
                 let class = what.split([':', ',']).next().unwrap_or("").to_string();
                 *reached.entry(class).or_default() += 1;
             }
@@ -583,10 +623,15 @@ fn every_saved_frame_facts_corpus_input_holds_to_its_oracle() {
         }
     }
     eprintln!(
-        "frame_facts corpus: {inputs} inputs, {} findings, reached {reached:?}",
+        "frame_facts corpus: {inputs} inputs, {} findings, reached {reached:?}, {unwinder_refused} answered where rdex's unwinder refused",
         findings.len()
     );
     assert!(inputs > 0, "the corpus is empty");
+    // Review M3: capped, not merely counted — one input in a hundred.
+    assert!(
+        unwinder_refused <= inputs / 100,
+        "{unwinder_refused} of {inputs} inputs answered where rdex's unwinder refused, above 1 in 100"
+    );
     assert!(
         findings.is_empty(),
         "{}",

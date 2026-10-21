@@ -27,9 +27,14 @@
 //! they name, and leave `Rsp` at the entry's plus eight with `Rip` the value
 //! at the entry's stack pointer ([`frame_check::compare`]). The host is also
 //! asked for the exception handler (`UNW_FLAG_EHANDLER`): it must return the
-//! facts' handler exactly when the primary has that flag. Every "could not
-//! compare" — a machine frame, a function too short for a body pc, a frame
-//! reaching past the pattern stack — is counted by its reason and capped.
+//! facts' handler exactly when the primary has that flag. A lone machine
+//! frame is compared too (fix round 1, review I1): `Rip` and `Rsp` then come
+//! out of the frame, where the stack pattern predicts them. Every "could not
+//! compare" — a function too short for a body pc, a frame reaching past the
+//! pattern stack — is counted by its reason and each reason capped at its
+//! measured size; the named images are held to no refusal at all (review
+//! M2). Where a module exports the handler a record names, the kind its
+//! code's shape gives is held to the export's name (review M4).
 //!
 //! # The `/GS` witness
 //!
@@ -128,7 +133,7 @@ mod oracle {
         ContextPointers, FrameFacts, HandlerKind, HandlerNames, MemoryTrait, PeImage,
         PeRuntimeFunction, Permission, frame_facts, frame_facts_resolving,
         read_pe_exception_directory, read_pe_exception_directory_from_memory, read_pe_exports,
-        read_pe_imports,
+        read_pe_exports_from_memory, read_pe_imports,
     };
     use remu64::memory::OwnedMemory;
 
@@ -432,6 +437,12 @@ mod oracle {
         disagreements: Vec<String>,
         kinds: BTreeMap<String, usize>,
         gs_only: usize,
+        /// Refusals on the four named images, pinned at zero (review M2).
+        named_refused: Vec<String>,
+        /// Handlers whose kind the code's shape gave and an export names,
+        /// and how many of those the name confirmed (review M4).
+        kinds_by_name: usize,
+        kinds_confirmed: usize,
     }
 
     /// The System32 DLLs of the sweep: every [`SWEEP_STEP`]th by name,
@@ -490,15 +501,44 @@ mod oracle {
             .expect("headers")
             .expect("an exception directory");
         tally.images.push(name.clone());
+        // The module's exports by RVA: the names a handler's kind by shape is
+        // held to where the module exports the handler.
+        let exports: BTreeMap<u32, String> = read_pe_exports_from_memory(&memory, base)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|export| match (export.target, export.name) {
+                (rdex::facts::PeExportTarget::Address { rva }, Some(name)) => Some((rva, name)),
+                _ => None,
+            })
+            .collect();
         for (index, function) in table.iter().enumerate() {
             tally.records += 1;
             let facts = match frame_facts(&memory, base, function) {
                 Ok(facts) => facts,
                 Err(error) => {
                     *tally.refused.entry(error.code()).or_default() += 1;
+                    if required {
+                        tally
+                            .named_refused
+                            .push(format!("{name} entry {index} {function:x?}: {error}"));
+                    }
                     continue;
                 }
             };
+            if let Some(handler) = &facts.handler
+                && let Some(kind) = &handler.kind
+                && let Some(exported) = exports.get(&handler.rva)
+            {
+                tally.kinds_by_name += 1;
+                if HandlerKind::from_name(exported) == *kind {
+                    tally.kinds_confirmed += 1;
+                } else {
+                    tally.disagreements.push(format!(
+                        "{name} entry {index}: the handler at RVA {:#x} is {kind} by its code and exported as `{exported}`",
+                        handler.rva
+                    ));
+                }
+            }
             let primary = facts.chain.len() == 1;
             if primary {
                 tally.primaries += 1;
@@ -617,8 +657,8 @@ mod oracle {
             tally.handlers_compared
         );
         eprintln!(
-            "  handler kinds {:?}; /GS-only (GsHandlerCheck): {}",
-            tally.kinds, tally.gs_only
+            "  handler kinds {:?}; /GS-only (GsHandlerCheck): {}; kinds by code held to an export's name: {} of {}",
+            tally.kinds, tally.gs_only, tally.kinds_confirmed, tally.kinds_by_name
         );
         eprintln!("  images: {}", tally.images.join(", "));
         assert!(
@@ -655,20 +695,33 @@ mod oracle {
             "{} /GS-only functions",
             tally.gs_only
         );
-        let cap = tally.records / CAP_DIVISOR;
-        for (which, count) in [
-            (
-                "(a) could not compare",
-                could_not(&tally.internal_could_not),
-            ),
-            ("(b) could not compare", could_not(&tally.host_could_not)),
-            ("refused", refused),
+        // Review M2: no refusal on the named images, and every bucket capped
+        // by its own reason at its measured size, not one share of all.
+        assert!(
+            tally.named_refused.is_empty(),
+            "{} refusal(s) on the named images:\n{}",
+            tally.named_refused.len(),
+            tally.named_refused.join("\n")
+        );
+        assert!(
+            refused <= CAP_REFUSED,
+            "{refused} refusals, above the cap of {CAP_REFUSED}: {:?}",
+            tally.refused
+        );
+        for (which, buckets) in [
+            ("(a)", &tally.internal_could_not),
+            ("(b)", &tally.host_could_not),
         ] {
-            assert!(
-                count <= cap,
-                "{which}: {count} of {} records, above the cap of 1 in {CAP_DIVISOR}",
-                tally.records
-            );
+            for (reason, count) in buckets {
+                let cap = CAPS_COULD_NOT
+                    .iter()
+                    .find(|(class, _)| class == reason)
+                    .map_or(0, |(_, cap)| *cap);
+                assert!(
+                    *count <= cap,
+                    "{which} could not compare, {reason}: {count}, above its cap of {cap}"
+                );
+            }
         }
     }
 
@@ -680,9 +733,13 @@ mod oracle {
     const FLOOR_IMAGES: usize = 36;
     const FLOOR_PRIMARIES: usize = 140_000;
     const FLOOR_GS_ONLY: usize = 15_000;
-    /// The cap on each "could not compare" bucket and on the refusals: one
-    /// record in this many.
-    const CAP_DIVISOR: usize = 100;
+    /// The refusals over all images: measured 0 (2026-10-20).
+    const CAP_REFUSED: usize = 0;
+    /// Each "could not compare" reason's cap, from the measurement of
+    /// 2026-10-20 (94 records with no body pc outside an epilogue); a reason
+    /// not listed is capped at zero. The 4 machine frames that were a
+    /// bucket are compared since fix round 1 (review I1).
+    const CAPS_COULD_NOT: &[(&str, usize)] = &[("no body pc outside an epilogue", 110)];
 
     /// `seh.c`'s functions, with the handler the source and `/GS` give them.
     const SEH_KINDS: &[(&str, HandlerKind)] = &[

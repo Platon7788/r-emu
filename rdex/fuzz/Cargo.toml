@@ -117,3 +117,10 @@ path = "fuzz_targets/frame_facts.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mapped_sections"
+path = "fuzz_targets/mapped_sections.rs"
+test = false
+doc = false
+bench = false

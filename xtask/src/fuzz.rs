@@ -714,7 +714,8 @@ mod tests {
                 "data_map",
                 "dump_folder_manifest",
                 "pe_resources",
-                "frame_facts"
+                "frame_facts",
+                "mapped_sections"
             ]
         );
         for target in &targets {

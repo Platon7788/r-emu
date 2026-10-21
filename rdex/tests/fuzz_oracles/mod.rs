@@ -13,6 +13,7 @@ pub mod clr;
 pub mod data_map;
 pub mod dump_folder;
 pub mod frame;
+pub mod sections;
 
 #[path = "../dump_folder_fixture/mod.rs"]
 pub mod dump_folder_fixture;

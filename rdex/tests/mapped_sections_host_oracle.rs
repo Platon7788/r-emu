@@ -359,6 +359,16 @@ mod oracle {
                             ));
                         }
                     }
+                    // Review M6, the stated carve-out: a table running past
+                    // `SizeOfHeaders` is refused in memory (PE0327), where
+                    // the bytes past the headers are section data, while the
+                    // file loader reads the table out of the file.
+                    Ok(_) if refused.code() == "PE0327" => {
+                        *tally
+                            .could_not
+                            .entry("PE0327 in memory, loaded from the file (the carve-out)".into())
+                            .or_default() += 1;
+                    }
                     Ok(_) => tally.disagreements.push(format!(
                         "{shown}: the door refused {} ({refused}) and the loader mapped the file",
                         refused.code()

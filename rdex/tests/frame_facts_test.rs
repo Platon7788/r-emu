@@ -379,10 +379,161 @@ fn a_machine_frame_is_stated_and_moves_nothing() {
     let machine = facts.machine_frame.expect("a machine frame");
     assert!(machine.error_code);
     assert_eq!(facts.stack_allocation, 8);
-    assert!(matches!(
+    // Fix round 1, review I1: a lone machine frame, the first thing the
+    // function's prologue runs on, is compared — the unwinder takes `Rip`
+    // and `Rsp` out of the frame, which the stack pattern predicts.
+    assert_eq!(
         frame_check::against_virtual_unwind(&memory, BASE, &facts, &STACK),
-        Verdict::CouldNotCompare(_)
-    ));
+        Verdict::Agrees
+    );
+}
+
+/// Review I1: a machine frame some code runs before is not a frame the
+/// unwinder undoes the way the facts read it forward (it takes `Rsp` out of
+/// the frame, and the codes it undoes after that are read from there).
+#[test]
+fn a_machine_frame_after_other_codes_is_refused() {
+    let mut memory = memory();
+    // Execution order: push rsi; the machine frame; push rbx.
+    put(
+        &mut memory,
+        0x3000,
+        &info(
+            1,
+            0,
+            4,
+            (0, 0),
+            &[push(4, RBX), machframe(2, false), push(1, RSI)],
+            &[],
+        ),
+    );
+    let error = refusal(&memory, BASE, entry(0x1000, 0x1040, 0x3000));
+    assert_eq!(error.code(), "PE0330", "{error}");
+}
+
+#[test]
+fn two_machine_frames_are_refused() {
+    let mut memory = memory();
+    put(
+        &mut memory,
+        0x3000,
+        &info(
+            1,
+            0,
+            2,
+            (0, 0),
+            &[machframe(2, false), machframe(0, false)],
+            &[],
+        ),
+    );
+    let error = refusal(&memory, BASE, entry(0x1000, 0x1040, 0x3000));
+    assert_eq!(error.code(), "PE0330", "{error}");
+}
+
+/// A fragment's codes run after its primary's prologue: a machine frame in
+/// the fragment comes after the primary's push.
+#[test]
+fn a_fragments_machine_frame_after_its_primarys_codes_is_refused() {
+    let mut memory = memory();
+    let primary = entry(0x1000, 0x1040, 0x3000);
+    put(
+        &mut memory,
+        0x3000,
+        &info(1, 0, 1, (0, 0), &[push(1, RBX)], &[]),
+    );
+    put(
+        &mut memory,
+        0x3100,
+        &info(
+            1,
+            UNW_FLAG_CHAININFO,
+            0,
+            (0, 0),
+            &[machframe(0, false)],
+            &entry_bytes(&primary),
+        ),
+    );
+    let error = refusal(&memory, BASE, entry(0x1100, 0x1140, 0x3100));
+    assert_eq!(error.code(), "PE0330", "{error}");
+}
+
+/// Review I2: the stack pointer as a frame operand — pushed, moved to the
+/// frame, or named the frame register. No compiler emits any of them, and
+/// each makes "the slot of register 4" and "the stack pointer the frame
+/// computes" two different numbers.
+#[test]
+fn the_stack_pointer_as_a_frame_operand_is_refused() {
+    let shapes: [(&str, Vec<u8>); 3] = [
+        ("a push of rsp", info(1, 0, 1, (0, 0), &[push(1, 4)], &[])),
+        (
+            "a save of rsp",
+            info(1, 0, 4, (0, 0), &[save_nonvol(4, 4, 8)], &[]),
+        ),
+        (
+            "rsp as the frame register",
+            info(1, 0, 4, (4, 0), &[set_fpreg(4)], &[]),
+        ),
+    ];
+    for (what, bytes) in shapes {
+        let mut memory = memory();
+        put(&mut memory, 0x3000, &bytes);
+        let error = refusal(&memory, BASE, entry(0x1000, 0x1040, 0x3000));
+        assert_eq!(error.code(), "PE0331", "{what}: {error}");
+    }
+}
+
+/// Review M1: a fragment whose own info names no frame register, chained to
+/// a primary that sets rbp, runs with the primary's rbp; the host unwinds
+/// it, and the facts answer it.
+#[test]
+fn a_fragment_without_a_frame_register_under_a_frame_pointer_primary_is_answered() {
+    let mut memory = memory();
+    let primary = entry(0x1000, 0x1040, 0x3000);
+    // push rbp; mov rbp, rsp
+    put(
+        &mut memory,
+        0x3000,
+        &info(1, 0, 4, (RBP, 0), &[set_fpreg(4), push(1, RBP)], &[]),
+    );
+    put(
+        &mut memory,
+        0x3100,
+        &info(
+            1,
+            UNW_FLAG_CHAININFO,
+            1,
+            (0, 0),
+            &[push(1, RSI)],
+            &entry_bytes(&primary),
+        ),
+    );
+    let facts = facts_agreeing(&memory, &entry(0x1100, 0x1140, 0x3100));
+    assert_eq!(
+        slots_of(&facts.saved_integers),
+        [(RBP, -8, SaveHow::Push), (RSI, -16, SaveHow::Push)]
+    );
+    assert_eq!(facts.frame, None);
+}
+
+/// Review M7: a chained parent whose `UnwindInfoAddress` is zero has no
+/// info, as an entry with zero has none — not the image's `MZ` read as one.
+#[test]
+fn a_chain_parent_with_no_unwind_info_is_no_unwind_info() {
+    let mut memory = memory();
+    put(
+        &mut memory,
+        0x3000,
+        &info(
+            1,
+            UNW_FLAG_CHAININFO,
+            0,
+            (0, 0),
+            &[],
+            &entry_bytes(&entry(0x1000, 0x1040, 0)),
+        ),
+    );
+    let error = refusal(&memory, BASE, entry(0x1100, 0x1140, 0x3000));
+    assert_eq!(error.code(), "PE0317", "{error}");
 }
 
 #[test]
