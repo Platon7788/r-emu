@@ -2220,7 +2220,11 @@ fn a_child_that_makes_no_progress_is_killed_and_named() {
 /// GATEFLAKE-A fix round 1, I2): two children each run [`SLOW_FOR`], two and
 /// a half stall windows. One spins on the CPU and prints nothing; the other
 /// uses no CPU to speak of and prints a line every second. Each shows one
-/// half of progress, and each must finish.
+/// half of progress, and each must run to its end. A child killed after its
+/// end, while its process was exiting, still ran to its end: the exit is
+/// not progress, and on a loaded host it can take longer than a window
+/// (pub-0421), so that kill is accepted, and only one a whole window after
+/// the end of the run.
 #[test]
 fn a_slow_child_that_keeps_making_progress_is_not_killed() {
     const NAME: &str = "a_slow_child_that_keeps_making_progress_is_not_killed";
@@ -2268,6 +2272,36 @@ fn a_slow_child_that_keeps_making_progress_is_not_killed() {
                     "the {role} ended after {:?}, before the {SLOW_FOR:?} it runs for, so this test showed nothing",
                     done.elapsed
                 );
+            }
+            // Its work done and its harness's verdict printed, then silent
+            // for a stall window without being reaped: killed while it was
+            // exiting, which a loaded host can make slow (pub-0421: the
+            // talker's "test result: ok" at 25.8 s, no exit by 35.8 s). The
+            // claim stands, because the kill came one whole window after the
+            // child's last progress at the end of its run, and a clock that
+            // its progress did not reset would have fired one window after
+            // the start, its run unfinished. What this does not accept is a
+            // kill before the verdict line, or one sooner than SLOW_FOR plus
+            // a window.
+            child_run::Outcome::TimedOut {
+                elapsed,
+                last_lines,
+                report,
+                ..
+            } if report.contains(&format!(
+                "made no progress for {} s",
+                PROGRESS_STALL.as_secs()
+            )) && last_lines
+                .iter()
+                .any(|line| line.starts_with("test result: ok. 1 passed")) =>
+            {
+                assert!(
+                    elapsed >= SLOW_FOR + PROGRESS_STALL,
+                    "the {role} was killed after {elapsed:?}, sooner than its {SLOW_FOR:?} run plus one {PROGRESS_STALL:?} stall window: {report}"
+                );
+                self::report(&format!(
+                    "api_census progress test ({role}): ran its {SLOW_FOR:?} to the end, then was slow to exit and was killed one stall window after its last line: {report}\n"
+                ));
             }
             other => panic!(
                 "the {role}, making progress for {SLOW_FOR:?} against a {PROGRESS_STALL:?} stall window, was not left to finish: {other:?}"
