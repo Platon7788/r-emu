@@ -423,7 +423,7 @@
 //!   of public fields and [`UnwindCode`], [`HandlerType`], [`Epilogue`],
 //!   [`StackAdjust`] and [`Terminator`] exhaustive enums, as they were before
 //!   they entered the facade: the unwinder's fixtures build them, and the
-//!   `x64` unwind format they mirror is fixed. Codes `PE0310`..`PE0329`.
+//!   `x64` unwind format they mirror is fixed. Codes `PE0310`..`PE0331`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a

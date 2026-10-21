@@ -288,6 +288,8 @@
 //! | `PE0327` | `mapped-sections-table-outside-headers` | Refused | [`MappedSectionsError::TableOutsideHeaders`](crate::pe_image::MappedSectionsError) — the section table runs past `SizeOfHeaders`: past the mapped headers, its bytes are section data |
 //! | `PE0328` | `mapped-sections-unreadable` | Refused | [`MappedSectionsError::Unreadable`](crate::pe_image::MappedSectionsError) — the memory does not hold a section header inside `SizeOfHeaders` |
 //! | `PE0329` | `frame-facts-inconsistent` | Refused | [`FrameFactsError::Inconsistent`](crate::frame_facts::FrameFactsError) — an `UNWIND_INFO` whose codes, read forward, state one frame and, undone in the unwinder's order, another (found by the `frame_facts` fuzz target) |
+//! | `PE0330` | `frame-facts-machine-frame-misplaced` | Refused | [`FrameFactsError::MachineFrameMisplaced`](crate::frame_facts::FrameFactsError) — a `UWOP_PUSH_MACHFRAME` that is not the first code the prologue runs, or a second one (task FACADE4 fix round 1) |
+//! | `PE0331` | `frame-facts-stack-pointer-operand` | Refused | [`FrameFactsError::StackPointerOperand`](crate::frame_facts::FrameFactsError) — `rsp` pushed, saved or named the frame register (task FACADE4 fix round 1) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1284,6 +1286,10 @@ pub const MAPPED_SECTIONS_TABLE_OUTSIDE_HEADERS: &str = "PE0327";
 pub const MAPPED_SECTIONS_UNREADABLE: &str = "PE0328";
 /// `PE0329`. An `UNWIND_INFO` whose codes state two frames.
 pub const FRAME_FACTS_INCONSISTENT: &str = "PE0329";
+/// `PE0330`. A machine frame that is not the first code run, or a second.
+pub const FRAME_FACTS_MACHINE_FRAME_MISPLACED: &str = "PE0330";
+/// `PE0331`. The stack pointer as a frame operand.
+pub const FRAME_FACTS_STACK_POINTER_OPERAND: &str = "PE0331";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2554,6 +2560,16 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: FRAME_FACTS_INCONSISTENT,
         name: "frame-facts-inconsistent",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_MACHINE_FRAME_MISPLACED,
+        name: "frame-facts-machine-frame-misplaced",
+        severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: FRAME_FACTS_STACK_POINTER_OPERAND,
+        name: "frame-facts-stack-pointer-operand",
         severities: &[Severity::Refused],
     },
 ];

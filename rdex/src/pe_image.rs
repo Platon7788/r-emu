@@ -3210,7 +3210,12 @@ const FILE_ALIGNMENT_OFFSET: u64 = 0x24;
 /// the module was mapped from (pinned over System32 and SysWOW64 in
 /// `tests/mapped_sections_host_oracle.rs`), and a table the loader would
 /// refuse is refused with the loader's refusal and code
-/// ([`MappedSectionsError::Geometry`]).
+/// ([`MappedSectionsError::Geometry`]). **One carve-out** (fix round 1,
+/// review M6): a table that runs past `SizeOfHeaders` is refused here
+/// ([`MappedSectionsError::TableOutsideHeaders`], `PE0327`) while the file
+/// loader reads it out of the file and maps the image; in memory the bytes
+/// past the headers are the first section's, not the table's. Whether
+/// Windows maps such an image at all has not been measured.
 pub fn mapped_sections(
     memory: &dyn MemoryTrait,
     base: u64,

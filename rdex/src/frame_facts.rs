@@ -12,8 +12,9 @@
 //! [`frame_facts`] reads the same bytes through the same reader
 //! ([`read_unwind_info_typed`], the one `UWOP_*` decoder) and answers in the
 //! unwinder's terms. **The invariant: for a program counter in the body of
-//! the function — at or past its `SizeOfProlog` and every `CodeOffset` of
-//! its own codes (one offset on any compiler's output), outside every
+//! the function — at or past its `SizeOfProlog` and every prologue code's
+//! `CodeOffset` (a version-2 `UWOP_EPILOG` slot's `CodeOffset` is an
+//! epilogue's size or distance and does not count), outside every
 //! epilogue —
 //! [`crate::unwind::virtual_unwind`] restores each register in
 //! [`FrameFacts::saved_integers`] and [`FrameFacts::saved_xmm`] from the slot
@@ -22,6 +23,33 @@
 //! the function was entered with (the return address's slot). Both the
 //! rdex unwinder and the host's are held to that in
 //! `tests/frame_facts_host_oracle.rs`.
+//!
+//! # What the facts are, and are not (fix round 1, review I3)
+//!
+//! * **Relative to what.** Every slot, the establisher frame, a frame
+//!   register's value and the allocation are bytes from the stack pointer
+//!   the function was entered with — **except when [`FrameFacts::machine_frame`]
+//!   is `Some`**: an interrupt or exception entry, whose return address is
+//!   the CPU's. Then they are bytes from the stack pointer at its first
+//!   instruction, the machine frame (and an error code) above it, and the
+//!   unwinder takes `Rip` and `Rsp` out of that frame rather than popping
+//!   a return address. A machine frame is answered only as the first code
+//!   the prologue runs, and only one (`PE0330` otherwise).
+//! * **The fixed frame.** [`FrameFacts::stack_allocation`] is what the
+//!   prologue's codes allocate. A function with a frame register can move
+//!   its stack pointer further in the body (`alloca`, a `_chkstk` of a size
+//!   known only at run time); the unwinder does not care, because it
+//!   rebuilds the stack pointer from the frame register, and neither do the
+//!   facts: the body's stack pointer is the entry's minus this only when
+//!   [`FrameFacts::frame`] is `None`.
+//! * **What the unwinder honours, not what the code does.** Nothing here
+//!   reads the prologue's instructions. The facts are the `UNWIND_INFO`'s
+//!   statement, checked to be one the unwinder undoes as stated — on a
+//!   compiler's output the two are the same, and that is what the System32
+//!   comparison measures. A hostile image can state saves its code never
+//!   makes, because the statement matters only to exception dispatch: **on
+//!   an image that may be hostile, do not rank these facts above evidence
+//!   from the code itself.**
 //!
 //! # The chain, folded
 //!
@@ -102,7 +130,9 @@ pub enum SaveHow {
     /// `UWOP_SAVE_NONVOL[_FAR]` or `UWOP_SAVE_XMM128[_FAR]`: moved to the
     /// frame base plus `displacement` bytes.
     Move {
-        /// Bytes above the establisher frame, unscaled.
+        /// Bytes above the establisher frame: the near forms' scaled
+        /// operand (×8 for an integer register, ×16 for an XMM one) or the
+        /// far forms' byte count, the same unit either way.
         displacement: u32,
     },
 }
@@ -225,8 +255,10 @@ pub struct FrameFacts {
     /// to, and the frame a handler's scope table is matched against.
     pub establisher_frame: i64,
     /// The stack the prologue takes: eight per push plus every
-    /// `UWOP_ALLOC_*`, over the whole chain. The body's stack pointer is
-    /// the entry's minus this.
+    /// `UWOP_ALLOC_*`, over the whole chain: the fixed frame. Without a
+    /// frame register the body's stack pointer is the entry's minus this;
+    /// with one, the body may allocate more (`alloca`) and this does not
+    /// count it (module doc, "What the facts are").
     pub stack_allocation: u64,
     /// A machine frame, when the chain pushes one.
     pub machine_frame: Option<MachineFrame>,
@@ -373,7 +405,10 @@ pub enum FrameFactsError {
     /// `PE0329`: the codes read forward state one frame and, undone in the
     /// unwinder's order from the body, another — no compiler's prologue,
     /// but a hostile one can (two `UWOP_SET_FPREG`s around a push of the
-    /// frame register, a save of the stack pointer itself).
+    /// frame register; allocations the undoing does not bring back to the
+    /// entry's stack pointer). The stack pointer as an operand is
+    /// [`StackPointerOperand`](Self::StackPointerOperand), refused before
+    /// this check.
     Inconsistent {
         /// The module's base.
         base: u64,
@@ -381,6 +416,36 @@ pub enum FrameFactsError {
         function: PeRuntimeFunction,
         /// Where the two readings part.
         reason: String,
+    },
+    /// `PE0330`: a `UWOP_PUSH_MACHFRAME` that is not the first code the
+    /// prologue runs (the primary's last code in the file), or a second
+    /// one. The unwinder takes the stack pointer out of the frame, and
+    /// every code it undoes after that is read from there, not from the
+    /// entry's stack pointer the facts are relative to (fix round 1, review
+    /// I1).
+    MachineFrameMisplaced {
+        /// The module's base.
+        base: u64,
+        /// The entry.
+        function: PeRuntimeFunction,
+        /// The link of the (first) machine frame.
+        depth: usize,
+        /// Which of the two.
+        reason: String,
+    },
+    /// `PE0331`: the stack pointer as a frame operand — pushed, saved, or
+    /// named the frame register. No compiler emits one; with one, where
+    /// register 4 is restored from and where the frame puts the stack
+    /// pointer are two answers (fix round 1, review I2).
+    StackPointerOperand {
+        /// The module's base.
+        base: u64,
+        /// The entry.
+        function: PeRuntimeFunction,
+        /// The link.
+        depth: usize,
+        /// What the info does with it.
+        what: &'static str,
     },
     /// `PE0325`: the entry's version-2 `UWOP_EPILOG` puts an epilogue past
     /// the function's beginning, or the function ends before it begins.
@@ -396,7 +461,8 @@ pub enum FrameFactsError {
 
 impl FrameFactsError {
     /// The registry code (`crate::diagnostics`): the reader's for
-    /// [`Info`](Self::Info), `PE0317`..`PE0325` and `PE0329` for the rest.
+    /// [`Info`](Self::Info), `PE0317`..`PE0325` and `PE0329`..`PE0331` for
+    /// the rest.
     pub fn code(&self) -> &'static str {
         use crate::diagnostics as codes;
         match self {
@@ -417,6 +483,12 @@ impl FrameFactsError {
                 codes::FRAME_FACTS_EPILOG_OUTSIDE_FUNCTION
             }
             FrameFactsError::Inconsistent { .. } => codes::FRAME_FACTS_INCONSISTENT,
+            FrameFactsError::MachineFrameMisplaced { .. } => {
+                codes::FRAME_FACTS_MACHINE_FRAME_MISPLACED
+            }
+            FrameFactsError::StackPointerOperand { .. } => {
+                codes::FRAME_FACTS_STACK_POINTER_OPERAND
+            }
         }
     }
 }
@@ -535,6 +607,26 @@ impl fmt::Display for FrameFactsError {
                 "RUNTIME_FUNCTION {} of the module at {base:#x}: its UNWIND_INFO states two frames: {reason}",
                 describe(function)
             ),
+            E::MachineFrameMisplaced {
+                base,
+                function,
+                depth,
+                reason,
+            } => write!(
+                f,
+                "RUNTIME_FUNCTION {} of the module at {base:#x}, chain depth {depth}: {reason}, so the codes undone after it are read from the frame's stack pointer, not the entry's",
+                describe(function)
+            ),
+            E::StackPointerOperand {
+                base,
+                function,
+                depth,
+                what,
+            } => write!(
+                f,
+                "RUNTIME_FUNCTION {} of the module at {base:#x}: the UNWIND_INFO at chain depth {depth} {what}, which no compiler emits and which makes register 4's slot and the frame's stack pointer two answers",
+                describe(function)
+            ),
         }
     }
 }
@@ -606,9 +698,72 @@ pub fn frame_facts_resolving(
     };
 
     let chain = read_chain(memory, base, entry, resolved)?;
+    let machine_frames: Vec<(usize, usize)> = chain
+        .iter()
+        .enumerate()
+        .flat_map(|(depth, link)| {
+            link.info
+                .codes
+                .iter()
+                .enumerate()
+                .filter(|(_, code)| matches!(code, UnwindCode::PushMachframe { .. }))
+                .map(move |(index, _)| (depth, index))
+        })
+        .collect();
+    if let Some(&(depth, index)) = machine_frames.first() {
+        // The first code the primary runs is its last in the file, epilogue
+        // descriptors aside: a machine frame anywhere else has codes run
+        // before it, which the unwinder then reads from the frame's stack
+        // pointer, not the entry's (fix round 1, review I1).
+        let primary = chain.len() - 1;
+        let first_run = chain[primary]
+            .info
+            .codes
+            .iter()
+            .rposition(|code| !matches!(code, UnwindCode::Epilog { .. }));
+        let reason = if machine_frames.len() > 1 {
+            Some(format!(
+                "{} UWOP_PUSH_MACHFRAME codes; a function is entered by at most one machine frame",
+                machine_frames.len()
+            ))
+        } else if depth != primary || Some(index) != first_run {
+            Some(
+                "its UWOP_PUSH_MACHFRAME is not the first code the prologue runs (the primary's last code in the file)"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(FrameFactsError::MachineFrameMisplaced {
+                base,
+                function: entry,
+                depth,
+                reason,
+            });
+        }
+    }
     for (depth, link) in chain.iter().enumerate() {
+        // The stack pointer as a frame operand (fix round 1, review I2): no
+        // compiler emits one, and each makes "where register 4 is restored
+        // from" and "where the frame puts the stack pointer" two answers.
+        let stack_pointer = |what: &'static str| FrameFactsError::StackPointerOperand {
+            base,
+            function: entry,
+            depth,
+            what,
+        };
+        if matches!(link.info.frame_register, Some((4, _))) {
+            return Err(stack_pointer("names rsp its frame register"));
+        }
         for code in &link.info.codes {
             match code {
+                UnwindCode::PushNonvol { reg: 4, .. } => {
+                    return Err(stack_pointer("pushes rsp (UWOP_PUSH_NONVOL of register 4)"));
+                }
+                UnwindCode::SaveNonvol { reg: 4, .. } => {
+                    return Err(stack_pointer("saves rsp (UWOP_SAVE_NONVOL of register 4)"));
+                }
                 UnwindCode::Epilog { .. } if link.info.version == 1 => {
                     return Err(FrameFactsError::EpilogInVersion1 {
                         base,
@@ -796,7 +951,14 @@ pub fn frame_facts_resolving(
         handler,
         chain,
     };
-    replay_agrees(&facts).map_err(|reason| FrameFactsError::Inconsistent {
+    // The body value of every register a SET_FPREG sets: its last one in
+    // execution order.
+    let mut frame_values: Vec<(u8, i64)> = Vec::new();
+    for &(register, value, _) in &frame_set {
+        frame_values.retain(|(set, _)| *set != register);
+        frame_values.push((register, value));
+    }
+    replay_agrees(&facts, &frame_values).map_err(|reason| FrameFactsError::Inconsistent {
         base,
         function: entry,
         reason,
@@ -818,14 +980,22 @@ enum Value {
 /// undone in the unwinder's order must land the stack pointer on the
 /// entry's and restore each register from the slot the facts name. A
 /// prologue no compiler emits — two `UWOP_SET_FPREG`s with the frame
-/// register pushed between them, a save of the stack pointer itself — can
-/// state two different frames this way; that is refused, not answered with
-/// one of them (found by the `frame_facts` fuzz target, task FACADE4). A
-/// machine frame ends the replay: the stack pointer comes from the frame.
-fn replay_agrees(facts: &FrameFacts) -> Result<(), String> {
+/// register pushed between them — can state two different frames this way;
+/// that is refused, not answered with one of them (found by the
+/// `frame_facts` fuzz target, task FACADE4). Every register a
+/// `UWOP_SET_FPREG` of the chain sets starts at its body value (`frame_values`),
+/// not only the entry's frame register: a fragment with no frame register of
+/// its own runs with the one its primary set (fix round 1, review M1). A
+/// machine frame, placed first in execution by the door's own check, is the
+/// last code undone: the stack pointer is then the entry's, and the frame's
+/// return address and stack pointer above it.
+fn replay_agrees(facts: &FrameFacts, frame_values: &[(u8, i64)]) -> Result<(), String> {
     const RSP: usize = 4;
     let mut gpr = [Value::Other; 16];
     gpr[RSP] = Value::At(-(facts.stack_allocation as i64));
+    for &(register, value) in frame_values {
+        gpr[usize::from(register)] = Value::At(value);
+    }
     if let Some(frame) = &facts.frame {
         gpr[usize::from(frame.register)] = Value::At(frame.value);
     }
@@ -869,8 +1039,7 @@ fn replay_agrees(facts: &FrameFacts) -> Result<(), String> {
                 UnwindCode::SaveXmm128 { reg, disp, .. } => {
                     xmm[usize::from(reg)] = Some(facts.establisher_frame + i64::from(disp));
                 }
-                UnwindCode::PushMachframe { .. } => return Ok(()),
-                UnwindCode::Epilog { .. } => {}
+                UnwindCode::PushMachframe { .. } | UnwindCode::Epilog { .. } => {}
             }
         }
     }
@@ -941,6 +1110,14 @@ fn read_chain(
         let Some(parent) = parent else {
             return Ok(chain);
         };
+        // A parent with no info has none, as an entry with none has none —
+        // not the image's `MZ` read as a header (fix round 1, review M7).
+        if parent.unwind_info & !RUNTIME_FUNCTION_INDIRECT == 0 {
+            return Err(FrameFactsError::NoUnwindInfo {
+                base,
+                function,
+            });
+        }
         if parent.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             return Err(FrameFactsError::ChainedIndirect {
                 base,
