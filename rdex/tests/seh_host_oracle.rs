@@ -67,6 +67,8 @@
 //! it, and says so.
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+mod host_span;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod seh_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -132,41 +134,72 @@ const OCCUPY_ROLE_ENV: &str = "RDEX_SEH_ARENA_OCCUPIED_CHILD";
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
-    use seh_fixture::{ARENA_FIRST, ARENA_SIZE, ARENA_STRIDE, Arena, win32};
+    use seh_fixture::{ARENA_FIRST, ARENA_SIZE, ARENA_STRIDE, Arena};
     if !host_can_run_the_oracle() {
         return;
     }
     if std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
         let preferred = ARENA_FIRST + 20 * ARENA_STRIDE;
-        // SAFETY: a fresh reservation at an address this process has not
-        // placed anything at yet; never freed.
-        let taken = unsafe {
-            win32::VirtualAlloc(
-                preferred as *mut _,
-                ARENA_SIZE,
-                win32::MEM_RESERVE,
-                win32::PAGE_NOACCESS,
-            )
-        };
-        assert_eq!(
-            taken as u64, preferred,
-            "the child could not occupy {preferred:#x} first"
-        );
+        if std::env::var_os(seh_fixture::PREFERRED_SQUATTED_ENV).is_some() {
+            // A region ASLR placed in the middle of the arena's address,
+            // not at its start.
+            host_span::squat(
+                preferred + 0x20_0000,
+                0x10_0000,
+                seh_fixture::PREFERRED_SQUATTED_ENV,
+            );
+        }
+        // Held by this child or, where a region already sits in it, by that
+        // region: either keeps arena 20 off it (task SEH-PREFERRED-TAKEN-FLAKE).
+        let holding = host_span::hold(preferred, ARENA_SIZE as u64);
+        eprintln!("{}", holding.describe("seh arena 20"));
         let arena = Arena::new(20);
+        assert_ne!(
+            arena.base, preferred,
+            "arena 20 sits at its preferred address although the child held it"
+        );
         arena.host_fill(arena.base, 16, 0xc3);
         assert_eq!(arena.host_read(arena.base, 1), vec![0xc3]);
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+    the_arena_20_child_passes(&[]);
+}
+
+/// **An arena is placed when another region already holds part of its
+/// preferred address** (task SEH-PREFERRED-TAKEN-FLAKE): the child of the
+/// test above asserted that it got arena 20's address for itself, which a
+/// region ASLR placed there first would refuse.
+/// [`seh_fixture::PREFERRED_SQUATTED_ENV`] places one inside it first.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn an_arena_is_placed_when_another_region_already_holds_part_of_its_preferred_address() {
+    if !host_can_run_the_oracle() || std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
+        return;
+    }
+    let text = the_arena_20_child_passes(&[(seh_fixture::PREFERRED_SQUATTED_ENV, "1")]);
+    assert!(
+        text.contains("is already held by another region"),
+        "the squatted child did not report arena 20's address as already held:\n{text}"
+    );
+}
+
+/// Re-run [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
+/// as its child (with `extra_env`); it must pass. Returns its output.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn the_arena_20_child_passes(extra_env: &[(&str, &str)]) -> String {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+    command
         .args([
             "an_arena_is_placed_whatever_else_holds_its_preferred_address",
             "--exact",
             "--test-threads=1",
             "--nocapture",
         ])
-        .env(OCCUPY_ROLE_ENV, "1")
-        .output()
-        .expect("re-running this binary");
+        .env(OCCUPY_ROLE_ENV, "1");
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let output = command.output().expect("re-running this binary");
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -174,8 +207,16 @@ fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
     );
     assert!(
         output.status.success() && text.contains("1 passed"),
-        "with arena 20's preferred address taken, the child could not place arena 20:\n{text}"
+        "with arena 20's preferred address taken, the child could not place arena 20 ({}):\n{text}",
+        output.status
     );
+    assert!(
+        text.contains("seh arena 20: the preferred span")
+            && (text.contains("is occupied by us")
+                || text.contains("is already held by another region")),
+        "the child did not say who holds arena 20's preferred address:\n{text}"
+    );
+    text
 }
 
 /// **Every case passes with its arena away from its preferred address**
@@ -218,6 +259,51 @@ fn every_case_passes_with_its_preferred_span_already_held_by_another_region() {
     );
 }
 
+/// **The walk survives an allocation landing inside a free part between
+/// its query and its reservation** (task SEH-PREFERRED-TAKEN-FLAKE, review
+/// m1): another thread's allocation can land in the middle of the part the
+/// walk just found free, so the part's reservation is refused while the
+/// part's first page is still free. The walk must ask again and hold the
+/// span, reporting the newcomer as held, and never call the part free.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn the_span_walk_holds_a_span_an_allocation_lands_in_mid_walk() {
+    // A span of its own, clear of every arena's: 0x5_0000_0000, 16 MiB.
+    const SPAN: u64 = 0x5_0000_0000;
+    const SIZE: u64 = 0x100_0000;
+    if !host_can_run_the_oracle() {
+        return;
+    }
+    let mut landed = None;
+    let holding = host_span::hold_with(SPAN, SIZE, |part| {
+        if landed.is_none() && part.end - part.base >= 2 * host_span::GRANULARITY {
+            let middle =
+                (part.base + (part.end - part.base) / 2).next_multiple_of(host_span::GRANULARITY);
+            host_span::squat(middle, host_span::GRANULARITY, "the mid-walk newcomer");
+            landed = Some(middle);
+        }
+    });
+    let middle = landed.expect("the walk found a free part to reserve");
+    assert!(
+        holding
+            .others
+            .iter()
+            .any(|region| region.base <= middle && middle < region.end),
+        "the newcomer at {middle:#x} is not reported held: {}",
+        holding.describe("mid-walk span")
+    );
+    // The whole span is held now: nothing in it is free.
+    let mut cursor = SPAN;
+    while cursor < SPAN + SIZE {
+        let region = host_span::query(cursor);
+        assert!(
+            !region.is_free() || region.end.min(SPAN + SIZE) - cursor < host_span::GRANULARITY,
+            "{region} is still free after the walk"
+        );
+        cursor = region.end;
+    }
+}
+
 /// Re-run this binary's cases under [`seh_fixture::PREFERRED_TAKEN_ENV`]
 /// (and `extra_env`), and hold the run to its intent: it passes, it says
 /// who holds the preferred span, and every arena it reports sits outside
@@ -234,7 +320,9 @@ fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -
             "--skip",
             "every_case_passes_with_its_preferred_span_already_held_by_another_region",
             "--skip",
-            "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+            "an_arena_is_placed_",
+            "--skip",
+            "the_span_walk_",
         ])
         .env(seh_fixture::PREFERRED_TAKEN_ENV, "1");
     for (name, value) in extra_env {
@@ -257,6 +345,35 @@ fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -
         output.status
     );
     let span_end = ARENA_FIRST + PREFERRED_SPAN_SIZE;
+    // Which arena a "seh arena <index>: ..." line is about.
+    let index_of = |line: &str| -> u64 {
+        line.split("seh arena ")
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|index| index.parse().ok())
+            .unwrap_or_else(|| panic!("an arena line without its index: {line}"))
+    };
+    // Every arena the child asked for, and every one it reports placed away:
+    // the same arenas, so that no arena escapes the address check below by
+    // not being reported, whatever the child's own assertion does.
+    let mut asked: Vec<u64> = text
+        .lines()
+        .filter(|line| line.contains(": asked for its arena"))
+        .map(index_of)
+        .collect();
+    let mut placed_at: Vec<u64> = text
+        .lines()
+        .filter(|line| line.contains("it sits at "))
+        .map(index_of)
+        .collect();
+    asked.sort_unstable();
+    placed_at.sort_unstable();
+    assert!(
+        !asked.is_empty() && asked == placed_at,
+        "the child asked for {} arena(s) {asked:?} but reported {} placed away from their preferred addresses {placed_at:?}:\n{text}",
+        asked.len(),
+        placed_at.len()
+    );
     let mut placed = 0usize;
     for line in text.lines().filter(|line| line.contains("it sits at ")) {
         let hex = line

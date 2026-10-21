@@ -53,6 +53,11 @@ const REVIEWED_ADDRESSES: &[(&str, &str, &str)] = &[
         "the neighbour of a fresh allocation; a taken address is retried at a fresh pair, 64 times",
     ),
     (
+        "rdex/tests/host_span/mod.rs",
+        "at as *mut _",
+        "the preferred-taken children's holder (seh and unwind arenas): a span walked with VirtualQuery, each free part reserved, a region already there counted as holding it; a refusal is queried again and only a part still free start to end is an error, and the squat hook accepts a taken address",
+    ),
+    (
         "rdex/tests/module_set_host_oracle.rs",
         "wanted as *mut c_void",
         "a search: a taken address moves to the next 64 KiB boundary, 256 times",
@@ -68,26 +73,6 @@ const REVIEWED_ADDRESSES: &[(&str, &str, &str)] = &[
         "the reservation above an arena placed a line before; a refusal releases the arena and the placement moves on",
     ),
     (
-        "rdex/tests/seh_fixture/mod.rs",
-        "ARENA_FIRST as *mut _",
-        "occupies the preferred span under RDEX_SEH_ARENAS_PREFERRED_TAKEN, before any arena exists, so every arena takes the fallback; a span another region already holds part of is walked instead",
-    ),
-    (
-        "rdex/tests/seh_fixture/mod.rs",
-        "start as *mut _",
-        "the walk of a preferred span another region holds part of: reserves each part VirtualQuery names free; a refusal is re-queried, and only a part still free is an error",
-    ),
-    (
-        "rdex/tests/seh_fixture/mod.rs",
-        "squat as *mut _",
-        "the RDEX_SEH_ARENAS_PREFERRED_SQUATTED test hook standing for a region ASLR placed in the preferred span; a taken address already serves, only a free one refused is an error",
-    ),
-    (
-        "rdex/tests/seh_host_oracle.rs",
-        "preferred as *mut _",
-        "the red test's child occupying arena 20's preferred address before any arena exists",
-    ),
-    (
         "rdex/tests/unwind_host_oracle.rs",
         "at as *mut _",
         "arena_span's one reservation: the preferred span, else wherever the host places it",
@@ -96,11 +81,6 @@ const REVIEWED_ADDRESSES: &[(&str, &str, &str)] = &[
         "rdex/tests/unwind_host_oracle.rs",
         "base as *mut _",
         "a commit inside this process's own reservation, which nothing else can take",
-    ),
-    (
-        "rdex/tests/unwind_host_oracle.rs",
-        "preferred as *mut _",
-        "the red test's child occupying arena 16's preferred address before any arena exists",
     ),
     (
         "rdex/tests/win32_abi_oracle.rs",

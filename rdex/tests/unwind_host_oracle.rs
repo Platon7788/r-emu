@@ -84,6 +84,8 @@
 //! own unwinder for its answers is the entire point.
 
 mod host_files;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod host_span;
 mod unwind_fixture;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -980,6 +982,13 @@ mod shim_oracle {
     /// before it reserves.
     const PREFERRED_TAKEN_ENV: &str = "RDEX_UNWIND_ARENAS_PREFERRED_TAKEN";
 
+    /// Set (to anything) beside [`PREFERRED_TAKEN_ENV`] or
+    /// [`OCCUPY_ROLE_ENV`]: before the child takes the preferred address, a
+    /// region of its own is reserved inside it, standing for an image, heap
+    /// or thread stack ASLR placed there first (task
+    /// SEH-PREFERRED-TAKEN-FLAKE).
+    const PREFERRED_SQUATTED_ENV: &str = "RDEX_UNWIND_ARENAS_PREFERRED_SQUATTED";
+
     /// **Every case passes with its arenas away from their preferred span**
     /// (task FLAKE-ROOT): the host's placement is held to the whole oracle,
     /// not to one arena. A re-run of this binary under
@@ -989,27 +998,90 @@ mod shim_oracle {
         if !super::host_can_run_the_oracle() || std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        the_oracle_passes_with_its_preferred_span_taken(&[]);
+    }
+
+    /// **Every case passes when another region already holds part of the
+    /// arenas' preferred span** (task SEH-PREFERRED-TAKEN-FLAKE): the child
+    /// of the test above asserted that it got the whole span for itself,
+    /// which a region ASLR placed inside it first would refuse; that region
+    /// already keeps the arenas off the span. [`PREFERRED_SQUATTED_ENV`]
+    /// places one there first.
+    #[test]
+    fn every_case_passes_with_their_preferred_span_already_held_by_another_region() {
+        if !super::host_can_run_the_oracle() || std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
+            return;
+        }
+        let text =
+            the_oracle_passes_with_its_preferred_span_taken(&[(PREFERRED_SQUATTED_ENV, "1")]);
+        assert!(
+            text.contains("is already held by another region"),
+            "the squatted child did not report the span as already held:\n{text}"
+        );
+    }
+
+    /// Re-run this binary's cases under [`PREFERRED_TAKEN_ENV`] (and
+    /// `extra_env`), and hold the run to its intent: it passes, it says who
+    /// holds the preferred span, and the one span its arenas sit in is
+    /// outside it. Returns the child's output.
+    fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -> String {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+        command
             .args([
                 "--nocapture",
                 "--skip",
-                "every_case_passes_with_its_arenas_away_from_their_preferred_span",
+                "every_case_passes_with_",
                 "--skip",
-                "an_arena_is_placed_whatever_else_holds_its_preferred_address",
+                "an_arena_is_placed_",
             ])
-            .env(PREFERRED_TAKEN_ENV, "1")
-            .output()
-            .expect("re-running this binary");
+            .env(PREFERRED_TAKEN_ENV, "1");
+        for (name, value) in extra_env {
+            command.env(name, value);
+        }
+        let output = command.output().expect("re-running this binary");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            output.status.success() && text.contains(" 0 failed") && text.contains("they sit at"),
+            output.status.success() && text.contains(" 0 failed"),
             "with the arenas away from their preferred span, the oracle did not pass ({}):\n{text}",
             output.status
         );
+        assert!(
+            text.contains("is occupied by us")
+                || text.contains("is already held by another region"),
+            "the child did not say who holds the preferred span ({}):\n{text}",
+            output.status
+        );
+        let span_end = ARENA_FIRST + ARENA_COUNT * ARENA_SIZE as u64;
+        let placed = the_arenas_span_lines(&text);
+        assert_eq!(
+            placed.len(),
+            1,
+            "the child must report the one span its arenas sit in, once:\n{text}"
+        );
+        assert!(
+            placed[0] + ARENA_COUNT * ARENA_SIZE as u64 <= ARENA_FIRST || placed[0] >= span_end,
+            "the arenas sit at {:#x}, overlapping their preferred span {ARENA_FIRST:#x}..{span_end:#x}:\n{text}",
+            placed[0]
+        );
+        text
+    }
+
+    /// The addresses of every "they sit at 0x…" line in a child's output.
+    fn the_arenas_span_lines(text: &str) -> Vec<u64> {
+        text.lines()
+            .filter_map(|line| line.split("they sit at ").nth(1).map(|rest| (line, rest)))
+            .map(|(line, rest)| {
+                rest.split_whitespace()
+                    .next()
+                    .and_then(|word| word.strip_prefix("0x"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .unwrap_or_else(|| panic!("a span line whose address does not parse: {line}"))
+            })
+            .collect()
     }
 
     /// The one reservation every arena is committed inside (task
@@ -1045,11 +1117,18 @@ mod shim_oracle {
             // so the whole run takes the host's placement (held by
             // `every_case_passes_with_its_arenas_away_from_their_preferred_span`).
             if std::env::var_os(PREFERRED_TAKEN_ENV).is_some() {
-                assert_eq!(
-                    reserve(ARENA_FIRST),
-                    ARENA_FIRST,
-                    "{PREFERRED_TAKEN_ENV} is set but the preferred span could not be occupied"
-                );
+                if std::env::var_os(PREFERRED_SQUATTED_ENV).is_some() {
+                    crate::host_span::squat(
+                        ARENA_FIRST + 5 * ARENA_SIZE as u64 + 0x10_0000,
+                        0x10_0000,
+                        PREFERRED_SQUATTED_ENV,
+                    );
+                }
+                // Held by this child or, where a region already sits in it,
+                // by that region: either keeps the arenas off it (task
+                // SEH-PREFERRED-TAKEN-FLAKE).
+                let holding = crate::host_span::hold(ARENA_FIRST, size as u64);
+                eprintln!("{}", holding.describe("unwind arenas"));
             }
             let preferred = reserve(ARENA_FIRST);
             if preferred == ARENA_FIRST {
@@ -1152,20 +1231,16 @@ mod shim_oracle {
         }
         if std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
             let preferred = ARENA_FIRST + 16 * ARENA_SIZE as u64;
-            // SAFETY: a fresh reservation at an address this process has
-            // not placed anything at yet; never freed.
-            let taken = unsafe {
-                win32::VirtualAlloc(
-                    preferred as *mut _,
-                    ARENA_SIZE,
-                    win32::MEM_RESERVE,
-                    win32::PAGE_NOACCESS,
-                )
-            };
-            assert_eq!(
-                taken as u64, preferred,
-                "the child could not occupy {preferred:#x} first"
-            );
+            if std::env::var_os(PREFERRED_SQUATTED_ENV).is_some() {
+                // A region ASLR placed in the middle of the arena's
+                // address, not at its start.
+                crate::host_span::squat(preferred + 0x20_0000, 0x10_0000, PREFERRED_SQUATTED_ENV);
+            }
+            // Held by this child or, where a region already sits in it, by
+            // that region: either keeps arena 16 off it (task
+            // SEH-PREFERRED-TAKEN-FLAKE).
+            let holding = crate::host_span::hold(preferred, ARENA_SIZE as u64);
+            eprintln!("{}", holding.describe("unwind arena 16"));
             // The failing case itself, host and guest, wherever its arena
             // now lies.
             let (theirs, ours) = restore_on_both_sides(16, CONTEXT_CONTROL_ONLY);
@@ -1176,18 +1251,49 @@ mod shim_oracle {
                 (theirs.rax, theirs.rbx, theirs.r15, theirs.flags),
                 "the shim lands where the host lands"
             );
+            assert_ne!(
+                arena_span() + 16 * ARENA_SIZE as u64,
+                preferred,
+                "arena 16 sits at its preferred address although the child held it"
+            );
             return;
         }
-        let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        the_arena_16_child_passes(&[]);
+    }
+
+    /// **An arena is placed when another region already holds part of its
+    /// preferred address** (task SEH-PREFERRED-TAKEN-FLAKE): the child of
+    /// the test above asserted that it got arena 16's address for itself,
+    /// which a region ASLR placed there first would refuse.
+    /// [`PREFERRED_SQUATTED_ENV`] places one inside it first.
+    #[test]
+    fn an_arena_is_placed_when_another_region_already_holds_part_of_its_preferred_address() {
+        if !super::host_can_run_the_oracle() || std::env::var_os(OCCUPY_ROLE_ENV).is_some() {
+            return;
+        }
+        let text = the_arena_16_child_passes(&[(PREFERRED_SQUATTED_ENV, "1")]);
+        assert!(
+            text.contains("is already held by another region"),
+            "the squatted child did not report arena 16's address as already held:\n{text}"
+        );
+    }
+
+    /// Re-run [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
+    /// as its child (with `extra_env`); it must pass. Returns its output.
+    fn the_arena_16_child_passes(extra_env: &[(&str, &str)]) -> String {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+        command
             .args([
                 "shim_oracle::an_arena_is_placed_whatever_else_holds_its_preferred_address",
                 "--exact",
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env(OCCUPY_ROLE_ENV, "1")
-            .output()
-            .expect("re-running this binary");
+            .env(OCCUPY_ROLE_ENV, "1");
+        for (name, value) in extra_env {
+            command.env(name, value);
+        }
+        let output = command.output().expect("re-running this binary");
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1195,8 +1301,16 @@ mod shim_oracle {
         );
         assert!(
             output.status.success() && text.contains("1 passed"),
-            "with arena 16's preferred address taken, the child could not place arena 16:\n{text}"
+            "with arena 16's preferred address taken, the child could not place arena 16 ({}):\n{text}",
+            output.status
         );
+        assert!(
+            text.contains("unwind arena 16: the preferred span")
+                && (text.contains("is occupied by us")
+                    || text.contains("is already held by another region")),
+            "the child did not say who holds arena 16's preferred address:\n{text}"
+        );
+        text
     }
 
     /// The counting pattern: every 8-byte slot at address `a` holds `a`.
