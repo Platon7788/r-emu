@@ -70,7 +70,17 @@ const REVIEWED_ADDRESSES: &[(&str, &str, &str)] = &[
     (
         "rdex/tests/seh_fixture/mod.rs",
         "ARENA_FIRST as *mut _",
-        "occupies the preferred span under RDEX_SEH_ARENAS_PREFERRED_TAKEN, before any arena exists, so every arena takes the fallback",
+        "occupies the preferred span under RDEX_SEH_ARENAS_PREFERRED_TAKEN, before any arena exists, so every arena takes the fallback; a span another region already holds part of is walked instead",
+    ),
+    (
+        "rdex/tests/seh_fixture/mod.rs",
+        "start as *mut _",
+        "the walk of a preferred span another region holds part of: reserves each part VirtualQuery names free; a refusal is re-queried, and only a part still free is an error",
+    ),
+    (
+        "rdex/tests/seh_fixture/mod.rs",
+        "squat as *mut _",
+        "the RDEX_SEH_ARENAS_PREFERRED_SQUATTED test hook standing for a region ASLR placed in the preferred span; a taken address already serves, only a free one refused is an error",
     ),
     (
         "rdex/tests/seh_host_oracle.rs",

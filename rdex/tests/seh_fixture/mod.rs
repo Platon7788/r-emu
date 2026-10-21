@@ -192,6 +192,21 @@ pub mod win32 {
     pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READWRITE: u32 = 0x04;
     pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    pub const MEM_FREE: u32 = 0x1_0000;
+
+    /// `MEMORY_BASIC_INFORMATION` (x64).
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct MemoryBasicInformation {
+        pub BaseAddress: usize,
+        pub AllocationBase: usize,
+        pub AllocationProtect: u32,
+        pub PartitionId: u16,
+        pub RegionSize: usize,
+        pub State: u32,
+        pub Protect: u32,
+        pub Type: u32,
+    }
 
     /// `LONG handler(EXCEPTION_POINTERS*)`, as the hand-assembled vectored
     /// handlers and the unhandled filter are shaped.
@@ -209,6 +224,11 @@ pub mod win32 {
             protect: u32,
         ) -> *mut c_void;
         pub fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+        pub fn VirtualQuery(
+            address: *const c_void,
+            info: *mut MemoryBasicInformation,
+            length: usize,
+        ) -> usize;
         pub fn RtlAddFunctionTable(table: *const u8, count: u32, base: u64) -> u8;
         pub fn AddVectoredExceptionHandler(first: u32, handler: VectoredHandler) -> *mut c_void;
         pub fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
@@ -295,14 +315,29 @@ pub const SYNTH_DATA_PAGE: u32 = 0x7000;
 /// `every_case_passes_with_its_arena_away_from_its_preferred_address`).
 pub const PREFERRED_TAKEN_ENV: &str = "RDEX_SEH_ARENAS_PREFERRED_TAKEN";
 
+/// Set (to anything) beside [`PREFERRED_TAKEN_ENV`]: before the span is
+/// occupied, the fixture reserves [`SQUAT_STRIDES`] strides inside it as a
+/// separate region, standing for an image or heap ASLR placed there first
+/// (task SEH-PREFERRED-TAKEN-FLAKE: 2 of 500 children found the span held).
+pub const PREFERRED_SQUATTED_ENV: &str = "RDEX_SEH_ARENAS_PREFERRED_SQUATTED";
+
+/// Where the squat under [`PREFERRED_SQUATTED_ENV`] starts, in strides
+/// from [`ARENA_FIRST`], and how many strides it covers.
+const SQUAT_FIRST_STRIDE: u64 = 3;
+const SQUAT_STRIDES: u64 = 2;
+
 /// How many attempts the fallback placement makes before it gives up.
 const FALLBACK_ATTEMPTS: usize = 64;
 
 impl Arena {
     pub fn new(index: u64) -> Self {
         let preferred = ARENA_FIRST + index * ARENA_STRIDE;
-        occupy_the_preferred_span_if_asked();
+        let span_held = occupy_the_preferred_span_if_asked();
         if let Some(arena) = Self::place(preferred) {
+            assert!(
+                !span_held,
+                "{PREFERRED_TAKEN_ENV} is set and the preferred span is held whole, yet arena {index} was placed at its preferred address {preferred:#x}"
+            );
             return arena;
         }
         // The preferred address is taken (task FLAKE-ROOT): an allocation
@@ -422,35 +457,166 @@ impl Arena {
     }
 }
 
-/// Under [`PREFERRED_TAKEN_ENV`]: reserve the whole preferred span once,
-/// before any arena, so every arena takes the fallback placement.
-fn occupy_the_preferred_span_if_asked() {
-    static OCCUPIED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    OCCUPIED.get_or_init(|| {
+/// Under [`PREFERRED_TAKEN_ENV`]: hold the whole preferred span once,
+/// before any arena, so every arena takes the fallback placement. Returns
+/// whether the span is held (that is, whether the variable is set).
+///
+/// The span is held either by this reservation or, where another region
+/// already sits in it, by that region (task SEH-PREFERRED-TAKEN-FLAKE: 2 of
+/// 500 children found something ASLR placed there and failed before any
+/// case ran). Either way no arena can take its preferred address, which is
+/// the run's intent; the child says which on stderr, and the parent reads
+/// it. Only a part of the span that is free and still cannot be reserved is
+/// an error, named with its `GetLastError`.
+fn occupy_the_preferred_span_if_asked() -> bool {
+    static OCCUPIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OCCUPIED.get_or_init(|| {
         if std::env::var_os(PREFERRED_TAKEN_ENV).is_none() {
-            return;
+            return false;
         }
-        let size = (FALLBACK_SPAN_ARENAS * ARENA_STRIDE) as usize;
+        if std::env::var_os(PREFERRED_SQUATTED_ENV).is_some() {
+            squat_inside_the_preferred_span();
+        }
+        let end = ARENA_FIRST + PREFERRED_SPAN_SIZE;
         // SAFETY: a reservation at the preferred span, never freed; nothing
         // in this process has placed an arena yet.
         let taken = unsafe {
             win32::VirtualAlloc(
                 ARENA_FIRST as *mut _,
-                size,
+                PREFERRED_SPAN_SIZE as usize,
                 win32::MEM_RESERVE,
                 win32::PAGE_NOACCESS,
             )
         };
-        assert_eq!(
-            taken as u64, ARENA_FIRST,
-            "{PREFERRED_TAKEN_ENV} is set but the preferred span at {ARENA_FIRST:#x} could not be occupied"
+        if taken as u64 == ARENA_FIRST {
+            eprintln!(
+                "seh arenas: the preferred span {ARENA_FIRST:#x}..{end:#x} is occupied by us"
+            );
+            return true;
+        }
+        let held = hold_the_free_parts_of_the_preferred_span(end);
+        assert!(
+            !held.is_empty(),
+            "{PREFERRED_TAKEN_ENV} is set, the preferred span {ARENA_FIRST:#x}..{end:#x} could not be reserved whole, and yet the walk found no region of it held"
         );
-    });
+        eprintln!(
+            "seh arenas: the preferred span {ARENA_FIRST:#x}..{end:#x} is already held by another region ({}); its free parts are occupied by us",
+            held.join(", ")
+        );
+        true
+    })
+}
+
+/// What `VirtualQuery` says of the region holding `address`.
+fn query(address: u64) -> win32::MemoryBasicInformation {
+    let mut info = win32::MemoryBasicInformation::default();
+    // SAFETY: `info` is a live, writable `MEMORY_BASIC_INFORMATION` of the
+    // length passed; the call only reads the address space.
+    let written = unsafe {
+        win32::VirtualQuery(
+            address as *const c_void,
+            &mut info,
+            std::mem::size_of::<win32::MemoryBasicInformation>(),
+        )
+    };
+    assert_ne!(
+        written,
+        0,
+        "VirtualQuery({address:#x}) failed (GetLastError = {})",
+        // SAFETY: reading the calling thread's last error.
+        unsafe { win32::GetLastError() }
+    );
+    info
+}
+
+/// Walk the preferred span with `VirtualQuery` and reserve every part of it
+/// that is free, so that the regions already there and these reservations
+/// hold it whole. Returns the regions found held, as text. A free part that
+/// cannot be reserved, and is still free when asked again, panics with its
+/// `GetLastError`.
+fn hold_the_free_parts_of_the_preferred_span(end: u64) -> Vec<String> {
+    const GRANULARITY: u64 = 0x1_0000;
+    let mut held = Vec::new();
+    let mut cursor = ARENA_FIRST;
+    let mut refusals = 0;
+    while cursor < end {
+        let info = query(cursor);
+        let region_end = (info.BaseAddress as u64 + info.RegionSize as u64).min(end);
+        if info.State != win32::MEM_FREE {
+            held.push(format!(
+                "{cursor:#x}..{region_end:#x} state {:#x} type {:#x}",
+                info.State, info.Type
+            ));
+            cursor = region_end;
+            continue;
+        }
+        // An allocation starts on the 64 KiB granularity, as every
+        // arena's preferred address does; a free tail below the next
+        // boundary can hold neither.
+        let start = cursor.next_multiple_of(GRANULARITY);
+        if start >= region_end {
+            cursor = region_end;
+            continue;
+        }
+        // SAFETY: a reservation of a region `VirtualQuery` named free, never
+        // freed; nothing in this process has placed an arena yet.
+        let taken = unsafe {
+            win32::VirtualAlloc(
+                start as *mut _,
+                (region_end - start) as usize,
+                win32::MEM_RESERVE,
+                win32::PAGE_NOACCESS,
+            )
+        };
+        if taken as u64 == start {
+            cursor = region_end;
+            continue;
+        }
+        // SAFETY: reading the calling thread's last error.
+        let error = unsafe { win32::GetLastError() };
+        refusals += 1;
+        // Something may have been placed there between the query and the
+        // reservation; the next query sees it. Still free, it is an error.
+        assert!(
+            query(start).State != win32::MEM_FREE && refusals < 64,
+            "{PREFERRED_TAKEN_ENV} is set and {start:#x}..{region_end:#x} inside the preferred span is free, but it could not be reserved (GetLastError = {error})"
+        );
+    }
+    held
+}
+
+/// Under [`PREFERRED_SQUATTED_ENV`]: reserve strides inside the preferred
+/// span as a region of their own, the way an image or heap ASLR placed
+/// would sit there. Something already there serves the same.
+fn squat_inside_the_preferred_span() {
+    let squat = ARENA_FIRST + SQUAT_FIRST_STRIDE * ARENA_STRIDE;
+    // SAFETY: a reservation inside the preferred span, never freed,
+    // standing for a region another allocator placed there.
+    let taken = unsafe {
+        win32::VirtualAlloc(
+            squat as *mut _,
+            (SQUAT_STRIDES * ARENA_STRIDE) as usize,
+            win32::MEM_RESERVE,
+            win32::PAGE_NOACCESS,
+        )
+    };
+    if taken as u64 == squat {
+        return;
+    }
+    // SAFETY: reading the calling thread's last error.
+    let error = unsafe { win32::GetLastError() };
+    assert!(
+        query(squat).State != win32::MEM_FREE,
+        "{PREFERRED_SQUATTED_ENV} is set but {squat:#x} is free and could not be reserved first (GetLastError = {error})"
+    );
 }
 
 /// How many strides [`occupy_the_preferred_span_if_asked`] covers: past
 /// every index a case uses.
 const FALLBACK_SPAN_ARENAS: u64 = 64;
+
+/// The bytes of the preferred span, from [`ARENA_FIRST`].
+pub const PREFERRED_SPAN_SIZE: u64 = FALLBACK_SPAN_ARENAS * ARENA_STRIDE;
 
 // ---------------------------------------------------------------------------
 // The guest

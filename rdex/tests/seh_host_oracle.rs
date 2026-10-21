@@ -192,27 +192,93 @@ fn every_case_passes_with_its_arena_away_from_its_preferred_address() {
     if !host_can_run_the_oracle() || std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some() {
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+    the_oracle_passes_with_its_preferred_span_taken(&[]);
+}
+
+/// **Every case passes when another region already holds part of the
+/// preferred span** (task SEH-PREFERRED-TAKEN-FLAKE): 2 of 500 children of
+/// the test above failed before any case ran, because something ASLR placed
+/// already sat in the span the child meant to occupy. That already keeps
+/// every arena off its preferred address, which is what the child is for.
+/// [`seh_fixture::PREFERRED_SQUATTED_ENV`] reserves strides inside the span
+/// as a separate region before the child occupies it.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn every_case_passes_with_its_preferred_span_already_held_by_another_region() {
+    if !host_can_run_the_oracle() || std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some() {
+        return;
+    }
+    let text = the_oracle_passes_with_its_preferred_span_taken(&[(
+        seh_fixture::PREFERRED_SQUATTED_ENV,
+        "1",
+    )]);
+    assert!(
+        text.contains("is already held by another region"),
+        "the squatted child did not report the span as already held:\n{text}"
+    );
+}
+
+/// Re-run this binary's cases under [`seh_fixture::PREFERRED_TAKEN_ENV`]
+/// (and `extra_env`), and hold the run to its intent: it passes, it says
+/// who holds the preferred span, and every arena it reports sits outside
+/// that span. Returns the child's output.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -> String {
+    use seh_fixture::{ARENA_FIRST, PREFERRED_SPAN_SIZE};
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+    command
         .args([
             "--nocapture",
             "--skip",
             "every_case_passes_with_its_arena_away_from_its_preferred_address",
             "--skip",
+            "every_case_passes_with_its_preferred_span_already_held_by_another_region",
+            "--skip",
             "an_arena_is_placed_whatever_else_holds_its_preferred_address",
         ])
-        .env(seh_fixture::PREFERRED_TAKEN_ENV, "1")
-        .output()
-        .expect("re-running this binary");
+        .env(seh_fixture::PREFERRED_TAKEN_ENV, "1");
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    let output = command.output().expect("re-running this binary");
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        output.status.success() && text.contains(" 0 failed") && text.contains("it sits at"),
+        output.status.success() && text.contains(" 0 failed"),
         "with every arena away from its preferred address, the oracle did not pass ({}):\n{text}",
         output.status
     );
+    assert!(
+        text.contains("is occupied by us") || text.contains("is already held by another region"),
+        "the child did not say who holds the preferred span ({}):\n{text}",
+        output.status
+    );
+    let span_end = ARENA_FIRST + PREFERRED_SPAN_SIZE;
+    let mut placed = 0usize;
+    for line in text.lines().filter(|line| line.contains("it sits at ")) {
+        let hex = line
+            .split("it sits at ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|word| word.strip_prefix("0x"))
+            .unwrap_or_else(|| panic!("an arena line without an address: {line}"));
+        let base = u64::from_str_radix(hex, 16).unwrap_or_else(|error| {
+            panic!("an arena line whose address does not parse ({error}): {line}")
+        });
+        assert!(
+            !(ARENA_FIRST..span_end).contains(&base),
+            "an arena sits inside the preferred span {ARENA_FIRST:#x}..{span_end:#x}: {line}\n{text}"
+        );
+        placed += 1;
+    }
+    assert!(
+        placed > 0,
+        "the child reported no arena placed away from its preferred address:\n{text}"
+    );
+    text
 }
 
 #[test]
