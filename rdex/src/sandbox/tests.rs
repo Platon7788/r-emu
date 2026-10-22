@@ -93,7 +93,8 @@ fn the_x64_thread_block_names_its_stack_itself_and_a_process_block() {
         let (_, top) = sandbox.stack();
         let want = match field {
             "StackBase" => top,
-            "StackLimit" => top - STACK_LIMIT_BELOW_TOP,
+            // The design's figure (task R22 §3.4), not the constant.
+            "StackLimit" => top - 0x4000,
             "Self" => sandbox.teb(),
             _ => sandbox.peb(),
         };
@@ -114,7 +115,7 @@ fn the_x86_thread_block_names_its_stack_itself_and_a_process_block() {
         let (_, top) = sandbox.stack();
         let want = match field {
             "StackBase" => top,
-            "StackLimit" => top - STACK_LIMIT_BELOW_TOP,
+            "StackLimit" => top - 0x4000,
             "Self" => sandbox.teb(),
             _ => sandbox.peb(),
         };
@@ -171,6 +172,35 @@ fn a_write_to_the_process_block_ends_the_run() {
         panic!("a write to the read-only process block faults: {run:?}");
     };
     assert!(why.starts_with("a write of 1 byte(s) at "), "{why}");
+}
+
+/// A write or a fetch is never what maps the process block's page (only a
+/// read is), and its refusal names the block rather than calling it outside
+/// the sandbox (review M-3).
+#[test]
+fn a_write_or_a_fetch_before_any_read_of_the_process_block_names_it() {
+    // mov rax, gs:[60h]; mov [rax], al; ret
+    let mut write = read_gs(0x60);
+    write.pop();
+    write.extend_from_slice(&[0x88, 0x00, 0xC3]);
+    // mov rax, gs:[60h]; jmp rax
+    let mut fetch = read_gs(0x60);
+    fetch.pop();
+    fetch.extend_from_slice(&[0xFF, 0xE0]);
+    for (code, what) in [(write, "a write"), (fetch, "a fetch")] {
+        let (run, sandbox) = run64(&code);
+        let Ending::Fault(why) = &run.ending else {
+            panic!("{what} to the process block faults: {run:?}");
+        };
+        assert!(
+            why.starts_with(&format!("{what} of "))
+                && why.ends_with(&format!(
+                    "at {:#x}, the sandbox's process block, which is read-only and not executable",
+                    sandbox.peb()
+                )),
+            "{why}"
+        );
+    }
 }
 
 // ===========================================================================
@@ -312,6 +342,25 @@ fn the_processor_feature_test_is_listed_only_for_pf_fastfail_available() {
     assert_eq!(call_import32(10, &kernel32), None);
 }
 
+/// System32 DLLs linked through the API sets import the feature test from
+/// `api-ms-win-core-processthreads-l1-1-1` (review I-1, measured with
+/// dumpbin on `AccountHealth.dll` and `aadcloudap.dll`).
+#[test]
+fn the_processor_feature_test_through_its_api_set_is_listed() {
+    let imports = one_import(
+        "api-ms-win-core-processthreads-l1-1-1.dll",
+        "IsProcessorFeaturePresent",
+    );
+    assert_eq!(
+        call_import64(23, &imports),
+        Some(ListedEnding::ProcessorFeatureTest)
+    );
+    assert_eq!(
+        call_import32(23, &imports),
+        Some(ListedEnding::ProcessorFeatureTest)
+    );
+}
+
 #[test]
 fn raise_fail_fast_exception_is_listed() {
     let imports = one_import("KERNEL32.dll", "RaiseFailFastException");
@@ -335,7 +384,7 @@ fn an_unlisted_import_is_no_listed_ending() {
 
 #[test]
 fn the_listed_imports_are_matched_by_library_and_function() {
-    let cases: [(&str, u64, Option<ListedEnding>); 11] = [
+    let cases: [(&str, u64, Option<ListedEnding>); 12] = [
         (
             "KERNEL32.dll!IsProcessorFeaturePresent",
             23,
@@ -347,12 +396,18 @@ fn the_listed_imports_are_matched_by_library_and_function() {
             Some(ListedEnding::ProcessorFeatureTest),
         ),
         (
-            "api-ms-win-core-processorthreads-l1-1-0.dll!IsProcessorFeaturePresent",
+            "api-ms-win-core-processthreads-l1-1-1.dll!IsProcessorFeaturePresent",
             23,
             Some(ListedEnding::ProcessorFeatureTest),
         ),
         (
-            "api-ms-win-core-processorthreads-.dll!IsProcessorFeaturePresent",
+            "api-ms-win-core-processthreads-.dll!IsProcessorFeaturePresent",
+            23,
+            None,
+        ),
+        // No API set of this name exists (review I-1).
+        (
+            "api-ms-win-core-processorthreads-l1-1-0.dll!IsProcessorFeaturePresent",
             23,
             None,
         ),
@@ -499,6 +554,23 @@ fn a_run_records_each_encoding_it_executed_once() {
     let mut names: Vec<String> = run.encodings.iter().map(Encoding::name).collect();
     names.sort();
     assert_eq!(names, ["Nopd", "Retnq"]);
+}
+
+/// The record decodes each image instruction once however often the run
+/// executes it: the work meter counts the decodes (review M-2, `visited`).
+#[test]
+fn an_instruction_executed_many_times_is_decoded_once() {
+    let code = [
+        0xB9, 0x64, 0x00, 0x00, 0x00, // mov ecx, 100
+        0xFF, 0xC9, // loop: dec ecx
+        0x75, 0xFC, // jnz loop
+        0xC3, // ret
+    ];
+    let ((run, _), work) = crate::work_meter::measure(|| run64(&code));
+    returned(&run);
+    assert_eq!(run.steps, 1 + 2 * 100 + 1);
+    assert_eq!(run.encodings.len(), 4);
+    assert_eq!(work.decoded, 4, "one decode per distinct instruction");
 }
 
 #[test]

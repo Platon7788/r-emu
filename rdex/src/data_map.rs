@@ -62,11 +62,20 @@
 //! `__dyn_tls_init` is a TLS callback that takes no table argument. Each
 //! candidate is run in remu64, in a sandbox with every import stubbed and
 //! fixed step and page budgets, on sentinel tables it must walk in order
-//! (`data_map/certificate.rs`, run in `sandbox.rs`). A certified function makes the calls that
-//! pass it a table's bounds a consumer source, so the table can reach
-//! `Proven` by the same three-source rule; the local `atexit` wrapper is
-//! identified the same way. A candidate that fails is a `PE0250`, and one
-//! whose run reached a budget also leaves the map partial.
+//! (`data_map/certificate.rs`, run in `sandbox.rs`). A certified function
+//! makes the calls that pass it a table's bounds a consumer source, so the
+//! table can reach `Proven` by the same three-source rule; the local
+//! `atexit` wrapper is identified the same way. A candidate that fails is a
+//! `PE0250`, and one whose run reached a budget also leaves the map partial.
+//!
+//! Since task R22 S1 the sandbox's thread block carries plausible fields
+//! (`StackBase`, `StackLimit`, `Self`, a zeroed process block) for these
+//! runs too, so a candidate that tests its environment finds one; any
+//! sandbox stays detectable by code written to detect it. On 726 images
+//! (the class-witness binaries and a sample of System32, SysWOW64, VS and
+//! Git executables; the S1 review, 2026-10-23) the map's wrappers, tables
+//! and diagnostics were byte-identical with the old thread block and the
+//! new.
 //! [`DataMapOptions::emulation_certificates`]`(false)` turns all of it off.
 //!
 //! # Sources (task K3e: the initializers)

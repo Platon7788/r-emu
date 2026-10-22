@@ -8,6 +8,10 @@
 //! image paged in read-only, every import a stub that ends the run, a page
 //! of sentinels and tripwires, a synthetic table, a stack and a thread
 //! block. This module lays each certificate's inputs and judges its runs.
+//! The thread block's plausible fields (`StackBase`, `StackLimit`, `Self`,
+//! a zeroed process block) apply to these runs too; a 726-image comparison
+//! against the old block, which held only the TLS array, gave byte-identical
+//! data map output (the R22 S1 review, 2026-10-23).
 //!
 //! # The certificates
 //!

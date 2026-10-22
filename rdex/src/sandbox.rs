@@ -140,16 +140,23 @@ pub(crate) const PF_FASTFAIL_AVAILABLE: u64 = 23;
 /// the libraries each may come from, lowercase, `.dll` dropped; a name
 /// ending in `-` is a prefix (an API set's versions).
 ///
-/// The library lists are from the documentation and memory, not measured;
-/// R22 S0b measures them on the PDB-named bodies.
+/// The lists were measured on this host (the R22 S1 review, 2026-10-23:
+/// dumpbin 14.52 over the export tables at both widths, and the SDK
+/// 10.0.28000 umbrella import libraries):
+/// * `kernelbase` exports both functions;
+/// * `kernel32` exports `IsProcessorFeaturePresent` and forwards
+///   `RaiseFailFastException` to `kernelbase`;
+/// * `ntdll` exports neither, so it is not listed;
+/// * the SDK maps `IsProcessorFeaturePresent` to
+///   `api-ms-win-core-processthreads-l1-1-1` (System32 DLLs import it from
+///   there) and `RaiseFailFastException` to
+///   `api-ms-win-core-errorhandling-l1-1-2`.
+///
+/// Which of them a real CRT body reaches is R22 S0b's measurement.
 pub(crate) const FAST_FAIL_IMPORTS: [(&str, &[&str]); 2] = [
     (
         "IsProcessorFeaturePresent",
-        &[
-            "kernel32",
-            "kernelbase",
-            "api-ms-win-core-processorthreads-",
-        ],
+        &["kernel32", "kernelbase", "api-ms-win-core-processthreads-"],
     ),
     (
         "RaiseFailFastException",
@@ -1215,7 +1222,23 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
         }
         let last = address.saturating_add(size.max(1) as u64 - 1);
         let peb = self.sandbox.peb;
-        if kind == AccessKind::Read && address >= peb && last < peb.saturating_add(PAGE) {
+        let in_peb = address >= peb && last < peb.saturating_add(PAGE);
+        if in_peb && kind != AccessKind::Read {
+            // Only a read maps the page; a write or a fetch never would.
+            let what = if kind == AccessKind::Write {
+                "a write"
+            } else {
+                "a fetch"
+            };
+            self.end(
+                engine,
+                Ending::Fault(format!(
+                    "{what} of {size} byte(s) at {address:#x}, the sandbox's process block, which is read-only and not executable"
+                )),
+            );
+            return Ok(FaultOutcome::Stop);
+        }
+        if in_peb {
             return match self.page_in_peb(engine) {
                 Ok(true) => Ok(FaultOutcome::Handled),
                 Ok(false) => {
@@ -1289,6 +1312,9 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
         _size: usize,
     ) -> remu64::Result<()> {
         let rcx = engine.reg_read(Register::RCX);
+        // The mask is likely equivalent in Mode32, where a 32-bit write
+        // leaves `rcx`'s upper half clear (review M-2 found the mutant that
+        // drops it surviving); it stays as the statement of what `code` is.
         let code = if self.sandbox.is_64() {
             rcx
         } else {
