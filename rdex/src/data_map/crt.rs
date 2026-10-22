@@ -77,7 +77,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use object::pe;
 
 use super::arbiter::Claim;
-use super::certificate::{self, Role, Sandbox, Verdict};
+use super::certificate::{self, Role, Verdict};
 use super::{
     CrtEntry, CrtSearch, CrtTable, CrtTableKind, CrtTables, CrtWrapper, CrtWrapperRole, ItemExtent,
     ItemKind, PartialReason,
@@ -97,6 +97,7 @@ use crate::limits::{
 use crate::pe_image::PeImage;
 use crate::pe_imports::{ImportName, PeImport};
 use crate::pointer_tables::{PtrTable, TableShape};
+use crate::sandbox::Sandbox;
 
 /// The PE0249 findings one table lists slot by slot; the rest are counted.
 const LISTED: usize = 8;
@@ -1620,9 +1621,9 @@ impl<'i, 'a> Certifier<'i, 'a> {
             return Ok(None);
         }
         self.run += 1;
-        let sandbox = self
-            .sandbox
-            .get_or_insert_with(|| Sandbox::new(self.inputs.image, self.inputs.imports));
+        let sandbox = self.sandbox.get_or_insert_with(|| {
+            Sandbox::new(self.inputs.image, self.inputs.imports).map_err(Verdict::from)
+        });
         let verdict = match sandbox {
             Err(verdict) => verdict.clone(),
             Ok(sandbox) => match want {
@@ -1833,7 +1834,7 @@ impl<'i, 'a> Certifier<'i, 'a> {
                     has
                 }
                 Err(why) => {
-                    self.sandbox = Some(Err(why));
+                    self.sandbox = Some(Err(why.into()));
                     false
                 }
             },

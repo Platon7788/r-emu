@@ -120,9 +120,13 @@ pub const READ_BUDGET: u64 = MAX_DATA_STRING_SCAN_BYTES
 
 /// The declared budgets on instructions decoded: the initializer flow's
 /// steps (`MAX_INITIALIZER_FLOW_STEPS`) and one window's
-/// (`MAX_INITIALIZER_BYTES`). The code scans decode each code byte at most
-/// once a pass, a term linear in the held bytes.
-pub const DECODE_BUDGET: u64 = MAX_INITIALIZER_FLOW_STEPS + MAX_INITIALIZER_BYTES as u64;
+/// (`MAX_INITIALIZER_BYTES`), and the certificate sandbox's record of the
+/// encodings each run executes (task R22 S1: one decode per distinct
+/// instruction a run executes, so at most [`EMULATION_BUDGET`] over every
+/// run). The code scans decode each code byte at most once a pass, a term
+/// linear in the held bytes.
+pub const DECODE_BUDGET: u64 =
+    MAX_INITIALIZER_FLOW_STEPS + MAX_INITIALIZER_BYTES as u64 + EMULATION_BUDGET;
 
 /// The declared budget on instructions emulated: every certificate run at
 /// its step budget (`MAX_CERTIFICATE_STEPS`, the run that reaches it

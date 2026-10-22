@@ -1905,17 +1905,20 @@ pub const MAX_CRT_CERTIFICATES: usize = 16;
 /// forty times the largest run. A run that reaches the budget is no certificate:
 /// a `PE0250` names the instructions executed, and the map is partial.
 ///
-/// Enforced by `data_map/certificate.rs`.
+/// Enforced by `data_map/certificate.rs`'s runs, in `sandbox.rs` (moved
+/// there by task R22 S1).
 pub const MAX_CERTIFICATE_STEPS: u64 = 4096;
 
 /// The most 4 KiB pages one certificate run maps (task K3d): 512, 2 MiB —
 /// the sandbox's own 20 (sentinels, table, thread block, TLS array, a
 /// 64 KiB stack), the copy of the image's TLS template, and the image's
-/// pages, paged in on first touch (a witness run touches under ten). A run
-/// that reaches it is no certificate: a `PE0250` names the pages mapped,
-/// and the map is partial.
+/// pages, paged in on first touch (a witness run touches under ten), and
+/// the zeroed process block's page when a run reads it (task R22 S1). A
+/// run that reaches it is no certificate: a `PE0250` names the pages
+/// mapped, and the map is partial.
 ///
-/// Enforced by `data_map/certificate.rs`.
+/// Enforced by `data_map/certificate.rs`'s runs, in `sandbox.rs` (moved
+/// there by task R22 S1).
 pub const MAX_CERTIFICATE_PAGES: usize = 512;
 
 /// The most sentinels one certificate run lays in its sandbox (task K3d;
@@ -1925,7 +1928,8 @@ pub const MAX_CERTIFICATE_PAGES: usize = 512;
 /// own slots, one sentinel each; a table of more slots is not run, and the
 /// candidate is refused with a `PE0250` naming the slots counted.
 ///
-/// Enforced by `data_map/certificate.rs`.
+/// Enforced by `data_map/certificate.rs` (the `__dyn_tls_init` refusal);
+/// the sentinels are laid by `sandbox.rs` (task R22 S1).
 pub const MAX_CERTIFICATE_SENTINELS: usize = 192;
 
 /// The most distinct data addresses the data map keeps from the code (task

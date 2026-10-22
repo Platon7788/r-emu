@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use super::*;
 
-use crate::data_map::certificate::{self, Role, Sandbox, Verdict};
+use crate::data_map::certificate::{self, Role, Verdict};
 use crate::data_map::crt;
 use crate::data_map::globals::{self, Limits};
 use crate::diagnostics::{INITIALIZER_CLASS_CONTESTED, INITIALIZER_CLASS_OPEN};
@@ -17,6 +17,7 @@ use crate::rtti::{
     RttilessVTable, Slot, SlotKind, SymbolSource, TypeDescriptorId, TypeInfo, VTable, VTableEnd,
     VTableHeader, VTableId, VTableKind,
 };
+use crate::sandbox::Sandbox;
 
 fn rel(target: u32, next: u32) -> [u8; 4] {
     ((i64::from(target) - i64::from(next)) as i32).to_le_bytes()

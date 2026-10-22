@@ -73,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
 
 use super::arbiter::{Claim, Word};
-use super::certificate::{self, Role, Sandbox, Verdict};
+use super::certificate::{self, Role, Verdict};
 use super::crt::{fixed_address, gpr, is_crt_library, writes_implicitly};
 use super::sources::display_name;
 use super::{
@@ -100,6 +100,7 @@ use crate::pe_imports::{ImportName, PeImport};
 use crate::rtti::code_scan::{FunctionEnd, StoreBase, ThisArg, scan_function};
 use crate::rtti::scan::Module;
 use crate::rtti::{ClassId, PeRttiError, RecoverOptions, TypeInfo};
+use crate::sandbox::Sandbox;
 use crate::virtual_calls::ClassKey;
 
 /// What the search reads.
@@ -921,7 +922,7 @@ impl Search<'_, '_, '_> {
         let imports = self.inputs.imports;
         let sandbox = self
             .sandbox
-            .get_or_insert_with(|| Sandbox::new(image, imports));
+            .get_or_insert_with(|| Sandbox::new(image, imports).map_err(Verdict::from));
         let verdict = match sandbox {
             Err(verdict) => verdict.clone(),
             Ok(sandbox) => certificate::certify_vector_constructor(sandbox, entry, checkpoint)?,

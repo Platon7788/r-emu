@@ -10,10 +10,16 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::function_map::test_image::{self, CODE, RDATA};
 
-/// The data map's own sources and the code scan it runs, without tests.
+/// The data map's own sources, the code scan it runs and the sandbox its
+/// certificates run in (`sandbox.rs`, moved out of `data_map` by task R22
+/// S1), without tests.
 fn metered_sources() -> Vec<(String, String)> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut paths: Vec<PathBuf> = vec![src.join("data_map.rs"), src.join("rtti/code_scan.rs")];
+    let mut paths: Vec<PathBuf> = vec![
+        src.join("data_map.rs"),
+        src.join("rtti/code_scan.rs"),
+        src.join("sandbox.rs"),
+    ];
     for entry in std::fs::read_dir(src.join("data_map")).expect("src/data_map") {
         let path = entry.expect("an entry").path();
         if path.extension().and_then(|e| e.to_str()) == Some("rs")
@@ -113,13 +119,13 @@ fn every_image_read_and_decode_in_the_data_map_is_metered() {
         metered >= 20,
         "{metered} metered calls: the sources were not the data map's"
     );
-    let certificate = sources
+    let sandbox = sources
         .iter()
-        .find(|(name, _)| name == "data_map/certificate.rs")
-        .expect("the certificate's source");
+        .find(|(name, _)| name == "sandbox.rs")
+        .expect("the certificate sandbox's source");
     assert!(
-        certificate.1.contains("work_meter::emulated(1)"),
-        "the certificate's code hook charges each instruction it runs"
+        sandbox.1.contains("work_meter::emulated(1)"),
+        "the certificate sandbox's code hook charges each instruction it runs"
     );
 }
 

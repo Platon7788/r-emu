@@ -62,7 +62,7 @@
 //! `__dyn_tls_init` is a TLS callback that takes no table argument. Each
 //! candidate is run in remu64, in a sandbox with every import stubbed and
 //! fixed step and page budgets, on sentinel tables it must walk in order
-//! (`data_map/certificate.rs`). A certified function makes the calls that
+//! (`data_map/certificate.rs`, run in `sandbox.rs`). A certified function makes the calls that
 //! pass it a table's bounds a consumer source, so the table can reach
 //! `Proven` by the same three-source rule; the local `atexit` wrapper is
 //! identified the same way. A candidate that fails is a `PE0250`, and one

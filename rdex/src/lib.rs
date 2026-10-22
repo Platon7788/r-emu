@@ -174,6 +174,9 @@ pub mod producer;
 // Task FACADE4, VectRE request R19′: what a function's `UNWIND_INFO` proves
 // about its frame, the chain folded, through the one `UWOP_*` reader.
 pub mod frame_facts;
+// Task R22 S1: the certificate sandbox, moved down from `data_map` so the
+// CRT helper certificates can run in it. Crate-private.
+mod sandbox;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 

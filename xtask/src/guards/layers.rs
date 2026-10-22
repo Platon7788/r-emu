@@ -112,6 +112,10 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // folded (task FACADE4): reads through `pe_exception`, walks the
     // version-2 epilogues with `unwind`'s own rule.
     ("frame_facts", 2),
+    // The certificate sandbox: one function of an image run in remu64 on
+    // laid-out inputs (task K3d), moved down from `data_map` by task R22 S1
+    // so `data_map` and the CRT helper certificates share it.
+    ("sandbox", 2),
     // 3 execution: a process the engine runs, and the calls into it.
     ("address_space", 3),
     ("winapi", 3),

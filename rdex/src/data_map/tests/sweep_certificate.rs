@@ -8,9 +8,10 @@
 #[allow(unused_imports)]
 use super::*;
 
-use crate::data_map::certificate::{self, Role, SENTINELS, Sandbox, Verdict};
+use crate::data_map::certificate::{self, Role, Verdict};
 use crate::limits::{MAX_CERTIFICATE_PAGES, MAX_CERTIFICATE_STEPS};
 use crate::pe_imports::PeImport;
+use crate::sandbox::{SENTINELS, Sandbox};
 
 /// The PE32 test image's base (`test_image::build_file`).
 const BASE32: u64 = 0x1000_0000;

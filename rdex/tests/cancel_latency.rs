@@ -2999,6 +2999,9 @@ const CHECKPOINT_SOURCES: &[&str] = &[
     "src/rtti/msvc.rs",
     "src/rtti/rust.rs",
     "src/rtti/scan.rs",
+    // Task R22 S1: the certificate sandbox's run stride, moved out of
+    // `data_map/certificate.rs`.
+    "src/sandbox.rs",
     "src/virtual_calls.rs",
 ];
 
