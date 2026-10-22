@@ -384,12 +384,11 @@ mod tests {
         let stdout =
             "running 1 test\ntest a ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed\n";
         let stderr = "\nmemory allocation of 64 bytes failed\n";
-        let why = child_failed_saved("census-sibling-selftest", "stem", false, stdout, stderr)
-            .expect("a failed child");
-        let path = std::env::temp_dir().join(format!(
-            "census-sibling-selftest-failed-{}-stem.txt",
-            std::process::id()
-        ));
+        let census = fixture_census("selftest");
+        let why =
+            child_failed_saved(&census, "stem", false, stdout, stderr).expect("a failed child");
+        let path =
+            std::env::temp_dir().join(format!("{census}-failed-{}-stem.txt", std::process::id()));
         assert!(
             why.ends_with(&format!("full output: {}", path.display())),
             "{why}"
@@ -398,9 +397,43 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(saved.contains(stdout) && saved.contains(stderr), "{saved}");
         let ok = "test result: ok. 1 passed; 0 failed\n";
-        assert_eq!(
-            child_failed_saved("census-sibling-selftest", "ok", true, ok, ""),
-            None
+        assert_eq!(child_failed_saved(&census, "ok", true, ok, ""), None);
+    }
+
+    /// A census name for one run of one test here, unique to this process
+    /// and this call: `child_failed_saved` sweeps `<census>-failed-<any
+    /// pid>-<stem>`, so a fixed name let two processes running these tests
+    /// at once under one TEMP delete each other's files.
+    fn fixture_census(role: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("census-sibling-{role}-{}-{call}", std::process::id())
+    }
+
+    /// **A concurrent run of these tests cannot delete this run's files**:
+    /// in a gate the `differential` run and the mode32 census's re-run of
+    /// that same binary ran `a_saved_failure_replaces_the_earlier_one_for_its_census_and_stem`
+    /// at once under one TEMP, and one run's save swept the other's files
+    /// (`<census>-failed-<any pid>-<stem>`). Here another run's saved file
+    /// for the same test is written as that run would leave it, under a
+    /// pid not this one; this run's save must leave it alone.
+    #[test]
+    fn a_concurrent_run_of_these_tests_keeps_its_saved_file() {
+        let temp = std::env::temp_dir();
+        let (theirs, mine) = (fixture_census("bound"), fixture_census("bound"));
+        let their_file = temp.join(format!("{theirs}-failed-1-the_stem.txt"));
+        std::fs::write(&their_file, "theirs").expect("the other run's saved failure");
+        let failed = "test result: FAILED. 0 passed; 1 failed\n";
+        let why = child_failed_saved(&mine, "the_stem", false, failed, "").expect("failed");
+        let kept = their_file.exists();
+        let _ = std::fs::remove_file(&their_file);
+        let _ = std::fs::remove_file(
+            temp.join(format!("{mine}-failed-{}-the_stem.txt", std::process::id())),
+        );
+        assert!(
+            kept,
+            "this run's save removed another run's file {}: {why}",
+            their_file.display()
         );
     }
 
@@ -410,15 +443,15 @@ mod tests {
     #[test]
     fn a_saved_failure_replaces_the_earlier_one_for_its_census_and_stem() {
         let temp = std::env::temp_dir();
-        let census = "census-sibling-bound";
+        let census = fixture_census("bound");
         let older = temp.join(format!("{census}-failed-1-the_stem.txt"));
         let other_stem = temp.join(format!("{census}-failed-1-x_the_stem.txt"));
-        let other_census = temp.join("census-sibling-other-failed-1-the_stem.txt");
+        let other_census = temp.join(format!("{}-failed-1-the_stem.txt", fixture_census("other")));
         for path in [&older, &other_stem, &other_census] {
             std::fs::write(path, "old").expect("an earlier saved failure");
         }
         let failed = "test result: FAILED. 0 passed; 1 failed\n";
-        let why = child_failed_saved(census, "the_stem", false, failed, "").expect("failed");
+        let why = child_failed_saved(&census, "the_stem", false, failed, "").expect("failed");
         let mine = temp.join(format!(
             "{census}-failed-{}-the_stem.txt",
             std::process::id()
