@@ -99,7 +99,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const STRICT: &str = "RDEX_REQUIRE_CRT_HELPERS_ORACLE";
 
 /// Set to `1` to re-take the two records from this run.
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 const BLESS: &str = "RDEX_CRT_HELPERS_BLESS";
 
 static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
@@ -119,12 +119,11 @@ fn skip_decision(reason: &str, strict: bool) {
     eprintln!("skipping: {reason}");
 }
 
-#[allow(dead_code)]
 fn skip(reason: &str) {
     skip_decision(reason, strict());
 }
 
-#[allow(dead_code)]
+#[cfg(not(all(windows, target_arch = "x86_64", feature = "pdb-symbols")))]
 fn host_can_run_the_oracle() -> bool {
     if cfg!(all(
         windows,
@@ -204,6 +203,7 @@ impl Role {
         }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
     fn is_handler(self) -> bool {
         matches!(
             self,
@@ -214,6 +214,7 @@ impl Role {
         )
     }
 
+    #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
     fn is_probe(self) -> bool {
         matches!(
             self,
@@ -222,7 +223,6 @@ impl Role {
     }
 
     /// rdex's kind for the role.
-    #[allow(dead_code)]
     fn kind(self) -> rdex::crt_helpers::CrtHelperKind {
         use rdex::HandlerKind;
         use rdex::crt_helpers::CrtHelperKind as K;
@@ -242,7 +242,6 @@ impl Role {
 
     /// The role of an rdex kind; `None` for a kind this table has no row
     /// for (which the precision check calls wrong).
-    #[allow(dead_code)]
     fn of_kind(kind: &rdex::crt_helpers::CrtHelperKind) -> Option<Role> {
         Role::ALL.into_iter().find(|role| role.kind() == *kind)
     }
@@ -430,6 +429,7 @@ pub fn role_of_name(name: &str, width: Width) -> Option<Role> {
 }
 
 /// The role of a fixture body named in [`FIXTURE_ROLE_INSTANCES`].
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 fn fixture_role_of_name(name: &str, width: Width) -> Option<Role> {
     FIXTURE_ROLE_INSTANCES
         .iter()
@@ -441,7 +441,7 @@ fn fixture_role_of_name(name: &str, width: Width) -> Option<Role> {
 /// PDB gives an x86 body its decorated public (`@__security_check_cookie@4`)
 /// and its procedure's plain name (`__security_check_cookie`), and only the
 /// first may be undecorated.
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 fn role_of_pdb_name(name: &str, width: Width) -> Option<Role> {
     let plain = undecorate(name, width);
     role_of_name(plain, width)
@@ -506,6 +506,7 @@ fn the_role_name_table_reads_every_spelling() {
 // ---------------------------------------------------------------------------
 
 /// Which leg.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Leg {
     L1,
@@ -513,6 +514,7 @@ pub enum Leg {
 }
 
 /// Which pass.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Pass {
     Named,
@@ -522,7 +524,7 @@ pub enum Pass {
 /// The recall every (leg, pass, width, role) row is held to. **Not a
 /// measurement**: the design's target (§3.3), which slice S4 replaces with
 /// the ratchets it measures. On L2 it is expected to stay 1.0.
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 const RECALL_FLOOR: f64 = 1.0;
 
 /// The fewest instances each row's recall is computed over: the counts
@@ -533,7 +535,7 @@ const RECALL_FLOOR: f64 = 1.0;
 /// imports; blind: the `anchored` bodies.
 ///
 /// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.51.36231, the toolset find_tool yields on this host)
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 const MIN_DENOMINATORS: &[(Leg, Pass, Width, Role, usize)] = &[
     (Leg::L1, Pass::Named, Width::X64, Role::StackProbe, 16),
     (
@@ -650,7 +652,7 @@ const MIN_DENOMINATORS: &[(Leg, Pass, Width, Role, usize)] = &[
 /// these, both ways. L1 has no x86 balanced probe (MSVC x86 has none, and
 /// no MinGW image is in the leg), and SysWOW64's four `_alloca_probe_8`
 /// bodies are never called, so the blind pass has no anchored one.
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
     (Leg::L1, Pass::Named, Width::X86, Role::StackProbe),
     (Leg::L1, Pass::Blind, Width::X86, Role::StackProbe),
@@ -660,7 +662,7 @@ const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
 /// ntdll's exports whose names are roles, pinned from the export tables of
 /// this host's ntdll (x64 and x86). The x64 ntdll exports `__chkstk` only;
 /// the x86 one exports `_chkstk` and `_alloca_probe` at one address.
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 const NTDLL_REFERENCE_EXPORTS: &[(Width, &str)] = &[
     (Width::X64, "__chkstk"),
     (Width::X86, "_alloca_probe"),
@@ -671,7 +673,7 @@ const NTDLL_REFERENCE_EXPORTS: &[(Width, &str)] = &[
 
 /// The L2 matrix on the toolset `find_tool` yields: (source, build, label).
 /// Slice S0c adds the other MSVC toolsets and clang-cl.
-#[allow(dead_code)]
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 fn l2_matrix() -> Vec<(&'static str, cxx_fixture::Target, String)> {
     use cxx_fixture::Target;
     let mut matrix = Vec::new();
@@ -1420,9 +1422,11 @@ mod oracle {
 
     fn read_record_at(path: &Path) -> Record {
         let mut record = Record::default();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return record;
-        };
+        let text = host_files::read_to_string(path).unwrap_or_else(|failure| {
+            panic!(
+                "the record cannot be read ({failure}): a missing record gates nothing, so it is red; only {BLESS}=1 may start without one"
+            )
+        });
         for line in text
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -1540,10 +1544,11 @@ mod oracle {
         for (row, count) in &rows {
             eprintln!("  {row:?}: {count}");
         }
+        // A bless writes the record and then goes on: the floors below are
+        // not the record's, and a bless must not pass them unchecked.
         if std::env::var(BLESS).as_deref() == Ok("1") {
             write_record(leg, truths);
             eprintln!("{leg:?}: wrote {}", record_path(leg).display());
-            return;
         }
         // The caps and layouts, under a key the record holds.
         let record = read_record(leg);
