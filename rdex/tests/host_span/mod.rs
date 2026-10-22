@@ -17,6 +17,83 @@
 #![allow(dead_code)]
 
 use core::ffi::c_void;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The file a child's report lines go to, named by its parent (see
+/// [`report`] and [`ReportFile`]).
+pub const REPORT_ENV: &str = "RDEX_HOST_SPAN_REPORT";
+
+/// Say `line` to the parent that reads this child's report: one whole line,
+/// written once, to the file the parent named in [`REPORT_ENV`].
+///
+/// A child's stderr is no channel for a line its parent parses (task
+/// SEH-PREFERRED-TAKEN-FLAKE, the split line): `eprintln!` writes a line in
+/// pieces, and the default panic hook writes to the raw stderr without the
+/// lock `eprintln!` holds, so a case panicking on purpose in another thread
+/// (`strict_mode_panics_on_skip`) cut "seh arena 36: asked for its arena"
+/// into "seh arena " and "36: asked for its arena". The report file is
+/// written only here, under one lock, one `write_all` per line. Without the
+/// variable no parent reads the line, and it goes to stderr whole.
+pub fn report(line: &str) {
+    static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+    let whole = format!("{line}\n");
+    let Some(path) = std::env::var_os(REPORT_ENV) else {
+        let _ = std::io::stderr().lock().write_all(whole.as_bytes());
+        return;
+    };
+    let mut file = FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file = file.get_or_insert_with(|| {
+        // Append only to the file the parent made: a missing one is a
+        // failure, not a new file the parent would never read.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|error| {
+                panic!("opening the report file {path:?} the parent named: {error}")
+            })
+    });
+    file.write_all(whole.as_bytes())
+        .unwrap_or_else(|error| panic!("writing {line:?} to the report file {path:?}: {error}"));
+}
+
+/// The parent's side of [`report`]: an empty file of its own, created new
+/// under the temp directory, named for one child through [`REPORT_ENV`],
+/// read once the child has exited, and removed on drop.
+pub struct ReportFile(PathBuf);
+
+impl ReportFile {
+    pub fn new(who: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "rdex-span-report-{who}-{}-{serial}-{nanos}.txt",
+            std::process::id()
+        ));
+        std::fs::File::create_new(&path)
+            .unwrap_or_else(|error| panic!("creating the report file {path:?}: {error}"));
+        ReportFile(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Everything the child reported.
+    pub fn read(&self) -> String {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_else(|error| panic!("reading the report file {:?}: {error}", self.0))
+    }
+}
+
+impl Drop for ReportFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[allow(non_snake_case)]
 mod win32 {

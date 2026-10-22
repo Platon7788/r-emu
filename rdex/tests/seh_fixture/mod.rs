@@ -318,7 +318,7 @@ impl Arena {
         if span_held {
             // Read by the parent: each arena asked for must be reported
             // placed away from its preferred address.
-            eprintln!("seh arena {index}: asked for its arena");
+            say_asked(index);
         }
         if let Some(arena) = Self::place(preferred) {
             assert!(
@@ -358,10 +358,10 @@ impl Arena {
             // SAFETY: releasing the probe just reserved, by its base.
             unsafe { win32::VirtualFree(probe, 0, win32::MEM_RELEASE) };
             if let Some(arena) = Self::place(probe as u64) {
-                eprintln!(
+                host_span::report(&format!(
                     "seh arena {index}: its preferred address {preferred:#x} is taken in this process; it sits at {:#x}",
                     arena.base
-                );
+                ));
                 return arena;
             }
             // SAFETY: reading the calling thread's last error.
@@ -444,6 +444,12 @@ impl Arena {
     }
 }
 
+/// The line saying arena `index` was asked for, which the parent reads
+/// from the child's report (see [`host_span::report`]).
+pub fn say_asked(index: u64) {
+    host_span::report(&format!("seh arena {index}: asked for its arena"));
+}
+
 /// Under [`PREFERRED_TAKEN_ENV`]: hold the whole preferred span once,
 /// before any arena, so every arena takes the fallback placement. Returns
 /// whether the span is held (that is, whether the variable is set).
@@ -469,7 +475,7 @@ fn occupy_the_preferred_span_if_asked() -> bool {
             );
         }
         let holding = host_span::hold(ARENA_FIRST, PREFERRED_SPAN_SIZE);
-        eprintln!("{}", holding.describe("seh arenas"));
+        host_span::report(&holding.describe("seh arenas"));
         true
     })
 }

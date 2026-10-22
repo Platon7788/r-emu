@@ -1023,8 +1023,13 @@ mod shim_oracle {
     /// Re-run this binary's cases under [`PREFERRED_TAKEN_ENV`] (and
     /// `extra_env`), and hold the run to its intent: it passes, it says who
     /// holds the preferred span, and the one span its arenas sit in is
-    /// outside it. Returns the child's output.
+    /// outside it. Returns the child's report (see
+    /// [`crate::host_span::report`]): its stderr is shared with every case's
+    /// panic message, written without the lock `eprintln!` holds, so the
+    /// lines parsed here come from a file only the child's reporter writes,
+    /// and a line in it of no known kind is a failure.
     fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -> String {
+        let report = crate::host_span::ReportFile::new("unwind-preferred-taken");
         let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
         command
             .args([
@@ -1034,25 +1039,38 @@ mod shim_oracle {
                 "--skip",
                 "an_arena_is_placed_",
             ])
-            .env(PREFERRED_TAKEN_ENV, "1");
+            .env(PREFERRED_TAKEN_ENV, "1")
+            .env(crate::host_span::REPORT_ENV, report.path());
         for (name, value) in extra_env {
             command.env(name, value);
         }
         let output = command.output().expect("re-running this binary");
-        let text = format!(
+        let output_text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let text = report.read();
         assert!(
-            output.status.success() && text.contains(" 0 failed"),
-            "with the arenas away from their preferred span, the oracle did not pass ({}):\n{text}",
+            output.status.success() && output_text.contains(" 0 failed"),
+            "with the arenas away from their preferred span, the oracle did not pass ({}):\n{output_text}\nits report:\n{text}",
             output.status
         );
+        for line in text.lines() {
+            assert!(
+                line.starts_with("unwind arenas: the preferred span ")
+                    || line.starts_with("the arenas' preferred span at "),
+                "a report line of no known kind: {line:?}\n{text}"
+            );
+        }
         assert!(
-            text.contains("is occupied by us")
-                || text.contains("is already held by another region"),
-            "the child did not say who holds the preferred span ({}):\n{text}",
+            text.lines()
+                .filter(|line| line.starts_with("unwind arenas: the preferred span "))
+                .count()
+                == 1
+                && (text.contains("is occupied by us")
+                    || text.contains("is already held by another region")),
+            "the child did not report who holds the preferred span, once ({}):\n{text}",
             output.status
         );
         let span_end = ARENA_FIRST + ARENA_COUNT * ARENA_SIZE as u64;
@@ -1128,7 +1146,7 @@ mod shim_oracle {
                 // by that region: either keeps the arenas off it (task
                 // SEH-PREFERRED-TAKEN-FLAKE).
                 let holding = crate::host_span::hold(ARENA_FIRST, size as u64);
-                eprintln!("{}", holding.describe("unwind arenas"));
+                crate::host_span::report(&holding.describe("unwind arenas"));
             }
             let preferred = reserve(ARENA_FIRST);
             if preferred == ARENA_FIRST {
@@ -1141,9 +1159,9 @@ mod shim_oracle {
                 // SAFETY: reading the calling thread's last error.
                 unsafe { win32::GetLastError() }
             );
-            eprintln!(
+            crate::host_span::report(&format!(
                 "the arenas' preferred span at {ARENA_FIRST:#x} is taken in this process; they sit at {anywhere:#x}"
-            );
+            ));
             anywhere
         })
     }
@@ -1240,7 +1258,7 @@ mod shim_oracle {
             // that region: either keeps arena 16 off it (task
             // SEH-PREFERRED-TAKEN-FLAKE).
             let holding = crate::host_span::hold(preferred, ARENA_SIZE as u64);
-            eprintln!("{}", holding.describe("unwind arena 16"));
+            crate::host_span::report(&holding.describe("unwind arena 16"));
             // The failing case itself, host and guest, wherever its arena
             // now lies.
             let (theirs, ours) = restore_on_both_sides(16, CONTEXT_CONTROL_ONLY);
@@ -1279,8 +1297,10 @@ mod shim_oracle {
     }
 
     /// Re-run [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
-    /// as its child (with `extra_env`); it must pass. Returns its output.
+    /// as its child (with `extra_env`); it must pass. Returns its report
+    /// (see [`crate::host_span::report`]).
     fn the_arena_16_child_passes(extra_env: &[(&str, &str)]) -> String {
+        let report = crate::host_span::ReportFile::new("unwind-arena-16");
         let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
         command
             .args([
@@ -1289,7 +1309,8 @@ mod shim_oracle {
                 "--test-threads=1",
                 "--nocapture",
             ])
-            .env(OCCUPY_ROLE_ENV, "1");
+            .env(OCCUPY_ROLE_ENV, "1")
+            .env(crate::host_span::REPORT_ENV, report.path());
         for (name, value) in extra_env {
             command.env(name, value);
         }
@@ -1299,18 +1320,19 @@ mod shim_oracle {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        let reported = report.read();
         assert!(
             output.status.success() && text.contains("1 passed"),
-            "with arena 16's preferred address taken, the child could not place arena 16 ({}):\n{text}",
+            "with arena 16's preferred address taken, the child could not place arena 16 ({}):\n{text}\nits report:\n{reported}",
             output.status
         );
         assert!(
-            text.contains("unwind arena 16: the preferred span")
-                && (text.contains("is occupied by us")
-                    || text.contains("is already held by another region")),
-            "the child did not say who holds arena 16's preferred address:\n{text}"
+            reported.contains("unwind arena 16: the preferred span")
+                && (reported.contains("is occupied by us")
+                    || reported.contains("is already held by another region")),
+            "the child did not report who holds arena 16's preferred address:\n{reported}\nits output:\n{text}"
         );
-        text
+        reported
     }
 
     /// The counting pattern: every 8-byte slot at address `a` holds `a`.

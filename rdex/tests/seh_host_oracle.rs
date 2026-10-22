@@ -152,7 +152,7 @@ fn an_arena_is_placed_whatever_else_holds_its_preferred_address() {
         // Held by this child or, where a region already sits in it, by that
         // region: either keeps arena 20 off it (task SEH-PREFERRED-TAKEN-FLAKE).
         let holding = host_span::hold(preferred, ARENA_SIZE as u64);
-        eprintln!("{}", holding.describe("seh arena 20"));
+        host_span::report(&holding.describe("seh arena 20"));
         let arena = Arena::new(20);
         assert_ne!(
             arena.base, preferred,
@@ -184,9 +184,11 @@ fn an_arena_is_placed_when_another_region_already_holds_part_of_its_preferred_ad
 }
 
 /// Re-run [`an_arena_is_placed_whatever_else_holds_its_preferred_address`]
-/// as its child (with `extra_env`); it must pass. Returns its output.
+/// as its child (with `extra_env`); it must pass. Returns its report (see
+/// [`host_span::report`]).
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn the_arena_20_child_passes(extra_env: &[(&str, &str)]) -> String {
+    let report = host_span::ReportFile::new("seh-arena-20");
     let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
     command
         .args([
@@ -195,7 +197,8 @@ fn the_arena_20_child_passes(extra_env: &[(&str, &str)]) -> String {
             "--test-threads=1",
             "--nocapture",
         ])
-        .env(OCCUPY_ROLE_ENV, "1");
+        .env(OCCUPY_ROLE_ENV, "1")
+        .env(host_span::REPORT_ENV, report.path());
     for (name, value) in extra_env {
         command.env(name, value);
     }
@@ -205,18 +208,19 @@ fn the_arena_20_child_passes(extra_env: &[(&str, &str)]) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let reported = report.read();
     assert!(
         output.status.success() && text.contains("1 passed"),
-        "with arena 20's preferred address taken, the child could not place arena 20 ({}):\n{text}",
+        "with arena 20's preferred address taken, the child could not place arena 20 ({}):\n{text}\nits report:\n{reported}",
         output.status
     );
     assert!(
-        text.contains("seh arena 20: the preferred span")
-            && (text.contains("is occupied by us")
-                || text.contains("is already held by another region")),
-        "the child did not say who holds arena 20's preferred address:\n{text}"
+        reported.contains("seh arena 20: the preferred span")
+            && (reported.contains("is occupied by us")
+                || reported.contains("is already held by another region")),
+        "the child did not report who holds arena 20's preferred address:\n{reported}\nits output:\n{text}"
     );
-    text
+    reported
 }
 
 /// **Every case passes with its arena away from its preferred address**
@@ -307,10 +311,15 @@ fn the_span_walk_holds_a_span_an_allocation_lands_in_mid_walk() {
 /// Re-run this binary's cases under [`seh_fixture::PREFERRED_TAKEN_ENV`]
 /// (and `extra_env`), and hold the run to its intent: it passes, it says
 /// who holds the preferred span, and every arena it reports sits outside
-/// that span. Returns the child's output.
+/// that span. Returns the child's report (see [`host_span::report`]): its
+/// stderr is shared with every case's panic message, which the default hook
+/// writes without the lock `eprintln!` holds, so the lines the parent parses
+/// come from a file only the child's reporter writes, and a line in it that
+/// is none of the three kinds below is a failure.
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -> String {
     use seh_fixture::{ARENA_FIRST, PREFERRED_SPAN_SIZE};
+    let report = host_span::ReportFile::new("seh-preferred-taken");
     let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
     command
         .args([
@@ -323,42 +332,54 @@ fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -
             "an_arena_is_placed_",
             "--skip",
             "the_span_walk_",
+            "--skip",
+            "every_arena_line_reaches_the_parent_whole_",
         ])
-        .env(seh_fixture::PREFERRED_TAKEN_ENV, "1");
+        .env(seh_fixture::PREFERRED_TAKEN_ENV, "1")
+        .env(host_span::REPORT_ENV, report.path());
     for (name, value) in extra_env {
         command.env(name, value);
     }
     let output = command.output().expect("re-running this binary");
-    let text = format!(
+    let output_text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let text = report.read();
     assert!(
-        output.status.success() && text.contains(" 0 failed"),
-        "with every arena away from its preferred address, the oracle did not pass ({}):\n{text}",
+        output.status.success() && output_text.contains(" 0 failed"),
+        "with every arena away from its preferred address, the oracle did not pass ({}):\n{output_text}\nits report:\n{text}",
         output.status
     );
+    let holder_lines = text
+        .lines()
+        .filter(|line| line.starts_with("seh arenas: the preferred span "))
+        .count();
     assert!(
-        text.contains("is occupied by us") || text.contains("is already held by another region"),
-        "the child did not say who holds the preferred span ({}):\n{text}",
+        holder_lines == 1
+            && (text.contains("is occupied by us")
+                || text.contains("is already held by another region")),
+        "the child did not report who holds the preferred span, once ({}):\n{text}",
         output.status
     );
     let span_end = ARENA_FIRST + PREFERRED_SPAN_SIZE;
-    // Which arena a "seh arena <index>: ..." line is about.
-    let index_of = |line: &str| -> u64 {
-        line.split("seh arena ")
-            .nth(1)
-            .and_then(|rest| rest.split(':').next())
-            .and_then(|index| index.parse().ok())
-            .unwrap_or_else(|| panic!("an arena line without its index: {line}"))
-    };
+    // Every line the child reported is one the parent knows.
+    for line in text.lines() {
+        assert!(
+            line.starts_with("seh arenas: the preferred span ")
+                || (line.starts_with("seh arena ")
+                    && (line.ends_with(": asked for its arena") || line.contains("it sits at "))),
+            "a report line of no known kind: {line:?}\n{text}"
+        );
+    }
+    let index_of = arena_index;
     // Every arena the child asked for, and every one it reports placed away:
     // the same arenas, so that no arena escapes the address check below by
     // not being reported, whatever the child's own assertion does.
     let mut asked: Vec<u64> = text
         .lines()
-        .filter(|line| line.contains(": asked for its arena"))
+        .filter(|line| line.ends_with(": asked for its arena"))
         .map(index_of)
         .collect();
     let mut placed_at: Vec<u64> = text
@@ -396,6 +417,97 @@ fn the_oracle_passes_with_its_preferred_span_taken(extra_env: &[(&str, &str)]) -
         "the child reported no arena placed away from its preferred address:\n{text}"
     );
     text
+}
+
+/// Which arena a "seh arena <index>: ..." line is about; a line without its
+/// index is a failure, never skipped.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn arena_index(line: &str) -> u64 {
+    line.split("seh arena ")
+        .nth(1)
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|index| index.parse().ok())
+        .unwrap_or_else(|| panic!("an arena line without its index: {line}"))
+}
+
+/// Set in the child of
+/// [`every_arena_line_reaches_the_parent_whole_while_another_thread_panics`].
+#[cfg(all(windows, target_arch = "x86_64"))]
+const LINE_RACE_ROLE_ENV: &str = "RDEX_SEH_ARENA_LINE_RACE_CHILD";
+
+/// How many "asked for its arena" lines that child says.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const LINE_RACE_LINES: u64 = 2000;
+
+/// **Every arena line reaches the parent whole while another thread
+/// panics** (task SEH-PREFERRED-TAKEN-FLAKE, the split line): in a publish
+/// gate the preferred-taken child's "seh arena 36: asked for its arena"
+/// reached the parent as "36: asked for its arena". The default panic hook
+/// writes to the raw stderr without the lock `eprintln!` holds, and
+/// `eprintln!` writes a line in pieces; `strict_mode_panics_on_skip` panics
+/// on purpose in that same child. The child here says its lines while a
+/// second thread panics under `catch_unwind`, and the parent requires every
+/// line, each once.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn every_arena_line_reaches_the_parent_whole_while_another_thread_panics() {
+    if std::env::var_os(LINE_RACE_ROLE_ENV).is_some() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = std::panic::catch_unwind(|| panic!("a panic beside the arena lines"));
+                }
+            });
+            for index in 0..LINE_RACE_LINES {
+                seh_fixture::say_asked(index);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        return;
+    }
+    if std::env::var_os(seh_fixture::PREFERRED_TAKEN_ENV).is_some() {
+        return;
+    }
+    let report = host_span::ReportFile::new("seh-line-race");
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args([
+            "every_arena_line_reaches_the_parent_whole_while_another_thread_panics",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(LINE_RACE_ROLE_ENV, "1")
+        .env(host_span::REPORT_ENV, report.path())
+        .output()
+        .expect("re-running this binary");
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && output_text.contains("1 passed"),
+        "the line-race child did not pass ({})",
+        output.status
+    );
+    let text = report.read();
+    let mut asked: Vec<u64> = text
+        .lines()
+        .map(|line| {
+            assert!(
+                line.starts_with("seh arena ") && line.ends_with(": asked for its arena"),
+                "a report line of no known kind: {line:?}"
+            );
+            arena_index(line)
+        })
+        .collect();
+    asked.sort_unstable();
+    assert_eq!(
+        asked,
+        (0..LINE_RACE_LINES).collect::<Vec<_>>(),
+        "the child said every arena line once"
+    );
 }
 
 #[test]
