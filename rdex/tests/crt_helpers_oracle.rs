@@ -813,7 +813,49 @@ mod oracle {
         /// Which fixture source, for L2 (`None` on L1).
         source: Option<&'static str>,
         image: PeImage,
+        /// The same file with its export, import, bound-import and
+        /// delay-import directories removed: what the blind pass is given,
+        /// so it cannot read a name whatever it reports ([`scrub_names`]).
+        blind: PeImage,
         pdb: Pdb,
+    }
+
+    /// `bytes` with the data directories that carry names zeroed: export
+    /// (0), import (1), bound import (11), delay import (13). The code, the
+    /// exception directory, the load config and the relocations stay, so
+    /// every RVA means what it meant; the image loads with no export and no
+    /// import to read. Checked after loading.
+    pub(super) fn scrub_names(label: &str, bytes: &[u8]) -> PeImage {
+        let mut bytes = bytes.to_vec();
+        let at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let pe = at(&bytes, 0x3C) as usize;
+        let optional = pe + 24;
+        let magic = u16::from_le_bytes([bytes[optional], bytes[optional + 1]]);
+        let (count_at, dirs_at) = match magic {
+            0x10B => (optional + 92, optional + 96),
+            0x20B => (optional + 108, optional + 112),
+            other => panic!("{label}: optional header magic {other:#x}"),
+        };
+        let count = at(&bytes, count_at) as usize;
+        for index in [0usize, 1, 11, 13] {
+            if index < count {
+                let entry = dirs_at + 8 * index;
+                bytes[entry..entry + 8].fill(0);
+            }
+        }
+        let image = PeImage::load(&bytes)
+            .unwrap_or_else(|e| panic!("{label}: the scrubbed image does not load: {e:#}"));
+        let exports = rdex::read_pe_exports(&image).unwrap_or_default().len();
+        let imports = rdex::read_pe_imports(&image).unwrap_or_default().len();
+        let delay = rdex::read_pe_delay_imports(&image)
+            .unwrap_or_default()
+            .len();
+        assert_eq!(
+            (exports, imports, delay),
+            (0, 0, 0),
+            "{label}: the scrubbed image still has names to read"
+        );
+        image
     }
 
     fn width_of(image: &PeImage) -> Width {
@@ -827,7 +869,9 @@ mod oracle {
     /// `IMAGE_SUBSYSTEM_NATIVE`.
     const SUBSYSTEM_NATIVE: u16 = 1;
 
-    fn l1_subjects() -> Vec<Subject> {
+    /// The L1 subjects, and whether the leg is whole: `false` after a
+    /// lenient skip (a strict run has panicked by then).
+    fn l1_subjects() -> (Vec<Subject>, bool) {
         let mut subjects = Vec::new();
         let mut not_compared = Vec::new();
         for path in symbol_store::GATE_IMAGES {
@@ -855,13 +899,15 @@ mod oracle {
                     width: width_of(&image),
                     kernel: image.subsystem() == SUBSYSTEM_NATIVE,
                     source: None,
+                    blind: scrub_names(path, &bytes),
                     image,
                     pdb,
                 }),
                 Err(why) => not_compared.push(format!("{path} ({why})")),
             }
         }
-        if !not_compared.is_empty() {
+        let whole = not_compared.is_empty();
+        if !whole {
             skip(&format!(
                 "L1 did not compare {} of the {} images: {}",
                 not_compared.len(),
@@ -869,40 +915,60 @@ mod oracle {
                 not_compared.join("; ")
             ));
         }
-        subjects
+        (subjects, whole)
     }
 
-    fn l2_subjects() -> Vec<Subject> {
+    /// A fixture's key: the source's bytes, the build's label (its flags)
+    /// and the compiler's version banner, never the compiler's path, so
+    /// the same toolset on another host keys the same build.
+    fn fixture_key(source: &str, label: &str, compiler: &str) -> String {
+        let banner = compiler.rsplit(" — ").next().unwrap_or(compiler);
+        let mut hasher = Sha256::new();
+        hasher.update(host_files::read_or_panic(cxx_fixture::source_path(source)));
+        hasher.update(b"\0");
+        hasher.update(label.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(banner.as_bytes());
+        hasher.finalize()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The L2 subjects, and whether the matrix is whole.
+    fn l2_subjects() -> (Vec<Subject>, bool) {
         let mut subjects = Vec::new();
+        let mut whole = true;
         for (source, target, label) in l2_matrix() {
             let built = match cxx_fixture::build(source, target) {
                 Ok(built) => built,
                 Err(why) => {
                     why.require(STRICT);
+                    whole = false;
                     continue;
                 }
             };
-            let key = cxx_fixture::cache_directory(source, target)
-                .ok()
-                .and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_default();
-            let image = PeImage::load(&built.bytes())
+            let key = fixture_key(source, &label, &built.compiler);
+            let bytes = built.bytes();
+            let image = PeImage::load(&bytes)
                 .unwrap_or_else(|e| panic!("{label}: the fixture does not load: {e:#}"));
             let Some(pdb_path) = &built.pdb else {
                 panic!("{label}: the fixture built no PDB ({})", built.command);
             };
             let pdb = read_pdb(pdb_path).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let blind = scrub_names(&label, &bytes);
             subjects.push(Subject {
                 label,
                 key,
                 width: width_of(&image),
                 kernel: false,
                 source: Some(source),
+                blind,
                 image,
                 pdb,
             });
         }
-        subjects
+        (subjects, whole)
     }
 
     // ----- ground truth -----
@@ -1327,13 +1393,20 @@ mod oracle {
         }
     }
 
-    fn truths(leg: Leg) -> &'static [Truth] {
-        static L1: OnceLock<Vec<Truth>> = OnceLock::new();
-        static L2: OnceLock<Vec<Truth>> = OnceLock::new();
-        match leg {
-            Leg::L1 => L1.get_or_init(|| l1_subjects().into_iter().map(truth).collect()),
-            Leg::L2 => L2.get_or_init(|| l2_subjects().into_iter().map(truth).collect()),
-        }
+    /// A leg's ground truth, or `None` when a lenient run skipped part of
+    /// it: the skip is printed and the test returns, as the skip convention
+    /// says, rather than turning red on the denominators of a partial leg.
+    fn truths(leg: Leg) -> Option<&'static [Truth]> {
+        static L1: OnceLock<(Vec<Truth>, bool)> = OnceLock::new();
+        static L2: OnceLock<(Vec<Truth>, bool)> = OnceLock::new();
+        let build = |(subjects, whole): (Vec<Subject>, bool)| {
+            (subjects.into_iter().map(truth).collect(), whole)
+        };
+        let (truths, whole) = match leg {
+            Leg::L1 => L1.get_or_init(|| build(l1_subjects())),
+            Leg::L2 => L2.get_or_init(|| build(l2_subjects())),
+        };
+        whole.then_some(truths.as_slice())
     }
 
     // ----- denominators -----
@@ -1476,7 +1549,8 @@ mod oracle {
              # Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture\n\
              # caps<TAB>label<TAB>key<TAB>uncalled<TAB>called-not-anchored<TAB>folded<TAB>kernel-contract<TAB>import-thunk\n\
              # layout<TAB>label<TAB>key<TAB>role<TAB>rva<TAB>extent<TAB>masked-bytes-sha256-prefix\n\
-             # A key is the image's RSDS GUID and age, or a fixture's build key; a\n\
+             # A key is the image's RSDS GUID and age, or a fixture's: its source, its\n\
+             # flags and the compiler's version banner, never the compiler's path. A\n\
              # record for another key does not gate (a Windows update, another toolset).\n",
         );
         for t in truths {
@@ -1501,7 +1575,9 @@ mod oracle {
     // ----- the ground-truth test -----
 
     pub(super) fn ground_truth_is_the_recorded_one(leg: Leg) {
-        let truths = truths(leg);
+        let Some(truths) = truths(leg) else {
+            return;
+        };
         let mut red = Vec::new();
         for t in truths {
             let mut by_bucket: BTreeMap<String, usize> = BTreeMap::new();
@@ -1657,13 +1733,23 @@ mod oracle {
         })
     }
 
-    fn answer(t: &Truth, map: &FunctionMap, pass: Pass) -> CrtHelpers {
-        let parsed = ParsedImage::new(&t.subject.image);
-        let options = match pass {
-            Pass::Named => CrtHelperOptions::new().with_symbols(symbols_of(t)),
-            Pass::Blind => CrtHelperOptions::new().ignore_image_names(true),
+    /// One pass's answer. The blind pass is given the scrubbed image, a
+    /// function map built from it and no symbols: blind by construction,
+    /// whatever `ignore_image_names` does or the answer reports.
+    fn answer(t: &Truth, pass: Pass) -> CrtHelpers {
+        let (image, options) = match pass {
+            Pass::Named => (
+                &t.subject.image,
+                CrtHelperOptions::new().with_symbols(symbols_of(t)),
+            ),
+            Pass::Blind => (
+                &t.subject.blind,
+                CrtHelperOptions::new().ignore_image_names(true),
+            ),
         };
-        crt_helpers::crt_helpers(&parsed, map, &options)
+        let parsed = ParsedImage::new(image);
+        let map = FunctionMap::of_parsed(&parsed, None);
+        crt_helpers::crt_helpers(&parsed, &map, &options)
             .unwrap_or_else(|_| panic!("{}: cancelled without a cancel probe", t.subject.label))
     }
 
@@ -1851,10 +1937,12 @@ mod oracle {
                 .find(|(_, names)| names.iter().any(|n| undecorate(n, width) == wanted))
                 .map(|(&rva, _)| rva)
         };
-        let parsed = ParsedImage::new(&t.subject.image);
+        // Certified on the scrubbed image: the lookalikes' exported names
+        // must not be what refuses them. Any coded refusal is accepted here;
+        // slice S2 registers `PE0332` and pins the refusal to that code.
+        let parsed = ParsedImage::new(&t.subject.blind);
         let options = CrtHelperOptions::new().ignore_image_names(true);
-        for &(name, w, role) in LOOKALIKES.iter().filter(|(_, w, _)| *w == width) {
-            let _ = w;
+        for &(name, _, role) in LOOKALIKES.iter().filter(|(_, w, _)| *w == width) {
             let Some(rva) = rva_of(name) else {
                 red.push(format!("{}: the PDB names no {name}", t.subject.label));
                 continue;
@@ -1888,18 +1976,17 @@ mod oracle {
     }
 
     pub(super) fn both_passes_answer(leg: Leg) {
-        let truths = truths(leg);
+        let Some(truths) = truths(leg) else {
+            return;
+        };
         let mut red = Vec::new();
         let mut recall: BTreeMap<(Pass, Width, Role), (usize, usize)> = BTreeMap::new();
         let mut presence: BTreeSet<(Width, Role)> = BTreeSet::new();
         let mut tallies: BTreeMap<String, usize> = BTreeMap::new();
         for t in truths {
             let started = std::time::Instant::now();
-            let parsed = ParsedImage::new(&t.subject.image);
-            let map = FunctionMap::of_parsed(&parsed, None);
-            let mapped = started.elapsed();
             for pass in [Pass::Named, Pass::Blind] {
-                let answer = answer(t, &map, pass);
+                let answer = answer(t, pass);
                 red.extend(judge(
                     t,
                     pass,
@@ -1911,10 +1998,9 @@ mod oracle {
             }
             red.extend(lookalikes(t));
             eprintln!(
-                "{}: map {:.1}s, answered in {:.1}s",
+                "{}: both passes, maps included, in {:.1}s",
                 t.subject.label,
-                mapped.as_secs_f64(),
-                (started.elapsed() - mapped).as_secs_f64()
+                started.elapsed().as_secs_f64()
             );
         }
         eprintln!("{leg:?} recall (found/denominator):");
@@ -1938,40 +2024,149 @@ mod oracle {
                 }
             }
         }
-        // The rows and floors first, then the lookalikes, the partial
-        // answers and the instances, so the red reads by name from its top;
-        // the count of each class heads it.
-        const CLASSES: [&str; 9] = [
-            "RECALL_FLOOR",
-            "presence floor",
-            "the lookalike ",
-            "the hand-written ",
-            "partial",
-            "precision",
-            "refused-but-named",
-            "PE0333",
-            "recall:",
-        ];
+        assert!(red.is_empty(), "{}", findings_message(leg, red));
+    }
+
+    /// The classes of finding, worst first: a blind pass that read a name
+    /// is the design's falsifier, so it heads the message. Every line falls
+    /// in exactly one class (the first whose mark it carries, else
+    /// `other`), every class is counted in the header, and what the
+    /// message cuts is counted by class at its end, so nothing is
+    /// invisible.
+    pub(super) const CLASSES: [(&str, &str); 14] = [
+        ("blind-name", "the blind pass must not read names"),
+        ("blind-import", "the blind pass reads no import name"),
+        ("recall-row", "RECALL_FLOOR"),
+        ("presence", "presence floor"),
+        ("lookalike", "the lookalike "),
+        ("hand-probe", "the hand-written "),
+        ("partial", ": partial "),
+        ("precision", "precision"),
+        ("refused-but-named", "refused-but-named"),
+        ("pe0333", "PE0333"),
+        ("unjudged", "(unjudged, cap 0)"),
+        ("import-stub", "stub answered as an in-image body"),
+        ("unknown-body", "a body this oracle does not know"),
+        ("recall", "recall: "),
+    ];
+
+    /// Shown in full up to this many lines; the rest are counted by class.
+    const SHOWN: usize = 120;
+
+    pub(super) fn findings_message(leg: Leg, mut red: Vec<String>) -> String {
         let class = |line: &String| {
             CLASSES
                 .iter()
-                .position(|c| line.contains(c))
+                .position(|(_, mark)| line.contains(mark))
                 .unwrap_or(CLASSES.len())
         };
+        let name = |k: usize| CLASSES.get(k).map_or("other", |(name, _)| *name);
         red.sort_by_key(class);
-        let counts: Vec<String> = CLASSES
-            .iter()
-            .enumerate()
-            .map(|(k, c)| (c, red.iter().filter(|l| class(l) == k).count()))
-            .filter(|(_, n)| *n > 0)
-            .map(|(c, n)| format!("{n} {c}"))
-            .collect();
-        assert!(
-            red.is_empty(),
+        let count = |lines: &[String]| {
+            let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+            for line in lines {
+                *counts.entry(class(line)).or_default() += 1;
+            }
+            counts
+                .into_iter()
+                .map(|(k, n)| format!("{n} {}", name(k)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let shown = red.len().min(SHOWN);
+        let mut message = format!(
             "{} finding(s) on {leg:?} ({}):\n{}",
             red.len(),
-            counts.join(", "),
-            red.iter().take(120).cloned().collect::<Vec<_>>().join("\n")
+            count(&red),
+            red[..shown].join("\n")
+        );
+        if shown < red.len() {
+            message.push_str(&format!(
+                "\n... and {} more not shown: {}",
+                red.len() - shown,
+                count(&red[shown..])
+            ));
+        }
+        message
+    }
+
+    /// The blind pass's image has no name left for rdex to read: neither it
+    /// nor a function map built from it carries any export or import name
+    /// of the original, while the original's map does (so this check can
+    /// fail). Over both ntdlls, the images whose exports name the roles.
+    pub(super) fn the_blind_pass_is_given_an_image_with_no_name_to_read() {
+        for (path, _) in NTDLL {
+            let bytes = match host_files::read(path) {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    skip(&failure.to_string());
+                    return;
+                }
+            };
+            let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+            let exported: HashSet<String> = rdex::read_pe_exports(&image)
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|e| e.name.into_iter().chain(e.aliases))
+                .collect();
+            let named = |image: &PeImage| {
+                let map = FunctionMap::of_parsed(&ParsedImage::new(image), None);
+                map.functions()
+                    .iter()
+                    .flat_map(|f| f.names_at(map.base()))
+                    .filter(|n| exported.contains(n))
+                    .count()
+            };
+            assert!(
+                named(&image) > 0,
+                "{path}: the map of the original names no export, so this check could not fail"
+            );
+            let blind = scrub_names(path, &bytes);
+            assert_eq!(
+                named(&blind),
+                0,
+                "{path}: the blind pass's function map still carries export names"
+            );
+        }
+    }
+
+    /// Every class of finding the oracle writes is counted under its own
+    /// name, the blind breach heads the message, and what is cut is counted.
+    pub(super) fn every_finding_is_counted_and_the_blind_breach_leads() {
+        let mut red: Vec<String> = (0..SHOWN)
+            .map(|k| format!("x Named: recall: StackProbe at {k:#x} not answered"))
+            .collect();
+        red.push("x Blind: precision: AllocaProbe at 0x10, which the PDB names [\"f\"]".into());
+        red.push("x Blind: unjudged at 0x20, which the PDB does not name (unjudged, cap 0)".into());
+        red.push("x Named: StackProbe at 0x30, a `jmp [IAT]` stub answered as an in-image body: the helper is the import".into());
+        red.push("x Named: a body this oracle does not know: Other".into());
+        red.push(
+            "x Blind: an imported StackProbe at slot 0x40 (n): the blind pass reads no import name"
+                .into(),
+        );
+        red.push("something nobody classified".into());
+        red.push("x Blind: StackProbe decided by a name (name:Symbols): the blind pass must not read names".into());
+        let message = findings_message(Leg::L1, red);
+        let first = message.lines().nth(1).unwrap_or_default();
+        assert!(first.contains("decided by a name"), "{message}");
+        for class in [
+            "1 blind-name",
+            "1 blind-import",
+            "1 precision",
+            "1 unjudged",
+            "1 import-stub",
+            "1 unknown-body",
+            "120 recall",
+            "1 other",
+        ] {
+            assert!(
+                message.lines().next().unwrap().contains(class),
+                "{class}: {message}"
+            );
+        }
+        assert!(
+            message.contains("... and 7 more not shown: 6 recall, 1 other"),
+            "{message}"
         );
     }
 
@@ -1982,15 +2177,17 @@ mod oracle {
         ("C:\\Windows\\SysWOW64\\ntdll.dll", Width::X86),
     ];
 
-    /// ntdll's role-named exports: (width, name, rva).
-    fn ntdll_reference() -> Vec<(Width, String, u32, PeImage)> {
+    /// ntdll's role-named exports, each with ntdll scrubbed of its names
+    /// (the export answers the oracle's question, never rdex's); `None`
+    /// after a lenient skip.
+    fn ntdll_reference() -> Option<Vec<(Width, String, u32, PeImage)>> {
         let mut out = Vec::new();
         for (path, width) in NTDLL {
             let bytes = match host_files::read(path) {
                 Ok(bytes) => bytes,
                 Err(failure) => {
                     skip(&failure.to_string());
-                    continue;
+                    return None;
                 }
             };
             let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{path}: {e:#}"));
@@ -2000,17 +2197,19 @@ mod oracle {
                 };
                 for name in export.name.iter().chain(export.aliases.iter()) {
                     if role_of_name(name, width).is_some() {
-                        let image = PeImage::load(&bytes).expect("loaded once already");
-                        out.push((width, name.clone(), rva, image));
+                        out.push((width, name.clone(), rva, scrub_names(path, &bytes)));
                     }
                 }
             }
         }
-        out
+        Some(out)
     }
 
     pub(super) fn ntdll_exports_the_pinned_reference_helpers() {
-        let have: BTreeSet<(Width, String)> = ntdll_reference()
+        let Some(reference) = ntdll_reference() else {
+            return;
+        };
+        let have: BTreeSet<(Width, String)> = reference
             .into_iter()
             .map(|(w, n, rva, _)| {
                 eprintln!("ntdll {w:?} exports {n} at {rva:#x}");
@@ -2029,11 +2228,10 @@ mod oracle {
 
     pub(super) fn the_ntdll_reference_exports_certify_as_the_role_they_name() {
         let mut red = Vec::new();
-        let reference = ntdll_reference();
-        assert!(
-            !reference.is_empty() || !strict(),
-            "no ntdll reference export was read"
-        );
+        let Some(reference) = ntdll_reference() else {
+            return;
+        };
+        assert!(!reference.is_empty(), "no ntdll reference export was read");
         for (width, name, rva, image) in &reference {
             let role = role_of_name(name, *width).expect("filtered on a role name");
             let parsed = ParsedImage::new(image);
@@ -2083,6 +2281,18 @@ fn l2_ground_truth_is_the_recorded_one() {
 #[test]
 fn l1_both_passes_answer_every_pdb_named_helper_and_no_other() {
     oracle::both_passes_answer(Leg::L1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn every_finding_is_counted_and_the_blind_breach_leads() {
+    oracle::every_finding_is_counted_and_the_blind_breach_leads();
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn the_blind_pass_is_given_an_image_with_no_name_to_read() {
+    oracle::the_blind_pass_is_given_an_image_with_no_name_to_read();
 }
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]

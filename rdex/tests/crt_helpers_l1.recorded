@@ -2,7 +2,8 @@
 # Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture
 # caps<TAB>label<TAB>key<TAB>uncalled<TAB>called-not-anchored<TAB>folded<TAB>kernel-contract<TAB>import-thunk
 # layout<TAB>label<TAB>key<TAB>role<TAB>rva<TAB>extent<TAB>masked-bytes-sha256-prefix
-# A key is the image's RSDS GUID and age, or a fixture's build key; a
+# A key is the image's RSDS GUID and age, or a fixture's: its source, its
+# flags and the compiler's version banner, never the compiler's path. A
 # record for another key does not gate (a Windows update, another toolset).
 caps	System32\ntdll.dll	5A9F4004DB806B50BCBD7B6C55417B041	0	0	0	0	0
 layout	System32\ntdll.dll	5A9F4004DB806B50BCBD7B6C55417B041	GsHandlerCheck	0x12848c	29	e5b975b9c03a7e15
