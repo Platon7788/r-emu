@@ -1,0 +1,118 @@
+# The PDB-named CRT helper bodies of each image, and its bucket caps (task R22).
+# Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture
+# caps<TAB>label<TAB>key<TAB>uncalled<TAB>called-not-anchored<TAB>folded<TAB>kernel-contract<TAB>import-thunk
+# layout<TAB>label<TAB>key<TAB>role<TAB>rva<TAB>extent<TAB>masked-bytes-sha256-prefix
+# A key is the image's RSDS GUID and age, or a fixture's build key; a
+# record for another key does not gate (a Windows update, another toolset).
+caps	crt_helpers.c x64 /Od	17e8bea841fb9c63-msvc-x64-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /Od	17e8bea841fb9c63-msvc-x64-Od-crt_helpers	GsHandlerCheck	0x1720	29	e5b975b9c03a7e15
+layout	crt_helpers.c x64 /Od	17e8bea841fb9c63-msvc-x64-Od-crt_helpers	GsHandlerCheckSeh	0x1920	114	c6110fdea9f05f76
+layout	crt_helpers.c x64 /Od	17e8bea841fb9c63-msvc-x64-Od-crt_helpers	ReportGsFailure	0x1e40	8	eb30b453a5781ad2
+layout	crt_helpers.c x64 /Od	17e8bea841fb9c63-msvc-x64-Od-crt_helpers	SecurityCheckCookie	0x1a10	30	75efb09aabe63d6f
+layout	crt_helpers.c x64 /Od	17e8bea841fb9c63-msvc-x64-Od-crt_helpers	StackProbe	0x19b0	78	24ba2f8e6f97e3f8
+caps	crt_helpers.c x64 /O2	5ac02c70e905a832-msvc-x64-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /O2	5ac02c70e905a832-msvc-x64-O2-crt_helpers	GsHandlerCheck	0x1630	29	e5b975b9c03a7e15
+layout	crt_helpers.c x64 /O2	5ac02c70e905a832-msvc-x64-O2-crt_helpers	GsHandlerCheckSeh	0x1830	114	c6110fdea9f05f76
+layout	crt_helpers.c x64 /O2	5ac02c70e905a832-msvc-x64-O2-crt_helpers	ReportGsFailure	0x1d50	8	eb30b453a5781ad2
+layout	crt_helpers.c x64 /O2	5ac02c70e905a832-msvc-x64-O2-crt_helpers	SecurityCheckCookie	0x1920	30	75efb09aabe63d6f
+layout	crt_helpers.c x64 /O2	5ac02c70e905a832-msvc-x64-O2-crt_helpers	StackProbe	0x18c0	78	24ba2f8e6f97e3f8
+caps	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	GsHandlerCheck	0x1630	29	e5b975b9c03a7e15
+layout	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	GsHandlerCheckEh	0x6c040	104	e6db10993e5193df
+layout	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	GsHandlerCheckSeh	0x1830	114	c6110fdea9f05f76
+layout	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	ReportGsFailure	0x1d50	8	eb30b453a5781ad2
+layout	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	SecurityCheckCookie	0x1920	30	75efb09aabe63d6f
+layout	crt_helpers.c x64 /O2 /MT	75dcf95c75979119-msvc-x64-O2-crt_helpers	StackProbe	0x18c0	78	24ba2f8e6f97e3f8
+caps	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	GsHandlerCheck	0x1af0	58	668e5bc230f70be5
+layout	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	GsHandlerCheckEh	0xb29f0	167	1adfb02fc670f695
+layout	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	GsHandlerCheckSeh	0x1c40	189	b9f7c3651c62fbc1
+layout	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	ReportGsFailure	0x2aa0	13	6b48c5d19b447426
+layout	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	SecurityCheckCookie	0x1d70	30	75efb09aabe63d6f
+layout	crt_helpers.c x64 /Od /MTd /RTC1	e75d41b4dcbae008-msvc-x64-Od-crt_helpers	StackProbe	0x1d10	78	24ba2f8e6f97e3f8
+caps	crt_helpers.c x64 /O2 /GS-	42462243b350abfb-msvc-x64-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /O2 /GS-	42462243b350abfb-msvc-x64-O2-crt_helpers	StackProbe	0x11f0	78	24ba2f8e6f97e3f8
+caps	crt_helpers.c x64 /Od /Gs0	ba7d209999928a5c-msvc-x64-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /Od /Gs0	ba7d209999928a5c-msvc-x64-Od-crt_helpers	GsHandlerCheck	0x1760	29	e5b975b9c03a7e15
+layout	crt_helpers.c x64 /Od /Gs0	ba7d209999928a5c-msvc-x64-Od-crt_helpers	GsHandlerCheckSeh	0x1960	114	c6110fdea9f05f76
+layout	crt_helpers.c x64 /Od /Gs0	ba7d209999928a5c-msvc-x64-Od-crt_helpers	ReportGsFailure	0x1e80	8	eb30b453a5781ad2
+layout	crt_helpers.c x64 /Od /Gs0	ba7d209999928a5c-msvc-x64-Od-crt_helpers	SecurityCheckCookie	0x1a50	30	75efb09aabe63d6f
+layout	crt_helpers.c x64 /Od /Gs0	ba7d209999928a5c-msvc-x64-Od-crt_helpers	StackProbe	0x19f0	78	24ba2f8e6f97e3f8
+caps	crt_helpers.c x64 /Od /INCREMENTAL	d7e46d4d4b848808-msvc-x64-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x64 /Od /INCREMENTAL	d7e46d4d4b848808-msvc-x64-Od-crt_helpers	GsHandlerCheck	0x1ca0	29	e5b975b9c03a7e15
+layout	crt_helpers.c x64 /Od /INCREMENTAL	d7e46d4d4b848808-msvc-x64-Od-crt_helpers	GsHandlerCheckSeh	0x1f20	114	c6110fdea9f05f76
+layout	crt_helpers.c x64 /Od /INCREMENTAL	d7e46d4d4b848808-msvc-x64-Od-crt_helpers	ReportGsFailure	0x2560	8	eb30b453a5781ad2
+layout	crt_helpers.c x64 /Od /INCREMENTAL	d7e46d4d4b848808-msvc-x64-Od-crt_helpers	SecurityCheckCookie	0x2040	30	75efb09aabe63d6f
+layout	crt_helpers.c x64 /Od /INCREMENTAL	d7e46d4d4b848808-msvc-x64-Od-crt_helpers	StackProbe	0x1fc0	78	24ba2f8e6f97e3f8
+caps	crt_helpers.cpp x64 /O2	032c1adfbec33e94-msvc-x64-O2-crt_helpers	1	0	0	0	0
+layout	crt_helpers.cpp x64 /O2	032c1adfbec33e94-msvc-x64-O2-crt_helpers	GsHandlerCheck	0x1ba0	29	e5b975b9c03a7e15
+layout	crt_helpers.cpp x64 /O2	032c1adfbec33e94-msvc-x64-O2-crt_helpers	GsHandlerCheckEh4	0x1280	104	e6db10993e5193df
+layout	crt_helpers.cpp x64 /O2	032c1adfbec33e94-msvc-x64-O2-crt_helpers	ReportGsFailure	0x1da0	8	eb30b453a5781ad2
+layout	crt_helpers.cpp x64 /O2	032c1adfbec33e94-msvc-x64-O2-crt_helpers	SecurityCheckCookie	0x1360	30	75efb09aabe63d6f
+layout	crt_helpers.cpp x64 /O2	032c1adfbec33e94-msvc-x64-O2-crt_helpers	StackProbe	0x1300	78	24ba2f8e6f97e3f8
+caps	crt_helpers.cpp x64 /O2 /d2FH4-	79691d5e97236082-msvc-x64-O2-crt_helpers	1	0	0	0	0
+layout	crt_helpers.cpp x64 /O2 /d2FH4-	79691d5e97236082-msvc-x64-O2-crt_helpers	GsHandlerCheck	0x1bb0	29	e5b975b9c03a7e15
+layout	crt_helpers.cpp x64 /O2 /d2FH4-	79691d5e97236082-msvc-x64-O2-crt_helpers	GsHandlerCheckEh	0x1290	104	e6db10993e5193df
+layout	crt_helpers.cpp x64 /O2 /d2FH4-	79691d5e97236082-msvc-x64-O2-crt_helpers	ReportGsFailure	0x1db0	8	eb30b453a5781ad2
+layout	crt_helpers.cpp x64 /O2 /d2FH4-	79691d5e97236082-msvc-x64-O2-crt_helpers	SecurityCheckCookie	0x1370	30	75efb09aabe63d6f
+layout	crt_helpers.cpp x64 /O2 /d2FH4-	79691d5e97236082-msvc-x64-O2-crt_helpers	StackProbe	0x1310	78	24ba2f8e6f97e3f8
+caps	crt_lookalikes.c x64 /Od	60cce1ea000e3232-msvc-x64-Od-crt_lookalikes	0	0	0	0	0
+caps	crt_lookalikes.c x64 /O2	3d4944a21d83a945-msvc-x64-O2-crt_lookalikes	0	0	0	0	0
+caps	crt_helpers.c x86 /Od	ac533536f6958c77-msvc-x86-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x86 /Od	ac533536f6958c77-msvc-x86-Od-crt_helpers	AllocaProbe	0x1330	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /Od	ac533536f6958c77-msvc-x86-Od-crt_helpers	AllocaProbe16	0x1360	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /Od	ac533536f6958c77-msvc-x86-Od-crt_helpers	AllocaProbe8	0x1376	26	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /Od	ac533536f6958c77-msvc-x86-Od-crt_helpers	ReportGsFailure	0x18a0	8	eb30b453a5781ad2
+layout	crt_helpers.c x86 /Od	ac533536f6958c77-msvc-x86-Od-crt_helpers	SecurityCheckCookie	0x1390	14	257ee7804525c227
+caps	crt_helpers.c x86 /O2	c3046243585cc88b-msvc-x86-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x86 /O2	c3046243585cc88b-msvc-x86-O2-crt_helpers	AllocaProbe	0x1300	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /O2	c3046243585cc88b-msvc-x86-O2-crt_helpers	AllocaProbe16	0x1330	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /O2	c3046243585cc88b-msvc-x86-O2-crt_helpers	AllocaProbe8	0x1346	26	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /O2	c3046243585cc88b-msvc-x86-O2-crt_helpers	ReportGsFailure	0x1870	8	eb30b453a5781ad2
+layout	crt_helpers.c x86 /O2	c3046243585cc88b-msvc-x86-O2-crt_helpers	SecurityCheckCookie	0x1360	14	257ee7804525c227
+caps	crt_helpers.c x86 /O2 /MT	e5e55ab5daf4f8d1-msvc-x86-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x86 /O2 /MT	e5e55ab5daf4f8d1-msvc-x86-O2-crt_helpers	AllocaProbe	0x1300	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /O2 /MT	e5e55ab5daf4f8d1-msvc-x86-O2-crt_helpers	AllocaProbe16	0x1330	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /O2 /MT	e5e55ab5daf4f8d1-msvc-x86-O2-crt_helpers	AllocaProbe8	0x1346	26	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /O2 /MT	e5e55ab5daf4f8d1-msvc-x86-O2-crt_helpers	ReportGsFailure	0x1840	8	eb30b453a5781ad2
+layout	crt_helpers.c x86 /O2 /MT	e5e55ab5daf4f8d1-msvc-x86-O2-crt_helpers	SecurityCheckCookie	0x1360	14	257ee7804525c227
+caps	crt_helpers.c x86 /Od /MTd /RTC1	086f7cc602c7177d-msvc-x86-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x86 /Od /MTd /RTC1	086f7cc602c7177d-msvc-x86-Od-crt_helpers	AllocaProbe	0x1520	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /Od /MTd /RTC1	086f7cc602c7177d-msvc-x86-Od-crt_helpers	AllocaProbe16	0x1550	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /Od /MTd /RTC1	086f7cc602c7177d-msvc-x86-Od-crt_helpers	AllocaProbe8	0x1566	26	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /Od /MTd /RTC1	086f7cc602c7177d-msvc-x86-Od-crt_helpers	ReportGsFailure	0x2380	12	6ed78f058bdccdb2
+layout	crt_helpers.c x86 /Od /MTd /RTC1	086f7cc602c7177d-msvc-x86-Od-crt_helpers	SecurityCheckCookie	0x1710	14	257ee7804525c227
+caps	crt_helpers.c x86 /O2 /GS-	3c7065bfa35e7400-msvc-x86-O2-crt_helpers	1	0	0	0	0
+layout	crt_helpers.c x86 /O2 /GS-	3c7065bfa35e7400-msvc-x86-O2-crt_helpers	AllocaProbe	0x1280	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /O2 /GS-	3c7065bfa35e7400-msvc-x86-O2-crt_helpers	AllocaProbe16	0x12b0	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /O2 /GS-	3c7065bfa35e7400-msvc-x86-O2-crt_helpers	AllocaProbe8	0x12c6	26	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /O2 /GS-	3c7065bfa35e7400-msvc-x86-O2-crt_helpers	ReportGsFailure	0x2680	8	eb30b453a5781ad2
+layout	crt_helpers.c x86 /O2 /GS-	3c7065bfa35e7400-msvc-x86-O2-crt_helpers	SecurityCheckCookie	0x2670	14	257ee7804525c227
+caps	crt_helpers.c x86 /Od /Gs0	8c9cffed6d15f220-msvc-x86-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x86 /Od /Gs0	8c9cffed6d15f220-msvc-x86-Od-crt_helpers	AllocaProbe	0x1340	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /Od /Gs0	8c9cffed6d15f220-msvc-x86-Od-crt_helpers	AllocaProbe16	0x1370	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /Od /Gs0	8c9cffed6d15f220-msvc-x86-Od-crt_helpers	AllocaProbe8	0x1386	26	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /Od /Gs0	8c9cffed6d15f220-msvc-x86-Od-crt_helpers	ReportGsFailure	0x18b0	8	eb30b453a5781ad2
+layout	crt_helpers.c x86 /Od /Gs0	8c9cffed6d15f220-msvc-x86-Od-crt_helpers	SecurityCheckCookie	0x13a0	14	257ee7804525c227
+caps	crt_helpers.c x86 /Od /INCREMENTAL	df0a2f83c88b447e-msvc-x86-Od-crt_helpers	0	0	0	0	0
+layout	crt_helpers.c x86 /Od /INCREMENTAL	df0a2f83c88b447e-msvc-x86-Od-crt_helpers	AllocaProbe	0x17d0	43	f8675b4976f7b8ef
+layout	crt_helpers.c x86 /Od /INCREMENTAL	df0a2f83c88b447e-msvc-x86-Od-crt_helpers	AllocaProbe16	0x1810	44	e65cc318753fcf08
+layout	crt_helpers.c x86 /Od /INCREMENTAL	df0a2f83c88b447e-msvc-x86-Od-crt_helpers	AllocaProbe8	0x1826	42	5c2fe0f037303d8b
+layout	crt_helpers.c x86 /Od /INCREMENTAL	df0a2f83c88b447e-msvc-x86-Od-crt_helpers	ReportGsFailure	0x1ea0	8	eb30b453a5781ad2
+layout	crt_helpers.c x86 /Od /INCREMENTAL	df0a2f83c88b447e-msvc-x86-Od-crt_helpers	SecurityCheckCookie	0x1850	14	257ee7804525c227
+caps	crt_helpers.cpp x86 /O2	f3f4c421a5f3c306-msvc-x86-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.cpp x86 /O2	f3f4c421a5f3c306-msvc-x86-O2-crt_helpers	AllocaProbe	0x1280	43	f8675b4976f7b8ef
+layout	crt_helpers.cpp x86 /O2	f3f4c421a5f3c306-msvc-x86-O2-crt_helpers	ReportGsFailure	0x17c0	8	eb30b453a5781ad2
+layout	crt_helpers.cpp x86 /O2	f3f4c421a5f3c306-msvc-x86-O2-crt_helpers	SecurityCheckCookie	0x1270	14	257ee7804525c227
+caps	crt_helpers.cpp x86 /O2 /d2FH4-	177c14af461e5d9f-msvc-x86-O2-crt_helpers	0	0	0	0	0
+layout	crt_helpers.cpp x86 /O2 /d2FH4-	177c14af461e5d9f-msvc-x86-O2-crt_helpers	AllocaProbe	0x1280	43	f8675b4976f7b8ef
+layout	crt_helpers.cpp x86 /O2 /d2FH4-	177c14af461e5d9f-msvc-x86-O2-crt_helpers	ReportGsFailure	0x17c0	8	eb30b453a5781ad2
+layout	crt_helpers.cpp x86 /O2 /d2FH4-	177c14af461e5d9f-msvc-x86-O2-crt_helpers	SecurityCheckCookie	0x1270	14	257ee7804525c227
+caps	crt_lookalikes.c x86 /Od	7a817eb73a00b28f-msvc-x86-Od-crt_lookalikes	1	0	0	0	0
+layout	crt_lookalikes.c x86 /Od	7a817eb73a00b28f-msvc-x86-Od-crt_lookalikes	ReportGsFailure	0x24c0	8	eb30b453a5781ad2
+layout	crt_lookalikes.c x86 /Od	7a817eb73a00b28f-msvc-x86-Od-crt_lookalikes	SecurityCheckCookie	0x24b0	14	257ee7804525c227
+layout	crt_lookalikes.c x86 /Od	7a817eb73a00b28f-msvc-x86-Od-crt_lookalikes	StackProbe	0x1080	42	2251f0b567bdf900
+caps	crt_lookalikes.c x86 /O2	857339a7844a70d2-msvc-x86-O2-crt_lookalikes	1	0	0	0	0
+layout	crt_lookalikes.c x86 /O2	857339a7844a70d2-msvc-x86-O2-crt_lookalikes	ReportGsFailure	0x24a0	8	eb30b453a5781ad2
+layout	crt_lookalikes.c x86 /O2	857339a7844a70d2-msvc-x86-O2-crt_lookalikes	SecurityCheckCookie	0x2490	14	257ee7804525c227
+layout	crt_lookalikes.c x86 /O2	857339a7844a70d2-msvc-x86-O2-crt_lookalikes	StackProbe	0x10d0	42	2251f0b567bdf900

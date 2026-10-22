@@ -1,0 +1,2077 @@
+//! `rdex::crt_helpers` held to the PDBs it does not need — task R22, slice
+//! S0a (the oracle and the names, on the toolset `find_tool` yields).
+//!
+//! # The reference
+//!
+//! A PDB names the statically linked CRT helpers an image carries. The
+//! role-name table here ([`ROLE_NAMES`]) says which name plays which
+//! **role** at which width; a kind in rdex is a role, never a name, and
+//! this table is the oracle's, never an identification source in rdex.
+//! x86 PDB publics are decorated (`__chkstk`, `@__security_check_cookie@4`)
+//! and are read undecorated ([`undecorate`]).
+//!
+//! # The legs
+//!
+//! * **L1**: the 25 images of `symbol_store::GATE_IMAGES` (System32 x64,
+//!   SysWOW64 x86, the kernel images), each with the PDB its `RSDS` record
+//!   names from the local store.
+//! * **L1-ref**: ntdll's exports whose names are roles. The list is pinned
+//!   ([`NTDLL_REFERENCE_EXPORTS`]) from the export table, and each must
+//!   certify as the role its name gives through `crt_helpers::certify_at`.
+//! * **L2**: `crt_helpers.c`, `crt_helpers.cpp` and `crt_lookalikes.c`
+//!   built by `cl.exe` x64 and x86 over the flag matrix ([`l2_matrix`]),
+//!   with their full PDBs.
+//!
+//! Each L1 and L2 image is answered twice. **Named**: the image's names and
+//! the PDB's as the caller's symbols. **Blind**: `ignore_image_names(true)`
+//! and no symbols, so every kind must come from an anchor and a
+//! certificate; the precision floor applies here, where names cannot help.
+//!
+//! # Buckets, decided here from the bytes and the PDB, never from the answer
+//!
+//! Every PDB-named body is in exactly one bucket:
+//! * `kernel-contract`: the image's subsystem is native; counted and capped,
+//!   outside every recall floor;
+//! * `folded`: the PDB gives the body a non-role name as well (identical
+//!   code folded): could not compare; capped;
+//! * `uncalled`: no `call`/`jmp rel32` reaches the body or a `jmp` thunk to
+//!   it (a GS handler: no `UNWIND_INFO` names it); informational, capped
+//!   only so a rise is seen;
+//! * `called-not-anchored`: called, never in the anchor shape this file
+//!   tests (`oracle::anchored`); capped, because a rise is an anchor regression;
+//! * `anchored`: the blind pass's denominator.
+//!
+//! The named pass's denominator is every body outside `kernel-contract` and
+//! `folded`, plus every import whose name is a role's.
+//!
+//! The caps are per image and keyed by its `RSDS` GUID and age (a fixture's
+//! by its build key), in `crt_helpers_l1.recorded` and
+//! `crt_helpers_l2.recorded`, re-taken with `RDEX_CRT_HELPERS_BLESS=1`. On an
+//! image whose key the record does not hold (a monthly update) the image is
+//! listed by name and only the build-independent rules gate: precision, the
+//! two cap-0 buckets (`refused-but-named`, `name-disagrees`), the presence
+//! floors and the minimum denominators.
+//!
+//! The record also holds every PDB-named body's **layout**: its bytes with
+//! branch displacements, RIP-relative displacements and relocated words
+//! masked, as a SHA-256 prefix. It is an oracle-side detector of a layout
+//! change (a new CRT build) and never a source; under a matching key the
+//! layouts must be exactly the recorded ones.
+//!
+//! # Floors, and how each can fail
+//!
+//! * **Precision, 1.0 on the blind pass** (and checked on the named pass):
+//!   red when a reported helper's body is named by the PDB as another role
+//!   or as no role, or is a lookalike; red when the blind pass reports an
+//!   import or a kind decided by a name.
+//! * **Recall** per leg, pass, width and role, over its denominator, at
+//!   [`RECALL_FLOOR`] (the design's target until slice S4 measures
+//!   ratchets): red when an instance is not answered.
+//! * **Minimum denominators** ([`MIN_DENOMINATORS`]): red when a
+//!   leg's instance count for a role falls below the measured minimum; the
+//!   (leg, pass, width, role) rows with no instance at all must be exactly
+//!   [`NOT_COVERED_BY_LEG`], both ways, so no recall floor is computed over
+//!   0/0 unnoticed.
+//! * **Presence** (L2): every role at every width where it exists has at
+//!   least one answered instance with a usable effect; red otherwise.
+//! * **`refused-but-named` and `name-disagrees` (`PE0333`), cap 0**: red on
+//!   one PDB-named body among the refused candidates or with a refuted
+//!   effect, or one `PE0333`.
+//! * **`partial`, cap 0** on L1 and L2: red on any reason the answer is not
+//!   the whole image's.
+//! * **Lookalikes**: each must be refused with a coded refusal when
+//!   certified as the role it imitates; the hand-written probe must certify.
+//!
+//! # Host requirements
+//!
+//! Windows on x86-64, the `pdb-symbols` feature, the PDBs of the 25 images
+//! in the local symbol store, and `cl.exe` for both widths.
+//! `RDEX_REQUIRE_CRT_HELPERS_ORACLE=1` turns every skip into a failure
+//! naming this variable; `cargo xtask gate` sets it.
+
+mod cxx_fixture;
+mod host_files;
+mod symbol_store;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The strict-mode variable this file answers to.
+const STRICT: &str = "RDEX_REQUIRE_CRT_HELPERS_ORACLE";
+
+/// Set to `1` to re-take the two records from this run.
+#[allow(dead_code)]
+const BLESS: &str = "RDEX_CRT_HELPERS_BLESS";
+
+static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn strict() -> bool {
+    std::env::var(STRICT).as_deref() == Ok("1")
+}
+
+/// A skip: named in lenient mode, a failure under the strict variable.
+fn skip_decision(reason: &str, strict: bool) {
+    ORACLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if strict {
+        panic!(
+            "{STRICT}=1 but {reason}; the comparisons that need it did not run, so this test verified nothing"
+        );
+    }
+    eprintln!("skipping: {reason}");
+}
+
+#[allow(dead_code)]
+fn skip(reason: &str) {
+    skip_decision(reason, strict());
+}
+
+#[allow(dead_code)]
+fn host_can_run_the_oracle() -> bool {
+    if cfg!(all(
+        windows,
+        target_arch = "x86_64",
+        feature = "pdb-symbols"
+    )) {
+        return true;
+    }
+    skip("this host is not Windows on x86-64 built with the pdb-symbols feature");
+    false
+}
+
+#[test]
+fn strict_mode_panics_on_skip() {
+    let before = ORACLE_SKIPPED.load(Ordering::Relaxed);
+    let result = std::panic::catch_unwind(|| skip_decision("a test skip", true));
+    assert!(result.is_err(), "strict mode must panic on a skip");
+    assert!(ORACLE_SKIPPED.load(Ordering::Relaxed) > before);
+}
+
+#[test]
+fn lenient_mode_skips_quietly() {
+    skip_decision("a test skip", false);
+}
+
+// ---------------------------------------------------------------------------
+// Roles and their names
+// ---------------------------------------------------------------------------
+
+/// The image's width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Width {
+    X64,
+    X86,
+}
+
+/// The roles, as the oracle counts them (one row per `CrtHelperKind`
+/// value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    StackProbe,
+    AllocaProbe,
+    AllocaProbe8,
+    AllocaProbe16,
+    SecurityCheckCookie,
+    ReportGsFailure,
+    GsHandlerCheck,
+    GsHandlerCheckSeh,
+    GsHandlerCheckEh,
+    GsHandlerCheckEh4,
+}
+
+impl Role {
+    const ALL: [Role; 10] = [
+        Role::StackProbe,
+        Role::AllocaProbe,
+        Role::AllocaProbe8,
+        Role::AllocaProbe16,
+        Role::SecurityCheckCookie,
+        Role::ReportGsFailure,
+        Role::GsHandlerCheck,
+        Role::GsHandlerCheckSeh,
+        Role::GsHandlerCheckEh,
+        Role::GsHandlerCheckEh4,
+    ];
+
+    /// Whether the role exists at `width`: the alloca probes are x86's,
+    /// the GS language handlers x64's (x86 `/GS` has no handler of its own).
+    fn exists_at(self, width: Width) -> bool {
+        match self {
+            Role::AllocaProbe | Role::AllocaProbe8 | Role::AllocaProbe16 => width == Width::X86,
+            Role::GsHandlerCheck
+            | Role::GsHandlerCheckSeh
+            | Role::GsHandlerCheckEh
+            | Role::GsHandlerCheckEh4 => width == Width::X64,
+            _ => true,
+        }
+    }
+
+    fn is_handler(self) -> bool {
+        matches!(
+            self,
+            Role::GsHandlerCheck
+                | Role::GsHandlerCheckSeh
+                | Role::GsHandlerCheckEh
+                | Role::GsHandlerCheckEh4
+        )
+    }
+
+    fn is_probe(self) -> bool {
+        matches!(
+            self,
+            Role::StackProbe | Role::AllocaProbe | Role::AllocaProbe8 | Role::AllocaProbe16
+        )
+    }
+
+    /// rdex's kind for the role.
+    #[allow(dead_code)]
+    fn kind(self) -> rdex::crt_helpers::CrtHelperKind {
+        use rdex::HandlerKind;
+        use rdex::crt_helpers::CrtHelperKind as K;
+        match self {
+            Role::StackProbe => K::StackProbe,
+            Role::AllocaProbe => K::AllocaProbe,
+            Role::AllocaProbe8 => K::AllocaProbeAligned { align: 8 },
+            Role::AllocaProbe16 => K::AllocaProbeAligned { align: 16 },
+            Role::SecurityCheckCookie => K::SecurityCheckCookie,
+            Role::ReportGsFailure => K::ReportGsFailure,
+            Role::GsHandlerCheck => K::GsHandlerCheck(HandlerKind::GsHandlerCheck),
+            Role::GsHandlerCheckSeh => K::GsHandlerCheck(HandlerKind::GsHandlerCheckSeh),
+            Role::GsHandlerCheckEh => K::GsHandlerCheck(HandlerKind::GsHandlerCheckEh),
+            Role::GsHandlerCheckEh4 => K::GsHandlerCheck(HandlerKind::GsHandlerCheckEh4),
+        }
+    }
+
+    /// The role of an rdex kind; `None` for a kind this table has no row
+    /// for (which the precision check calls wrong).
+    #[allow(dead_code)]
+    fn of_kind(kind: &rdex::crt_helpers::CrtHelperKind) -> Option<Role> {
+        Role::ALL.into_iter().find(|role| role.kind() == *kind)
+    }
+}
+
+/// Every known spelling of each role, **undecorated**, per width, and who
+/// uses it. Documentation and the oracle's table; rdex never identifies by
+/// it. The MinGW and libgcc rows are from memory and have no ground truth
+/// on this host: no PDB carries them, so they are never measured here.
+pub const ROLE_NAMES: &[(Role, Width, &str, &str)] = &[
+    (
+        Role::StackProbe,
+        Width::X64,
+        "__chkstk",
+        "MSVC x64 CRT (chkstk.obj); ntdll x64 export",
+    ),
+    (
+        Role::StackProbe,
+        Width::X64,
+        "_alloca_probe",
+        "MSVC x64 CRT, a second name of __chkstk's body",
+    ),
+    (
+        Role::StackProbe,
+        Width::X64,
+        "___chkstk_ms",
+        "MinGW-w64 libgcc (unmeasured)",
+    ),
+    (
+        Role::StackProbe,
+        Width::X86,
+        "___chkstk_ms",
+        "MinGW libgcc (unmeasured)",
+    ),
+    (
+        Role::AllocaProbe,
+        Width::X86,
+        "_chkstk",
+        "MSVC x86 CRT (chkstk.obj); ntdll x86 export",
+    ),
+    (
+        Role::AllocaProbe,
+        Width::X86,
+        "_alloca_probe",
+        "MSVC x86 CRT, the body of _chkstk",
+    ),
+    (
+        Role::AllocaProbe,
+        Width::X86,
+        "___chkstk",
+        "libgcc x86 (unmeasured)",
+    ),
+    (
+        Role::AllocaProbe,
+        Width::X86,
+        "__alloca",
+        "libgcc x86 (unmeasured)",
+    ),
+    (
+        Role::AllocaProbe8,
+        Width::X86,
+        "_alloca_probe_8",
+        "MSVC x86 CRT (alloca16.obj)",
+    ),
+    (
+        Role::AllocaProbe16,
+        Width::X86,
+        "_alloca_probe_16",
+        "MSVC x86 CRT (alloca16.obj)",
+    ),
+    (
+        Role::SecurityCheckCookie,
+        Width::X64,
+        "__security_check_cookie",
+        "MSVC x64 CRT (amdsecgs.obj)",
+    ),
+    (
+        Role::SecurityCheckCookie,
+        Width::X86,
+        "__security_check_cookie",
+        "MSVC x86 CRT (secchk.obj), __fastcall",
+    ),
+    (
+        Role::ReportGsFailure,
+        Width::X64,
+        "__report_gsfailure",
+        "MSVC CRT (gs_report.obj)",
+    ),
+    (
+        Role::ReportGsFailure,
+        Width::X86,
+        "__report_gsfailure",
+        "MSVC CRT (gs_report.obj)",
+    ),
+    (
+        Role::GsHandlerCheck,
+        Width::X64,
+        "__GSHandlerCheck",
+        "MSVC x64 CRT (gshandler.obj)",
+    ),
+    (
+        Role::GsHandlerCheckSeh,
+        Width::X64,
+        "__GSHandlerCheck_SEH",
+        "MSVC x64 CRT (gshandlerseh.obj)",
+    ),
+    (
+        Role::GsHandlerCheckEh,
+        Width::X64,
+        "__GSHandlerCheck_EH",
+        "MSVC x64 CRT, __CxxFrameHandler3",
+    ),
+    (
+        Role::GsHandlerCheckEh4,
+        Width::X64,
+        "__GSHandlerCheck_EH4",
+        "MSVC x64 CRT, __CxxFrameHandler4",
+    ),
+];
+
+/// Bodies in the fixtures that play a role under a name no table knows:
+/// pinned as instances of that role.
+pub const FIXTURE_ROLE_INSTANCES: &[(Role, Width, &str)] =
+    &[(Role::StackProbe, Width::X86, "rdex_hand_stack_probe")];
+
+/// The lookalikes of `crt_lookalikes.c`: the body, the width it exists at,
+/// and the role it imitates. Each must be refused with a code when
+/// certified as that role, and never be reported as a helper.
+pub const LOOKALIKES: &[(&str, Width, Role)] = &[
+    ("lookalike_ret_only", Width::X64, Role::StackProbe),
+    ("lookalike_ret_only", Width::X86, Role::AllocaProbe),
+    ("lookalike_memset", Width::X64, Role::StackProbe),
+    ("lookalike_memset", Width::X86, Role::AllocaProbe),
+    ("lookalike_probe_no_move", Width::X86, Role::AllocaProbe),
+    (
+        "lookalike_cookie_check",
+        Width::X64,
+        Role::SecurityCheckCookie,
+    ),
+    (
+        "lookalike_cookie_check",
+        Width::X86,
+        Role::SecurityCheckCookie,
+    ),
+];
+
+/// A PDB public's name without its x86 decoration: `_name` (cdecl),
+/// `_name@N` (stdcall) and `@name@N` (fastcall) all give `name`. x64 names
+/// carry no decoration and are returned as they are.
+pub fn undecorate(name: &str, width: Width) -> &str {
+    if width == Width::X64 {
+        return name;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        return match rest.rsplit_once('@') {
+            Some((stem, digits))
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                stem
+            }
+            _ => rest,
+        };
+    }
+    let Some(stem) = name.strip_prefix('_') else {
+        return name;
+    };
+    match stem.rsplit_once('@') {
+        Some((plain, digits))
+            if !plain.is_empty()
+                && !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            plain
+        }
+        _ => stem,
+    }
+}
+
+/// The role an undecorated name plays at `width`, from [`ROLE_NAMES`].
+pub fn role_of_name(name: &str, width: Width) -> Option<Role> {
+    ROLE_NAMES
+        .iter()
+        .find(|(_, w, n, _)| *w == width && *n == name)
+        .map(|(role, ..)| *role)
+}
+
+/// The role of a fixture body named in [`FIXTURE_ROLE_INSTANCES`].
+fn fixture_role_of_name(name: &str, width: Width) -> Option<Role> {
+    FIXTURE_ROLE_INSTANCES
+        .iter()
+        .find(|(_, w, n)| *w == width && *n == name)
+        .map(|(role, ..)| *role)
+}
+
+/// The role a PDB name plays, read both undecorated and as written: a full
+/// PDB gives an x86 body its decorated public (`@__security_check_cookie@4`)
+/// and its procedure's plain name (`__security_check_cookie`), and only the
+/// first may be undecorated.
+#[allow(dead_code)]
+fn role_of_pdb_name(name: &str, width: Width) -> Option<Role> {
+    let plain = undecorate(name, width);
+    role_of_name(plain, width)
+        .or_else(|| fixture_role_of_name(plain, width))
+        .or_else(|| role_of_name(name, width))
+        .or_else(|| fixture_role_of_name(name, width))
+}
+
+#[test]
+fn the_role_name_table_reads_every_spelling() {
+    // x86 decorations, as a SysWOW64 PDB writes them.
+    for (decorated, role) in [
+        ("__chkstk", Role::AllocaProbe),
+        ("__alloca_probe", Role::AllocaProbe),
+        ("__alloca_probe_8", Role::AllocaProbe8),
+        ("__alloca_probe_16", Role::AllocaProbe16),
+        ("@__security_check_cookie@4", Role::SecurityCheckCookie),
+        ("___report_gsfailure", Role::ReportGsFailure),
+    ] {
+        assert_eq!(
+            role_of_name(undecorate(decorated, Width::X86), Width::X86),
+            Some(role),
+            "{decorated}"
+        );
+    }
+    // x64 names are not undecorated: `__chkstk` is the x64 balanced probe,
+    // not the x86 alloca probe it would be at the other width.
+    assert_eq!(
+        role_of_name(undecorate("__chkstk", Width::X64), Width::X64),
+        Some(Role::StackProbe)
+    );
+    assert_eq!(undecorate("_name@12", Width::X86), "name");
+    assert_eq!(undecorate("?f@@YAXXZ", Width::X86), "?f@@YAXXZ");
+    // A name that is not a role's is none, and the CRT's neighbours of the
+    // roles are not roles.
+    for name in [
+        "__GSHandlerCheckCommon",
+        "__report_securityfailure",
+        "__security_init_cookie",
+        "__C_specific_handler",
+    ] {
+        assert_eq!(role_of_name(name, Width::X64), None, "{name}");
+    }
+    // Every role at every width where it exists has a spelling, and none
+    // has one where it does not exist.
+    for role in Role::ALL {
+        for width in [Width::X64, Width::X86] {
+            let named = ROLE_NAMES
+                .iter()
+                .any(|(r, w, ..)| *r == role && *w == width)
+                || FIXTURE_ROLE_INSTANCES
+                    .iter()
+                    .any(|(r, w, _)| *r == role && *w == width);
+            assert_eq!(named, role.exists_at(width), "{role:?} at {width:?}");
+        }
+        assert_eq!(Role::of_kind(&role.kind()), Some(role));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legs, passes and floors
+// ---------------------------------------------------------------------------
+
+/// Which leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Leg {
+    L1,
+    L2,
+}
+
+/// Which pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Pass {
+    Named,
+    Blind,
+}
+
+/// The recall every (leg, pass, width, role) row is held to. **Not a
+/// measurement**: the design's target (§3.3), which slice S4 replaces with
+/// the ratchets it measures. On L2 it is expected to stay 1.0.
+#[allow(dead_code)]
+const RECALL_FLOOR: f64 = 1.0;
+
+/// The fewest instances each row's recall is computed over: the counts
+/// measured at landing, so a row that loses an instance is red (a fixture
+/// that stopped calling a helper, a Windows build that dropped one, or an
+/// oracle change that stopped seeing it). Named: every PDB-named body
+/// outside `kernel-contract`, `folded` and `import-thunk`, plus the role
+/// imports; blind: the `anchored` bodies.
+///
+/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.51.36231, the toolset find_tool yields on this host)
+#[allow(dead_code)]
+const MIN_DENOMINATORS: &[(Leg, Pass, Width, Role, usize)] = &[
+    (Leg::L1, Pass::Named, Width::X64, Role::StackProbe, 16),
+    (
+        Leg::L1,
+        Pass::Named,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        15,
+    ),
+    (Leg::L1, Pass::Named, Width::X64, Role::ReportGsFailure, 15),
+    (Leg::L1, Pass::Named, Width::X64, Role::GsHandlerCheck, 15),
+    (
+        Leg::L1,
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        12,
+    ),
+    (Leg::L1, Pass::Named, Width::X64, Role::GsHandlerCheckEh, 2),
+    (Leg::L1, Pass::Named, Width::X64, Role::GsHandlerCheckEh4, 7),
+    (Leg::L1, Pass::Named, Width::X86, Role::AllocaProbe, 7),
+    (Leg::L1, Pass::Named, Width::X86, Role::AllocaProbe8, 4),
+    (Leg::L1, Pass::Named, Width::X86, Role::AllocaProbe16, 4),
+    (
+        Leg::L1,
+        Pass::Named,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        6,
+    ),
+    (Leg::L1, Pass::Named, Width::X86, Role::ReportGsFailure, 6),
+    (Leg::L1, Pass::Blind, Width::X64, Role::StackProbe, 11),
+    (
+        Leg::L1,
+        Pass::Blind,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        14,
+    ),
+    (Leg::L1, Pass::Blind, Width::X64, Role::ReportGsFailure, 15),
+    (Leg::L1, Pass::Blind, Width::X64, Role::GsHandlerCheck, 15),
+    (
+        Leg::L1,
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        12,
+    ),
+    (Leg::L1, Pass::Blind, Width::X64, Role::GsHandlerCheckEh, 2),
+    (Leg::L1, Pass::Blind, Width::X64, Role::GsHandlerCheckEh4, 7),
+    (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe, 3),
+    (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe16, 2),
+    (
+        Leg::L1,
+        Pass::Blind,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        6,
+    ),
+    (Leg::L1, Pass::Blind, Width::X86, Role::ReportGsFailure, 6),
+    (Leg::L2, Pass::Named, Width::X64, Role::StackProbe, 9),
+    (
+        Leg::L2,
+        Pass::Named,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (Leg::L2, Pass::Named, Width::X64, Role::ReportGsFailure, 8),
+    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheck, 8),
+    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheckSeh, 6),
+    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheckEh, 3),
+    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheckEh4, 1),
+    (Leg::L2, Pass::Named, Width::X86, Role::StackProbe, 2),
+    (Leg::L2, Pass::Named, Width::X86, Role::AllocaProbe, 9),
+    (Leg::L2, Pass::Named, Width::X86, Role::AllocaProbe8, 7),
+    (Leg::L2, Pass::Named, Width::X86, Role::AllocaProbe16, 7),
+    (
+        Leg::L2,
+        Pass::Named,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+    ),
+    (Leg::L2, Pass::Named, Width::X86, Role::ReportGsFailure, 11),
+    (Leg::L2, Pass::Blind, Width::X64, Role::StackProbe, 9),
+    (
+        Leg::L2,
+        Pass::Blind,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (Leg::L2, Pass::Blind, Width::X64, Role::ReportGsFailure, 8),
+    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheck, 6),
+    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheckSeh, 6),
+    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheckEh, 3),
+    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheckEh4, 1),
+    (Leg::L2, Pass::Blind, Width::X86, Role::StackProbe, 2),
+    (Leg::L2, Pass::Blind, Width::X86, Role::AllocaProbe, 9),
+    (Leg::L2, Pass::Blind, Width::X86, Role::AllocaProbe8, 7),
+    (Leg::L2, Pass::Blind, Width::X86, Role::AllocaProbe16, 7),
+    (
+        Leg::L2,
+        Pass::Blind,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (Leg::L2, Pass::Blind, Width::X86, Role::ReportGsFailure, 11),
+];
+
+/// The (leg, pass, width, role) rows with no instance at all: exactly
+/// these, both ways. L1 has no x86 balanced probe (MSVC x86 has none, and
+/// no MinGW image is in the leg), and SysWOW64's four `_alloca_probe_8`
+/// bodies are never called, so the blind pass has no anchored one.
+#[allow(dead_code)]
+const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
+    (Leg::L1, Pass::Named, Width::X86, Role::StackProbe),
+    (Leg::L1, Pass::Blind, Width::X86, Role::StackProbe),
+    (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe8),
+];
+
+/// ntdll's exports whose names are roles, pinned from the export tables of
+/// this host's ntdll (x64 and x86). The x64 ntdll exports `__chkstk` only;
+/// the x86 one exports `_chkstk` and `_alloca_probe` at one address.
+#[allow(dead_code)]
+const NTDLL_REFERENCE_EXPORTS: &[(Width, &str)] = &[
+    (Width::X64, "__chkstk"),
+    (Width::X86, "_alloca_probe"),
+    (Width::X86, "_alloca_probe_16"),
+    (Width::X86, "_alloca_probe_8"),
+    (Width::X86, "_chkstk"),
+];
+
+/// The L2 matrix on the toolset `find_tool` yields: (source, build, label).
+/// Slice S0c adds the other MSVC toolsets and clang-cl.
+#[allow(dead_code)]
+fn l2_matrix() -> Vec<(&'static str, cxx_fixture::Target, String)> {
+    use cxx_fixture::Target;
+    let mut matrix = Vec::new();
+    for (base, width) in [(Target::MSVC_X64, "x64"), (Target::MSVC_X86, "x86")] {
+        let c: [(Target, &str); 7] = [
+            (base, "/Od"),
+            (base.optimized(), "/O2"),
+            (base.optimized().with_flags(&["/MT"], &[]), "/O2 /MT"),
+            (base.with_flags(&["/MTd", "/RTC1"], &[]), "/Od /MTd /RTC1"),
+            (base.optimized().with_flags(&["/GS-"], &[]), "/O2 /GS-"),
+            (base.with_flags(&["/Gs0"], &[]), "/Od /Gs0"),
+            (
+                base.with_flags(&["/guard:cf-"], &["/GUARD:NO", "/INCREMENTAL"]),
+                "/Od /INCREMENTAL",
+            ),
+        ];
+        for (target, flags) in c {
+            matrix.push((
+                "crt_helpers.c",
+                target,
+                format!("crt_helpers.c {width} {flags}"),
+            ));
+        }
+        for (target, flags) in [
+            (base.optimized(), "/O2"),
+            (
+                base.optimized().with_flags(&["/d2FH4-"], &[]),
+                "/O2 /d2FH4-",
+            ),
+        ] {
+            matrix.push((
+                "crt_helpers.cpp",
+                target,
+                format!("crt_helpers.cpp {width} {flags}"),
+            ));
+        }
+        for (target, flags) in [(base, "/Od"), (base.optimized(), "/O2")] {
+            matrix.push((
+                "crt_lookalikes.c",
+                target,
+                format!("crt_lookalikes.c {width} {flags}"),
+            ));
+        }
+    }
+    matrix
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+mod oracle {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, OnceLock};
+
+    use pdb::FallibleIterator;
+    use rdex::FunctionMap;
+    use rdex::crt_helpers::{
+        self, CertificateOutcome, CrtHelperOptions, CrtHelpers, Effect, HelperBody, IdentitySource,
+    };
+    use rdex::parsed_image::ParsedImage;
+    use rdex::pe_image::PeImage;
+    use remu64::memory::MemoryTrait;
+    use sha2::{Digest, Sha256};
+
+    // ----- the PDB -----
+
+    /// What a PDB says about code: every name at each RVA (publics and
+    /// procedures), procedure lengths, and section contributions by start.
+    pub(super) struct Pdb {
+        names: BTreeMap<u32, Vec<String>>,
+        procs: BTreeMap<u32, u32>,
+        contributions: BTreeMap<u32, u32>,
+    }
+
+    /// The function-map oracle's reader, trimmed to names and extents.
+    fn read_pdb(path: &Path) -> Result<Pdb, String> {
+        let at = |e: pdb::Error| format!("{}: {e}", path.display());
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut pdb = pdb::PDB::open(file).map_err(at)?;
+        let address_map = pdb.address_map().map_err(at)?;
+        let mut names: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        let globals = pdb.global_symbols().map_err(at)?;
+        let mut iter = globals.iter();
+        while let Some(symbol) = iter.next().map_err(at)? {
+            if let Ok(pdb::SymbolData::Public(data)) = symbol.parse()
+                && let Some(rva) = data.offset.to_rva(&address_map)
+            {
+                names
+                    .entry(rva.0)
+                    .or_default()
+                    .push(data.name.to_string().into_owned());
+            }
+        }
+        let dbi = pdb.debug_information().map_err(at)?;
+        let mut modules = dbi.modules().map_err(at)?;
+        let mut procs = BTreeMap::new();
+        while let Some(module) = modules.next().map_err(at)? {
+            if let Some(info) = pdb.module_info(&module).map_err(at)? {
+                let mut symbols = info.symbols().map_err(at)?;
+                while let Some(symbol) = symbols.next().map_err(at)? {
+                    if let Ok(pdb::SymbolData::Procedure(data)) = symbol.parse()
+                        && let Some(rva) = data.offset.to_rva(&address_map)
+                    {
+                        procs.entry(rva.0).or_insert(data.len);
+                        let name = data.name.to_string().into_owned();
+                        let here = names.entry(rva.0).or_default();
+                        if !here.contains(&name) {
+                            here.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        let mut contributions = BTreeMap::new();
+        let mut list = dbi.section_contributions().map_err(at)?;
+        while let Some(contribution) = list.next().map_err(at)? {
+            if let Some(rva) = contribution.offset.to_rva(&address_map) {
+                contributions.entry(rva.0).or_insert(contribution.size);
+            }
+        }
+        Ok(Pdb {
+            names,
+            procs,
+            contributions,
+        })
+    }
+
+    // ----- subjects -----
+
+    /// One image of a leg, with its PDB.
+    pub(super) struct Subject {
+        label: String,
+        /// The image's `RSDS` GUID and age, or a fixture's build key.
+        key: String,
+        width: Width,
+        kernel: bool,
+        /// Which fixture source, for L2 (`None` on L1).
+        source: Option<&'static str>,
+        image: PeImage,
+        pdb: Pdb,
+    }
+
+    fn width_of(image: &PeImage) -> Width {
+        if image.is_64_bit() {
+            Width::X64
+        } else {
+            Width::X86
+        }
+    }
+
+    /// `IMAGE_SUBSYSTEM_NATIVE`.
+    const SUBSYSTEM_NATIVE: u16 = 1;
+
+    fn l1_subjects() -> Vec<Subject> {
+        let mut subjects = Vec::new();
+        let mut not_compared = Vec::new();
+        for path in symbol_store::GATE_IMAGES {
+            let bytes = match host_files::read(path) {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    not_compared.push(failure.to_string());
+                    continue;
+                }
+            };
+            let image = match PeImage::load(&bytes) {
+                Ok(image) => image,
+                Err(error) => {
+                    not_compared.push(format!("{path}: {error:#}"));
+                    continue;
+                }
+            };
+            let pdb = symbol_store::pdb_key(&image)
+                .and_then(|(_, key)| Ok((key, symbol_store::store_pdb(&image)?)))
+                .and_then(|(key, pdb)| Ok((key, read_pdb(&pdb)?)));
+            match pdb {
+                Ok((key, pdb)) => subjects.push(Subject {
+                    label: path.trim_start_matches("C:\\Windows\\").to_string(),
+                    key,
+                    width: width_of(&image),
+                    kernel: image.subsystem() == SUBSYSTEM_NATIVE,
+                    source: None,
+                    image,
+                    pdb,
+                }),
+                Err(why) => not_compared.push(format!("{path} ({why})")),
+            }
+        }
+        if !not_compared.is_empty() {
+            skip(&format!(
+                "L1 did not compare {} of the {} images: {}",
+                not_compared.len(),
+                symbol_store::GATE_IMAGES.len(),
+                not_compared.join("; ")
+            ));
+        }
+        subjects
+    }
+
+    fn l2_subjects() -> Vec<Subject> {
+        let mut subjects = Vec::new();
+        for (source, target, label) in l2_matrix() {
+            let built = match cxx_fixture::build(source, target) {
+                Ok(built) => built,
+                Err(why) => {
+                    why.require(STRICT);
+                    continue;
+                }
+            };
+            let key = cxx_fixture::cache_directory(source, target)
+                .ok()
+                .and_then(|dir| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let image = PeImage::load(&built.bytes())
+                .unwrap_or_else(|e| panic!("{label}: the fixture does not load: {e:#}"));
+            let Some(pdb_path) = &built.pdb else {
+                panic!("{label}: the fixture built no PDB ({})", built.command);
+            };
+            let pdb = read_pdb(pdb_path).unwrap_or_else(|e| panic!("{label}: {e}"));
+            subjects.push(Subject {
+                label,
+                key,
+                width: width_of(&image),
+                kernel: false,
+                source: Some(source),
+                image,
+                pdb,
+            });
+        }
+        subjects
+    }
+
+    // ----- ground truth -----
+
+    /// The bucket of a PDB-named body (module doc).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum Bucket {
+        KernelContract,
+        /// The PDB's name is on a `jmp [IAT]` stub: the helper is the
+        /// import, counted with the imports; the stub is no body.
+        ImportThunk,
+        Folded,
+        Uncalled,
+        CalledNotAnchored,
+        Anchored,
+    }
+
+    /// One PDB-named helper body.
+    pub(super) struct Instance {
+        rva: u32,
+        role: Role,
+        names: Vec<String>,
+        extent: u32,
+        bucket: Bucket,
+        sites: usize,
+        anchored_sites: usize,
+        thunks: Vec<u32>,
+        layout: String,
+        /// The masked bytes, in hex: printed, never recorded.
+        bytes: String,
+    }
+
+    /// One import whose name is a role's.
+    pub(super) struct Import {
+        slot_rva: u32,
+        library: String,
+        name: String,
+        role: Role,
+    }
+
+    pub(super) struct Truth {
+        subject: Subject,
+        instances: Vec<Instance>,
+        imports: Vec<Import>,
+    }
+
+    /// The executable sections' bytes.
+    fn code_sections(image: &PeImage) -> Vec<(u32, Vec<u8>)> {
+        let memory = image.as_memory();
+        image
+            .sections()
+            .iter()
+            .filter(|s| image.is_code_rva(s.rva))
+            .filter_map(|s| {
+                let mut bytes = vec![0u8; s.virtual_size.min(s.mapped_size) as usize];
+                memory
+                    .read(image.base() + u64::from(s.rva), &mut bytes)
+                    .ok()
+                    .map(|()| (s.rva, bytes))
+            })
+            .collect()
+    }
+
+    /// A `call rel32` (`E8`) or `jmp rel32` (`E9`) found by a byte scan, with
+    /// the five bytes before it.
+    struct Site {
+        at: u32,
+        op: u8,
+        target: u32,
+        before: [u8; 5],
+    }
+
+    /// Every `E8`/`E9` whose target is in `targets`. A byte scan, not a
+    /// decode: a stray match needs four more bytes to hit a target exactly.
+    fn sites_to(code: &[(u32, Vec<u8>)], targets: &HashSet<u32>, ops: &[u8]) -> Vec<Site> {
+        let mut sites = Vec::new();
+        for (base, bytes) in code {
+            for i in 0..bytes.len().saturating_sub(4) {
+                let op = bytes[i];
+                if !ops.contains(&op) || i + 5 > bytes.len() {
+                    continue;
+                }
+                let rel =
+                    i32::from_le_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]);
+                let at = base.wrapping_add(i as u32);
+                let target = at.wrapping_add(5).wrapping_add(rel as u32);
+                if targets.contains(&target) {
+                    let mut before = [0u8; 5];
+                    for (k, slot) in before.iter_mut().enumerate() {
+                        if let Some(j) = (i + k).checked_sub(5) {
+                            *slot = bytes[j];
+                        }
+                    }
+                    sites.push(Site {
+                        at,
+                        op,
+                        target,
+                        before,
+                    });
+                }
+            }
+        }
+        sites
+    }
+
+    /// The anchor shapes this file tests, independent of rdex's: a probe
+    /// called as `mov eax,imm32; call X`; the cookie check called right
+    /// after `xor ecx/rcx, esp/ebp/rsp/rbp`. `ReportGsFailure` and the GS
+    /// handlers are judged by the caller of this function.
+    fn anchored(role: Role, width: Width, site: &Site) -> bool {
+        if site.op != 0xE8 {
+            return false;
+        }
+        if role.is_probe() {
+            return site.before[0] == 0xB8;
+        }
+        if role == Role::SecurityCheckCookie {
+            let xor: [[u8; 2]; 4] = [[0x33, 0xCC], [0x33, 0xCD], [0x31, 0xE1], [0x31, 0xE9]];
+            let last2 = [site.before[3], site.before[4]];
+            return match width {
+                Width::X64 => site.before[2] == 0x48 && xor.contains(&last2),
+                Width::X86 => xor.contains(&last2),
+            };
+        }
+        false
+    }
+
+    /// The names the PDB gives `rva`, each with the role it plays (a role
+    /// name, or a pinned fixture instance).
+    fn roles_at(pdb: &Pdb, rva: u32, width: Width) -> Vec<(String, Option<Role>)> {
+        pdb.names
+            .get(&rva)
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|n| (n.clone(), role_of_pdb_name(n, width)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The IAT slot a `jmp [slot]` stub at `rva` goes through (`FF 25`, or
+    /// `48 FF 25`; RIP-relative on x64, absolute on x86), when the slot is
+    /// one of the image's imports.
+    fn import_thunk_slot(
+        image: &PeImage,
+        rva: u32,
+        width: Width,
+        slots: &HashSet<u32>,
+    ) -> Option<u32> {
+        let mut bytes = [0u8; 7];
+        image
+            .as_memory()
+            .read(image.base() + u64::from(rva), &mut bytes)
+            .ok()?;
+        let (prefix, length) = match bytes {
+            [0xFF, 0x25, ..] => (0usize, 6u32),
+            [0x48, 0xFF, 0x25, ..] => (1, 7),
+            _ => return None,
+        };
+        let field = &bytes[prefix + 2..prefix + 6];
+        let value = u32::from_le_bytes([field[0], field[1], field[2], field[3]]);
+        let slot = match width {
+            Width::X64 => rva.wrapping_add(length).wrapping_add(value),
+            Width::X86 => u32::try_from(u64::from(value).checked_sub(image.base())?).ok()?,
+        };
+        slots.contains(&slot).then_some(slot)
+    }
+
+    fn extent(pdb: &Pdb, rva: u32) -> u32 {
+        let next = pdb
+            .names
+            .range(rva + 1..)
+            .next()
+            .map(|(&next, _)| next - rva);
+        pdb.procs
+            .get(&rva)
+            .or_else(|| pdb.contributions.get(&rva))
+            .copied()
+            .or(next)
+            .unwrap_or(1)
+            .clamp(1, 0x1000)
+    }
+
+    /// The body's bytes with branch and RIP-relative displacements and
+    /// relocated words masked, as a SHA-256 prefix: a layout, comparable
+    /// across images that link the same object.
+    ///
+    /// The body is the PDB's extent with its trailing `int3` padding
+    /// dropped (a label with no procedure of its own, `_alloca_probe_8`,
+    /// gets the distance to the next name, padding included), and is
+    /// decoded to the end of its last instruction (an x86 `__fastcall`
+    /// procedure's length stops inside its final `jmp`).
+    ///
+    /// Returns the digest, which the record keeps, and the masked bytes in
+    /// hex, which the run prints and the record does not (they are another
+    /// vendor's code).
+    fn layout(
+        image: &PeImage,
+        rva: u32,
+        len: u32,
+        width: Width,
+        relocs: &BTreeMap<u32, u32>,
+    ) -> (String, String) {
+        use iced_x86::{Decoder, DecoderOptions};
+        const SLACK: u32 = 15;
+        let mut bytes = vec![0u8; (len + SLACK) as usize];
+        let base = image.base() + u64::from(rva);
+        if image.as_memory().read(base, &mut bytes).is_err() {
+            bytes.truncate(len as usize);
+            if image.as_memory().read(base, &mut bytes).is_err() {
+                return ("unreadable".to_string(), String::new());
+            }
+        }
+        let mut body = len as usize;
+        while body > 1 && bytes[body - 1] == 0xCC {
+            body -= 1;
+        }
+        let bitness = if width == Width::X64 { 64 } else { 32 };
+        let mut end = body;
+        {
+            let mut decoder = Decoder::with_ip(bitness, &bytes, base, DecoderOptions::NONE);
+            while decoder.can_decode() && ((decoder.ip() - base) as usize) < body {
+                let instruction = decoder.decode();
+                if !instruction.is_invalid() {
+                    end = end.max((instruction.ip() - base) as usize + instruction.len());
+                }
+            }
+        }
+        bytes.truncate(end);
+        let len = end as u32;
+        let mut masked = bytes.clone();
+        let mut decoder = Decoder::with_ip(bitness, &bytes, base, DecoderOptions::NONE);
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
+            let offset = (instruction.ip() - base) as usize;
+            let length = instruction.len();
+            if instruction.is_invalid() {
+                continue;
+            }
+            let offsets = decoder.get_constant_offsets(&instruction);
+            if instruction.is_ip_rel_memory_operand() && offsets.has_displacement() {
+                let from = offset + offsets.displacement_offset();
+                for byte in masked
+                    .iter_mut()
+                    .skip(from)
+                    .take(offsets.displacement_size())
+                {
+                    *byte = 0;
+                }
+            }
+            let near = instruction.is_call_near()
+                || instruction.is_jmp_near()
+                || instruction.is_jcc_near();
+            if near && length >= 5 && format!("{:?}", instruction.code()).contains("rel32") {
+                for byte in masked.iter_mut().skip(offset + length - 4).take(4) {
+                    *byte = 0;
+                }
+            }
+        }
+        for (&at, &size) in relocs.range(rva.saturating_sub(8)..rva.saturating_add(len)) {
+            for k in 0..size {
+                if let Some(i) = (at + k).checked_sub(rva).filter(|&i| i < len) {
+                    masked[i as usize] = 0;
+                }
+            }
+        }
+        let digest = Sha256::digest(&masked);
+        let shown: String = masked.iter().map(|b| format!("{b:02x}")).collect();
+        (
+            digest[..8].iter().map(|b| format!("{b:02x}")).collect(),
+            shown,
+        )
+    }
+
+    fn truth(subject: Subject) -> Truth {
+        let image = &subject.image;
+        let width = subject.width;
+        // Every role-named body in code.
+        let mut found: Vec<(u32, Role, Vec<String>, bool)> = Vec::new();
+        for &rva in subject.pdb.names.keys() {
+            if !image.is_code_rva(rva) {
+                continue;
+            }
+            let named = roles_at(&subject.pdb, rva, width);
+            let roles: BTreeSet<Role> = named.iter().filter_map(|(_, r)| *r).collect();
+            let Some(&role) = roles.iter().next() else {
+                continue;
+            };
+            let folded = roles.len() > 1 || named.iter().any(|(_, r)| r.is_none());
+            found.push((
+                rva,
+                role,
+                named.into_iter().map(|(n, _)| n).collect(),
+                folded,
+            ));
+        }
+        let every_import = rdex::read_pe_imports(image).unwrap_or_default();
+        let all_slots: HashSet<u32> = every_import.iter().map(|i| i.iat_rva).collect();
+        let code = code_sections(image);
+        let bodies: HashSet<u32> = found.iter().map(|(rva, ..)| *rva).collect();
+        // A thunk is a `jmp rel32` to a body that is itself the target of a
+        // `call`/`jmp rel32` (an ILT stub); a `jmp` inside another body (the
+        // cookie check's tail to `__report_gsfailure`) is a call site.
+        let jumps = sites_to(&code, &bodies, &[0xE9]);
+        let candidates: HashMap<u32, u32> = jumps.iter().map(|s| (s.at, s.target)).collect();
+        let mut targets = bodies.clone();
+        targets.extend(candidates.keys().copied());
+        let sites = sites_to(&code, &targets, &[0xE8, 0xE9]);
+        let handlers: HashSet<u32> = if width == Width::X64 {
+            rdex::pe_seh::read_pe_seh_targets(image)
+                .map(|t| t.functions.iter().map(|f| f.handler_rva).collect())
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        // An `UNWIND_INFO` naming the stub is a reference too: under
+        // `/INCREMENTAL` the handler RVA is the ILT stub's.
+        let thunks: HashMap<u32, u32> = candidates
+            .iter()
+            .filter(|(at, _)| handlers.contains(at) || sites.iter().any(|s| s.target == **at))
+            .map(|(&at, &body)| (at, body))
+            .collect();
+        let cookie_bodies: Vec<(u32, u32)> = found
+            .iter()
+            .filter(|(_, role, ..)| *role == Role::SecurityCheckCookie)
+            .map(|(rva, ..)| (*rva, extent(&subject.pdb, *rva)))
+            .collect();
+        // Every relocated word the directory lists (`HIGHLOW` 4 bytes,
+        // `DIR64` 8): `image.relocations()` holds only the fixups applied,
+        // none at the preferred base.
+        const HIGHLOW: u16 = 3;
+        const DIR64: u16 = 10;
+        let relocs: BTreeMap<u32, u32> = rdex::relocation_blocks(image)
+            .map(|(blocks, _)| blocks)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|block| {
+                block
+                    .entries
+                    .iter()
+                    .filter_map(move |&(kind, offset)| match kind {
+                        HIGHLOW => Some((block.page_rva + u32::from(offset), 4)),
+                        DIR64 => Some((block.page_rva + u32::from(offset), 8)),
+                        _ => None,
+                    })
+            })
+            .collect();
+        let mut instances = Vec::new();
+        for (rva, role, names, folded) in found {
+            let my_thunks: Vec<u32> = thunks
+                .iter()
+                .filter(|(_, body)| **body == rva)
+                .map(|(at, _)| *at)
+                .collect();
+            let reaching: Vec<&Site> = sites
+                .iter()
+                .filter(|s| {
+                    (s.target == rva && !my_thunks.contains(&s.at)) || my_thunks.contains(&s.target)
+                })
+                .collect();
+            let handled = handlers.contains(&rva) || my_thunks.iter().any(|t| handlers.contains(t));
+            let anchored_sites = if role.is_handler() {
+                usize::from(handled)
+            } else if role == Role::ReportGsFailure {
+                reaching
+                    .iter()
+                    .filter(|s| {
+                        cookie_bodies
+                            .iter()
+                            .any(|&(b, n)| s.at >= b && s.at < b + n)
+                    })
+                    .count()
+            } else {
+                reaching.iter().filter(|s| anchored(role, width, s)).count()
+            };
+            let called = !reaching.is_empty() || handled;
+            let bucket = if subject.kernel {
+                Bucket::KernelContract
+            } else if import_thunk_slot(image, rva, width, &all_slots).is_some() {
+                Bucket::ImportThunk
+            } else if folded {
+                Bucket::Folded
+            } else if !called {
+                Bucket::Uncalled
+            } else if anchored_sites == 0 {
+                Bucket::CalledNotAnchored
+            } else {
+                Bucket::Anchored
+            };
+            let len = extent(&subject.pdb, rva);
+            let shape = layout(image, rva, len, width, &relocs);
+            instances.push(Instance {
+                rva,
+                role,
+                names,
+                extent: len,
+                bucket,
+                sites: reaching.len(),
+                anchored_sites,
+                thunks: my_thunks,
+                layout: shape.0,
+                bytes: shape.1,
+            });
+        }
+        let imports = every_import
+            .into_iter()
+            .filter_map(|import| match &import.name {
+                rdex::ImportName::Named(name) => role_of_name(name, width).map(|role| Import {
+                    slot_rva: import.iat_rva,
+                    library: import.library.clone(),
+                    name: name.clone(),
+                    role,
+                }),
+                rdex::ImportName::Ordinal(_) => None,
+            })
+            .collect();
+        Truth {
+            subject,
+            instances,
+            imports,
+        }
+    }
+
+    fn truths(leg: Leg) -> &'static [Truth] {
+        static L1: OnceLock<Vec<Truth>> = OnceLock::new();
+        static L2: OnceLock<Vec<Truth>> = OnceLock::new();
+        match leg {
+            Leg::L1 => L1.get_or_init(|| l1_subjects().into_iter().map(truth).collect()),
+            Leg::L2 => L2.get_or_init(|| l2_subjects().into_iter().map(truth).collect()),
+        }
+    }
+
+    // ----- denominators -----
+
+    fn in_named_denominator(instance: &Instance) -> bool {
+        !matches!(
+            instance.bucket,
+            Bucket::KernelContract | Bucket::Folded | Bucket::ImportThunk
+        )
+    }
+
+    fn in_blind_denominator(instance: &Instance) -> bool {
+        instance.bucket == Bucket::Anchored
+    }
+
+    /// Every (pass, width, role) row of a leg and its instance count.
+    fn denominators(truths: &[Truth]) -> BTreeMap<(Pass, Width, Role), usize> {
+        let mut rows = BTreeMap::new();
+        for pass in [Pass::Named, Pass::Blind] {
+            for width in [Width::X64, Width::X86] {
+                for role in Role::ALL.into_iter().filter(|r| r.exists_at(width)) {
+                    rows.insert((pass, width, role), 0usize);
+                }
+            }
+        }
+        for t in truths {
+            let w = t.subject.width;
+            for i in &t.instances {
+                if in_named_denominator(i) {
+                    *rows.entry((Pass::Named, w, i.role)).or_default() += 1;
+                }
+                if in_blind_denominator(i) {
+                    *rows.entry((Pass::Blind, w, i.role)).or_default() += 1;
+                }
+            }
+            for import in &t.imports {
+                *rows.entry((Pass::Named, w, import.role)).or_default() += 1;
+            }
+        }
+        rows
+    }
+
+    // ----- the record -----
+
+    fn record_path(leg: Leg) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(match leg {
+                Leg::L1 => "crt_helpers_l1.recorded",
+                Leg::L2 => "crt_helpers_l2.recorded",
+            })
+    }
+
+    #[derive(Default)]
+    struct Record {
+        caps: BTreeMap<(String, String), Vec<usize>>,
+        layouts: BTreeMap<(String, String), BTreeSet<String>>,
+    }
+
+    /// The capped buckets, in the record's column order.
+    const CAPPED: [Bucket; 5] = [
+        Bucket::Uncalled,
+        Bucket::CalledNotAnchored,
+        Bucket::Folded,
+        Bucket::KernelContract,
+        Bucket::ImportThunk,
+    ];
+
+    fn measured_caps(t: &Truth) -> Vec<usize> {
+        CAPPED
+            .iter()
+            .map(|b| t.instances.iter().filter(|i| i.bucket == *b).count())
+            .collect()
+    }
+
+    fn layout_lines(t: &Truth) -> BTreeSet<String> {
+        t.instances
+            .iter()
+            .map(|i| format!("{:?}\t{:#x}\t{}\t{}", i.role, i.rva, i.extent, i.layout))
+            .collect()
+    }
+
+    fn read_record(leg: Leg) -> Record {
+        let mut record = Record::default();
+        let Ok(text) = std::fs::read_to_string(record_path(leg)) else {
+            return record;
+        };
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["caps", label, key, counts @ ..] if counts.len() == CAPPED.len() => {
+                    let counts = counts
+                        .iter()
+                        .map(|s| s.parse::<usize>().expect("a cap is a count"))
+                        .collect();
+                    record
+                        .caps
+                        .insert((label.to_string(), key.to_string()), counts);
+                }
+                ["layout", label, key, rest @ ..] => {
+                    record
+                        .layouts
+                        .entry((label.to_string(), key.to_string()))
+                        .or_default()
+                        .insert(rest.join("\t"));
+                }
+                _ => panic!(
+                    "{}: a line this file does not write: {line}",
+                    record_path(leg).display()
+                ),
+            }
+        }
+        record
+    }
+
+    fn write_record(leg: Leg, truths: &[Truth]) {
+        let mut text = String::from(
+            "# The PDB-named CRT helper bodies of each image, and its bucket caps (task R22).\n\
+             # Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture\n\
+             # caps<TAB>label<TAB>key<TAB>uncalled<TAB>called-not-anchored<TAB>folded<TAB>kernel-contract<TAB>import-thunk\n\
+             # layout<TAB>label<TAB>key<TAB>role<TAB>rva<TAB>extent<TAB>masked-bytes-sha256-prefix\n\
+             # A key is the image's RSDS GUID and age, or a fixture's build key; a\n\
+             # record for another key does not gate (a Windows update, another toolset).\n",
+        );
+        for t in truths {
+            let caps = measured_caps(t);
+            let counts: Vec<String> = caps.iter().map(usize::to_string).collect();
+            text.push_str(&format!(
+                "caps\t{}\t{}\t{}\n",
+                t.subject.label,
+                t.subject.key,
+                counts.join("\t")
+            ));
+            for line in layout_lines(t) {
+                text.push_str(&format!(
+                    "layout\t{}\t{}\t{line}\n",
+                    t.subject.label, t.subject.key
+                ));
+            }
+        }
+        std::fs::write(record_path(leg), text).expect("writing the record");
+    }
+
+    // ----- the ground-truth test -----
+
+    pub(super) fn ground_truth_is_the_recorded_one(leg: Leg) {
+        let truths = truths(leg);
+        let mut red = Vec::new();
+        for t in truths {
+            let mut by_bucket: BTreeMap<String, usize> = BTreeMap::new();
+            for i in &t.instances {
+                *by_bucket.entry(format!("{:?}", i.bucket)).or_default() += 1;
+            }
+            eprintln!(
+                "{} [{}] {:?}{}: {} PDB-named bodies {by_bucket:?}, {} role imports",
+                t.subject.label,
+                t.subject.key,
+                t.subject.width,
+                if t.subject.kernel { " native" } else { "" },
+                t.instances.len(),
+                t.imports.len()
+            );
+            for i in &t.instances {
+                eprintln!(
+                    "  {:?} {:#x} {:?} {:?} sites {} anchored {} thunks {:x?} extent {} layout {} bytes {}",
+                    i.role,
+                    i.rva,
+                    i.names,
+                    i.bucket,
+                    i.sites,
+                    i.anchored_sites,
+                    i.thunks,
+                    i.extent,
+                    i.layout,
+                    i.bytes
+                );
+            }
+            for import in &t.imports {
+                eprintln!(
+                    "  import {:?} {}!{} slot {:#x}",
+                    import.role, import.library, import.name, import.slot_rva
+                );
+            }
+        }
+        let rows = denominators(truths);
+        eprintln!("{leg:?} denominators (pass, width, role):");
+        for (row, count) in &rows {
+            eprintln!("  {row:?}: {count}");
+        }
+        if std::env::var(BLESS).as_deref() == Ok("1") {
+            write_record(leg, truths);
+            eprintln!("{leg:?}: wrote {}", record_path(leg).display());
+            return;
+        }
+        // The caps and layouts, under a key the record holds.
+        let record = read_record(leg);
+        let mut unmeasured = Vec::new();
+        for t in truths {
+            let id = (t.subject.label.clone(), t.subject.key.clone());
+            let Some(caps) = record.caps.get(&id) else {
+                unmeasured.push(t.subject.label.clone());
+                continue;
+            };
+            let measured = measured_caps(t);
+            for (k, bucket) in CAPPED.iter().enumerate() {
+                if measured[k] > caps[k] {
+                    red.push(format!(
+                        "{}: {} {bucket:?} bodies, above its cap of {} for this build",
+                        t.subject.label, measured[k], caps[k]
+                    ));
+                }
+            }
+            let want = record.layouts.get(&id).cloned().unwrap_or_default();
+            let have = layout_lines(t);
+            for line in want.symmetric_difference(&have) {
+                red.push(format!(
+                    "{}: the layout `{line}` is {} the record for this build: a CRT body changed under the same key, or the oracle's reading of it did",
+                    t.subject.label,
+                    if have.contains(line) { "not in" } else { "missing from what was measured against" }
+                ));
+            }
+        }
+        if !unmeasured.is_empty() {
+            eprintln!(
+                "{leg:?}: caps not measured for this build of {}; re-take with {BLESS}=1",
+                unmeasured.join(", ")
+            );
+        }
+        // Minimum denominators, and the empty rows pinned exactly.
+        let empty: BTreeSet<(Pass, Width, Role)> = rows
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(row, _)| *row)
+            .collect();
+        let pinned: BTreeSet<(Pass, Width, Role)> = NOT_COVERED_BY_LEG
+            .iter()
+            .filter(|(l, ..)| *l == leg)
+            .map(|&(_, p, w, r)| (p, w, r))
+            .collect();
+        for row in empty.difference(&pinned) {
+            red.push(format!(
+                "{leg:?} {row:?} has no instance and is not in NOT_COVERED_BY_LEG: its recall would be 0/0"
+            ));
+        }
+        for row in pinned.difference(&empty) {
+            red.push(format!(
+                "{leg:?} {row:?} is in NOT_COVERED_BY_LEG and has {} instances: take it out and give it a minimum",
+                rows.get(row).copied().unwrap_or(0)
+            ));
+        }
+        for &(l, pass, width, role, minimum) in MIN_DENOMINATORS {
+            let have = rows.get(&(pass, width, role)).copied().unwrap_or(0);
+            if l == leg && have < minimum {
+                red.push(format!(
+                    "{leg:?} {pass:?} {width:?} {role:?}: {have} instances, below its minimum denominator {minimum}"
+                ));
+            }
+        }
+        for (row, count) in &rows {
+            let has_minimum = MIN_DENOMINATORS
+                .iter()
+                .any(|&(l, p, w, r, _)| l == leg && (p, w, r) == *row);
+            if *count > 0 && !has_minimum {
+                red.push(format!(
+                    "{leg:?} {row:?}: {count} instances and no MIN_DENOMINATORS row"
+                ));
+            }
+        }
+        assert!(
+            red.is_empty(),
+            "{} disagreement(s) with the {leg:?} record and floors:\n{}",
+            red.len(),
+            red.join("\n")
+        );
+    }
+
+    // ----- the answer -----
+
+    fn symbols_of(t: &Truth) -> Arc<dyn Fn(u64) -> Option<String> + Send + Sync> {
+        let base = t.subject.image.base();
+        let width = t.subject.width;
+        let names: HashMap<u32, String> = t
+            .subject
+            .pdb
+            .names
+            .iter()
+            .filter_map(|(&rva, names)| {
+                let best = names
+                    .iter()
+                    .find(|n| role_of_pdb_name(n, width).is_some())
+                    .or_else(|| names.first())?;
+                Some((rva, best.clone()))
+            })
+            .collect();
+        Arc::new(move |va: u64| {
+            va.checked_sub(base)
+                .and_then(|rva| u32::try_from(rva).ok())
+                .and_then(|rva| names.get(&rva).cloned())
+        })
+    }
+
+    fn answer(t: &Truth, map: &FunctionMap, pass: Pass) -> CrtHelpers {
+        let parsed = ParsedImage::new(&t.subject.image);
+        let options = match pass {
+            Pass::Named => CrtHelperOptions::new().with_symbols(symbols_of(t)),
+            Pass::Blind => CrtHelperOptions::new().ignore_image_names(true),
+        };
+        crt_helpers::crt_helpers(&parsed, map, &options)
+            .unwrap_or_else(|_| panic!("{}: cancelled without a cancel probe", t.subject.label))
+    }
+
+    fn found(answer: &CrtHelpers, rva: u32, role: Role) -> Option<&crt_helpers::CrtHelper> {
+        answer
+            .at(rva)
+            .filter(|h| Role::of_kind(&h.kind) == Some(role))
+    }
+
+    /// Judge one answer: precision, the cap-0 buckets, partial, and the
+    /// recall rows. Returns (red, recall rows found/denominator, presence).
+    fn judge(
+        t: &Truth,
+        pass: Pass,
+        answer: &CrtHelpers,
+        recall: &mut BTreeMap<(Pass, Width, Role), (usize, usize)>,
+        presence: &mut BTreeSet<(Width, Role)>,
+        tallies: &mut BTreeMap<String, usize>,
+    ) -> Vec<String> {
+        let label = &t.subject.label;
+        let width = t.subject.width;
+        let mut red = Vec::new();
+        if !answer.partial.is_empty() {
+            red.push(format!(
+                "{label} {pass:?}: partial {:?} (cap 0)",
+                answer.partial
+            ));
+        }
+        let disagree = answer.diagnostics.by_code("PE0333").len();
+        if disagree > 0 {
+            red.push(format!(
+                "{label} {pass:?}: {disagree} PE0333 name-disagrees (cap 0)"
+            ));
+        }
+        let named_roles: BTreeMap<u32, Role> =
+            t.instances.iter().map(|i| (i.rva, i.role)).collect();
+        for helper in &answer.helpers {
+            let kind_role = Role::of_kind(&helper.kind);
+            let source = match &helper.identity.decided_by {
+                IdentitySource::Name { source, .. } => format!("name:{source:?}"),
+                IdentitySource::Anchor { shape, .. } => format!("anchor:{shape:?}"),
+                IdentitySource::HandlerShape(_) => "shape".to_string(),
+                other => format!("{other:?}"),
+            };
+            *tallies
+                .entry(format!(
+                    "{pass:?} {width:?} {} {} {source}",
+                    helper.kind,
+                    helper.identity.tier.name()
+                ))
+                .or_default() += 1;
+            if pass == Pass::Blind
+                && matches!(helper.identity.decided_by, IdentitySource::Name { .. })
+            {
+                red.push(format!(
+                    "{label} Blind: {} decided by a name ({source}): the blind pass must not read names",
+                    helper.kind
+                ));
+            }
+            match &helper.body {
+                HelperBody::InImage { rva, .. } => {
+                    let names = roles_at(&t.subject.pdb, *rva, width);
+                    let roles: BTreeSet<Role> = names.iter().filter_map(|(_, r)| *r).collect();
+                    let stub = t
+                        .instances
+                        .iter()
+                        .any(|i| i.rva == *rva && i.bucket == Bucket::ImportThunk);
+                    if stub {
+                        red.push(format!(
+                            "{label} {pass:?}: {} at {rva:#x}, a `jmp [IAT]` stub answered as an in-image body: the helper is the import",
+                            helper.kind
+                        ));
+                    }
+                    if names.is_empty() {
+                        red.push(format!(
+                            "{label} {pass:?}: {} at {rva:#x}, which the PDB does not name (unjudged, cap 0)",
+                            helper.kind
+                        ));
+                    } else if kind_role.is_none_or(|r| !roles.contains(&r)) {
+                        red.push(format!(
+                            "{label} {pass:?}: precision: {} at {rva:#x}, which the PDB names {:?}",
+                            helper.kind,
+                            names.iter().map(|(n, _)| n).collect::<Vec<_>>()
+                        ));
+                    }
+                    if matches!(helper.effect, Effect::Refuted { .. }) && !roles.is_empty() {
+                        red.push(format!(
+                            "{label} {pass:?}: refused-but-named: {} at {rva:#x} {:?} has a refuted effect (cap 0)",
+                            helper.kind,
+                            names.iter().map(|(n, _)| n).collect::<Vec<_>>()
+                        ));
+                    }
+                }
+                HelperBody::Imported { slot_rva, name, .. } => {
+                    if pass == Pass::Blind {
+                        red.push(format!(
+                            "{label} Blind: an imported {} at slot {slot_rva:#x} ({name}): the blind pass reads no import name",
+                            helper.kind
+                        ));
+                    }
+                    let right = t
+                        .imports
+                        .iter()
+                        .any(|i| i.slot_rva == *slot_rva && Some(i.role) == kind_role);
+                    if !right {
+                        red.push(format!(
+                            "{label} {pass:?}: precision: an imported {} at slot {slot_rva:#x} ({name}), not an import of that role",
+                            helper.kind
+                        ));
+                    }
+                }
+                other => red.push(format!(
+                    "{label} {pass:?}: a body this oracle does not know: {other:?}"
+                )),
+            }
+        }
+        for candidate in &answer.candidates {
+            if let Some(role) = named_roles.get(&candidate.rva) {
+                red.push(format!(
+                    "{label} {pass:?}: refused-but-named: the PDB's {role:?} at {:#x} is a refused candidate ({}) (cap 0)",
+                    candidate.rva, candidate.refusal
+                ));
+            }
+        }
+        // Recall, and presence.
+        for i in &t.instances {
+            let counted = match pass {
+                Pass::Named => in_named_denominator(i),
+                Pass::Blind => in_blind_denominator(i),
+            };
+            let hit = found(answer, i.rva, i.role);
+            if let Some(helper) = hit {
+                let usable = if i.role.is_handler() {
+                    helper.effect.is_usable()
+                } else {
+                    matches!(helper.effect, Effect::Observed { .. })
+                };
+                if usable {
+                    presence.insert((width, i.role));
+                }
+            }
+            if counted {
+                let row = recall.entry((pass, width, i.role)).or_default();
+                row.1 += 1;
+                if hit.is_some() {
+                    row.0 += 1;
+                } else {
+                    red.push(format!(
+                        "{label} {pass:?}: recall: {:?} {:?} at {:#x} ({:?}) not answered",
+                        i.role, i.names, i.rva, i.bucket
+                    ));
+                }
+            }
+        }
+        if pass == Pass::Named {
+            for import in &t.imports {
+                let row = recall.entry((pass, width, import.role)).or_default();
+                row.1 += 1;
+                if found(answer, import.slot_rva, import.role).is_some() {
+                    row.0 += 1;
+                } else {
+                    red.push(format!(
+                        "{label} Named: recall: the import {}!{} ({:?}) at slot {:#x} not answered",
+                        import.library, import.name, import.role, import.slot_rva
+                    ));
+                }
+            }
+        }
+        red
+    }
+
+    /// The lookalikes and the hand probe of `crt_lookalikes.c`, certified at
+    /// their PDB addresses.
+    fn lookalikes(t: &Truth) -> Vec<String> {
+        let mut red = Vec::new();
+        if t.subject.source != Some("crt_lookalikes.c") {
+            return red;
+        }
+        let width = t.subject.width;
+        let rva_of = |wanted: &str| {
+            t.subject
+                .pdb
+                .names
+                .iter()
+                .find(|(_, names)| names.iter().any(|n| undecorate(n, width) == wanted))
+                .map(|(&rva, _)| rva)
+        };
+        let parsed = ParsedImage::new(&t.subject.image);
+        let options = CrtHelperOptions::new().ignore_image_names(true);
+        for &(name, w, role) in LOOKALIKES.iter().filter(|(_, w, _)| *w == width) {
+            let _ = w;
+            let Some(rva) = rva_of(name) else {
+                red.push(format!("{}: the PDB names no {name}", t.subject.label));
+                continue;
+            };
+            match crt_helpers::certify_at(&parsed, rva, role.kind(), &options) {
+                Ok(CertificateOutcome::Refused { .. }) => {}
+                Ok(other) => red.push(format!(
+                    "{}: the lookalike {name} at {rva:#x}, certified as {role:?}, answered {other:?}, not a coded refusal",
+                    t.subject.label
+                )),
+                Err(_) => red.push(format!("{}: {name}: cancelled", t.subject.label)),
+            }
+        }
+        for &(role, _, name) in FIXTURE_ROLE_INSTANCES
+            .iter()
+            .filter(|(_, w, _)| *w == width)
+        {
+            let Some(rva) = rva_of(name) else {
+                red.push(format!("{}: the PDB names no {name}", t.subject.label));
+                continue;
+            };
+            match crt_helpers::certify_at(&parsed, rva, role.kind(), &options) {
+                Ok(CertificateOutcome::Certified { kind, .. }) if kind == role.kind() => {}
+                other => red.push(format!(
+                    "{}: the hand-written {name} at {rva:#x}, certified as {role:?}, answered {other:?}",
+                    t.subject.label
+                )),
+            }
+        }
+        red
+    }
+
+    pub(super) fn both_passes_answer(leg: Leg) {
+        let truths = truths(leg);
+        let mut red = Vec::new();
+        let mut recall: BTreeMap<(Pass, Width, Role), (usize, usize)> = BTreeMap::new();
+        let mut presence: BTreeSet<(Width, Role)> = BTreeSet::new();
+        let mut tallies: BTreeMap<String, usize> = BTreeMap::new();
+        for t in truths {
+            let started = std::time::Instant::now();
+            let parsed = ParsedImage::new(&t.subject.image);
+            let map = FunctionMap::of_parsed(&parsed, None);
+            let mapped = started.elapsed();
+            for pass in [Pass::Named, Pass::Blind] {
+                let answer = answer(t, &map, pass);
+                red.extend(judge(
+                    t,
+                    pass,
+                    &answer,
+                    &mut recall,
+                    &mut presence,
+                    &mut tallies,
+                ));
+            }
+            red.extend(lookalikes(t));
+            eprintln!(
+                "{}: map {:.1}s, answered in {:.1}s",
+                t.subject.label,
+                mapped.as_secs_f64(),
+                (started.elapsed() - mapped).as_secs_f64()
+            );
+        }
+        eprintln!("{leg:?} recall (found/denominator):");
+        for (row, (hit, of)) in &recall {
+            eprintln!("  {row:?}: {hit}/{of}");
+            if *of > 0 && (*hit as f64) / (*of as f64) < RECALL_FLOOR {
+                red.push(format!(
+                    "{leg:?} {row:?}: recall {hit}/{of}, below RECALL_FLOOR {RECALL_FLOOR}"
+                ));
+            }
+        }
+        eprintln!("{leg:?} answers by pass, width, kind, tier and source: {tallies:#?}");
+        if leg == Leg::L2 {
+            for width in [Width::X64, Width::X86] {
+                for role in Role::ALL.into_iter().filter(|r| r.exists_at(width)) {
+                    if !presence.contains(&(width, role)) {
+                        red.push(format!(
+                            "L2 presence floor: no answered {role:?} with a usable effect at {width:?} across the matrix"
+                        ));
+                    }
+                }
+            }
+        }
+        // The rows and floors first, then the lookalikes, the partial
+        // answers and the instances, so the red reads by name from its top;
+        // the count of each class heads it.
+        const CLASSES: [&str; 9] = [
+            "RECALL_FLOOR",
+            "presence floor",
+            "the lookalike ",
+            "the hand-written ",
+            "partial",
+            "precision",
+            "refused-but-named",
+            "PE0333",
+            "recall:",
+        ];
+        let class = |line: &String| {
+            CLASSES
+                .iter()
+                .position(|c| line.contains(c))
+                .unwrap_or(CLASSES.len())
+        };
+        red.sort_by_key(class);
+        let counts: Vec<String> = CLASSES
+            .iter()
+            .enumerate()
+            .map(|(k, c)| (c, red.iter().filter(|l| class(l) == k).count()))
+            .filter(|(_, n)| *n > 0)
+            .map(|(c, n)| format!("{n} {c}"))
+            .collect();
+        assert!(
+            red.is_empty(),
+            "{} finding(s) on {leg:?} ({}):\n{}",
+            red.len(),
+            counts.join(", "),
+            red.iter().take(120).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    // ----- L1-ref -----
+
+    const NTDLL: [(&str, Width); 2] = [
+        ("C:\\Windows\\System32\\ntdll.dll", Width::X64),
+        ("C:\\Windows\\SysWOW64\\ntdll.dll", Width::X86),
+    ];
+
+    /// ntdll's role-named exports: (width, name, rva).
+    fn ntdll_reference() -> Vec<(Width, String, u32, PeImage)> {
+        let mut out = Vec::new();
+        for (path, width) in NTDLL {
+            let bytes = match host_files::read(path) {
+                Ok(bytes) => bytes,
+                Err(failure) => {
+                    skip(&failure.to_string());
+                    continue;
+                }
+            };
+            let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{path}: {e:#}"));
+            for export in rdex::read_pe_exports(&image).unwrap_or_default() {
+                let rdex::PeExportTarget::Address { rva } = export.target else {
+                    continue;
+                };
+                for name in export.name.iter().chain(export.aliases.iter()) {
+                    if role_of_name(name, width).is_some() {
+                        let image = PeImage::load(&bytes).expect("loaded once already");
+                        out.push((width, name.clone(), rva, image));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn ntdll_exports_the_pinned_reference_helpers() {
+        let have: BTreeSet<(Width, String)> = ntdll_reference()
+            .into_iter()
+            .map(|(w, n, rva, _)| {
+                eprintln!("ntdll {w:?} exports {n} at {rva:#x}");
+                (w, n)
+            })
+            .collect();
+        let want: BTreeSet<(Width, String)> = NTDLL_REFERENCE_EXPORTS
+            .iter()
+            .map(|(w, n)| (*w, n.to_string()))
+            .collect();
+        assert_eq!(
+            have, want,
+            "ntdll's role-named exports are not NTDLL_REFERENCE_EXPORTS (measured left, pinned right)"
+        );
+    }
+
+    pub(super) fn the_ntdll_reference_exports_certify_as_the_role_they_name() {
+        let mut red = Vec::new();
+        let reference = ntdll_reference();
+        assert!(
+            !reference.is_empty() || !strict(),
+            "no ntdll reference export was read"
+        );
+        for (width, name, rva, image) in &reference {
+            let role = role_of_name(name, *width).expect("filtered on a role name");
+            let parsed = ParsedImage::new(image);
+            let options = CrtHelperOptions::new().ignore_image_names(true);
+            match crt_helpers::certify_at(&parsed, *rva, role.kind(), &options) {
+                Ok(CertificateOutcome::Certified { kind, effect, .. })
+                    if kind == role.kind() && matches!(effect, Effect::Observed { .. }) => {}
+                other => red.push(format!(
+                    "L1-ref: ntdll {width:?} {name} at {rva:#x}, certified as {role:?}, answered {other:?}"
+                )),
+            }
+        }
+        assert!(
+            red.is_empty(),
+            "{} finding(s):\n{}",
+            red.len(),
+            red.join("\n")
+        );
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn ntdll_exports_the_pinned_reference_helpers() {
+    oracle::ntdll_exports_the_pinned_reference_helpers();
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn the_ntdll_reference_exports_certify_as_the_role_they_name() {
+    oracle::the_ntdll_reference_exports_certify_as_the_role_they_name();
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l1_ground_truth_is_the_recorded_one() {
+    oracle::ground_truth_is_the_recorded_one(Leg::L1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l2_ground_truth_is_the_recorded_one() {
+    oracle::ground_truth_is_the_recorded_one(Leg::L2);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l1_both_passes_answer_every_pdb_named_helper_and_no_other() {
+    oracle::both_passes_answer(Leg::L1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l2_both_passes_answer_every_pdb_named_helper_and_refuse_every_lookalike() {
+    oracle::both_passes_answer(Leg::L2);
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64", feature = "pdb-symbols")))]
+#[test]
+fn the_oracle_needs_windows_x86_64_with_pdb_symbols() {
+    assert!(!host_can_run_the_oracle());
+}

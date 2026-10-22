@@ -498,6 +498,13 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // unset elsewhere every comparison would skip and the gate would still
     // be green.
     ("RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE", "1"),
+    // `rdex/tests/crt_helpers_oracle.rs`'s gate — task R22, slice S0a. Its
+    // references are the PDBs of the System32, SysWOW64 and kernel images the
+    // pre-flight already checks, ntdll's export tables, and C fixtures built
+    // by this host's `cl.exe` at both widths. Windows x86-64 with MSVC and the
+    // symbol store only; unset elsewhere every comparison would skip and the
+    // gate would still be green.
+    ("RDEX_REQUIRE_CRT_HELPERS_ORACLE", "1"),
     // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
     // leg that reads Microsoft's Win32 and WDK metadata opens it through that
     // module, which returns a file only when its SHA-256 is the pinned one;

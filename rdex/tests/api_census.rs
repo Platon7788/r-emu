@@ -1457,6 +1457,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `RDEX_REQUIRE_MAPPED_SECTIONS_ORACLE` (a `const` in
     // `mapped_sections_host_oracle.rs`), the mapped section table against the
     // files System32 and SysWOW64 modules were mapped from.
+    // **Forty-eight since task R22 slice S0a (2026-10-23, not measured here:
+    // the host was held, and this test needs every sibling binary built;
+    // 47 plus one):** `RDEX_REQUIRE_CRT_HELPERS_ORACLE` (a `const` in
+    // `crt_helpers_oracle.rs`), the CRT helpers by role against the PDBs of
+    // the gate images, ntdll's exports and the C fixtures.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1473,8 +1478,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        47,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 47. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        48,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 48. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")
