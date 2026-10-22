@@ -116,6 +116,9 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     // laid-out inputs (task K3d), moved down from `data_map` by task R22 S1
     // so `data_map` and the CRT helper certificates share it.
     ("sandbox", 2),
+    // CRT helpers by role and behaviour (task R22): reads the function map
+    // and the image's tables; its certificate will run the sandbox.
+    ("crt_helpers", 2),
     // 3 execution: a process the engine runs, and the calls into it.
     ("address_space", 3),
     ("winapi", 3),

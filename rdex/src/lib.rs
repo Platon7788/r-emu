@@ -177,6 +177,9 @@ pub mod frame_facts;
 // Task R22 S1: the certificate sandbox, moved down from `data_map` so the
 // CRT helper certificates can run in it. Crate-private.
 mod sandbox;
+// Task R22: statically linked CRT helpers by role and behaviour (slice S0a:
+// the answer's shape, answering nothing, so its oracle lands red by name).
+pub mod crt_helpers;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 
