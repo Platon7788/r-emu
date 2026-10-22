@@ -1415,8 +1415,12 @@ mod oracle {
     }
 
     fn read_record(leg: Leg) -> Record {
+        read_record_at(&record_path(leg))
+    }
+
+    fn read_record_at(path: &Path) -> Record {
         let mut record = Record::default();
-        let Ok(text) = std::fs::read_to_string(record_path(leg)) else {
+        let Ok(text) = std::fs::read_to_string(path) else {
             return record;
         };
         for line in text
@@ -1443,11 +1447,23 @@ mod oracle {
                 }
                 _ => panic!(
                     "{}: a line this file does not write: {line}",
-                    record_path(leg).display()
+                    path.display()
                 ),
             }
         }
         record
+    }
+
+    /// A record that is not there gates nothing, so it is red: only a
+    /// bless run may start without one.
+    pub(super) fn a_missing_record_is_red() {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("crt_helpers_no_such.recorded");
+        let _ = std::fs::remove_file(&path);
+        let read = std::panic::catch_unwind(|| read_record_at(&path));
+        assert!(
+            read.is_err(),
+            "a missing record was read as an empty one: every image would be `caps not measured` and nothing would gate"
+        );
     }
 
     fn write_record(leg: Leg, truths: &[Truth]) {
@@ -2062,6 +2078,12 @@ fn l2_ground_truth_is_the_recorded_one() {
 #[test]
 fn l1_both_passes_answer_every_pdb_named_helper_and_no_other() {
     oracle::both_passes_answer(Leg::L1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn a_missing_record_is_red_not_unmeasured() {
+    oracle::a_missing_record_is_red();
 }
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
