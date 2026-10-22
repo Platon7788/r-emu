@@ -703,9 +703,11 @@ mod oracle {
             tally.named_refused.len(),
             tally.named_refused.join("\n")
         );
-        assert!(
-            refused <= CAP_REFUSED,
-            "{refused} refusals, above the cap of {CAP_REFUSED}: {:?}",
+        // The refusals over all images, swept ones too: measured 0
+        // (2026-10-20, again 2026-10-23), so pinned at zero rather than capped.
+        assert_eq!(
+            refused, 0,
+            "refusals over the sweep, measured 0: {:?}",
             tally.refused
         );
         for (which, buckets) in [
@@ -733,8 +735,6 @@ mod oracle {
     const FLOOR_IMAGES: usize = 36;
     const FLOOR_PRIMARIES: usize = 140_000;
     const FLOOR_GS_ONLY: usize = 15_000;
-    /// The refusals over all images: measured 0 (2026-10-20).
-    const CAP_REFUSED: usize = 0;
     /// Each "could not compare" reason's cap, from the measurement of
     /// 2026-10-20 (94 records with no body pc outside an epilogue); a reason
     /// not listed is capped at zero. The 4 machine frames that were a

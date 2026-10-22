@@ -157,7 +157,9 @@ pub fn frame_facts(input: &[u8]) -> Result<(Usage, String), String> {
                 ),
                 // Review M3: the facts answering where rdex's own unwinder
                 // refuses the same bytes is named, so a replay can cap it.
-                frame_check::Verdict::CouldNotCompare(why) if why.starts_with("virtual_unwind refused") => {
+                frame_check::Verdict::CouldNotCompare(why)
+                    if why.starts_with("virtual_unwind refused") =>
+                {
                     format!("{} link(s), unwinder refused: {why}", facts.chain.len())
                 }
                 frame_check::Verdict::CouldNotCompare(why) => {

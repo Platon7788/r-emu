@@ -486,9 +486,7 @@ impl FrameFactsError {
             FrameFactsError::MachineFrameMisplaced { .. } => {
                 codes::FRAME_FACTS_MACHINE_FRAME_MISPLACED
             }
-            FrameFactsError::StackPointerOperand { .. } => {
-                codes::FRAME_FACTS_STACK_POINTER_OPERAND
-            }
+            FrameFactsError::StackPointerOperand { .. } => codes::FRAME_FACTS_STACK_POINTER_OPERAND,
         }
     }
 }
@@ -1113,10 +1111,7 @@ fn read_chain(
         // A parent with no info has none, as an entry with none has none —
         // not the image's `MZ` read as a header (fix round 1, review M7).
         if parent.unwind_info & !RUNTIME_FUNCTION_INDIRECT == 0 {
-            return Err(FrameFactsError::NoUnwindInfo {
-                base,
-                function,
-            });
+            return Err(FrameFactsError::NoUnwindInfo { base, function });
         }
         if parent.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
             return Err(FrameFactsError::ChainedIndirect {
