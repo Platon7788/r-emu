@@ -84,7 +84,8 @@
 //!   effect, or one `PE0333`.
 //! * **`partial`, cap 0** on L1 and L2: red on any reason the answer is not
 //!   the whole image's.
-//! * **Lookalikes**: each must be refused with `PE0332` when certified as
+//! * **Lookalikes**: each must be refused with the code (`PE0332`, or
+//!   `PE0335` for the one a limit of the sandbox stops) when certified as
 //!   the role it imitates, on the run and for the reason [`LOOKALIKES`]
 //!   states; the hand-written probe must certify.
 //!
@@ -401,11 +402,12 @@ pub const FIXTURE_ROLE_INSTANCES: &[(Role, Width, &str)] =
 /// The lookalikes of `crt_lookalikes.c`: the body, the width it exists at,
 /// the role it imitates, and the reason it must be refused for — the run
 /// that refuses it and a fragment of the refusal's sentence. Each must be
-/// refused with `PE0332` for that reason when certified as that role, and
+/// refused with its code for that reason when certified as that role, and
 /// never be reported as a helper. A lookalike refused for another reason
 /// is red: it no longer tests what it was written to.
 pub const LOOKALIKES: &[Lookalike] = &[
     Lookalike {
+        code: "PE0332",
         name: "lookalike_ret_only",
         width: Width::X64,
         role: Role::StackProbe,
@@ -413,6 +415,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
         why: "never touched the stack page",
     },
     Lookalike {
+        code: "PE0332",
         name: "lookalike_ret_only",
         width: Width::X86,
         role: Role::AllocaProbe,
@@ -420,6 +423,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
         why: "not down by the size",
     },
     Lookalike {
+        code: "PE0332",
         name: "lookalike_memset",
         width: Width::X64,
         role: Role::StackProbe,
@@ -427,6 +431,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
         why: "did not return",
     },
     Lookalike {
+        code: "PE0332",
         name: "lookalike_memset",
         width: Width::X86,
         role: Role::AllocaProbe,
@@ -434,6 +439,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
         why: "not down by the size",
     },
     Lookalike {
+        code: "PE0332",
         name: "lookalike_probe_no_move",
         width: Width::X86,
         role: Role::AllocaProbe,
@@ -443,6 +449,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
     // Writes a global: refused on the matching run, where the write stops
     // it.
     Lookalike {
+        code: "PE0332",
         name: "lookalike_cookie_check",
         width: Width::X64,
         role: Role::SecurityCheckCookie,
@@ -450,6 +457,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
         why: "did not return",
     },
     Lookalike {
+        code: "PE0332",
         name: "lookalike_cookie_check",
         width: Width::X86,
         role: Role::SecurityCheckCookie,
@@ -460,6 +468,7 @@ pub const LOOKALIKES: &[Lookalike] = &[
     // it from a check (the run that accepting any mismatch ending would
     // let through).
     Lookalike {
+        code: "PE0332",
         name: "lookalike_cookie_compare",
         width: Width::X64,
         role: Role::SecurityCheckCookie,
@@ -467,11 +476,32 @@ pub const LOOKALIKES: &[Lookalike] = &[
         why: "returned to the caller",
     },
     Lookalike {
+        code: "PE0332",
         name: "lookalike_cookie_compare",
         width: Width::X86,
         role: Role::SecurityCheckCookie,
         run: "cookie mismatches",
         why: "returned to the caller",
+    },
+    // Returns on a match and spins on a mismatch (`jmp $`, inside the
+    // body): its `jmp` is not a transfer out of the check, and the run
+    // ends at the step budget, which certifies nothing (fix round 1,
+    // review I1): PE0335, not a check whose report is its own interior.
+    Lookalike {
+        code: "PE0335",
+        name: "lookalike_cookie_spin",
+        width: Width::X64,
+        role: Role::SecurityCheckCookie,
+        run: "cookie mismatches",
+        why: "a limit of the sandbox",
+    },
+    Lookalike {
+        code: "PE0335",
+        name: "lookalike_cookie_spin",
+        width: Width::X86,
+        role: Role::SecurityCheckCookie,
+        run: "cookie mismatches",
+        why: "a limit of the sandbox",
     },
 ];
 
@@ -487,6 +517,9 @@ pub struct Lookalike {
     pub run: &'static str,
     /// A fragment of the refusal's sentence.
     pub why: &'static str,
+    /// The refusal's code: `PE0332` for a run that showed something else
+    /// than the role, `PE0335` for one a limit of the sandbox stopped.
+    pub code: &'static str,
 }
 
 /// A PDB public's name without its x86 decoration: `_name` (cdecl),
@@ -4767,13 +4800,13 @@ mod oracle {
                         "  {} lookalike {name} as {role:?}: {code:?} {refusal}",
                         t.subject.label
                     );
-                    if code != Some("PE0332")
+                    if code != Some(row.code)
                         || refusal.run != row.run
                         || !refusal.why.contains(row.why)
                     {
                         red.push(format!(
-                            "{}: the lookalike {name} at {rva:#x}, certified as {role:?}, was refused as {code:?} {refusal}, not PE0332 on the run `{}` for \"{}\"",
-                            t.subject.label, row.run, row.why
+                            "{}: the lookalike {name} at {rva:#x}, certified as {role:?}, was refused as {code:?} {refusal}, not {} on the run `{}` for \"{}\"",
+                            t.subject.label, row.code, row.run, row.why
                         ));
                     }
                 }

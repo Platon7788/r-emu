@@ -392,6 +392,11 @@ pub(crate) struct Run {
     /// R22, ruling C: a cookie check's mismatch arm must leave the check
     /// without coming back to it). In the order first reached.
     pub(crate) resumed: Vec<u64>,
+    /// Every image address the run executed an instruction at, in the
+    /// order first executed (task R22 fix round 1, review I1: where a
+    /// cookie check's own code ends, so a transfer inside it is not where
+    /// it leaves).
+    pub(crate) executed: Vec<u64>,
 }
 
 /// One run's inputs.
@@ -914,6 +919,7 @@ impl<'a> Sandbox<'a> {
             this_args: Vec::new(),
             stack_log: Vec::new(),
             visited: HashSet::new(),
+            visit_order: Vec::new(),
             encodings: BTreeSet::new(),
             stack_write_span: None,
             transfers: Vec::new(),
@@ -955,6 +961,7 @@ impl<'a> Sandbox<'a> {
             stack_write_span: hooks.stack_write_span,
             transfers: hooks.transfers,
             resumed: hooks.resumed,
+            executed: hooks.visit_order,
         })
     }
 }
@@ -973,6 +980,8 @@ struct Hooks<'s, 'a, 'c, 'p> {
     stack_log: Vec<StackAccess>,
     /// The image addresses whose instruction is already in `encodings`.
     visited: HashSet<u64>,
+    /// The same, in the order first executed.
+    visit_order: Vec<u64>,
     encodings: BTreeSet<Encoding>,
     stack_write_span: Option<(u64, u64)>,
     transfers: Vec<(u64, u64)>,
@@ -1149,6 +1158,7 @@ impl Hooks<'_, '_, '_, '_> {
         if !self.in_image(address) || !self.visited.insert(address) {
             return;
         }
+        self.visit_order.push(address);
         let mut bytes = [0u8; 15];
         let Some(bytes) = bytes.get_mut(..size) else {
             return;

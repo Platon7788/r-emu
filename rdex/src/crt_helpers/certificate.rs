@@ -41,11 +41,17 @@
 //! * **The cookie check** returns on run A, and on run B does not return
 //!   to the caller and either **leaves the check** for a local function F —
 //!   the first unconditional `jmp`, or `call` that never came back
-//!   ([`crate::sandbox::Run::resumed`]), into the image's code — or itself
-//!   stops at a listed ending (`int 29h` with code 2, or a call through
-//!   `IsProcessorFeaturePresent(23)` or `RaiseFailFastException`; see
-//!   [`crate::sandbox::listed_import_ending`]). Ruling C (2026-10-23): what
-//!   F does after that does not decide the check's identity.
+//!   ([`crate::sandbox::Run::resumed`]), into the image's code **outside
+//!   the check's own extent** (the span the check executed on run A and on
+//!   run B before the transfer, and its `.pdata` function on x64; fix round
+//!   1, review I1: a join, a loop or `jmp $` inside the check is not where
+//!   it leaves) — or itself stops at a listed ending (`int 29h` with code
+//!   2, or a call through `IsProcessorFeaturePresent(23)` or
+//!   `RaiseFailFastException`; see [`crate::sandbox::listed_import_ending`]).
+//!   Ruling C (2026-10-23): what F does after that does not decide the
+//!   check's identity. A run B that a limit of the sandbox stops (its step
+//!   or page budget) showed no mismatch path, and certifies nothing
+//!   ([`RunEnding::Limit`]: `PE0335`).
 //! * **The failure report F** is judged by the rest of run B
 //!   ([`super::FailureReport`]): a listed ending makes its effect observed,
 //!   any other stop makes it the role's contract by name, the stop named,
@@ -365,19 +371,88 @@ impl Runner<'_, '_, '_> {
         }
     }
 
-    /// The local function a run left the body for and never came back
-    /// from (ruling C): the first unconditional transfer into the image's
-    /// code, other than to the body's own start, that is a `jmp` or a
-    /// `call` whose return address the run never reached.
-    fn leaves_for(&self, run: &Run) -> Option<u32> {
+    /// Where the instruction at `at` ends, decoded from the image.
+    fn next_ip(&self, at: u64) -> Option<u64> {
         let image = self.sandbox.image();
-        run.transfers
+        let rva = usize::try_from(at.checked_sub(image.base())?).ok()?;
+        let bytes = crate::work_meter::image(image).view_at(rva, 15)?;
+        let bitness = if self.wide { 64 } else { 32 };
+        let mut decoder = iced_x86::Decoder::with_ip(bitness, bytes, at, iced_x86::DecoderOptions::NONE);
+        let instruction = crate::work_meter::decode(&mut decoder);
+        (!instruction.is_invalid()).then(|| instruction.next_ip())
+    }
+
+    /// The local function the mismatch run `b` left the check for and never
+    /// came back from (ruling C; review I1): the first unconditional
+    /// transfer into the image's code that is a `jmp`, or a `call` whose
+    /// return address the run never reached, and whose target lies
+    /// **outside the check's own extent**. The extent is the span from the
+    /// lowest to the highest address the check executed: on the matching
+    /// run `a`, on `b` up to the transfer (a resumed callee's code left
+    /// out), and the `.pdata` function holding the entry (`own`), if any.
+    /// A jump inside the check (a join, a loop, `jmp $`) is not where it
+    /// leaves.
+    fn leaves_for(&self, a: &Run, b: &Run, own: Option<(u64, u64)>) -> Option<u32> {
+        let image = self.sandbox.image();
+        let (mut lo, mut hi) = (self.entry, self.entry);
+        let fold = |ip: u64, lo: &mut u64, hi: &mut u64| {
+            *lo = (*lo).min(ip);
+            *hi = (*hi).max(ip);
+        };
+        if let Some((begin, end)) = own {
+            fold(begin, &mut lo, &mut hi);
+            fold(end.saturating_sub(1).max(begin), &mut lo, &mut hi);
+        }
+        for &ip in &a.executed {
+            fold(ip, &mut lo, &mut hi);
+        }
+        let position: std::collections::HashMap<u64, usize> = b
+            .executed
             .iter()
-            .filter(|&&(from, to)| to != self.entry && !run.resumed.contains(&from))
-            .find_map(|&(_, to)| {
-                let rva = u32::try_from(to.checked_sub(image.base())?).ok()?;
-                image.is_code_rva(rva).then_some(rva)
-            })
+            .enumerate()
+            .map(|(i, &ip)| (ip, i))
+            .collect();
+        let mut folded = 0usize;
+        // The return address of a resumed call whose callee is running.
+        let mut in_callee: Option<u64> = None;
+        for &(from, to) in &b.transfers {
+            if let Some(&upto) = position.get(&from) {
+                while folded <= upto && folded < b.executed.len() {
+                    let ip = b.executed[folded];
+                    if in_callee == Some(ip) {
+                        in_callee = None;
+                    }
+                    if in_callee.is_none() {
+                        fold(ip, &mut lo, &mut hi);
+                    }
+                    folded += 1;
+                }
+            }
+            if in_callee.is_some() && (lo..=hi).contains(&from) {
+                // Back in the check by a path the first visits did not show.
+                in_callee = None;
+            }
+            if in_callee.is_some() {
+                continue;
+            }
+            if b.resumed.contains(&from) {
+                in_callee = self.next_ip(from);
+                continue;
+            }
+            if (lo..=hi).contains(&to) {
+                continue;
+            }
+            let Some(rva) = to
+                .checked_sub(image.base())
+                .and_then(|rva| u32::try_from(rva).ok())
+            else {
+                continue;
+            };
+            if image.is_code_rva(rva) {
+                return Some(rva);
+            }
+        }
+        None
     }
 
     fn ending(&self, run: &Run) -> RunEnding {
@@ -644,6 +719,24 @@ pub(super) fn cookie(parsed: &ParsedImage<'_>) -> Result<(u64, u64, &'static str
     })
 }
 
+/// x64: the `.pdata` function that holds the body's entry, as virtual
+/// addresses `[begin, end)`: the check's own code by the image's word.
+fn own_extent(parsed: &ParsedImage<'_>, runner: &Runner<'_, '_, '_>) -> Option<(u64, u64)> {
+    if !runner.wide {
+        return None;
+    }
+    let rva = runner.entry_rva();
+    let table = parsed.exception_directory().ok()?;
+    // A linear search: once per cookie certificate, and right on a table
+    // that is not sorted.
+    let function = table.iter().find(|f| f.begin <= rva && rva < f.end)?;
+    let base = parsed.image().base();
+    Some((
+        base.saturating_add(u64::from(function.begin)),
+        base.saturating_add(u64::from(function.end)),
+    ))
+}
+
 /// The listed ending a run stopped at, as the failure report's exit.
 fn listed_exit(sandbox: &Sandbox<'_>, made: &Made) -> Option<HelperExit> {
     let listed = sandbox.listed_ending(&made.run)?;
@@ -904,8 +997,21 @@ fn certify_with(
             let mut b = Plan::new("cookie mismatches", vec![(1, k ^ 1)]);
             b.cookie = Some((va, k, source));
             let one = runner.run(&b)?;
+            // A run stopped by a limit of the sandbox showed no mismatch
+            // path: no verdict (review I1; PE0335 and partial, I2).
+            if let RunEnding::Limit { .. } = &one.report.ending {
+                let ending = one.report.ending.clone();
+                made.push(one);
+                return Ok(not_the_role(
+                    &b.label,
+                    format!(
+                        "a mismatched cookie's run {ending}, a limit of the sandbox: where the check goes on a mismatch was not seen"
+                    ),
+                    made,
+                ));
+            }
             let exit = listed_exit(runner.sandbox, &one);
-            let target = runner.leaves_for(&one.run);
+            let target = runner.leaves_for(&made[0].run, &one.run, own_extent(parsed, runner));
             let ending = one.report.ending.clone();
             let report = one.report.clone();
             made.push(one);

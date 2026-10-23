@@ -864,6 +864,67 @@ fn a_mismatch_arm_whose_callee_comes_back_has_not_left_the_check() {
     }
 }
 
+/// x64 `if (c != __security_cookie) for (;;);`: the mismatch arm is
+/// `jmp $` inside the body (review I1's lookalike).
+fn cookie64_spins() -> Body {
+    Box::new(|a, _| {
+        let mut fail = a.create_label();
+        a.mov(rax, BASE64 + u64::from(COOKIE_RVA))?;
+        a.cmp(rcx, qword_ptr(rax))?;
+        a.jne(fail)?;
+        a.ret()?;
+        a.set_label(&mut fail)?;
+        a.jmp(fail)
+    })
+}
+
+/// x64 check whose mismatch arm jumps back into the body, to a `jmp` to
+/// the report: the first unconditional transfer is inside the check.
+fn cookie64_jumps_back(report: u32) -> Body {
+    Box::new(move |a, _| {
+        let mut fail = a.create_label();
+        let mut back = a.create_label();
+        a.push(rax)?;
+        a.mov(rax, BASE64 + u64::from(COOKIE_RVA))?;
+        a.cmp(rcx, qword_ptr(rax))?;
+        a.pop(rax)?;
+        a.jne(fail)?;
+        a.ret()?;
+        a.set_label(&mut back)?;
+        a.jmp(BASE64 + u64::from(rva(report)))?;
+        a.set_label(&mut fail)?;
+        a.jmp(back)
+    })
+}
+
+#[test]
+fn a_mismatch_arm_that_spins_inside_the_check_certifies_nothing() {
+    let image = image(true, &[cookie64_spins()], K64);
+    let outcome = certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie);
+    let refusal = refusal(&outcome);
+    assert_eq!(refusal.run, "cookie mismatches");
+    assert_eq!(outcome.limit(), Some(RunLimit::Steps), "{refusal:#?}");
+    assert_eq!(outcome.finding("the body").map(|f| f.code), Some("PE0335"));
+}
+
+#[test]
+fn a_mismatch_run_its_report_spends_the_step_budget_in_certifies_nothing() {
+    let image = image(true, &[cookie64(1), spins()], K64);
+    let outcome = certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie);
+    let refusal = refusal(&outcome);
+    assert_eq!(refusal.run, "cookie mismatches");
+    assert_eq!(outcome.limit(), Some(RunLimit::Steps), "{refusal:#?}");
+}
+
+#[test]
+fn a_jump_inside_the_check_is_not_where_it_leaves() {
+    let image = image(true, &[cookie64_jumps_back(1), fast_fail(2)], K64);
+    let (abi, _) = observed(&certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie));
+    let (to, ending, _) = mismatch(&abi);
+    assert_eq!(to, rva(1), "the report, not the body's own `jmp`");
+    assert_eq!(ending, RunEnding::FastFail { code: 2 });
+}
+
 #[test]
 fn a_refuted_effect_is_coded_name_disagrees() {
     let clobbering = image(true, &[probe64_clobbering_rbx()], 0);

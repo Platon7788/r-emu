@@ -16,7 +16,10 @@
  * - `lookalike_cookie_compare`: compares the cookie with the global the
  *   check reads and returns the answer, writing nothing, so it returns on
  *   the matching run as a check does and only the mismatched run, which
- *   returns to its caller, tells it apart.
+ *   returns to its caller, tells it apart;
+ * - `lookalike_cookie_spin`: returns on a match and spins on a mismatch
+ *   (`jmp $`, inside its own body): the mismatched run never leaves the
+ *   body and ends at the step budget, which certifies nothing (PE0335).
  *
  * `rdex_hand_stack_probe` (x86) is the other side: MinGW's `___chkstk_ms`
  * algorithm written by hand, a balanced probe that preserves eax and ecx.
@@ -63,6 +66,22 @@ extern unsigned int __security_cookie;
 
 EXPORT int __fastcall lookalike_cookie_compare(unsigned int cookie) {
     return cookie == __security_cookie ? 0 : -1;
+}
+#endif
+
+#ifdef _WIN64
+EXPORT void lookalike_cookie_spin(unsigned __int64 cookie) {
+    if (cookie != __security_cookie) {
+        for (;;) {
+        }
+    }
+}
+#else
+EXPORT void __fastcall lookalike_cookie_spin(unsigned int cookie) {
+    if (cookie != __security_cookie) {
+        for (;;) {
+        }
+    }
 }
 #endif
 
