@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::pe_exports::{PeExportTarget, read_pe_exports};
+use crate::pe_imports::{ImportName, read_pe_imports};
 use crate::pe_process::PeProcess;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind};
 use std::path::Path;

@@ -25,7 +25,6 @@ use crate::limits::{
 };
 use crate::pe_debug::{DebugPayload, read_pe_debug_directory};
 use crate::pe_image::PeImage;
-use crate::pe_imports::{ImportName, ThunkWidth, read_pe_delay_imports, read_pe_imports};
 use crate::process_trait::{DynamicFunctionTable, ProcessArchitecture, VmMemory};
 use crate::tracer::InstructionTracer;
 use crate::win32_call::{Abi, Win32Argument, setup_win32_call};
@@ -37,10 +36,15 @@ use crate::winapi::exceptions::{
 use crate::winapi::fls::FlsSlots;
 use crate::winapi::heap::HeapAllocator;
 use crate::winapi::object::HandleTable;
+use crate::winapi::probe_assist::{RunRecords, TrampolineAssist};
+#[cfg(test)]
+use crate::winapi::probe_assist::{gpr_poison, xmm_poison};
 use crate::winapi::tls::TlsSlots;
 use crate::winapi::trampoline::Trampolines;
 use crate::winapi::virtual_memory::VirtualRegions;
 
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod tests;
 
@@ -135,6 +139,7 @@ pub(crate) struct EnvState<'p> {
     /// The TEB's range.
     teb: (u64, u64),
     pub(crate) snapshot: Snapshot,
+    unbound: BTreeMap<u64, u64>,
 }
 
 /// The guest state every probe starts from (§2.2 step 4): the memory, the
@@ -155,6 +160,7 @@ pub(crate) struct Snapshot {
     trampolines: Trampolines,
     dynamic_function_tables: Vec<DynamicFunctionTable>,
     exceptions: ExceptionState,
+    run_records: RunRecords,
     pub(crate) unwind_bases: BTreeSet<u64>,
 }
 
@@ -176,6 +182,7 @@ impl Snapshot {
             trampolines: state.trampolines.clone(),
             dynamic_function_tables: state.dynamic_function_tables.clone(),
             exceptions: state.exceptions.clone(),
+            run_records: state.run_records.clone(),
             unwind_bases: state.unwind_tables.keys().copied().collect(),
         }
     }
@@ -192,6 +199,7 @@ impl Snapshot {
         state.trampolines = self.trampolines.clone();
         state.dynamic_function_tables = self.dynamic_function_tables.clone();
         state.exceptions = self.exceptions.clone();
+        state.run_records = self.run_records.clone();
         state
             .unwind_tables
             .retain(|base, _| self.unwind_bases.contains(base));
@@ -208,15 +216,6 @@ fn frame_failure(what: &str, error: impl std::fmt::Display) -> ProbeRefusal {
     ProbeRefusal::FrameSetup {
         message: format!("{what}: {error:#}"),
     }
-}
-
-/// `KERNEL32.dll` as `kernel32`: the library part of a `library!name` key.
-fn library_key(library: &str) -> String {
-    let lower = library.to_ascii_lowercase();
-    lower
-        .strip_suffix(".dll")
-        .map(str::to_string)
-        .unwrap_or(lower)
 }
 
 /// The smallest multiple of [`OFFSET_STEP`] that leaves every one of
@@ -298,65 +297,9 @@ impl<'p> ProbeEnvironment<'p> {
             })
             .collect();
 
-        // The slots' values before binding overwrites them: the dump's
-        // loader wrote them; a file's are its own thunks.
-        let is_dump = !process.teb_is_synthetic();
-        let thunk = ThunkWidth::of(image).bytes();
-        let mut original: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut imports =
-            read_pe_imports(image).map_err(|e| not_ready("reading the imports", e))?;
-        imports.extend(
-            read_pe_delay_imports(image).map_err(|e| not_ready("reading the delay imports", e))?,
-        );
-        for import in &imports {
-            let iat_va = base + u64::from(import.iat_rva);
-            let mut bytes = [0u8; 8];
-            if executor
-                .vm_context
-                .engine
-                .memory
-                .read(iat_va, &mut bytes[..thunk])
-                .is_ok()
-            {
-                original.insert(iat_va, u64::from_le_bytes(bytes));
-            }
-        }
-
-        let bound = executor
-            .bind_pe_imports(image)
-            .map_err(|e| not_ready("binding the imports", e))?;
-        let delayed = executor
-            .bind_pe_delay_imports(image)
-            .map_err(|e| not_ready("binding the delay imports", e))?;
-        let slots: Vec<ProbeImportSlot> = bound
-            .entries()
-            .iter()
-            .chain(delayed.entries())
-            .map(|entry| {
-                let symbol = match &entry.import.name {
-                    ImportName::Named(name) => name.clone(),
-                    ImportName::Ordinal(ordinal) => format!("#{ordinal}"),
-                };
-                ProbeImportSlot {
-                    iat_va: entry.iat_address,
-                    original_target: if is_dump {
-                        original.get(&entry.iat_address).copied()
-                    } else {
-                        None
-                    },
-                    binding: SlotBinding::Named {
-                        bound_as: BoundAs {
-                            loader_name: format!("{}!{symbol}", library_key(&entry.import.library)),
-                            shim_found_under: entry.implemented.then(|| entry.name.clone()),
-                        },
-                        by: NameSource::ImportDirectory,
-                    },
-                    imported_as: Some(entry.import.clone()),
-                    agreement: None,
-                    delay_unresolved: false,
-                }
-            })
-            .collect();
+        let bound = super::bindings::bind(process, image, &mut executor)
+            .map_err(|e| not_ready("binding probe imports", e))?;
+        let slots = bound.slots;
 
         // The arena, below the stack band, placed by the bands' own search.
         let layout = executor.vm_context.layout;
@@ -428,6 +371,7 @@ impl<'p> ProbeEnvironment<'p> {
                 peb,
                 teb: (teb, teb + layout.teb().size),
                 snapshot,
+                unbound: bound.unbound,
             }),
         })
     }
@@ -603,6 +547,7 @@ impl<'p> EnvState<'p> {
     fn probe(
         &mut self,
         process: &dyn ProcessTrait,
+        slots: &[ProbeImportSlot],
         input: &ProbeInput<'_>,
         checkpoint: &Checkpoint<'_>,
     ) -> Result<ProbeReport, ProbeRefusal> {
@@ -731,7 +676,7 @@ impl<'p> EnvState<'p> {
             teb: self.teb,
             peb: self.peb,
         };
-        let (outcome, record) = {
+        let (outcome, record, assist) = {
             let mut hooks = ProbeHooks {
                 inner: ExecutionHooks::new(process, &mut self.tracer, None),
                 limits: input.limits,
@@ -744,12 +689,24 @@ impl<'p> EnvState<'p> {
                 bytes_written: 0,
                 accesses: 0,
                 pending_write: None,
+                hits: Vec::new(),
+                next_hit: 0,
+                calls_truncated: 0,
+                last_hit_site: input.entry_va,
+                last_instruction: None,
+                width,
+                trampoline_band: (layout.trampolines().base, layout.trampolines().end()),
             };
             let environment = self
                 .executor
                 .environment
                 .as_mut()
                 .expect("installed at build");
+            environment.state_mut().run_records.assist = Some(TrampolineAssist::new(
+                width == AddressWidth::Bits32,
+                self.poison_base,
+                self.unbound.clone(),
+            ));
             let result = environment.run_guest(
                 &mut self.executor.vm_context.engine,
                 &mut hooks,
@@ -769,7 +726,16 @@ impl<'p> EnvState<'p> {
                     writes_truncated: hooks.writes_truncated,
                     bytes_written: hooks.bytes_written,
                     accesses: hooks.accesses,
+                    last_hit_site: hooks.last_hit_site,
+                    hits: hooks.hits,
+                    calls_truncated: hooks.calls_truncated,
                 },
+                environment
+                    .state_mut()
+                    .run_records
+                    .assist
+                    .take()
+                    .expect("probe installed an assist"),
             )
         };
 
@@ -784,31 +750,145 @@ impl<'p> EnvState<'p> {
         if record.stop == Some(ProbeStop::Cancelled) || checkpoint.was_cancelled() {
             return Err(ProbeRefusal::Cancelled);
         }
-        let ending = match (record.stop, outcome) {
-            (Some(ProbeStop::StepLimit), _) => ProbeEnding::StepLimit {
-                steps: record.steps,
-            },
-            (_, Err(RunError::Unhandled(unhandled))) => ending_of_unhandled(&unhandled, engine),
-            (_, Ok(RunEnd::Reached)) if rip == at_width(return_address, width) => {
-                ProbeEnding::Returned
+        let calls: Vec<_> = record
+            .hits
+            .iter()
+            .filter_map(|hit| {
+                let entry = assist.log.get(hit.index as usize)?;
+                let environment = self.executor.environment.as_ref().expect("installed");
+                let name = environment
+                    .state()
+                    .trampolines
+                    .name_at(entry.site)
+                    .unwrap_or("")
+                    .to_string();
+                let libraries = environment
+                    .state()
+                    .run_records
+                    .libraries
+                    .get(&entry.site)
+                    .map(|v| v.iter().cloned().collect())
+                    .unwrap_or_default();
+                let unbound = self.unbound.contains_key(&entry.site);
+                Some(ProbeCall {
+                    index: hit.index,
+                    call_site: entry.exception_address.unwrap_or(hit.site),
+                    return_address: hit.return_address,
+                    libraries,
+                    name: if unbound { String::new() } else { name },
+                    modelled: if !entry.modelled {
+                        CallModel::Unmodelled
+                    } else if entry.dispatcher {
+                        CallModel::Dispatcher
+                    } else {
+                        CallModel::Shim
+                    },
+                    returned: entry.returned,
+                    iat_va: hit.iat_va,
+                    callee_pop_used: None,
+                    step: hit.step,
+                    after_unchecked: false,
+                    resumed: entry.resumed,
+                })
+            })
+            .collect();
+        let typed_stop = assist.stop.as_ref().map(|stop| {
+            let call_site = stop
+                .exception_address
+                .or_else(|| {
+                    record
+                        .hits
+                        .iter()
+                        .find(|hit| hit.index == stop.index)
+                        .map(|hit| hit.site)
+                })
+                .unwrap_or(record.last_hit_site);
+            if let Some(iat_va) = stop.unbound {
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.iat_va == iat_va)
+                    .expect("unbound slot retained");
+                let SlotBinding::Unnamed { reason } = slot.binding else {
+                    unreachable!("unbound map agrees with slots")
+                };
+                ProbeEnding::StoppedAtUnboundSlot {
+                    iat_va,
+                    original_target: slot.original_target.expect("dump target"),
+                    reason,
+                    call_site,
+                }
+            } else {
+                let entry = &assist.log[stop.index as usize];
+                let state = self
+                    .executor
+                    .environment
+                    .as_ref()
+                    .expect("installed")
+                    .state();
+                ProbeEnding::StoppedAtUnmodelledImport {
+                    libraries: state
+                        .run_records
+                        .libraries
+                        .get(&entry.site)
+                        .map(|v| v.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    name: state
+                        .trampolines
+                        .name_at(entry.site)
+                        .unwrap_or("")
+                        .to_string(),
+                    call_site,
+                    by_dispatcher: stop.by_dispatcher,
+                }
             }
-            (_, Ok(_)) => ProbeEnding::EngineStopped {
-                at: rip,
-                reason: EngineStopReason {
-                    message: "the run stopped before the function returned".into(),
+        });
+        let ending = if let Some(ending) = typed_stop {
+            ending
+        } else {
+            match (record.stop, outcome) {
+                (Some(ProbeStop::StepLimit), _) => ProbeEnding::StepLimit {
+                    steps: record.steps,
                 },
-            },
-            (_, Err(error)) => ProbeEnding::EngineStopped {
-                at: rip,
-                reason: EngineStopReason {
-                    message: error.to_string(),
+                (_, Err(RunError::NoModel(no_model))) => ProbeEnding::StoppedAtUnmodelledImport {
+                    libraries: no_model.libraries,
+                    name: no_model.name,
+                    call_site: record.last_hit_site,
+                    by_dispatcher: false,
                 },
-            },
+                (_, Err(RunError::Unhandled(unhandled))) => ending_of_unhandled(&unhandled, engine),
+                (_, Ok(RunEnd::Reached)) if rip == at_width(return_address, width) => {
+                    ProbeEnding::Returned
+                }
+                (_, Ok(_)) => ProbeEnding::EngineStopped {
+                    at: rip,
+                    reason: EngineStopReason {
+                        message: "the run stopped before the function returned".into(),
+                    },
+                },
+                (_, Err(error)) => ProbeEnding::EngineStopped {
+                    at: rip,
+                    reason: EngineStopReason {
+                        message: error.to_string(),
+                    },
+                },
+            }
         };
 
         let mut findings = Diagnostics::new();
         let subject = format!("function at {:#x}", input.entry_va);
+        if record.calls_truncated != 0 {
+            findings.push(Refusal::degraded(
+                subject.clone(),
+                format!(
+                    "{} additional trampoline calls were omitted from the public log",
+                    record.calls_truncated
+                ),
+                crate::diagnostics::PROBE_CALLS_TRUNCATED,
+            ));
+        }
         match &ending {
+            ProbeEnding::StoppedAtUnmodelledImport { name, .. } => findings.push(Refusal::note(subject, format!("import {name} has no model"), crate::diagnostics::PROBE_STOPPED_AT_UNMODELLED_IMPORT)),
+            ProbeEnding::StoppedAtUnboundSlot { iat_va, .. } => findings.push(Refusal::note(subject, format!("dump IAT slot {iat_va:#x} has no loader export name"), crate::diagnostics::PROBE_STOPPED_AT_UNBOUND_SLOT)),
             ProbeEnding::StepLimit { steps } => findings.push(Refusal::degraded(
                 subject,
                 format!(
@@ -828,8 +908,16 @@ impl<'p> EnvState<'p> {
         }
 
         let reg_provenance = RegisterProvenance {
-            gpr: regs_after.gpr.iter().map(|_| Provenance::Run).collect(),
-            xmm: regs_after.xmm.iter().map(|_| Provenance::Run).collect(),
+            gpr: regs_after
+                .gpr
+                .iter()
+                .map(|value| provenance(&assist, u128::from(*value), false))
+                .collect(),
+            xmm: regs_after
+                .xmm
+                .iter()
+                .map(|value| provenance(&assist, *value, true))
+                .collect(),
         };
         let sp_after_minus_entry =
             (ending == ProbeEnding::Returned).then(|| sp_after as i64 - entry_sp as i64);
@@ -844,8 +932,8 @@ impl<'p> EnvState<'p> {
             regs_after,
             reg_provenance,
             sp_after_minus_entry,
-            calls: Vec::new(),
-            calls_truncated: 0,
+            calls,
+            calls_truncated: record.calls_truncated,
             writes: record.writes,
             writes_truncated: record.writes_truncated,
             steps: record.steps,
@@ -961,6 +1049,9 @@ struct RunRecord {
     writes_truncated: u64,
     bytes_written: u64,
     accesses: u64,
+    hits: Vec<Hit>,
+    calls_truncated: u64,
+    last_hit_site: u64,
 }
 
 /// Where a write lies (§3 "Write regions").
@@ -1024,6 +1115,13 @@ struct ProbeHooks<'h, 'c, 'p> {
     accesses: u64,
     /// Commit the pre-write notification only after it has succeeded.
     pending_write: Option<(u64, u64)>,
+    hits: Vec<Hit>,
+    next_hit: u64,
+    calls_truncated: u64,
+    last_hit_site: u64,
+    last_instruction: Option<iced_x86::Instruction>,
+    width: AddressWidth,
+    trampoline_band: (u64, u64),
 }
 
 impl ProbeHooks<'_, '_, '_> {
@@ -1070,8 +1168,8 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
     fn on_code(
         &mut self,
         engine: &mut GuestEngine,
-        _address: u64,
-        _size: usize,
+        address: u64,
+        size: usize,
     ) -> remu64::Result<HookAction> {
         self.complete_write();
         if self.stop.is_some() {
@@ -1084,6 +1182,63 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         if self.stride.tick() {
             return Ok(self.stop_with(engine, ProbeStop::Cancelled));
         }
+        if self.trampoline_band.0 <= address && address < self.trampoline_band.1 {
+            let previous = self.last_instruction;
+            self.last_hit_site = previous.map(|i| i.ip()).unwrap_or(address);
+            if self.hits.len() < self.limits.max_calls_recorded {
+                let return_address = previous
+                    .filter(|i| {
+                        matches!(
+                            i.flow_control(),
+                            iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+                        )
+                    })
+                    .map(|i| i.next_ip());
+                let iat_va = previous
+                    .filter(|i| {
+                        matches!(i.op0_kind(), iced_x86::OpKind::Memory)
+                            && i.memory_index() == iced_x86::Register::None
+                    })
+                    .and_then(|i| {
+                        if i.is_ip_rel_memory_operand() {
+                            Some(i.ip_rel_memory_address())
+                        } else if i.memory_base() == iced_x86::Register::None {
+                            Some(i.memory_displacement64())
+                        } else {
+                            None
+                        }
+                    });
+                self.hits.push(Hit {
+                    index: self.next_hit,
+                    site: self.last_hit_site,
+                    return_address,
+                    iat_va,
+                    step: self.steps,
+                });
+            } else {
+                self.calls_truncated += 1;
+            }
+            self.next_hit += 1;
+        }
+        let mut bytes = [0u8; 15];
+        let len = size.min(bytes.len());
+        self.last_instruction = if engine.memory.read(address, &mut bytes[..len]).is_ok() {
+            Some(
+                iced_x86::Decoder::with_ip(
+                    if self.width == AddressWidth::Bits32 {
+                        32
+                    } else {
+                        64
+                    },
+                    &bytes[..len],
+                    address,
+                    iced_x86::DecoderOptions::NONE,
+                )
+                .decode(),
+            )
+        } else {
+            None
+        };
         Ok(HookAction::Continue)
     }
 
@@ -1174,5 +1329,80 @@ pub fn probe_function_with(
         return Err(ProbeRefusal::Cancelled);
     }
     let process = env.process;
-    env.state.probe(process, input, &checkpoint)
+    env.state.probe(process, &env.slots, input, &checkpoint)
+}
+
+struct Hit {
+    index: u64,
+    site: u64,
+    return_address: Option<u64>,
+    iat_va: Option<u64>,
+    step: u64,
+}
+
+fn provenance(assist: &TrampolineAssist, value: u128, xmm: bool) -> Provenance {
+    if let Ok(value) = u64::try_from(value)
+        && let Some(&call) = assist.model_values.get(&value)
+    {
+        return Provenance::ShimReturn { call };
+    }
+    let half = if xmm {
+        let low = value as u64;
+        if value >> 64 != u128::from(low) {
+            return Provenance::Run;
+        }
+        low
+    } else {
+        let Ok(value) = u64::try_from(value) else {
+            return Provenance::Run;
+        };
+        let Some(value) = value.checked_sub(assist.poison_base) else {
+            return Provenance::Run;
+        };
+        value
+    };
+    let narrow = assist.is_x86 && !xmm;
+    let (ordinal, register, modulus) = if narrow {
+        if half & !0xffff != 0x9015_0000 {
+            return Provenance::Run;
+        }
+        ((half >> 4) & 0xfff, (half & 0xf) as u8, 0x1000u64)
+    } else {
+        if half & 0xffff_0000_0000_00ff != 0x9015_0000_0000_0000 {
+            return Provenance::Run;
+        }
+        let n = ((half >> 8) & 0xff) as u8;
+        let register = if xmm { n.checked_sub(0x10) } else { Some(n) };
+        let Some(register) = register.filter(|n| *n < 16) else {
+            return Provenance::Run;
+        };
+        ((half >> 16) & 0xffff_ffff, register, 0x1_0000_0000u64)
+    };
+    // Only calls with this encoded ordinal can have produced this marker.
+    // On x86 walk wrapped ordinals backwards, rather than scan every hit.
+    if let Some(last) = (assist.log.len() as u64).checked_sub(1) {
+        let mut call = (last / modulus) * modulus + ordinal;
+        if call > last {
+            let Some(previous) = call.checked_sub(modulus) else {
+                return Provenance::Run;
+            };
+            call = previous;
+        }
+        loop {
+            let entry = &assist.log[call as usize];
+            let mask = if xmm {
+                entry.poisoned_xmm
+            } else {
+                entry.poisoned_gpr
+            };
+            if mask & (1 << register) != 0 {
+                return Provenance::Poisoned { call };
+            }
+            let Some(previous) = call.checked_sub(modulus) else {
+                break;
+            };
+            call = previous;
+        }
+    }
+    Provenance::Run
 }

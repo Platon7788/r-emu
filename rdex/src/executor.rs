@@ -877,6 +877,10 @@ impl FunctionExecutor<'_> {
                 .declare(&name)
                 .with_context(|| format!("reserving a trampoline for `{name}`"))?;
             let implemented = environment.is_implemented(&name);
+            environment
+                .state_mut()
+                .run_records
+                .bind_library(trampoline, &import.library);
 
             let iat_address = base + u64::from(import.iat_rva);
             let bytes = width.encode(trampoline).with_context(|| {

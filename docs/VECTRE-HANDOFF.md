@@ -2398,6 +2398,29 @@ facade test is what catches such a removal.
 
 **Version 19, in one place** (unpublished; additive at baseline `22516bd`; +44 items, 298 in all). Three tasks, folded into one number because none was published before the next was ready: **K2, the object census** (29 items: `census_of_dump` and its parts, the typed words of a reported object, its lifecycle, `TypesReason`; codes `PE0190`..`PE0197`); **WOW64-CTX, a thread's context at a width** (3 items: `ContextOfWidth`, `ContextSource`, `Wow64ContextRefusal`; codes `PE0200`..`PE0212`; the census reads every world's stack pointer through it); **MODSRC, the authoritative module set** (12 items: `ModuleSet` and its parts, two limits; codes `PE0220`..`PE0235`; the census reads its modules from it, and `hidden_modules` shares its judgement of a header). No facade item changed signature, so no `breaking:` line and no baseline move; `hidden_modules`' changed refusals are behaviour, said in §1.1's row and in §0's MODSRC row.
 
+**Unpublished R21 S2 (review pending, no FACTS version assigned).** The declared
+break makes `winapi::exceptions::RunError` non-exhaustive and adds
+`RunError::NoModel(winapi::NoModel)`; `WinEnvState` becomes non-exhaustive and
+adds the private `pub(crate) run_records` field. Consumers match with a wildcard
+and construct state through `WindowsEnvironment`. The baseline moves once to
+`97265dab`, the parent of this S2 change. `execution_controller::GuestCallFailed`
+exposes `no_model()` and an error source while preserving `execute_guest`'s
+`to_string()` byte for byte. Outside probes, normal shim returns preserve the
+existing volatile-register behavior; x86 listed wide-return shims now set EDX:EAX
+for every caller.
+
+Probe reports remain observations of one run. Small shim answers (magnitude
+below 0x10000) remain in `ProbeCall::returned` but match register provenance as
+`Run`; larger bit-equal copies match the uncapped model-value map. Normal shim
+returns poison volatile registers in the trampoline service, including tail
+jumps; resumed contexts and dispatcher-owned shim calls are not poisoned.
+`ProbeCall::resumed` distinguishes context restoration; `CallModel::Unmodelled`
+labels a stopped call that had no model. Folder adapters may forward
+`SnapshotModule::producer_appendix` through the additive defaulted
+`ProcessTrait::import_directory_appendix`; it is overlaid only for import reads.
+S3 work bounds/fault diagnostics, S4 unchecked fallbacks and S5 helper contracts
+are still pending. No publication or facade version is claimed by this row.
+
 ## 7. Cancellation (your R8; task R8, 2026-09-24)
 
 **What you asked:** cancellation in every long rdex API through

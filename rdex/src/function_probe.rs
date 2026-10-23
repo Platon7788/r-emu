@@ -17,15 +17,17 @@
 //! ([`ProbeEnding`]), and a cancel is never a report
 //! ([`ProbeRefusal::Cancelled`]).
 //!
-//! # Where this stands (task R21, slice S1)
+//! # Where this stands (task R21, slice S2)
 //!
 //! The environment is built once per process and image: the executor, the
 //! Windows environment with its shims, the image's import slots bound to
 //! trampolines, a scratch arena, and a snapshot every probe is restored
 //! from. A run reports `Returned`, `StepLimit`, `UnmappedAccess`,
 //! `GuestException` or `EngineStopped`, and a cancel refuses. Calls through
-//! imports run their shims but are not yet logged, modelled or poisoned
-//! (slice S2); every register's provenance is `Run` until then.
+//! imports are logged and typed unmodelled/unbound stops are reported. Normal
+//! shim returns poison ABI volatiles; model answers and surviving poison carry
+//! provenance, independent of the public call-log cap. Resumed contexts are
+//! preserved. Dump slots use captured loader exports and import witnesses.
 //! Byte/access work limits become effective in S3; `unmodelled` policies
 //! in S4, `import_pops` in S4 and `crt_helpers` in S5 are currently inert.
 //!
@@ -71,6 +73,8 @@ use crate::piece_memory::AddressWidth;
 use crate::process_trait::ProcessTrait;
 
 #[cfg(feature = "oracle")]
+mod bindings;
+#[cfg(feature = "oracle")]
 mod run;
 #[cfg(feature = "oracle")]
 pub use run::{probe_function, probe_function_with};
@@ -100,8 +104,8 @@ pub struct ProbeEnvironment<'p> {
 
 impl ProbeEnvironment<'_> {
     /// Every IAT slot of the probed image, as bound.
-    /// S1 uses disk import-directory semantics only; dump loader naming,
-    /// `original_target`, `by` and unresolved delay-slot semantics arrive in S2.
+    /// Dumps use captured loader exports, with the import directory as witness.
+    /// Files and unresolved delay slots use import-directory names.
     pub fn slots(&self) -> &[ProbeImportSlot] {
         &self.slots
     }
@@ -642,6 +646,8 @@ pub struct ProbeCall {
     pub modelled: CallModel,
     /// RAX/EAX as the shim or contract left it.
     pub returned: Option<u64>,
+    /// A reentrant shim resumed a restored context instead of returning.
+    pub resumed: bool,
     /// The slot the call went through, when it was a bound slot.
     pub iat_va: Option<u64>,
     /// x86, a continued call: the pop used and where it came from.
@@ -658,6 +664,8 @@ pub struct ProbeCall {
 pub enum CallModel {
     /// A shim.
     Shim,
+    /// No model answered the call; the run stopped.
+    Unmodelled,
     /// An R22 CRT helper contract, applied at the import's trampoline.
     #[non_exhaustive]
     CrtContract {

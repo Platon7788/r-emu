@@ -271,6 +271,7 @@ pub use exceptions::{
     UnhandledException,
 };
 use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
+pub(crate) mod probe_assist;
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
@@ -283,6 +284,7 @@ pub use object::{
     MAXIMUM_WAIT_OBJECTS, OBJECT_HANDLE_STRIDE, ObjectKind, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
+pub use probe_assist::NoModel;
 pub use shim_abi::ShimAbi;
 pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
 pub use teb::TebLayout;
@@ -370,7 +372,9 @@ use crate::limits::MAX_GUEST_STRING_BYTES;
 /// state and the environment can hold `&mut` to the handler at the same time —
 /// they are disjoint fields, and the borrow checker only sees that if they are
 /// separate types.
+#[non_exhaustive]
 pub struct WinEnvState {
+    pub(crate) run_records: probe_assist::RunRecords,
     /// The reserved page and the name registered in each slot.
     pub trampolines: Trampolines,
     /// The process heap `GetProcessHeap` hands out.
@@ -882,6 +886,7 @@ impl WindowsEnvironment {
                 resource_languages: EMULATED_RESOURCE_LANGUAGES,
                 dynamic_function_tables: Vec::new(),
                 exceptions: ExceptionState::default(),
+                run_records: probe_assist::RunRecords::default(),
             },
             layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
                 .expect("the x64 layout is validated by rdex's own tests"),
@@ -1594,6 +1599,56 @@ impl WindowsEnvironment {
             site,
             callee_pop,
         };
+        let depth = self.state.exceptions.depth();
+        let dispatcher = depth > 0
+            && return_address
+                == if pointer_bytes == 4 {
+                    exceptions::nested_sentinel_32(depth)
+                } else {
+                    exceptions::nested_sentinel(depth)
+                };
+        let exception_address = dispatcher
+            .then_some(self.state.run_records.dispatch_site)
+            .flatten();
+        let modelled = self.is_implemented(&name);
+        let index = self
+            .state
+            .run_records
+            .assist
+            .as_mut()
+            .map(|assist| assist.begin(site, dispatcher, exception_address, modelled));
+        if let Some(index) = index {
+            let unbound = self
+                .state
+                .run_records
+                .assist
+                .as_ref()
+                .and_then(|a| a.unbound.get(&site).copied());
+            if unbound.is_some() || !modelled {
+                let exception_address = dispatcher
+                    .then_some(self.state.run_records.dispatch_site)
+                    .flatten();
+                self.state
+                    .run_records
+                    .assist
+                    .as_mut()
+                    .expect("installed")
+                    .stop = Some(probe_assist::AssistStop {
+                    index,
+                    by_dispatcher: depth > 0,
+                    exception_address,
+                    unbound,
+                });
+                if unbound.is_none() {
+                    crate::api_census::record(&name);
+                }
+                return Err(self.state.run_records.missing(
+                    if unbound.is_some() { "" } else { &name },
+                    entry_sp,
+                    site,
+                ));
+            }
+        }
         let value = match self.invoke(engine, &name, call_abi, trap, rest)? {
             Invoked::Returned(value) => value,
             // The handler loaded a context and the run continues there —
@@ -1601,10 +1656,34 @@ impl WindowsEnvironment {
             // it belongs to: RAX, RSP and RIP are the record's, and the
             // `ret` below would pop a slot of the *restored* stack into
             // RIP.
-            Invoked::Resumed => return Ok(()),
+            Invoked::Resumed => {
+                if let Some(index) = index {
+                    self.state
+                        .run_records
+                        .assist
+                        .as_mut()
+                        .expect("installed")
+                        .log[index as usize]
+                        .resumed = true;
+                }
+                return Ok(());
+            }
         };
 
         engine.try_reg_write(return_register, value)?;
+        let wide = pointer_bytes == 4
+            && probe_assist::RETURNS_EDX_EAX.contains(&name.to_uppercase().as_str());
+        if wide {
+            engine.try_reg_write(Register::EDX, value >> 32)?;
+        }
+        if let Some(index) = index {
+            self.state
+                .run_records
+                .assist
+                .as_mut()
+                .expect("installed")
+                .returned(engine, index, value, wide)?;
+        }
         engine.try_reg_write(Register::RSP, entry_sp + pointer_bytes + callee_pop)?;
         engine.try_reg_write(Register::RIP, return_address)?;
         Ok(())
@@ -1643,9 +1722,7 @@ impl WindowsEnvironment {
         // `exceptions`.
         if REENTRANT_NAMES.contains(&key.as_str()) {
             if !self.handlers.contains_key(&key) {
-                return Err(EmulatorError::HookError(format!(
-                    "unimplemented Windows API `{name}` called at {entry_rsp:#x}: the import was declared so the guest could resolve it, but this environment has no handler for it"
-                )));
+                return Err(self.state.run_records.missing(name, entry_rsp, site));
             }
             let call = Reentrant {
                 name: name.to_string(),
@@ -1670,13 +1747,9 @@ impl WindowsEnvironment {
             state, handlers, ..
         } = self;
 
-        let handler = handlers.get_mut(&key).ok_or_else(|| {
-            EmulatorError::HookError(format!(
-                "unimplemented Windows API `{}` called at {:#x}: the import was declared so the \
-                 guest could resolve it, but this environment has no handler for it",
-                name, entry_rsp
-            ))
-        })?;
+        let handler = handlers
+            .get_mut(&key)
+            .ok_or_else(|| state.run_records.missing(name, entry_rsp, site))?;
 
         let mut call = ApiCall {
             name,

@@ -280,6 +280,29 @@ where
 /// proves it, and is the function's caller until the wiring lands.
 pub struct ExecutionController;
 
+/// Typed failure of a guest call through an import with no model.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct GuestCallFailed {
+    no_model: crate::winapi::NoModel,
+}
+impl GuestCallFailed {
+    /// The import and trampoline entry that caused the failure.
+    pub fn no_model(&self) -> &crate::winapi::NoModel {
+        &self.no_model
+    }
+}
+impl std::fmt::Display for GuestCallFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Emulation error: Hook error: {}", self.no_model)
+    }
+}
+impl std::error::Error for GuestCallFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.no_model)
+    }
+}
+
 impl ExecutionController {
     /// Run from `start_address` until control reaches `end_address`, with
     /// `hooks` installed and no instruction or time limit.
@@ -362,6 +385,9 @@ impl ExecutionController {
         hooks.environment = Some(environment);
         match result {
             Ok(_) => Ok(()),
+            Err(RunError::NoModel(no_model)) => {
+                Err(anyhow::Error::new(GuestCallFailed { no_model }))
+            }
             Err(RunError::Unhandled(unhandled)) => Err(anyhow::Error::new(*unhandled)),
             Err(RunError::Engine(error)) => Err(Self::describe(error)),
         }

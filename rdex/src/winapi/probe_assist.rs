@@ -1,0 +1,255 @@
+//! Per-run records. Always compiled so the public environment has one shape.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+use remu64::{Register, Result};
+
+use super::GuestEngine;
+
+/// A declared import reached without a model, for every environment caller.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoModel {
+    /// The declared symbol, empty for an unnamed dump slot.
+    pub name: String,
+    /// All libraries importing the symbol.
+    pub libraries: Vec<String>,
+    /// Stack pointer at trampoline entry.
+    pub entry_rsp: u64,
+    /// The trampoline address.
+    pub site: u64,
+}
+
+impl fmt::Display for NoModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unimplemented Windows API `{}` called at {:#x}: the import was declared so the guest could resolve it, but this environment has no handler for it",
+            self.name, self.entry_rsp
+        )
+    }
+}
+impl std::error::Error for NoModel {}
+
+#[derive(Clone, Default)]
+pub(crate) struct RunRecords {
+    pub no_model: Option<NoModel>,
+    pub assist: Option<TrampolineAssist>,
+    pub dispatch_site: Option<u64>,
+    pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
+}
+
+impl RunRecords {
+    pub fn missing(&mut self, name: &str, entry_rsp: u64, site: u64) -> remu64::EmulatorError {
+        let record = NoModel {
+            name: name.to_string(),
+            libraries: self
+                .libraries
+                .get(&site)
+                .map(|v| v.iter().cloned().collect())
+                .unwrap_or_default(),
+            entry_rsp,
+            site,
+        };
+        let error = remu64::EmulatorError::HookError(record.to_string());
+        self.no_model = Some(record);
+        error
+    }
+
+    pub fn bind_library(&mut self, site: u64, library: &str) {
+        Arc::make_mut(&mut self.libraries)
+            .entry(site)
+            .or_default()
+            .insert(library.to_string());
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AssistEntry {
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "read by the probe (feature oracle)")
+    )]
+    pub site: u64,
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "read by the probe (feature oracle)")
+    )]
+    pub exception_address: Option<u64>,
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "read by the probe (feature oracle)")
+    )]
+    pub modelled: bool,
+    pub returned: Option<u64>,
+    pub dispatcher: bool,
+    pub resumed: bool,
+    pub poisoned_gpr: u16,
+    pub poisoned_xmm: u16,
+}
+
+#[derive(Clone)]
+#[cfg_attr(
+    not(feature = "oracle"),
+    expect(dead_code, reason = "read by the probe (feature oracle)")
+)]
+pub(crate) struct AssistStop {
+    pub index: u64,
+    pub by_dispatcher: bool,
+    pub exception_address: Option<u64>,
+    pub unbound: Option<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TrampolineAssist {
+    pub is_x86: bool,
+    pub poison_base: u64,
+    pub unbound: BTreeMap<u64, u64>,
+    pub log: Vec<AssistEntry>,
+    pub model_values: BTreeMap<u64, u64>,
+    pub stop: Option<AssistStop>,
+}
+
+impl TrampolineAssist {
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "only the probe (feature oracle) builds an assist")
+    )]
+    pub fn new(is_x86: bool, poison_base: u64, unbound: BTreeMap<u64, u64>) -> Self {
+        Self {
+            is_x86,
+            poison_base,
+            unbound,
+            log: Vec::new(),
+            model_values: BTreeMap::new(),
+            stop: None,
+        }
+    }
+
+    pub fn begin(
+        &mut self,
+        site: u64,
+        dispatcher: bool,
+        exception_address: Option<u64>,
+        modelled: bool,
+    ) -> u64 {
+        let index = self.log.len() as u64;
+        self.log.push(AssistEntry {
+            site,
+            returned: None,
+            exception_address,
+            modelled,
+            dispatcher,
+            resumed: false,
+            poisoned_gpr: 0,
+            poisoned_xmm: 0,
+        });
+        index
+    }
+
+    fn model_value(&mut self, value: u64, index: u64) {
+        let max = if self.is_x86 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        let value = value & max;
+        // Exclude common booleans, statuses and their negative equivalents.
+        if value >= 0x1_0000 && value <= max - 0xffff {
+            self.model_values.insert(value, index);
+        }
+    }
+
+    pub fn returned(
+        &mut self,
+        engine: &mut GuestEngine,
+        index: u64,
+        value: u64,
+        wide: bool,
+    ) -> Result<()> {
+        self.log[index as usize].returned = Some(if self.is_x86 {
+            value & 0xffff_ffff
+        } else {
+            value
+        });
+        if self.log[index as usize].dispatcher {
+            return Ok(());
+        }
+        self.model_value(value, index);
+        if self.is_x86 && wide {
+            self.model_value(value >> 32, index);
+        }
+        let gprs: &[(u8, Register)] = if self.is_x86 {
+            &[(1, Register::ECX), (2, Register::EDX)]
+        } else {
+            &[
+                (1, Register::RCX),
+                (2, Register::RDX),
+                (8, Register::R8),
+                (9, Register::R9),
+                (10, Register::R10),
+                (11, Register::R11),
+            ]
+        };
+        for &(n, register) in gprs {
+            if self.is_x86 && wide && n == 2 {
+                continue;
+            }
+            engine.try_reg_write(
+                register,
+                gpr_poison(self.is_x86, self.poison_base, index, n),
+            )?;
+            self.log[index as usize].poisoned_gpr |= 1 << n;
+        }
+        let xmms = [
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+            Register::XMM3,
+            Register::XMM4,
+            Register::XMM5,
+            Register::XMM6,
+            Register::XMM7,
+        ];
+        for (n, register) in xmms
+            .iter()
+            .enumerate()
+            .take(if self.is_x86 { 8 } else { 6 })
+        {
+            engine.xmm_write(*register, xmm_poison(index, n as u8));
+            self.log[index as usize].poisoned_xmm |= 1 << n;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn gpr_poison(is_x86: bool, base: u64, index: u64, n: u8) -> u64 {
+    base + if is_x86 {
+        0x9015_0000 | (index & 0xfff) << 4 | u64::from(n & 0xf)
+    } else {
+        0x9015_0000_0000_0000 | (index & 0xffff_ffff) << 16 | u64::from(n) << 8
+    }
+}
+
+pub(crate) fn xmm_poison(index: u64, n: u8) -> u128 {
+    let half = gpr_poison(false, 0, index, 0x10 + n);
+    u128::from(half) << 64 | u128::from(half)
+}
+
+/// VectRE's API-knowledge list, not measured on a corpus. Names without a
+/// registered shim acquire no implementation from being listed here.
+pub(crate) const RETURNS_EDX_EAX: &[&str] = &[
+    "GETTICKCOUNT64",
+    "VERSETCONDITIONMASK",
+    "_ALLMUL",
+    "_ALLDIV",
+    "_AULLDIV",
+    "_ALLREM",
+    "_AULLREM",
+    "_ALLDVRM",
+    "_AULLDVRM",
+    "_ALLSHL",
+    "_ALLSHR",
+    "_AULLSHR",
+];

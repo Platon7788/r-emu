@@ -1483,7 +1483,10 @@ impl HookManager<CowMemory<VmMemory>> for NoRest {}
 /// failure when nothing handled a guest exception, or the engine's error as
 /// it was.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RunError {
+    /// A declared import reached without a model.
+    NoModel(super::NoModel),
     /// A guest exception nothing handled.
     Unhandled(Box<UnhandledException>),
     /// The engine's error, not a guest exception.
@@ -1493,6 +1496,7 @@ pub enum RunError {
 impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RunError::NoModel(record) => record.fmt(f),
             RunError::Unhandled(unhandled) => unhandled.fmt(f),
             RunError::Engine(error) => error.fmt(f),
         }
@@ -2583,7 +2587,12 @@ impl WindowsEnvironment {
         };
 
         self.state.exceptions.depth = depth + 1;
+        let dispatch_site = self.state.run_records.dispatch_site;
+        if let Some(record) = while_dispatching {
+            self.state.run_records.dispatch_site = Some(record.address);
+        }
         let end = self.run_guest(engine, rest, function, sentinel, purpose);
+        self.state.run_records.dispatch_site = dispatch_site;
         self.state.exceptions.depth = depth;
 
         match end {
@@ -2610,6 +2619,7 @@ impl WindowsEnvironment {
                     "{purpose} was stopped by a hook before it returned (a zero-page filler set to stop, or an emu_stop), which a handler call cannot continue past"
                 )))
             }
+            Err(RunError::NoModel(record)) => Err(EmulatorError::HookError(record.to_string())),
             Err(RunError::Unhandled(unhandled)) => Err(EmulatorError::HookError(format!(
                 "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
                 depth + 1,
@@ -2654,9 +2664,20 @@ impl WindowsEnvironment {
             ))));
         }
         self.state.exceptions.last_unhandled = None;
+        let top_level = self.state.exceptions.owned_runs == 0;
+        if top_level {
+            self.state.run_records.no_model = None;
+        }
         self.state.exceptions.owned_runs += 1;
         let result = self.run_owned(engine, rest, start, until, purpose);
         self.state.exceptions.owned_runs -= 1;
+        if let Some(record) = if top_level {
+            self.state.run_records.no_model.take()
+        } else {
+            self.state.run_records.no_model.clone()
+        } {
+            return Err(RunError::NoModel(record));
+        }
         result
     }
 

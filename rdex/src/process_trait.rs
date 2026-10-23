@@ -61,6 +61,14 @@ pub type VmMemory = Arc<dyn MemoryTrait + Send + Sync + 'static>;
 
 /// Process trait that provides process metadata and creates memory objects
 pub trait ProcessTrait {
+    /// A folder producer's rebuilt import table beyond the original image:
+    /// `(start_rva, bytes)`, forwarded from `SnapshotModule::producer_appendix`.
+    /// Readers overlay it only while reading import metadata, never for execution.
+    /// Memory-native snapshots and plain PE files use the default.
+    fn import_directory_appendix(&self, _module_base: u64) -> Option<(u32, &[u8])> {
+        None
+    }
+
     /// Module information
     fn get_module_by_name(&self, name: &str) -> Option<ModuleInfo>;
     /// The load address of a module named `name`, matched the same way
