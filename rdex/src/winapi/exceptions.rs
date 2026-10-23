@@ -2676,6 +2676,8 @@ impl WindowsEnvironment {
         let top_level = self.state.exceptions.owned_runs == 0;
         if top_level {
             self.state.run_records.no_model = None;
+            self.state.run_records.fatal = None;
+            self.state.run_records.unbound_syscall = None;
         }
         self.state.exceptions.owned_runs += 1;
         let result = self.run_owned(engine, rest, start, until, purpose);

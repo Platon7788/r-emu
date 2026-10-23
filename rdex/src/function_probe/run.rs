@@ -1,6 +1,6 @@
 //! The probe environment and the doors (feature `oracle`): the R21 design's
 //! §2.2 (the build and the snapshot), §2.3 steps 1–6 (one run) and the
-//! endings slice S1 maps.
+//! typed endings, work bounds and completed guest writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -74,6 +74,7 @@ const POISON_32: u64 = 0x9015_0000;
 
 /// How often the run asks the caller's cancel probe: every 64 steps.
 const CANCEL_STRIDE: u32 = 64;
+const ACCESS_CANCEL_STRIDE: u32 = 4096;
 
 /// The GPRs by number, at 64 bits; a 32-bit guest uses the first eight.
 const GPRS: [Register; 16] = [
@@ -681,15 +682,17 @@ impl<'p> EnvState<'p> {
             teb: self.teb,
             peb: self.peb,
         };
-        let (outcome, record, assist) = {
+        let (outcome, record, assist, fatal, syscall) = {
             let mut hooks = ProbeHooks {
                 inner: ExecutionHooks::new(process, &mut self.tracer, None),
                 limits: input.limits,
                 steps: 0,
                 stop: None,
                 stride: checkpoint.stride(CANCEL_STRIDE),
+                access_stride: checkpoint.stride(ACCESS_CANCEL_STRIDE),
                 regions,
                 writes: Vec::new(),
+                write_index: BTreeMap::new(),
                 writes_truncated: 0,
                 bytes_written: 0,
                 accesses: 0,
@@ -742,6 +745,8 @@ impl<'p> EnvState<'p> {
                     .assist
                     .take()
                     .expect("probe installed an assist"),
+                environment.state_mut().run_records.fatal.take(),
+                environment.state_mut().run_records.unbound_syscall.take(),
             )
         };
 
@@ -848,30 +853,57 @@ impl<'p> EnvState<'p> {
                 }
             }
         });
-        let ending = if let Some(ending) = typed_stop {
-            ending
-        } else {
-            match (record.stop, outcome) {
-                (Some(ProbeStop::StepLimit), _) => ProbeEnding::StepLimit {
+        let ending = if let Some(stop) = record.stop {
+            match stop {
+                ProbeStop::Cancelled => return Err(ProbeRefusal::Cancelled),
+                ProbeStop::StepLimit => ProbeEnding::StepLimit {
                     steps: record.steps,
                 },
-                (_, Err(RunError::NoModel(no_model))) => ProbeEnding::StoppedAtUnmodelledImport {
+                ProbeStop::WorkLimit { bound, count, at } => {
+                    ProbeEnding::WorkLimit { bound, count, at }
+                }
+                ProbeStop::PebRefused { field, at } => ProbeEnding::EnvironmentRefused {
+                    at,
+                    what: EnvironmentRefusal::PebField { field },
+                },
+            }
+        } else if let Some(ending) = typed_stop {
+            ending
+        } else {
+            match outcome {
+                Err(RunError::Unhandled(unhandled)) => ending_of_unhandled(&unhandled, engine),
+                Err(RunError::NoModel(no_model)) => ProbeEnding::StoppedAtUnmodelledImport {
                     libraries: no_model.libraries,
                     name: no_model.name,
                     call_site: record.last_hit_site,
                     by_dispatcher: false,
                 },
-                (_, Err(RunError::Unhandled(unhandled))) => ending_of_unhandled(&unhandled, engine),
-                (_, Ok(RunEnd::Reached)) if rip == at_width(return_address, width) => {
+                _ if fatal.as_ref().is_some_and(|record| record.vector == 0x29) => {
+                    let fatal = fatal.expect("checked above");
+                    ProbeEnding::FastFail {
+                        code: fatal.code,
+                        at: fatal.site,
+                    }
+                }
+                _ if syscall.is_some() => {
+                    let syscall = syscall.expect("checked above");
+                    ProbeEnding::EnvironmentRefused {
+                        at: syscall.site,
+                        what: EnvironmentRefusal::UnboundSyscall {
+                            number: syscall.number,
+                        },
+                    }
+                }
+                Ok(RunEnd::Reached) if rip == at_width(return_address, width) => {
                     ProbeEnding::Returned
                 }
-                (_, Ok(_)) => ProbeEnding::EngineStopped {
+                Ok(_) => ProbeEnding::EngineStopped {
                     at: rip,
                     reason: EngineStopReason {
                         message: "the run stopped before the function returned".into(),
                     },
                 },
-                (_, Err(error)) => ProbeEnding::EngineStopped {
+                Err(error) => ProbeEnding::EngineStopped {
                     at: rip,
                     reason: EngineStopReason {
                         message: error.to_string(),
@@ -892,6 +924,16 @@ impl<'p> EnvState<'p> {
                 crate::diagnostics::PROBE_CALLS_TRUNCATED,
             ));
         }
+        if record.writes_truncated != 0 {
+            findings.push(Refusal::degraded(
+                subject.clone(),
+                format!(
+                    "{} additional completed guest writes were omitted from the public log",
+                    record.writes_truncated
+                ),
+                crate::diagnostics::PROBE_WRITES_TRUNCATED,
+            ));
+        }
         match &ending {
             ProbeEnding::StoppedAtUnmodelledImport { name, .. } => findings.push(Refusal::note(subject, format!("import {name} has no model"), crate::diagnostics::PROBE_STOPPED_AT_UNMODELLED_IMPORT)),
             ProbeEnding::StoppedAtUnboundSlot { iat_va, .. } => findings.push(Refusal::note(subject, format!("dump IAT slot {iat_va:#x} has no loader export name"), crate::diagnostics::PROBE_STOPPED_AT_UNBOUND_SLOT)),
@@ -901,6 +943,14 @@ impl<'p> EnvState<'p> {
                     "the run reached its budget of {steps} instructions: it was not seen to its end, and it is no verdict on the function"
                 ),
                 PROBE_STEP_LIMIT,
+            )),
+            ProbeEnding::WorkLimit { bound, count, .. } => findings.push(Refusal::degraded(
+                subject, format!("the run reached the {bound:?} work bound at {count}: it was not seen to its end, and it is no verdict on the function"),
+                crate::diagnostics::PROBE_WORK_LIMIT,
+            )),
+            ProbeEnding::EnvironmentRefused { what, .. } => findings.push(Refusal::note(
+                subject, format!("the environment does not model {what:?}"),
+                crate::diagnostics::PROBE_ENVIRONMENT_REFUSED,
             )),
             ProbeEnding::EngineStopped { reason, .. } => findings.push(Refusal::degraded(
                 subject,
@@ -1041,10 +1091,19 @@ fn ending_of_unhandled(unhandled: &UnhandledException, engine: &GuestEngine) -> 
 }
 
 /// The probe's own stops (C-1: one channel, written once).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProbeStop {
     Cancelled,
     StepLimit,
+    WorkLimit {
+        bound: WorkBound,
+        count: u64,
+        at: u64,
+    },
+    PebRefused {
+        field: String,
+        at: u64,
+    },
 }
 
 /// What the hooks counted, taken out of them when the run ends.
@@ -1073,6 +1132,28 @@ struct Regions {
 }
 
 impl Regions {
+    fn boundary_after(&self, address: u64, end: u64) -> u64 {
+        let mut boundary = end;
+        for (start, finish) in [self.arena, self.stack, self.image, self.heap, self.teb]
+            .into_iter()
+            .chain(self.peb)
+        {
+            for candidate in [start, finish] {
+                if address < candidate {
+                    boundary = boundary.min(candidate);
+                }
+            }
+        }
+        if address < self.entry_sp {
+            boundary = boundary.min(self.entry_sp);
+        }
+        if self.arena.0 <= address && address < self.arena.1 {
+            boundary =
+                boundary.min(self.arena.0 + ((address - self.arena.0) / (2 * PAGE) + 1) * 2 * PAGE);
+        }
+        boundary
+    }
+
     fn classify(&self, address: u64) -> WriteRegion {
         let inside = |(start, end): (u64, u64)| start <= address && address < end;
         if inside(self.arena) {
@@ -1114,8 +1195,10 @@ struct ProbeHooks<'h, 'c, 'p> {
     steps: u64,
     stop: Option<ProbeStop>,
     stride: Stride<'c, 'c>,
+    access_stride: Stride<'c, 'c>,
     regions: Regions,
     writes: Vec<WriteRange>,
+    write_index: BTreeMap<u64, usize>,
     writes_truncated: u64,
     bytes_written: u64,
     accesses: u64,
@@ -1138,27 +1221,92 @@ impl ProbeHooks<'_, '_, '_> {
         HookAction::Stop
     }
 
-    fn record_write(&mut self, start: u64, length: u64) {
-        let end = start.saturating_add(length);
+    fn instruction_site(&self) -> u64 {
+        self.last_instruction.map(|i| i.ip()).unwrap_or(0)
+    }
+
+    /// A hook error aborts the current REP element immediately. emu_stop
+    /// alone only takes effect after the entire instruction finishes.
+    fn memory_stop(&mut self, engine: &mut GuestEngine, stop: ProbeStop) -> remu64::Result<()> {
+        self.stop.get_or_insert(stop);
+        engine.emu_stop();
+        Err(remu64::EmulatorError::HookError(
+            "function probe memory stop".into(),
+        ))
+    }
+
+    fn access(&mut self, engine: &mut GuestEngine) -> remu64::Result<()> {
+        if self.stop.is_some() {
+            return self.memory_stop(engine, ProbeStop::Cancelled);
+        }
+        self.accesses = self.accesses.saturating_add(1);
+        if self.access_stride.tick() {
+            return self.memory_stop(engine, ProbeStop::Cancelled);
+        }
+        if self.accesses > self.limits.max_accesses {
+            return self.memory_stop(
+                engine,
+                ProbeStop::WorkLimit {
+                    bound: WorkBound::Accesses,
+                    count: self.accesses,
+                    at: self.instruction_site(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn remove_write(&mut self, index: usize) -> WriteRange {
+        let removed = self.writes.swap_remove(index);
+        self.write_index.remove(&removed.start);
+        if let Some(moved) = self.writes.get(index) {
+            self.write_index.insert(moved.start, index);
+        }
+        removed
+    }
+
+    fn record_write(&mut self, mut start: u64, length: u64) {
+        let mut end = start.saturating_add(length);
         let region = self.regions.classify(start);
-        if let Some(last) = self.writes.last_mut()
-            && last.region == region
-            && start <= last.end
-            && end >= last.start
-        {
-            last.start = last.start.min(start);
-            last.end = last.end.max(end);
-            return;
+        let compatible = |other: &WriteRegion| {
+            *other == region
+                || matches!(
+                    (&region, other),
+                    (WriteRegion::Image { .. }, WriteRegion::Image { .. })
+                )
+        };
+        let mut first_step = self.steps;
+        // The index makes out-of-order and bridging writes O(log cap) per
+        // range merged, rather than scanning a capped log for every REP byte.
+        if let Some((_, &index)) = self.write_index.range(..=start).next_back() {
+            let previous = &self.writes[index];
+            if previous.end >= start && compatible(&previous.region) {
+                let previous = self.remove_write(index);
+                start = previous.start;
+                end = end.max(previous.end);
+                first_step = first_step.min(previous.first_step);
+            }
+        }
+        loop {
+            let next = self.write_index.range(start..=end).next().map(|(_, &i)| i);
+            let Some(index) = next else { break };
+            if !compatible(&self.writes[index].region) {
+                break;
+            }
+            let next = self.remove_write(index);
+            end = end.max(next.end);
+            first_step = first_step.min(next.first_step);
         }
         if self.writes.len() >= self.limits.max_writes_recorded {
             self.writes_truncated += 1;
             return;
         }
+        self.write_index.insert(start, self.writes.len());
         self.writes.push(WriteRange {
             start,
             end,
-            region,
-            first_step: self.steps,
+            region: self.regions.classify(start),
+            first_step,
             after_unchecked: false,
         });
     }
@@ -1166,7 +1314,13 @@ impl ProbeHooks<'_, '_, '_> {
     fn complete_write(&mut self) {
         if let Some((start, length)) = self.pending_write.take() {
             self.bytes_written = self.bytes_written.saturating_add(length);
-            self.record_write(start, length);
+            let end = start.saturating_add(length);
+            let mut part = start;
+            while part < end {
+                let next = self.regions.boundary_after(part, end);
+                self.record_write(part, next - part);
+                part = next;
+            }
         }
     }
 }
@@ -1261,18 +1415,36 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         size: usize,
     ) -> remu64::Result<()> {
         self.complete_write();
-        self.accesses += 1;
-        self.inner.on_mem_read(engine, address, size)
+        self.access(engine)?;
+        let result = self.inner.on_mem_read(engine, address, size);
+        if let Some(field) = self.inner.peb_refusal.take() {
+            self.stop.get_or_insert(ProbeStop::PebRefused {
+                field,
+                at: self.instruction_site(),
+            });
+        }
+        result
     }
 
     fn on_mem_write(
         &mut self,
-        _engine: &mut GuestEngine,
+        engine: &mut GuestEngine,
         address: u64,
         data: &[u8],
     ) -> remu64::Result<()> {
         self.complete_write();
-        self.accesses += 1;
+        self.access(engine)?;
+        let count = self.bytes_written.saturating_add(data.len() as u64);
+        if count > self.limits.max_bytes_written {
+            return self.memory_stop(
+                engine,
+                ProbeStop::WorkLimit {
+                    bound: WorkBound::BytesWritten,
+                    count,
+                    at: self.instruction_site(),
+                },
+            );
+        }
         self.pending_write = Some((address, data.len() as u64));
         Ok(())
     }
@@ -1332,9 +1504,9 @@ pub fn probe_function(
 
 /// Run the function `input` names once, from the environment's snapshot,
 /// and report what the run did (§2.3). A cancel is a refusal, never a
-/// partial report: the probe is asked at the door and every 64 steps, and a
-/// cancel seen by any ask refuses; one that turns true after the last ask
-/// does not.
+/// partial report: the probe is asked at the door, every 64 steps, and every
+/// 4,096 data accesses during long instructions. A cancel seen by any ask
+/// refuses; one that turns true after the last ask does not.
 pub fn probe_function_with(
     env: &mut ProbeEnvironment<'_>,
     input: &ProbeInput<'_>,

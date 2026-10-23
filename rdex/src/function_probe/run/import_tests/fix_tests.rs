@@ -25,6 +25,7 @@ fn a_repaired_store_is_counted_once_after_success() {
         steps: 0,
         stop: None,
         stride: checkpoint.stride(CANCEL_STRIDE),
+        access_stride: checkpoint.stride(ACCESS_CANCEL_STRIDE),
         regions: Regions {
             arena: (0, 0),
             stack: (layout.stack().base, layout.stack().end()),
@@ -35,6 +36,7 @@ fn a_repaired_store_is_counted_once_after_success() {
             peb: None,
         },
         writes: Vec::new(),
+        write_index: BTreeMap::new(),
         writes_truncated: 0,
         bytes_written: 0,
         accesses: 0,

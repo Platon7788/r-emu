@@ -37,8 +37,31 @@ impl std::error::Error for NoModel {}
 pub(crate) struct RunRecords {
     pub no_model: Option<NoModel>,
     pub assist: Option<TrampolineAssist>,
+    pub fatal: Option<FatalInterrupt>,
+    pub unbound_syscall: Option<UnboundSyscall>,
     pub dispatch_site: Option<u64>,
     pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
+}
+
+#[derive(Clone)]
+#[cfg_attr(
+    not(feature = "oracle"),
+    expect(dead_code, reason = "read by the probe (feature oracle)")
+)]
+pub(crate) struct FatalInterrupt {
+    pub vector: u64,
+    pub code: u64,
+    pub site: u64,
+}
+
+#[derive(Clone)]
+#[cfg_attr(
+    not(feature = "oracle"),
+    expect(dead_code, reason = "read by the probe (feature oracle)")
+)]
+pub(crate) struct UnboundSyscall {
+    pub number: u32,
+    pub site: u64,
 }
 
 impl RunRecords {

@@ -73,6 +73,8 @@ where
     /// is on: this one is the run's real length, and it is what the executor
     /// reports at the end of a traced run.
     pub(crate) instruction_count: u64,
+    /// Typed read-back for a composed probe hook; the public error stays unchanged.
+    pub(crate) peb_refusal: Option<String>,
 }
 
 impl<'a, 'b, P> ExecutionHooks<'a, 'b, P>
@@ -94,6 +96,7 @@ where
             environment: None,
             zero_fill: None,
             instruction_count: 0,
+            peb_refusal: None,
         }
     }
 
@@ -179,8 +182,11 @@ where
         if !peb.contains(address, size) {
             return Ok(());
         }
-        match peb.refuse_read(address, size, |at| engine.memory.read_u8(at).ok()) {
-            Some(message) => Err(EmulatorError::HookError(message)),
+        match peb.read_refusal(address, size, |at| engine.memory.read_u8(at).ok()) {
+            Some((field, message)) => {
+                self.peb_refusal = Some(field);
+                Err(EmulatorError::HookError(message))
+            }
             None => Ok(()),
         }
     }

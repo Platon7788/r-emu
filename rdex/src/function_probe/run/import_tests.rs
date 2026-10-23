@@ -1066,3 +1066,5 @@ fn an_own_iat_stub_can_cross_a_captured_page_boundary() {
 }
 
 mod fix_tests;
+
+mod s3_tests;

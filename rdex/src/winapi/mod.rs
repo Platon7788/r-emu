@@ -1493,6 +1493,11 @@ impl WindowsEnvironment {
             // — so the table says which, rather than this naming one and being
             // wrong for the other half.
             let arg = engine.try_reg_read(arg_register)?;
+            self.state.run_records.fatal = Some(probe_assist::FatalInterrupt {
+                vector: interrupt,
+                code: arg,
+                site,
+            });
             return Err(EmulatorError::HookError(format!(
                 "INT {:#04x} ({}) at {:#x}, {} = {:#x}: the code under analysis deliberately \
                  ended the process here. On Windows this instruction does not return, so \
@@ -1503,7 +1508,7 @@ impl WindowsEnvironment {
 
         if interrupt == SYSCALL_INTERRUPT {
             let number = engine.try_reg_read(Register::RAX)?;
-            let status = self.dispatch_syscall(engine, number)?;
+            let status = self.dispatch_syscall_at(engine, number, site)?;
             engine.try_reg_write(Register::RAX, status)?;
         }
 
@@ -2578,13 +2583,30 @@ impl WindowsEnvironment {
 }
 
 impl SyscallDispatcher for WindowsEnvironment {
+    fn dispatch_syscall(&mut self, engine: &mut GuestEngine, number: u64) -> Result<u64> {
+        let site = engine.try_reg_read(Register::RIP)?;
+        self.dispatch_syscall_at(engine, number, site)
+    }
+}
+
+impl WindowsEnvironment {
     /// Dispatch by number, or fail naming the number.
     ///
     /// The arguments are read with [`CallAbi::Syscall`], so a handler shared
     /// with the import trampoline reads R10 instead of RCX for its first
     /// argument without knowing which door it came in by.
-    fn dispatch_syscall(&mut self, engine: &mut GuestEngine, number: u64) -> Result<u64> {
+    fn dispatch_syscall_at(
+        &mut self,
+        engine: &mut GuestEngine,
+        number: u64,
+        site: u64,
+    ) -> Result<u64> {
         let name = self.syscalls.get(&number).cloned().ok_or_else(|| {
+            self.state.run_records.unbound_syscall = Some(probe_assist::UnboundSyscall {
+                // Windows service identifiers occupy EAX.
+                number: number as u32,
+                site,
+            });
             EmulatorError::HookError(format!(
                 "unhandled Windows syscall {:#x}: no API is bound to that number. Syscall numbers \
                  are build-specific, so none are bound by default — use \

@@ -721,8 +721,19 @@ impl SyntheticPeb {
         &self,
         address: u64,
         size: usize,
-        mut read_byte: impl FnMut(u64) -> Option<u8>,
+        read_byte: impl FnMut(u64) -> Option<u8>,
     ) -> Option<String> {
+        self.read_refusal(address, size, read_byte)
+            .map(|(_, message)| message)
+    }
+
+    /// The field and the existing diagnostic, without parsing the diagnostic.
+    pub(crate) fn read_refusal(
+        &self,
+        address: u64,
+        size: usize,
+        mut read_byte: impl FnMut(u64) -> Option<u8>,
+    ) -> Option<(String, String)> {
         if !self.contains(address, size) {
             return None;
         }
@@ -752,7 +763,11 @@ impl SyntheticPeb {
                     .unwrap_or(true)
             });
             if untouched {
-                return Some(self.refusal_message(offset));
+                let field = self
+                    .field_name(offset)
+                    .map(|name| format!("PEB.{name}"))
+                    .unwrap_or_else(|| format!("PEB+{offset:#x}"));
+                return Some((field, self.refusal_message(offset)));
             }
             offset = field_end;
         }

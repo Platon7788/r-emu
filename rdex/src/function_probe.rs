@@ -17,18 +17,19 @@
 //! ([`ProbeEnding`]), and a cancel is never a report
 //! ([`ProbeRefusal::Cancelled`]).
 //!
-//! # Where this stands (task R21, slice S2)
+//! # Where this stands (task R21, slice S3)
 //!
 //! The environment is built once per process and image: the executor, the
 //! Windows environment with its shims, the image's import slots bound to
 //! trampolines, a scratch arena, and a snapshot every probe is restored
 //! from. A run reports `Returned`, `StepLimit`, `UnmappedAccess`,
-//! `GuestException` or `EngineStopped`, and a cancel refuses. Calls through
+//! `GuestException`, `FastFail`, `EnvironmentRefused`, `WorkLimit` or
+//! `EngineStopped`, and a cancel refuses. Calls through
 //! imports are logged and typed unmodelled/unbound stops are reported. Normal
 //! shim returns poison ABI volatiles; model answers and surviving poison carry
 //! provenance, independent of the public call-log cap. Resumed contexts are
 //! preserved. Dump slots use captured loader exports and import witnesses.
-//! Byte/access work limits become effective in S3; `unmodelled` policies
+//! Byte/access work limits include REP elements; `unmodelled` policies
 //! in S4, `import_pops` in S4 and `crt_helpers` in S5 are currently inert.
 //!
 //! # Not `Send`
@@ -184,8 +185,6 @@ pub enum NameSource {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnboundReason {
-    /// The target module's headers, exports or IAT were unreadable.
-    Unreadable,
     /// The target lies in no snapshot module.
     OutsideModules,
     /// The target lies in a module at no export, and is no own-IAT stub.
@@ -193,6 +192,8 @@ pub enum UnboundReason {
     /// An export that jumps out of its module, a stub chain that lands
     /// nowhere, or one past `PROBE_MAX_FORWARD_HOPS`.
     ExportRedirected,
+    /// The target module's headers, exports or IAT were unreadable.
+    Unreadable,
 }
 
 /// Whether the loader's name and the import directory's agree.
@@ -451,11 +452,9 @@ pub struct ProbeLimits {
     /// Instructions; `PROBE_MAX_STEPS` by default.
     pub max_steps: u64,
     /// Bytes written; `PROBE_MAX_BYTES_WRITTEN` by default.
-    /// The ceiling is checked now; spending this budget starts in S3.
     pub max_bytes_written: u64,
     /// Data reads and writes, one per element of a REP form;
     /// `PROBE_MAX_ACCESSES` by default.
-    /// The ceiling is checked now; spending this budget starts in S3.
     pub max_accesses: u64,
     /// Write ranges listed; `PROBE_MAX_WRITES_RECORDED` by default.
     pub max_writes_recorded: usize,
