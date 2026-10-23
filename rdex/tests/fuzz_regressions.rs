@@ -39,8 +39,65 @@ use std::sync::Mutex;
 #[global_allocator]
 static ALLOCATOR: fuzz_oracles::alloc::Counting = fuzz_oracles::alloc::Counting;
 
-/// One replay at a time: the allocator's counters are the process's.
+/// One replay at a time: the allocator's counters are the process's. The
+/// lock does not cover what libtest runs on a test's thread after the test
+/// returns; the allocator's attribution does (`fuzz_oracles::alloc`, "Whose
+/// allocations count").
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// The allocator's attribution, pinned (task FUZZREG-FLAKE). Inside one
+/// measurement:
+///
+/// * a thread that measured earlier allocates 8 MiB, as a finished test's
+///   thread copies its captured output: excluded;
+/// * a thread that never measured allocates 1 MiB, as a rayon worker or the
+///   demangle helper does for the measured call: counted;
+/// * the measuring thread drops the 8 MiB, as libtest's main thread drops
+///   the copy, then allocates 2 MiB of its own: the drop does not lower the
+///   count, so the 2 MiB are in the peak.
+///
+/// The peak is 3 MiB and the channels' few hundred bytes: the 8 MiB counted
+/// would put it above 11 MiB, and the drop counted would hide the 2 MiB and
+/// leave it at 1 MiB.
+#[test]
+fn the_measure_counts_its_helpers_and_not_a_finished_measurer() {
+    use std::hint::black_box;
+    use std::sync::mpsc::channel;
+    const MIB: usize = 1 << 20;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::alloc::assert_installed("attribution");
+    let (ready_tx, ready_rx) = channel::<()>();
+    let (go_tx, go_rx) = channel::<()>();
+    let (copy_tx, copy_rx) = channel::<Vec<u8>>();
+    let finished = std::thread::spawn(move || {
+        let _ = fuzz_oracles::alloc::measure(|| ());
+        ready_tx.send(()).expect("the test waits");
+        go_rx.recv().expect("the test says go");
+        copy_tx
+            .send(black_box(vec![1u8; 8 * MIB]))
+            .expect("the test receives");
+    });
+    ready_rx.recv().expect("the finished measurer is ready");
+    let ((), usage) = fuzz_oracles::alloc::measure(|| {
+        go_tx.send(()).expect("the finished measurer waits");
+        let copy = copy_rx.recv().expect("the copy arrives");
+        let helped = std::thread::spawn(|| black_box(vec![1u8; MIB]))
+            .join()
+            .expect("the helper allocates");
+        drop(copy);
+        let own = black_box(vec![1u8; 2 * MIB]);
+        drop((own, helped));
+    });
+    finished.join().expect("the finished measurer ends");
+    assert!(
+        usage.excluded >= 8 * MIB,
+        "the finished measurer's 8 MiB were not excluded: {usage:?}"
+    );
+    assert!(
+        (3 * MIB..3 * MIB + (64 << 10)).contains(&usage.peak),
+        "the peak is not the helper's 1 MiB and the measuring thread's 2 MiB: {usage:?}"
+    );
+}
 
 /// The files of `dir`, sorted; none when it does not exist.
 fn inputs_in(dir: &Path) -> Vec<PathBuf> {
@@ -431,8 +488,8 @@ fn every_secondary_target_finding_and_seed_holds_to_its_oracle() {
         let (regressions, seeds) = replay(target, |bytes| {
             oracle(bytes).map(|u| {
                 format!(
-                    "peak {} B, {} B in {} allocations",
-                    u.peak, u.total, u.calls
+                    "peak {} B, {} B in {} allocations, {} B of other threads excluded",
+                    u.peak, u.total, u.calls, u.excluded
                 )
             })
         });
