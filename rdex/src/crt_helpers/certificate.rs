@@ -381,7 +381,8 @@ impl Runner<'_, '_, '_> {
         let rva = usize::try_from(at.checked_sub(image.base())?).ok()?;
         let bytes = crate::work_meter::image(image).view_at(rva, 15)?;
         let bitness = if self.wide { 64 } else { 32 };
-        let mut decoder = iced_x86::Decoder::with_ip(bitness, bytes, at, iced_x86::DecoderOptions::NONE);
+        let mut decoder =
+            iced_x86::Decoder::with_ip(bitness, bytes, at, iced_x86::DecoderOptions::NONE);
         let instruction = crate::work_meter::decode(&mut decoder);
         (!instruction.is_invalid()).then(|| instruction.next_ip())
     }

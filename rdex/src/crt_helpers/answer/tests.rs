@@ -556,9 +556,11 @@ fn a_certificate_the_sandbox_cannot_run_is_pe0335_and_partial() {
 
 #[test]
 fn a_missing_input_is_pe0335_and_a_complete_answer() {
-    let mut env = Fake::default()
-        .name(0x3000, "__chkstk")
-        .outcome(0x3000, STACK, not_run("the image states no SecurityCookie"));
+    let mut env = Fake::default().name(0x3000, "__chkstk").outcome(
+        0x3000,
+        STACK,
+        not_run("the image states no SecurityCookie"),
+    );
     let got = answer(
         &mut env,
         Inputs {
@@ -570,7 +572,10 @@ fn a_missing_input_is_pe0335_and_a_complete_answer() {
         got.at(0x3000).map(|h| &h.effect),
         Some(Effect::ByName { .. })
     ));
-    assert_eq!(got.diagnostics.by_code(CRT_HELPER_CERTIFICATE_BUDGET).len(), 1);
+    assert_eq!(
+        got.diagnostics.by_code(CRT_HELPER_CERTIFICATE_BUDGET).len(),
+        1
+    );
     assert!(got.partial.is_empty(), "{:?}", got.partial);
 }
 
@@ -607,11 +612,16 @@ fn a_run_stopped_by_a_sandbox_limit_is_pe0335_and_partial_named_or_anchored() {
     );
     // Neither is a verdict on the body: no PE0333, both PE0335, partial.
     assert!(
-        got.diagnostics.by_code(CRT_HELPER_NAME_DISAGREES).is_empty(),
+        got.diagnostics
+            .by_code(CRT_HELPER_NAME_DISAGREES)
+            .is_empty(),
         "{:?}",
         got.diagnostics
     );
-    assert_eq!(got.diagnostics.by_code(CRT_HELPER_CERTIFICATE_BUDGET).len(), 2);
+    assert_eq!(
+        got.diagnostics.by_code(CRT_HELPER_CERTIFICATE_BUDGET).len(),
+        2
+    );
     let rvas: Vec<u32> = got.candidates.iter().map(|c| c.rva).collect();
     assert_eq!(rvas, vec![0x1000, 0x2000]);
     assert_eq!(
@@ -666,9 +676,11 @@ fn a_named_report_another_check_certified_beside_one_that_could_not_run_is_run_a
 #[test]
 fn a_named_body_certified_as_another_kind_keeps_its_runs() {
     // Review M5.
-    let mut env = Fake::default()
-        .name(0x1000, "__chkstk")
-        .outcome(0x1000, STACK, observed(CrtHelperKind::AllocaProbe));
+    let mut env = Fake::default().name(0x1000, "__chkstk").outcome(
+        0x1000,
+        STACK,
+        observed(CrtHelperKind::AllocaProbe),
+    );
     let got = answer(
         &mut env,
         Inputs {

@@ -4111,7 +4111,10 @@ mod oracle {
         std::fs::write(record_path(leg), text).expect("writing the record");
     }
 
-    fn answered_lines(id: &(String, String), rows: Option<&BTreeMap<String, (usize, usize)>>) -> String {
+    fn answered_lines(
+        id: &(String, String),
+        rows: Option<&BTreeMap<String, (usize, usize)>>,
+    ) -> String {
         rows.into_iter()
             .flatten()
             .map(|(row, (a, o))| format!("answered\t{}\t{}\t{row}\t{a}\t{o}\n", id.0, id.1))
@@ -4122,8 +4125,9 @@ mod oracle {
     /// record replaced by this run's, each after its image's other lines.
     fn write_answered(leg: Leg, measured: &PerImage) {
         let path = record_path(leg);
-        let text = host_files::read_to_string(&path)
-            .unwrap_or_else(|failure| panic!("the record cannot be read ({failure}): bless the ground truth first"));
+        let text = host_files::read_to_string(&path).unwrap_or_else(|failure| {
+            panic!("the record cannot be read ({failure}): bless the ground truth first")
+        });
         let mut out = String::new();
         let mut current: Option<(String, String)> = None;
         let flush = |out: &mut String, id: &Option<(String, String)>| {
@@ -4716,9 +4720,8 @@ mod oracle {
             }
             if pass == Pass::Blind
                 && in_blind_denominator(i)
-                && let Some(&(_, pinned, role)) = BLIND_ANCHOR_WINDOW_GAPS
-                    .iter()
-                    .find(|&&(l, pinned, role)| {
+                && let Some(&(_, pinned, role)) =
+                    BLIND_ANCHOR_WINDOW_GAPS.iter().find(|&&(l, pinned, role)| {
                         l == leg && label.as_str() == pinned && role == i.role
                     })
             {
@@ -4949,7 +4952,10 @@ mod oracle {
             Leg::L1 => {
                 if std::env::var(BLESS).as_deref() == Ok("1") {
                     write_answered(leg, &per_image);
-                    eprintln!("{leg:?}: wrote the answered rows to {}", record_path(leg).display());
+                    eprintln!(
+                        "{leg:?}: wrote the answered rows to {}",
+                        record_path(leg).display()
+                    );
                 }
                 let record = read_record(leg);
                 let (lines, unmeasured) = per_image_findings(&record, &per_image);

@@ -458,7 +458,8 @@ fn anchored_refusal(
             &subject,
             format!(
                 "anchored by {shape:?}; every run left by a tail jmp through {reached}, whose name maps to {}: nothing says the import plays {kind}",
-                role_of_name(reached, wide).map_or_else(|| "no role".to_string(), |r| r.to_string())
+                role_of_name(reached, wide)
+                    .map_or_else(|| "no role".to_string(), |r| r.to_string())
             ),
             CRT_HELPER_CANDIDATE_REFUSED,
         ),
@@ -692,7 +693,9 @@ pub(super) fn assemble(
             rva,
             entry,
             wide,
-            cookie_not_run.as_ref().map(|(why, limit)| (why.as_str(), *limit)),
+            cookie_not_run
+                .as_ref()
+                .map(|(why, limit)| (why.as_str(), *limit)),
             &mut budget,
             &mut out,
         )?;

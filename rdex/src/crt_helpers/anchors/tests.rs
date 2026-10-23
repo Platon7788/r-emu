@@ -202,7 +202,11 @@ fn an_x64_probe_call_bound_to_its_unwind_allocation_is_one_alloc_large_site() {
     // Case 1.
     let mut img = Img::new(true);
     let end = probe_prologue(&mut img, F, 0x2000);
-    img.function(F, end, &unwind(0, PAST_SUB, &alloc_large(PAST_SUB, 0x2000), &[]));
+    img.function(
+        F,
+        end,
+        &unwind(0, PAST_SUB, &alloc_large(PAST_SUB, 0x2000), &[]),
+    );
     let got = scan(&img.build(), &[], None);
     assert_eq!(
         sites(&got),
@@ -221,7 +225,11 @@ fn an_unwind_allocation_off_by_eight_binds_no_site() {
     // Case 2 (mutation probe 4).
     let mut img = Img::new(true);
     let end = probe_prologue(&mut img, F, 0x2000);
-    img.function(F, end, &unwind(0, PAST_SUB, &alloc_large(PAST_SUB, 0x2008), &[]));
+    img.function(
+        F,
+        end,
+        &unwind(0, PAST_SUB, &alloc_large(PAST_SUB, 0x2008), &[]),
+    );
     assert!(scan(&img.build(), &[], None).sites.is_empty());
 }
 
@@ -231,7 +239,11 @@ fn an_unwind_code_offset_off_by_one_either_way_binds_no_site() {
     for offset in [PAST_SUB - 1, PAST_SUB + 1] {
         let mut img = Img::new(true);
         let end = probe_prologue(&mut img, F, 0x2000);
-        img.function(F, end, &unwind(0, PAST_SUB + 1, &alloc_large(offset, 0x2000), &[]));
+        img.function(
+            F,
+            end,
+            &unwind(0, PAST_SUB + 1, &alloc_large(offset, 0x2000), &[]),
+        );
         let got = scan(&img.build(), &[], None);
         assert!(got.sites.is_empty(), "CodeOffset {offset}: {:?}", got.sites);
     }
@@ -251,7 +263,11 @@ fn a_small_allocation_binds_a_small_n_site() {
     // Case 5: UWOP_ALLOC_SMALL, N < 0x1000.
     let mut img = Img::new(true);
     let end = probe_prologue(&mut img, F, 0x48);
-    img.function(F, end, &unwind(0, PAST_SUB, &alloc_small(PAST_SUB, 0x48), &[]));
+    img.function(
+        F,
+        end,
+        &unwind(0, PAST_SUB, &alloc_small(PAST_SUB, 0x48), &[]),
+    );
     assert_eq!(
         sites(&scan(&img.build(), &[], None)),
         vec![(AnchorShape::SmallN, Family::Balanced, F + 5, X, Some(0x48))]
@@ -265,11 +281,18 @@ fn a_chained_info_and_an_indirect_entry_are_skipped() {
     let end = probe_prologue(&mut img, F, 0x2000);
     let parent = test_image::pdata(&[(0x2400, 0x2410, UNWIND_RVA + 0x80)]);
     // UNW_FLAG_CHAININFO, then the parent's RUNTIME_FUNCTION.
-    img.function(F, end, &unwind(4, PAST_SUB, &alloc_large(PAST_SUB, 0x2000), &parent));
+    img.function(
+        F,
+        end,
+        &unwind(4, PAST_SUB, &alloc_large(PAST_SUB, 0x2000), &parent),
+    );
     let second = 0x2100;
     let end2 = probe_prologue(&mut img, second, 0x2000);
     let info = UNWIND_RVA + 0x40;
-    img.put_rdata(info, &unwind(0, PAST_SUB, &alloc_large(PAST_SUB, 0x2000), &[]));
+    img.put_rdata(
+        info,
+        &unwind(0, PAST_SUB, &alloc_large(PAST_SUB, 0x2000), &[]),
+    );
     img.unwinds += 1;
     img.raw_function(second, end2, info | RUNTIME_FUNCTION_INDIRECT);
     img.put_rdata(UNWIND_RVA + 0x80, &unwind(0, 0, &[], &[]));
@@ -282,7 +305,11 @@ fn a_prolog_reaching_past_the_image_is_skipped() {
     // its end.
     let mut img = Img::new(true);
     probe_prologue(&mut img, 0x2FE8, 0x2000);
-    img.function(0x2FE8, 0x3000, &unwind(0, 0x40, &alloc_large(PAST_SUB, 0x2000), &[]));
+    img.function(
+        0x2FE8,
+        0x3000,
+        &unwind(0, 0x40, &alloc_large(PAST_SUB, 0x2000), &[]),
+    );
     assert!(scan(&img.build(), &[], None).sites.is_empty());
 }
 
@@ -452,7 +479,11 @@ fn only_the_alloca_shape_asks_for_a_multiple_of_four() {
         let mut img = Img::new(false);
         mov_call(&mut img, F, size, then_sub);
         let got: Vec<AnchorShape> = x86_sites(&mut img, &[F]).iter().map(|s| s.0).collect();
-        assert_eq!(got, shape.into_iter().collect::<Vec<_>>(), "{size:#x} sub {then_sub}");
+        assert_eq!(
+            got,
+            shape.into_iter().collect::<Vec<_>>(),
+            "{size:#x} sub {then_sub}"
+        );
     }
 }
 
@@ -639,7 +670,12 @@ fn an_x86_esp_slot_is_named_through_the_pops_up_to_four_and_never_through_pop_ec
         let mut img = Img::new(false);
         gs32_esp(&mut img, pushes, &pops);
         let got = scan(&img.build(), &[F], Some(cookie(false)));
-        assert_eq!(cookie_sites(&got).len(), wanted, "{pops:?}: {:?}", got.sites);
+        assert_eq!(
+            cookie_sites(&got).len(),
+            wanted,
+            "{pops:?}: {:?}",
+            got.sites
+        );
     }
 }
 
@@ -723,7 +759,12 @@ fn the_entries_are_collected_only_when_asked_and_never_at_padding() {
     marks.extend([F, F + 8, F + 12]);
     let image = img.build();
     let asked = scan_with(&image, &[F], None, true, MAX_CODE_SCAN_BYTES_PER_IMAGE);
-    let entries: Vec<u32> = asked.entries.iter().copied().filter(|&e| e < F + 0x20).collect();
+    let entries: Vec<u32> = asked
+        .entries
+        .iter()
+        .copied()
+        .filter(|&e| e < F + 0x20)
+        .collect();
     assert_eq!(entries, marks);
     let not_asked = scan_with(&image, &[F], None, false, MAX_CODE_SCAN_BYTES_PER_IMAGE);
     assert!(not_asked.entries.is_empty());

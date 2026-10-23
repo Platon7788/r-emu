@@ -859,7 +859,9 @@ impl CertificateOutcome {
             CertificateOutcome::Refused { refusal } if self.limit().is_some() => {
                 Some(Refusal::degraded(
                     subject,
-                    format!("a run of the certificate stopped at a limit of the sandbox, not at anything the body did: {refusal}; not certified"),
+                    format!(
+                        "a run of the certificate stopped at a limit of the sandbox, not at anything the body did: {refusal}; not certified"
+                    ),
                     CRT_HELPER_CERTIFICATE_BUDGET,
                 ))
             }

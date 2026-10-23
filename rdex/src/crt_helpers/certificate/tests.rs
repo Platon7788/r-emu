@@ -1102,8 +1102,7 @@ fn a_tail_jump_is_judged_by_what_the_role_promises_at_the_jump() {
 /// `crt_helpers` over `image` with `imports`, no names but the import
 /// directory's (the blind pass's environment).
 fn answer_with_imports(image: &PeImage, imports: &[PeImport]) -> crate::crt_helpers::CrtHelpers {
-    let parsed =
-        ParsedImage::new(image).with_imports(imports.to_vec(), Vec::<ImportNote>::new());
+    let parsed = ParsedImage::new(image).with_imports(imports.to_vec(), Vec::<ImportNote>::new());
     let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
     let options = CrtHelperOptions::new().ignore_image_names(true);
     crate::crt_helpers::crt_helpers(&parsed, &map, &options).expect("not cancelled")
