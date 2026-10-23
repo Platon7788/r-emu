@@ -762,6 +762,7 @@ fn decide(
     }
     // No name: the anchors, family by family.
     let mut last_refusal: Option<(CrtHelperKind, AnchorShape, Refusal)> = None;
+    let mut refusals: Vec<Refusal> = Vec::new();
     let mut not_run = false;
     for family in entry.families() {
         for kind in kinds_of(family) {
@@ -805,7 +806,9 @@ fn decide(
                         _ => AnchorShape::AllocLarge,
                     };
                     let refusal = anchored_refusal(kind, shape, rva, &other);
-                    out.diagnostics.push(refusal.clone());
+                    // Held until the body ends as a candidate: a body a
+                    // later role certifies carries no refusal (review I4).
+                    refusals.push(refusal.clone());
                     // The family's base role is the one proposed: the last
                     // tried.
                     last_refusal = Some((kind.clone(), shape, refusal));
@@ -851,6 +854,9 @@ fn decide(
         return Ok(());
     }
     if let Some((proposed, shape, refusal)) = last_refusal {
+        for finding in refusals {
+            out.diagnostics.push(finding);
+        }
         out.candidates.push(CrtHelperCandidate {
             rva,
             proposed,

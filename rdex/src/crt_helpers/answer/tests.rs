@@ -582,8 +582,30 @@ fn the_alloca_family_tries_the_aligning_probes_first() {
         got.at(0x1000).map(|h| h.kind.clone()),
         Some(CrtHelperKind::AllocaProbe)
     );
-    // The two refusals on the way are recorded.
-    assert_eq!(codes(&got).len(), 2);
+    // The body certified: the refusals of the roles tried before it are
+    // no finding about it (review I4).
+    assert!(codes(&got).is_empty(), "{:?}", got.diagnostics);
+}
+
+#[test]
+fn a_body_no_role_of_its_family_certifies_carries_each_refusal() {
+    let mut env = Fake::default();
+    let got = answer(
+        &mut env,
+        Inputs {
+            sites: vec![site(
+                AnchorShape::AllocaNoSub,
+                Family::Alloca,
+                0x1000,
+                Some(0x2000),
+            )],
+            ..Inputs::default()
+        },
+    );
+    assert!(got.helpers.is_empty());
+    assert_eq!(got.candidates.len(), 1);
+    assert_eq!(got.candidates[0].proposed, CrtHelperKind::AllocaProbe);
+    assert_eq!(codes(&got), vec![CRT_HELPER_CANDIDATE_REFUSED; 3]);
 }
 
 // ----- caps -----
