@@ -1932,7 +1932,8 @@ const MIN_CERTIFIED: &[(Leg, &str, Width, Role, usize, usize)] = &[
 /// The fewest PDB-named bodies each (leg, toolchain, pass, width, role) row
 /// of `crt_helpers` answers as their role, then the fewest of those with an
 /// observed effect (task R22 S2): the denominators of [`MIN_DENOMINATORS`],
-/// less what [`NOT_CERTIFIABLE`] and [`BLIND_HANDLER_SHAPE_GAPS`] excuse,
+/// less what [`NOT_CERTIFIABLE`], [`BLIND_HANDLER_SHAPE_GAPS`] and
+/// [`BLIND_ANCHOR_WINDOW_GAPS`] excuse,
 /// plus the role imports on the named pass. Each floor is the measurement:
 /// `both_passes` checks every floor raised by one is red on the same run,
 /// so a floor left below a gain is red too. Handlers and imports are never
@@ -2122,15 +2123,6 @@ const MIN_ANSWERED: &[(Leg, &str, Pass, Width, Role, usize, usize)] = &[
         Role::AllocaProbe,
         3,
         3,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X86,
-        Role::AllocaProbe16,
-        2,
-        2,
     ),
     (
         Leg::L1,
@@ -3151,6 +3143,23 @@ const NOT_CERTIFIABLE: &[(Leg, &str, Role, &str)] = &[
 const BLIND_HANDLER_SHAPE_GAPS: &[(Leg, &str)] = &[
     (Leg::L1, "System32\\mscories.dll"),
     (Leg::L2, " x64 /Od /MTd /RTC1"),
+];
+
+/// The bodies the blind pass lost when the x86 prologue window was
+/// narrowed to function entries (fix round 1, review I6, by the
+/// controller's ruling: measure, and report the bodies lost rather than
+/// widen again), by leg, image and role, exactly these, both ways: such a
+/// body answered on the blind pass is red, and so is a pin no body needs.
+/// Every anchor these probes have is a constant-size `_alloca` in the
+/// middle of a function (after a join, or more than 32 bytes into a
+/// `__SEH_prolog4` frame), or in a function the map holds no start for
+/// (SysWOW64 ntdll `0x10bef7`, after `int3` padding): the old window
+/// opened after every `jmp`, `ret`, `int3` and `nop`, which the review
+/// judged a hole. The named pass answers them by name.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const BLIND_ANCHOR_WINDOW_GAPS: &[(Leg, &str, Role)] = &[
+    (Leg::L1, "SysWOW64\\ntdll.dll", Role::AllocaProbe16),
+    (Leg::L1, "SysWOW64\\combase.dll", Role::AllocaProbe16),
 ];
 
 /// ntdll's exports whose names are roles, pinned from the export tables of
@@ -4457,6 +4466,8 @@ mod oracle {
         tallies: BTreeMap<String, usize>,
         /// The [`BLIND_HANDLER_SHAPE_GAPS`] pins that excused a body.
         gaps_used: BTreeSet<&'static str>,
+        /// The [`BLIND_ANCHOR_WINDOW_GAPS`] pins that excused a body.
+        window_gaps_used: BTreeSet<(&'static str, Role)>,
         /// (toolchain, pass, width, role) -> (answered, observed): the
         /// denominator's instances answered as their role, and those of
         /// them with an observed effect ([`MIN_ANSWERED`]).
@@ -4547,6 +4558,7 @@ mod oracle {
             presence,
             tallies,
             gaps_used,
+            window_gaps_used,
             answered,
         } = judged;
         let label = &t.subject.label;
@@ -4647,6 +4659,14 @@ mod oracle {
             }
         }
         for candidate in &answer.candidates {
+            // The decoys: anchored bodies refused, by the role proposed and
+            // the code (printed with the answers, not gated).
+            *tallies
+                .entry(format!(
+                    "{pass:?} {width:?} candidate {} {:?} {}",
+                    candidate.proposed, candidate.shape, candidate.refusal.code
+                ))
+                .or_default() += 1;
             if let Some(role) = named_roles.get(&candidate.rva) {
                 red.push(format!(
                     "{label} {pass:?}: refused-but-named: the PDB's {role:?} at {:#x} is a refused candidate ({}) (cap 0)",
@@ -4708,6 +4728,23 @@ mod oracle {
                     None => continue,
                     Some(_) => red.push(format!(
                         "{label} Blind: {:?} at {:#x} was answered, and the build is pinned in BLIND_HANDLER_SHAPE_GAPS (\"{fragment}\"): take it out",
+                        i.role, i.rva
+                    )),
+                }
+            }
+            if pass == Pass::Blind
+                && in_blind_denominator(i)
+                && let Some(&(_, pinned, role)) = BLIND_ANCHOR_WINDOW_GAPS
+                    .iter()
+                    .find(|&&(l, pinned, role)| {
+                        l == leg && label.as_str() == pinned && role == i.role
+                    })
+            {
+                window_gaps_used.insert((pinned, role));
+                match hit {
+                    None => continue,
+                    Some(_) => red.push(format!(
+                        "{label} Blind: {:?} at {:#x} was answered, and it is pinned in BLIND_ANCHOR_WINDOW_GAPS: take it out",
                         i.role, i.rva
                     )),
                 }
@@ -4859,6 +4896,7 @@ mod oracle {
             presence,
             tallies,
             gaps_used,
+            window_gaps_used,
             answered,
         } = judged;
         eprintln!("{leg:?} recall (found/denominator):");
@@ -4874,6 +4912,13 @@ mod oracle {
             if l == leg && !gaps_used.contains(fragment) {
                 red.push(format!(
                     "{leg:?}: BLIND_HANDLER_SHAPE_GAPS pins \"{fragment}\", and no handler of such a build was in the blind denominator: take it out"
+                ));
+            }
+        }
+        for &(l, pinned, role) in BLIND_ANCHOR_WINDOW_GAPS {
+            if l == leg && !window_gaps_used.contains(&(pinned, role)) {
+                red.push(format!(
+                    "{leg:?}: BLIND_ANCHOR_WINDOW_GAPS pins {pinned} {role:?}, and no such body was in the blind denominator: take it out"
                 ));
             }
         }

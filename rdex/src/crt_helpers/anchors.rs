@@ -11,13 +11,18 @@
 //! | `SmallN` | both | either probe shape with `N < 0x1000` (`/Gs0`) |
 //! | `CookieSlot` | both | the prologue reads the load config's `SecurityCookie` global, `xor`s it with the stack or frame pointer and stores it to slot S; an epilogue loads S, applies the same `xor`, then `call X` |
 //!
-//! The x86 **prologue window** is the 32 bytes from an entry (a start the
-//! function map holds, or the first instruction after a `ret`, a `jmp`, an
-//! `int3` or padding), or the 32 bytes after a `push ebp; mov ebp, esp`
-//! pair or its `push ebp; lea ebp, [esp + d]` spelling (MSVC's `/O2` EH
-//! frame, measured on the S0c fixtures). The window from an entry takes in
-//! the constant-size `_alloca` right after `__SEH_prolog4` (SysWOW64
-//! ntdll and combase, measured in slice S2).
+//! The x86 **prologue window** is the 32 bytes from a function's entry (a
+//! start the function map holds: its functions and its candidates, which
+//! on x86 are the call targets), or the 32 bytes after a `push ebp; mov
+//! ebp, esp` pair or its `push ebp; lea ebp, [esp + d]` spelling (MSVC's
+//! `/O2` EH frame, measured on the S0c fixtures). The window from an entry
+//! takes in the constant-size `_alloca` right after `__SEH_prolog4`
+//! (SysWOW64 ntdll and combase, measured in slice S2). Fix round 1, review
+//! I6: no window opens after a `ret`, a `jmp`, an `int3` or a `nop` inside
+//! a function (every join and every aligned loop head would be an
+//! "entry"); measured on L1 and L2, the recall of every row held.
+//! A `mov eax,N; call X` pair that ends a run is judged as not followed
+//! by `sub esp, eax` (review M9).
 //!
 //! **What is independent of the run.** The x64 probe anchor is bound to the
 //! unwind code the compiler wrote for the same frame: the `.pdata` record
@@ -210,7 +215,7 @@ fn ends_straight_line(instruction: &Instruction) -> bool {
 #[derive(Default)]
 struct RunState {
     /// The last three instructions, newest last, each with whether it was
-    /// at an entry.
+    /// at a function entry (the run's first, at a start the map holds).
     recent: Vec<(Instruction, bool)>,
     /// The prologue's cookie pairing: the register the global was read
     /// into, how many instructions ago; then the register after the `xor`.
@@ -227,12 +232,16 @@ struct RunState {
     slot_xored: bool,
     /// The end of the last `push ebp; mov ebp, esp` pair.
     frame_end: Option<u64>,
-    /// The last instruction at an entry.
+    /// The function entry the run starts at, when its start is one the
+    /// map holds (review I6: a window opens at a function's entry, never
+    /// after a `ret`, a `jmp`, an `int3` or a `nop` inside one).
     entry_ip: Option<u64>,
-    /// Whether the next instruction is at an entry: the run's first at a
-    /// known start, or the first after a `ret`, a `jmp`, an `int3` or a
-    /// `nop`.
+    /// Whether the instruction being read is at that entry.
     at_entry: bool,
+    /// Whether the instruction being read follows a `ret`, a `jmp`, an
+    /// `int3` or padding (or is the run's first): where a caller's symbols
+    /// are asked for a name ([`Scan::entries`]), never a window.
+    after_break: bool,
 }
 
 /// Scan `parsed` for anchor sites. `cookie_va` is the load config's
@@ -240,6 +249,20 @@ struct RunState {
 pub(super) fn scan(
     parsed: &ParsedImage<'_>,
     map: &FunctionMap,
+    cookie_va: Option<u64>,
+    collect_entries: bool,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Scan, Cancelled> {
+    let mut known: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
+    known.extend(map.candidates().iter().map(|c| c.start));
+    scan_from(parsed, &known, cookie_va, collect_entries, checkpoint)
+}
+
+/// [`scan`] over the function starts `known` (the map's functions and
+/// candidates): the door the unit tests use.
+fn scan_from(
+    parsed: &ParsedImage<'_>,
+    known: &[u32],
     cookie_va: Option<u64>,
     collect_entries: bool,
     checkpoint: &Checkpoint<'_>,
@@ -255,7 +278,7 @@ pub(super) fn scan(
         wide,
         collect_entries,
     };
-    linear(image, map, &pass, checkpoint, &mut out)?;
+    linear(image, known, &pass, checkpoint, &mut out)?;
     Ok(out)
 }
 
@@ -368,7 +391,7 @@ fn prologues_x64(
 /// The linear pass: every run between two starts, decoded once.
 fn linear(
     image: &PeImage,
-    map: &FunctionMap,
+    known: &[u32],
     pass: &Pass,
     checkpoint: &Checkpoint<'_>,
     out: &mut Scan,
@@ -381,11 +404,9 @@ fn linear(
         image.sections().iter().filter(executable).collect();
     // A section's first byte is an entry only when the map holds a start
     // there; any other start is one.
-    let mut known: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
-    known.extend(map.candidates().iter().map(|c| c.start));
     let known_starts: HashSet<u32> = known.iter().copied().collect();
     let mut starts: Vec<u32> = sections.iter().map(|s| s.rva).collect();
-    starts.append(&mut known);
+    starts.extend_from_slice(known);
     starts.sort_unstable();
     starts.dedup();
     let base = image.base();
@@ -424,23 +445,25 @@ fn linear(
         let mut decoder = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE);
         let mut state = RunState {
             at_entry: known_starts.contains(&start),
+            entry_ip: known_starts.contains(&start).then_some(ip),
+            after_break: known_starts.contains(&start),
             ..RunState::default()
         };
         let mut instruction = Instruction::default();
         while decoder.can_decode() {
             crate::work_meter::decode_out(&mut decoder, &mut instruction);
-            if state.at_entry {
-                state.entry_ip = Some(instruction.ip());
-                if pass.collect_entries
-                    && !ends_straight_line(&instruction)
-                    && let Ok(rva) = u32::try_from(instruction.ip() - base)
-                {
-                    out.entries.push(rva);
-                }
+            if state.after_break
+                && pass.collect_entries
+                && !ends_straight_line(&instruction)
+                && let Ok(rva) = u32::try_from(instruction.ip() - base)
+            {
+                out.entries.push(rva);
             }
             step(&mut state, &instruction, base, wide, cookie_va, out);
-            state.at_entry = ends_straight_line(&instruction);
+            state.at_entry = false;
+            state.after_break = ends_straight_line(&instruction);
         }
+        finish(&state, base, wide, out);
     }
     Ok(())
 }
@@ -455,34 +478,8 @@ fn step(
     out: &mut Scan,
 ) {
     // The x86 probe shapes: `mov eax,N; call X` (two back), then this one.
-    if !wide && state.recent.len() >= 2 {
-        let (mov, mov_at_entry) = state.recent[state.recent.len() - 2];
-        let (call, _) = state.recent[state.recent.len() - 1];
-        if let (Some(size), Some(target)) = (is_mov_eax_imm(&mov), call_target(&call, base)) {
-            let within = |from: Option<u64>| {
-                from.is_some_and(|from| {
-                    mov.ip() >= from && mov.ip() < from + u64::from(FRAME_WINDOW)
-                })
-            };
-            let in_window = mov_at_entry || within(state.frame_end) || within(state.entry_ip);
-            let at = u32::try_from(call.ip().saturating_sub(base)).unwrap_or(u32::MAX);
-            if in_window && size > 0 && size.is_multiple_of(4) && size < ALLOCA_N_END {
-                let then_sub = is_sub_sp_ax(instruction, false);
-                let (shape, family) = match (then_sub, size < LARGE_N) {
-                    (true, false) => (AnchorShape::ProbeThenSub, Family::Balanced),
-                    (true, true) => (AnchorShape::SmallN, Family::Balanced),
-                    (false, false) => (AnchorShape::AllocaNoSub, Family::Alloca),
-                    (false, true) => (AnchorShape::SmallN, Family::Alloca),
-                };
-                out.sites.push(Site {
-                    shape,
-                    family,
-                    at,
-                    target,
-                    size: Some(size),
-                });
-            }
-        }
+    if !wide {
+        probe_shape(state, Some(instruction), base, out);
     }
     cookie_step(state, instruction, base, cookie_va, out);
     // `push ebp; mov ebp, esp`, or `push ebp; lea ebp, [esp + d]` (MSVC's
@@ -500,6 +497,50 @@ fn step(
         state.recent.remove(0);
     }
     state.recent.push((*instruction, state.at_entry));
+}
+
+/// The end of a run: a `mov eax,N; call X` pair that is its last two
+/// instructions is judged with no `sub esp, eax` after it (review M9).
+fn finish(state: &RunState, base: u64, wide: bool, out: &mut Scan) {
+    if !wide {
+        probe_shape(state, None, base, out);
+    }
+}
+
+/// The x86 probe shapes over the last two instructions read, `mov eax,N;
+/// call X`, and `next`, the one after them (`None` at a run's end): a
+/// site when the `mov` lies in a prologue window (module doc).
+fn probe_shape(state: &RunState, next: Option<&Instruction>, base: u64, out: &mut Scan) {
+    let n = state.recent.len();
+    if n < 2 {
+        return;
+    }
+    let (mov, mov_at_entry) = state.recent[n - 2];
+    let (call, _) = state.recent[n - 1];
+    let (Some(size), Some(target)) = (is_mov_eax_imm(&mov), call_target(&call, base)) else {
+        return;
+    };
+    let within = |from: Option<u64>| {
+        from.is_some_and(|from| mov.ip() >= from && mov.ip() < from + u64::from(FRAME_WINDOW))
+    };
+    let in_window = mov_at_entry || within(state.frame_end) || within(state.entry_ip);
+    if !in_window || size == 0 || size >= ALLOCA_N_END || !size.is_multiple_of(4) {
+        return;
+    }
+    let then_sub = next.is_some_and(|i| is_sub_sp_ax(i, false));
+    let (shape, family) = match (then_sub, size < LARGE_N) {
+        (true, false) => (AnchorShape::ProbeThenSub, Family::Balanced),
+        (true, true) => (AnchorShape::SmallN, Family::Balanced),
+        (false, false) => (AnchorShape::AllocaNoSub, Family::Alloca),
+        (false, true) => (AnchorShape::SmallN, Family::Alloca),
+    };
+    out.sites.push(Site {
+        shape,
+        family,
+        at: u32::try_from(call.ip().saturating_sub(base)).unwrap_or(u32::MAX),
+        target,
+        size: Some(size),
+    });
 }
 
 /// The cookie pairing (module doc).

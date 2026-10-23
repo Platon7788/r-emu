@@ -31,6 +31,12 @@ type Body = Box<dyn Fn(&mut CodeAssembler, bool) -> Result<(), IcedError>>;
 /// An image holding `bodies` at their slots, a load config naming the
 /// cookie at `COOKIE_RVA` with `cookie` as its initial word.
 fn image(wide: bool, bodies: &[Body], cookie: u64) -> PeImage {
+    image_entered_at(wide, bodies, cookie, 0)
+}
+
+/// [`image`] whose entry point is the body at `entry` (a function start of
+/// the map: an anchor's caller opens its prologue window there).
+fn image_entered_at(wide: bool, bodies: &[Body], cookie: u64, entry: u32) -> PeImage {
     let mut text = vec![0xCCu8; 0x100 * bodies.len().max(1)];
     for (slot, body) in bodies.iter().enumerate() {
         let mut a = CodeAssembler::new(if wide { 64 } else { 32 }).expect("bitness");
@@ -59,7 +65,7 @@ fn image(wide: bool, bodies: &[Body], cookie: u64) -> PeImage {
             (".rdata", 0x2000, RDATA, rdata),
         ],
         &[(10, 0x2000, size)],
-        0x1000,
+        rva(entry),
     )
 }
 
@@ -1122,7 +1128,7 @@ fn an_anchored_tail_jump_to_an_import_of_no_role_is_a_candidate() {
             "maps to AllocaProbe",
         ),
     ] {
-        let image = image(false, &[slot_body, calls_with_size32(0x2000, 0)], 0);
+        let image = image_entered_at(false, &[slot_body, calls_with_size32(0x2000, 0)], 0, 1);
         let got = answer_with_imports(&image, &imports);
         assert!(got.helpers.is_empty(), "{why}: {:?}", got.helpers);
         assert_eq!(got.candidates.len(), 1, "{why}");
@@ -1144,7 +1150,7 @@ fn an_anchored_tail_jump_to_an_import_of_no_role_is_a_candidate() {
 
 #[test]
 fn an_anchored_tail_jump_to_an_import_of_its_own_role_is_inferred() {
-    let image = image(false, &[wrapper_pure(), calls_with_size32(0x2000, 0)], 0);
+    let image = image_entered_at(false, &[wrapper_pure(), calls_with_size32(0x2000, 0)], 0, 1);
     let got = answer_with_imports(&image, &one_import("ntdll.dll", "_alloca_probe"));
     let helper = got.at(rva(0)).expect("inferred through the import");
     assert_eq!(helper.kind, CrtHelperKind::AllocaProbe);
@@ -1289,7 +1295,7 @@ fn a_body_named_as_the_cookie_check_that_clears_rbx_is_answered_refuted_with_pe0
 
 #[test]
 fn an_anchored_alloca_probe_is_answered_by_its_anchor_with_an_observed_effect() {
-    let image = image(false, &[alloca32(), calls_with_size32(0x2000, 0)], 0);
+    let image = image_entered_at(false, &[alloca32(), calls_with_size32(0x2000, 0)], 0, 1);
     let got = answer(&image, &[]);
     let helper = got.at(rva(0)).expect("the probe");
     assert_eq!(helper.kind, CrtHelperKind::AllocaProbe);
@@ -1312,7 +1318,7 @@ fn an_anchored_alloca_probe_is_answered_by_its_anchor_with_an_observed_effect() 
 
 #[test]
 fn an_anchored_decoy_is_a_candidate_with_pe0332_and_never_a_helper() {
-    let image = image(false, &[ret_only(), calls_with_size32(0x2000, 0)], 0);
+    let image = image_entered_at(false, &[ret_only(), calls_with_size32(0x2000, 0)], 0, 1);
     let got = answer(&image, &[]);
     assert!(got.helpers.is_empty(), "{:?}", got.helpers);
     assert_eq!(got.candidates.len(), 1);
