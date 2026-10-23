@@ -1,0 +1,62 @@
+# Every encoding a certified CRT helper run executed (task R22 S0b, design §3.5),
+# over L1 (System32, SysWOW64 and the kernel images), L2 (the fixtures) and the
+# ntdll reference. remu64's differential census holds each line to its cases:
+# covered in its mode, twin-covered, or named as a gap there
+# (remu64/tests/differential/census.rs, CRT_HELPER_ENCODING_GAPS).
+# Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture
+# mode<TAB>iced_x86::Code<TAB>prefixes (f2, f3, seg; - for none)
+CODE32	Add_r32_rm32	-
+CODE32	And_EAX_imm32	-
+CODE32	And_r32_rm32	-
+CODE32	And_rm32_imm8	-
+CODE32	Call_rm32	-
+CODE32	Cmp_EAX_imm32	-
+CODE32	Cmp_r32_rm32	-
+CODE32	Int_imm8	-
+CODE32	Ja_rel8_32	-
+CODE32	Jb_rel8_32	-
+CODE32	Jmp_rel32_32	-
+CODE32	Jmp_rel8_32	-
+CODE32	Jne_rel8_32	-
+CODE32	Lea_r32_m	-
+CODE32	Mov_r32_imm32	-
+CODE32	Mov_r32_rm32	-
+CODE32	Mov_rm32_r32	-
+CODE32	Not_rm32	-
+CODE32	Or_r32_rm32	-
+CODE32	Or_rm32_imm8	-
+CODE32	Pop_r32	-
+CODE32	Push_r32	-
+CODE32	Pushd_imm8	-
+CODE32	Retnd	-
+CODE32	Sbb_r32_rm32	-
+CODE32	Sub_EAX_imm32	-
+CODE32	Sub_r32_rm32	-
+CODE32	Sub_rm32_imm32	-
+CODE32	Test_rm32_r32	-
+CODE32	Xchg_r32_EAX	-
+CODE64	Add_rm64_imm8	-
+CODE64	And_rm16_imm16	-
+CODE64	Call_rm64	-
+CODE64	Cmovb_r64_rm64	-
+CODE64	Cmp_r64_rm64	-
+CODE64	Int_imm8	-
+CODE64	Jae_rel8_64	-
+CODE64	Jb_rel8_64	-
+CODE64	Jmp_rel32_64	-
+CODE64	Jmp_rel8_64	-
+CODE64	Jne_rel8_64	-
+CODE64	Lea_r64_m	-
+CODE64	Mov_r32_imm32	-
+CODE64	Mov_r64_rm64	-
+CODE64	Mov_r64_rm64	seg
+CODE64	Mov_rm64_r64	-
+CODE64	Mov_rm8_imm8	-
+CODE64	Retnq	-
+CODE64	Rol_rm64_imm8	-
+CODE64	Ror_rm64_imm8	-
+CODE64	Sub_r64_rm64	-
+CODE64	Sub_rm64_imm8	-
+CODE64	Test_rm16_imm16	-
+CODE64	Test_rm8_r8	-
+CODE64	Xor_r64_rm64	-

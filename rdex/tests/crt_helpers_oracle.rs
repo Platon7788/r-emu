@@ -82,6 +82,21 @@
 //! * **Lookalikes**: each must be refused with a coded refusal when
 //!   certified as the role it imitates; the hand-written probe must certify.
 //!
+//! # The certificates (slice S0b)
+//!
+//! Every PDB-named body of L1 and L2 that is not a `jmp [IAT]` stub or a
+//! language handler is certified at its address as the role its name gives
+//! (`crt_helpers::certify_at`, no anchor, no name read), and so are the
+//! ntdll reference exports (L1-ref). Outside the kernel images and the
+//! folded bodies, each must certify with an observed effect; a cookie
+//! check's mismatch must go to a PDB-named failure report; every (leg,
+//! width, role) row has a floor on its certified count
+//! ([`MIN_CERTIFIED`]). The lookalikes of `crt_lookalikes.c` must be refused
+//! and its hand probe certified. The union of the encodings the certified
+//! runs executed is `crt_helpers_encodings.recorded`, which remu64's
+//! differential census holds to its cases; an encoding a run executes that
+//! the record lacks is red.
+//!
 //! # Host requirements
 //!
 //! Windows on x86-64, the `pdb-symbols` feature, the PDBs of the 25 images
@@ -659,6 +674,44 @@ const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
     (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe8),
 ];
 
+/// The fewest PDB-named bodies (outside the kernel images, the folded
+/// bodies, the `jmp [IAT]` stubs and the language handlers) each (leg,
+/// width, role) row certifies as its role with an observed effect (task R22
+/// S0b). Every row with a body run has one, and a row with none run is red.
+///
+/// **A floor, not the target**: the target is every body. On L1 the
+/// `SecurityCheckCookie` and `ReportGsFailure` rows certify only the bodies
+/// linked from the Visual C++ runtime's `gs_report`; the Windows build's own
+/// `__report_gsfailure` (and the cookie checks that reach it) captures the
+/// context into `.data` and through `RtlCaptureContext`,
+/// `RtlLookupFunctionEntry` and `RtlVirtualUnwind`, and ends at
+/// `UnhandledExceptionFilter` and `TerminateProcess`, which the sandbox
+/// does not model and the closed list of endings does not hold (R22 S0b
+/// report: the falsifier's reading). Those bodies stay red by name in
+/// `l1_every_pdb_named_body_certifies_as_its_role`.
+///
+/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle certifies -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.51.36231)
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const MIN_CERTIFIED: &[(Leg, Width, Role, usize)] = &[
+    (Leg::L1, Width::X64, Role::StackProbe, 12),
+    (Leg::L1, Width::X64, Role::SecurityCheckCookie, 6),
+    (Leg::L1, Width::X64, Role::ReportGsFailure, 6),
+    (Leg::L1, Width::X86, Role::AllocaProbe, 3),
+    (Leg::L1, Width::X86, Role::AllocaProbe8, 3),
+    (Leg::L1, Width::X86, Role::AllocaProbe16, 3),
+    (Leg::L1, Width::X86, Role::SecurityCheckCookie, 2),
+    (Leg::L1, Width::X86, Role::ReportGsFailure, 2),
+    (Leg::L2, Width::X64, Role::StackProbe, 9),
+    (Leg::L2, Width::X64, Role::SecurityCheckCookie, 8),
+    (Leg::L2, Width::X64, Role::ReportGsFailure, 8),
+    (Leg::L2, Width::X86, Role::StackProbe, 2),
+    (Leg::L2, Width::X86, Role::AllocaProbe, 9),
+    (Leg::L2, Width::X86, Role::AllocaProbe8, 7),
+    (Leg::L2, Width::X86, Role::AllocaProbe16, 7),
+    (Leg::L2, Width::X86, Role::SecurityCheckCookie, 11),
+    (Leg::L2, Width::X86, Role::ReportGsFailure, 11),
+];
+
 /// ntdll's exports whose names are roles, pinned from the export tables of
 /// this host's ntdll (x64 and x86). The x64 ntdll exports `__chkstk` only;
 /// the x86 one exports `_chkstk` and `_alloca_probe` at one address.
@@ -731,7 +784,8 @@ mod oracle {
     use pdb::FallibleIterator;
     use rdex::FunctionMap;
     use rdex::crt_helpers::{
-        self, CertificateOutcome, CrtHelperOptions, CrtHelpers, Effect, HelperBody, IdentitySource,
+        self, CertificateOutcome, CertificateRun, CrtHelperOptions, CrtHelpers, Effect, GprSet,
+        HelperBody, HelperExit, IdentitySource, MismatchPath, RunEnding,
     };
     use rdex::parsed_image::ParsedImage;
     use rdex::pe_image::PeImage;
@@ -1996,7 +2050,6 @@ mod oracle {
                     &mut tallies,
                 ));
             }
-            red.extend(lookalikes(t));
             eprintln!(
                 "{}: both passes, maps included, in {:.1}s",
                 t.subject.label,
@@ -2033,9 +2086,12 @@ mod oracle {
     /// `other`), every class is counted in the header, and what the
     /// message cuts is counted by class at its end, so nothing is
     /// invisible.
-    pub(super) const CLASSES: [(&str, &str); 14] = [
+    pub(super) const CLASSES: [(&str, &str); 17] = [
         ("blind-name", "the blind pass must not read names"),
         ("blind-import", "the blind pass reads no import name"),
+        ("certificate", ": certificate: "),
+        ("cookie-transfer", "the cookie check's mismatch"),
+        ("certificate-floor", "MIN_CERTIFIED"),
         ("recall-row", "RECALL_FLOOR"),
         ("presence", "presence floor"),
         ("lookalike", "the lookalike "),
@@ -2167,6 +2223,436 @@ mod oracle {
         assert!(
             message.contains("... and 7 more not shown: 6 recall, 1 other"),
             "{message}"
+        );
+    }
+
+    // ----- the certificates (task R22 S0b) -----
+
+    /// One PDB-named body, certified at its address as the role its name
+    /// gives, with no anchor (`crt_helpers::certify_at`).
+    pub(super) struct BodyCertificate {
+        label: String,
+        width: Width,
+        kernel: bool,
+        /// Identical code folded under a non-role name too: could not
+        /// compare, reported outside the floors like a kernel image's.
+        folded: bool,
+        role: Role,
+        rva: u32,
+        names: Vec<String>,
+        outcome: CertificateOutcome,
+        /// For a cookie check: the PDB's failure reports in the image, with
+        /// their thunks, which a mismatch must go to.
+        reports: Vec<u32>,
+    }
+
+    impl BodyCertificate {
+        /// `kernel`, `folded` (both reported, outside the floors) or `user`.
+        fn scope(&self) -> &'static str {
+            if self.kernel {
+                "kernel"
+            } else if self.folded {
+                "folded"
+            } else {
+                "user"
+            }
+        }
+
+        fn runs(&self) -> &[CertificateRun] {
+            match &self.outcome {
+                CertificateOutcome::Certified {
+                    effect: Effect::Observed { runs, .. } | Effect::Refuted { runs, .. },
+                    ..
+                } => runs,
+                CertificateOutcome::Refused { refusal, .. } => &refusal.runs,
+                _ => &[],
+            }
+        }
+
+        fn verdict(&self) -> &'static str {
+            match &self.outcome {
+                CertificateOutcome::Certified { kind, effect, .. } if *kind == self.role.kind() => {
+                    match effect {
+                        Effect::Observed { .. } => "observed",
+                        Effect::Refuted { .. } => "refuted",
+                        _ => "other-effect",
+                    }
+                }
+                CertificateOutcome::Certified { .. } => "another-role",
+                CertificateOutcome::Refused { .. } => "refused",
+                CertificateOutcome::NotRun { .. } => "not-run",
+                _ => "other",
+            }
+        }
+    }
+
+    /// Every PDB-named body of a leg that is run: not a `jmp [IAT]` stub
+    /// (the helper is the import) and not a language handler (slice S3:
+    /// its kind comes through the handler shape). Kernel images are run
+    /// and reported, outside the floors.
+    ///
+    /// The body is run in the image as shipped, with no symbols and
+    /// `ignore_image_names`: `certify_at` reads no name, and uses the import
+    /// directory only to tell a listed ending when a run calls through it
+    /// (`IsProcessorFeaturePresent`, `RaiseFailFastException`), which the
+    /// scrubbed image the blind pass gets would not let it.
+    fn certify_all(truths: &[Truth]) -> Vec<BodyCertificate> {
+        let mut out = Vec::new();
+        for t in truths {
+            let parsed = ParsedImage::new(&t.subject.image);
+            let options = CrtHelperOptions::new().ignore_image_names(true);
+            let reports: Vec<u32> = t
+                .instances
+                .iter()
+                .filter(|i| i.role == Role::ReportGsFailure)
+                .flat_map(|i| std::iter::once(i.rva).chain(i.thunks.iter().copied()))
+                .collect();
+            for i in &t.instances {
+                if i.bucket == Bucket::ImportThunk || i.role.is_handler() {
+                    continue;
+                }
+                let outcome = crt_helpers::certify_at(&parsed, i.rva, i.role.kind(), &options)
+                    .unwrap_or_else(|_| panic!("{}: cancelled without a probe", t.subject.label));
+                out.push(BodyCertificate {
+                    label: t.subject.label.clone(),
+                    width: t.subject.width,
+                    kernel: t.subject.kernel,
+                    folded: i.bucket == Bucket::Folded,
+                    role: i.role,
+                    rva: i.rva,
+                    names: i.names.clone(),
+                    outcome,
+                    reports: reports.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    fn certificates(leg: Leg) -> Option<&'static [BodyCertificate]> {
+        static L1: OnceLock<Vec<BodyCertificate>> = OnceLock::new();
+        static L2: OnceLock<Vec<BodyCertificate>> = OnceLock::new();
+        let truths = truths(leg)?;
+        let cell = match leg {
+            Leg::L1 => &L1,
+            Leg::L2 => &L2,
+        };
+        Some(cell.get_or_init(|| certify_all(truths)).as_slice())
+    }
+
+    /// What the runs of one certified body showed, in a line.
+    fn certificate_detail(c: &BodyCertificate) -> String {
+        match &c.outcome {
+            CertificateOutcome::Certified { effect, .. } => match effect {
+                Effect::Observed { abi, runs, .. } => {
+                    let clobbered = runs
+                        .iter()
+                        .fold(0u16, |acc, r| acc | r.observed.clobbered.0);
+                    format!(
+                        "exit {:?}; clobbered {:?} (contract {:?}); runs {}",
+                        abi.exit,
+                        GprSet(clobbered).names(c.width == Width::X64),
+                        abi.may_clobber.names(c.width == Width::X64),
+                        runs.iter()
+                            .map(|r| format!(
+                                "[{}: {}, {} steps, sp {:?}, pages {:?}]",
+                                r.inputs.label,
+                                r.ending,
+                                r.steps,
+                                r.observed.sp_delta,
+                                r.observed.pages_below
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                }
+                Effect::Refuted { why, .. } => format!("refuted: {why}"),
+                other => format!("{other:?}"),
+            },
+            CertificateOutcome::Refused { refusal, .. } => format!(
+                "refused: {refusal}; runs {}",
+                refusal
+                    .runs
+                    .iter()
+                    .map(|r| format!(
+                        "[{}: {}, {} steps, sp {:?}, pages {:?}]",
+                        r.inputs.label,
+                        r.ending,
+                        r.steps,
+                        r.observed.sp_delta,
+                        r.observed.pages_below
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// How `rcx` after the matching cookie run relates to the cookie.
+    fn rcx_relation(run: &CertificateRun, width: Width) -> String {
+        let Some((_, k, _)) = run.inputs.cookie else {
+            return "no cookie".to_string();
+        };
+        let rcx = run.observed.rcx_after;
+        if rcx == k {
+            "rcx = K (kept)".to_string()
+        } else if width == Width::X64 && rcx == k.rotate_left(16) {
+            "rcx = rol(K, 16)".to_string()
+        } else {
+            format!("rcx = {rcx:#x}, K = {k:#x}")
+        }
+    }
+
+    /// Every PDB-named body of the leg (outside the kernel images) certifies
+    /// as its role with an observed effect; a cookie check's mismatch goes
+    /// to a PDB-named failure report. On L2, the lookalikes are refused and
+    /// the hand probe certifies. Prints, per width and role, the verdicts,
+    /// the union of the registers the runs changed, `rcx` after the
+    /// matching cookie, and the endings.
+    pub(super) fn every_pdb_named_body_certifies_as_its_role(leg: Leg) {
+        let Some(truths) = truths(leg) else {
+            return;
+        };
+        let Some(all) = certificates(leg) else {
+            return;
+        };
+        let mut red = Vec::new();
+        let mut verdicts: BTreeMap<(Width, Role, &str), BTreeMap<&str, usize>> = BTreeMap::new();
+        let mut clobbers: BTreeMap<(Width, Role), u16> = BTreeMap::new();
+        let mut observations: BTreeMap<(Width, Role, String), usize> = BTreeMap::new();
+        let mut certified: BTreeMap<(Width, Role), usize> = BTreeMap::new();
+        for c in all {
+            let scope = c.scope();
+            eprintln!(
+                "  {} {:?} {:?} {:#x} {:?} [{scope}] {}: {}",
+                c.label,
+                c.width,
+                c.role,
+                c.rva,
+                c.names,
+                c.verdict(),
+                certificate_detail(c)
+            );
+            *verdicts
+                .entry((c.width, c.role, scope))
+                .or_default()
+                .entry(c.verdict())
+                .or_default() += 1;
+            for run in c.runs() {
+                if run.ending == RunEnding::Returned {
+                    *clobbers.entry((c.width, c.role)).or_default() |= run.observed.clobbered.0;
+                }
+                let what = match run.inputs.label.as_str() {
+                    "cookie matches" => {
+                        format!("A: {}; {}", run.ending, rcx_relation(run, c.width))
+                    }
+                    "cookie mismatches" => format!("B: {}", run.ending),
+                    label if label.starts_with("cookie with") => format!("C: {}", run.ending),
+                    "failure reported" => format!("report: {}", run.ending),
+                    _ => continue,
+                };
+                *observations.entry((c.width, c.role, what)).or_default() += 1;
+            }
+            if c.scope() != "user" {
+                continue;
+            }
+            match &c.outcome {
+                CertificateOutcome::Certified {
+                    kind,
+                    effect: Effect::Observed { abi, .. },
+                    ..
+                } if *kind == c.role.kind() => {
+                    *certified.entry((c.width, c.role)).or_default() += 1;
+                    if let HelperExit::ReturnsUnlessCookieMismatch {
+                        on_mismatch: MismatchPath::TransfersTo { rva, .. },
+                        ..
+                    } = &abi.exit
+                        && !c.reports.contains(rva)
+                    {
+                        red.push(format!(
+                            "{} {:?} {:#x}: the cookie check's mismatch went to {rva:#x}, which the PDB does not name a failure report (they are at {:x?})",
+                            c.label, c.width, c.rva, c.reports
+                        ));
+                    }
+                }
+                _ => red.push(format!(
+                    "{} {:?} {:?} {:#x} {:?}: certificate: {}: {}",
+                    c.label,
+                    c.width,
+                    c.role,
+                    c.rva,
+                    c.names,
+                    c.verdict(),
+                    certificate_detail(c)
+                )),
+            }
+        }
+        eprintln!("{leg:?} certificates (width, role, scope): verdicts");
+        for (row, counts) in &verdicts {
+            eprintln!("  {row:?}: {counts:?}");
+        }
+        eprintln!("{leg:?} registers changed on the runs that returned, by width and role:");
+        for ((width, role), set) in &clobbers {
+            eprintln!(
+                "  {width:?} {role:?}: {:?}",
+                GprSet(*set).names(*width == Width::X64)
+            );
+        }
+        eprintln!("{leg:?} cookie and report observations:");
+        for (row, count) in &observations {
+            eprintln!("  {row:?}: {count}");
+        }
+        // The floors: every row's certified count at least its minimum,
+        // and every row with a body has a minimum.
+        let mut rows: BTreeMap<(Width, Role), usize> = BTreeMap::new();
+        for c in all.iter().filter(|c| c.scope() == "user") {
+            *rows.entry((c.width, c.role)).or_default() += 1;
+        }
+        for (&(width, role), &count) in &rows {
+            match MIN_CERTIFIED
+                .iter()
+                .find(|&&(l, w, r, _)| (l, w, r) == (leg, width, role))
+            {
+                Some(&(.., minimum)) => {
+                    let have = certified.get(&(width, role)).copied().unwrap_or(0);
+                    if have < minimum {
+                        red.push(format!(
+                            "{leg:?} {width:?} {role:?}: {have} bodies certified, below its MIN_CERTIFIED floor {minimum}"
+                        ));
+                    }
+                }
+                None => red.push(format!(
+                    "{leg:?} {width:?} {role:?}: {count} bodies run and no MIN_CERTIFIED floor"
+                )),
+            }
+        }
+        for &(l, width, role, minimum) in MIN_CERTIFIED {
+            if l == leg && !rows.contains_key(&(width, role)) {
+                red.push(format!(
+                    "{leg:?} {width:?} {role:?}: no body run, below its MIN_CERTIFIED floor {minimum}"
+                ));
+            }
+        }
+        if leg == Leg::L2 {
+            for t in truths {
+                red.extend(lookalikes(t));
+            }
+        }
+        assert!(red.is_empty(), "{}", findings_message(leg, red));
+    }
+
+    fn encodings_record_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("crt_helpers_encodings.recorded")
+    }
+
+    /// `CODE64<TAB>Retnq<TAB>f2`: a run's encoding as a record line.
+    fn encoding_line(width: Width, encoding: &str) -> String {
+        let mode = match width {
+            Width::X64 => "CODE64",
+            Width::X86 => "CODE32",
+        };
+        let mut parts = encoding.split('+');
+        let code = parts.next().unwrap_or_default();
+        let prefixes: Vec<&str> = parts.collect();
+        let prefixes = if prefixes.is_empty() {
+            "-".to_string()
+        } else {
+            prefixes.join(",")
+        };
+        format!("{mode}\t{code}\t{prefixes}")
+    }
+
+    /// Every encoding a certified run executed, over L1, L2 and the ntdll
+    /// reference, is in `crt_helpers_encodings.recorded`, which remu64's
+    /// differential census holds to its cases (task R22 §3.5). An encoding
+    /// the record lacks is red: it has not been put before the census. A
+    /// recorded one no run executes any more is named, not red: the census
+    /// still checks it.
+    pub(super) fn the_certificates_execute_only_recorded_encodings() {
+        let mut measured: BTreeSet<String> = BTreeSet::new();
+        for leg in [Leg::L1, Leg::L2] {
+            let Some(all) = certificates(leg) else {
+                return;
+            };
+            for c in all {
+                if !matches!(c.outcome, CertificateOutcome::Certified { .. }) {
+                    continue;
+                }
+                for run in c.runs() {
+                    for e in &run.encodings {
+                        measured.insert(encoding_line(c.width, e));
+                    }
+                }
+            }
+        }
+        let Some(reference) = ntdll_reference() else {
+            return;
+        };
+        for (width, name, rva, image) in &reference {
+            let role = role_of_name(name, *width).expect("filtered on a role name");
+            let parsed = ParsedImage::new(image);
+            let options = CrtHelperOptions::new().ignore_image_names(true);
+            if let Ok(CertificateOutcome::Certified {
+                effect: Effect::Observed { runs, .. },
+                ..
+            }) = crt_helpers::certify_at(&parsed, *rva, role.kind(), &options)
+            {
+                for run in &runs {
+                    for e in &run.encodings {
+                        measured.insert(encoding_line(*width, e));
+                    }
+                }
+            }
+        }
+        eprintln!("{} encodings executed by certified runs:", measured.len());
+        for line in &measured {
+            eprintln!("  {line}");
+        }
+        let path = encodings_record_path();
+        if std::env::var(BLESS).as_deref() == Ok("1") {
+            let mut text = String::from(
+                "# Every encoding a certified CRT helper run executed (task R22 S0b, design §3.5),\n\
+                 # over L1 (System32, SysWOW64 and the kernel images), L2 (the fixtures) and the\n\
+                 # ntdll reference. remu64's differential census holds each line to its cases:\n\
+                 # covered in its mode, twin-covered, or named as a gap there\n\
+                 # (remu64/tests/differential/census.rs, CRT_HELPER_ENCODING_GAPS).\n\
+                 # Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture\n\
+                 # mode<TAB>iced_x86::Code<TAB>prefixes (f2, f3, seg; - for none)\n",
+            );
+            for line in &measured {
+                text.push_str(line);
+                text.push('\n');
+            }
+            std::fs::write(&path, text).expect("writing the encodings record");
+            eprintln!("wrote {}", path.display());
+        }
+        let text = host_files::read_to_string(&path).unwrap_or_else(|failure| {
+            panic!(
+                "the encodings record cannot be read ({failure}): a missing record gates nothing, so it is red; only {BLESS}=1 may start without one"
+            )
+        });
+        let recorded: BTreeSet<String> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let missing: Vec<&String> = measured.difference(&recorded).collect();
+        for gone in recorded.difference(&measured) {
+            eprintln!("recorded, no longer executed (still census-checked): {gone}");
+        }
+        assert!(
+            missing.is_empty(),
+            "{} encoding(s) executed by a certified run are not in {}, so remu64's census has not been asked about them; re-take with {BLESS}=1 and run the census:\n{}",
+            missing.len(),
+            path.display(),
+            missing
+                .iter()
+                .map(|l| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
 
@@ -2305,6 +2791,24 @@ fn a_missing_record_is_red_not_unmeasured() {
 #[test]
 fn l2_both_passes_answer_every_pdb_named_helper_and_refuse_every_lookalike() {
     oracle::both_passes_answer(Leg::L2);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l1_every_pdb_named_body_certifies_as_its_role() {
+    oracle::every_pdb_named_body_certifies_as_its_role(Leg::L1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn l2_every_pdb_named_body_certifies_and_every_lookalike_is_refused() {
+    oracle::every_pdb_named_body_certifies_as_its_role(Leg::L2);
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn the_certificates_execute_only_recorded_encodings() {
+    oracle::the_certificates_execute_only_recorded_encodings();
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64", feature = "pdb-symbols")))]
