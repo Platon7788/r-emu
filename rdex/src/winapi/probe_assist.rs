@@ -1,7 +1,8 @@
 //! Per-run records. Always compiled so the public environment has one shape.
+use super::probe_pop::{Catalog, Origin, Pop, Refused, Request};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use remu64::{Register, Result};
 
@@ -109,6 +110,8 @@ pub(crate) struct AssistEntry {
     )]
     pub modelled: bool,
     pub returned: Option<u64>,
+    pub unchecked: Option<Pop>,
+    pub after_unchecked: bool,
     pub dispatcher: bool,
     pub resumed: bool,
     pub poisoned_gpr: u16,
@@ -125,6 +128,7 @@ pub(crate) struct AssistStop {
     pub by_dispatcher: bool,
     pub exception_address: Option<u64>,
     pub unbound: Option<u64>,
+    pub refused: Option<Refused>,
 }
 
 #[derive(Clone)]
@@ -135,6 +139,12 @@ pub(crate) struct TrampolineAssist {
     pub log: Vec<AssistEntry>,
     pub model_values: BTreeMap<u64, u64>,
     pub stop: Option<AssistStop>,
+    pub continue_unchecked: bool,
+    pub pops: BTreeMap<String, u32>,
+    pub requests: BTreeMap<u64, Vec<Request>>,
+    pub catalog: Option<Arc<Mutex<Catalog>>>,
+    pub fallbacks: BTreeMap<u64, std::result::Result<Pop, Refused>>,
+    pub unchecked_used: u32,
 }
 
 impl TrampolineAssist {
@@ -150,6 +160,12 @@ impl TrampolineAssist {
             log: Vec::new(),
             model_values: BTreeMap::new(),
             stop: None,
+            continue_unchecked: false,
+            pops: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            catalog: None,
+            fallbacks: BTreeMap::new(),
+            unchecked_used: 0,
         }
     }
 
@@ -164,6 +180,8 @@ impl TrampolineAssist {
         self.log.push(AssistEntry {
             site,
             returned: None,
+            unchecked: None,
+            after_unchecked: self.unchecked_used != 0,
             exception_address,
             modelled,
             dispatcher,
@@ -172,6 +190,100 @@ impl TrampolineAssist {
             poisoned_xmm: 0,
         });
         index
+    }
+
+    pub fn fallback(&mut self, site: u64, name: &str) -> std::result::Result<Pop, Refused> {
+        if self.unchecked_used >= crate::limits::PROBE_MAX_UNCHECKED_CALLS {
+            return Err(Refused::Cap);
+        }
+        if !self.is_x86 {
+            return Ok(Pop {
+                bytes: 0,
+                origin: Origin::Caller,
+            });
+        }
+        if let Some(cached) = self.fallbacks.get(&site) {
+            return cached.clone();
+        }
+        let result = if let Some(requests) = self.requests.get(&site) {
+            let mut result: Option<Pop> = None;
+            let mut failure = None;
+            for request in requests {
+                let pop = if let Some(&bytes) = self.pops.get(&request.caller_key) {
+                    Ok(Pop {
+                        bytes,
+                        origin: Origin::Caller,
+                    })
+                } else {
+                    self.catalog
+                        .as_ref()
+                        .ok_or(Refused::Unknown)
+                        .and_then(|catalog| {
+                            catalog
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .resolve(request)
+                        })
+                };
+                match pop {
+                    Ok(pop) => {
+                        if result.as_ref().is_some_and(|old| old.bytes != pop.bytes) {
+                            failure = Some(Refused::Ambiguous);
+                            break;
+                        }
+                        result = Some(pop);
+                    }
+                    Err(Refused::Cancelled) => {
+                        failure = Some(Refused::Cancelled);
+                        break;
+                    }
+                    Err(why) => {
+                        failure = Some(why);
+                    }
+                }
+            }
+            if let Some(why) = failure {
+                Err(why)
+            } else {
+                result.ok_or(Refused::Unknown)
+            }
+        } else if let Some(&bytes) = self.pops.get(&format!("!{name}")) {
+            Ok(Pop {
+                bytes,
+                origin: Origin::Caller,
+            })
+        } else {
+            self.catalog
+                .as_ref()
+                .ok_or(Refused::Unknown)
+                .and_then(|catalog| {
+                    catalog
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .declared(name)
+                })
+        };
+        self.fallbacks.insert(site, result.clone());
+        result
+    }
+
+    pub fn unchecked(&mut self, engine: &mut GuestEngine, index: u64, pop: Pop) -> Result<u64> {
+        let value = gpr_poison(self.is_x86, self.poison_base, index, 0);
+        self.returned(engine, index, value, false)?;
+        engine.try_reg_write(
+            if self.is_x86 {
+                Register::EAX
+            } else {
+                Register::RAX
+            },
+            value,
+        )?;
+        let entry = &mut self.log[index as usize];
+        entry.unchecked = Some(pop);
+        entry.after_unchecked = true;
+        entry.poisoned_gpr |= 1;
+        self.unchecked_used += 1;
+        Ok(value)
     }
 
     fn model_value(&mut self, value: u64, index: u64) {

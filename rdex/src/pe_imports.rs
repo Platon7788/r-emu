@@ -2001,6 +2001,71 @@ pub fn iat_range_from_memory(
     )
 }
 
+/// Includes FirstThunk even when the loader has destroyed its name table.
+pub(crate) fn captured_iat_slots(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    width: ThunkWidth,
+) -> Result<std::collections::BTreeSet<u64>> {
+    use anyhow::Context;
+    fn word(memory: &dyn MemoryTrait, va: u64, width: ThunkWidth) -> Result<u64> {
+        let mut bytes = [0; 8];
+        memory.read(va, &mut bytes[..width.bytes()])?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+    let headers = crate::pe_image::mapped_headers(memory, base)?;
+    let mut slots = std::collections::BTreeSet::new();
+    let mut visited = 0u32;
+    for (directory, stride, field) in [(1, 20u64, 16u64), (13, 32, 12)] {
+        let Some((rva, _)) = crate::pe_image::mapped_data_directory(memory, base, directory)?
+        else {
+            continue;
+        };
+        for descriptor in 0..MAX_IMPORT_DESCRIPTORS {
+            let at = u64::from(rva) + descriptor as u64 * stride;
+            if at + stride > u64::from(headers.size_of_image) {
+                anyhow::bail!("import descriptor lies outside the image");
+            }
+            let mut bytes = [0; 32];
+            memory.read(base + at, &mut bytes[..stride as usize])?;
+            if bytes[..stride as usize].iter().all(|b| *b == 0) {
+                break;
+            }
+            if descriptor + 1 == MAX_IMPORT_DESCRIPTORS {
+                anyhow::bail!("import descriptor ceiling reached");
+            }
+            let first = u64::from(u32::from_le_bytes(
+                bytes[field as usize..field as usize + 4].try_into()?,
+            ));
+            if first == 0 {
+                continue;
+            }
+            let first = if directory == 13 && bytes[0] & 1 == 0 {
+                first
+                    .checked_sub(base)
+                    .context("delay IAT VA precedes image")?
+            } else {
+                first
+            };
+            for k in 0..=MAX_IAT_SLOTS {
+                let slot = first + k as u64 * width.bytes() as u64;
+                if slot + width.bytes() as u64 > u64::from(headers.size_of_image) {
+                    anyhow::bail!("IAT lies outside the image");
+                }
+                if word(memory, base + slot, width)? == 0 {
+                    break;
+                }
+                if visited >= MAX_IAT_SLOTS {
+                    anyhow::bail!("IAT slot ceiling reached");
+                }
+                visited += 1;
+                slots.insert(base + slot);
+            }
+        }
+    }
+    Ok(slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

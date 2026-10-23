@@ -1070,3 +1070,5 @@ mod fix_tests;
 mod s3_tests;
 
 mod s3fix_tests;
+
+mod s4_tests;

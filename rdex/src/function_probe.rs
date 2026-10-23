@@ -17,7 +17,7 @@
 //! ([`ProbeEnding`]), and a cancel is never a report
 //! ([`ProbeRefusal::Cancelled`]).
 //!
-//! # Where this stands (task R21, slice S3)
+//! # Where this stands (task R21, slice S4)
 //!
 //! The environment is built once per process and image: the executor, the
 //! Windows environment with its shims, the image's import slots bound to
@@ -29,8 +29,9 @@
 //! shim returns poison ABI volatiles; model answers and surviving poison carry
 //! provenance, independent of the public call-log cap. Resumed contexts are
 //! preserved. Dump slots use captured loader exports and import witnesses.
-//! Byte/access work limits include REP elements; `unmodelled` policies
-//! in S4, `import_pops` in S4 and `crt_helpers` in S5 are currently inert.
+//! Byte/access work limits include REP and bulk shim work. ContinueUnchecked
+//! is opt-in and labels later evidence Candidate; x86 imports require a known
+//! or bounded derived pop. Only `crt_helpers` (S5) remains inert.
 //!
 //! # Not `Send`
 //!
@@ -248,7 +249,8 @@ impl ProbeOptions {
 
     /// Where an x86 pop derivation on a disk image may read the target
     /// DLLs from. Without it, the probe reads no file the caller did not
-    /// name, and a disk image's derived pop is unknown.
+    /// name, and a disk image's derived pop is unknown. Environment construction
+    /// sets the default; a probe-door option overrides it for that run only.
     pub fn with_disk_images(mut self, disk_images: DiskImageOptions) -> Self {
         self.disk_images = Some(disk_images);
         self
@@ -271,7 +273,6 @@ pub struct ProbeInput<'a> {
     /// The run's bounds.
     pub limits: ProbeLimits,
     /// What a call to an import with no model does.
-    /// Inert until the policy implementation in S4 (typed stops arrive in S2).
     pub unmodelled: UnmodelledPolicy,
     /// The image's CRT helpers (R22), computed once per image by the caller.
     pub crt_helpers: Option<&'a CrtHelpers>,
@@ -567,6 +568,22 @@ pub struct ProbeReport {
 }
 
 impl ProbeReport {
+    /// Evidence tier of this ending: a placeholder makes it Candidate.
+    pub fn ending_tier(&self) -> Tier {
+        if self.unchecked_from_step.is_some() {
+            Tier::Candidate
+        } else {
+            Tier::Observed {
+                evidence: crate::evidence::ObservedEvidence::Emulation {
+                    run_id: self.run_id.clone(),
+                },
+            }
+        }
+    }
+    /// Evidence tier of the reported SP delta, when the function returned.
+    pub fn sp_after_minus_entry_tier(&self) -> Option<Tier> {
+        self.sp_after_minus_entry.map(|_| self.ending_tier())
+    }
     /// The consumer's `sp_delta`: bytes the callee popped beyond its return
     /// address. `ret` gives 0, an x86 `ret 12` gives 12, a Win64 `ret` 0.
     /// `None` when the run did not return.

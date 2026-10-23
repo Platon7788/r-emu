@@ -2,9 +2,10 @@
 //! §2.2 (the build and the snapshot), §2.3 steps 1–6 (one run) and the
 //! typed endings, work bounds and completed guest writes.
 
+use crate::winapi::probe_pop::{Catalog, Origin, Request};
 use crate::winapi::probe_work::{Stop as WorkStop, Work};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use remu64::memory::MemoryTrait;
 use remu64::{
@@ -143,6 +144,7 @@ pub(crate) struct EnvState<'p> {
     unbound: BTreeMap<u64, u64>,
     bound_iat: BTreeSet<u64>,
     unreadable_modules: Vec<(u64, u64, Refusal)>,
+    pop_catalog: Option<Arc<Mutex<Catalog>>>,
 }
 
 /// The guest state every probe starts from (§2.2 step 4): the memory, the
@@ -358,6 +360,32 @@ impl<'p> ProbeEnvironment<'p> {
             .synthetic_peb()
             .map(|_| (layout.peb().base, layout.peb().end()));
 
+        let pop_catalog = if width == AddressWidth::Bits32 {
+            let mut catalog = Catalog::new(process, options.disk_images.clone())
+                .map_err(|e| not_ready("building x86 pop catalog", e))?;
+            catalog.configure(options.disk_images.as_ref(), options.cancel().cloned());
+            for (site, requests) in pop_requests(&slots, environment.state()) {
+                let name = environment
+                    .state()
+                    .trampolines
+                    .name_at(site)
+                    .expect("bound slot");
+                if environment.is_implemented(name) {
+                    continue;
+                }
+                for request in requests {
+                    if matches!(
+                        catalog.resolve(&request),
+                        Err(crate::winapi::probe_pop::Refused::Cancelled)
+                    ) {
+                        return Err(ProbeRefusal::Cancelled);
+                    }
+                }
+            }
+            Some(Arc::new(Mutex::new(catalog)))
+        } else {
+            None
+        };
         let bound_iat = slots.iter().map(|slot| slot.iat_va).collect();
         Ok(ProbeEnvironment {
             process,
@@ -378,6 +406,7 @@ impl<'p> ProbeEnvironment<'p> {
                 snapshot,
                 unbound: bound.unbound,
                 bound_iat,
+                pop_catalog,
                 unreadable_modules: bound
                     .unreadable_ranges
                     .into_iter()
@@ -562,7 +591,7 @@ impl<'p> EnvState<'p> {
         slots: &[ProbeImportSlot],
         input: &ProbeInput<'_>,
         checkpoint: &Checkpoint<'_>,
-        cancel: Option<crate::cancel::CancelProbe>,
+        options: &ProbeOptions,
     ) -> Result<ProbeReport, ProbeRefusal> {
         self.restore();
         self.refuse(input)?;
@@ -692,7 +721,7 @@ impl<'p> EnvState<'p> {
         let work = Work::new(
             input.limits.max_bytes_written,
             input.limits.max_accesses,
-            cancel,
+            options.cancel().cloned(),
         );
         let (outcome, record, assist, fatal, syscall) = {
             let mut hooks = ProbeHooks {
@@ -723,11 +752,25 @@ impl<'p> EnvState<'p> {
                 .as_mut()
                 .expect("installed at build");
             environment.state_mut().run_records.work = Some(work.clone());
-            environment.state_mut().run_records.assist = Some(TrampolineAssist::new(
+            let mut assist = TrampolineAssist::new(
                 width == AddressWidth::Bits32,
                 self.poison_base,
                 self.unbound.clone(),
-            ));
+            );
+            assist.continue_unchecked = input.unmodelled == UnmodelledPolicy::ContinueUnchecked;
+            assist.pops = input
+                .import_pops
+                .map(|p| p.pops.clone())
+                .unwrap_or_default();
+            assist.catalog = self.pop_catalog.clone();
+            if let Some(catalog) = &self.pop_catalog {
+                catalog
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .configure(options.disk_images.as_ref(), options.cancel().cloned());
+            }
+            assist.requests = pop_requests(slots, environment.state());
+            environment.state_mut().run_records.assist = Some(assist);
             let result = environment.run_guest(
                 &mut self.executor.vm_context.engine,
                 &mut hooks,
@@ -815,7 +858,11 @@ impl<'p> EnvState<'p> {
                     return_address: hit.return_address,
                     libraries,
                     name: if unbound { String::new() } else { name },
-                    modelled: if !entry.modelled {
+                    modelled: if entry.unchecked.is_some() {
+                        CallModel::Unchecked {
+                            placeholder: entry.returned.expect("unchecked return"),
+                        }
+                    } else if !entry.modelled {
                         CallModel::Unmodelled
                     } else if entry.dispatcher {
                         CallModel::Dispatcher
@@ -824,9 +871,16 @@ impl<'p> EnvState<'p> {
                     },
                     returned: entry.returned,
                     iat_va: hit.iat_va,
-                    callee_pop_used: None,
+                    callee_pop_used: if width == AddressWidth::Bits32 {
+                        entry
+                            .unchecked
+                            .as_ref()
+                            .map(|pop| (u64::from(pop.bytes), pop_source(&pop.origin)))
+                    } else {
+                        None
+                    },
                     step: hit.step,
-                    after_unchecked: false,
+                    after_unchecked: entry.after_unchecked,
                     resumed: entry.resumed,
                 })
             })
@@ -977,7 +1031,12 @@ impl<'p> EnvState<'p> {
                 crate::diagnostics::PROBE_WRITES_TRUNCATED,
             ));
         }
+        if work.unchecked_step.get() != 0 {
+            findings.push(Refusal::degraded(subject.clone(),format!("execution continued on a placeholder from step {}; later facts and the ending are Candidate",work.unchecked_step.get()),crate::diagnostics::PROBE_CONTINUED_UNCHECKED));
+        }
+        let refused = assist.stop.as_ref().and_then(|stop| stop.refused);
         match &ending {
+            ProbeEnding::StoppedAtUnmodelledImport { .. } if refused.is_some()=>findings.push(Refusal::note(subject,format!("continue refused: {:?}",refused.expect("checked")),crate::diagnostics::PROBE_CONTINUE_REFUSED)),
             ProbeEnding::StoppedAtUnmodelledImport { name, .. } => findings.push(Refusal::note(subject, format!("import {name} has no model"), crate::diagnostics::PROBE_STOPPED_AT_UNMODELLED_IMPORT)),
             ProbeEnding::StoppedAtUnboundSlot { iat_va, .. } => findings.push(Refusal::note(subject, format!("dump IAT slot {iat_va:#x} has no loader export name"), crate::diagnostics::PROBE_STOPPED_AT_UNBOUND_SLOT)),
             ProbeEnding::StepLimit { steps } => findings.push(Refusal::degraded(
@@ -1038,7 +1097,8 @@ impl<'p> EnvState<'p> {
             steps: record.steps,
             bytes_written: record.bytes_written,
             accesses: record.accesses,
-            unchecked_from_step: None,
+            unchecked_from_step: (work.unchecked_step.get() != 0)
+                .then(|| work.unchecked_step.get()),
             sentinel_base: self.sentinel_base,
             poison_base: self.poison_base,
             run_id,
@@ -1097,8 +1157,13 @@ fn derived_run_id(image_key: &[u8], input: &ProbeInput<'_>) -> String {
     hasher.update(input.entry_va.to_le_bytes());
     hasher.update(
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}",
-            input.abi, input.args, input.sentinels, input.limits, input.unmodelled
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            input.abi,
+            input.args,
+            input.sentinels,
+            input.limits,
+            input.unmodelled,
+            input.import_pops
         )
         .as_bytes(),
     );
@@ -1241,7 +1306,7 @@ struct ProbeHooks<'h, 'c, 'p> {
     work: Arc<Work>,
     regions: Regions,
     writes: Vec<WriteRange>,
-    write_index: BTreeMap<u64, usize>,
+    write_index: BTreeMap<(bool, u64), usize>,
     last_write: Option<usize>,
     writes_truncated: u64,
     /// Commit the pre-write notification only after it has succeeded.
@@ -1270,9 +1335,11 @@ impl ProbeHooks<'_, '_, '_> {
     fn remove_write(&mut self, index: usize) -> WriteRange {
         self.last_write = None;
         let removed = self.writes.swap_remove(index);
-        self.write_index.remove(&removed.start);
+        self.write_index
+            .remove(&(removed.after_unchecked, removed.start));
         if let Some(moved) = self.writes.get(index) {
-            self.write_index.insert(moved.start, index);
+            self.write_index
+                .insert((moved.after_unchecked, moved.start), index);
         }
         removed
     }
@@ -1280,21 +1347,32 @@ impl ProbeHooks<'_, '_, '_> {
     fn record_write(&mut self, mut start: u64, length: u64) {
         let mut end = start.saturating_add(length);
         let region = self.regions.classify(start);
+        let after_unchecked = self.work.unchecked_step.get() != 0;
         if let Some(index) = self.last_write {
             let range = &mut self.writes[index];
-            if start == range.end
+            if range.after_unchecked == after_unchecked
+                && start == range.end
                 && range.region == region
-                && self.write_index.range(start..=end).next().is_none()
+                && self
+                    .write_index
+                    .range((after_unchecked, start)..=(after_unchecked, end))
+                    .next()
+                    .is_none()
             {
                 range.end = end;
                 return;
             }
-            if start == range.end
+            if range.after_unchecked == after_unchecked
+                && start == range.end
                 && matches!(
                     (&range.region, &region),
                     (WriteRegion::Image { .. }, WriteRegion::Image { .. })
                 )
-                && self.write_index.range(start..=end).next().is_none()
+                && self
+                    .write_index
+                    .range((after_unchecked, start)..=(after_unchecked, end))
+                    .next()
+                    .is_none()
             {
                 range.end = end;
                 return;
@@ -1310,7 +1388,11 @@ impl ProbeHooks<'_, '_, '_> {
         let mut first_step = self.steps;
         // The index makes out-of-order and bridging writes O(log cap) per
         // range merged, rather than scanning a capped log for every REP byte.
-        if let Some((_, &index)) = self.write_index.range(..=start).next_back() {
+        if let Some((_, &index)) = self
+            .write_index
+            .range((after_unchecked, 0)..=(after_unchecked, start))
+            .next_back()
+        {
             let previous = &self.writes[index];
             if previous.end >= start && compatible(&previous.region) {
                 let previous = self.remove_write(index);
@@ -1320,7 +1402,11 @@ impl ProbeHooks<'_, '_, '_> {
             }
         }
         loop {
-            let next = self.write_index.range(start..=end).next().map(|(_, &i)| i);
+            let next = self
+                .write_index
+                .range((after_unchecked, start)..=(after_unchecked, end))
+                .next()
+                .map(|(_, &i)| i);
             let Some(index) = next else { break };
             if !compatible(&self.writes[index].region) {
                 break;
@@ -1334,13 +1420,14 @@ impl ProbeHooks<'_, '_, '_> {
             return;
         }
         self.last_write = Some(self.writes.len());
-        self.write_index.insert(start, self.writes.len());
+        self.write_index
+            .insert((after_unchecked, start), self.writes.len());
         self.writes.push(WriteRange {
             start,
             end,
             region: self.regions.classify(start),
             first_step,
-            after_unchecked: false,
+            after_unchecked,
         });
     }
 
@@ -1373,6 +1460,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
             return Ok(self.stop_with(engine, ProbeStop::StepLimit));
         }
         self.steps += 1;
+        self.work.step.set(self.steps);
         if self.stride.tick() {
             return Ok(self.stop_with(engine, ProbeStop::Cancelled));
         }
@@ -1542,13 +1630,8 @@ pub fn probe_function_with(
         return Err(ProbeRefusal::Cancelled);
     }
     let process = env.process;
-    env.state.probe(
-        process,
-        &env.slots,
-        input,
-        &checkpoint,
-        options.cancel().cloned(),
-    )
+    env.state
+        .probe(process, &env.slots, input, &checkpoint, options)
 }
 
 struct Hit {
@@ -1559,11 +1642,81 @@ struct Hit {
     step: u64,
 }
 
+fn pop_requests(slots: &[ProbeImportSlot], state: &WinEnvState) -> BTreeMap<u64, Vec<Request>> {
+    let mut requests: BTreeMap<u64, Vec<Request>> = BTreeMap::new();
+    for slot in slots {
+        let SlotBinding::Named { bound_as, by } = &slot.binding else {
+            continue;
+        };
+        let (library, symbol) = bound_as
+            .loader_name
+            .rsplit_once('!')
+            .unwrap_or(("", &bound_as.loader_name));
+        let Some(site) = state.trampolines.address_of(symbol) else {
+            continue;
+        };
+        let (library, symbol) = slot
+            .imported_as
+            .as_ref()
+            .map(|import| {
+                (
+                    import.library.clone(),
+                    match &import.name {
+                        crate::pe_imports::ImportName::Named(name) => name.clone(),
+                        crate::pe_imports::ImportName::Ordinal(n) => format!("#{n}"),
+                    },
+                )
+            })
+            .unwrap_or_else(|| (library.to_string(), symbol.to_string()));
+        let target = match by {
+            NameSource::LoaderExport {
+                module,
+                export_rva,
+                stub_hops,
+            } => Some((module.clone(), *export_rva, *stub_hops)),
+            _ => None,
+        };
+        requests.entry(site).or_default().push(Request {
+            caller_key: format!(
+                "{}!{}",
+                crate::winapi::probe_pop::library_key(&library),
+                symbol
+            ),
+            library,
+            symbol,
+            target,
+        });
+    }
+    requests
+}
+
+fn pop_source(origin: &Origin) -> PopSource {
+    match origin {
+        Origin::Caller => PopSource::Caller,
+        Origin::Export(proof) => PopSource::DerivedFromExport {
+            module: proof.module.clone(),
+            rva: proof.rva,
+            stub_hops: proof.stub_hops,
+            file: proof.file.as_ref().map(|file| FileIdentity {
+                path: file.path.clone(),
+                key: match file.rsds {
+                    Some((guid, age)) => FileKey::Rsds { guid, age },
+                    None => FileKey::Sha256(file.sha256),
+                },
+            }),
+        },
+    }
+}
+
 fn provenance(assist: &TrampolineAssist, value: u128, xmm: bool) -> Provenance {
     if let Ok(value) = u64::try_from(value)
         && let Some(&call) = assist.model_values.get(&value)
     {
-        return Provenance::ShimReturn { call };
+        return if assist.log[call as usize].unchecked.is_some() {
+            Provenance::Placeholder { call }
+        } else {
+            Provenance::ShimReturn { call }
+        };
     }
     let half = if xmm {
         let low = value as u64;

@@ -8,7 +8,7 @@ use remu64::{CowMemory, Permission, memory::MemoryTrait};
 
 use super::*;
 use crate::executor::FunctionExecutor;
-use crate::limits::{MAX_IAT_SLOTS, MAX_IMPORT_DESCRIPTORS, PROBE_MAX_FORWARD_HOPS};
+use crate::limits::PROBE_MAX_FORWARD_HOPS;
 use crate::pe_exports::{PeExport, PeExportTarget, read_pe_exports_from_memory};
 use crate::pe_image::{PeImage, mapped_data_directory, mapped_headers};
 use crate::pe_imports::{
@@ -69,60 +69,6 @@ fn word(memory: &dyn MemoryTrait, va: u64, width: ThunkWidth) -> Result<u64> {
     let mut bytes = [0; 8];
     memory.read(va, &mut bytes[..width.bytes()])?;
     Ok(u64::from_le_bytes(bytes))
-}
-
-/// Includes FirstThunk even when the loader has destroyed its name table.
-fn iat_slots(memory: &dyn MemoryTrait, base: u64, width: ThunkWidth) -> Result<BTreeSet<u64>> {
-    let headers = mapped_headers(memory, base)?;
-    let mut slots = BTreeSet::new();
-    let mut visited = 0u32;
-    for (directory, stride, field) in [(1, 20u64, 16u64), (13, 32, 12)] {
-        let Some((rva, _)) = mapped_data_directory(memory, base, directory)? else {
-            continue;
-        };
-        for descriptor in 0..MAX_IMPORT_DESCRIPTORS {
-            let at = u64::from(rva) + descriptor as u64 * stride;
-            if at + stride > u64::from(headers.size_of_image) {
-                bail!("import descriptor lies outside the image");
-            }
-            let mut bytes = [0; 32];
-            memory.read(base + at, &mut bytes[..stride as usize])?;
-            if bytes[..stride as usize].iter().all(|b| *b == 0) {
-                break;
-            }
-            if descriptor + 1 == MAX_IMPORT_DESCRIPTORS {
-                bail!("import descriptor ceiling reached");
-            }
-            let first = u64::from(u32::from_le_bytes(
-                bytes[field as usize..field as usize + 4].try_into()?,
-            ));
-            if first == 0 {
-                continue;
-            }
-            let first = if directory == 13 && bytes[0] & 1 == 0 {
-                first
-                    .checked_sub(base)
-                    .context("delay IAT VA precedes image")?
-            } else {
-                first
-            };
-            for k in 0..=MAX_IAT_SLOTS {
-                let slot = first + k as u64 * width.bytes() as u64;
-                if slot + width.bytes() as u64 > u64::from(headers.size_of_image) {
-                    bail!("IAT lies outside the image");
-                }
-                if word(memory, base + slot, width)? == 0 {
-                    break;
-                }
-                if visited >= MAX_IAT_SLOTS {
-                    bail!("IAT slot ceiling reached");
-                }
-                visited += 1;
-                slots.insert(base + slot);
-            }
-        }
-    }
-    Ok(slots)
 }
 
 struct Module {
@@ -342,7 +288,7 @@ pub(super) fn bind(
     let delay_slots: BTreeSet<_> = delays.iter().map(|i| base + u64::from(i.iat_rva)).collect();
     imports.extend(delays);
     let mut sites = if dump {
-        iat_slots(memory.as_ref(), base, width)?
+        crate::pe_imports::captured_iat_slots(memory.as_ref(), base, width)?
     } else {
         BTreeSet::new()
     };
@@ -360,7 +306,8 @@ pub(super) fn bind(
             // but may be needed to recognise this module's own-IAT stubs.
             let parsed = (|| {
                 let view = witness_memory(process, info.base_address)?;
-                let iat = iat_slots(view.as_ref(), info.base_address, width)?;
+                let iat =
+                    crate::pe_imports::captured_iat_slots(view.as_ref(), info.base_address, width)?;
                 let exports = read_pe_exports_from_memory(captured.as_ref(), info.base_address)?;
                 Module::new(captured.as_ref(), info.clone(), exports, iat)
             })();

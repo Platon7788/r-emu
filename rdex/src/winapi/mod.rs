@@ -272,6 +272,7 @@ pub use exceptions::{
 };
 use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
 pub(crate) mod probe_assist;
+pub(crate) mod probe_pop;
 pub(crate) mod probe_work;
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
@@ -1631,6 +1632,83 @@ impl WindowsEnvironment {
                 .assist
                 .as_ref()
                 .and_then(|a| a.unbound.get(&site).copied());
+            if unbound.is_none()
+                && !modelled
+                && depth == 0
+                && self
+                    .state
+                    .run_records
+                    .assist
+                    .as_ref()
+                    .expect("installed")
+                    .continue_unchecked
+            {
+                let decision = self
+                    .state
+                    .run_records
+                    .assist
+                    .as_mut()
+                    .expect("installed")
+                    .fallback(site, &name);
+                match decision {
+                    Ok(pop) => {
+                        let after = entry_sp
+                            .checked_add(pointer_bytes)
+                            .and_then(|sp| sp.checked_add(u64::from(pop.bytes)));
+                        if let Some(sp) =
+                            after.filter(|sp| pointer_bytes == 8 || *sp <= u64::from(u32::MAX))
+                        {
+                            self.state
+                                .run_records
+                                .assist
+                                .as_mut()
+                                .expect("installed")
+                                .unchecked(engine, index, pop)?;
+                            if let Some(work) = &self.state.run_records.work
+                                && work.unchecked_step.get() == 0
+                            {
+                                work.unchecked_step.set(work.step.get());
+                            }
+                            engine.try_reg_write(Register::RSP, sp)?;
+                            engine.try_reg_write(Register::RIP, return_address)?;
+                            crate::api_census::record(&name);
+                            return Ok(());
+                        }
+                        self.state
+                            .run_records
+                            .assist
+                            .as_mut()
+                            .expect("installed")
+                            .stop = Some(probe_assist::AssistStop {
+                            index,
+                            by_dispatcher: false,
+                            exception_address: None,
+                            unbound: None,
+                            refused: Some(probe_pop::Refused::Unknown),
+                        });
+                    }
+                    Err(why) => {
+                        if why == probe_pop::Refused::Cancelled
+                            && let Some(work) = &self.state.run_records.work
+                        {
+                            work.stop.set(Some(probe_work::Stop::Cancelled));
+                        }
+                        self.state
+                            .run_records
+                            .assist
+                            .as_mut()
+                            .expect("installed")
+                            .stop = Some(probe_assist::AssistStop {
+                            index,
+                            by_dispatcher: false,
+                            exception_address: None,
+                            unbound: None,
+                            refused: Some(why),
+                        });
+                    }
+                }
+                return Err(self.state.run_records.missing(&name, entry_sp, site));
+            }
             if unbound.is_some() || !modelled {
                 let exception_address = dispatcher
                     .then_some(self.state.run_records.dispatch_site)
@@ -1645,6 +1723,7 @@ impl WindowsEnvironment {
                     by_dispatcher: depth > 0,
                     exception_address,
                     unbound,
+                    refused: None,
                 });
                 if unbound.is_none() {
                     crate::api_census::record(&name);

@@ -734,6 +734,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "TrampolineTable::reserve: a trampoline slot for one name",
     ),
     (
+        "winapi/loader.rs",
+        "&name, None",
+        1,
+        "Trampolines::reserve for one late probe name, bounded by the installed table's slot capacity; not a guest-sized buffer",
+    ),
+    (
         "winapi/object.rs",
         "count as usize",
         1,

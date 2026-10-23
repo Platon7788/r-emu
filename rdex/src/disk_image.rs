@@ -47,6 +47,8 @@ pub struct DiskImageOptions {
     /// Open the path the dump recorded whatever its shape — see
     /// [`any_recorded_path`](Self::any_recorded_path).
     allow_any_recorded_path: bool,
+    dependency_directories: Vec<PathBuf>,
+    api_sets: Option<Arc<crate::apiset::ApiSetMap>>,
 }
 
 impl Default for DiskImageOptions {
@@ -63,7 +65,50 @@ impl DiskImageOptions {
             symbol_stores: Vec::new(),
             use_nt_symbol_path: true,
             allow_any_recorded_path: false,
+            dependency_directories: Vec::new(),
+            api_sets: None,
         }
+    }
+
+    /// An explicit directory for named PE dependencies used by function probes.
+    /// No system directory or environment search is added implicitly.
+    pub fn library_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.dependency_directories.push(directory.into());
+        self
+    }
+    /// The caller's API-set namespace for named disk dependencies.
+    pub fn api_set_map(mut self, map: crate::apiset::ApiSetMap) -> Self {
+        self.api_sets = Some(Arc::new(map));
+        self
+    }
+    pub(crate) fn probe_api_sets(&self) -> Option<&crate::apiset::ApiSetMap> {
+        self.api_sets.as_deref()
+    }
+    pub(crate) fn dependency_bytes(
+        &self,
+        name: &str,
+        checkpoint: &Checkpoint<'_>,
+    ) -> std::result::Result<Option<(PathBuf, Vec<u8>)>, cancel::Cancelled> {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            || matches!(name, "." | "..")
+        {
+            return Ok(None);
+        }
+        let filename = if Path::new(name).extension().is_some() {
+            name.to_string()
+        } else {
+            format!("{name}.dll")
+        };
+        for directory in self.dependency_directories.iter().take(MAX_SYMBOL_STORES) {
+            let path = directory.join(&filename);
+            if let Ok(Some(bytes)) = read_candidate_under(&path, checkpoint)? {
+                return Ok(Some((path, bytes)));
+            }
+        }
+        Ok(None)
     }
 
     /// Open the path the dump recorded **whatever its shape**. Off by
