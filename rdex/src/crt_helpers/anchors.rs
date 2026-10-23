@@ -255,16 +255,25 @@ pub(super) fn scan(
 ) -> Result<Scan, Cancelled> {
     let mut known: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
     known.extend(map.candidates().iter().map(|c| c.start));
-    scan_from(parsed, &known, cookie_va, collect_entries, checkpoint)
+    scan_from(
+        parsed,
+        &known,
+        cookie_va,
+        collect_entries,
+        MAX_CODE_SCAN_BYTES_PER_IMAGE,
+        checkpoint,
+    )
 }
 
 /// [`scan`] over the function starts `known` (the map's functions and
-/// candidates): the door the unit tests use.
+/// candidates), the linear pass decoding at most `max_bytes`: the door the
+/// unit tests use.
 fn scan_from(
     parsed: &ParsedImage<'_>,
     known: &[u32],
     cookie_va: Option<u64>,
     collect_entries: bool,
+    max_bytes: u64,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Scan, Cancelled> {
     let image = parsed.image();
@@ -277,6 +286,7 @@ fn scan_from(
         cookie_va,
         wide,
         collect_entries,
+        max_bytes,
     };
     linear(image, known, &pass, checkpoint, &mut out)?;
     Ok(out)
@@ -287,6 +297,8 @@ struct Pass {
     cookie_va: Option<u64>,
     wide: bool,
     collect_entries: bool,
+    /// [`MAX_CODE_SCAN_BYTES_PER_IMAGE`], or a test's lower figure.
+    max_bytes: u64,
 }
 
 /// x64: the `AllocLarge`/`SmallN` sites in each primary `.pdata` prologue,
@@ -429,7 +441,7 @@ fn linear(
         let Some(total) = out
             .decoded
             .checked_add(len)
-            .filter(|t| *t <= MAX_CODE_SCAN_BYTES_PER_IMAGE)
+            .filter(|t| *t <= pass.max_bytes)
         else {
             out.capped = true;
             break;
@@ -631,3 +643,6 @@ fn cookie_step(
     age(&mut state.cookie_read, 3);
     age(&mut state.cookie_xored, 3);
 }
+
+#[cfg(test)]
+mod tests;
