@@ -116,12 +116,14 @@ impl Img {
     }
 }
 
-fn scan_with(
+/// One linear pass, of the sweep given.
+fn scan_one(
     image: &PeImage,
     known: &[u32],
     cookie_va: Option<u64>,
     collect: bool,
     max_bytes: u64,
+    sweep: Sweep,
 ) -> Scan {
     let parsed = ParsedImage::new(image);
     scan_from(
@@ -130,9 +132,37 @@ fn scan_with(
         cookie_va,
         collect,
         max_bytes,
+        sweep,
         &Checkpoint::new(None),
     )
     .expect("not cancelled")
+}
+
+/// The prefiltered pass, held to the whole sweep on the same input (task
+/// R22 S4b): the same sites, the same budget spent and reached, the same
+/// handlers. Every test of this module that scans goes through here.
+fn scan_with(
+    image: &PeImage,
+    known: &[u32],
+    cookie_va: Option<u64>,
+    collect: bool,
+    max_bytes: u64,
+) -> Scan {
+    let whole = scan_one(image, known, cookie_va, collect, max_bytes, Sweep::Whole);
+    let pre = scan_one(
+        image,
+        known,
+        cookie_va,
+        collect,
+        max_bytes,
+        Sweep::Prefiltered,
+    );
+    assert_eq!(pre.sites, whole.sites, "the prefilter changed the sites");
+    assert_eq!(
+        (pre.decoded, pre.capped, &pre.handlers),
+        (whole.decoded, whole.capped, &whole.handlers)
+    );
+    pre
 }
 
 fn scan(image: &PeImage, known: &[u32], cookie_va: Option<u64>) -> Scan {
@@ -737,7 +767,16 @@ fn the_linear_pass_reads_only_the_bytes_the_image_holds() {
     let size_of_image = test_image::OPTIONAL_HEADER + 56;
     file[size_of_image..size_of_image + 4].copy_from_slice(&0x10_1000u32.to_le_bytes());
     let image = PeImage::load(&file).expect("loads");
-    let (got, work) = crate::work_meter::measure(|| scan(&image, &[0x1000], None));
+    let (got, work) = crate::work_meter::measure(|| {
+        scan_one(
+            &image,
+            &[0x1000],
+            None,
+            false,
+            MAX_CODE_SCAN_BYTES_PER_IMAGE,
+            Sweep::Prefiltered,
+        )
+    });
     assert_eq!(
         sites(&got),
         vec![(
@@ -789,16 +828,32 @@ fn the_entries_are_collected_only_when_asked_and_never_at_padding() {
     // +9 (2); nop at +11; pop ebp at +12.
     marks.extend([F, F + 8, F + 12]);
     let image = img.build();
-    let asked = scan_with(&image, &[F], None, true, MAX_CODE_SCAN_BYTES_PER_IMAGE);
-    let entries: Vec<u32> = asked
-        .entries
-        .iter()
-        .copied()
-        .filter(|&e| e < F + 0x20)
-        .collect();
-    assert_eq!(entries, marks);
+    let whole = scan_one(
+        &image,
+        &[F],
+        None,
+        true,
+        MAX_CODE_SCAN_BYTES_PER_IMAGE,
+        Sweep::Whole,
+    );
+    let near_f = |entries: &[u32]| -> Vec<u32> {
+        entries.iter().copied().filter(|&e| e < F + 0x20).collect()
+    };
+    assert_eq!(near_f(&whole.entries), marks);
     let not_asked = scan_with(&image, &[F], None, false, MAX_CODE_SCAN_BYTES_PER_IMAGE);
     assert!(not_asked.entries.is_empty());
+    assert!(not_asked.later.is_none());
+    // Task R22 S4b: F's run can hold no site, so the prefiltered pass does
+    // not decode it; its entries are there when F is asked for.
+    let asked = scan_with(&image, &[F], None, true, MAX_CODE_SCAN_BYTES_PER_IMAGE);
+    assert!(near_f(&asked.entries).is_empty(), "{:?}", asked.entries);
+    let later = asked.later.as_ref().expect("kept for the entries");
+    let near = entries_near(&image, later, [F + 3], &Checkpoint::new(None)).expect("not cancelled");
+    assert_eq!(near_f(&near), marks);
+    // An address in no run (`.rdata`) decodes nothing.
+    let elsewhere = entries_near(&image, later, [RDATA_RVA + 0x10], &Checkpoint::new(None))
+        .expect("not cancelled");
+    assert!(elsewhere.is_empty(), "{elsewhere:?}");
 }
 
 #[test]
@@ -808,13 +863,308 @@ fn a_cancel_mid_scan_ends_it() {
     let image = img.build();
     let parsed = ParsedImage::new(&image);
     let probe: CancelProbe = std::sync::Arc::new(|| true);
-    let got = scan_from(
-        &parsed,
+    for sweep in [Sweep::Whole, Sweep::Prefiltered] {
+        let got = scan_from(
+            &parsed,
+            &[F],
+            None,
+            false,
+            MAX_CODE_SCAN_BYTES_PER_IMAGE,
+            sweep,
+            &Checkpoint::new(Some(&probe)),
+        );
+        assert!(got.is_err(), "{sweep:?}");
+    }
+}
+
+// ----- the x86 prefilter (task R22 S4b) -----
+
+/// SplitMix64: the inputs below are a pure function of the seed.
+struct Draws(u64);
+
+impl Draws {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+        &of[self.below(of.len() as u64) as usize]
+    }
+}
+
+/// One fragment of x86 code at `at` (an offset in `.text`), in the
+/// encodings each byte condition of [`site_limit_x86`] names, and around
+/// them: probe pairs with and without prefixes and `sub esp, eax`, every
+/// frame setter, cookie prologues and epilogues in both `xor` encodings and
+/// both reads, with pops between, and filler, breaks and stray bytes.
+fn fragment(d: &mut Draws, at: u32, cookie: [u8; 4]) -> Vec<u8> {
+    let call = |d: &mut Draws, at: usize, out: &mut Vec<u8>| {
+        if d.below(4) == 0 {
+            out.extend(std::iter::repeat_n(0xF2, d.below(3) as usize + 1));
+        }
+        out.push(0xE8);
+        let next = (TEXT_RVA as usize + at + out.len() + 4) as i64;
+        let rel = i64::from(X) - next;
+        out.extend((rel as i32).to_le_bytes());
+    };
+    let mut out = Vec::new();
+    let at = at as usize;
+    match d.below(9) {
+        0 | 1 => {
+            if d.below(5) == 0 {
+                out.push(*d.pick(&[0x3E, 0x66, 0x2E]));
+            }
+            out.push(0xB8);
+            let size = *d.pick(&[0x10, 0x800, 0x1000, 0x2000, 0x2001, 0x10_0000, 0x100_0000]);
+            out.extend((size as u32).to_le_bytes());
+            call(d, at, &mut out);
+            if d.below(2) == 0 {
+                out.extend(d.pick(&[[0x2B, 0xE0], [0x29, 0xC4]]));
+            }
+        }
+        2 => out.extend(*d.pick(&[
+            &[0x55, 0x8B, 0xEC][..],
+            &[0x55, 0x89, 0xE5],
+            &[0x55, 0x8D, 0x6C, 0x24, 0x08],
+            &[0x55, 0x8D, 0x2C, 0x24],
+            &[0x55, 0x8D, 0xAC, 0x24, 0x00, 0x01, 0x00, 0x00],
+            &[0x53, 0x8B, 0xEC],
+        ])),
+        3 => {
+            // The prologue: the read, filler, the `xor`, the store.
+            let (read, xor, store): (&[u8], &[u8], &[u8]) = *d.pick(&[
+                (&[0xA1][..], &[0x33, 0xC5][..], &[0x89, 0x45, 0xFC][..]),
+                (&[0x8B, 0x0D], &[0x31, 0xE9], &[0x89, 0x4D, 0xFC]),
+                (&[0xA1], &[0x31, 0xE0], &[0x89, 0x44, 0x24, 0x10]),
+            ]);
+            out.extend(read);
+            out.extend(cookie);
+            out.extend(std::iter::repeat_n(0x90, d.below(4) as usize * 7));
+            out.extend(xor);
+            out.extend(store);
+        }
+        4 => {
+            // The epilogue: the load, pops, the `xor ecx`, the call.
+            out.extend(d.pick(&[[0x8B, 0x4D, 0xFC], [0x8B, 0x4C, 0x24]]));
+            if out.len() == 3 && out[1] == 0x4C {
+                out.push(0x10);
+            }
+            out.extend(std::iter::repeat_n(0x5E, d.below(3) as usize));
+            out.extend(d.pick(&[[0x33, 0xCD], [0x31, 0xE9], [0x33, 0xCC], [0x31, 0xE1]]));
+            call(d, at, &mut out);
+        }
+        5 => out.extend(std::iter::repeat_n(0xCC, d.below(6) as usize + 1)),
+        6 => out.push(*d.pick(&[0xC3, 0x90, 0xC9])),
+        7 => out.extend([0xEB, d.below(16) as u8]),
+        _ => out.extend((0..d.below(12)).map(|_| d.next() as u8)),
+    }
+    out
+}
+
+/// The prefilter decides no site: over random code built from the
+/// fragments its conditions name, at random starts, with and without the
+/// cookie, the prefiltered pass's sites are the whole sweep's (held in
+/// [`scan_with`]). The inputs are counted, and must have held sites of
+/// every shape the x86 pass finds.
+#[test]
+fn the_prefilter_changes_no_site_over_random_code() {
+    let mut d = Draws(0x5EED_4B22);
+    let cookie_bytes = (cookie(false) as u32).to_le_bytes();
+    let mut shapes: HashMap<AnchorShape, usize> = HashMap::new();
+    let mut with_sites = 0;
+    for _ in 0..1500 {
+        let mut img = Img::new(false);
+        let mut at = 0u32;
+        let mut known = vec![F];
+        let end = X - TEXT_RVA - 0x20;
+        while at < end {
+            let bytes = fragment(&mut d, at, cookie_bytes);
+            if at as usize + bytes.len() > end as usize {
+                break;
+            }
+            img.put(TEXT_RVA + at, &bytes);
+            if d.below(12) == 0 {
+                known.push(TEXT_RVA + at);
+            }
+            at += bytes.len() as u32;
+        }
+        let cookie_va = (d.below(4) != 0).then(|| cookie(false));
+        let image = img.build();
+        let got = scan_with(
+            &image,
+            &known,
+            cookie_va,
+            false,
+            MAX_CODE_SCAN_BYTES_PER_IMAGE,
+        );
+        with_sites += usize::from(!got.sites.is_empty());
+        for site in &got.sites {
+            *shapes.entry(site.shape).or_default() += 1;
+        }
+    }
+    eprintln!("{with_sites} of 1500 inputs held sites; sites by shape {shapes:?}");
+    assert!(with_sites > 1000, "{with_sites}");
+    for shape in [
+        AnchorShape::ProbeThenSub,
+        AnchorShape::AllocaNoSub,
+        AnchorShape::SmallN,
+        AnchorShape::CookieSlot,
+    ] {
+        let n = shapes.get(&shape).copied().unwrap_or(0);
+        assert!(n >= 100, "{n} {shape:?} sites among {shapes:?}");
+    }
+}
+
+/// The prefilter at the far edge of every window, with each instruction at
+/// the 15-byte limit where the edge is reached through prefixes: each site
+/// is the whole sweep's ([`scan_with`]) and is found.
+#[test]
+fn the_prefilter_holds_at_the_far_edge_of_every_window() {
+    let rel = |next: u32| (i64::from(X) - i64::from(next)) as i32;
+    // `mov eax, 0x2000` with ten `3E` prefixes (15 bytes), then a call with
+    // ten `F2` prefixes (15 bytes), at `at`; returns the bytes.
+    let probe = |at: u32| {
+        let mut b = vec![0x3E; 10];
+        b.push(0xB8);
+        b.extend(0x2000u32.to_le_bytes());
+        b.extend([0xF2; 10]);
+        b.push(0xE8);
+        b.extend(rel(at + b.len() as u32 + 4).to_le_bytes());
+        b
+    };
+    let frames: [&[u8]; 3] = [
+        &[0x55, 0x8B, 0xEC],
+        &[0x55, 0x89, 0xE5],
+        &[0x55, 0x8D, 0xAC, 0x24, 0x00, 0x01, 0x00, 0x00],
+    ];
+    for frame in frames {
+        // The frame window: the `mov` 31 bytes after the frame is set, far
+        // from the entry's window.
+        let mut img = Img::new(false);
+        let mut code = vec![0xC3; 0x40];
+        code.extend(frame);
+        code.extend([0x90; 31]);
+        let at = F + code.len() as u32;
+        code.extend(probe(at));
+        code.push(0xC3);
+        img.put(F, &code);
+        let got = scan_with(
+            &img.build(),
+            &[F],
+            None,
+            false,
+            MAX_CODE_SCAN_BYTES_PER_IMAGE,
+        );
+        assert_eq!(got.sites.len(), 1, "{frame:x?}: {:?}", got.sites);
+    }
+    // The entry window: the `mov` 31 bytes after the entry.
+    let mut img = Img::new(false);
+    let mut code = vec![0x90; 31];
+    code.extend(probe(F + 31));
+    img.put(F, &code);
+    let got = scan_with(
+        &img.build(),
         &[F],
         None,
         false,
         MAX_CODE_SCAN_BYTES_PER_IMAGE,
-        &Checkpoint::new(Some(&probe)),
     );
-    assert!(got.is_err());
+    assert_eq!(got.sites.len(), 1, "{:?}", got.sites);
+    // The cookie: its `xor` three instructions after the read, the two
+    // between at 15 bytes (`lea eax, [esp + d32]` with eight `3E`s), the
+    // `xor` with thirteen.
+    let mut img = Img::new(false);
+    let mut code = vec![0x55, 0x8B, 0xEC, 0xA1];
+    code.extend((cookie(false) as u32).to_le_bytes());
+    for _ in 0..2 {
+        code.extend([0x3E; 8]);
+        code.extend([0x8D, 0x84, 0x24, 0, 0, 0, 0]);
+    }
+    code.extend([0x3E; 13]);
+    code.extend([
+        0x33, 0xC5, 0x89, 0x45, 0xFC, 0x90, 0x8B, 0x4D, 0xFC, 0x33, 0xCD, 0xE8,
+    ]);
+    let next = F + code.len() as u32 + 4;
+    code.extend(rel(next).to_le_bytes());
+    code.extend([0xC9, 0xC3]);
+    img.put(F, &code);
+    let got = scan_with(
+        &img.build(),
+        &[F],
+        Some(cookie(false)),
+        false,
+        MAX_CODE_SCAN_BYTES_PER_IMAGE,
+    );
+    assert_eq!(cookie_sites(&got).len(), 1, "{:?}", got.sites);
+}
+
+/// What the prefilter is for (falsifier 3): a run that can hold no site is
+/// not decoded, and a run is decoded only as far as its last possible site.
+#[test]
+fn the_prefilter_decodes_only_as_far_as_a_site_can_end() {
+    // 16 KiB of frames and returns, no probe and no cookie read.
+    let mut img = Img::sized(false, 0x5000);
+    let body = [0x55, 0x8B, 0xEC, 0x33, 0xC0, 0x5D, 0xC3];
+    let mut at = 0x1000u32;
+    while at + 7 < 0x5000 {
+        img.put(TEXT_RVA + at, &body);
+        at += 7;
+    }
+    let image = img.build();
+    let decoded = |img: &PeImage, sweep| {
+        crate::work_meter::measure(|| {
+            scan_one(
+                img,
+                &[F + 0x1000],
+                Some(cookie(false)),
+                false,
+                MAX_CODE_SCAN_BYTES_PER_IMAGE,
+                sweep,
+            )
+        })
+        .1
+        .decoded
+    };
+    assert!(decoded(&image, Sweep::Whole) > 4000);
+    assert_eq!(decoded(&image, Sweep::Prefiltered), 0);
+    // A probe site at the run's entry: the pass stops a few instructions
+    // past it, not at the run's end.
+    mov_call(&mut img, F + 0x1000, 0x2000, false);
+    let image = img.build();
+    let got = scan_with(
+        &image,
+        &[F + 0x1000],
+        Some(cookie(false)),
+        false,
+        MAX_CODE_SCAN_BYTES_PER_IMAGE,
+    );
+    assert_eq!(got.sites.len(), 1, "{:?}", got.sites);
+    // The limit is one past the `call`'s end: `mov`, `call`, and the `ret`
+    // after them, which the shape reads.
+    let prefiltered = decoded(&image, Sweep::Prefiltered);
+    assert_eq!(prefiltered, 3);
+}
+
+/// The filter is used only where its byte conditions are the decoder's: on
+/// x86, with no cookie or one a 16-bit displacement cannot spell.
+#[test]
+fn the_prefilter_is_used_only_where_its_bytes_are_the_decoders() {
+    assert!(SiteFilter::for_x86(true, None).is_none());
+    assert!(SiteFilter::for_x86(false, None).is_some_and(|f| f.cookie.is_none()));
+    assert_eq!(
+        SiteFilter::for_x86(false, Some(0x1000_1100)).and_then(|f| f.cookie),
+        Some([0x00, 0x11, 0x00, 0x10])
+    );
+    for va in [0x0, 0xFFFF, 0xFFFF_0000, 0xFFFF_FFFF, 0x1_0000_0000] {
+        assert!(SiteFilter::for_x86(false, Some(va)).is_none(), "{va:#x}");
+    }
+    assert!(SiteFilter::for_x86(false, Some(0x1_0000)).is_some());
 }

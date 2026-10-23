@@ -1002,6 +1002,9 @@ pub fn crt_helpers(
     starts.extend(exports.keys().copied());
     // The caller's symbols are asked at every entry the linear pass found
     // as well: a label the map holds no start for (task R22 S2, ruling 2).
+    // On x86 the pass decodes only the runs that can hold a site; the
+    // entries of the others are asked near a body a name or an anchor gives
+    // a role ([`answer::Env::entries_near`], task R22 S4b).
     starts.append(&mut scan.entries);
     let inputs = answer::Inputs {
         starts,
@@ -1015,6 +1018,7 @@ pub fn crt_helpers(
         options,
         imports,
         exports,
+        later: scan.later,
     };
     answer::assemble(&mut env, inputs, answer::Limits::IMAGE)
 }
@@ -1027,6 +1031,9 @@ struct ImageEnv<'p, 'a, 'o> {
     /// The export names by address; empty when the image's names are
     /// ignored.
     exports: HashMap<u32, Vec<String>>,
+    /// The runs the anchor scan's x86 prefilter left undecoded, when the
+    /// caller's symbols are to be asked at their entries.
+    later: Option<anchors::Later>,
 }
 
 impl answer::Env for ImageEnv<'_, '_, '_> {
@@ -1056,6 +1063,19 @@ impl answer::Env for ImageEnv<'_, '_, '_> {
 
     fn follow(&self, rva: u32) -> (u32, Vec<u32>) {
         bodies::follow_jumps(self.parsed.image(), rva)
+    }
+
+    fn entries_near(&mut self, rvas: &[u32]) -> Result<Vec<u32>, Cancelled> {
+        let Some(later) = &self.later else {
+            return Ok(Vec::new());
+        };
+        let checkpoint = Checkpoint::new(self.options.cancel.as_ref());
+        anchors::entries_near(
+            self.parsed.image(),
+            later,
+            rvas.iter().copied(),
+            &checkpoint,
+        )
     }
 
     fn certify(

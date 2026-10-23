@@ -4973,8 +4973,12 @@ mod oracle {
     /// Design §6, falsifier 3: the certificates' cost beside the function
     /// map's own build, per L1 image (the map and each pass timed apart,
     /// the fastest of three, and the counted work). Prints; red when the
-    /// named pass costs more than the map on any image.
+    /// named pass costs more than the map on any image whose map takes at
+    /// least [`TINY_MAP`] (ruling S4: `wow64cpu` and `mscories`, whose maps
+    /// take 0.1 and 0.6 ms, are exempt; the pass's fixed cost, about
+    /// 0.2 ms, is not what the falsifier asks about).
     pub(super) fn cost_beside_the_function_map() {
+        const TINY_MAP: std::time::Duration = std::time::Duration::from_millis(1);
         let Some(truths) = truths(Leg::L1) else {
             return;
         };
@@ -5007,7 +5011,7 @@ mod oracle {
                 work.decoded,
                 work.emulated
             );
-            if named_time > map_time {
+            if named_time > map_time && map_time >= TINY_MAP {
                 red.push(format!(
                     "{}: the named pass took {named_time:?}, more than the function map's {map_time:?}",
                     t.subject.label
@@ -6026,6 +6030,10 @@ fn an_update_of_one_l1_image_alone_is_not_red() {
 
 /// Off-line (it measures time): `cargo xtask host-lock -- cargo test -p
 /// rdex --release --test crt_helpers_oracle the_certificates_cost_less_than_the_function_map -- --ignored --nocapture`.
+/// It stays ignored (ruling S4): the x64 images sit at 0.5 to 0.95 of the
+/// map and one run in three under the host lock read msctf at 1.05, so in
+/// the gate it would be a flake. Since task R22 S4b the x86 images read
+/// 0.48 to 0.59.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[test]
 #[ignore = "off-line: it measures time; run under cargo xtask host-lock"]

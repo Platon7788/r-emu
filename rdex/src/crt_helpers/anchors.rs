@@ -42,6 +42,22 @@
 //! starts (every executable section's first byte, every function and
 //! candidate start of the map), under [`MAX_CODE_SCAN_BYTES_PER_IMAGE`]; the
 //! x64 prologues are read from `.pdata`.
+//!
+//! **The x86 prefilter (task R22 S4b, falsifier 3).** On x86 each run is
+//! decoded only as far as a site can end in it, which a byte scan bounds
+//! ([`SiteFilter`]); most runs hold no such bytes and are not decoded at
+//! all. Its conditions are necessary ones, so the sites are the whole
+//! sweep's (the unit tests hold the two to each other; the oracle found them
+//! identical on every L1 and L2 image on 2026-10-23); every run is charged
+//! to the byte budget either way. The whole sweep had cost 1.26 to 2.37
+//! times the function map's build on SysWOW64, because a whole linear
+//! decode of x86 code alone costs about what the map does (11.7 ms against
+//! 11.3 ms on SysWOW64 kernelbase, measured); with the prefilter, 0.48 to
+//! 0.59. What changed with it is where the caller's symbols are asked: at
+//! the entries of the runs decoded, and of the runs that hold a body a name
+//! or an anchor gives a role ([`entries_near`]), no longer at every entry
+//! of the code. Recall held on every row of L1 and L2. On x64 every run is
+//! decoded whole, as before.
 
 use std::collections::{HashMap, HashSet};
 
@@ -110,6 +126,9 @@ pub(super) struct Scan {
     /// function map's starts (a label the map holds no start for, such as
     /// `_alloca_probe_8` after `_alloca_probe_16`'s tail jump).
     pub(super) entries: Vec<u32>,
+    /// The x86 prefilter's undecoded runs, when the entries are asked for
+    /// ([`entries_near`]).
+    pub(super) later: Option<Later>,
 }
 
 /// The absolute address a memory operand names: RIP-relative (x64) or a
@@ -268,8 +287,21 @@ pub(super) fn scan(
         cookie_va,
         collect_entries,
         MAX_CODE_SCAN_BYTES_PER_IMAGE,
+        Sweep::Prefiltered,
         checkpoint,
     )
+}
+
+/// Which runs the linear pass decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// Every run, whole: the pass before slice S4b, which the unit tests
+    /// hold the prefiltered one to.
+    #[cfg(test)]
+    Whole,
+    /// On x86, each run only as far as a site can end in it
+    /// ([`site_limit_x86`]). Elsewhere, every run.
+    Prefiltered,
 }
 
 /// [`scan`] over the function starts `known` (the map's functions and
@@ -281,6 +313,7 @@ fn scan_from(
     cookie_va: Option<u64>,
     collect_entries: bool,
     max_bytes: u64,
+    sweep: Sweep,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Scan, Cancelled> {
     let image = parsed.image();
@@ -294,6 +327,11 @@ fn scan_from(
         wide,
         collect_entries,
         max_bytes,
+        filter: match sweep {
+            Sweep::Prefiltered => SiteFilter::for_x86(wide, cookie_va),
+            #[cfg(test)]
+            Sweep::Whole => None,
+        },
     };
     linear(image, known, &pass, checkpoint, &mut out)?;
     Ok(out)
@@ -306,6 +344,157 @@ struct Pass {
     collect_entries: bool,
     /// [`MAX_CODE_SCAN_BYTES_PER_IMAGE`], or a test's lower figure.
     max_bytes: u64,
+    /// The x86 byte prefilter, when the pass may use it.
+    filter: Option<SiteFilter>,
+}
+
+/// The x86 byte prefilter (task R22 S4b): a run is decoded for sites only
+/// as far as its bytes hold what a site needs ([`site_limit_x86`]). Each
+/// condition is necessary, never a guess, so the prefilter decides no site:
+/// the sites are the whole sweep's, the unit tests hold it to that
+/// ([`Sweep::Whole`]), and so did the oracle over L1 and L2 on 2026-10-23.
+///
+/// It is used only where the byte conditions are the decoder's: x86, and a
+/// cookie address a 16-bit displacement cannot spell (`0x10000 <= va <
+/// 0xFFFF_0000`), or no cookie. On x64 every run is decoded, as before (the
+/// cookie read is RIP-relative, and the x64 cost was already below the
+/// function map's).
+#[derive(Debug, Clone, Copy)]
+struct SiteFilter {
+    cookie: Option<[u8; 4]>,
+}
+
+impl SiteFilter {
+    fn for_x86(wide: bool, cookie_va: Option<u64>) -> Option<Self> {
+        if wide {
+            return None;
+        }
+        match cookie_va {
+            None => Some(SiteFilter { cookie: None }),
+            Some(va) if (0x1_0000..0xFFFF_0000).contains(&va) => Some(SiteFilter {
+                cookie: Some(u32::try_from(va).ok()?.to_le_bytes()),
+            }),
+            Some(_) => None,
+        }
+    }
+}
+
+/// The legacy prefixes an x86 instruction may carry before its opcode.
+fn is_legacy_prefix(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3
+    )
+}
+
+/// The most an x86 instruction's legacy prefixes take (15 bytes, less the
+/// opcode).
+const PREFIX_BYTES: usize = 14;
+
+/// The end of a `call rel32` (`E8 cd`) that starts at `at`, past at most
+/// [`PREFIX_BYTES`] legacy prefixes.
+fn call_rel32_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+    for _ in 0..=PREFIX_BYTES {
+        match bytes.get(at) {
+            Some(0xE8) => return Some(at + 5),
+            Some(&b) if is_legacy_prefix(b) => at += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether an instruction that sets the frame pointer from the stack
+/// pointer ([`sets_frame_pointer`]: `mov ebp, esp` as `8B EC` or `89 E5`,
+/// `lea ebp, [esp + d]` as `8D 2C|6C|AC` with an index-free `esp` SIB) ends
+/// in `(at - 46, at + 7]`: the window a `mov eax, N` whose `B8` is at `at`
+/// would open in (the `mov` starts at most 14 prefixes before its `B8`, and
+/// within 32 bytes of the frame's end).
+fn frame_set_before(bytes: &[u8], at: usize) -> bool {
+    let from = at.saturating_sub(46 + 7);
+    let to = (at + 7).min(bytes.len());
+    (from..to).any(|p| {
+        let end = match (bytes[p], bytes.get(p + 1), bytes.get(p + 2)) {
+            (0x8B, Some(0xEC), _) | (0x89, Some(0xE5), _) => p + 2,
+            (0x8D, Some(&modrm @ (0x2C | 0x6C | 0xAC)), Some(&sib)) if sib & 0x3F == 0x24 => {
+                p + match modrm {
+                    0x2C => 3,
+                    0x6C => 4,
+                    _ => 7,
+                }
+            }
+            _ => return false,
+        };
+        end + 46 > at && end <= at + 7
+    })
+}
+
+/// How far into an x86 run's `bytes` a site can end ([`SiteFilter`]): the
+/// offset past which the pass need decode no instruction, or `None` when
+/// the run can hold no site. `entry`: the run starts at a start the map
+/// holds.
+///
+/// Every site ends with a `call rel32` (`E8`) at most 14 legacy prefixes
+/// after a fixed lead:
+///
+/// - a probe site's `mov eax, N` (`B8 id`), in a prologue window: within 46
+///   bytes of the run's start when it is an entry, or after an instruction
+///   that sets the frame pointer ([`frame_set_before`]);
+/// - a cookie site's epilogue `xor ecx, ebp|esp` (`33 CD`, `33 CC`,
+///   `31 E9`, `31 E1`), after a prologue: the global's address (four bytes,
+///   little-endian, a displacement or a `moffs32`) followed within 45 bytes
+///   (three instructions) by an `xor r32, ebp|esp` (`33` with `modrm & C6 =
+///   C4`, `31` with `modrm & F0 = E0`).
+///
+/// The bound is one past the last such `call`'s end: the instruction that
+/// starts there, which a probe site's shape reads, is decoded too
+/// ([`decode_run`] stops after the first instruction that reaches it).
+fn site_limit_x86(bytes: &[u8], filter: SiteFilter, entry: bool) -> Option<usize> {
+    // The most a lead's `call` can end past the lead: `B8 id`, or the
+    // two-byte `xor`, then the prefixes and `E8 cd`.
+    const PROBE_REACH: usize = 5 + PREFIX_BYTES + 5;
+    const EPILOGUE_REACH: usize = 2 + PREFIX_BYTES + 5;
+    let mut last: Option<usize> = None;
+    // The probe leads, last first, until none earlier can end later.
+    for at in memchr::memrchr_iter(0xB8, bytes) {
+        if last.is_some_and(|end| at + PROBE_REACH <= end) {
+            break;
+        }
+        if let Some(end) = call_rel32_end(bytes, at + 5)
+            && ((entry && at < 46) || frame_set_before(bytes, at))
+        {
+            last = last.max(Some(end));
+        }
+    }
+    // The first prologue: the global read, then its `xor` with the frame.
+    let prologue = filter.cookie.and_then(|cookie| {
+        memchr::memmem::find_iter(bytes, &cookie).find_map(|c| {
+            let window = bytes.get(c + 4..)?;
+            // The `xor` is one of the next three instructions: its opcode at
+            // most 44 bytes on, and its ModRM byte after it.
+            window[..window.len().min(46)]
+                .windows(2)
+                .position(|w| {
+                    (w[0] == 0x33 && w[1] & 0xC6 == 0xC4) || (w[0] == 0x31 && w[1] & 0xF0 == 0xE0)
+                })
+                .map(|x| c + 4 + x)
+        })
+    });
+    // The epilogues after it, each lead last first, until none earlier can
+    // end later.
+    if let Some(prologue) = prologue {
+        let from = prologue + 1;
+        let tail = &bytes[from..];
+        for lead in [[0x33, 0xCD], [0x33, 0xCC], [0x31, 0xE9], [0x31, 0xE1]] {
+            for x in memchr::memmem::rfind_iter(tail, &lead) {
+                if last.is_some_and(|end| from + x + EPILOGUE_REACH <= end) {
+                    break;
+                }
+                last = last.max(call_rel32_end(tail, x + 2).map(|end| from + end));
+            }
+        }
+    }
+    last.map(|end| end + 1)
 }
 
 /// x64: the `AllocLarge`/`SmallN` sites in each primary `.pdata` prologue,
@@ -423,7 +612,10 @@ fn held_end(image: &PeImage, start: u32, end: u32) -> Option<u32> {
         .and_then(|(rva, bytes)| u32::try_from(rva + bytes.len()).ok())
 }
 
-/// The linear pass: every run between two starts, decoded once.
+/// The linear pass: every run between two starts, decoded once; with the
+/// x86 prefilter ([`SiteFilter`]), each run only as far as a site can end
+/// in it, the runs not decoded whole kept for [`entries_near`] when the
+/// entries are asked for.
 fn linear(
     image: &PeImage,
     known: &[u32],
@@ -431,7 +623,6 @@ fn linear(
     checkpoint: &Checkpoint<'_>,
     out: &mut Scan,
 ) -> Result<(), Cancelled> {
-    let (cookie_va, wide) = (pass.cookie_va, pass.wide);
     let executable = |s: &&crate::pe_image::MappedSection| {
         s.characteristics & (pe::IMAGE_SCN_MEM_EXECUTE.0 | pe::IMAGE_SCN_CNT_CODE.0) != 0
     };
@@ -444,9 +635,11 @@ fn linear(
     starts.extend_from_slice(known);
     starts.sort_unstable();
     starts.dedup();
-    let base = image.base();
-    let bitness = if wide { 64 } else { 32 };
     let mut stride = checkpoint.stride(PER_DECODED_KIB);
+    // The runs searched, `(start, end, decoded)`, ascending: every run is
+    // charged to the byte budget whether the prefilter lets it be decoded
+    // or not, so the budget, and where it stops, are the whole sweep's.
+    let mut runs: Vec<(u32, u32, bool)> = Vec::new();
     for (i, &start) in starts.iter().enumerate() {
         let Some(section) = sections
             .iter()
@@ -482,31 +675,132 @@ fn linear(
         let Some(bytes) = crate::work_meter::image(image).get(start as usize..end as usize) else {
             continue;
         };
-        let ip = base.saturating_add(u64::from(start));
-        let mut decoder = Decoder::with_ip(bitness, &bytes, ip, DecoderOptions::NONE);
-        let mut state = RunState {
-            at_entry: known_starts.contains(&start),
-            entry_ip: known_starts.contains(&start).then_some(ip),
-            after_break: known_starts.contains(&start),
-            ..RunState::default()
+        let limit = match pass.filter {
+            None => Some(bytes.len()),
+            Some(filter) => site_limit_x86(&bytes, filter, known_starts.contains(&start)),
         };
-        let mut instruction = Instruction::default();
-        while decoder.can_decode() {
-            crate::work_meter::decode_out(&mut decoder, &mut instruction);
-            if state.after_break
-                && pass.collect_entries
-                && !ends_straight_line(&instruction)
-                && let Ok(rva) = u32::try_from(instruction.ip() - base)
-            {
-                out.entries.push(rva);
-            }
-            step(&mut state, &instruction, base, wide, cookie_va, out);
-            state.at_entry = false;
-            state.after_break = ends_straight_line(&instruction);
+        if let Some(limit) = limit {
+            decode_run(image, start, &bytes, limit, &known_starts, pass, out);
         }
-        finish(&state, base, wide, out);
+        runs.push((start, end, limit.is_some_and(|limit| limit >= bytes.len())));
+    }
+    if pass.filter.is_some() && pass.collect_entries {
+        out.later = Some(Later {
+            runs,
+            known_starts,
+            cookie_va: pass.cookie_va,
+        });
     }
     Ok(())
+}
+
+/// The runs the x86 prefilter did not decode whole, kept for
+/// [`entries_near`].
+#[derive(Debug)]
+pub(super) struct Later {
+    /// Every run searched, `(start, end, decoded whole)`, ascending.
+    runs: Vec<(u32, u32, bool)>,
+    known_starts: HashSet<u32>,
+    cookie_va: Option<u64>,
+}
+
+/// The entries of the runs not decoded whole that hold one of `rvas`: the
+/// labels a role's name may sit on without a start of the map, such as
+/// `_alloca_probe_8` after `_alloca_probe_16`'s tail jump, asked for only
+/// near a body that is a role's by a name or an anchor (task R22 S4b).
+/// Each such run is decoded whole once; its bytes were charged to the scan
+/// budget already.
+pub(super) fn entries_near(
+    image: &PeImage,
+    later: &Later,
+    rvas: impl IntoIterator<Item = u32>,
+    checkpoint: &Checkpoint<'_>,
+) -> Result<Vec<u32>, Cancelled> {
+    let runs = &later.runs;
+    let mut wanted: Vec<usize> = rvas
+        .into_iter()
+        .filter_map(|rva| {
+            let i = runs.partition_point(|run| run.0 <= rva).checked_sub(1)?;
+            (rva < runs[i].1 && !runs[i].2).then_some(i)
+        })
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let pass = Pass {
+        cookie_va: later.cookie_va,
+        wide: image.is_64_bit(),
+        collect_entries: true,
+        max_bytes: MAX_CODE_SCAN_BYTES_PER_IMAGE,
+        filter: None,
+    };
+    let mut stride = checkpoint.stride(PER_DECODED_KIB);
+    let mut out = Scan::default();
+    for i in wanted {
+        let (start, end, _) = runs[i];
+        if stride.tick_by((end - start).div_ceil(1024)) {
+            return Err(Cancelled);
+        }
+        let Some(bytes) = crate::work_meter::image(image).get(start as usize..end as usize) else {
+            continue;
+        };
+        decode_run(
+            image,
+            start,
+            &bytes,
+            bytes.len(),
+            &later.known_starts,
+            &pass,
+            &mut out,
+        );
+    }
+    Ok(out.entries)
+}
+
+/// Decode one run, `bytes` from `start`, through the shapes, up to the
+/// first instruction that ends at or past `limit` bytes in when `limit` is
+/// short of the run ([`site_limit_x86`]): past it no site can be.
+fn decode_run(
+    image: &PeImage,
+    start: u32,
+    bytes: &[u8],
+    limit: usize,
+    known_starts: &HashSet<u32>,
+    pass: &Pass,
+    out: &mut Scan,
+) {
+    let (cookie_va, wide) = (pass.cookie_va, pass.wide);
+    let base = image.base();
+    let bitness = if wide { 64 } else { 32 };
+    let ip = base.saturating_add(u64::from(start));
+    let stop = ip.saturating_add(limit as u64);
+    let mut decoder = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
+    let mut state = RunState {
+        at_entry: known_starts.contains(&start),
+        entry_ip: known_starts.contains(&start).then_some(ip),
+        after_break: known_starts.contains(&start),
+        ..RunState::default()
+    };
+    let mut instruction = Instruction::default();
+    while decoder.can_decode() {
+        crate::work_meter::decode_out(&mut decoder, &mut instruction);
+        if state.after_break
+            && pass.collect_entries
+            && !ends_straight_line(&instruction)
+            && let Ok(rva) = u32::try_from(instruction.ip() - base)
+        {
+            out.entries.push(rva);
+        }
+        step(&mut state, &instruction, base, wide, cookie_va, out);
+        state.at_entry = false;
+        state.after_break = ends_straight_line(&instruction);
+        // Past the limit no site ends, and the pair `finish` judges cannot
+        // be one: its `call` would end inside the limit, with the next
+        // instruction read.
+        if limit < bytes.len() && instruction.next_ip() >= stop {
+            break;
+        }
+    }
+    finish(&state, base, wide, out);
 }
 
 /// One instruction of the linear pass.

@@ -64,6 +64,13 @@ pub(super) trait Env {
     fn is_import_stub(&self, rva: u32) -> bool;
     /// The body `rva` leads to through `jmp rel32` thunks, and the thunks.
     fn follow(&self, rva: u32) -> (u32, Vec<u32>);
+    /// The entries of the code around `rvas` that the anchor scan did not
+    /// decode, for the caller's symbols to be asked at (task R22 S4b):
+    /// empty when it decoded everything, or no symbols were given.
+    fn entries_near(&mut self, rvas: &[u32]) -> Result<Vec<u32>, Cancelled> {
+        let _ = rvas;
+        Ok(Vec::new())
+    }
     /// Certify the body at `rva` as `kind`, with the anchor sizes `sizes`.
     fn certify(
         &mut self,
@@ -641,8 +648,21 @@ pub(super) fn assemble(
     }
     let mut asked: BTreeSet<u32> = inputs.starts.iter().copied().collect();
     asked.extend(entries.keys().copied());
-    for rva in asked {
+    for &rva in &asked {
         if let Some(name) = named_role(&*env, rva) {
+            entries.entry(rva).or_default().name = Some(name);
+        }
+    }
+    // The labels near a body that is a role's, by a name or an anchor, or
+    // near a thunk to one (task R22 S4b): asked once, not followed further.
+    let near: Vec<u32> = entries
+        .iter()
+        .flat_map(|(&rva, entry)| std::iter::once(rva).chain(entry.thunks.iter().copied()))
+        .collect();
+    for rva in env.entries_near(&near)? {
+        if asked.insert(rva)
+            && let Some(name) = named_role(&*env, rva)
+        {
             entries.entry(rva).or_default().name = Some(name);
         }
     }
