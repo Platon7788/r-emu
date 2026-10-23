@@ -8,6 +8,7 @@ mod census_quotes;
 mod diagnostic_registry;
 mod eager_errors;
 mod escaped_newlines;
+mod feature_gates;
 mod host_reads;
 mod layers;
 mod producer;

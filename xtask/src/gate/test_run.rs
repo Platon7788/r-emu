@@ -50,13 +50,20 @@ pub(crate) const WORKSPACE_BINARY_FLOOR: usize = 250;
 
 /// The fewest binaries the invocation `args` may list (fix round 1, M6):
 /// [`WORKSPACE_BINARY_FLOOR`] for a `--workspace` run, one per `--test`
-/// target an invocation names (each names exactly one binary), and one
-/// otherwise — an invocation that lists none compared nothing.
+/// target an invocation names (each names exactly one binary) and one for
+/// `--lib` (task R21 S0), and one otherwise — an invocation that lists none
+/// compared nothing. Only cargo's own arguments count, not a harness
+/// filter after `--`.
 pub(crate) fn binary_floor(args: &[&str]) -> usize {
     if args.contains(&"--workspace") {
         return WORKSPACE_BINARY_FLOOR;
     }
-    args.iter().filter(|a| **a == "--test").count().max(1)
+    let cargo = &args[..args.iter().position(|a| *a == "--").unwrap_or(args.len())];
+    cargo
+        .iter()
+        .filter(|a| **a == "--test" || **a == "--lib")
+        .count()
+        .max(1)
 }
 
 /// Whether the host lock is taken.
@@ -344,6 +351,9 @@ mod tests {
         use crate::test_support::step;
         assert_eq!(binary_floor(step("test").args), WORKSPACE_BINARY_FLOOR);
         assert_eq!(binary_floor(step("clippy-no-pdb").then[0]), 3);
+        // Task R21 S0: the lib's unit tests and `pointer_tables_test`.
+        assert_eq!(binary_floor(step("clippy-no-pdb").then[1]), 2);
+        assert_eq!(binary_floor(&["test", "-p", "x", "--", "--lib"]), 1);
         const { assert!(WORKSPACE_BINARY_FLOOR < 271 && WORKSPACE_BINARY_FLOOR >= 271 * 9 / 10) };
         assert_eq!(binary_floor(&["test", "-p", "x"]), 1);
     }

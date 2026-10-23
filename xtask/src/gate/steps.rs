@@ -40,10 +40,16 @@ pub(crate) const GATE: &[Step] = &[
     Step {
         name: "clippy",
         proves: "no lint fires in any target, tests and examples included",
+        // Task R21 S0: `--features rdex/oracle`, so `rdex::function_probe`
+        // (behind the off-by-default `oracle` feature) is linted with the
+        // rest. The `test` step turns it on too; the xtask guard
+        // `every_feature_gated_item_is_built_by_the_gate` holds both.
         args: &[
             "clippy",
             "--workspace",
             "--all-targets",
+            "--features",
+            "rdex/oracle",
             "--",
             "-D",
             "warnings",
@@ -104,7 +110,7 @@ pub(crate) const GATE: &[Step] = &[
     // part of what the pass line and the docs say.
     Step {
         name: "clippy-no-pdb",
-        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
+        proves: "rdex still builds and lints clean without its optional dependencies (no pdb, no rayon, no clap) and with the serde feature on, its no-rayon output pins and its serde tests pass, and remu64 builds and lints clean on its own minimal iced-x86 feature set",
         args: &[
             "clippy",
             "-p",
@@ -133,6 +139,30 @@ pub(crate) const GATE: &[Step] = &[
                 "--test",
                 "demangle_structure",
             ],
+            // Task R21 S0: the `serde` tests in files the command above
+            // does not run — two lib unit tests and one leg of
+            // `pointer_tables_test` — ran in no configuration of the gate
+            // (the T-run has no `serde`, the command above names other
+            // targets) until the guard
+            // `every_feature_gated_item_is_built_by_the_gate` found them.
+            // Named by filter, so the whole lib suite does not run twice;
+            // the guard matches each gated test against the filters, so a
+            // rename that leaves one unmatched is red there, not silent here.
+            &[
+                "test",
+                "-p",
+                "rdex",
+                "--no-default-features",
+                "--features",
+                "serde",
+                "--lib",
+                "--test",
+                "pointer_tables_test",
+                "--",
+                "a_vtable_symbol_the_export_table_named_is_claimed_by_its_name",
+                "a_deserialised_walk_answers_its_lookups",
+                "a_table_list_round_trips_through_json",
+            ],
             &["clippy", "-p", "remu64", "--lib", "--", "-D", "warnings"],
         ],
     },
@@ -146,7 +176,14 @@ pub(crate) const GATE: &[Step] = &[
         // opposite of this step's own claim -- that every oracle *ran* --
         // and it costs nothing on a green tree, where every target runs
         // anyway.
-        args: &["test", "--workspace", "--no-fail-fast"],
+        // Task R21 S0: `--features rdex/oracle` (see the `clippy` step).
+        args: &[
+            "test",
+            "--workspace",
+            "--features",
+            "rdex/oracle",
+            "--no-fail-fast",
+        ],
         env: ORACLE_STRICT_ENV,
         then: &[],
     },
@@ -250,7 +287,7 @@ mod tests {
     #[test]
     fn the_feature_step_runs_the_no_rayon_output_pins_after_linting() {
         let step = step("clippy-no-pdb");
-        assert_eq!(step.then.len(), 2, "{:?}", step.then);
+        assert_eq!(step.then.len(), 3, "{:?}", step.then);
         let then = step.then[0];
         assert_eq!(then[0], "test");
         assert!(then.contains(&"--no-default-features"), "{then:?}");
@@ -317,6 +354,53 @@ mod tests {
         assert!(step.proves.contains("iced-x86"), "{}", step.proves);
     }
 
+    /// Task R21 S0 (ruling 3): `rdex`'s `oracle` feature is off by default,
+    /// so the steps that lint and run the workspace turn it on, or
+    /// `rdex::function_probe` and its tests would be compiled out silently.
+    /// The guard `every_feature_gated_item_is_built_by_the_gate` reads these
+    /// args; this pins the spelling.
+    #[test]
+    fn the_workspace_lint_and_run_turn_rdexs_oracle_feature_on() {
+        for name in ["clippy", "test"] {
+            let args = step(name).args;
+            assert!(
+                args.windows(2).any(|w| w == ["--features", "rdex/oracle"]),
+                "{name}: {args:?}"
+            );
+        }
+        // The publishable shape stays without it.
+        let no_pdb = step("clippy-no-pdb");
+        for command in std::iter::once(no_pdb.args).chain(no_pdb.then.iter().copied()) {
+            assert!(!command.contains(&"rdex/oracle"), "{command:?}");
+        }
+    }
+
+    /// Task R21 S0: the publishable shape also runs, by name, the `serde`
+    /// tests no other command runs (two lib unit tests and one leg of
+    /// `pointer_tables_test`); it sits between the rdex pins and the remu64
+    /// lint.
+    #[test]
+    fn the_feature_step_runs_the_serde_tests_no_other_command_runs() {
+        let then = step("clippy-no-pdb").then[1];
+        let split = then.iter().position(|a| *a == "--").expect("a filter");
+        let (cargo, filters) = (&then[..split], &then[split + 1..]);
+        assert_eq!(
+            cargo,
+            &[
+                "test",
+                "-p",
+                "rdex",
+                "--no-default-features",
+                "--features",
+                "serde",
+                "--lib",
+                "--test",
+                "pointer_tables_test"
+            ]
+        );
+        assert_eq!(filters.len(), 3, "{filters:?}");
+    }
+
     /// A gate that reformats the tree during a push would turn a failure into a
     /// silent mutation of what is about to be pushed.
     #[test]
@@ -357,7 +441,7 @@ mod tests {
             .collect();
         assert_eq!(
             describe(step("test")),
-            format!("{expected_env}cargo test --workspace --no-fail-fast")
+            format!("{expected_env}cargo test --workspace --features rdex/oracle --no-fail-fast")
         );
         assert_eq!(describe(step("fmt")), "cargo fmt --all --check");
     }

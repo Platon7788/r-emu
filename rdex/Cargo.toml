@@ -139,6 +139,13 @@ parallel = ["dep:rayon"]
 # ARCH-AUDIT-2a2 serde itself is a required dependency (the manifest reader),
 # so the feature turns on its `derive` rather than the crate.
 serde = ["serde/derive"]
+# Task R21: `rdex::function_probe`, one function run on synthetic inputs and
+# reported (VectRE's R21). Off by default: it is an oracle for a consumer's
+# static summaries, not a reader. The gate's `clippy` and `test` steps build
+# it (`--features rdex/oracle`), and the xtask guard
+# `every_feature_gated_item_is_built_by_the_gate` holds every `cfg` in rdex to
+# a gate configuration that builds it, and runs it where it is a test.
+oracle = []
 
 [build-dependencies]
 # Task R39: `build.rs` hashes rdex's sources and its path dependencies' into
