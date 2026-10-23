@@ -421,3 +421,46 @@ fn contract_fallback_also_runs_inside_an_exception_handler() {
     );
     assert!(has(&r, "PE0342"));
 }
+
+#[test]
+fn cookie_contract_small_values_share_the_model_match_floor() {
+    let blob = imports(true, &["Role"]);
+    let mut code = vec![];
+    call(&mut code, true, blob.slot_of("Role"), true);
+    let p = file(true, &blob, code);
+    let mut h = helper(blob.slot_of("Role"), CrtHelperKind::SecurityCheckCookie);
+    if let Effect::ByName { abi } = &mut h.effect {
+        abi.may_clobber = GprSet::RCX;
+        abi.exit = HelperExit::ReturnsUnlessCookieMismatch {
+            cookie_va: base(true) + 0x2f00,
+            on_mismatch: MismatchPath::Ends(RunEnding::Interrupt {
+                vector: 0x29,
+                code: 2,
+            }),
+        };
+    }
+    let h = helpers(h);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    for cookie in [0u64, u64::MAX] {
+        env.state
+            .engine()
+            .memory
+            .write_code(base(true) + 0x2f00, &cookie.to_le_bytes())
+            .unwrap();
+        env.state.retake_snapshot();
+        let mut i = input(&p).with_crt_helpers(&h);
+        i.sentinels.kind = SentinelKind::Plain;
+        i.sentinels.plain_gpr[1].1 = cookie;
+        i.sentinels.plain_gpr[3].1 = cookie;
+        let r = probe_function(&mut env, &i).unwrap();
+        assert_eq!(r.ending, ProbeEnding::Returned);
+        assert_eq!(r.regs_after.gpr[1], cookie.rotate_left(16));
+        assert_eq!(r.reg_provenance.gpr[1], Provenance::Run);
+        assert_eq!(
+            r.reg_provenance.gpr[3],
+            Provenance::Run,
+            "small model answers must not mislabel an independently equal register"
+        );
+        assert!(matches!(r.calls[0].modelled, CallModel::CrtContract { .. }));
+    }
+}

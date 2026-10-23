@@ -92,7 +92,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Portability arms on today's tree, `(production, test)`, distinct sites:
 /// measured by this guard on 2026-10-23 (`main` at FACTS 28). A new arm
 /// moves the count, so the diff that adds one says so.
-const PORTABILITY_ARMS: (usize, usize) = (5, 45);
+// R21 S6 adds two x86 test arms: the assembly harness and TEB self-pointer
+// load, compiled and executed by probe_oracle's real WoW64 child. The gate
+// host is x64, so this source walk still classifies them as portability arms.
+const PORTABILITY_ARMS: (usize, usize) = (5, 47);
 
 /// `#[cfg(doc)]` sites, measured the same day.
 const DOC_ONLY_ARMS: usize = 1;

@@ -292,7 +292,7 @@ impl TrampolineAssist {
         Ok(value)
     }
 
-    fn model_value(&mut self, value: u64, index: u64) {
+    pub(super) fn model_value(&mut self, value: u64, index: u64) {
         let max = if self.is_x86 {
             u64::from(u32::MAX)
         } else {

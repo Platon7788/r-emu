@@ -137,7 +137,7 @@ impl TrampolineAssist {
             }
             if let Some(value) = set_rcx {
                 engine.reg_write(Register::RCX, value);
-                self.model_values.insert(value, index);
+                self.model_value(value, index);
             }
         } else if let Some(value) = set_rcx {
             engine.reg_write(Register::RCX, value);
