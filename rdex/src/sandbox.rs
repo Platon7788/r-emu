@@ -309,6 +309,10 @@ pub(crate) enum Ending {
     Pages,
     Tripwire(usize),
     Fault(String),
+    /// A page the run needed (the stack's, the image's, the process
+    /// block's) could not be mapped: the sandbox had no room, which is
+    /// nothing the body did (task R22 fix round 1, review I2).
+    Room(String),
     /// An interrupt or a system call: its vector (`int n`'s `n`; remu64's
     /// numbering for `int3`, `syscall` and the rest) and `rcx` (x86: `ecx`)
     /// when it was raised, which is `__fastfail`'s code.
@@ -1013,7 +1017,7 @@ impl Hooks<'_, '_, '_, '_> {
             .memory
             .map(page, PAGE as usize, Permission::READ | Permission::WRITE)
             .map_err(|e| {
-                Ending::Fault(format!("the stack page {page:#x} could not be mapped: {e}"))
+                Ending::Room(format!("the stack page {page:#x} could not be mapped: {e}"))
             })?;
         self.pages += 1;
         Ok(true)
@@ -1085,7 +1089,7 @@ impl Hooks<'_, '_, '_, '_> {
             .map(page, PAGE as usize, perms)
             .and_then(|()| engine.memory.write_code(page, &bytes))
             .map_err(|e| {
-                Ending::Fault(format!("the image page {page:#x} could not be mapped: {e}"))
+                Ending::Room(format!("the image page {page:#x} could not be mapped: {e}"))
             })?;
         self.pages += 1;
         Ok(true)
@@ -1105,7 +1109,7 @@ impl Hooks<'_, '_, '_, '_> {
             .memory
             .map(peb, PAGE as usize, Permission::READ)
             .map_err(|e| {
-                Ending::Fault(format!(
+                Ending::Room(format!(
                     "the process block's page {peb:#x} could not be mapped: {e}"
                 ))
             })?;

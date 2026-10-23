@@ -66,15 +66,28 @@ fn stopped_by_its_budget() -> CertificateOutcome {
             why: "it did not return".to_string(),
             runs: vec![run(
                 4096,
-                RunEnding::Stopped("the step budget (4096 instructions)".to_string()),
+                RunEnding::Limit {
+                    limit: RunLimit::Steps,
+                    why: "the step budget (4096 instructions)".to_string(),
+                },
             )],
         },
     }
 }
 
+/// No run: an input the image does not state.
 fn not_run(reason: &str) -> CertificateOutcome {
     CertificateOutcome::NotRun {
         reason: reason.to_string(),
+        cause: crate::crt_helpers::NotRunCause::MissingInput,
+    }
+}
+
+/// No run: the sandbox had no room.
+fn no_room(reason: &str) -> CertificateOutcome {
+    CertificateOutcome::NotRun {
+        reason: reason.to_string(),
+        cause: crate::crt_helpers::NotRunCause::Limit(RunLimit::Room),
     }
 }
 
@@ -488,13 +501,13 @@ fn an_anchored_body_whose_certificate_does_not_hold_is_a_candidate_with_pe0332()
 }
 
 #[test]
-fn a_certificate_that_cannot_run_is_pe0335_and_not_partial() {
+fn a_certificate_the_sandbox_cannot_run_is_pe0335_and_partial() {
     let mut env = Fake::default()
         .name(0x1000, "_chkstk_named_elsewhere")
         .name(0x3000, "__chkstk")
-        .outcome(0x1000, STACK, not_run("the sandbox cannot be laid"))
+        .outcome(0x1000, STACK, no_room("the sandbox cannot be laid"))
         .outcome(0x2000, STACK, stopped_by_its_budget())
-        .outcome(0x3000, STACK, not_run("the sandbox cannot be laid"));
+        .outcome(0x3000, STACK, no_room("the sandbox cannot be laid"));
     let mut sites = probe_sites(0x1000, 1, 0x2000);
     sites.extend(probe_sites(0x2000, 1, 0x2000));
     let got = answer(
@@ -522,7 +535,100 @@ fn a_certificate_that_cannot_run_is_pe0335_and_not_partial() {
         .expect("its finding");
     assert_eq!(finding.code, CRT_HELPER_CERTIFICATE_BUDGET);
     assert!(finding.message.contains("the sandbox cannot be laid"));
+    // Each is undetermined because of a limit: partial (review I2).
+    let partial: Vec<(u32, RunLimit)> = got
+        .partial
+        .iter()
+        .map(|p| match p {
+            PartialReason::CertificateBudget { rva, cause, .. } => (*rva, *cause),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        partial,
+        vec![
+            (0x1000, RunLimit::Room),
+            (0x2000, RunLimit::Steps),
+            (0x3000, RunLimit::Room)
+        ]
+    );
+}
+
+#[test]
+fn a_missing_input_is_pe0335_and_a_complete_answer() {
+    let mut env = Fake::default()
+        .name(0x3000, "__chkstk")
+        .outcome(0x3000, STACK, not_run("the image states no SecurityCookie"));
+    let got = answer(
+        &mut env,
+        Inputs {
+            starts: vec![0x3000],
+            ..Inputs::default()
+        },
+    );
+    assert!(matches!(
+        got.at(0x3000).map(|h| &h.effect),
+        Some(Effect::ByName { .. })
+    ));
+    assert_eq!(got.diagnostics.by_code(CRT_HELPER_CERTIFICATE_BUDGET).len(), 1);
     assert!(got.partial.is_empty(), "{:?}", got.partial);
+}
+
+/// A run the sandbox's checked arithmetic stopped (review I2).
+fn stopped_by_arithmetic() -> CertificateOutcome {
+    CertificateOutcome::Refused {
+        refusal: CertificateRefusal {
+            run: "size 0x7000".to_string(),
+            why: "it did not return".to_string(),
+            runs: vec![run(
+                12,
+                RunEnding::Limit {
+                    limit: RunLimit::Arithmetic,
+                    why: "the sentinel's offset in its page cannot be computed".to_string(),
+                },
+            )],
+        },
+    }
+}
+
+#[test]
+fn a_run_stopped_by_a_sandbox_limit_is_pe0335_and_partial_named_or_anchored() {
+    let mut env = Fake::default()
+        .name(0x1000, "__chkstk")
+        .outcome(0x1000, STACK, stopped_by_arithmetic())
+        .outcome(0x2000, STACK, stopped_by_its_budget());
+    let got = answer(
+        &mut env,
+        Inputs {
+            starts: vec![0x1000],
+            sites: probe_sites(0x2000, 1, 0x2000),
+            ..Inputs::default()
+        },
+    );
+    // Neither is a verdict on the body: no PE0333, both PE0335, partial.
+    assert!(
+        got.diagnostics.by_code(CRT_HELPER_NAME_DISAGREES).is_empty(),
+        "{:?}",
+        got.diagnostics
+    );
+    assert_eq!(got.diagnostics.by_code(CRT_HELPER_CERTIFICATE_BUDGET).len(), 2);
+    let rvas: Vec<u32> = got.candidates.iter().map(|c| c.rva).collect();
+    assert_eq!(rvas, vec![0x1000, 0x2000]);
+    assert_eq!(
+        got.partial,
+        vec![
+            PartialReason::CertificateBudget {
+                rva: 0x1000,
+                kind: STACK,
+                cause: RunLimit::Arithmetic
+            },
+            PartialReason::CertificateBudget {
+                rva: 0x2000,
+                kind: STACK,
+                cause: RunLimit::Steps
+            },
+        ]
+    );
 }
 
 #[test]

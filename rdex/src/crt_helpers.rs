@@ -68,7 +68,8 @@ use std::sync::Arc;
 
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::diagnostics::{
-    CRT_HELPER_CANDIDATE_REFUSED, CRT_HELPER_NAME_DISAGREES, Diagnostics, Refusal,
+    CRT_HELPER_CANDIDATE_REFUSED, CRT_HELPER_CERTIFICATE_BUDGET, CRT_HELPER_NAME_DISAGREES,
+    Diagnostics, Refusal,
 };
 use crate::evidence::Tier;
 use crate::function_map::FunctionMap;
@@ -246,6 +247,18 @@ pub enum PartialReason {
     ScanBudget {
         /// Bytes decoded.
         decoded: u64,
+    },
+    /// A body's certificate reached a limit of the sandbox before a
+    /// verdict (`PE0335`): its role is undetermined because of the limit,
+    /// not because of anything it did. A missing input (no
+    /// `SecurityCookie`) is not this: that answer is complete.
+    CertificateBudget {
+        /// The body.
+        rva: u32,
+        /// The role its certificate was run for.
+        kind: CrtHelperKind,
+        /// The limit.
+        cause: RunLimit,
     },
 }
 
@@ -616,9 +629,51 @@ pub enum RunEnding {
         /// Its first argument.
         first_argument: u64,
     },
-    /// A fault, the step or page budget, or a checked computation that did
-    /// not fit: the sandbox's sentence.
+    /// A fault, or a tripwire: what the body did that the sandbox stops
+    /// (a write outside the stack, a fetch outside the code), in the
+    /// sandbox's sentence.
     Stopped(String),
+    /// A limit of the sandbox, not anything the body did: the run was not
+    /// seen to its end, so it is no verdict on the body (`PE0335`, and the
+    /// answer is partial).
+    Limit {
+        /// Which limit.
+        limit: RunLimit,
+        /// The sandbox's sentence.
+        why: String,
+    },
+}
+
+/// A limit of the sandbox that ended a run, or kept a certificate from
+/// running: nothing the body did (task R22 fix round 1, review I2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RunLimit {
+    /// The run executed `MAX_CERTIFICATE_STEPS` instructions.
+    Steps,
+    /// The run mapped `MAX_CERTIFICATE_PAGES` pages.
+    Pages,
+    /// The sandbox had no room: it, or a page a run needed, could not be
+    /// laid or mapped.
+    Room,
+    /// A checked computation on the image's headers or the run's state did
+    /// not fit.
+    Arithmetic,
+}
+
+/// Why a certificate made no run ([`CertificateOutcome::NotRun`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NotRunCause {
+    /// An input the role's runs need is absent from the image: the load
+    /// config states no `SecurityCookie`, or cannot be read. A complete
+    /// answer about a missing input, not a partial one.
+    MissingInput,
+    /// A limit of the sandbox: the answer is partial.
+    Limit(RunLimit),
+    /// The role is not run: a language handler (its kind comes through the
+    /// handler shape), or an alignment no aligned probe role has.
+    NotRunnable,
 }
 
 impl fmt::Display for RunEnding {
@@ -633,7 +688,7 @@ impl fmt::Display for RunEnding {
                 name,
                 first_argument,
             } => write!(f, "a call through {name} ({first_argument:#x})"),
-            RunEnding::Stopped(why) => write!(f, "stopped: {why}"),
+            RunEnding::Stopped(why) | RunEnding::Limit { why, .. } => write!(f, "stopped: {why}"),
         }
     }
 }
@@ -752,8 +807,11 @@ pub enum CertificateOutcome {
     /// No run was made.
     #[non_exhaustive]
     NotRun {
-        /// Why.
+        /// Why, in a sentence.
         reason: String,
+        /// Why, typed: a missing input, a sandbox limit, or a role that is
+        /// not run.
+        cause: NotRunCause,
     },
     /// Every run left the body by a tail `jmp` through one import before it
     /// could observe the role: the kind is inferred, not certified, and
@@ -779,9 +837,20 @@ impl CertificateOutcome {
     /// [`Effect::Refuted`] is `PE0333` (`crt-helper-name-disagrees`,
     /// degraded): the kind [`certify_at`] was asked for is the one a name
     /// gives, and a run broke its contract. `None` otherwise.
+    ///
+    /// A refusal whose last run ended at a [`RunLimit`] is no verdict on
+    /// the body: it is `PE0335` (`crt-helper-certificate-budget`,
+    /// degraded).
     #[must_use]
     pub fn finding(&self, subject: &str) -> Option<Refusal> {
         match self {
+            CertificateOutcome::Refused { refusal } if self.limit().is_some() => {
+                Some(Refusal::degraded(
+                    subject,
+                    format!("a run of the certificate stopped at a limit of the sandbox, not at anything the body did: {refusal}; not certified"),
+                    CRT_HELPER_CERTIFICATE_BUDGET,
+                ))
+            }
             CertificateOutcome::Refused { refusal } => Some(Refusal::note(
                 subject,
                 format!("the certificate refused the body: {refusal}"),
@@ -795,6 +864,28 @@ impl CertificateOutcome {
                 format!("named {kind}, and a run left its contract: {why}; no effect is reported"),
                 CRT_HELPER_NAME_DISAGREES,
             )),
+            _ => None,
+        }
+    }
+
+    /// The sandbox limit that kept this certificate from a verdict: a
+    /// [`NotRun`](Self::NotRun) for a limit, or a
+    /// [`Refused`](Self::Refused) whose refusing (last) run ended at one.
+    /// `None` for a verdict, and for a missing input.
+    #[must_use]
+    pub fn limit(&self) -> Option<RunLimit> {
+        match self {
+            CertificateOutcome::NotRun {
+                cause: NotRunCause::Limit(limit),
+                ..
+            } => Some(*limit),
+            CertificateOutcome::Refused { refusal } => match refusal.runs.last() {
+                Some(CertificateRun {
+                    ending: RunEnding::Limit { limit, .. },
+                    ..
+                }) => Some(*limit),
+                _ => None,
+            },
             _ => None,
         }
     }

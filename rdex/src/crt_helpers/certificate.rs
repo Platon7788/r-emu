@@ -67,14 +67,14 @@ use remu64::Register;
 use super::host_checked::is_host_checked;
 use super::{
     CertificateOutcome, CertificateRefusal, CertificateRun, CrtHelperKind, Effect, FailureReport,
-    GprSet, HelperAbi, HelperExit, Identity, IdentitySource, MismatchPath, ObservedAbi, RunEnding,
-    RunInputs, SpEffect, StackTouch,
+    GprSet, HelperAbi, HelperExit, Identity, IdentitySource, MismatchPath, NotRunCause,
+    ObservedAbi, RunEnding, RunInputs, RunLimit, SpEffect, StackTouch,
 };
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::evidence::Tier;
 use crate::parsed_image::ParsedImage;
 use crate::pe_load_config::read_pe_load_config;
-use crate::sandbox::{Ending, GPRS, ListedEnding, Run, Sandbox, Spec, Word};
+use crate::sandbox::{Ending, GPRS, ListedEnding, Run, Sandbox, SandboxError, Spec, Word};
 
 const PAGE: u64 = 0x1000;
 /// `CF`, `PF`, `AF`, `ZF`, `SF`, `OF`.
@@ -207,17 +207,26 @@ struct Made {
 /// Why no certificate: a run could not be made (`NotRun`), or the caller
 /// cancelled.
 enum Stop {
-    NotRun(String),
+    NotRun(String, NotRunCause),
     Cancelled,
 }
 
 impl From<Stop> for Result<CertificateOutcome, Cancelled> {
     fn from(stop: Stop) -> Self {
         match stop {
-            Stop::NotRun(reason) => Ok(CertificateOutcome::NotRun { reason }),
+            Stop::NotRun(reason, cause) => Ok(CertificateOutcome::NotRun { reason, cause }),
             Stop::Cancelled => Err(Cancelled),
         }
     }
+}
+
+/// The limit a sandbox that could not be laid, or could not lay a run,
+/// reached.
+fn sandbox_limit(error: &SandboxError) -> NotRunCause {
+    NotRunCause::Limit(match error {
+        SandboxError::Refused(_) => RunLimit::Room,
+        SandboxError::Arithmetic(_) => RunLimit::Arithmetic,
+    })
 }
 
 struct Runner<'s, 'a, 'c> {
@@ -266,10 +275,13 @@ impl Runner<'_, '_, '_> {
             .stack_limit
             .unwrap_or(top - crate::sandbox::STACK_LIMIT_BELOW_TOP);
         if !(floor..=top).contains(&stack_limit) {
-            return Err(Stop::NotRun(format!(
-                "the run `{}` asks for a stack limit {stack_limit:#x} outside the stack's reservation",
-                plan.label
-            )));
+            return Err(Stop::NotRun(
+                format!(
+                    "the run `{}` asks for a stack limit {stack_limit:#x} outside the stack's reservation",
+                    plan.label
+                ),
+                NotRunCause::Limit(RunLimit::Room),
+            ));
         }
         let spec = Spec {
             entry: self.entry,
@@ -283,7 +295,10 @@ impl Runner<'_, '_, '_> {
             sp_bias: plan.bias,
         };
         let run = self.sandbox.run(&spec, self.checkpoint).map_err(|e| {
-            Stop::NotRun(format!("the run `{}` could not be laid: {e:?}", plan.label))
+            Stop::NotRun(
+                format!("the run `{}` could not be laid: {e:?}", plan.label),
+                sandbox_limit(&e),
+            )
         })?;
         if run.ending == Ending::Cancelled {
             return Err(Stop::Cancelled);
@@ -384,12 +399,24 @@ impl Runner<'_, '_, '_> {
                     .unwrap_or_else(|| format!("import #{i}")),
                 first_argument: run.import_args[0],
             },
-            Ending::Steps => {
-                RunEnding::Stopped(format!("the step budget ({} instructions)", run.steps))
-            }
-            Ending::Pages => RunEnding::Stopped(format!("the page budget ({} pages)", run.pages)),
+            Ending::Steps => RunEnding::Limit {
+                limit: RunLimit::Steps,
+                why: format!("the step budget ({} instructions)", run.steps),
+            },
+            Ending::Pages => RunEnding::Limit {
+                limit: RunLimit::Pages,
+                why: format!("the page budget ({} pages)", run.pages),
+            },
+            Ending::Room(why) => RunEnding::Limit {
+                limit: RunLimit::Room,
+                why: why.clone(),
+            },
+            Ending::Arithmetic(why) => RunEnding::Limit {
+                limit: RunLimit::Arithmetic,
+                why: why.clone(),
+            },
             Ending::Tripwire(i) => RunEnding::Stopped(format!("the tripwire {i}")),
-            Ending::Fault(why) | Ending::Arithmetic(why) => RunEnding::Stopped(why.clone()),
+            Ending::Fault(why) => RunEnding::Stopped(why.clone()),
             Ending::Cancelled => RunEnding::Stopped("cancelled".to_string()),
         }
     }
@@ -742,6 +769,7 @@ pub(super) fn certify(
     if let CrtHelperKind::GsHandlerCheck(_) = kind {
         return Ok(CertificateOutcome::NotRun {
             reason: "a language handler is not run: its kind comes through the handler shape (task R22 S3)".to_string(),
+            cause: NotRunCause::NotRunnable,
         });
     }
     let image = parsed.image();
@@ -752,6 +780,7 @@ pub(super) fn certify(
         Err(error) => {
             return Ok(CertificateOutcome::NotRun {
                 reason: format!("the sandbox cannot be laid: {error:?}"),
+                cause: sandbox_limit(&error),
             });
         }
     };
@@ -831,9 +860,10 @@ fn certify_with(
         }
         CrtHelperKind::AllocaProbeAligned { align } => {
             if !matches!(align, 8 | 16) {
-                return Err(Stop::NotRun(format!(
-                    "no aligned probe role aligns to {align}: the roles are 8 and 16"
-                )));
+                return Err(Stop::NotRun(
+                    format!("no aligned probe role aligns to {align}: the roles are 8 and 16"),
+                    NotRunCause::NotRunnable,
+                ));
             }
             let mut plans: Vec<(Plan, u64)> = ALIGNED_PROBE_RUNS
                 .iter()
@@ -856,7 +886,8 @@ fn certify_with(
             probe_runs(runner, kind, plans)
         }
         CrtHelperKind::SecurityCheckCookie => {
-            let (va, k, source) = cookie(parsed).map_err(Stop::NotRun)?;
+            let (va, k, source) =
+                cookie(parsed).map_err(|why| Stop::NotRun(why, NotRunCause::MissingInput))?;
             let mut a = Plan::new("cookie matches", vec![(1, k)]);
             a.cookie = Some((va, k, source));
             let one = runner.run(&a)?;
@@ -952,6 +983,7 @@ fn certify_with(
         }
         CrtHelperKind::GsHandlerCheck(_) => Err(Stop::NotRun(
             "a language handler is not run (task R22 S3)".to_string(),
+            NotRunCause::NotRunnable,
         )),
     }
 }

@@ -457,6 +457,35 @@ fn a_probe_that_probes_nothing_is_refused() {
     );
 }
 
+/// `jmp $`: a body the sandbox stops only by its step budget.
+fn spins() -> Body {
+    Box::new(|a, _| {
+        let mut here = a.create_label();
+        a.set_label(&mut here)?;
+        a.jmp(here)
+    })
+}
+
+#[test]
+fn a_run_stopped_by_the_step_budget_is_a_typed_limit_and_pe0335() {
+    let image = image(true, &[spins()], 0);
+    let outcome = certify(&image, &[], 0, CrtHelperKind::StackProbe);
+    let refusal = refusal(&outcome);
+    assert!(
+        matches!(
+            refusal.runs.last().map(|r| &r.ending),
+            Some(RunEnding::Limit {
+                limit: RunLimit::Steps,
+                ..
+            })
+        ),
+        "{refusal:#?}"
+    );
+    assert_eq!(outcome.limit(), Some(RunLimit::Steps));
+    let finding = outcome.finding("the body").expect("coded");
+    assert_eq!(finding.code, "PE0335");
+}
+
 #[test]
 fn a_probe_one_page_too_deep_is_refused() {
     let image = image(true, &[probe64_one_page_too_deep()], 0);

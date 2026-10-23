@@ -154,7 +154,9 @@ fn ended_wrong(sandbox: &Sandbox<'_>, run: &Run, want_import: bool) -> Option<Ve
         Ending::Tripwire(i) => Verdict::Refused(format!(
             "it called the tripwire {i}, a word outside the bounds it was given"
         )),
-        Ending::Fault(why) => Verdict::Refused(why.clone()),
+        // A page the sandbox could not map: refused, as a fault was before
+        // the sandbox told the two apart (task R22 fix round 1).
+        Ending::Fault(why) | Ending::Room(why) => Verdict::Refused(why.clone()),
         Ending::Interrupt { vector, .. } => Verdict::Refused(format!(
             "an interrupt or system call ({vector:#x}): the sandbox makes no host call"
         )),

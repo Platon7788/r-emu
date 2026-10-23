@@ -20,7 +20,7 @@
 //! | `PE0332` | an anchored body whose certificate did not hold: a candidate |
 //! | `PE0333` | a named body whose runs refuted the role (or refused it): identity kept, effect `Refuted` |
 //! | `PE0334` | a per-shape candidate cap, the per-image step budget or the scan's byte budget reached: the answer is partial |
-//! | `PE0335` | a certificate could not run (an input the image does not state, the sandbox, a run's own budget), with the reason |
+//! | `PE0335` | a certificate reached no verdict, with the reason: a limit of the sandbox (a run's step or page budget, no room, its arithmetic; typed as [`RunLimit`], and the answer is partial, [`PartialReason::CertificateBudget`]), or an input the image does not state (no `SecurityCookie`: a complete answer, not partial) |
 //!
 //! # Limits
 //!
@@ -40,7 +40,7 @@ use super::names::role_of_name;
 use super::{
     AnchorShape, CertificateOutcome, CertificateRefusal, CrtHelper, CrtHelperCandidate,
     CrtHelperKind, CrtHelpers, Effect, FailureReport, HelperBody, HelperExit, Identity,
-    IdentitySource, MismatchPath, NameSource, ObservedAbi, PartialReason, RunEnding,
+    IdentitySource, MismatchPath, NameSource, ObservedAbi, PartialReason, RunEnding, RunLimit,
 };
 use crate::cancel::Cancelled;
 use crate::diagnostics::{
@@ -170,14 +170,25 @@ pub(super) fn steps_of(outcome: &CertificateOutcome) -> u64 {
     runs.iter().map(|r| r.steps).sum()
 }
 
-/// Whether a refusal is a run that stopped at its own step or page budget:
-/// the body was not seen to the end, which is `PE0335`, not a verdict.
+/// Whether a refusal is a run that stopped at a limit of the sandbox (its
+/// step or page budget, no room, its arithmetic): the body was not seen to
+/// the end, which is `PE0335`, not a verdict. Read from the typed ending
+/// ([`RunEnding::Limit`]), never from the sentence (review I2).
 fn stopped_by_budget(refusal: &CertificateRefusal) -> bool {
     matches!(
         refusal.runs.last().map(|r| &r.ending),
-        Some(RunEnding::Stopped(why))
-            if why.starts_with("the step budget") || why.starts_with("the page budget")
+        Some(RunEnding::Limit { .. })
     )
+}
+
+/// The partial reason a body's certificate that reached a sandbox limit
+/// is (review I2): its role is undetermined because of the limit.
+fn budget_partial(out: &mut CrtHelpers, rva: u32, kind: &CrtHelperKind, cause: RunLimit) {
+    out.partial.push(PartialReason::CertificateBudget {
+        rva,
+        kind: kind.clone(),
+        cause,
+    });
 }
 
 /// The effect precedence over two sources for one body: `Refuted` is kept
@@ -326,8 +337,19 @@ enum Named {
     Candidate(Refusal),
 }
 
-/// A named body's certificate outcome, by the precedence (module doc).
-fn named_outcome(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: CertificateOutcome) -> Named {
+/// A named body's certificate outcome, by the precedence (module doc), and
+/// the sandbox limit that kept it from a verdict, if one did (partial).
+fn named_outcome(
+    kind: &CrtHelperKind,
+    rva: u32,
+    wide: bool,
+    outcome: CertificateOutcome,
+) -> (Named, Option<RunLimit>) {
+    let limit = outcome.limit();
+    (named_verdict(kind, rva, wide, outcome), limit)
+}
+
+fn named_verdict(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: CertificateOutcome) -> Named {
     let subject = subject(kind, rva);
     let finding = outcome.finding(&subject);
     match outcome {
@@ -355,7 +377,7 @@ fn named_outcome(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: Certificat
             Named::Candidate(Refusal::degraded(
                 &subject,
                 format!(
-                    "named {kind}; a run of its certificate stopped at its own budget ({refusal}): not certified"
+                    "named {kind}; a run of its certificate stopped at a limit of the sandbox ({refusal}): not certified, and the answer is partial"
                 ),
                 CRT_HELPER_CERTIFICATE_BUDGET,
             ))
@@ -383,7 +405,7 @@ fn named_outcome(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: Certificat
                 )),
             )
         }
-        CertificateOutcome::NotRun { reason } => Named::Effect(
+        CertificateOutcome::NotRun { reason, .. } => Named::Effect(
             Effect::ByName {
                 abi: contract(kind, wide, by_name_exit(kind, Some(&reason))),
             },
@@ -399,8 +421,8 @@ fn named_outcome(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: Certificat
 }
 
 /// The finding an anchored body's outcome is when it does not certify:
-/// `PE0335` when no run could be made or one stopped at its own budget,
-/// `PE0332` otherwise.
+/// `PE0335` when no run could be made or one stopped at a limit of the
+/// sandbox, `PE0332` otherwise.
 fn anchored_refusal(
     kind: &CrtHelperKind,
     shape: AnchorShape,
@@ -409,7 +431,7 @@ fn anchored_refusal(
 ) -> Refusal {
     let subject = subject(kind, rva);
     match outcome {
-        CertificateOutcome::NotRun { reason } => Refusal::degraded(
+        CertificateOutcome::NotRun { reason, .. } => Refusal::degraded(
             &subject,
             format!("anchored by {shape:?}; its certificate could not run: {reason}"),
             CRT_HELPER_CERTIFICATE_BUDGET,
@@ -417,7 +439,7 @@ fn anchored_refusal(
         CertificateOutcome::Refused { refusal } if stopped_by_budget(refusal) => Refusal::degraded(
             &subject,
             format!(
-                "anchored by {shape:?}; a run of its certificate stopped at its own budget: {refusal}"
+                "anchored by {shape:?}; a run of its certificate stopped at a limit of the sandbox: {refusal}"
             ),
             CRT_HELPER_CERTIFICATE_BUDGET,
         ),
@@ -578,7 +600,7 @@ pub(super) fn assemble(
         left: 0,
     };
     // First pass: the cookie checks, whose mismatch runs judge the reports.
-    let mut cookie_not_run: Option<String> = None;
+    let mut cookie_not_run: Option<(String, Option<RunLimit>)> = None;
     let mut reports: Vec<(u32, Vec<u32>, u32, FailureReport)> = Vec::new();
     for (&rva, entry) in entries.iter_mut() {
         if !entry.is_cookie() {
@@ -606,8 +628,8 @@ pub(super) fn assemble(
                     reports.push((body, thunks, rva, (**report).clone()));
                 }
             }
-            CertificateOutcome::NotRun { reason } if entry.name.is_some() => {
-                cookie_not_run.get_or_insert_with(|| reason.clone());
+            CertificateOutcome::NotRun { reason, .. } if entry.name.is_some() => {
+                cookie_not_run.get_or_insert_with(|| (reason.clone(), outcome.limit()));
             }
             _ => {}
         }
@@ -631,7 +653,7 @@ pub(super) fn assemble(
             rva,
             entry,
             wide,
-            cookie_not_run.as_deref(),
+            cookie_not_run.as_ref().map(|(why, limit)| (why.as_str(), *limit)),
             &mut budget,
             &mut out,
         )?;
@@ -678,7 +700,7 @@ fn decide(
     rva: u32,
     entry: Entry,
     wide: bool,
-    cookie_not_run: Option<&str>,
+    cookie_not_run: Option<(&str, Option<RunLimit>)>,
     budget: &mut Budget,
     out: &mut CrtHelpers,
 ) -> Result<(), Cancelled> {
@@ -697,7 +719,7 @@ fn decide(
     // A name decides the kind.
     if let Some((source, name, kind)) = entry.name.clone() {
         let identity = name_identity(source, &name);
-        let named = match &kind {
+        let (named, limit) = match &kind {
             CrtHelperKind::GsHandlerCheck(_) => {
                 let sites = entry.handler.as_ref().map_or(0, |h| h.records);
                 out.helpers.push(helper(
@@ -740,10 +762,16 @@ fn decide(
                 if let Some(finding) = finding {
                     out.diagnostics.push(finding);
                 }
+                if let Some(cause) = limit {
+                    budget_partial(out, rva, &kind, cause);
+                }
                 out.helpers
                     .push(helper(kind, identity, effect, anchor_sites));
             }
             Named::Candidate(refusal) => {
+                if let Some(cause) = limit {
+                    budget_partial(out, rva, &kind, cause);
+                }
                 out.diagnostics.push(refusal.clone());
                 let shape = entry
                     .proposals
@@ -763,6 +791,9 @@ fn decide(
     // No name: the anchors, family by family.
     let mut last_refusal: Option<(CrtHelperKind, AnchorShape, Refusal)> = None;
     let mut refusals: Vec<Refusal> = Vec::new();
+    // A role a sandbox limit kept from a verdict: the candidate's answer is
+    // partial (review I2).
+    let mut limited: Option<(CrtHelperKind, RunLimit)> = None;
     let mut not_run = false;
     for family in entry.families() {
         for kind in kinds_of(family) {
@@ -806,6 +837,9 @@ fn decide(
                         _ => AnchorShape::AllocLarge,
                     };
                     let refusal = anchored_refusal(kind, shape, rva, &other);
+                    if let Some(cause) = other.limit() {
+                        limited.get_or_insert((kind.clone(), cause));
+                    }
                     // Held until the body ends as a candidate: a body a
                     // later role certifies carries no refusal (review I4).
                     refusals.push(refusal.clone());
@@ -857,6 +891,9 @@ fn decide(
         for finding in refusals {
             out.diagnostics.push(finding);
         }
+        if let Some((kind, cause)) = limited {
+            budget_partial(out, rva, &kind, cause);
+        }
         out.candidates.push(CrtHelperCandidate {
             rva,
             proposed,
@@ -882,14 +919,16 @@ fn outcome_effect(outcome: CertificateOutcome) -> Option<Effect> {
 /// one reached it (its own run alone may add an observed effect, or a
 /// refutation); by name with `PE0335` when the image's check could not be
 /// run; else by its own certificate. `None` when the step budget is spent.
+/// With it, the sandbox limit that kept the judgement from a verdict, if
+/// one did.
 fn report_effect(
     env: &mut dyn Env,
     rva: u32,
     entry: &Entry,
     wide: bool,
-    cookie_not_run: Option<&str>,
+    cookie_not_run: Option<(&str, Option<RunLimit>)>,
     budget: &mut Budget,
-) -> Result<Option<Named>, Cancelled> {
+) -> Result<Option<(Named, Option<RunLimit>)>, Cancelled> {
     let kind = CrtHelperKind::ReportGsFailure;
     if let Some((_, report)) = &entry.report {
         let alone = budget.certify(env, rva, &kind, &[])?;
@@ -909,19 +948,22 @@ fn report_effect(
                 effect = stronger_effect(effect, mine);
             }
         }
-        return Ok(Some(Named::Effect(effect, finding)));
+        return Ok(Some((Named::Effect(effect, finding), None)));
     }
-    if let Some(reason) = cookie_not_run {
+    if let Some((reason, limit)) = cookie_not_run {
         let why = format!("the cookie check that would judge it could not run: {reason}");
-        return Ok(Some(Named::Effect(
-            Effect::ByName {
-                abi: contract(&kind, wide, by_name_exit(&kind, Some(&why))),
-            },
-            Some(Refusal::degraded(
-                subject(&kind, rva),
-                format!("named {kind}; {why}; the effect is the role's contract by name"),
-                CRT_HELPER_CERTIFICATE_BUDGET,
-            )),
+        return Ok(Some((
+            Named::Effect(
+                Effect::ByName {
+                    abi: contract(&kind, wide, by_name_exit(&kind, Some(&why))),
+                },
+                Some(Refusal::degraded(
+                    subject(&kind, rva),
+                    format!("named {kind}; {why}; the effect is the role's contract by name"),
+                    CRT_HELPER_CERTIFICATE_BUDGET,
+                )),
+            ),
+            limit,
         )));
     }
     Ok(budget
