@@ -585,7 +585,7 @@ fn not_the_role(run: &str, why: String, made: Vec<Made>) -> CertificateOutcome {
 
 /// The cookie the runs lay: the global's address, the value, and where the
 /// value came from.
-fn cookie(parsed: &ParsedImage<'_>) -> Result<(u64, u64, &'static str), String> {
+pub(super) fn cookie(parsed: &ParsedImage<'_>) -> Result<(u64, u64, &'static str), String> {
     let image = parsed.image();
     let wide = image.is_64_bit();
     let va = match read_pe_load_config(image) {
@@ -724,10 +724,19 @@ fn probe_runs(
     })
 }
 
+/// The most anchor sizes one probe candidate is run with besides the
+/// role's own (task R22 §3.4): its four largest distinct sizes of at most
+/// [`LARGEST_ANCHOR_SIZE`].
+pub(crate) const ANCHOR_SIZES_PER_CANDIDATE: usize = 4;
+/// The largest anchor size a probe candidate is run with (1 MiB): the
+/// stack's reservation is 2 MiB. A larger size is not run.
+pub(crate) const LARGEST_ANCHOR_SIZE: u64 = 0x10_0000;
+
 pub(super) fn certify(
     parsed: &ParsedImage<'_>,
     rva: u32,
     kind: CrtHelperKind,
+    anchor_sizes: &[u64],
     cancel: Option<&CancelProbe>,
 ) -> Result<CertificateOutcome, Cancelled> {
     if let CrtHelperKind::GsHandlerCheck(_) = kind {
@@ -753,16 +762,32 @@ pub(super) fn certify(
         wide,
         checkpoint: &checkpoint,
     };
-    match certify_with(&runner, parsed, kind) {
+    match certify_with(&runner, parsed, kind, anchor_sizes) {
         Ok(outcome) => Ok(outcome),
         Err(stop) => stop.into(),
     }
+}
+
+/// The anchor sizes a probe candidate is run with: distinct, at most
+/// [`LARGEST_ANCHOR_SIZE`], not one of the role's own sizes, the
+/// [`ANCHOR_SIZES_PER_CANDIDATE`] largest.
+fn anchor_runs(anchor_sizes: &[u64], own: &[u64]) -> Vec<u64> {
+    let mut sizes: Vec<u64> = anchor_sizes
+        .iter()
+        .copied()
+        .filter(|&n| n > 0 && n <= LARGEST_ANCHOR_SIZE && !own.contains(&n))
+        .collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    sizes.dedup();
+    sizes.truncate(ANCHOR_SIZES_PER_CANDIDATE);
+    sizes
 }
 
 fn certify_with(
     runner: &Runner<'_, '_, '_>,
     parsed: &ParsedImage<'_>,
     kind: CrtHelperKind,
+    anchor_sizes: &[u64],
 ) -> Result<CertificateOutcome, Stop> {
     let wide = runner.wide;
     let mut made: Vec<Made> = Vec::new();
@@ -773,19 +798,35 @@ fn certify_with(
             } else {
                 &ALLOCA_PROBE_SIZES
             };
-            let plans = sizes
+            // A balanced probe's large size, and each anchor size, run with
+            // the stack limit under the frame's end: what is observed is
+            // the registers and the stack pointer, with no page to probe
+            // for an anchor size (task R22 §3.4), so a 1 MiB frame needs
+            // no 1 MiB of pages.
+            let limit_under = |size: u64| {
+                let below = (runner.sandbox.start_top() - size) & !(PAGE - 1);
+                below - PAGE
+            };
+            let mut plans: Vec<(Plan, u64)> = sizes
                 .iter()
                 .enumerate()
                 .map(|(i, &size)| {
                     let mut plan = Plan::new(format!("size {size:#x}"), vec![(0, size)]);
                     if kind == CrtHelperKind::StackProbe && i == sizes.len() - 1 {
-                        let below = (runner.sandbox.start_top() - size) & !(PAGE - 1);
-                        plan.stack_limit = Some(below - PAGE);
+                        plan.stack_limit = Some(limit_under(size));
                         plan.label = format!("size {size:#x}, stack limit under it");
                     }
                     (plan, size)
                 })
                 .collect();
+            for size in anchor_runs(anchor_sizes, sizes) {
+                let mut plan = Plan::new(format!("anchor size {size:#x}"), vec![(0, size)]);
+                if kind == CrtHelperKind::StackProbe {
+                    plan.stack_limit = Some(limit_under(size));
+                    plan.label = format!("anchor size {size:#x}, stack limit under it");
+                }
+                plans.push((plan, size));
+            }
             probe_runs(runner, kind, plans)
         }
         CrtHelperKind::AllocaProbeAligned { align } => {
@@ -794,7 +835,7 @@ fn certify_with(
                     "no aligned probe role aligns to {align}: the roles are 8 and 16"
                 )));
             }
-            let plans = ALIGNED_PROBE_RUNS
+            let mut plans: Vec<(Plan, u64)> = ALIGNED_PROBE_RUNS
                 .iter()
                 .map(|&(size, bias)| {
                     let mut plan = Plan::new(
@@ -805,6 +846,13 @@ fn certify_with(
                     (plan, size)
                 })
                 .collect();
+            let own: Vec<u64> = ALIGNED_PROBE_RUNS.iter().map(|&(size, _)| size).collect();
+            for size in anchor_runs(anchor_sizes, &own) {
+                plans.push((
+                    Plan::new(format!("anchor size {size:#x}"), vec![(0, size)]),
+                    size,
+                ));
+            }
             probe_runs(runner, kind, plans)
         }
         CrtHelperKind::SecurityCheckCookie => {

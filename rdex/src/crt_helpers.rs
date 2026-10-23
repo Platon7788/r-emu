@@ -820,5 +820,5 @@ pub fn certify_at(
     if options.cancelled() {
         return Err(Cancelled);
     }
-    certificate::certify(parsed, rva, kind, options.cancel.as_ref())
+    certificate::certify(parsed, rva, kind, &[], options.cancel.as_ref())
 }

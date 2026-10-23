@@ -290,8 +290,10 @@
 //! | `PE0329` | `frame-facts-inconsistent` | Refused | [`FrameFactsError::Inconsistent`](crate::frame_facts::FrameFactsError) — an `UNWIND_INFO` whose codes, read forward, state one frame and, undone in the unwinder's order, another (found by the `frame_facts` fuzz target) |
 //! | `PE0330` | `frame-facts-machine-frame-misplaced` | Refused | [`FrameFactsError::MachineFrameMisplaced`](crate::frame_facts::FrameFactsError) — a `UWOP_PUSH_MACHFRAME` that is not the first code the prologue runs, or a second one (task FACADE4 fix round 1) |
 //! | `PE0331` | `frame-facts-stack-pointer-operand` | Refused | [`FrameFactsError::StackPointerOperand`](crate::frame_facts::FrameFactsError) — `rsp` pushed, saved or named the frame register (task FACADE4 fix round 1) |
-//! | `PE0332` | `crt-helper-candidate-refused` | Note | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding) — a body's behavioural certificate refused the CRT helper role it was proposed for: which run, and what it showed instead (task R22) |
-//! | `PE0333` | `crt-helper-name-disagrees` | Degraded | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding) — a name gives a body a CRT helper role and a run of its certificate left the role's contract: the identity is kept, no effect is reported (task R22) |
+//! | `PE0332` | `crt-helper-candidate-refused` | Note | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding), [`CrtHelperCandidate`](crate::crt_helpers::CrtHelperCandidate) — a body's behavioural certificate refused the CRT helper role it was proposed for: which run, and what it showed instead; or no run could be laid for an input the image does not state (task R22) |
+//! | `PE0333` | `crt-helper-name-disagrees` | Degraded | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding), [`crt_helpers`](crate::crt_helpers::crt_helpers) — a name gives a body a CRT helper role and a run of its certificate left the role's contract: the identity is kept, no effect is reported (task R22) |
+//! | `PE0334` | `crt-helper-ceiling` | Degraded | [`crt_helpers`](crate::crt_helpers::crt_helpers) — a per-shape candidate cap, the per-image certificate step budget or the code scan's byte budget reached: the limit, the count, and the answer is partial (task R22 S2) |
+//! | `PE0335` | `crt-helper-certificate-budget` | Degraded | [`crt_helpers`](crate::crt_helpers::crt_helpers) — a certificate run reached `MAX_CERTIFICATE_STEPS` or `MAX_CERTIFICATE_PAGES`, or the sandbox had no room or its arithmetic did not fit: the body is not certified, and the answer is partial (task R22 S2) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1299,6 +1301,10 @@ pub const FRAME_FACTS_STACK_POINTER_OPERAND: &str = "PE0331";
 pub const CRT_HELPER_CANDIDATE_REFUSED: &str = "PE0332";
 /// `PE0333`. A named CRT helper whose certificate run left the contract.
 pub const CRT_HELPER_NAME_DISAGREES: &str = "PE0333";
+/// `PE0334`. A CRT helper search ceiling reached: the answer is partial.
+pub const CRT_HELPER_CEILING: &str = "PE0334";
+/// `PE0335`. A CRT helper certificate run reached its own budget.
+pub const CRT_HELPER_CERTIFICATE_BUDGET: &str = "PE0335";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2589,6 +2595,16 @@ pub const REGISTRY: &[CodeEntry] = &[
     CodeEntry {
         code: CRT_HELPER_NAME_DISAGREES,
         name: "crt-helper-name-disagrees",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CRT_HELPER_CEILING,
+        name: "crt-helper-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: CRT_HELPER_CERTIFICATE_BUDGET,
+        name: "crt-helper-certificate-budget",
         severities: &[Severity::Degraded],
     },
 ];

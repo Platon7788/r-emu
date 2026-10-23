@@ -1921,6 +1921,28 @@ pub const MAX_CERTIFICATE_STEPS: u64 = 4096;
 /// there by task R22 S1).
 pub const MAX_CERTIFICATE_PAGES: usize = 512;
 
+/// The most candidate bodies one anchor shape proposes for certification
+/// in one image (task R22 §4.1): 32 (the `/Gs0` small-size shape, ranked
+/// last, gets a quarter). A real image calls one body per role: the 25
+/// System32 and SysWOW64 images of the oracle propose at most a handful
+/// per shape. A hostile one can call a new decoy at every site; the
+/// candidates are ranked (sizes of a page or more first, then the number
+/// of sites), those past the cap are not run, a `PE0334` names the shape
+/// and the count, and the answer is partial.
+///
+/// Enforced by `crt_helpers/answer.rs`.
+pub const MAX_CRT_HELPER_CANDIDATES_PER_SHAPE: usize = 32;
+
+/// The most instructions the CRT helper certificates of one image execute
+/// in all (task R22 §4.3): 2^20. One certificate makes at most eleven runs
+/// of at most [`MAX_CERTIFICATE_STEPS`] each, and a real body takes tens to
+/// a few hundred instructions a run. Before each body the steps spent are
+/// compared with it; past it the bodies left are not run, a `PE0334` names
+/// the steps spent and the bodies left, and the answer is partial.
+///
+/// Enforced by `crt_helpers/answer.rs`.
+pub const MAX_CRT_HELPER_STEPS_PER_IMAGE: u64 = 1 << 20;
+
 /// The most sentinels one certificate run lays in its sandbox (task K3d;
 /// a constant of `data_map/certificate.rs` until task K3h moved it here):
 /// 192, the sandbox's one page of 16-byte stubs less the 64 tripwires that
@@ -2509,6 +2531,9 @@ mod tests {
             // Task MODSRC (the authoritative module set).
             "MAX_MODULE_SET_NAME",
             "MAX_MODULE_SET_NAMES_PER_BASE",
+            // Task R22 S2 (the CRT helpers' anchors and step budget).
+            "MAX_CRT_HELPER_CANDIDATES_PER_SHAPE",
+            "MAX_CRT_HELPER_STEPS_PER_IMAGE",
         ] {
             assert!(
                 text.lines().any(|l| declared_max_constant(l) == Some(name)),
