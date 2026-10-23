@@ -52,8 +52,9 @@
 //! to the byte budget either way. The whole sweep had cost 1.26 to 2.37
 //! times the function map's build on SysWOW64, because a whole linear
 //! decode of x86 code alone costs about what the map does (11.7 ms against
-//! 11.3 ms on SysWOW64 kernelbase, measured); with the prefilter, 0.43 to
-//! 0.60 (medians of three runs). The prefilter serves the anchors only: a
+//! 11.3 ms on SysWOW64 kernelbase, measured); with the prefilter and the
+//! listed named pass, medians of three runs from 0.50 to 0.72 (0.44 to
+//! 0.73 per run, at `ddd6ddea`, 2026-10-23). The prefilter serves the anchors only: a
 //! pass asked for the entries (the caller's symbols, with no list of where
 //! they start) decodes every run whole, so what the named pass asks never
 //! depends on which runs could hold a site; given that list
