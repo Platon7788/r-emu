@@ -6030,10 +6030,10 @@ fn an_update_of_one_l1_image_alone_is_not_red() {
 
 /// Off-line (it measures time): `cargo xtask host-lock -- cargo test -p
 /// rdex --release --test crt_helpers_oracle the_certificates_cost_less_than_the_function_map -- --ignored --nocapture`.
-/// It stays ignored (ruling S4): the x64 images sit at 0.5 to 0.95 of the
-/// map and one run in three under the host lock read msctf at 1.05, so in
-/// the gate it would be a flake. Since task R22 S4b the x86 images read
-/// 0.48 to 0.59.
+/// It stays ignored (ruling S4): the x64 images sit at 0.5 to 0.99 of the
+/// map and one run under the host lock read msctf at 1.05, so in the gate
+/// it would be a flake. Since task R22 S4b the x86 images read 0.43 to
+/// 0.60 (the median of three runs, 2026-10-23; one run read 0.82).
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[test]
 #[ignore = "off-line: it measures time; run under cargo xtask host-lock"]

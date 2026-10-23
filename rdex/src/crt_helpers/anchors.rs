@@ -52,8 +52,8 @@
 //! to the byte budget either way. The whole sweep had cost 1.26 to 2.37
 //! times the function map's build on SysWOW64, because a whole linear
 //! decode of x86 code alone costs about what the map does (11.7 ms against
-//! 11.3 ms on SysWOW64 kernelbase, measured); with the prefilter, 0.48 to
-//! 0.59. What changed with it is where the caller's symbols are asked: at
+//! 11.3 ms on SysWOW64 kernelbase, measured); with the prefilter, 0.43 to
+//! 0.60 (medians of three runs). What changed with it is where the caller's symbols are asked: at
 //! the entries of the runs decoded, and of the runs that hold a body a name
 //! or an anchor gives a role ([`entries_near`]), no longer at every entry
 //! of the code. Recall held on every row of L1 and L2. On x64 every run is
