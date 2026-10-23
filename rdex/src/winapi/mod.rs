@@ -1599,25 +1599,26 @@ impl WindowsEnvironment {
             site,
             callee_pop,
         };
-        let depth = self.state.exceptions.depth();
-        let dispatcher = depth > 0
-            && return_address
-                == if pointer_bytes == 4 {
-                    exceptions::nested_sentinel_32(depth)
-                } else {
-                    exceptions::nested_sentinel(depth)
-                };
-        let exception_address = dispatcher
-            .then_some(self.state.run_records.dispatch_site)
-            .flatten();
-        let modelled = self.is_implemented(&name);
-        let index = self
-            .state
-            .run_records
-            .assist
-            .as_mut()
-            .map(|assist| assist.begin(site, dispatcher, exception_address, modelled));
-        if let Some(index) = index {
+        let index = if self.state.run_records.assist.is_some() {
+            let depth = self.state.exceptions.depth();
+            let dispatcher = depth > 0
+                && return_address
+                    == if pointer_bytes == 4 {
+                        exceptions::nested_sentinel_32(depth)
+                    } else {
+                        exceptions::nested_sentinel(depth)
+                    };
+            let exception_address = dispatcher
+                .then_some(self.state.run_records.dispatch_site)
+                .flatten();
+            let modelled = self.is_implemented(&name);
+            let index = self
+                .state
+                .run_records
+                .assist
+                .as_mut()
+                .expect("installed")
+                .begin(site, dispatcher, exception_address, modelled);
             let unbound = self
                 .state
                 .run_records
@@ -1648,7 +1649,10 @@ impl WindowsEnvironment {
                     site,
                 ));
             }
-        }
+            Some(index)
+        } else {
+            None
+        };
         let value = match self.invoke(engine, &name, call_abi, trap, rest)? {
             Invoked::Returned(value) => value,
             // The handler loaded a context and the run continues there —
@@ -1671,8 +1675,7 @@ impl WindowsEnvironment {
         };
 
         engine.try_reg_write(return_register, value)?;
-        let wide = pointer_bytes == 4
-            && probe_assist::RETURNS_EDX_EAX.contains(&name.to_uppercase().as_str());
+        let wide = pointer_bytes == 4 && self.state.trampolines.returns_edx_eax_at(site)?;
         if wide {
             engine.try_reg_write(Register::EDX, value >> 32)?;
         }

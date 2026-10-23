@@ -140,6 +140,8 @@ pub(crate) struct EnvState<'p> {
     teb: (u64, u64),
     pub(crate) snapshot: Snapshot,
     unbound: BTreeMap<u64, u64>,
+    bound_iat: BTreeSet<u64>,
+    build_findings: Diagnostics,
 }
 
 /// The guest state every probe starts from (§2.2 step 4): the memory, the
@@ -355,6 +357,7 @@ impl<'p> ProbeEnvironment<'p> {
             .synthetic_peb()
             .map(|_| (layout.peb().base, layout.peb().end()));
 
+        let bound_iat = slots.iter().map(|slot| slot.iat_va).collect();
         Ok(ProbeEnvironment {
             process,
             slots,
@@ -372,6 +375,8 @@ impl<'p> ProbeEnvironment<'p> {
                 teb: (teb, teb + layout.teb().size),
                 snapshot,
                 unbound: bound.unbound,
+                bound_iat,
+                build_findings: bound.findings,
             }),
         })
     }
@@ -696,6 +701,7 @@ impl<'p> EnvState<'p> {
                 last_instruction: None,
                 width,
                 trampoline_band: (layout.trampolines().base, layout.trampolines().end()),
+                bound_iat: &self.bound_iat,
             };
             let environment = self
                 .executor
@@ -874,7 +880,7 @@ impl<'p> EnvState<'p> {
             }
         };
 
-        let mut findings = Diagnostics::new();
+        let mut findings = self.build_findings.clone();
         let subject = format!("function at {:#x}", input.entry_va);
         if record.calls_truncated != 0 {
             findings.push(Refusal::degraded(
@@ -1122,6 +1128,7 @@ struct ProbeHooks<'h, 'c, 'p> {
     last_instruction: Option<iced_x86::Instruction>,
     width: AddressWidth,
     trampoline_band: (u64, u64),
+    bound_iat: &'h BTreeSet<u64>,
 }
 
 impl ProbeHooks<'_, '_, '_> {
@@ -1196,7 +1203,11 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
                     .map(|i| i.next_ip());
                 let iat_va = previous
                     .filter(|i| {
-                        matches!(i.op0_kind(), iced_x86::OpKind::Memory)
+                        matches!(
+                            i.flow_control(),
+                            iced_x86::FlowControl::IndirectCall
+                                | iced_x86::FlowControl::IndirectBranch
+                        ) && matches!(i.op0_kind(), iced_x86::OpKind::Memory)
                             && i.memory_index() == iced_x86::Register::None
                     })
                     .and_then(|i| {
@@ -1207,7 +1218,8 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
                         } else {
                             None
                         }
-                    });
+                    })
+                    .filter(|iat| self.bound_iat.contains(iat));
                 self.hits.push(Hit {
                     index: self.next_hit,
                     site: self.last_hit_site,
@@ -1272,12 +1284,14 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         address: u64,
         size: usize,
     ) -> remu64::Result<FaultOutcome> {
-        if kind == AccessKind::Write {
-            self.pending_write = None;
-        } else {
+        if kind != AccessKind::Write {
             self.complete_write();
         }
-        self.inner.on_mem_fault(engine, kind, address, size)
+        let outcome = self.inner.on_mem_fault(engine, kind, address, size);
+        if kind == AccessKind::Write && !matches!(outcome, Ok(FaultOutcome::Handled)) {
+            self.pending_write = None;
+        }
+        outcome
     }
 
     fn on_prot_fault(
@@ -1287,12 +1301,14 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         address: u64,
         size: usize,
     ) -> remu64::Result<FaultOutcome> {
-        if kind == AccessKind::Write {
-            self.pending_write = None;
-        } else {
+        if kind != AccessKind::Write {
             self.complete_write();
         }
-        self.inner.on_prot_fault(engine, kind, address, size)
+        let outcome = self.inner.on_prot_fault(engine, kind, address, size);
+        if kind == AccessKind::Write && !matches!(outcome, Ok(FaultOutcome::Handled)) {
+            self.pending_write = None;
+        }
+        outcome
     }
 
     fn on_fetch(

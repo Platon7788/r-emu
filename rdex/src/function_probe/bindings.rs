@@ -132,6 +132,7 @@ struct Module {
     by_address: BTreeMap<u64, usize>,
     by_name: BTreeMap<String, usize>,
     by_ordinal: BTreeMap<u16, usize>,
+    unreadable: bool,
 }
 
 impl Module {
@@ -186,6 +187,7 @@ impl Module {
             by_address,
             by_name,
             by_ordinal,
+            unreadable: false,
         })
     }
 }
@@ -221,34 +223,11 @@ impl Loader<'_> {
                 });
             };
             let m = &self.modules[module];
+            if m.unreadable {
+                return Err(UnboundReason::Unreadable);
+            }
             let export = m.by_address.get(&va).copied();
-            let mut bytes = [0; 15];
-            // Read across captured page boundaries, but do not require the
-            // following page just to decode a short instruction at page end.
-            let len = if self.memory.read(va, &mut bytes).is_ok() {
-                bytes.len()
-            } else {
-                let mut len = 0;
-                while len < bytes.len() {
-                    let Some(at) = va.checked_add(len as u64) else {
-                        break;
-                    };
-                    if self.memory.read(at, &mut bytes[len..len + 1]).is_err() {
-                        break;
-                    }
-                    len += 1;
-                }
-                len
-            };
-            let instruction = (len != 0).then(|| {
-                Decoder::with_ip(
-                    if self.width.bytes() == 8 { 64 } else { 32 },
-                    &bytes[..len],
-                    va,
-                    DecoderOptions::NONE,
-                )
-                .decode()
-            });
+            let instruction = instruction_at(self.memory, self.width, va);
             if let Some(i) = instruction
                 && i.mnemonic() == Mnemonic::Jmp
             {
@@ -337,6 +316,7 @@ impl Loader<'_> {
 pub(super) struct BoundSlots {
     pub slots: Vec<ProbeImportSlot>,
     pub unbound: BTreeMap<u64, u64>,
+    pub findings: Diagnostics,
 }
 
 pub(super) fn bind(
@@ -372,14 +352,36 @@ pub(super) fn bind(
     sites.extend(witness.keys().copied());
     let captured = process.create_memory()?;
     let mut modules = Vec::new();
+    let mut findings = Diagnostics::new();
     if dump {
         for info in process.list_modules() {
             // The witnesses' appendix is irrelevant to export target lookup,
             // but may be needed to recognise this module's own-IAT stubs.
-            let view = witness_memory(process, info.base_address)?;
-            let iat = iat_slots(view.as_ref(), info.base_address, width)?;
-            let exports = read_pe_exports_from_memory(captured.as_ref(), info.base_address)?;
-            modules.push(Module::new(captured.as_ref(), info, exports, iat)?);
+            let parsed = (|| {
+                let view = witness_memory(process, info.base_address)?;
+                let iat = iat_slots(view.as_ref(), info.base_address, width)?;
+                let exports = read_pe_exports_from_memory(captured.as_ref(), info.base_address)?;
+                Module::new(captured.as_ref(), info.clone(), exports, iat)
+            })();
+            match parsed {
+                Ok(module) => modules.push(module),
+                Err(error) => {
+                    findings.push(crate::diagnostics::Refusal::degraded(
+                        format!("module {} at {:#x}", info.name, info.base_address),
+                        format!("module metadata is unreadable; no exports or own-IAT slots are used: {error:#}"),
+                        crate::diagnostics::PROBE_MODULE_UNREADABLE,
+                    ));
+                    modules.push(Module {
+                        info,
+                        exports: Vec::new(),
+                        iat: BTreeSet::new(),
+                        by_address: BTreeMap::new(),
+                        by_name: BTreeMap::new(),
+                        by_ordinal: BTreeMap::new(),
+                        unreadable: true,
+                    });
+                }
+            }
         }
     }
     let loader = Loader {
@@ -394,6 +396,7 @@ pub(super) fn bind(
     let mut result = BoundSlots {
         slots: Vec::new(),
         unbound: BTreeMap::new(),
+        findings,
     };
     for iat_va in sites {
         let imported_as = witness.get(&iat_va).cloned();
@@ -404,12 +407,7 @@ pub(super) fn bind(
         };
         let delay_unresolved = delay_slots.contains(&iat_va)
             && original_target.is_some_and(|target| {
-                image.sections().iter().any(|s| {
-                    s.characteristics & 0x2000_0000 != 0
-                        && target >= base + u64::from(s.rva)
-                        && target - base - u64::from(s.rva)
-                            < u64::from(s.mapped_size.max(s.virtual_size))
-                })
+                is_delay_thunk(captured.as_ref(), image, width, target, iat_va)
             });
         let (binding, agreement, trampoline) = if !dump || delay_unresolved {
             let import = imported_as
@@ -506,11 +504,28 @@ pub(super) fn bind(
                 }
             }
         };
-        if let Some(import) = &imported_as {
+        let library = match &binding {
+            SlotBinding::Named {
+                bound_as,
+                by: NameSource::LoaderExport { module, .. },
+            } => {
+                if bound_as
+                    .shim_found_under
+                    .as_ref()
+                    .is_some_and(|name| *name != bound_as.loader_name)
+                {
+                    imported_as.as_ref().map(|i| i.library.as_str())
+                } else {
+                    Some(module.as_str())
+                }
+            }
+            _ => imported_as.as_ref().map(|i| i.library.as_str()),
+        };
+        if let Some(library) = library {
             environment
                 .state_mut()
                 .run_records
-                .bind_library(trampoline, &import.library);
+                .bind_library(trampoline, library);
         }
         executor
             .vm_context
@@ -527,4 +542,77 @@ pub(super) fn bind(
         });
     }
     Ok(result)
+}
+
+fn instruction_at(
+    memory: &dyn MemoryTrait,
+    width: ThunkWidth,
+    va: u64,
+) -> Option<iced_x86::Instruction> {
+    let mut bytes = [0; 15];
+    let len = if memory.read(va, &mut bytes).is_ok() {
+        bytes.len()
+    } else {
+        let mut len = 0;
+        while len < bytes.len() {
+            let Some(at) = va.checked_add(len as u64) else {
+                break;
+            };
+            if memory.read(at, &mut bytes[len..len + 1]).is_err() {
+                break;
+            }
+            len += 1;
+        }
+        len
+    };
+    (len != 0).then(|| {
+        Decoder::with_ip(
+            if width.bytes() == 8 { 64 } else { 32 },
+            &bytes[..len],
+            va,
+            DecoderOptions::NONE,
+        )
+        .decode()
+    })
+}
+
+/// Linker delay-load thunks name their own IAT slot, then transfer to the
+/// library's tail-merge code. An arbitrary executable address is no witness.
+fn is_delay_thunk(
+    memory: &dyn MemoryTrait,
+    image: &PeImage,
+    width: ThunkWidth,
+    target: u64,
+    iat: u64,
+) -> bool {
+    let code = |va: u64| {
+        va.checked_sub(image.base())
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| image.is_code_rva(rva))
+    };
+    if !code(target) {
+        return false;
+    }
+    let Some(first) = instruction_at(memory, width, target) else {
+        return false;
+    };
+    let names_slot = if width.bytes() == 8 {
+        first.mnemonic() == Mnemonic::Lea
+            && first.op0_register() == Register::RAX
+            && first.is_ip_rel_memory_operand()
+            && first.ip_rel_memory_address() == iat
+    } else {
+        first.mnemonic() == Mnemonic::Mov
+            && first.op0_register() == Register::EAX
+            && first.op1_kind() == OpKind::Immediate32
+            && u64::from(first.immediate32()) == iat
+    };
+    if !names_slot {
+        return false;
+    }
+    instruction_at(memory, width, first.next_ip()).is_some_and(|jump| {
+        jump.mnemonic() == Mnemonic::Jmp
+            && matches!(jump.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch64)
+            && code(jump.near_branch_target())
+    })
 }

@@ -19,6 +19,7 @@ pub struct NoModel {
     pub entry_rsp: u64,
     /// The trampoline address.
     pub site: u64,
+    pub(crate) context: Option<String>,
 }
 
 impl fmt::Display for NoModel {
@@ -51,6 +52,7 @@ impl RunRecords {
                 .unwrap_or_default(),
             entry_rsp,
             site,
+            context: None,
         };
         let error = remu64::EmulatorError::HookError(record.to_string());
         self.no_model = Some(record);

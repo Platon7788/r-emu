@@ -294,7 +294,11 @@ impl GuestCallFailed {
 }
 impl std::fmt::Display for GuestCallFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Emulation error: Hook error: {}", self.no_model)
+        if let Some(context) = &self.no_model.context {
+            write!(f, "Emulation error: Hook error: {context}")
+        } else {
+            write!(f, "Emulation error: Hook error: {}", self.no_model)
+        }
     }
 }
 impl std::error::Error for GuestCallFailed {

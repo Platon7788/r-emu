@@ -306,6 +306,7 @@
 //! | `PE0345` | `probe-environment-refused` | Note | `function_probe` — a probe run asked the environment for what it does not model (`EnvironmentRefused`): an unmodelled PEB field read or an unbound syscall, with what was asked (task R21) |
 //! | `PE0346` | `probe-contract-refused` | Note | `function_probe` — a CRT helper contract was not applied: its precondition failed, or two helpers put different contracts on one slot; the run ends as an unmodelled import naming the slot (task R21) |
 //! | `PE0347` | `probe-stopped-at-unbound-slot` | Note | `function_probe` — a dump IAT slot whose original target is outside every module, at no export, or an export that jumps out of its module (`StoppedAtUnboundSlot`): the slot, the target and the reason, no name (task R21) |
+//! | `PE0348` | `probe-module-unreadable` | Degraded | `function_probe` — module headers, exports or IAT could not be read; that module contributes no exports or own-IAT slots (task R21 S2 fix) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1341,6 +1342,8 @@ pub const PROBE_ENVIRONMENT_REFUSED: &str = "PE0345";
 pub const PROBE_CONTRACT_REFUSED: &str = "PE0346";
 /// `PE0347`. A probe run stopped at a dump IAT slot it could not name.
 pub const PROBE_STOPPED_AT_UNBOUND_SLOT: &str = "PE0347";
+/// `PE0348`. A probe environment could not read a module's metadata.
+pub const PROBE_MODULE_UNREADABLE: &str = "PE0348";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2702,6 +2705,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: PROBE_STOPPED_AT_UNBOUND_SLOT,
         name: "probe-stopped-at-unbound-slot",
         severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PROBE_MODULE_UNREADABLE,
+        name: "probe-module-unreadable",
+        severities: &[Severity::Degraded],
     },
 ];
 

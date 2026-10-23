@@ -510,7 +510,10 @@ fn t_q2_q5_forwarders_loader_precedence_and_agreement_fallback() {
         ),
     ] {
         let blob = imports(true, &["HeapAlloc"]);
-        let p = file(true, &blob, vec![0xc3]);
+        let mut code = Vec::new();
+        let site = call(&mut code, true, blob.slot_of("HeapAlloc"), false);
+        code.push(0xc3);
+        let p = file(true, &blob, code);
         let kernel = dependency(
             true,
             "kernel32.dll",
@@ -525,7 +528,7 @@ fn t_q2_q5_forwarders_loader_precedence_and_agreement_fallback() {
         );
         let mut dump = Dump::new(p, vec![kernel, native]);
         dump.target(blob.slot_of("HeapAlloc"), 0x6100_1000);
-        let env = ProbeEnvironment::new(&dump, dump.primary.image()).unwrap();
+        let mut env = ProbeEnvironment::new(&dump, dump.primary.image()).unwrap();
         let slot = &env.slots()[0];
         assert_eq!(slot.agreement, Some(agreement));
         let SlotBinding::Named { bound_as, .. } = &slot.binding else {
@@ -537,6 +540,19 @@ fn t_q2_q5_forwarders_loader_precedence_and_agreement_fallback() {
             slot.imported_as.as_ref().unwrap().trampoline_name(),
             "HeapAlloc"
         );
+        if agreement == NameAgreement::Disagree {
+            let report = probe_function(&mut env, &input(&dump.primary)).unwrap();
+            assert_eq!(
+                report.ending,
+                ProbeEnding::StoppedAtUnmodelledImport {
+                    libraries: vec!["ntdll.dll".into()],
+                    name: loader_name.into(),
+                    call_site: site,
+                    by_dispatcher: false,
+                }
+            );
+            assert_eq!(report.calls[0].libraries, ["ntdll.dll"]);
+        }
     }
 }
 
@@ -628,10 +644,25 @@ fn t_q4_unresolved_delay_thunk_uses_the_directory() {
                 &[Wanted::Name("GetProcessHeap")],
             )],
         );
+        let slot = base(wide) + u64::from(blob.slot_of("GetProcessHeap"));
+        let mut thunk = if wide {
+            let mut bytes = vec![0x48, 0x8d, 0x05];
+            bytes.extend_from_slice(&((slot - (base(wide) + 0x1087)) as i32).to_le_bytes());
+            bytes
+        } else {
+            let mut bytes = vec![0xb8];
+            bytes.extend_from_slice(&(slot as u32).to_le_bytes());
+            bytes
+        };
+        let next = 0x1080 + thunk.len() as u32 + 5;
+        thunk.push(0xe9);
+        thunk.extend_from_slice(&(0x10c0u32 - next).to_le_bytes());
+        let mut code = vec![0xc3; 0x100];
+        code[0x80..0x80 + thunk.len()].copy_from_slice(&thunk);
         let p = PeProcess::from_bytes(
             "delay.dll",
             &pe(wide)
-                .section(Section::text(vec![0xc3; 0x100]))
+                .section(Section::text(code))
                 .delay_imports(&blob)
                 .build(),
         )
@@ -646,6 +677,15 @@ fn t_q4_unresolved_delay_thunk_uses_the_directory() {
                 by: NameSource::ImportDirectory,
                 ..
             }
+        ));
+        // An ordinary executable address is not an unresolved delay thunk.
+        drop(env);
+        dump.target(blob.slot_of("GetProcessHeap"), base(wide) + 0x1000);
+        let env = ProbeEnvironment::new(&dump, dump.primary.image()).unwrap();
+        assert!(!env.slots()[0].delay_unresolved);
+        assert!(matches!(
+            env.slots()[0].binding,
+            SlotBinding::Unnamed { .. }
         ));
     }
 }
@@ -1024,3 +1064,5 @@ fn an_own_iat_stub_can_cross_a_captured_page_boundary() {
         assert_eq!(env.slots()[0].agreement, Some(NameAgreement::Agree));
     }
 }
+
+mod fix_tests;

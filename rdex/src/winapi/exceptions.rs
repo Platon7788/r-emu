@@ -2619,7 +2619,16 @@ impl WindowsEnvironment {
                     "{purpose} was stopped by a hook before it returned (a zero-page filler set to stop, or an emu_stop), which a handler call cannot continue past"
                 )))
             }
-            Err(RunError::NoModel(record)) => Err(EmulatorError::HookError(record.to_string())),
+            Err(RunError::NoModel(mut record)) => {
+                let cause = record.context.clone().unwrap_or_else(|| record.to_string());
+                let message = format!(
+                    "{purpose} (guest-call depth {}) failed: Hook error: {cause}",
+                    depth + 1
+                );
+                record.context = Some(message.clone());
+                self.state.run_records.no_model = Some(record);
+                Err(EmulatorError::HookError(message))
+            }
             Err(RunError::Unhandled(unhandled)) => Err(EmulatorError::HookError(format!(
                 "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
                 depth + 1,

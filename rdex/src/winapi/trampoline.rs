@@ -76,6 +76,7 @@ struct Slot {
     /// How many bytes this API's callee pops in a 32-bit guest, or `None` for
     /// a declared-but-unimplemented import. See [`ShimAbi`].
     abi: Option<ShimAbi>,
+    returns_edx_eax: bool,
 }
 
 /// The reserved page and the name that owns each slot in it.
@@ -260,6 +261,7 @@ impl Trampolines {
         self.slots.push(Slot {
             name: name.to_string(),
             abi,
+            returns_edx_eax: super::probe_assist::RETURNS_EDX_EAX.contains(&key.as_str()),
         });
         self.by_name.insert(key, index);
         Ok(self.address_of_slot(index))
@@ -273,6 +275,11 @@ impl Trampolines {
     /// slot is a guest that jumped into the middle of an emulated import.
     pub fn abi_at(&self, address: u64) -> Result<Option<ShimAbi>> {
         self.slot_at(address).map(|slot| slot.abi)
+    }
+
+    /// Return shape cached at reservation; no per-call name normalization.
+    pub(crate) fn returns_edx_eax_at(&self, address: u64) -> Result<bool> {
+        self.slot_at(address).map(|slot| slot.returns_edx_eax)
     }
 
     /// The address `name` was given, if it has one.

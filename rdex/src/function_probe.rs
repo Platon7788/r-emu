@@ -184,6 +184,8 @@ pub enum NameSource {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnboundReason {
+    /// The target module's headers, exports or IAT were unreadable.
+    Unreadable,
     /// The target lies in no snapshot module.
     OutsideModules,
     /// The target lies in a module at no export, and is no own-IAT stub.
