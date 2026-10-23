@@ -1042,12 +1042,17 @@ pub fn crt_helpers(
         // The executable sections are indexed once, as sorted disjoint
         // ranges, so each listed name costs one binary search rather than a
         // walk over every section a hostile image declares (review R1-M2).
-        let code = CodeRanges::of(image.sections().iter().filter_map(|s| {
-            (s.characteristics
-                & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
-                != 0)
-                .then(|| (s.rva, s.end_rva()))
-        }));
+        let code = CodeRanges::of(
+            image
+                .sections()
+                .iter()
+                .filter(|s| {
+                    s.characteristics
+                        & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
+                        != 0
+                })
+                .map(|s| (s.rva, s.end_rva())),
+        );
         let iat = image.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_IAT);
         let slots: std::collections::HashSet<u32> =
             imports.iter().map(|import| import.iat_rva).collect();
