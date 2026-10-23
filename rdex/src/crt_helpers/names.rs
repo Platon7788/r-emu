@@ -111,9 +111,91 @@ pub(super) fn role_of_name(name: &str, wide: bool) -> Option<CrtHelperKind> {
     exact(undecorate(bare), false).or_else(|| exact(bare, false))
 }
 
+/// Whether `library` is one the CRT helpers are imported from: the loader
+/// and the system's CRT and Win32 base libraries (controller ruling N2,
+/// 2026-10-23). Compared without case and without a `.dll` suffix:
+/// `ntdll`, `kernelbase` and `kernel32` exactly; `ucrtbase*`,
+/// `vcruntime*`, `msvcr*` (`msvcrt`, `msvcr120`, ...) and `api-ms-win-*`
+/// as prefixes. The kernel's two loaders of the role, `ntoskrnl.exe` and
+/// `win32k.sys`, are the same kind for a driver: L1's
+/// `System32\win32kbase_rs.sys` imports `WIN32K.SYS!__chkstk` (measured
+/// 2026-10-23, task R22 S4; the ruling's list named the user-mode ones).
+pub(super) fn crt_library(library: &str) -> bool {
+    let lower = library.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".dll").unwrap_or(&lower);
+    matches!(
+        stem,
+        "ntdll" | "kernelbase" | "kernel32" | "ntoskrnl.exe" | "win32k.sys"
+    ) || ["ucrtbase", "vcruntime", "msvcr", "api-ms-win-"]
+        .iter()
+        .any(|prefix| stem.starts_with(prefix))
+}
+
+/// The role an import gives at this width: its name's role
+/// ([`role_of_name`]), and only when its library is a [`crt_library`]. An
+/// import of a role's name from any other library gives no role (ruling
+/// N2): the import directory is the image's to write.
+pub(super) fn role_of_import(library: &str, name: &str, wide: bool) -> Option<CrtHelperKind> {
+    crt_library(library)
+        .then(|| role_of_name(name, wide))
+        .flatten()
+}
+
+/// [`role_of_import`] of a `library!function` spelling, as the sandbox
+/// names an import; no `!` is no library, and gives no role.
+pub(super) fn role_of_reached(reached: &str, wide: bool) -> Option<CrtHelperKind> {
+    let (library, name) = reached.rsplit_once('!')?;
+    role_of_import(library, name, wide)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_role_comes_from_an_import_only_of_a_crt_or_loader_library() {
+        for library in [
+            "ntdll.dll",
+            "KERNELBASE.dll",
+            "KERNEL32.DLL",
+            "ucrtbase.dll",
+            "ucrtbased.dll",
+            "VCRUNTIME140.dll",
+            "vcruntime140d.dll",
+            "msvcrt.dll",
+            "MSVCR120.dll",
+            "api-ms-win-crt-private-l1-1-0.dll",
+            "ntdll",
+            "WIN32K.SYS",
+            "ntoskrnl.exe",
+        ] {
+            assert!(crt_library(library), "{library}");
+            assert_eq!(
+                role_of_import(library, "_alloca_probe", false),
+                Some(CrtHelperKind::AllocaProbe),
+                "{library}"
+            );
+        }
+        for library in [
+            "evil.dll",
+            "ntdll2.dll",
+            "kernel32x.dll",
+            "user32.dll",
+            "win32kfull.sys",
+            "ntoskrnl.dll",
+            "msvcp140.dll",
+            "",
+        ] {
+            assert!(!crt_library(library), "{library}");
+            assert_eq!(role_of_import(library, "_alloca_probe", false), None);
+        }
+        assert_eq!(
+            role_of_reached("ntdll.dll!__chkstk", true),
+            Some(CrtHelperKind::StackProbe)
+        );
+        assert_eq!(role_of_reached("evil.dll!__chkstk", true), None);
+        assert_eq!(role_of_reached("__chkstk", true), None);
+    }
 
     #[test]
     fn every_spelling_reads_as_its_role_at_its_width_only() {

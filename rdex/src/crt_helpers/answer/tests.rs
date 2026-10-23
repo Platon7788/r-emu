@@ -1005,6 +1005,50 @@ fn imports_are_answered_by_name_after_the_bodies_and_a_jmp_iat_stub_is_no_body()
     assert_eq!(env.kinds_run(), vec![(0x1000, STACK)]);
 }
 
+/// Ruling N2: an import gives a role by its name only from a CRT or loader
+/// library; from any other it is a `PE0332` candidate naming the library.
+#[test]
+fn an_import_of_a_role_name_from_no_crt_library_is_a_candidate_naming_it() {
+    let import = |library: &str| NamedImport {
+        slot_rva: 0x500,
+        library: library.to_string(),
+        name: "__chkstk".to_string(),
+        kind: STACK,
+    };
+    let got = answer(
+        &mut Fake::default(),
+        Inputs {
+            imports: vec![import("evil.dll")],
+            ..Inputs::default()
+        },
+    );
+    assert!(got.helpers.is_empty(), "{:?}", got.helpers);
+    assert_eq!(got.candidates.len(), 1);
+    let candidate = &got.candidates[0];
+    assert_eq!(
+        (candidate.rva, &candidate.proposed, candidate.shape),
+        (0x500, &STACK, AnchorShape::ImportCall)
+    );
+    assert_eq!(candidate.refusal.code, CRT_HELPER_CANDIDATE_REFUSED);
+    assert!(
+        candidate.refusal.message.contains("evil.dll"),
+        "{}",
+        candidate.refusal.message
+    );
+    assert_eq!(codes(&got), vec![CRT_HELPER_CANDIDATE_REFUSED]);
+    assert!(got.partial.is_empty());
+    // The loader's is a helper by name.
+    let got = answer(
+        &mut Fake::default(),
+        Inputs {
+            imports: vec![import("NTDLL.DLL")],
+            ..Inputs::default()
+        },
+    );
+    assert_eq!(got.helpers.len(), 1);
+    assert!(got.candidates.is_empty());
+}
+
 #[test]
 fn a_cancel_ends_the_answer() {
     let mut env = Fake {

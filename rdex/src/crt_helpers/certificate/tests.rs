@@ -931,6 +931,43 @@ fn a_jump_inside_the_check_is_not_where_it_leaves() {
     assert_eq!(ending, RunEnding::FastFail { code: 2 });
 }
 
+/// x86 check whose mismatch arm jumps forward to its own cold code past
+/// everything the runs executed, which fast-fails (review N3's residual).
+fn cookie32_with_cold_code() -> Body {
+    Box::new(|a, _| {
+        let mut fail = a.create_label();
+        let mut cold = a.create_label();
+        a.cmp(ecx, dword_ptr(BASE32 + u64::from(COOKIE_RVA)))?;
+        a.jne(fail)?;
+        a.ret()?;
+        a.set_label(&mut fail)?;
+        a.jmp(cold)?;
+        for _ in 0..8 {
+            a.int3()?;
+        }
+        a.set_label(&mut cold)?;
+        a.mov(ecx, 2)?;
+        a.int(0x29)
+    })
+}
+
+/// Review N3, pinned as it stands: on x86 (no `.pdata`) a check's own
+/// cold code past everything executed cannot be told from a report by the
+/// extent rule, so it is named as the report (`TransfersTo` it, judged by
+/// the run). Requiring the target to be a function-map start was measured
+/// and not adopted (x86 `__report_gsfailure` is no map start); see
+/// `answer.rs`.
+#[test]
+fn an_x86_check_leaving_for_its_own_cold_code_names_that_code_as_its_report() {
+    let image = image(false, &[cookie32_with_cold_code()], 0xBB40_E64E);
+    let (abi, _) = observed(&certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie));
+    let (to, ending, report) = mismatch(&abi);
+    // `cmp` (6) + `jne` (2) + `ret` (1) + `jmp` (2) + eight `int3`.
+    assert_eq!(to, rva(0) + 6 + 2 + 1 + 2 + 8);
+    assert_eq!(ending, RunEnding::FastFail { code: 2 });
+    assert_eq!(report.identity, mismatch_target(0));
+}
+
 #[test]
 fn a_refuted_effect_is_coded_name_disagrees() {
     let clobbering = image(true, &[probe64_clobbering_rbx()], 0);
@@ -1121,10 +1158,12 @@ fn an_anchored_tail_jump_to_an_import_of_no_role_is_a_candidate() {
             one_import("KERNEL32.dll", "HeapAlloc"),
             "before the tail jump",
         ),
+        // A role's name from a library that is no CRT or loader library
+        // (ruling N2): the library is named.
         (
-            aligned32_through_import(16, false),
-            one_import("ntdll.dll", "_alloca_probe"),
-            "maps to AllocaProbe",
+            wrapper_pure(),
+            one_import("evil.dll", "_alloca_probe"),
+            "evil.dll",
         ),
     ] {
         let image = image_entered_at(false, &[slot_body, calls_with_size32(0x2000, 0)], 0, 1);
@@ -1162,6 +1201,51 @@ fn an_anchored_tail_jump_to_an_import_of_its_own_role_is_inferred() {
         ),
         other => panic!("{other:?}"),
     }
+}
+
+/// Ruling N1: an aligning stub that rounds the size and hands it on to the
+/// plain probe's import (SysWOW64 kernelbase's `_alloca_probe_16` reaching
+/// `ntdll!_alloca_probe`) is the aligning role: `at_the_jump` already
+/// checked the rounding, and the plain probe is what an aligning one ends
+/// in.
+#[test]
+fn an_anchored_aligning_stub_tail_jumping_to_the_plain_probe_import_is_inferred() {
+    for align in [8u8, 16] {
+        let image = image_entered_at(
+            false,
+            &[
+                aligned32_through_import(i32::from(align), false),
+                calls_with_size32(0x2000, 0),
+            ],
+            0,
+            1,
+        );
+        let got = answer_with_imports(&image, &one_import("ntdll.dll", "_alloca_probe"));
+        let helper = got
+            .at(rva(0))
+            .unwrap_or_else(|| panic!("{align}: {:?}", got.candidates));
+        assert_eq!(helper.kind, CrtHelperKind::AllocaProbeAligned { align });
+        assert!(
+            matches!(&helper.effect, Effect::ByName { abi } if abi.exit == HelperExit::TransfersToImport { import: "ntdll.dll!_alloca_probe".to_string() }),
+            "{:?}",
+            helper.effect
+        );
+        assert!(got.candidates.is_empty(), "{:?}", got.candidates);
+    }
+    // The same stub through a library of no CRT (ruling N2) stays a
+    // candidate.
+    let image = image_entered_at(
+        false,
+        &[
+            aligned32_through_import(16, false),
+            calls_with_size32(0x2000, 0),
+        ],
+        0,
+        1,
+    );
+    let got = answer_with_imports(&image, &one_import("evil.dll", "_alloca_probe"));
+    assert!(got.helpers.is_empty(), "{:?}", got.helpers);
+    assert_eq!(got.candidates.len(), 1);
 }
 
 #[test]

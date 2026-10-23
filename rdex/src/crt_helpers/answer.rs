@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::anchors::{Family, Site};
 use super::certificate::contract;
 use super::handlers::HandlerRecord;
-use super::names::role_of_name;
+use super::names::{crt_library, role_of_name, role_of_reached};
 use super::{
     AnchorShape, CertificateOutcome, CertificateRefusal, CrtHelper, CrtHelperCandidate,
     CrtHelperKind, CrtHelpers, Effect, FailureReport, HelperBody, HelperExit, Identity,
@@ -442,6 +442,21 @@ fn named_verdict(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: Certificat
     }
 }
 
+/// Whether the import an anchored stub tail-jumps through (`library!name`)
+/// plays the role `kind` the stub was certified as: a CRT or loader
+/// library's import (ruling N2) whose name is that role, or, for an
+/// aligning probe, the plain `AllocaProbe` (ruling N1: the stub's rounding
+/// was already checked at the jump, and what it hands on to is the plain
+/// probe — SysWOW64 kernelbase's `_alloca_probe_16` reaching
+/// `ntdll!_alloca_probe`).
+fn import_plays(kind: &CrtHelperKind, reached: &str, wide: bool) -> bool {
+    match (kind, role_of_reached(reached, wide)) {
+        (_, Some(role)) if role == *kind => true,
+        (CrtHelperKind::AllocaProbeAligned { .. }, Some(CrtHelperKind::AllocaProbe)) => true,
+        _ => false,
+    }
+}
+
 /// The finding an anchored body's outcome is when it does not certify:
 /// `PE0335` when no run could be made or one stopped at a limit of the
 /// sandbox, `PE0332` otherwise.
@@ -456,11 +471,16 @@ fn anchored_refusal(
     match outcome {
         CertificateOutcome::Inferred { reached, .. } => Refusal::note(
             &subject,
-            format!(
-                "anchored by {shape:?}; every run left by a tail jmp through {reached}, whose name maps to {}: nothing says the import plays {kind}",
-                role_of_name(reached, wide)
-                    .map_or_else(|| "no role".to_string(), |r| r.to_string())
-            ),
+            match reached.rsplit_once('!') {
+                Some((library, _)) if !crt_library(library) => format!(
+                    "anchored by {shape:?}; every run left by a tail jmp through {reached}, and {library} is no CRT or loader library: its import names no role"
+                ),
+                _ => format!(
+                    "anchored by {shape:?}; every run left by a tail jmp through {reached}, whose name maps to {}: nothing says the import plays {kind}",
+                    role_of_name(reached, wide)
+                        .map_or_else(|| "no role".to_string(), |r| r.to_string())
+                ),
+            },
             CRT_HELPER_CANDIDATE_REFUSED,
         ),
         CertificateOutcome::NotRun { reason, .. } => Refusal::degraded(
@@ -644,6 +664,12 @@ pub(super) fn assemble(
         else {
             continue;
         };
+        // The target is taken as the report wherever it lies: requiring a
+        // start the function map holds (ruling N3) was measured on
+        // 2026-10-23 and loses x86 `__report_gsfailure`, which no x86 map
+        // holds (reached by `jmp` only, no `.pdata`): L1 blind x86 1/6
+        // from 6/6, L2 blind x86 0 from 8 per toolset. The residual is
+        // pinned by `an_x86_check_leaving_for_its_own_cold_code_names_that_code_as_its_report`.
         match &outcome {
             CertificateOutcome::Certified {
                 effect: Effect::Observed { abi, .. },
@@ -715,6 +741,27 @@ pub(super) fn assemble(
         ));
     }
     for import in inputs.imports {
+        // A role's name gives a role only from a CRT or loader library
+        // (ruling N2): from any other it is a candidate naming the library.
+        if !crt_library(&import.library) {
+            let refusal = Refusal::note(
+                &format!("{} import slot {:#x}", import.kind, import.slot_rva),
+                format!(
+                    "imported as {}!{}: the name is {}'s, and {} is no CRT or loader library, so its import names no role",
+                    import.library, import.name, import.kind, import.library
+                ),
+                CRT_HELPER_CANDIDATE_REFUSED,
+            );
+            out.diagnostics.push(refusal.clone());
+            out.candidates.push(CrtHelperCandidate {
+                rva: import.slot_rva,
+                proposed: import.kind,
+                shape: AnchorShape::ImportCall,
+                anchor_sites: 0,
+                refusal,
+            });
+            continue;
+        }
         out.helpers.push(CrtHelper {
             body: HelperBody::Imported {
                 slot_rva: import.slot_rva,
@@ -867,14 +914,16 @@ fn decide(
                     return Ok(());
                 }
                 // A tail jump through an import decides a kind on the
-                // anchor path only when the import's name is the same role
-                // (review C1); else a candidate naming what failed.
+                // anchor path only when the import is a CRT or loader
+                // library's and its name is the same role (review C1,
+                // ruling N2), or the plain probe an aligning one hands on
+                // to (ruling N1); else a candidate naming what failed.
                 CertificateOutcome::Inferred {
                     kind: got,
                     effect,
                     reached,
                     ..
-                } if got == *kind && role_of_name(&reached, wide).as_ref() == Some(kind) => {
+                } if got == *kind && import_plays(kind, &reached, wide) => {
                     out.helpers
                         .push(helper(got, identity, effect, anchor_sites));
                     return Ok(());

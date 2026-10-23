@@ -778,7 +778,9 @@ pub struct CertificateRun {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CrtHelperCandidate {
-    /// The body.
+    /// The body; for an [`AnchorShape::ImportCall`] candidate (a role's
+    /// name imported from a library that is no CRT or loader library), the
+    /// import's IAT slot.
     pub rva: u32,
     /// The role its anchor proposed.
     pub proposed: CrtHelperKind,
