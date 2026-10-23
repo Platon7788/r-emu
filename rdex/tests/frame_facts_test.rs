@@ -934,6 +934,40 @@ fn codes_that_state_two_frames_are_refused() {
     assert_eq!(error.code(), "PE0329");
 }
 
+/// A machine frame, placed where it may be (the first code run), does not
+/// end the backward replay early: the replay's last checks still see codes
+/// that leave the stack pointer off the entry's (build slot, probe 7).
+/// Forward: `mov rbp, rsp; sub rsp, 16; mov rbp, rsp`, the body's rbp at
+/// −16; undone from the body, the first `SET_FPREG` puts the stack pointer
+/// at −16 again.
+#[test]
+fn a_machine_frame_does_not_end_the_replay_before_its_last_checks() {
+    let mut memory = memory();
+    put(
+        &mut memory,
+        0x3000,
+        &info(
+            1,
+            0,
+            8,
+            (RBP, 0),
+            &[
+                set_fpreg(8),
+                alloc_small(4, 0x10),
+                set_fpreg(2),
+                machframe(0, false),
+            ],
+            &[],
+        ),
+    );
+    let error = refusal(&memory, BASE, entry(0x1000, 0x1040, 0x3000));
+    assert!(
+        matches!(error, FrameFactsError::Inconsistent { .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.code(), "PE0329");
+}
+
 #[test]
 fn a_version_two_epilogue_larger_than_its_function_is_refused() {
     let mut memory = memory();
