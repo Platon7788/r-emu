@@ -120,6 +120,18 @@ pub fn peak_bound(file: &[u8], held: u64, bodies: u64) -> u64 {
     64 * held + 16 * file.len() as u64 + (32 << 10) * bodies + (16 << 20)
 }
 
+/// The peak heap of the image's import walk per byte held, which
+/// `crt_helpers` reads and does not own: every IAT slot (4 bytes on x86) is
+/// one `PeImport` holding its library's name and its own, each up to
+/// `MAX_IMPORT_NAME_LENGTH` (4,096) bytes and cloned per slot, so about
+/// 2 KiB of heap per byte held, doubled for the vector's growth. Fuzz run 2
+/// of `crt_helpers` (2026-10-23) found a 5,958-byte file holding 12,288
+/// bytes whose walk peaked at 26.6 MB (2,167 bytes per byte held): linear,
+/// with a constant a library name shared per descriptor would cut by about
+/// a thousand (ticket IMPORT-NAME-CLONES, task R22 S4 report).
+pub const IMPORT_PEAK_PER_BYTE: u64 =
+    2 * (2 * rdex::limits::MAX_IMPORT_NAME_LENGTH as u64 + 128) / 4;
+
 /// The cap of a shape (the answer's rule, stated again here).
 fn cap(shape: AnchorShape) -> usize {
     if shape == AnchorShape::SmallN {
@@ -245,8 +257,8 @@ fn judge(name: &str, file: &[u8], held: u64, door: &Door) -> Vec<String> {
     let peak = peak_bound(file, held, bodies);
     if door.usage.peak as u64 > peak {
         over.push(format!(
-            "{name}: held {} bytes at its peak, above {peak} (64 a byte held, 16 a byte of the file, 32 KiB an answered body, and 16 MiB)",
-            door.usage.peak
+            "{name}: held {} bytes at its peak, above {peak} (64 a byte held, 16 a byte of the file, 32 KiB an answered body, and 16 MiB; {held} held, {bodies} bodies, {} emulated)",
+            door.usage.peak, w.emulated
         ));
     }
     over
@@ -290,6 +302,18 @@ type Doors = (Vec<(&'static str, Door)>, Vec<String>);
 fn run_doors(image: &PeImage, map: &rdex::function_map::FunctionMap) -> Result<Doors, String> {
     let parsed = ParsedImage::new(image);
     let mut over = Vec::new();
+    // The import walk is `crt_helpers`' input, read once by the parsed
+    // image and held to its own bound ([`IMPORT_PEAK_PER_BYTE`]); the
+    // passes after it are measured on their own work.
+    let (_, imports) = measure(|| parsed.imports_with_notes().map(|i| i.0.len()).ok());
+    let held = super::image::held_pages(image);
+    let bound = IMPORT_PEAK_PER_BYTE * held + (16 << 20);
+    if imports.peak as u64 > bound {
+        over.push(format!(
+            "the import walk: held {} bytes at its peak, above {bound} ({IMPORT_PEAK_PER_BYTE} a byte held and 16 MiB)",
+            imports.peak
+        ));
+    }
     let named = door(
         "crt_helpers (named)",
         &parsed,

@@ -4970,6 +4970,53 @@ mod oracle {
         red
     }
 
+    /// Design §6, falsifier 3: the certificates' cost beside the function
+    /// map's own build, per L1 image (the map and each pass timed apart,
+    /// the fastest of three, and the counted work). Prints; red when the
+    /// named pass costs more than the map on any image.
+    pub(super) fn cost_beside_the_function_map() {
+        let Some(truths) = truths(Leg::L1) else {
+            return;
+        };
+        let fastest = |f: &dyn Fn()| {
+            (0..3)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    f();
+                    at.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        let mut red = Vec::new();
+        for t in truths {
+            let parsed = ParsedImage::new(&t.subject.image);
+            let map_time = fastest(&|| drop(FunctionMap::of_parsed(&parsed, None)));
+            let map = FunctionMap::of_parsed(&parsed, None);
+            let options = CrtHelperOptions::new().with_symbols(symbols_of(t));
+            let named = || drop(crt_helpers::crt_helpers(&parsed, &map, &options));
+            let named_time = fastest(&named);
+            let (_, work) = rdex::work_meter::measure(named);
+            eprintln!(
+                "{}: map {:.1} ms; named pass {:.1} ms ({:.2} of the map): read {} decoded {} emulated {}",
+                t.subject.label,
+                map_time.as_secs_f64() * 1e3,
+                named_time.as_secs_f64() * 1e3,
+                named_time.as_secs_f64() / map_time.as_secs_f64().max(1e-9),
+                work.bytes_read,
+                work.decoded,
+                work.emulated
+            );
+            if named_time > map_time {
+                red.push(format!(
+                    "{}: the named pass took {named_time:?}, more than the function map's {map_time:?}",
+                    t.subject.label
+                ));
+            }
+        }
+        assert!(red.is_empty(), "falsifier 3:\n{}", red.join("\n"));
+    }
+
     pub(super) fn both_passes_answer(leg: Leg) {
         let Some(truths) = truths(leg) else {
             return;
@@ -5975,6 +6022,15 @@ fn the_blind_pass_is_given_an_image_with_no_name_to_read() {
 #[test]
 fn an_update_of_one_l1_image_alone_is_not_red() {
     oracle::an_update_of_one_image_alone_is_not_red();
+}
+
+/// Off-line (it measures time): `cargo xtask host-lock -- cargo test -p
+/// rdex --release --test crt_helpers_oracle the_certificates_cost_less_than_the_function_map -- --ignored --nocapture`.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+#[ignore = "off-line: it measures time; run under cargo xtask host-lock"]
+fn the_certificates_cost_less_than_the_function_map() {
+    oracle::cost_beside_the_function_map();
 }
 
 /// Review M8: of the symbols that start at one address, the resolver

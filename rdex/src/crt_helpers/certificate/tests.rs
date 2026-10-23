@@ -572,6 +572,34 @@ fn an_x86_alloca_probe_moves_the_stack_pointer_by_exactly_the_size() {
     );
 }
 
+/// Fuzz finding (task R22 S4, `crt_helpers` run 2): a body run as an
+/// aligning probe that returns with the stack pointer **above** where it
+/// started. The refusal names the delta; it used to subtract past zero
+/// while writing it (a panic in a debug build).
+#[test]
+fn an_aligning_probe_that_moves_the_stack_pointer_up_is_refused() {
+    let up: Body = Box::new(|a, _| {
+        a.pop(ecx)?;
+        a.add(esp, 0x10)?;
+        a.push(ecx)?;
+        a.ret()
+    });
+    let image = image(false, &[up], 0);
+    for align in [8, 16] {
+        let refusal = refusal(&certify(
+            &image,
+            &[],
+            0,
+            CrtHelperKind::AllocaProbeAligned { align },
+        ));
+        assert!(
+            refusal.why.contains("it moved the stack pointer by 0x10"),
+            "{align}: {}",
+            refusal.why
+        );
+    }
+}
+
 /// Mutation probe 3 (design §3.6): an alloca probe one slot off either way
 /// is refused by its stack-pointer delta, not by its pages: a delta of the
 /// size ± 4 is not the role.

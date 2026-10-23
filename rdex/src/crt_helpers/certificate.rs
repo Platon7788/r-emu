@@ -605,13 +605,20 @@ fn probe_identity(kind: &CrtHelperKind, made: &Made, size: u64, wide: bool) -> R
             let after = (made.sp_before as i64 + delta) as u64;
             let wanted = made.sp_before - size;
             let align = u64::from(*align);
+            if after > made.sp_before {
+                // Up, not down (a fuzz finding: the message below used to
+                // subtract past zero here).
+                return Err(format!(
+                    "it moved the stack pointer by {delta:#x}, up: an aligning probe moves it down by the size rounded to a multiple of {align}"
+                ));
+            }
             if !after.is_multiple_of(align) || after > wanted || wanted - after >= align {
                 return Err(format!(
                     "it left the stack pointer {:#x} below the start for a size of {size:#x}: not the size rounded down to a multiple of {align}",
                     made.sp_before - after
                 ));
             }
-            after - width
+            after.saturating_sub(width)
         }
         _ => unreachable!("only the probe roles are judged here"),
     };
