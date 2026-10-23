@@ -1,6 +1,8 @@
 //! R21 S7: strict system reach ratchet; offline four-column measurement.
 //! RDEX_REQUIRE_PROBE_REACH=1 forbids a capability skip. Offline corpus
 //! records are separate, never read by the gate, and never written in a corpus.
+mod host_files;
+
 const STRICT: &str = "RDEX_REQUIRE_PROBE_REACH";
 const REACH_FUNCTIONS_PER_IMAGE: usize = 400;
 // 2026-10-24: sized after the median of three host-locked gate measurements.
@@ -248,6 +250,48 @@ mod measurement {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/probe_reach.recorded")
         }
     }
+    fn read_record(path: &Path, optional: bool) -> Value {
+        match host_files::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("invalid reach record {}: {error}", path.display())),
+            Err(failure)
+                if optional && failure.is_absent() && matches!(path.try_exists(), Ok(false)) =>
+            {
+                eprintln!(
+                    "no previous optional reach record: {failure}; collecting a new measurement"
+                );
+                json!({})
+            }
+            Err(failure) => panic!("cannot read reach record: {failure}"),
+        }
+    }
+    #[test]
+    fn record_read_preserves_failures_and_only_optional_absence_is_allowed() {
+        let missing = std::env::temp_dir().join(format!(
+            "rdex-reach-no-record-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert_eq!(read_record(&missing, true), json!({}));
+        let required = std::panic::catch_unwind(|| read_record(&missing, false)).unwrap_err();
+        let message = required.downcast_ref::<String>().expect("string panic");
+        assert!(message.contains(&missing.display().to_string()));
+        assert!(message.contains("NotFound"));
+        // A directory is not an absent optional record; its OS error stays fatal.
+        assert!(std::panic::catch_unwind(|| read_record(&std::env::temp_dir(), true)).is_err());
+        // Present but invalid data must not quietly reset the ratchet either.
+        let invalid = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let error = std::panic::catch_unwind(|| read_record(&invalid, true)).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("invalid reach record")
+        );
+    }
     fn write_record(path: &Path, value: &Value) {
         std::fs::write(
             path,
@@ -311,10 +355,9 @@ mod measurement {
         }
         assert!(!paths.is_empty(), "no selected images");
         let record_file = record_path(corpus.is_some());
-        let old: Value = std::fs::read_to_string(&record_file)
-            .ok()
-            .map(|s| serde_json::from_str(&s).expect("valid reach record"))
-            .unwrap_or(json!({}));
+        let optional_record =
+            corpus.is_some() || std::env::var("RDEX_PROBE_REACH_BLESS").as_deref() == Ok("1");
+        let old = read_record(&record_file, optional_record);
         let filtered = offline && std::env::var_os("RDEX_PROBE_REACH_IMAGES").is_some();
         let mode = if filtered {
             "selection"
