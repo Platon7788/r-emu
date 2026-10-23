@@ -38,6 +38,26 @@
 //! then `PATH`, then the stock install directory. A host with neither says
 //! so in a [`Skip`] whose `reason` names what was looked for and where.
 //!
+//! **A named MSVC toolset** ([`Target::with_msvc_toolset`], task R22 slice
+//! S0c) is built by a direct path builder rather than by `find_tool`'s
+//! choice: `find_tool` locates the Visual Studio install and the Windows
+//! SDK, and every path of its environment under the toolset it chose
+//! (`VC\Tools\MSVC\<version>`) is re-pointed at the named one's, whose
+//! `cl.exe` is then run. The environment is set per child with
+//! `Command::env`, never with a process-global `set_var`, so two toolsets
+//! build side by side in one test process. A toolset that is not
+//! installed, or whose tools or libraries for the width are missing, is a
+//! [`Skip`] naming the toolset and what was looked for.
+//!
+//! **clang-cl** ([`Toolchain::ClangClX64`], [`Toolchain::ClangClX86`]) is
+//! pinned to [`CLANG_CL_PATH`] and to LLVM [`CLANG_CL_MAJOR`]: another
+//! clang-cl on `PATH`, or another major there, is a [`Skip`] naming the
+//! pin, not a silent substitute. It compiles against the headers and links
+//! against the libraries of MSVC [`CLANG_CL_MSVC_TOOLSET`] for its width
+//! (x86 through `--target=i686-pc-windows-msvc`), with its own linker,
+//! `lld-link` (`-fuse-ld=lld`). That toolset's full version is in the
+//! banner, so it is in the cache key.
+//!
 //! # The cache, and why the flags are in its key
 //!
 //! Builds land under `target/cxx-fixtures/<key>/`, where `<key>` is the
@@ -74,7 +94,29 @@ pub enum Toolchain {
     MsvcX86,
     /// `clang++ --target=x86_64-w64-windows-gnu` with lld.
     ClangGnuX64,
+    /// `clang-cl --target=x86_64-pc-windows-msvc`, LLVM [`CLANG_CL_MAJOR`],
+    /// with the MSVC x64 libraries and `lld-link`.
+    ClangClX64,
+    /// `clang-cl --target=i686-pc-windows-msvc`, LLVM [`CLANG_CL_MAJOR`],
+    /// with the MSVC x86 libraries and `lld-link`.
+    ClangClX86,
 }
+
+/// The MSVC toolsets task R22's S0c matrix builds with, by `major.minor`.
+/// A host without one of them is a [`Skip`] naming it.
+pub const MSVC_TOOLSETS: &[&str] = &["14.44", "14.51", "14.52"];
+
+/// The MSVC toolset whose headers and libraries clang-cl uses: the one
+/// `find_tool` yields on the reference host, so a clang-cl row differs
+/// from that MSVC row by the compiler and the linker alone.
+pub const CLANG_CL_MSVC_TOOLSET: &str = "14.51";
+
+/// The clang-cl pin (task R22 §3.1): the stock LLVM install. The copy
+/// under Visual Studio is an alternative, not a second row.
+pub const CLANG_CL_PATH: &str = r"C:\Program Files\LLVM\bin\clang-cl.exe";
+
+/// The LLVM major clang-cl is pinned to: its banner must start with this.
+pub const CLANG_CL_MAJOR: &str = "clang version 22.";
 
 /// `/Od` or `/O2` (`-O0` or `-O2` for clang).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +150,11 @@ pub struct Target {
     /// Extra linker switches after [`MSVC_LINK_FLAGS`] (`/DYNAMICBASE:NO`,
     /// `/CETCOMPAT`); the later switch wins in `link.exe`. In the cache key.
     pub extra_link_flags: &'static [&'static str],
+    /// The MSVC toolset by `major.minor` (`"14.44"`), built by the direct
+    /// path builder; `None` is the toolset `find_tool` yields. For clang-cl
+    /// it names the toolset whose headers and libraries it uses. Ignored
+    /// for clang's gnu target. In the cache key through the banner.
+    pub msvc_toolset: Option<&'static str>,
 }
 
 impl Target {
@@ -118,6 +165,7 @@ impl Target {
         xfg: false,
         extra_compile_flags: &[],
         extra_link_flags: &[],
+        msvc_toolset: None,
     };
     /// `cl.exe` x86, `/Od`.
     pub const MSVC_X86: Target = Target {
@@ -126,6 +174,7 @@ impl Target {
         xfg: false,
         extra_compile_flags: &[],
         extra_link_flags: &[],
+        msvc_toolset: None,
     };
     /// clang for the gnu target, `-O0`.
     pub const CLANG_GNU_X64: Target = Target {
@@ -134,7 +183,35 @@ impl Target {
         xfg: false,
         extra_compile_flags: &[],
         extra_link_flags: &[],
+        msvc_toolset: None,
     };
+    /// clang-cl x64 (the pin), `/Od`, on MSVC [`CLANG_CL_MSVC_TOOLSET`].
+    pub const CLANG_CL_X64: Target = Target {
+        toolchain: Toolchain::ClangClX64,
+        opt: Opt::Debug,
+        xfg: false,
+        extra_compile_flags: &[],
+        extra_link_flags: &[],
+        msvc_toolset: Some(CLANG_CL_MSVC_TOOLSET),
+    };
+    /// clang-cl x86 (the pin), `/Od`, on MSVC [`CLANG_CL_MSVC_TOOLSET`].
+    pub const CLANG_CL_X86: Target = Target {
+        toolchain: Toolchain::ClangClX86,
+        opt: Opt::Debug,
+        xfg: false,
+        extra_compile_flags: &[],
+        extra_link_flags: &[],
+        msvc_toolset: Some(CLANG_CL_MSVC_TOOLSET),
+    };
+
+    /// The same build on the MSVC toolset `major.minor` (`"14.44"`),
+    /// through the direct path builder (module doc).
+    pub const fn with_msvc_toolset(self, toolset: &'static str) -> Target {
+        Target {
+            msvc_toolset: Some(toolset),
+            ..self
+        }
+    }
 
     /// The same toolchain at `/O2`.
     pub const fn optimized(self) -> Target {
@@ -174,12 +251,20 @@ impl Target {
     }
 
     fn label(self) -> String {
+        let toolset = match (self.toolchain, self.msvc_toolset) {
+            (Toolchain::MsvcX64 | Toolchain::MsvcX86, Some(toolset)) => format!("{toolset}-"),
+            _ => String::new(),
+        };
         format!(
-            "{}-{}{}",
+            "{}{toolset}{}-{}{}",
             match self.toolchain {
-                Toolchain::MsvcX64 => "msvc-x64",
-                Toolchain::MsvcX86 => "msvc-x86",
-                Toolchain::ClangGnuX64 => "clang-gnu-x64",
+                Toolchain::MsvcX64 | Toolchain::MsvcX86 => "msvc-",
+                Toolchain::ClangGnuX64 => "clang-gnu-",
+                Toolchain::ClangClX64 | Toolchain::ClangClX86 => "clang-cl-",
+            },
+            match self.toolchain {
+                Toolchain::MsvcX64 | Toolchain::ClangGnuX64 | Toolchain::ClangClX64 => "x64",
+                Toolchain::MsvcX86 | Toolchain::ClangClX86 => "x86",
             },
             match self.opt {
                 Opt::Debug => "Od",
@@ -381,6 +466,233 @@ fn find_msvc(target: &str) -> Result<Compiler, Skip> {
     Ok(Compiler { path, env, banner })
 }
 
+/// The MSVC toolset `toolset` (`major.minor`) for `target`, by the direct
+/// path builder (module doc): `find_tool`'s environment with every path
+/// under the toolset it chose re-pointed at the named one's. `arch` is the
+/// `bin\Hostx64\<arch>` and `lib\<arch>` directory name.
+fn find_msvc_toolset(target: &str, toolset: &str) -> Result<Compiler, Skip> {
+    let refuse = |what: String| Skip {
+        reason: format!("MSVC toolset {toolset} for {target}: {what}"),
+    };
+    let tool = cc::windows_registry::find_tool(target, "cl.exe").ok_or_else(|| {
+        refuse(format!(
+            "cc::windows_registry::find_tool({target:?}, \"cl.exe\") found no Visual Studio with the C++ toolset for that target, so there is no install to look in"
+        ))
+    })?;
+    // `<install>\VC\Tools\MSVC\<version>\bin\Host<host>\<arch>\cl.exe`.
+    let chosen_by_find_tool = tool
+        .path()
+        .ancestors()
+        .find(|dir| {
+            dir.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("MSVC"))
+        })
+        .ok_or_else(|| {
+            refuse(format!(
+                "find_tool's cl.exe {} is not under a VC\\Tools\\MSVC\\<version> directory (a developer prompt's PATH?), so the toolsets beside it cannot be found",
+                tool.path().display()
+            ))
+        })?
+        .to_path_buf();
+    let root = chosen_by_find_tool
+        .parent()
+        .expect("found as a child of MSVC")
+        .to_path_buf();
+    let mut installed: Vec<String> = std::fs::read_dir(&root)
+        .map_err(|error| refuse(format!("reading {}: {error}", root.display())))?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    installed.sort_by_key(|name| version_key(name));
+    let version = installed
+        .iter()
+        .rev()
+        .find(|name| name.starts_with(&format!("{toolset}.")))
+        .cloned()
+        .ok_or_else(|| {
+            refuse(format!(
+                "not installed under {} (installed: {}); install it from the Visual Studio Installer's individual components",
+                root.display(),
+                installed.join(", ")
+            ))
+        })?;
+    let chosen = root.join(&version);
+    let repoint = |path: &Path| -> PathBuf {
+        match path.strip_prefix(&chosen_by_find_tool) {
+            Ok(rest) => chosen.join(rest),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let path = repoint(tool.path());
+    if !path.is_file() {
+        return Err(refuse(format!(
+            "{version} has no {}: its build tools for this width are not installed",
+            path.display()
+        )));
+    }
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+    for (key, value) in tool.env() {
+        let mut paths = Vec::new();
+        for entry in std::env::split_paths(value) {
+            let moved = repoint(&entry);
+            // ATL/MFC is an optional component no fixture uses (14.44 is
+            // installed here without it): its directories are left out.
+            let optional = moved
+                .strip_prefix(&chosen)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(|first| {
+                    first
+                        .as_os_str()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case("atlmfc")
+                });
+            if moved != entry && !moved.is_dir() && optional {
+                continue;
+            }
+            if moved != entry && !moved.is_dir() {
+                return Err(refuse(format!(
+                    "{version} has no {} (its {} for this width are not installed)",
+                    moved.display(),
+                    key.to_string_lossy()
+                )));
+            }
+            paths.push(moved);
+        }
+        let joined = std::env::join_paths(paths)
+            .map_err(|error| refuse(format!("joining {}: {error}", key.to_string_lossy())))?;
+        env.push((key.clone(), joined));
+    }
+    let mut install_dir = chosen.clone().into_os_string();
+    install_dir.push("\\");
+    env.push(("VCToolsInstallDir".into(), install_dir));
+    env.push(("VCToolsVersion".into(), version.clone().into()));
+    let banner = msvc_banner(&path, &env)?;
+    // The compiler's own number is not the directory's (14.44.35207 holds
+    // 19.44.35229); the minor is what names the toolset.
+    let minor = toolset.split('.').nth(1).unwrap_or(toolset);
+    if !banner.contains(&format!(" 19.{minor}.")) {
+        return Err(refuse(format!(
+            "{} says `{banner}`, which is not toolset {version}'s compiler",
+            path.display()
+        )));
+    }
+    Ok(Compiler { path, env, banner })
+}
+
+/// `14.44.35207` as numbers, so `14.9` sorts before `14.44`.
+fn version_key(name: &str) -> Vec<u64> {
+    name.split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+/// `cl.exe`'s banner (no arguments: it prints it on stderr and exits),
+/// reduced to what names the compiler: `Microsoft C/C++ 19.44.35229 x64`.
+/// The line is localised per toolset on one host (`Version 19.51…`, or
+/// `версии 19.44…` in the console's OEM code page), so it is found by
+/// `C/C++` and read for its version number and target, not for a word.
+fn msvc_banner(
+    path: &Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<String, Skip> {
+    let mut command = Command::new(path);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().map_err(|error| Skip {
+        reason: format!("{} could not be run: {error}", path.display()),
+    })?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    let Some(line) = text.lines().find(|line| line.contains("C/C++")) else {
+        return Ok("(no banner)".to_string());
+    };
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let version = words.iter().find(|word| {
+        let parts: Vec<&str> = word.split('.').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let arch = words
+        .iter()
+        .rev()
+        .find(|word| matches!(**word, "x64" | "x86" | "ARM64" | "ARM"));
+    Ok(match (version, arch) {
+        (Some(version), Some(arch)) => format!("Microsoft C/C++ {version} {arch}"),
+        _ => line.trim().to_string(),
+    })
+}
+
+/// The pinned clang-cl ([`CLANG_CL_PATH`], LLVM [`CLANG_CL_MAJOR`]) with
+/// the environment of MSVC `toolset` for `target`. The banner carries the
+/// toolset's version, so the libraries are in the cache key.
+fn find_clang_cl(target: &str, toolset: Option<&str>) -> Result<Compiler, Skip> {
+    let path = PathBuf::from(CLANG_CL_PATH);
+    if !path.is_file() {
+        return Err(Skip {
+            reason: format!(
+                "the pinned clang-cl {CLANG_CL_PATH} is not installed (task R22 pins the stock LLVM install, {CLANG_CL_MAJOR}x)"
+            ),
+        });
+    }
+    let output = Command::new(&path)
+        .arg("--version")
+        .output()
+        .map_err(|error| Skip {
+            reason: format!("{CLANG_CL_PATH} could not be run: {error}"),
+        })?;
+    let clang = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("(no banner)")
+        .trim()
+        .to_string();
+    if !clang.starts_with(CLANG_CL_MAJOR) {
+        return Err(Skip {
+            reason: format!("{CLANG_CL_PATH} says `{clang}`, not the pinned `{CLANG_CL_MAJOR}x`"),
+        });
+    }
+    let msvc = match toolset {
+        Some(toolset) => find_msvc_toolset(target, toolset)?,
+        None => find_msvc(target)?,
+    };
+    let version = msvc
+        .env
+        .iter()
+        .find(|(key, _)| key == "VCToolsVersion")
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| msvc.banner.clone());
+    Ok(Compiler {
+        path,
+        env: msvc.env,
+        banner: format!("{clang}; MSVC libraries {version}"),
+    })
+}
+
+/// The compiler for `target`.
+fn compiler_for(target: Target) -> Result<Compiler, Skip> {
+    match (target.toolchain, target.msvc_toolset) {
+        (Toolchain::MsvcX64, None) => find_msvc("x86_64-pc-windows-msvc"),
+        (Toolchain::MsvcX86, None) => find_msvc("i686-pc-windows-msvc"),
+        (Toolchain::MsvcX64, Some(toolset)) => find_msvc_toolset("x86_64-pc-windows-msvc", toolset),
+        (Toolchain::MsvcX86, Some(toolset)) => find_msvc_toolset("i686-pc-windows-msvc", toolset),
+        (Toolchain::ClangGnuX64, _) => find_clang(),
+        (Toolchain::ClangClX64, toolset) => find_clang_cl("x86_64-pc-windows-msvc", toolset),
+        (Toolchain::ClangClX86, toolset) => find_clang_cl("i686-pc-windows-msvc", toolset),
+    }
+}
+
+/// Whether this host can build `target`: the compiler it needs is found,
+/// or the [`Skip`] that says why not. Nothing is built.
+pub fn probe(target: Target) -> Result<String, Skip> {
+    compiler_for(target)
+        .map(|compiler| format!("{} — {}", compiler.path.display(), compiler.banner))
+}
+
 fn find_clang() -> Result<Compiler, Skip> {
     let (path, banner) = find_llvm_tool("clang++.exe")?;
     Ok(Compiler {
@@ -447,8 +759,21 @@ pub fn find_llvm_tool(file_name: &str) -> Result<(PathBuf, String), Skip> {
 fn flags(target: Target, source: &Path) -> Vec<String> {
     let is_cxx = source.extension().and_then(|e| e.to_str()) == Some("cpp");
     match target.toolchain {
-        Toolchain::MsvcX64 | Toolchain::MsvcX86 => {
-            let mut flags = vec![
+        Toolchain::MsvcX64 | Toolchain::MsvcX86 | Toolchain::ClangClX64 | Toolchain::ClangClX86 => {
+            let mut flags = match target.toolchain {
+                // clang-cl's own spelling first: the target, and its linker
+                // named rather than left to the install's default.
+                Toolchain::ClangClX64 => vec![
+                    "--target=x86_64-pc-windows-msvc".to_string(),
+                    "-fuse-ld=lld".to_string(),
+                ],
+                Toolchain::ClangClX86 => vec![
+                    "--target=i686-pc-windows-msvc".to_string(),
+                    "-fuse-ld=lld".to_string(),
+                ],
+                _ => Vec::new(),
+            };
+            flags.extend([
                 "/nologo".to_string(),
                 "/LD".to_string(),
                 "/Zi".to_string(),
@@ -456,7 +781,7 @@ fn flags(target: Target, source: &Path) -> Vec<String> {
                 "/guard:cf".to_string(),
                 "/MD".to_string(),
                 "/W4".to_string(),
-            ];
+            ]);
             if is_cxx {
                 flags.push("/EHsc".to_string());
             }
@@ -554,11 +879,7 @@ pub fn cache_directory(source: &str, target: Target) -> Result<PathBuf, Skip> {
     let source_path = source_path(source);
     let source_bytes = std::fs::read(&source_path)
         .unwrap_or_else(|error| panic!("reading {}: {error}", source_path.display()));
-    let compiler = match target.toolchain {
-        Toolchain::MsvcX64 => find_msvc("x86_64-pc-windows-msvc")?,
-        Toolchain::MsvcX86 => find_msvc("i686-pc-windows-msvc")?,
-        Toolchain::ClangGnuX64 => find_clang()?,
-    };
+    let compiler = compiler_for(target)?;
     let flags = flags(target, &source_path);
     let key = cache_key(&source_bytes, &flags, &link_flags(target), &compiler);
     let stem = source_path
@@ -575,11 +896,7 @@ pub fn cache_directory(source: &str, target: Target) -> Result<PathBuf, Skip> {
 /// compiles nothing and says `cached: true`.
 pub fn build(source: &str, target: Target) -> Result<Built, Skip> {
     let source_path = source_path(source);
-    let compiler = match target.toolchain {
-        Toolchain::MsvcX64 => find_msvc("x86_64-pc-windows-msvc")?,
-        Toolchain::MsvcX86 => find_msvc("i686-pc-windows-msvc")?,
-        Toolchain::ClangGnuX64 => find_clang()?,
-    };
+    let compiler = compiler_for(target)?;
     let flags = flags(target, &source_path);
     let stem = source_path
         .file_stem()
@@ -638,7 +955,7 @@ pub fn build(source: &str, target: Target) -> Result<Built, Skip> {
     command.current_dir(&directory);
     command.args(&flags);
     match target.toolchain {
-        Toolchain::MsvcX64 | Toolchain::MsvcX86 => {
+        Toolchain::MsvcX64 | Toolchain::MsvcX86 | Toolchain::ClangClX64 | Toolchain::ClangClX86 => {
             command.arg(format!("/Fo{}\\", directory.display()));
             command.arg(format!(
                 "/Fd{}",

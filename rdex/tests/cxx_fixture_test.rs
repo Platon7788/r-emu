@@ -776,3 +776,77 @@ fn the_strict_variable_turns_a_missing_compiler_into_a_panic_naming_it() {
     // And the quiet path is quiet.
     cxx_fixture::skip_decision(REQUIRE_CXX_FIXTURES, false, "no cl.exe for the test");
 }
+
+/// Task R22 slice S0c: every listed MSVC toolset, and the pinned clang-cl,
+/// is found at both widths and builds a fixture, each with its own
+/// compiler: the direct path builder really runs the named toolset's
+/// `cl.exe` (its banner says that toolset's `19.<minor>`), and its build
+/// lands under its own key. A host without one is a skip naming the
+/// toolset, and a failure under the strict variable.
+#[test]
+fn every_listed_toolset_and_the_clang_cl_pin_build_a_fixture() {
+    let mut targets: Vec<(String, Target)> = Vec::new();
+    for &toolset in cxx_fixture::MSVC_TOOLSETS {
+        targets.push((
+            format!("msvc {toolset} x64"),
+            Target::MSVC_X64.with_msvc_toolset(toolset),
+        ));
+        targets.push((
+            format!("msvc {toolset} x86"),
+            Target::MSVC_X86.with_msvc_toolset(toolset),
+        ));
+    }
+    targets.push(("clang-cl x64".to_string(), Target::CLANG_CL_X64));
+    targets.push(("clang-cl x86".to_string(), Target::CLANG_CL_X86));
+    let mut dlls = BTreeSet::new();
+    for (name, target) in targets {
+        let Some(built) = build_or_skip("switches.c", target) else {
+            return;
+        };
+        if let Some(toolset) = target.msvc_toolset
+            && name.starts_with("msvc")
+        {
+            let minor = toolset.split('.').nth(1).expect("major.minor");
+            assert!(
+                built.compiler.contains(&format!(" 19.{minor}.")),
+                "{name}: built by `{}`, not toolset {toolset}'s compiler",
+                built.compiler
+            );
+        } else {
+            assert!(
+                built.compiler.contains(cxx_fixture::CLANG_CL_MAJOR),
+                "{name}: built by `{}`, not the pinned clang-cl",
+                built.compiler
+            );
+        }
+        let is_64_bit = name.ends_with("x64");
+        let bytes = built.bytes();
+        let image = PeImage::load(&bytes).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert_eq!(image.is_64_bit(), is_64_bit, "{name}: the wrong width");
+        assert!(
+            dlls.insert(built.dll.clone()),
+            "{name}: {} is another toolchain's build: the key does not tell them apart",
+            built.dll.display()
+        );
+    }
+}
+
+/// A toolset the host does not have is a skip that names it and the
+/// toolsets it does have, never another toolset's compiler in its place.
+#[test]
+fn a_missing_toolset_is_refused_by_name() {
+    let target = Target::MSVC_X64.with_msvc_toolset("14.99");
+    match cxx_fixture::probe(target) {
+        Ok(compiler) => panic!("toolset 14.99 was found: {compiler}"),
+        Err(skip) => {
+            eprintln!("{}", skip.reason);
+            // On a host with no Visual Studio at all the reason says so
+            // instead; either way it names the toolset asked for.
+            assert!(
+                skip.reason.contains("MSVC toolset 14.99"),
+                "the refusal does not name the toolset: {}",
+                skip.reason
+            );
+        }
+    }
+}
