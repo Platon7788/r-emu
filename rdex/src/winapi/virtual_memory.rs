@@ -191,7 +191,7 @@ const DEFAULT_SEARCH_SPAN: u64 = DEFAULT_HEAP_BASE - DEFAULT_VIRTUAL_BASE;
 pub use crate::limits::MAX_REGION_SCAN_BYTES;
 
 /// One `VirtualAlloc` reservation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Reservation {
     /// Page-rounded length, which is what `VirtualQuery` walks.
     size: u64,
@@ -212,7 +212,9 @@ struct Reservation {
 /// rights; this is the authority on what is *reserved*, which the engine has no
 /// concept of. Keeping the two apart is what lets a reserved-but-uncommitted
 /// page be a fault rather than a silently readable zero page.
-#[derive(Debug)]
+///
+/// `Clone` (task R21): restored before every function probe.
+#[derive(Debug, Clone)]
 pub struct VirtualRegions {
     reservations: BTreeMap<u64, Reservation>,
     /// Lowest address `VirtualAlloc(NULL, …)` will consider.

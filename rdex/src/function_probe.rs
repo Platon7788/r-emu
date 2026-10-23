@@ -2,9 +2,12 @@
 //! request R21, a per-function check of a static summary ("saves `rbx`",
 //! "pops 8", "reads `rcx`") against an execution of the real bytes.
 //!
-//! Behind the `oracle` feature, off by default: an oracle for a consumer's
-//! summaries, not a reader. The gate builds and runs it
-//! (`--features rdex/oracle` in its `clippy` and `test` steps).
+//! The types here are compiled in every feature shape (the coordinator's
+//! ruling at S0: the facade names them without a `cfg`). The environment and
+//! the doors — [`ProbeEnvironment::new`], `probe_function`,
+//! `probe_function_with` — are behind the `oracle` feature, off by default:
+//! an oracle for a consumer's summaries, not a reader. The gate builds and
+//! runs them (`--features rdex/oracle` in its `clippy` and `test` steps).
 //!
 //! # What a report states
 //!
@@ -14,13 +17,15 @@
 //! ([`ProbeEnding`]), and a cancel is never a report
 //! ([`ProbeRefusal::Cancelled`]).
 //!
-//! # Where this stands (task R21, slice S0)
+//! # Where this stands (task R21, slice S1)
 //!
-//! This slice holds the vocabulary: the input, the limits with their
-//! ceilings (`rdex::limits`, `PROBE_*`), the report, the endings, the
-//! refusals and the finding codes (`PE0336`..`PE0347`). The environment that
-//! runs a probe, and the doors `probe_function` and `probe_function_with`,
-//! are slice S1's. Until then nothing here constructs a report.
+//! The environment is built once per process and image: the executor, the
+//! Windows environment with its shims, the image's import slots bound to
+//! trampolines, a scratch arena, and a snapshot every probe is restored
+//! from. A run reports `Returned`, `StepLimit`, `UnmappedAccess`,
+//! `GuestException` or `EngineStopped`, and a cancel refuses. Calls through
+//! imports run their shims but are not yet logged, modelled or poisoned
+//! (slice S2); every register's provenance is `Run` until then.
 //!
 //! # Not `Send`
 //!
@@ -63,24 +68,32 @@ use crate::pe_imports::PeImport;
 use crate::piece_memory::AddressWidth;
 use crate::process_trait::ProcessTrait;
 
+#[cfg(feature = "oracle")]
+mod run;
+#[cfg(feature = "oracle")]
+pub use run::{probe_function, probe_function_with};
+
 #[cfg(test)]
 mod tests;
 
 // --- the environment ------------------------------------------------------
 
-/// The guest environment probes run in: built once per process and image,
-/// restored before every probe. One per thread (not `Send`, see the module
-/// doc). Built by slice S1.
+/// The guest environment probes run in: built once per process and image
+/// (`ProbeEnvironment::new`, feature `oracle`), restored before every probe.
+/// One per thread (not `Send`, see the module doc).
 #[non_exhaustive]
 pub struct ProbeEnvironment<'p> {
     /// The process the image is probed in.
-    #[expect(
-        dead_code,
-        reason = "slice S1 builds the environment over the process; S0 holds the shape"
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "only the oracle feature builds an environment")
     )]
     process: &'p dyn ProcessTrait,
     /// Every IAT slot of the probed image, as bound.
     slots: Vec<ProbeImportSlot>,
+    /// The executor, the snapshot and the arena (feature `oracle`).
+    #[cfg(feature = "oracle")]
+    state: Box<run::EnvState<'p>>,
 }
 
 impl ProbeEnvironment<'_> {
@@ -189,13 +202,22 @@ pub enum NameAgreement {
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct ProbeOptions {
-    /// Read by the probe door (slice S1).
+    /// Read by the probe door.
     cancel: Option<CancelProbe>,
     /// Read by the x86 pop derivation (slice S4).
     disk_images: Option<DiskImageOptions>,
 }
 
 impl ProbeOptions {
+    /// The caller's cancel probe.
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "read by the oracle feature's door")
+    )]
+    pub(crate) fn cancel(&self) -> Option<&CancelProbe> {
+        self.cancel.as_ref()
+    }
+
     /// No cancel, no disk images.
     pub fn new() -> Self {
         ProbeOptions::default()
@@ -243,6 +265,66 @@ pub struct ProbeInput<'a> {
     pub run_id: Option<String>,
 }
 
+impl<'a> ProbeInput<'a> {
+    /// A probe of the function at `entry_va` under `abi`, with no arguments,
+    /// the default sentinels and limits, and [`UnmodelledPolicy::Stop`].
+    pub fn new(entry_va: u64, abi: ProbeAbi) -> Self {
+        ProbeInput {
+            entry_va,
+            abi,
+            args: Vec::new(),
+            sentinels: ProbeSentinels::default(),
+            limits: ProbeLimits::default(),
+            unmodelled: UnmodelledPolicy::Stop,
+            crt_helpers: None,
+            import_pops: None,
+            run_id: None,
+        }
+    }
+
+    /// The arguments, in declaration order.
+    pub fn with_args(mut self, args: Vec<ProbeArg>) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// The entry values of every non-argument register and slot.
+    pub fn with_sentinels(mut self, sentinels: ProbeSentinels) -> Self {
+        self.sentinels = sentinels;
+        self
+    }
+
+    /// The run's bounds.
+    pub fn with_limits(mut self, limits: ProbeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// What a call to an import with no model does.
+    pub fn with_unmodelled(mut self, unmodelled: UnmodelledPolicy) -> Self {
+        self.unmodelled = unmodelled;
+        self
+    }
+
+    /// The image's CRT helpers (R22).
+    pub fn with_crt_helpers(mut self, crt_helpers: &'a CrtHelpers) -> Self {
+        self.crt_helpers = Some(crt_helpers);
+        self
+    }
+
+    /// x86: the stack pops the caller knows.
+    pub fn with_import_pops(mut self, import_pops: &'a ImportPops) -> Self {
+        self.import_pops = Some(import_pops);
+        self
+    }
+
+    /// The run's id, instead of the derived one.
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+}
+
 /// A calling convention.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +366,57 @@ pub struct ProbeSentinels {
     /// Sentinel words above the argument area; at most
     /// `PROBE_MAX_STACK_WORDS`.
     pub stack_words: u16,
+}
+
+/// The entry slots, by index: GPR `n` is slot `n` (0..16), stack word `k`
+/// is [`STACK_SLOT_BASE`]` + k`, argument slot `j` is
+/// [`ARG_SLOT_BASE`]` + j`, and (plain values only) x64 home word `h` is
+/// [`HOME_SLOT_BASE`]` + h`.
+pub const STACK_SLOT_BASE: u8 = 16;
+/// The first argument slot's index; see [`STACK_SLOT_BASE`].
+pub const ARG_SLOT_BASE: u8 = 80;
+/// The first x64 home-area word's index; see [`STACK_SLOT_BASE`].
+pub const HOME_SLOT_BASE: u8 = 112;
+/// How many slots have a scratch page in the probe arena: 16 GPRs, 64 stack
+/// words and 32 argument slots. The home area has none (task R21 S1: the
+/// design names no value for it; it takes its plain value under both kinds).
+pub const SCRATCH_SLOTS: u8 = 112;
+
+/// The plain sentinel of slot `n` at 64 bits: R22's
+/// `0x5EED_0000_5EED_0000 | n << 8`. The x86 value is its low 32 bits,
+/// `0x5EED_0000 | n << 8`. Every slot index is below 256, so the values are
+/// pairwise distinct at both widths (the design's M-4).
+pub const fn plain_sentinel(n: u8) -> u64 {
+    0x5EED_0000_5EED_0000 | (n as u64) << 8
+}
+
+/// The literal pattern of XMM register `k`, both sentinel kinds: four
+/// `0x5EED_0000` lanes, the register's number `0x10 + k` in the second
+/// byte of the low and of the third lane.
+pub const fn xmm_sentinel(k: u8) -> u128 {
+    let n = (0x10 + k as u128) << 8;
+    0x5EED_0000_5EED_0000_5EED_0000_5EED_0000 | n | n << 64
+}
+
+/// The scratch pointer of slot `i`: the middle of its own zeroed 4 KiB page
+/// of the probe arena, each slot page followed by an unmapped guard page
+/// (the design's R3-3).
+pub const fn scratch_pointer(arena_base: u64, i: u8) -> u64 {
+    arena_base + (i as u64) * 0x2000 + 0x800
+}
+
+impl Default for ProbeSentinels {
+    /// [`SentinelKind::ScratchPointers`], the 16 plain GPR values of
+    /// [`plain_sentinel`], the 16 XMM patterns of [`xmm_sentinel`], and 8
+    /// stack words. Hand-written: a derived default would give empty tables.
+    fn default() -> Self {
+        ProbeSentinels {
+            kind: SentinelKind::ScratchPointers,
+            plain_gpr: (0..16).map(|n| (n, plain_sentinel(n))).collect(),
+            xmm: (0..16).map(|k| (k, xmm_sentinel(k))).collect(),
+            stack_words: 8,
+        }
+    }
 }
 
 /// What a sentinel register or slot holds at entry.
@@ -810,6 +943,8 @@ pub enum ProbeLimitName {
     MaxWritesRecorded,
     /// `max_calls_recorded`.
     MaxCallsRecorded,
+    /// `ProbeSentinels::stack_words` (ceiling `PROBE_MAX_STACK_WORDS`).
+    StackWords,
 }
 
 /// Why the environment is not ready.
@@ -822,4 +957,11 @@ pub enum EnvironmentCause {
     SentinelsMapped,
     /// No offset clears the poison range of every mapped address.
     PoisonMapped,
+    /// The executor, the Windows environment, the binding or the arena
+    /// could not be built.
+    #[non_exhaustive]
+    Build {
+        /// What failed, as the layer below reported it.
+        message: String,
+    },
 }

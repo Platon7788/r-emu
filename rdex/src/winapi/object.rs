@@ -652,7 +652,10 @@ pub enum CloseOutcome {
 /// only for objects that have one. Handles seeded from a dump sit below
 /// [`FIRST_OBJECT_HANDLE`], where the index does not reach, and keep a small
 /// map of their own.
-#[derive(Debug)]
+///
+/// `Clone` (task R21): restored before every function probe, so a probe that
+/// closes a handle the environment holds leaves it open for the next one.
+#[derive(Debug, Clone)]
 pub struct HandleTable {
     /// How many handle values the numbering has issued: the next handle is
     /// the one at this index, `FIRST_OBJECT_HANDLE + 4 * next_index`.

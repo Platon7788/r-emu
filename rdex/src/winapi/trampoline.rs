@@ -70,6 +70,7 @@ const TRAP_OPCODE: u8 = 0xCC;
 /// that is [`Trampolines::declare`](Trampolines), the import a guest may
 /// resolve but may not call. Calling one fails naming the API before any stack
 /// arithmetic happens, so there is no pop to get right and nothing to invent.
+#[derive(Clone)]
 struct Slot {
     name: String,
     /// How many bytes this API's callee pops in a 32-bit guest, or `None` for
@@ -78,6 +79,10 @@ struct Slot {
 }
 
 /// The reserved page and the name that owns each slot in it.
+///
+/// `Clone` (task R21): the function probe restores the table a run's
+/// `GetProcAddress` may have grown, from a copy taken before the run.
+#[derive(Clone)]
 pub struct Trampolines {
     base: u64,
     /// Bytes of address space the region occupies. A whole number of pages,

@@ -269,7 +269,9 @@ pub enum RegisterRefusal {
 /// critical-section structures: `REGHANDLE` is opaque on Windows too — nothing
 /// documents a layout behind it — so there is no field a guest could read and
 /// no reason to invent one.
-#[derive(Debug)]
+///
+/// `Clone` (task R21): restored before every function probe.
+#[derive(Debug, Clone)]
 pub struct EtwProviders {
     /// Live handle to the provider GUID it was registered with, as raw bytes.
     ///

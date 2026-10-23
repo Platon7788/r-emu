@@ -193,6 +193,30 @@ pub(crate) fn check_split(build: &str, run: &str, floor: usize) -> Result<usize,
     Ok(built.len())
 }
 
+/// R21: a matching list of binaries cannot detect a module compiled out
+/// inside the rdex lib. The workspace gate must actually run this canary.
+/// Do not condition this check on the feature argument: losing the feature
+/// at a launch seam is exactly the failure this check must catch.
+fn check_oracle_canary(build: &str, run: &str) -> Result<(), String> {
+    const CANARY: &str = "function_probe::run::tests::t_r1_returns_its_first_argument";
+    if !build.lines().any(|line| {
+        after_status(line, "Executable").is_some_and(|rest| {
+            rest.starts_with("unittests src") && rest.replace('\\', "/").contains("/rdex-")
+        })
+    }) {
+        return Err("the oracle-gated target rdex's lib is absent from the Executable list".into());
+    }
+    if !run
+        .lines()
+        .any(|line| line == format!("test {CANARY} ... ok"))
+    {
+        return Err(format!(
+            "the oracle runtime canary `{CANARY}` did not pass: the module was not run, was filtered out or was compiled without oracle"
+        ));
+    }
+    Ok(())
+}
+
 /// Builds `args` with `--no-run`, then runs `args` under the host lock
 /// (unless `mode` says not to), and checks the halves against each other.
 pub(crate) fn run_test_split(
@@ -246,6 +270,9 @@ pub(crate) fn run_test_split(
     if status.success() {
         let binaries =
             check_split(&build, &captured, binary_floor(args)).map_err(TestRunError::Refused)?;
+        if step == "gate: test" {
+            check_oracle_canary(&build, &captured).map_err(TestRunError::Refused)?;
+        }
         eprintln!(
             "test-run: `cargo {}` built {binaries} binaries (floor {}), and the run ran exactly those and compiled nothing",
             args.join(" "),
@@ -276,6 +303,32 @@ mod tests {
 
     const BUILD: &str = "   Compiling rdex v0.1.0 (D:\\wgl\\rdex)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 55s\n  Executable unittests src/lib.rs (D:/tgl\\debug\\deps\\rdex-0a.exe)\n  Executable tests\\pointer_tables_budget_test.rs (D:/tgl\\debug\\deps\\pointer_tables_budget_test-57.exe)\n";
     const RUN: &str = "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.9s\n     Running unittests src/lib.rs (D:/tgl\\debug\\deps\\rdex-0a.exe)\n\nrunning 3 tests\ntest result: ok. 3 passed\n     Running tests\\pointer_tables_budget_test.rs (D:/tgl\\debug\\deps\\pointer_tables_budget_test-57.exe)\ntest result: ok. 16 passed\n   Doc-tests rdex\n";
+
+    #[test]
+    fn the_oracle_canary_must_run_even_when_the_binary_lists_agree() {
+        assert!(check_split(BUILD, RUN, 2).is_ok());
+        assert!(
+            check_oracle_canary(BUILD, RUN)
+                .unwrap_err()
+                .contains("runtime canary")
+        );
+        let passed = format!(
+            "{RUN}test function_probe::run::tests::t_r1_returns_its_first_argument ... ok\n"
+        );
+        assert_eq!(check_oracle_canary(BUILD, &passed), Ok(()));
+        assert!(
+            check_oracle_canary(
+                BUILD,
+                &passed.replace("argument ... ok", "argument ... ignored")
+            )
+            .is_err()
+        );
+        assert!(
+            check_oracle_canary(&BUILD.replace("rdex-", "other-"), &passed)
+                .unwrap_err()
+                .contains("Executable list")
+        );
+    }
 
     #[test]
     fn no_run_goes_before_the_harness_separator() {

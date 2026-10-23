@@ -874,6 +874,40 @@ impl AddressSpaceLayout {
         Ok(self)
     }
 
+    /// The base of a `size`-byte region below the stack band, clear of the
+    /// process, of every band and of every mapped page, by the search the
+    /// placed bands use ([`highest_free_top`], keeping [`PLACEMENT_GUARD`]
+    /// under every band, no lower than the placement floor). Task R21: the
+    /// function probe's scratch arena, which is not a band of the layout (a
+    /// seventh band would change [`bands`](Self::bands)' public shape) but
+    /// is placed by the same rule.
+    #[cfg_attr(
+        not(feature = "oracle"),
+        expect(dead_code, reason = "only the function probe places an arena")
+    )]
+    pub(crate) fn free_region_below_bands(
+        &self,
+        process: &dyn crate::ProcessTrait,
+        size: u64,
+        is_mapped: impl Fn(u64) -> bool,
+    ) -> Result<u64> {
+        let size = size.next_multiple_of(remu64::DEFAULT_PAGE_SIZE);
+        let floor = self.placement_floor();
+        let preferred_top = self.stack.base.saturating_sub(PLACEMENT_GUARD);
+        let mut obstacles: Vec<(u64, u64)> = self
+            .bands()
+            .into_iter()
+            .map(|band| (band.base.saturating_sub(PLACEMENT_GUARD), band.end()))
+            .collect();
+        obstacles.extend(occupied_by(process));
+        let Some(top) = highest_free_top(preferred_top, size, floor, &obstacles, is_mapped) else {
+            bail!(
+                "there is no room for a {size:#x}-byte region between the floor {floor:#x} and {preferred_top:#x}, below the stack band"
+            );
+        };
+        Ok(top - size)
+    }
+
     /// The other band whose base lies less than [`PLACEMENT_GUARD`] above the
     /// end of `band`, if there is one — a band that `band` would sit flush
     /// against, or nearly so. [`validate`](Self::validate) checks overlap

@@ -181,9 +181,9 @@ mod sandbox;
 // the answer's shape, answering nothing, so its oracle lands red by name).
 pub mod crt_helpers;
 // Task R21: one function run on synthetic inputs and reported (VectRE's
-// R21), behind the off-by-default `oracle` feature (slice S0: the
-// vocabulary; the environment and the doors are S1's).
-#[cfg(feature = "oracle")]
+// R21). The vocabulary is compiled in every shape, so the facade can name it
+// without a `cfg`; the environment and the doors are behind the
+// off-by-default `oracle` feature (the coordinator's ruling at S0).
 pub mod function_probe;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};

@@ -62,6 +62,10 @@ const INSTALL_PROBE_ATTEMPTS: u64 = 64;
 /// The handle the guest gets back from `GetProcessHeap` is the region's base
 /// address, so a `HeapAlloc` whose `hHeap` came from somewhere else is caught
 /// rather than silently serviced.
+///
+/// `Clone` (task R21): the function probe restores the heap's bookkeeping
+/// before every probe, from a copy taken when its environment was built.
+#[derive(Clone)]
 pub struct HeapAllocator {
     base: u64,
     size: u64,
