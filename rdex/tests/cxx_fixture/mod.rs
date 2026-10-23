@@ -50,10 +50,13 @@
 //! [`Skip`] naming the toolset and what was looked for.
 //!
 //! **clang-cl** ([`Toolchain::ClangClX64`], [`Toolchain::ClangClX86`]) is
-//! pinned to [`CLANG_CL_PATH`] and to LLVM [`CLANG_CL_MAJOR`]: another
-//! clang-cl on `PATH`, or another major there, is a [`Skip`] naming the
-//! pin, not a silent substitute. It compiles against the headers and links
-//! against the libraries of MSVC [`CLANG_CL_MSVC_TOOLSET`] for its width
+//! found by [`discover_clang_cl`]: the path [`CLANG_CL_OVERRIDE`] names,
+//! else `PATH`, else the stock install directory ([`LLVM_STOCK_BIN`]), and
+//! pinned to LLVM [`CLANG_CL_MAJOR`]: a clang-cl of another major is passed
+//! over, and a host with none of the pinned major is a [`Skip`] naming
+//! every one it found, not a silent substitute. It compiles against the
+//! headers and links against the libraries of MSVC
+//! [`CLANG_CL_MSVC_TOOLSET`] (never `find_tool`'s choice) for its width
 //! (x86 through `--target=i686-pc-windows-msvc`), with its own linker,
 //! `lld-link` (`-fuse-ld=lld`). That toolset's full version is in the
 //! banner, so it is in the cache key.
@@ -106,14 +109,19 @@ pub enum Toolchain {
 /// A host without one of them is a [`Skip`] naming it.
 pub const MSVC_TOOLSETS: &[&str] = &["14.44", "14.51", "14.52"];
 
-/// The MSVC toolset whose headers and libraries clang-cl uses: the one
-/// `find_tool` yields on the reference host, so a clang-cl row differs
-/// from that MSVC row by the compiler and the linker alone.
+/// The MSVC toolset whose headers and libraries clang-cl uses, always:
+/// named here rather than whatever `find_tool` picks on the host, so a
+/// clang-cl row differs from that MSVC row by the compiler and the linker
+/// alone, on every host that has the toolset (task R22 S2).
 pub const CLANG_CL_MSVC_TOOLSET: &str = "14.51";
 
-/// The clang-cl pin (task R22 §3.1): the stock LLVM install. The copy
-/// under Visual Studio is an alternative, not a second row.
-pub const CLANG_CL_PATH: &str = r"C:\Program Files\LLVM\bin\clang-cl.exe";
+/// The variable that names the clang-cl to use (a path to `clang-cl.exe`).
+/// When it is set, nothing else is looked at.
+pub const CLANG_CL_OVERRIDE: &str = "RDEX_CLANG_CL";
+
+/// The stock LLVM install's `bin` directory: the last place clang-cl and
+/// the other LLVM tools are looked for.
+pub const LLVM_STOCK_BIN: &str = r"C:\Program Files\LLVM\bin";
 
 /// The LLVM major clang-cl is pinned to: its banner must start with this.
 pub const CLANG_CL_MAJOR: &str = "clang version 22.";
@@ -627,39 +635,83 @@ fn msvc_banner(
     })
 }
 
-/// The pinned clang-cl ([`CLANG_CL_PATH`], LLVM [`CLANG_CL_MAJOR`]) with
-/// the environment of MSVC `toolset` for `target`. The banner carries the
-/// toolset's version, so the libraries are in the cache key.
-fn find_clang_cl(target: &str, toolset: Option<&str>) -> Result<Compiler, Skip> {
-    let path = PathBuf::from(CLANG_CL_PATH);
-    if !path.is_file() {
-        return Err(Skip {
-            reason: format!(
-                "the pinned clang-cl {CLANG_CL_PATH} is not installed (task R22 pins the stock LLVM install, {CLANG_CL_MAJOR}x)"
-            ),
-        });
+/// The clang-cl to build with, found (task R22 S2): the path
+/// [`CLANG_CL_OVERRIDE`] names when it is set, and nothing else; otherwise
+/// the first `clang-cl.exe` on `PATH`, then in [`LLVM_STOCK_BIN`], whose
+/// `--version` starts with `major` (the pin, [`CLANG_CL_MAJOR`]). Another
+/// major is passed over, never substituted: when no candidate has the
+/// pinned major the refusal names every clang-cl found and what it said,
+/// and a [`Skip`] is a failure under the caller's strict variable.
+///
+/// The inputs are parameters, so a test can ask for another major or
+/// another override without touching the process environment.
+pub fn discover_clang_cl(
+    override_path: Option<std::ffi::OsString>,
+    search_path: Option<std::ffi::OsString>,
+    major: &str,
+) -> Result<(PathBuf, String), Skip> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let from_override = override_path.is_some();
+    match override_path {
+        Some(path) => candidates.push(PathBuf::from(path)),
+        None => {
+            if let Some(path) = search_path {
+                for dir in std::env::split_paths(&path) {
+                    candidates.push(dir.join("clang-cl.exe"));
+                }
+            }
+            candidates.push(Path::new(LLVM_STOCK_BIN).join("clang-cl.exe"));
+        }
     }
-    let output = Command::new(&path)
-        .arg("--version")
-        .output()
-        .map_err(|error| Skip {
-            reason: format!("{CLANG_CL_PATH} could not be run: {error}"),
-        })?;
-    let clang = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or("(no banner)")
-        .trim()
-        .to_string();
-    if !clang.starts_with(CLANG_CL_MAJOR) {
-        return Err(Skip {
-            reason: format!("{CLANG_CL_PATH} says `{clang}`, not the pinned `{CLANG_CL_MAJOR}x`"),
-        });
+    let mut other_majors: Vec<String> = Vec::new();
+    for candidate in &candidates {
+        if !candidate.is_file() {
+            continue;
+        }
+        let banner = match Command::new(candidate).arg("--version").output() {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or("(no banner)")
+                .trim()
+                .to_string(),
+            Err(error) => format!("(could not be run: {error})"),
+        };
+        if banner.starts_with(major) {
+            return Ok((candidate.clone(), banner));
+        }
+        other_majors.push(format!("{} says `{banner}`", candidate.display()));
     }
-    let msvc = match toolset {
-        Some(toolset) => find_msvc_toolset(target, toolset)?,
-        None => find_msvc(target)?,
+    let looked = if from_override {
+        format!("{CLANG_CL_OVERRIDE} names {}", candidates[0].display())
+    } else {
+        format!(
+            "looked on PATH and in {LLVM_STOCK_BIN}; set {CLANG_CL_OVERRIDE} to a clang-cl.exe to name one"
+        )
     };
+    Err(Skip {
+        reason: if other_majors.is_empty() {
+            format!("no clang-cl.exe of the pinned `{major}x` was found ({looked})")
+        } else {
+            format!(
+                "no clang-cl.exe of the pinned `{major}x` was found, only another major: {} ({looked})",
+                other_majors.join("; ")
+            )
+        },
+    })
+}
+
+/// The clang-cl of [`discover_clang_cl`] (LLVM [`CLANG_CL_MAJOR`]) with the
+/// environment of MSVC `toolset` for `target`, [`CLANG_CL_MSVC_TOOLSET`]
+/// when the target names none: never `find_tool`'s choice. The banner
+/// carries the toolset's version, so the libraries are in the cache key.
+fn find_clang_cl(target: &str, toolset: Option<&str>) -> Result<Compiler, Skip> {
+    let (path, clang) = discover_clang_cl(
+        std::env::var_os(CLANG_CL_OVERRIDE),
+        std::env::var_os("PATH"),
+        CLANG_CL_MAJOR,
+    )?;
+    let msvc = find_msvc_toolset(target, toolset.unwrap_or(CLANG_CL_MSVC_TOOLSET))?;
     let version = msvc
         .env
         .iter()
@@ -720,7 +772,7 @@ pub fn find_llvm_tool(file_name: &str) -> Result<(PathBuf, String), Skip> {
             candidates.push(dir.join(file_name));
         }
     }
-    candidates.push(Path::new(r"C:\Program Files\LLVM\bin").join(file_name));
+    candidates.push(Path::new(LLVM_STOCK_BIN).join(file_name));
     for candidate in candidates {
         if candidate.is_file() {
             let output = Command::new(&candidate).arg("--version").output();

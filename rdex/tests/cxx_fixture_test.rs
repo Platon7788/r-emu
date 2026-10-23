@@ -831,6 +831,53 @@ fn every_listed_toolset_and_the_clang_cl_pin_build_a_fixture() {
     }
 }
 
+/// Task R22 S2: clang-cl is discovered, not hard-coded. An override that
+/// names no file is refused by the variable's name, and nothing else is
+/// looked at in its place; a major other than the pin is passed over and
+/// named, never used.
+#[test]
+fn clang_cl_discovery_refuses_an_absent_override_and_another_major_by_name() {
+    let missing = std::env::temp_dir().join("rdex-no-such-dir").join("clang-cl.exe");
+    match cxx_fixture::discover_clang_cl(
+        Some(missing.clone().into_os_string()),
+        std::env::var_os("PATH"),
+        cxx_fixture::CLANG_CL_MAJOR,
+    ) {
+        Ok((path, banner)) => panic!("an override naming no file found {path:?} ({banner})"),
+        Err(skip) => assert!(
+            skip.reason.contains(cxx_fixture::CLANG_CL_OVERRIDE)
+                && skip.reason.contains(&missing.display().to_string()),
+            "the refusal names neither the override nor its path: {}",
+            skip.reason
+        ),
+    }
+    let pinned = cxx_fixture::discover_clang_cl(
+        None,
+        std::env::var_os("PATH"),
+        cxx_fixture::CLANG_CL_MAJOR,
+    );
+    let (found, banner) = match pinned {
+        Ok(found) => found,
+        Err(skip) => {
+            skip.require(REQUIRE_CXX_FIXTURES);
+            return;
+        }
+    };
+    assert!(banner.starts_with(cxx_fixture::CLANG_CL_MAJOR), "{banner}");
+    // The same host asked for a major nobody has: the clang-cl found above
+    // is named as another major, and refused.
+    match cxx_fixture::discover_clang_cl(None, std::env::var_os("PATH"), "clang version 99.") {
+        Ok((path, banner)) => panic!("major 99 was found: {path:?} ({banner})"),
+        Err(skip) => assert!(
+            skip.reason.contains("only another major")
+                && skip.reason.contains(&found.display().to_string())
+                && skip.reason.contains(&banner),
+            "the refusal does not name the clang-cl of another major: {}",
+            skip.reason
+        ),
+    }
+}
+
 /// A toolset the host does not have is a skip that names it and the
 /// toolsets it does have, never another toolset's compiler in its place.
 #[test]
