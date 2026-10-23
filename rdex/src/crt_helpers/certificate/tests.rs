@@ -543,20 +543,63 @@ fn the_aligning_probes_are_told_apart_by_their_two_alignments() {
 
 const K64: u64 = 0x0000_1234_5678_9ABC;
 
+/// The failure report a certified cookie check's mismatch went to: its
+/// RVA, where the run stopped, and the report as judged.
+fn mismatch(abi: &HelperAbi) -> (u32, RunEnding, FailureReport) {
+    match &abi.exit {
+        HelperExit::ReturnsUnlessCookieMismatch {
+            on_mismatch:
+                MismatchPath::TransfersTo {
+                    rva,
+                    ending,
+                    report,
+                },
+            ..
+        } => (*rva, ending.clone(), (**report).clone()),
+        other => panic!("a mismatch that leaves for a report: {other:#?}"),
+    }
+}
+
+fn mismatch_target(checker: u32) -> Identity {
+    Identity {
+        tier: Tier::Inferred,
+        decided_by: IdentitySource::MismatchTarget {
+            checker_rva: rva(checker),
+        },
+    }
+}
+
 #[test]
 fn the_x64_cookie_check_returns_on_a_match_and_transfers_to_the_report() {
     let image = image(true, &[cookie64(1), fast_fail(2)], K64);
     let outcome = certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie);
     let (abi, runs) = observed(&outcome);
+    let HelperExit::ReturnsUnlessCookieMismatch { cookie_va, .. } = abi.exit else {
+        panic!("{abi:#?}")
+    };
+    assert_eq!(cookie_va, BASE64 + u64::from(COOKIE_RVA));
+    let (to, ending, report) = mismatch(&abi);
+    assert_eq!((to, &ending), (rva(1), &RunEnding::FastFail { code: 2 }));
+    assert_eq!(report.identity, mismatch_target(0));
+    let Effect::Observed {
+        abi: report_abi,
+        runs: report_runs,
+    } = &report.effect
+    else {
+        panic!("the report reached a listed ending: observed, {report:#?}")
+    };
     assert_eq!(
-        abi.exit,
-        HelperExit::ReturnsUnlessCookieMismatch {
-            cookie_va: BASE64 + u64::from(COOKIE_RVA),
-            on_mismatch: MismatchPath::TransfersTo {
-                rva: rva(1),
-                ending: RunEnding::FastFail { code: 2 }
-            }
+        report_abi.exit,
+        HelperExit::NoReturnObserved {
+            ending: RunEnding::FastFail { code: 2 }
         }
+    );
+    assert_eq!(report_runs[0].inputs.label, "cookie mismatches");
+    // `int 29h` is exempt from the differential oracle (an interrupt hook).
+    assert!(
+        report_runs[0].uncovered.iter().any(|e| e == "Int_imm8"),
+        "{:?}",
+        report_runs[0].uncovered
     );
     assert_eq!(
         runs[0].inputs.cookie,
@@ -595,14 +638,18 @@ fn the_x86_cookie_check_ends_at_the_feature_test_and_its_report_is_unresolved() 
         name: "KERNEL32.dll!IsProcessorFeaturePresent".to_string(),
         first_argument: 23,
     };
+    let (to, reached, report) = mismatch(&abi);
+    assert_eq!((to, reached), (rva(1), ending));
+    let Effect::Observed {
+        abi: report_abi, ..
+    } = &report.effect
+    else {
+        panic!("E2 is a listed ending: observed, {report:#?}")
+    };
     assert_eq!(
-        abi.exit,
-        HelperExit::ReturnsUnlessCookieMismatch {
-            cookie_va: BASE32 + u64::from(COOKIE_RVA),
-            on_mismatch: MismatchPath::TransfersTo {
-                rva: rva(1),
-                ending
-            }
+        report_abi.exit,
+        HelperExit::Unresolved {
+            reached: "KERNEL32.dll!IsProcessorFeaturePresent".to_string()
         }
     );
     assert_eq!(runs.len(), 2, "no run C at x86");
@@ -630,9 +677,278 @@ fn the_x86_cookie_check_ends_at_the_feature_test_and_its_report_is_unresolved() 
 #[test]
 fn a_cookie_check_that_always_returns_is_refused_on_the_mismatch() {
     let image = image(true, &[cookie_always_returns()], K64);
-    let refusal = refusal(&certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie));
+    let outcome = certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie);
+    let refusal = refusal(&outcome);
     assert_eq!(refusal.run, "cookie mismatches");
-    assert!(refusal.why.contains("returned"), "{}", refusal.why);
+    assert!(
+        refusal.why.contains("returned to the caller"),
+        "{}",
+        refusal.why
+    );
+    let finding = outcome.finding("the body").expect("a refusal is coded");
+    assert_eq!(finding.code, "PE0332");
+    assert_eq!(finding.severity, crate::diagnostics::Severity::Note);
+}
+
+/// A cookie "check" that compares the cookie with the global and returns
+/// the answer: it reads the global, writes nothing, and returns on both
+/// sides — the lookalike only the mismatch run tells apart.
+fn cookie64_compares_and_returns() -> Body {
+    Box::new(|a, _| {
+        a.mov(rax, BASE64 + u64::from(COOKIE_RVA))?;
+        a.cmp(rcx, qword_ptr(rax))?;
+        a.setne(al)?;
+        a.movzx(eax, al)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_cookie_compare_that_writes_nothing_is_refused_by_its_mismatch_run() {
+    let image = image(true, &[cookie64_compares_and_returns()], K64);
+    let refusal = refusal(&certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie));
+    // Run A passed (it returned, balanced); run B refused it.
+    assert_eq!(refusal.runs[0].ending, RunEnding::Returned);
+    assert_eq!(refusal.run, "cookie mismatches");
+    assert!(
+        refusal.why.contains("returned to the caller"),
+        "{}",
+        refusal.why
+    );
+}
+
+/// x86 report: `UnhandledExceptionFilter(0)`-style call through the IAT.
+fn report_calls_import32() -> Body {
+    Box::new(|a, _| {
+        a.push(0)?;
+        a.call(dword_ptr(BASE32 + u64::from(IAT_RVA)))?;
+        a.ret()
+    })
+}
+
+/// x64 report: saves `rcx` into the image's data (the cookie's page).
+fn report_writes_image64() -> Body {
+    Box::new(|a, _| {
+        a.mov(rax, BASE64 + u64::from(COOKIE_RVA))?;
+        a.mov(qword_ptr(rax + 8), rcx)?;
+        a.int(0x29)
+    })
+}
+
+#[test]
+fn a_check_whose_report_calls_an_unlisted_import_is_certified_and_the_report_is_by_name() {
+    let image = image(false, &[cookie32(1), report_calls_import32()], 0xBB40_E64E);
+    let imports = import("UnhandledExceptionFilter");
+    let (abi, _) = observed(&certify(
+        &image,
+        &imports,
+        0,
+        CrtHelperKind::SecurityCheckCookie,
+    ));
+    let (to, ending, report) = mismatch(&abi);
+    assert_eq!(to, rva(1));
+    assert_eq!(report.identity, mismatch_target(0));
+    let Effect::ByName { abi: report_abi } = &report.effect else {
+        panic!("an unlisted stop: by name, {report:#?}")
+    };
+    assert_eq!(
+        report_abi.exit,
+        HelperExit::Unresolved {
+            reached: ending.to_string()
+        }
+    );
+    assert!(
+        ending
+            .to_string()
+            .contains("KERNEL32.dll!UnhandledExceptionFilter"),
+        "{ending}"
+    );
+    // Alone, the same report is refused: nothing infers its identity.
+    let refusal = refusal(&certify(
+        &image,
+        &imports,
+        1,
+        CrtHelperKind::ReportGsFailure,
+    ));
+    assert!(
+        refusal.why.contains("not a listed ending"),
+        "{}",
+        refusal.why
+    );
+}
+
+#[test]
+fn a_check_whose_report_writes_the_image_is_certified_and_the_write_is_named() {
+    let image = image(true, &[cookie64(1), report_writes_image64()], K64);
+    let (abi, _) = observed(&certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie));
+    let (_, ending, report) = mismatch(&abi);
+    let RunEnding::Stopped(why) = &ending else {
+        panic!("the write stops the run: {ending:?}")
+    };
+    assert!(why.contains("a write"), "{why}");
+    let Effect::ByName { abi: report_abi } = &report.effect else {
+        panic!("{report:#?}")
+    };
+    assert_eq!(
+        report_abi.exit,
+        HelperExit::Unresolved {
+            reached: ending.to_string()
+        }
+    );
+}
+
+/// x64 cookie check whose mismatch arm calls `helper` and, when it comes
+/// back, `then` (a `ret`, or a write to the image).
+fn cookie64_calls_back(helper: u32, then_returns: bool) -> Body {
+    Box::new(move |a, _| {
+        let mut fail = a.create_label();
+        a.mov(rax, BASE64 + u64::from(COOKIE_RVA))?;
+        a.cmp(rcx, qword_ptr(rax))?;
+        a.jne(fail)?;
+        a.ret()?;
+        a.set_label(&mut fail)?;
+        a.call(BASE64 + u64::from(rva(helper)))?;
+        if then_returns {
+            a.ret()
+        } else {
+            a.mov(rax, BASE64 + u64::from(COOKIE_RVA))?;
+            a.mov(qword_ptr(rax + 8), rcx)?;
+            a.ret()
+        }
+    })
+}
+
+#[test]
+fn a_mismatch_arm_whose_callee_comes_back_has_not_left_the_check() {
+    for (then_returns, why) in [
+        (true, "returned to the caller"),
+        (false, "neither left the check"),
+    ] {
+        let image = image(
+            true,
+            &[cookie64_calls_back(1, then_returns), ret_only()],
+            K64,
+        );
+        let refusal = refusal(&certify(&image, &[], 0, CrtHelperKind::SecurityCheckCookie));
+        assert_eq!(refusal.run, "cookie mismatches");
+        assert!(refusal.why.contains(why), "{then_returns}: {}", refusal.why);
+    }
+}
+
+#[test]
+fn a_refuted_effect_is_coded_name_disagrees() {
+    let clobbering = image(true, &[probe64_clobbering_rbx()], 0);
+    let outcome = certify(&clobbering, &[], 0, CrtHelperKind::StackProbe);
+    let finding = outcome
+        .finding("the body")
+        .expect("a refuted effect is coded");
+    assert_eq!(finding.code, "PE0333");
+    assert_eq!(finding.severity, crate::diagnostics::Severity::Degraded);
+    assert!(finding.message.contains("rbx"), "{}", finding.message);
+    let keeping = image(true, &[probe64()], 0);
+    let outcome = certify(&keeping, &[], 0, CrtHelperKind::StackProbe);
+    assert_eq!(outcome.finding("the body"), None);
+}
+
+/// x86 aligning probe that rounds `eax` up as `aligned32` does and then
+/// tail-jumps through the IAT (SysWOW64 kernelbase's shape); `call_it`
+/// calls through the IAT instead.
+fn aligned32_through_import(align: i32, call_it: bool) -> Body {
+    Box::new(move |a, _| {
+        a.push(ecx)?;
+        a.lea(ecx, ptr(esp + 8))?;
+        a.sub(ecx, eax)?;
+        a.and(ecx, align - 1)?;
+        a.add(eax, ecx)?;
+        a.pop(ecx)?;
+        if call_it {
+            a.call(dword_ptr(BASE32 + u64::from(IAT_RVA)))?;
+            a.ret()
+        } else {
+            a.jmp(dword_ptr(BASE32 + u64::from(IAT_RVA)))
+        }
+    })
+}
+
+/// Tail-jumps through the IAT for a size of 0x3000, returns otherwise.
+fn tail_jumps_on_one_size() -> Body {
+    Box::new(|a, _| {
+        let mut other = a.create_label();
+        a.cmp(eax, 0x3000)?;
+        a.jne(other)?;
+        a.jmp(dword_ptr(BASE32 + u64::from(IAT_RVA)))?;
+        a.set_label(&mut other)?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_probe_that_tail_jumps_through_an_import_is_inferred_by_name() {
+    let image = image(
+        false,
+        &[
+            aligned32_through_import(16, false),
+            aligned32_through_import(16, true),
+            tail_jumps_on_one_size(),
+        ],
+        0,
+    );
+    let imports = vec![PeImport {
+        library: "ntdll.dll".to_string(),
+        name: ImportName::Named("_alloca_probe".to_string()),
+        iat_rva: IAT_RVA,
+    }];
+    let kind = CrtHelperKind::AllocaProbeAligned { align: 16 };
+    match certify(&image, &imports, 0, kind.clone()) {
+        CertificateOutcome::Inferred {
+            kind: inferred,
+            effect: Effect::ByName { abi },
+            reached,
+            runs,
+        } => {
+            assert_eq!(inferred, kind);
+            assert_eq!(reached, "ntdll.dll!_alloca_probe");
+            assert_eq!(
+                abi.exit,
+                HelperExit::TransfersToImport {
+                    import: reached.clone()
+                }
+            );
+            assert_eq!(runs.len(), ALIGNED_PROBE_RUNS.len());
+        }
+        other => panic!("inferred by name: {other:#?}"),
+    }
+    // A call through the import is no tail jump: the run did not return.
+    let refused = refusal(&certify(&image, &imports, 1, kind.clone()));
+    assert!(refused.why.contains("did not return"), "{}", refused.why);
+    // Leaving through the import on one run and returning on another.
+    let refused = refusal(&certify(&image, &imports, 2, kind));
+    assert!(
+        refused.why.contains("the first run left by a tail jmp"),
+        "{}",
+        refused.why
+    );
+}
+
+#[test]
+fn a_run_names_the_encodings_the_differential_oracle_does_not_check() {
+    let image = image(true, &[probe64()], 0);
+    let (_, runs) = observed(&certify(&image, &[], 0, CrtHelperKind::StackProbe));
+    for run in &runs {
+        // The gs load is the census's named gap; `ret` is host-checked.
+        assert!(
+            run.uncovered.iter().any(|e| e == "Mov_r64_rm64+seg"),
+            "{run:#?}"
+        );
+        assert!(!run.uncovered.iter().any(|e| e == "Retnq"), "{run:#?}");
+        for e in &run.encodings {
+            assert_eq!(
+                run.uncovered.contains(e),
+                !super::super::host_checked::is_host_checked(true, e),
+                "{e}"
+            );
+        }
+    }
 }
 
 #[test]

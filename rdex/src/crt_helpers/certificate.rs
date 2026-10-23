@@ -32,13 +32,27 @@
 //!   multiple of `a` below, by less than `a`), and touches the stack pages
 //!   below its entry in strictly descending order, every page from the
 //!   stack limit (or its entry page, if higher) down to the page the new
-//!   frame ends in, and nothing below that page.
+//!   frame ends in, and nothing below that page. A probe whose first run
+//!   leaves by a tail `jmp` through an import (the stack pointer where the
+//!   call left it) must leave through that import on every run, writing
+//!   nothing of the caller's frame: it is then
+//!   [`CertificateOutcome::Inferred`], its effect the role's contract by
+//!   name, the import named.
 //! * **The cookie check** returns on run A, and on run B does not return
-//!   and stops at a listed ending (`int 29h` with code 2, or a call through
+//!   to the caller and either **leaves the check** for a local function F —
+//!   the first unconditional `jmp`, or `call` that never came back
+//!   ([`crate::sandbox::Run::resumed`]), into the image's code — or itself
+//!   stops at a listed ending (`int 29h` with code 2, or a call through
 //!   `IsProcessorFeaturePresent(23)` or `RaiseFailFastException`; see
-//!   [`crate::sandbox::listed_import_ending`]). The first unconditional
-//!   transfer run B makes is the failure report it goes to.
-//! * **The failure report** does not return and stops at a listed ending.
+//!   [`crate::sandbox::listed_import_ending`]). Ruling C (2026-10-23): what
+//!   F does after that does not decide the check's identity.
+//! * **The failure report F** is judged by the rest of run B
+//!   ([`super::FailureReport`]): a listed ending makes its effect observed,
+//!   any other stop makes it the role's contract by name, the stop named,
+//!   and its identity is inferred from being the check's mismatch target.
+//!   Certified alone ([`certify_at`](super::certify_at) on its own
+//!   address, with `rcx` = `K ^ 1`), it must not return and must stop at a
+//!   listed ending.
 //!
 //! # Effect
 //!
@@ -50,11 +64,14 @@
 
 use remu64::Register;
 
+use super::host_checked::is_host_checked;
 use super::{
-    CertificateOutcome, CertificateRefusal, CertificateRun, CrtHelperKind, Effect, GprSet,
-    HelperAbi, HelperExit, MismatchPath, ObservedAbi, RunEnding, RunInputs, SpEffect, StackTouch,
+    CertificateOutcome, CertificateRefusal, CertificateRun, CrtHelperKind, Effect, FailureReport,
+    GprSet, HelperAbi, HelperExit, Identity, IdentitySource, MismatchPath, ObservedAbi, RunEnding,
+    RunInputs, SpEffect, StackTouch,
 };
 use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
+use crate::evidence::Tier;
 use crate::parsed_image::ParsedImage;
 use crate::pe_load_config::read_pe_load_config;
 use crate::sandbox::{Ending, GPRS, ListedEnding, Run, Sandbox, Spec, Word};
@@ -273,7 +290,7 @@ impl Runner<'_, '_, '_> {
         }
         let observed = self.observe(&run, &stated, sp_before);
         let ending = self.ending(&run);
-        let encodings = run
+        let encodings: Vec<String> = run
             .encodings
             .iter()
             .map(|e| {
@@ -285,6 +302,11 @@ impl Runner<'_, '_, '_> {
                     if e.segment { "+seg" } else { "" }
                 )
             })
+            .collect();
+        let uncovered = encodings
+            .iter()
+            .filter(|e| !is_host_checked(self.wide, e))
+            .cloned()
             .collect();
         let report = CertificateRun {
             inputs: RunInputs {
@@ -298,6 +320,7 @@ impl Runner<'_, '_, '_> {
             observed,
             steps: run.steps,
             encodings,
+            uncovered,
         };
         Ok(Made {
             run,
@@ -305,6 +328,41 @@ impl Runner<'_, '_, '_> {
             sp_before,
             recorded_only: plan.recorded_only,
         })
+    }
+
+    /// The body's RVA.
+    fn entry_rva(&self) -> u32 {
+        u32::try_from(self.entry - self.sandbox.image().base()).unwrap_or(u32::MAX)
+    }
+
+    /// The import a run left by a tail `jmp` through: it ended at an import
+    /// with the stack pointer where the call left it (the caller's return
+    /// address on top), so no `call` pushed a return into the body.
+    fn tail_jump(&self, made: &Made) -> Option<String> {
+        let width = if self.wide { 8 } else { 4 };
+        match &made.report.ending {
+            RunEnding::Import { name, .. }
+                if Some(self.mask(made.run.registers[4])) == made.sp_before.checked_sub(width) =>
+            {
+                Some(name.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The local function a run left the body for and never came back
+    /// from (ruling C): the first unconditional transfer into the image's
+    /// code, other than to the body's own start, that is a `jmp` or a
+    /// `call` whose return address the run never reached.
+    fn leaves_for(&self, run: &Run) -> Option<u32> {
+        let image = self.sandbox.image();
+        run.transfers
+            .iter()
+            .filter(|&&(from, to)| to != self.entry && !run.resumed.contains(&from))
+            .find_map(|&(_, to)| {
+                let rva = u32::try_from(to.checked_sub(image.base())?).ok()?;
+                image.is_code_rva(rva).then_some(rva)
+            })
     }
 
     fn ending(&self, run: &Run) -> RunEnding {
@@ -575,6 +633,97 @@ fn listed_exit(sandbox: &Sandbox<'_>, made: &Made) -> Option<HelperExit> {
     })
 }
 
+/// The failure report a cookie check's mismatch run left for, judged by
+/// the rest of that run (ruling C): observed at a listed ending, by name
+/// with the stop named at any other.
+fn failure_report(
+    runner: &Runner<'_, '_, '_>,
+    exit: Option<HelperExit>,
+    ending: &RunEnding,
+    run: CertificateRun,
+) -> FailureReport {
+    let identity = Identity {
+        tier: Tier::Inferred,
+        decided_by: IdentitySource::MismatchTarget {
+            checker_rva: runner.entry_rva(),
+        },
+    };
+    let kind = CrtHelperKind::ReportGsFailure;
+    let effect = match exit {
+        Some(exit) => Effect::Observed {
+            abi: contract(&kind, runner.wide, exit),
+            runs: vec![run],
+        },
+        None => Effect::ByName {
+            abi: contract(
+                &kind,
+                runner.wide,
+                HelperExit::Unresolved {
+                    reached: ending.to_string(),
+                },
+            ),
+        },
+    };
+    FailureReport { identity, effect }
+}
+
+/// A probe role's runs: each judged by [`probe_identity`], unless the
+/// first left by a tail `jmp` through an import, in which case every run
+/// must have left through that import, writing nothing of the caller's
+/// frame, and the kind is [`CertificateOutcome::Inferred`].
+fn probe_runs(
+    runner: &Runner<'_, '_, '_>,
+    kind: CrtHelperKind,
+    plans: Vec<(Plan, u64)>,
+) -> Result<CertificateOutcome, Stop> {
+    let wide = runner.wide;
+    let mut made: Vec<Made> = Vec::new();
+    let mut via: Option<String> = None;
+    for (plan, size) in plans {
+        let one = runner.run(&plan)?;
+        let tail = runner.tail_jump(&one);
+        let judged = match (made.is_empty(), &via, tail) {
+            (true, _, Some(import)) => {
+                via = Some(import);
+                Ok(())
+            }
+            (false, Some(first), tail) if tail.as_ref() == Some(first) => Ok(()),
+            (false, Some(first), _) => Err(format!(
+                "the first run left by a tail jmp through {first}, and this one ended as {}",
+                one.report.ending
+            )),
+            _ => probe_identity(&kind, &one, size, wide),
+        };
+        let judged = judged.and_then(|()| match via {
+            Some(_) if one.report.observed.caller_frame_written => Err(
+                "it wrote at or above the stack pointer before the call (the caller's frame) before leaving through the import".to_string(),
+            ),
+            _ => Ok(()),
+        });
+        made.push(one);
+        if let Err(why) = judged {
+            return Ok(not_the_role(&plan.label, why, made));
+        }
+    }
+    Ok(match via {
+        Some(import) => CertificateOutcome::Inferred {
+            effect: Effect::ByName {
+                abi: contract(
+                    &kind,
+                    wide,
+                    HelperExit::TransfersToImport {
+                        import: import.clone(),
+                    },
+                ),
+            },
+            kind,
+            reached: import,
+            runs: made.into_iter().map(|m| m.report).collect(),
+        },
+        None => verdict(kind, wide, HelperExit::Returns, made),
+    })
+}
+
 pub(super) fn certify(
     parsed: &ParsedImage<'_>,
     rva: u32,
@@ -624,21 +773,20 @@ fn certify_with(
             } else {
                 &ALLOCA_PROBE_SIZES
             };
-            for (i, &size) in sizes.iter().enumerate() {
-                let mut plan = Plan::new(format!("size {size:#x}"), vec![(0, size)]);
-                if kind == CrtHelperKind::StackProbe && i == sizes.len() - 1 {
-                    let below = (runner.sandbox.start_top() - size) & !(PAGE - 1);
-                    plan.stack_limit = Some(below - PAGE);
-                    plan.label = format!("size {size:#x}, stack limit under it");
-                }
-                let one = runner.run(&plan)?;
-                let judged = probe_identity(&kind, &one, size, wide);
-                made.push(one);
-                if let Err(why) = judged {
-                    return Ok(not_the_role(&plan.label, why, made));
-                }
-            }
-            Ok(verdict(kind, wide, HelperExit::Returns, made))
+            let plans = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| {
+                    let mut plan = Plan::new(format!("size {size:#x}"), vec![(0, size)]);
+                    if kind == CrtHelperKind::StackProbe && i == sizes.len() - 1 {
+                        let below = (runner.sandbox.start_top() - size) & !(PAGE - 1);
+                        plan.stack_limit = Some(below - PAGE);
+                        plan.label = format!("size {size:#x}, stack limit under it");
+                    }
+                    (plan, size)
+                })
+                .collect();
+            probe_runs(runner, kind, plans)
         }
         CrtHelperKind::AllocaProbeAligned { align } => {
             if !matches!(align, 8 | 16) {
@@ -646,20 +794,18 @@ fn certify_with(
                     "no aligned probe role aligns to {align}: the roles are 8 and 16"
                 )));
             }
-            for (size, bias) in ALIGNED_PROBE_RUNS {
-                let mut plan = Plan::new(
-                    format!("size {size:#x}, stack pointer {bias} below the start"),
-                    vec![(0, size)],
-                );
-                plan.bias = bias;
-                let one = runner.run(&plan)?;
-                let judged = probe_identity(&kind, &one, size, wide);
-                made.push(one);
-                if let Err(why) = judged {
-                    return Ok(not_the_role(&plan.label, why, made));
-                }
-            }
-            Ok(verdict(kind, wide, HelperExit::Returns, made))
+            let plans = ALIGNED_PROBE_RUNS
+                .iter()
+                .map(|&(size, bias)| {
+                    let mut plan = Plan::new(
+                        format!("size {size:#x}, stack pointer {bias} below the start"),
+                        vec![(0, size)],
+                    );
+                    plan.bias = bias;
+                    (plan, size)
+                })
+                .collect();
+            probe_runs(runner, kind, plans)
         }
         CrtHelperKind::SecurityCheckCookie => {
             let (va, k, source) = cookie(parsed).map_err(Stop::NotRun)?;
@@ -680,25 +826,36 @@ fn certify_with(
             b.cookie = Some((va, k, source));
             let one = runner.run(&b)?;
             let exit = listed_exit(runner.sandbox, &one);
-            let transfer = one.run.transfers.first().map(|&(_, to)| to);
+            let target = runner.leaves_for(&one.run);
             let ending = one.report.ending.clone();
+            let report = one.report.clone();
             made.push(one);
-            if exit.is_none() {
-                return Ok(not_the_role(
-                    &b.label,
-                    format!(
-                        "a mismatched cookie ended the run as {ending}, which is not a listed ending"
-                    ),
-                    made,
-                ));
-            }
-            let base = runner.sandbox.image().base();
-            let on_mismatch = match transfer
-                .and_then(|to| to.checked_sub(base))
-                .and_then(|rva| u32::try_from(rva).ok())
-            {
-                Some(rva) => MismatchPath::TransfersTo { rva, ending },
-                None => MismatchPath::Ends(ending),
+            let on_mismatch = match (&ending, target, exit) {
+                (RunEnding::Returned, ..) => {
+                    return Ok(not_the_role(
+                        &b.label,
+                        "a mismatched cookie returned to the caller".to_string(),
+                        made,
+                    ));
+                }
+                // Ruling C: the check is certified once its mismatch arm has
+                // left it for a local function that never came back; the
+                // function is judged by the rest of the run.
+                (_, Some(rva), exit) => MismatchPath::TransfersTo {
+                    rva,
+                    ending: ending.clone(),
+                    report: Box::new(failure_report(runner, exit, &ending, report)),
+                },
+                (_, None, Some(_)) => MismatchPath::Ends(ending),
+                (_, None, None) => {
+                    return Ok(not_the_role(
+                        &b.label,
+                        format!(
+                            "a mismatched cookie neither left the check for a local function that did not come back nor reached a listed ending: the run ended as {ending}"
+                        ),
+                        made,
+                    ));
+                }
             };
             if wide {
                 let high = k | (0xFFFF << 48);

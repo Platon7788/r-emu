@@ -20,7 +20,36 @@
 //! | `StackProbe` | nothing (x64 `__chkstk` saves and restores `r10`, `r11`) | balanced | returns |
 //! | `AllocaProbe`, `AllocaProbeAligned{8,16}` | `eax` | down by `eax` (then aligned) | returns |
 //! | `SecurityCheckCookie` | x64 `rcx` (`rol(K, 16)` on every run), x86 nothing | balanced | returns unless the cookie mismatches |
-//! | `ReportGsFailure` | (never returns on a run) | — | `int 29h` code 2, or `Unresolved` at `IsProcessorFeaturePresent(23)` |
+//! | `ReportGsFailure` | (never returns on a run) | — | `int 29h` code 2, or `Unresolved` at `IsProcessorFeaturePresent(23)` or at the stop its run reached |
+//!
+//! Two of these correct what the role's documentation leads one to expect:
+//! the x64 cookie check **changes `rcx`** (it is left `rol(K, 16)` by the
+//! check's top-16-bits test; "preserves everything but the flags" is
+//! wrong), and an alloca probe may write below the stack pointer it was
+//! called with (its own scratch, and the return address it moves) but
+//! **nothing at or above it** — not "its only write in the new region is
+//! the return address", which the CRT probe's own scratch push breaks.
+//!
+//! # The cookie check and its failure report (ruling C, 2026-10-23)
+//!
+//! The check's certificate ends where its mismatch run **leaves the check**:
+//! by a `jmp` or a `call` that does not come back, into a local function F
+//! (the failure report), without returning to the caller. The check is
+//! certified on that, whatever F then does. F is judged by the rest of the
+//! same run ([`FailureReport`]): a fast fail or `RaiseFailFastException`
+//! makes its exit [`HelperExit::NoReturnObserved`], the processor feature
+//! test [`HelperExit::Unresolved`], both with an observed effect; any other
+//! stop (an import outside the list, a write to the image's data, a fault)
+//! leaves F's identity inferred from being the check's mismatch target and
+//! its effect [`Effect::ByName`], with the stop named. The Windows build's
+//! own `gs_report` is that last case: it captures the context into `.data`
+//! and through `RtlCaptureContext`, which no run models.
+//!
+//! A probe whose runs all leave by a tail `jmp` through one import (SysWOW64
+//! kernelbase's `_alloca_probe_8`/`_16` go on to `ntdll!_alloca_probe`) is
+//! [`CertificateOutcome::Inferred`]: the role is the import's to play, which
+//! no run follows, so the effect is the role's contract by name and the
+//! import is named.
 //!
 //! # What the answer will be
 //!
@@ -37,13 +66,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::cancel::{CancelProbe, Cancelled};
-use crate::diagnostics::{Diagnostics, Refusal};
+use crate::diagnostics::{
+    CRT_HELPER_CANDIDATE_REFUSED, CRT_HELPER_NAME_DISAGREES, Diagnostics, Refusal,
+};
 use crate::evidence::Tier;
 use crate::function_map::FunctionMap;
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::HandlerKind;
 
 mod certificate;
+mod host_checked;
 
 /// The role a CRT helper plays. The names each role is known by (MSVC,
 /// MinGW, libgcc, ntdll's exports) are documentation and the oracle's
@@ -133,8 +165,11 @@ impl CrtHelperOptions {
         self
     }
 
-    /// `true`: the image's export and import names are not read, so every
-    /// kind comes from an anchor and a certificate (the oracle's blind pass).
+    /// `true`: no name the image gives a helper itself is read (an export,
+    /// an imported helper's import name), so every kind comes from an
+    /// anchor and a certificate (the oracle's blind pass). What a body
+    /// calls is its environment, not its identity: the import directory is
+    /// still read to tell a listed ending when a run calls through it.
     #[must_use]
     pub fn ignore_image_names(mut self, ignore: bool) -> Self {
         self.ignore_image_names = ignore;
@@ -220,7 +255,7 @@ pub enum HelperBody {
 }
 
 /// What decided a helper's kind.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Identity {
     /// `Proven` from a name, `Inferred` from an anchor and a certificate.
@@ -249,6 +284,12 @@ pub enum IdentitySource {
     },
     /// A language handler's code shape.
     HandlerShape(ShapeEvidence),
+    /// The local function a certified cookie check's mismatch run left the
+    /// check for: the failure report (ruling C).
+    MismatchTarget {
+        /// The cookie check.
+        checker_rva: u32,
+    },
 }
 
 /// Where a name came from.
@@ -457,22 +498,46 @@ pub enum HelperExit {
     },
     /// A language handler's disposition (not run).
     HandlerDisposition,
+    /// It leaves by a tail `jmp` through an import, which no run follows:
+    /// what the call does is the import's.
+    TransfersToImport {
+        /// `library!function`.
+        import: String,
+    },
 }
 
 /// What a cookie check does on a mismatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MismatchPath {
-    /// It goes to the local function at `rva` (the failure report), which
-    /// reached a listed ending on the run.
+    /// It leaves the check for the local function at `rva` (the failure
+    /// report) and does not come back.
     TransfersTo {
         /// The function.
         rva: u32,
-        /// The listed ending it reached.
+        /// Where the run stopped.
         ending: RunEnding,
+        /// The function, judged by the rest of the run.
+        report: Box<FailureReport>,
     },
-    /// It reached the listed ending itself.
+    /// It reached a listed ending itself.
     Ends(RunEnding),
+}
+
+/// The failure report a cookie check's mismatch run went to, judged by the
+/// rest of that run (ruling C): its identity is
+/// [`IdentitySource::MismatchTarget`], `Inferred`; its effect is
+/// [`Effect::Observed`] when the run reached a listed ending (the exit is
+/// [`HelperExit::NoReturnObserved`] or, at the processor feature test,
+/// [`HelperExit::Unresolved`]), and [`Effect::ByName`] with
+/// [`HelperExit::Unresolved`] naming the stop otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FailureReport {
+    /// What decided its kind.
+    pub identity: Identity,
+    /// Its effect.
+    pub effect: Effect,
 }
 
 /// A role's contract: what a call may do to its caller's state.
@@ -602,6 +667,11 @@ pub struct CertificateRun {
     /// decodes to or does (task R22 §3.5: each is held to remu64's
     /// differential census by `rdex/tests/crt_helpers_encodings.recorded`).
     pub encodings: Vec<String>,
+    /// The encodings of [`encodings`](Self::encodings) the differential
+    /// oracle does not check against the host in this mode (its census
+    /// names them as gaps or exempts them, or never saw them): what the
+    /// run observed there is remu64's word alone.
+    pub uncovered: Vec<String>,
 }
 
 /// An anchored body that was not confirmed.
@@ -652,10 +722,53 @@ pub enum CertificateOutcome {
         /// Why.
         reason: String,
     },
+    /// Every run left the body by a tail `jmp` through one import before it
+    /// could observe the role: the kind is inferred, not certified, and
+    /// the effect is the role's contract by name ([`Effect::ByName`], exit
+    /// [`HelperExit::TransfersToImport`]).
+    #[non_exhaustive]
+    Inferred {
+        /// The role.
+        kind: CrtHelperKind,
+        /// The role's contract, unverified.
+        effect: Effect,
+        /// The import every run reached (`library!function`).
+        reached: String,
+        /// The runs.
+        runs: Vec<CertificateRun>,
+    },
+}
+
+impl CertificateOutcome {
+    /// The coded finding this outcome is, about `subject` (the body):
+    /// [`Refused`](Self::Refused) is `PE0332` (`crt-helper-candidate-refused`,
+    /// a note), and [`Certified`](Self::Certified) with an
+    /// [`Effect::Refuted`] is `PE0333` (`crt-helper-name-disagrees`,
+    /// degraded): the kind [`certify_at`] was asked for is the one a name
+    /// gives, and a run broke its contract. `None` otherwise.
+    #[must_use]
+    pub fn finding(&self, subject: &str) -> Option<Refusal> {
+        match self {
+            CertificateOutcome::Refused { refusal } => Some(Refusal::note(
+                subject,
+                format!("the certificate refused the body: {refusal}"),
+                CRT_HELPER_CANDIDATE_REFUSED,
+            )),
+            CertificateOutcome::Certified {
+                kind,
+                effect: Effect::Refuted { why, .. },
+            } => Some(Refusal::degraded(
+                subject,
+                format!("named {kind}, and a run left its contract: {why}; no effect is reported"),
+                CRT_HELPER_NAME_DISAGREES,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// Why a body was not certified as a role: the run, and what it showed.
-/// Slice S2 gives it its registry code (`PE0332`).
+/// [`CertificateOutcome::finding`] codes it `PE0332`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CertificateRefusal {

@@ -290,6 +290,8 @@
 //! | `PE0329` | `frame-facts-inconsistent` | Refused | [`FrameFactsError::Inconsistent`](crate::frame_facts::FrameFactsError) — an `UNWIND_INFO` whose codes, read forward, state one frame and, undone in the unwinder's order, another (found by the `frame_facts` fuzz target) |
 //! | `PE0330` | `frame-facts-machine-frame-misplaced` | Refused | [`FrameFactsError::MachineFrameMisplaced`](crate::frame_facts::FrameFactsError) — a `UWOP_PUSH_MACHFRAME` that is not the first code the prologue runs, or a second one (task FACADE4 fix round 1) |
 //! | `PE0331` | `frame-facts-stack-pointer-operand` | Refused | [`FrameFactsError::StackPointerOperand`](crate::frame_facts::FrameFactsError) — `rsp` pushed, saved or named the frame register (task FACADE4 fix round 1) |
+//! | `PE0332` | `crt-helper-candidate-refused` | Note | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding) — a body's behavioural certificate refused the CRT helper role it was proposed for: which run, and what it showed instead (task R22) |
+//! | `PE0333` | `crt-helper-name-disagrees` | Degraded | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding) — a name gives a body a CRT helper role and a run of its certificate left the role's contract: the identity is kept, no effect is reported (task R22) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1290,6 +1292,13 @@ pub const FRAME_FACTS_INCONSISTENT: &str = "PE0329";
 pub const FRAME_FACTS_MACHINE_FRAME_MISPLACED: &str = "PE0330";
 /// `PE0331`. The stack pointer as a frame operand.
 pub const FRAME_FACTS_STACK_POINTER_OPERAND: &str = "PE0331";
+
+// Task R22: the CRT helper certificates' findings.
+
+/// `PE0332`. A CRT helper candidate whose certificate refused the role.
+pub const CRT_HELPER_CANDIDATE_REFUSED: &str = "PE0332";
+/// `PE0333`. A named CRT helper whose certificate run left the contract.
+pub const CRT_HELPER_NAME_DISAGREES: &str = "PE0333";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2571,6 +2580,16 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: FRAME_FACTS_STACK_POINTER_OPERAND,
         name: "frame-facts-stack-pointer-operand",
         severities: &[Severity::Refused],
+    },
+    CodeEntry {
+        code: CRT_HELPER_CANDIDATE_REFUSED,
+        name: "crt-helper-candidate-refused",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: CRT_HELPER_NAME_DISAGREES,
+        name: "crt-helper-name-disagrees",
+        severities: &[Severity::Degraded],
     },
 ];
 
