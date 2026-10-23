@@ -5123,11 +5123,15 @@ fn census_holds_the_crt_helper_encodings() {
     let mut text =
         String::from("\nCRT helper encodings (rdex/tests/crt_helpers_encodings.recorded)\n");
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut host_checked: BTreeSet<(String, String, String)> = BTreeSet::new();
     for (mode, code, prefixes) in &lines {
         let status = crt_helper_encoding_status(mode, code, prefixes, &covered, &twins);
         let gap = CRT_HELPER_ENCODING_GAPS
             .iter()
             .find(|(m, c, p, _)| (*m, *c, *p) == (mode.as_str(), code.as_str(), prefixes.as_str()));
+        if status.is_ok() {
+            host_checked.insert((mode.clone(), code.clone(), prefixes.clone()));
+        }
         match (&status, gap) {
             (Ok(how), None) => {
                 *tally.entry(how).or_default() += 1;
@@ -5170,7 +5174,27 @@ fn census_holds_the_crt_helper_encodings() {
             ));
         }
     }
-    text.push_str(&format!("  {} lines: {tally:?}\n", lines.len()));
+    // rdex names a run's `uncovered` encodings from its own list of the
+    // host-checked ones: that list is exactly what this census found
+    // covered or twin-covered here, both ways.
+    let listed = rdex_host_checked();
+    for line in host_checked.difference(&listed) {
+        red.push(format!(
+            "{} {} {} is host-checked here and missing from {RDEX_HOST_CHECKED}: add it",
+            line.0, line.1, line.2
+        ));
+    }
+    for line in listed.difference(&host_checked) {
+        red.push(format!(
+            "{} {} {} is in {RDEX_HOST_CHECKED}, and this census does not find it covered or twin-covered in the record: take it out",
+            line.0, line.1, line.2
+        ));
+    }
+    text.push_str(&format!(
+        "  {} lines: {tally:?}; {} host-checked, as {RDEX_HOST_CHECKED} lists\n",
+        lines.len(),
+        host_checked.len()
+    ));
     report(&text);
     assert!(
         red.is_empty(),
@@ -5178,4 +5202,36 @@ fn census_holds_the_crt_helper_encodings() {
         red.len(),
         red.join("\n")
     );
+}
+
+/// rdex's list of the encodings a certificate run may execute that this
+/// census checks against the host (`HOST_CHECKED`): what makes a run's
+/// `uncovered` empty in rdex.
+const RDEX_HOST_CHECKED: &str = "../rdex/src/crt_helpers/host_checked.rs";
+
+/// The `("MODE", "Code", "prefixes"),` lines of [`RDEX_HOST_CHECKED`].
+fn rdex_host_checked() -> BTreeSet<(String, String, String)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(RDEX_HOST_CHECKED);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} cannot be read ({e})", path.display()));
+    let lines: BTreeSet<(String, String, String)> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("(\"CODE"))
+        .map(|l| {
+            let fields: Vec<&str> = l.split('"').collect();
+            match fields.as_slice() {
+                [_, mode, _, code, _, prefixes, _] => {
+                    (mode.to_string(), code.to_string(), prefixes.to_string())
+                }
+                _ => panic!("{}: a line this test does not read: {l:?}", path.display()),
+            }
+        })
+        .collect();
+    assert!(
+        !lines.is_empty(),
+        "{} lists no encoding, so this check could not fail",
+        path.display()
+    );
+    lines
 }
