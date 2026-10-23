@@ -372,6 +372,12 @@ struct Asks {
     /// long, with both ends (at most 32), so a stretch split by new asks can
     /// be followed.
     long_gaps: Vec<(Duration, Located)>,
+    /// The stretch from the last ask to the call's return, and its
+    /// CPU-backed part as for a gap (task CANCEL-COLD-GAPS): a token set
+    /// there is answered by the finished result, so a long tail is a cancel
+    /// that waits for a `Done`, which the gaps between asks do not see.
+    tail: Duration,
+    tail_cpu: Option<Duration>,
 }
 
 /// A gap's ask number and the stacks at its two ends.
@@ -519,6 +525,8 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
         prev_stack: None,
         largest_where: None,
         long_gaps: Vec::new(),
+        tail: Duration::ZERO,
+        tail_cpu: None,
     }));
     let long_min = std::env::var("RDEX_LATENCY_WHERE_MIN")
         .ok()
@@ -614,17 +622,39 @@ fn recorded_run(door: &Door) -> (Asks, Duration) {
     let start = Instant::now();
     let answer = (door.with)(Some(recording));
     let total = start.elapsed();
+    let returned = Instant::now();
+    let (cycles_end, process_end) = (thread_cycles(), process_cycles());
     assert!(
         matches!(answer, Outcome::Done(_) | Outcome::Refused(_)),
         "{}: a probe that never says true answered {answer:?}",
         door.name
     );
     drop(answer);
-    let asks = Arc::try_unwrap(asks)
+    let mut asks = Arc::try_unwrap(asks)
         .ok()
         .expect("the door kept no probe")
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The tail, timed as a gap is: the returning thread's own cycles where
+    // the work is one thread and it made the last ask, else the process's.
+    let tail = returned
+        .saturating_duration_since(asks.start)
+        .saturating_sub(asks.last);
+    let this = std::thread::current().id();
+    asks.tail = tail;
+    asks.tail_cpu = match (cycles_end, asks.threads_cpu.get(&this)) {
+        (Some(now), Some(&then))
+            if !cfg!(feature = "parallel") && asks.last_thread == Some(this) =>
+        {
+            cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(tail))
+        }
+        _ => match (process_end, asks.last_process) {
+            (Some(now), Some(then)) => {
+                cycles_to_cpu(now.saturating_sub(then)).map(|cpu| cpu.min(tail))
+            }
+            _ => None,
+        },
+    };
     (asks, total)
 }
 
@@ -853,20 +883,24 @@ fn stops_within_the_bound(door: &Door) {
         None => "[CPU unknown]".to_string(),
     };
     eprintln!(
-        "LATENCY [{SHAPE}] {name}: run {:.1} ms, {} asks, largest gap {:.2} ms {} (ending at {:.1} ms), largest on one thread {:.2} ms ({}){}; {} cancels: worst {} ms {}, median {} ms, all [{}]{}{}",
+        "LATENCY [{SHAPE}] {name}: run {:.1} ms, {} asks, largest gap {:.2} ms {} (ending at {:.1} ms), last ask to return {:.2} ms {}, largest on one thread {:.2} ms ({}){}; {} cancels: worst {} ms {}, median {} ms, all [{}]{}{}",
         ms(total),
         asks.count,
         ms(asks.largest),
         bracket(asks.largest_cpu),
         ms(asks.largest_ends),
+        ms(asks.tail),
+        bracket(asks.tail_cpu),
         ms(asks.largest_on_one_thread),
         cpu(&asks),
         match &cold {
             Some((cold, cold_total)) => format!(
-                "; cold run {:.1} ms, largest gap {:.2} ms {}, on one thread {:.2} ms ({})",
+                "; cold run {:.1} ms, largest gap {:.2} ms {}, last ask to return {:.2} ms {}, on one thread {:.2} ms ({})",
                 ms(*cold_total),
                 ms(cold.largest),
                 bracket(cold.largest_cpu),
+                ms(cold.tail),
+                bracket(cold.tail_cpu),
                 ms(cold.largest_on_one_thread),
                 cpu(cold)
             ),
