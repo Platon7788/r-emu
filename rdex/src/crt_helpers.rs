@@ -200,7 +200,12 @@ impl CrtHelperOptions {
     /// anchor scan then decodes only what its sites need (task R22 S4b).
     /// Without it, the scan decodes every run of the code whole to find
     /// those entries. The list chooses where to ask; the resolver still
-    /// names.
+    /// names, so **a list without [`with_symbols`](Self::with_symbols) is
+    /// ignored** (review M-3). A listed `__imp_` name, an address that is an
+    /// import slot, and an address outside the bytes the image holds in an
+    /// executable section are not asked. The list is walked once per call,
+    /// the cancel probe asked as it goes; its length is the caller's cost
+    /// (review M-4).
     #[must_use]
     pub fn with_symbol_list(mut self, list: Arc<[(u64, String)]>) -> Self {
         self.symbol_list = Some(list);
@@ -1029,16 +1034,52 @@ pub fn crt_helpers(
     if options.symbols.is_some()
         && let Some(listed) = &options.symbol_list
     {
-        // Only the ones in code: a symbol on data (an `__imp_` slot) names
-        // no body, and no entry of the code is there.
+        // Only where a body can be (review I-2): a name that is not an
+        // import slot's, at an address inside an executable section whose
+        // byte the image holds (not merely on its page), that no import
+        // slot or the IAT directory holds.
         let base = image.base();
-        starts.extend(
-            listed
-                .iter()
-                .filter(|(_, name)| names::role_of_name(name, wide).is_some())
-                .filter_map(|(va, _)| va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok()))
-                .filter(|&rva| image.is_code_rva(rva)),
-        );
+        let code: Vec<(u32, u32)> = image
+            .sections()
+            .iter()
+            .filter(|s| {
+                s.characteristics
+                    & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
+                    != 0
+            })
+            .map(|s| (s.rva, s.end_rva()))
+            .collect();
+        let iat = image.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_IAT);
+        let slots: std::collections::HashSet<u32> =
+            imports.iter().map(|import| import.iat_rva).collect();
+        let is_slot = |rva: u32| {
+            slots.contains(&rva)
+                || iat.is_some_and(|(at, size)| {
+                    rva >= at && u64::from(rva) < u64::from(at) + u64::from(size)
+                })
+        };
+        // The list's length is the caller's; it is walked once, the cancel
+        // probe asked as it goes (review M-4).
+        let mut stride = checkpoint.stride(crate::cancel::PER_WALK);
+        for (va, name) in listed.iter() {
+            if stride.tick() {
+                return Err(Cancelled);
+            }
+            if names::is_import_slot_name(name) || names::role_of_name(name, wide).is_none() {
+                continue;
+            }
+            let Some(rva) = va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok()) else {
+                continue;
+            };
+            let held = image
+                .image()
+                .runs(rva as usize..rva as usize + 1)
+                .next()
+                .is_some();
+            if held && code.iter().any(|&(from, to)| rva >= from && rva < to) && !is_slot(rva) {
+                starts.push(rva);
+            }
+        }
     }
     starts.append(&mut scan.entries);
     let inputs = answer::Inputs {

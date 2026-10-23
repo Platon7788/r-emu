@@ -473,9 +473,7 @@ impl Runner<'_, '_, '_> {
             Ending::Import(i) => RunEnding::Import {
                 name: self
                     .sandbox
-                    .imports()
-                    .get(*i)
-                    .cloned()
+                    .import_name(*i)
                     .unwrap_or_else(|| format!("import #{i}")),
                 first_argument: run.import_args[0],
             },

@@ -442,8 +442,11 @@ pub(crate) struct Sandbox<'a> {
     import_stubs: u64,
     import_stubs_end: u64,
     ret: u64,
-    /// Each named import, by stub index.
-    imports: Vec<String>,
+    /// The imports, by stub index, borrowed: a name is spelled only when a
+    /// run reaches it (task R22 fix round 2, a fuzz finding: spelling each
+    /// as `library!function` up front held 53 MB for a 12,288-slot import
+    /// table whose names each take 4 KiB).
+    imports: &'a [PeImport],
     /// The IAT words rewritten, by page: `(va, stub address)`.
     patches: HashMap<u64, Vec<(u64, u64)>>,
     /// The TLS template (raw data and zero fill), when the image has one.
@@ -456,7 +459,7 @@ impl<'a> Sandbox<'a> {
     /// arithmetic does not fit ([`SandboxError::Arithmetic`]).
     pub(crate) fn new(
         image: &'a PeImage,
-        imports: Option<&[PeImport]>,
+        imports: Option<&'a [PeImport]>,
     ) -> Result<Self, SandboxError> {
         let base = image.base();
         let size = image.size_of_image();
@@ -507,14 +510,8 @@ impl<'a> Sandbox<'a> {
             "sandbox's import stubs end (import count)",
         )?;
         let width = if is_64 { 8 } else { 4 };
-        let mut names = Vec::new();
         let mut patches: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         for (i, import) in imports.iter().enumerate() {
-            let name = match &import.name {
-                ImportName::Named(name) => name.clone(),
-                ImportName::Ordinal(ordinal) => format!("#{ordinal}"),
-            };
-            names.push(format!("{}!{name}", import.library));
             let va = add(
                 base,
                 u64::from(import.iat_rva),
@@ -546,7 +543,7 @@ impl<'a> Sandbox<'a> {
             import_stubs,
             import_stubs_end,
             ret: at(RET, "sandbox's return address")?,
-            imports: names,
+            imports,
             patches,
             tls_template,
         })
@@ -644,9 +641,19 @@ impl<'a> Sandbox<'a> {
         self.stack_top - START_BELOW_TOP
     }
 
-    /// Each import as `library!function` (an ordinal as `#n`), by stub index.
-    pub(crate) fn imports(&self) -> &[String] {
-        &self.imports
+    /// The import at stub index `i` as `library!function` (an ordinal as
+    /// `#n`), spelled when asked.
+    pub(crate) fn import_name(&self, i: usize) -> Option<String> {
+        let import = self.imports.get(i)?;
+        Some(match &import.name {
+            ImportName::Named(name) => format!("{}!{name}", import.library),
+            ImportName::Ordinal(ordinal) => format!("{}!#{ordinal}", import.library),
+        })
+    }
+
+    /// How many imports the sandbox stubs.
+    pub(crate) fn import_count(&self) -> usize {
+        self.imports.len()
     }
 
     /// The listed ending `run` stopped at, if any (task R22 §2.7).
@@ -657,9 +664,7 @@ impl<'a> Sandbox<'a> {
             {
                 Some(ListedEnding::FastFail)
             }
-            Ending::Import(i) => {
-                listed_import_ending(self.imports.get(i)?.as_str(), run.import_args[0])
-            }
+            Ending::Import(i) => listed_import_ending(&self.import_name(i)?, run.import_args[0]),
             _ => None,
         }
     }

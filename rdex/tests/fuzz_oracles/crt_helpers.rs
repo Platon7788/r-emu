@@ -328,10 +328,47 @@ fn run_doors(image: &PeImage, map: &rdex::function_map::FunctionMap) -> Result<D
         &CrtHelperOptions::new().ignore_image_names(true),
         &mut over,
     )?;
+    // Review M-5 (task R22 fix round 2): the caller's symbols, naming every
+    // start of the map a probe, alone (every run decoded for its entries)
+    // and listed (the prefilter kept): both named paths held to the bounds.
+    let role = if image.is_64_bit() {
+        "__chkstk"
+    } else {
+        "_chkstk"
+    };
+    let base = image.base();
+    let list: Vec<(u64, String)> = map
+        .functions()
+        .iter()
+        .map(|f| f.start)
+        .chain(map.candidates().iter().map(|c| c.start))
+        .map(|rva| (base + u64::from(rva), role.to_string()))
+        .collect();
+    let names: std::collections::HashMap<u64, String> = list.iter().cloned().collect();
+    let resolver: std::sync::Arc<dyn Fn(u64) -> Option<String> + Send + Sync> =
+        std::sync::Arc::new(move |va| names.get(&va).cloned());
+    let resolved = door(
+        "crt_helpers (resolver)",
+        &parsed,
+        map,
+        &CrtHelperOptions::new().with_symbols(resolver.clone()),
+        &mut over,
+    )?;
+    let listed = door(
+        "crt_helpers (listed)",
+        &parsed,
+        map,
+        &CrtHelperOptions::new()
+            .with_symbols(resolver)
+            .with_symbol_list(std::sync::Arc::from(list)),
+        &mut over,
+    )?;
     Ok((
         vec![
             ("crt_helpers (named)", named),
             ("crt_helpers (blind)", blind),
+            ("crt_helpers (resolver)", resolved),
+            ("crt_helpers (listed)", listed),
         ],
         over,
     ))

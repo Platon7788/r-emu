@@ -139,7 +139,7 @@ fn ended_wrong(sandbox: &Sandbox<'_>, run: &Run, want_import: bool) -> Option<Ve
         Ending::Import(_) if want_import => return None,
         Ending::Import(i) => Verdict::Refused(format!(
             "it reached the import `{}`, which the sandbox does not run",
-            sandbox.imports().get(*i).map_or("?", String::as_str)
+            sandbox.import_name(*i).unwrap_or_else(|| "?".to_string())
         )),
         Ending::Steps => Verdict::Budget {
             limit: "MAX_CERTIFICATE_STEPS",
@@ -355,10 +355,11 @@ pub(super) fn certify_dyn_tls_init(
 /// Whether `sandbox`'s image imports an `atexit`-family function from a
 /// CRT library: without one, no wrapper can be certified.
 pub(super) fn imports_atexit(sandbox: &Sandbox<'_>) -> bool {
-    sandbox
-        .imports()
-        .iter()
-        .any(|name| atexit_import(name).is_some())
+    (0..sandbox.import_count()).any(|i| {
+        sandbox
+            .import_name(i)
+            .is_some_and(|name| atexit_import(&name).is_some())
+    })
 }
 
 /// The function argument's position, when `name` (`library!function`) is a
@@ -413,8 +414,8 @@ pub(super) fn certify_atexit(
     let Ending::Import(i) = run.ending else {
         unreachable!("ended_wrong passes only an import here")
     };
-    let name = sandbox.imports().get(i).map_or("?", String::as_str);
-    match atexit_import(name) {
+    let name = sandbox.import_name(i).unwrap_or_else(|| "?".to_string());
+    match atexit_import(&name) {
         Some(at) if run.import_args[at] == function => Ok(Verdict::Certified {
             role: Role::Atexit,
             steps: run.steps,

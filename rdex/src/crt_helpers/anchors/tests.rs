@@ -938,9 +938,30 @@ fn fragment(d: &mut Draws, at: u32, cookie: [u8; 4]) -> Vec<u8> {
                 (&[0x8B, 0x0D], &[0x31, 0xE9], &[0x89, 0x4D, 0xFC]),
                 (&[0xA1], &[0x31, 0xE0], &[0x89, 0x44, 0x24, 0x10]),
             ]);
+            // `push imm8` of the address's first byte before the read, so a
+            // bordered address can overlap itself there (review I-1).
+            if d.below(3) == 0 {
+                out.extend([0x6A, cookie[0]]);
+            }
             out.extend(read);
             out.extend(cookie);
-            out.extend(std::iter::repeat_n(0x90, d.below(4) as usize * 7));
+            if d.below(2) == 0 {
+                out.extend(std::iter::repeat_n(0x90, d.below(4) as usize * 7));
+            } else {
+                // Up to two `lea`s of up to 15 bytes, the `xor` prefixed: the
+                // window's far end.
+                // Half the time at the very end: two 15-byte `lea`s and a
+                // `xor` with 13 prefixes.
+                let far = d.below(2) == 0;
+                let leas = if far { 2 } else { d.below(3) };
+                for _ in 0..leas {
+                    let p = if far { 8 } else { d.below(9) };
+                    out.extend(std::iter::repeat_n(0x3E, p as usize));
+                    out.extend([0x8D, 0x84, 0x24, 0, 0, 0, 0]);
+                }
+                let p = if far { 13 } else { d.below(14) };
+                out.extend(std::iter::repeat_n(0x3E, p as usize));
+            }
             out.extend(xor);
             out.extend(store);
         }
@@ -970,10 +991,20 @@ fn fragment(d: &mut Draws, at: u32, cookie: [u8; 4]) -> Vec<u8> {
 #[test]
 fn the_prefilter_changes_no_site_over_random_code() {
     let mut d = Draws(0x5EED_4B22);
-    let cookie_bytes = (cookie(false) as u32).to_le_bytes();
     let mut shapes: HashMap<AnchorShape, usize> = HashMap::new();
     let mut with_sites = 0;
     for _ in 0..1500 {
+        // The cookie's address, drawn (review I-1): random, or a pattern
+        // that overlaps itself next to a read's own bytes.
+        let x = d.next() as u8;
+        let cookie_bytes: [u8; 4] = match d.below(5) {
+            0 => [x, 0x8B, 0x0D, x],
+            1 => [0x8B, 0x0D, 0x8B, 0x0D],
+            2 => [0xA1; 4],
+            3 => [x, x, x, x],
+            _ => (d.next() as u32).to_le_bytes(),
+        };
+        let drawn = u64::from(u32::from_le_bytes(cookie_bytes));
         let mut img = Img::new(false);
         let mut at = 0u32;
         let mut known = vec![F];
@@ -989,7 +1020,7 @@ fn the_prefilter_changes_no_site_over_random_code() {
             }
             at += bytes.len() as u32;
         }
-        let cookie_va = (d.below(4) != 0).then(|| cookie(false));
+        let cookie_va = (d.below(4) != 0).then_some(drawn);
         let image = img.build();
         let got = scan_with(
             &image,
@@ -1014,6 +1045,41 @@ fn the_prefilter_changes_no_site_over_random_code() {
         let n = shapes.get(&shape).copied().unwrap_or(0);
         assert!(n >= 100, "{n} {shape:?} sites among {shapes:?}");
     }
+}
+
+/// Review I-1 (task R22 fix round 2): a cookie address whose four bytes
+/// overlap themselves (`10 8B 0D 10`) occurs once in `push 10h; mov ecx,
+/// [cookie]` ending inside the real read's displacement. The prefilter must
+/// see the overlapping occurrence too: a search that skips it finds no
+/// prologue, since the real `xor` lies past the first occurrence's window.
+#[test]
+fn a_cookie_address_that_overlaps_itself_hides_no_prologue() {
+    let cookie_va: u64 = 0x100D_8B10;
+    let le = (cookie_va as u32).to_le_bytes();
+    let rel = |next: u32| (i64::from(X) - i64::from(next)) as i32;
+    let mut img = Img::new(false);
+    let mut code = vec![0x55, 0x8B, 0xEC, 0x6A, 0x10, 0x8B, 0x0D];
+    code.extend(le);
+    for _ in 0..2 {
+        code.extend([0x3E; 8]);
+        code.extend([0x8D, 0x84, 0x24, 0, 0, 0, 0]);
+    }
+    code.extend([0x3E; 13]);
+    code.extend([
+        0x33, 0xCD, 0x89, 0x4D, 0xFC, 0x90, 0x8B, 0x4D, 0xFC, 0x33, 0xCD, 0xE8,
+    ]);
+    let next = F + code.len() as u32 + 4;
+    code.extend(rel(next).to_le_bytes());
+    code.extend([0xC9, 0xC3]);
+    img.put(F, &code);
+    let got = scan_with(
+        &img.build(),
+        &[F],
+        Some(cookie_va),
+        false,
+        MAX_CODE_SCAN_BYTES_PER_IMAGE,
+    );
+    assert_eq!(cookie_sites(&got).len(), 1, "{:?}", got.sites);
 }
 
 /// The prefilter at the far edge of every window, with each instruction at

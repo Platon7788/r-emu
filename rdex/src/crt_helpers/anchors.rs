@@ -468,18 +468,25 @@ fn site_limit_x86(bytes: &[u8], filter: SiteFilter, entry: bool) -> Option<usize
         }
     }
     // The first prologue: the global read, then its `xor` with the frame.
+    // Every occurrence of the address's bytes, overlapping ones included
+    // (review I-1: `memmem::find_iter` skips a match that overlaps the one
+    // before, and an address such as `10 8B 0D 10` can hide the real read
+    // that way).
     let prologue = filter.cookie.and_then(|cookie| {
-        memchr::memmem::find_iter(bytes, &cookie).find_map(|c| {
-            let window = bytes.get(c + 4..)?;
-            // The `xor` is one of the next three instructions: its opcode at
-            // most 44 bytes on, and its ModRM byte after it.
-            window[..window.len().min(46)]
-                .windows(2)
-                .position(|w| {
-                    (w[0] == 0x33 && w[1] & 0xC6 == 0xC4) || (w[0] == 0x31 && w[1] & 0xF0 == 0xE0)
-                })
-                .map(|x| c + 4 + x)
-        })
+        memchr::memchr_iter(cookie[0], bytes)
+            .filter(|&c| bytes.get(c..c + 4) == Some(&cookie[..]))
+            .find_map(|c| {
+                let window = bytes.get(c + 4..)?;
+                // The `xor` is one of the next three instructions: its opcode at
+                // most 44 bytes on, and its ModRM byte after it.
+                window[..window.len().min(46)]
+                    .windows(2)
+                    .position(|w| {
+                        (w[0] == 0x33 && w[1] & 0xC6 == 0xC4)
+                            || (w[0] == 0x31 && w[1] & 0xF0 == 0xE0)
+                    })
+                    .map(|x| c + 4 + x)
+            })
     });
     // The epilogues after it, each lead last first, until none earlier can
     // end later.

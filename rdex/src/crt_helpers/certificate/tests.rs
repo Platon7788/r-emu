@@ -1409,7 +1409,9 @@ fn answer(image: &PeImage, names: &[(u32, &str)]) -> crate::crt_helpers::CrtHelp
 /// role is answered though nothing calls it, no start of the map is there,
 /// and its run holds no anchor site, so the prefilter decodes none of it.
 /// The run from the entry (slot 0, `ret`) holds the probe at slot 1 after
-/// the padding.
+/// the padding. It was seen red on `1223f7a7`'s code (`entries_near`); the
+/// commit that adds it, `b1ad7a84`, also carries the fix, so the red is
+/// reproduced only by checking that code out (review M-6).
 #[test]
 fn an_uncalled_symbol_named_body_in_a_run_with_no_site_is_answered() {
     let image = image_entered_at(false, &[ret_only(), alloca32()], 0, 0);
@@ -1433,6 +1435,66 @@ fn an_uncalled_symbol_named_body_in_a_run_with_no_site_is_answered() {
         ),
         "{helper:?}"
     );
+}
+
+/// `crt_helpers` over `parsed` with `names` (by RVA) as both the caller's
+/// resolver and its list.
+fn answer_listed(
+    parsed: &ParsedImage<'_>,
+    names: &[(u32, &str)],
+) -> crate::crt_helpers::CrtHelpers {
+    let map = crate::function_map::FunctionMap::of_parsed(parsed, None);
+    let base = parsed.image().base();
+    let list: Vec<(u64, String)> = names
+        .iter()
+        .map(|&(rva, name)| (base + u64::from(rva), name.to_string()))
+        .collect();
+    let resolver_list = list.clone();
+    let options = CrtHelperOptions::new()
+        .with_symbols(std::sync::Arc::new(move |va| {
+            resolver_list
+                .iter()
+                .find(|(at, _)| *at == va)
+                .map(|(_, n)| n.clone())
+        }))
+        .with_symbol_list(std::sync::Arc::from(list));
+    crate::crt_helpers::crt_helpers(parsed, &map, &options).expect("not cancelled")
+}
+
+/// Whether `got` answers or proposes anything with its body at `rva` in the
+/// image.
+fn holds_body_at(got: &crate::crt_helpers::CrtHelpers, rva: u32) -> bool {
+    got.helpers.iter().any(|h| {
+        matches!(&h.body, crate::crt_helpers::HelperBody::InImage { rva: body, .. } if *body == rva)
+    }) || got.candidates.iter().any(|c| c.rva == rva)
+}
+
+/// Review I-2 (task R22 fix round 2): a listed symbol asks only where a
+/// body can be. An `__imp_` name is an import slot's, never a body's, even
+/// on an executable page; a listed address that is an import slot is no
+/// body whatever its name; and an address past the code section's last byte
+/// is not code, though it shares the section's page.
+#[test]
+fn a_listed_import_slot_or_a_byte_past_the_code_is_never_a_helper() {
+    let image = image_entered_at(false, &[ret_only(), ret_only()], 0, 0);
+    let parsed = ParsedImage::new(&image);
+    let got = answer_listed(&parsed, &[(rva(1), "__imp___alloca_probe")]);
+    assert!(!holds_body_at(&got, rva(1)), "{got:#?}");
+    // A listed role name at an address the import directory gives a slot.
+    let with_slot = ParsedImage::new(&image).with_imports(
+        vec![PeImport {
+            library: "ntdll.dll".to_string(),
+            name: ImportName::Named("_chkstk".to_string()),
+            iat_rva: rva(1),
+        }],
+        Vec::<ImportNote>::new(),
+    );
+    let got = answer_listed(&with_slot, &[(rva(1), "__alloca_probe")]);
+    assert!(!holds_body_at(&got, rva(1)), "{got:#?}");
+    // `.text` holds 0x200 bytes from 0x1000; 0x1240 is on its page, past it.
+    let past = rva(2) + 0x40;
+    let got = answer_listed(&parsed, &[(past, "__alloca_probe")]);
+    assert!(!holds_body_at(&got, past), "{got:#?}");
 }
 
 /// The same body with the symbols listed
@@ -1632,7 +1694,7 @@ fn a_hundred_thousand_anchor_sites_over_distinct_decoys_keep_the_cap() {
 /// limit (`PE0335`, partial), so a decoy costs three runs, not the 22 of
 /// three roles run out.
 #[test]
-fn spinning_anchored_decoys_cost_one_run_each() {
+fn spinning_anchored_decoys_cost_three_runs_each() {
     let file = decoys32_file(40, &[0xEB, 0xFE]);
     let (got, work) = answer_file(&file, true);
     let cap = crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE;

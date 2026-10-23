@@ -323,7 +323,7 @@ struct Search<'i, 'a, 'p> {
     /// merged, a word read — charged to [`MAX_DATA_GLOBALS_WORK`] (the K3e
     /// security review: a ceiling on the results bounds no work).
     work: Steps,
-    sandbox: Option<Result<Sandbox<'p>, Verdict>>,
+    sandbox: Option<Result<Sandbox<'i>, Verdict>>,
     iterators: HashMap<u64, Verdict>,
     iterators_skipped: usize,
     /// The VAs of the certified `atexit` wrappers.

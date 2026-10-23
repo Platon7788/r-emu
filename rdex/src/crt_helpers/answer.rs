@@ -604,8 +604,13 @@ fn named_role(env: &dyn Env, rva: u32) -> Option<(NameSource, String, CrtHelperK
         return None;
     }
     let wide = env.wide();
+    // A caller's symbol on an import slot (`__imp_…`) names the pointer,
+    // not a body (review I-2).
     env.names_at(rva)
         .into_iter()
+        .filter(|(source, name)| {
+            !(*source == NameSource::Symbols && super::names::is_import_slot_name(name))
+        })
         .find_map(|(source, name)| role_of_name(&name, wide).map(|kind| (source, name, kind)))
 }
 

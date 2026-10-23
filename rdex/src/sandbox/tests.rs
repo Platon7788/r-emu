@@ -26,7 +26,7 @@ fn image(wide: bool, code: Vec<u8>, rdata: Option<Vec<u8>>) -> PeImage {
     test_image::build(wide, &sections, &[], 0x1000)
 }
 
-fn sandbox<'a>(image: &'a PeImage, imports: &[PeImport]) -> Sandbox<'a> {
+fn sandbox<'a>(image: &'a PeImage, imports: &'a [PeImport]) -> Sandbox<'a> {
     Sandbox::new(image, Some(imports)).expect("the sandbox fits the test image")
 }
 

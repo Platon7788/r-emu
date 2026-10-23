@@ -3871,11 +3871,14 @@ mod oracle {
             .collect();
         let mut instances = Vec::new();
         for (rva, role, names, folded) in found {
-            let my_thunks: Vec<u32> = thunks
+            // Ascending: `thunks` is a `HashMap`, whose order changed the
+            // printed ground truth from run to run (ORACLE-PRINT-ORDER).
+            let mut my_thunks: Vec<u32> = thunks
                 .iter()
                 .filter(|(_, body)| **body == rva)
                 .map(|(at, _)| *at)
                 .collect();
+            my_thunks.sort_unstable();
             let reaching: Vec<&Site> = sites
                 .iter()
                 .filter(|s| {
@@ -5035,6 +5038,45 @@ mod oracle {
         assert!(red.is_empty(), "falsifier 3:\n{}", red.join("\n"));
     }
 
+    /// Review I-3 (task R22 fix round 2): the named pass with the resolver
+    /// alone, which decodes every run for its entries, answered beside the
+    /// listed one on the same image. Every helper, candidate, partial
+    /// reason and finding it gives, the listed pass gives too; what only the
+    /// listed pass gives is printed, never red. A difference the other way
+    /// is red.
+    fn resolver_alone_answers_within_the_list(t: &Truth, listed: &CrtHelpers) -> Vec<String> {
+        let parsed = ParsedImage::new(&t.subject.image);
+        let map = FunctionMap::of_parsed(&parsed, None);
+        let options = CrtHelperOptions::new().with_symbols(symbols_of(t));
+        let alone = crt_helpers::crt_helpers(&parsed, &map, &options)
+            .unwrap_or_else(|_| panic!("{}: cancelled without a cancel probe", t.subject.label));
+        let lines = |a: &CrtHelpers| -> BTreeSet<String> {
+            a.helpers
+                .iter()
+                .map(|h| format!("helper {h:?}"))
+                .chain(a.candidates.iter().map(|c| format!("candidate {c:?}")))
+                .chain(a.partial.iter().map(|p| format!("partial {p:?}")))
+                .chain(a.diagnostics.iter().map(|d| format!("finding {d:?}")))
+                .collect()
+        };
+        let (alone, listed) = (lines(&alone), lines(listed));
+        for extra in listed.difference(&alone) {
+            eprintln!(
+                "{}: the listed named pass alone gives {extra}",
+                t.subject.label
+            );
+        }
+        alone
+            .difference(&listed)
+            .map(|missing| {
+                format!(
+                    "{}: the resolver-only named pass gives what the listed one does not: {missing}",
+                    t.subject.label
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn both_passes_answer(leg: Leg) {
         let Some(truths) = truths(leg) else {
             return;
@@ -5045,6 +5087,9 @@ mod oracle {
             let started = std::time::Instant::now();
             for pass in [Pass::Named, Pass::Blind] {
                 let answer = answer(t, pass);
+                if pass == Pass::Named {
+                    red.extend(resolver_alone_answers_within_the_list(t, &answer));
+                }
                 red.extend(judge(leg, t, pass, &answer, &mut judged));
             }
             eprintln!(

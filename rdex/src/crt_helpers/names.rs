@@ -99,6 +99,15 @@ fn exact(name: &str, wide: bool) -> Option<CrtHelperKind> {
         .map(|(_, _, role)| role.kind())
 }
 
+/// Whether `name` (after any `module!` prefix) is an import slot's,
+/// `__imp_…`: the pointer the IAT holds, never a body (review I-2).
+pub(super) fn is_import_slot_name(name: &str) -> bool {
+    name.rsplit('!')
+        .next()
+        .unwrap_or(name)
+        .starts_with("__imp_")
+}
+
 /// The role `name` gives a body at a width, if any: x64 names as written;
 /// x86 names undecorated first, then as written. A `module!` prefix and an
 /// `__imp_` prefix are dropped first.

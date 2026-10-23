@@ -48,7 +48,7 @@ fn image64(code: Vec<u8>, rdata: Option<Vec<u8>>, directories: &[(usize, u32, u3
     test_image::build(true, &sections, directories, 0x1000)
 }
 
-fn sandbox<'a>(image: &'a PeImage, imports: &[PeImport]) -> Sandbox<'a> {
+fn sandbox<'a>(image: &'a PeImage, imports: &'a [PeImport]) -> Sandbox<'a> {
     match Sandbox::new(image, Some(imports)) {
         Ok(sandbox) => sandbox,
         Err(verdict) => panic!("the sandbox fits the test image: {verdict:?}"),
