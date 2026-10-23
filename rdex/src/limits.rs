@@ -2278,7 +2278,8 @@ pub const PROBE_MAX_STEPS_CEILING: u64 = 10_000_000;
 /// than a mebibyte on synthetic inputs is not a summary case. Reaching it
 /// ends the run `WorkLimit { bound: BytesWritten }`.
 ///
-/// Enforced by `function_probe` (the probe's `on_mem_write`).
+/// Counts completed guest stores and metered shim writes. Committing zeroed
+/// pages spends accesses only. Enforced by the probe hooks and shim work bridge.
 pub const PROBE_MAX_BYTES_WRITTEN: u64 = 1 << 20;
 
 /// The highest `max_bytes_written` a caller may set: 1 GiB.

@@ -263,7 +263,7 @@ pub(super) struct BoundSlots {
     pub slots: Vec<ProbeImportSlot>,
     pub unbound: BTreeMap<u64, u64>,
     pub findings: Diagnostics,
-    pub unreadable_ranges: Vec<(u64, u64)>,
+    pub unreadable_ranges: Vec<(u64, u64, crate::diagnostics::Refusal)>,
 }
 
 pub(super) fn bind(
@@ -300,6 +300,7 @@ pub(super) fn bind(
     let captured = process.create_memory()?;
     let mut modules = Vec::new();
     let mut findings = Diagnostics::new();
+    let mut unreadable_ranges = Vec::new();
     if dump {
         for info in process.list_modules() {
             // The witnesses' appendix is irrelevant to export target lookup,
@@ -314,11 +315,19 @@ pub(super) fn bind(
             match parsed {
                 Ok(module) => modules.push(module),
                 Err(error) => {
-                    findings.push(crate::diagnostics::Refusal::degraded(
+                    let finding = crate::diagnostics::Refusal::degraded(
                         format!("module {} at {:#x}", info.name, info.base_address),
-                        format!("module metadata is unreadable; no exports or own-IAT slots are used: {error:#}"),
+                        format!(
+                            "module metadata is unreadable; no exports or own-IAT slots are used: {error:#}"
+                        ),
                         crate::diagnostics::PROBE_MODULE_UNREADABLE,
+                    );
+                    unreadable_ranges.push((
+                        info.base_address,
+                        info.base_address.saturating_add(info.size),
+                        finding.clone(),
                     ));
+                    findings.push(finding);
                     modules.push(Module {
                         info,
                         exports: Vec::new(),
@@ -344,17 +353,7 @@ pub(super) fn bind(
     let mut result = BoundSlots {
         slots: Vec::new(),
         unbound: BTreeMap::new(),
-        unreadable_ranges: loader
-            .modules
-            .iter()
-            .filter(|m| m.unreadable)
-            .map(|m| {
-                (
-                    m.info.base_address,
-                    m.info.base_address.saturating_add(m.info.size),
-                )
-            })
-            .collect(),
+        unreadable_ranges,
         findings,
     };
     for iat_va in sites {

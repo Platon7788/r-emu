@@ -152,3 +152,62 @@ fn guest_stores_and_shim_work_spend_one_budget() {
     assert_eq!(r.writes[0].end - r.writes[0].start, 1);
     assert_eq!(env.state.engine().memory.read_u8(0x103ff).unwrap(), 1);
 }
+
+#[test]
+fn virtual_alloc_commit_spends_accesses_but_no_store_bytes() {
+    let blob = imports(true, &["VirtualAlloc"]);
+    let mut code = vec![];
+    call(&mut code, true, blob.slot_of("VirtualAlloc"), true);
+    code.resize(0x100, 0x90);
+    code.extend_from_slice(&[0xc6, 0x01, 0x5a, 0xc3]); // mov byte [rcx],5a; ret
+    let p = file(true, &blob, code);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    let mut i = input(&p).with_args(vec![
+        ProbeArg::Int(0),
+        ProbeArg::Int(1 << 20),
+        ProbeArg::Int(0x3000),
+        ProbeArg::Int(4),
+    ]);
+    i.limits.max_bytes_written = 1;
+    let allocated = probe_function(&mut env, &i).unwrap();
+    assert_eq!(allocated.ending, ProbeEnding::Returned);
+    assert_eq!(allocated.bytes_written, 0);
+    assert!(allocated.accesses >= 256);
+    let address = allocated.regs_after.gpr[0];
+    assert_ne!(address, 0);
+    // Freeze the committed allocation, then measure its single guest store.
+    env.state.retake_snapshot();
+    i.entry_va = base(true) + 0x1100;
+    i.args = vec![ProbeArg::Int(address)];
+    let stored = probe_function(&mut env, &i).unwrap();
+    assert_eq!(stored.ending, ProbeEnding::Returned);
+    assert_eq!(stored.bytes_written, 1);
+    assert_eq!(env.state.engine().memory.read_u8(address).unwrap(), 0x5a);
+}
+
+#[test]
+fn virtual_memory_search_stop_wins_over_a_register_only_spin() {
+    let blob = imports(true, &["VirtualAlloc"]);
+    let mut code = vec![];
+    call(&mut code, true, blob.slot_of("VirtualAlloc"), false);
+    code.extend_from_slice(&[0x31, 0xc0, 0xeb, 0xfc]);
+    let p = file(true, &blob, code);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    let mut i = input(&p).with_args(vec![
+        ProbeArg::Int(0),
+        ProbeArg::Int(1 << 20),
+        ProbeArg::Int(0x2000),
+        ProbeArg::Int(4),
+    ]);
+    i.limits.max_accesses = 10;
+    let r = probe_function(&mut env, &i).unwrap();
+    assert!(matches!(
+        r.ending,
+        ProbeEnding::WorkLimit {
+            bound: WorkBound::Accesses,
+            count: 11,
+            ..
+        }
+    ));
+    assert!(r.steps < i.limits.max_steps);
+}

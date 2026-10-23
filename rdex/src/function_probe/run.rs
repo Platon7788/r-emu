@@ -145,6 +145,7 @@ pub(crate) struct EnvState<'p> {
     bound_iat: BTreeSet<u64>,
     unreadable_modules: Vec<(u64, u64, Refusal)>,
     pop_catalog: Option<Arc<Mutex<Catalog>>>,
+    disk_images: Option<crate::disk_image::DiskImageOptions>,
 }
 
 /// The guest state every probe starts from (§2.2 step 4): the memory, the
@@ -361,7 +362,7 @@ impl<'p> ProbeEnvironment<'p> {
             .map(|_| (layout.peb().base, layout.peb().end()));
 
         let pop_catalog = if width == AddressWidth::Bits32 {
-            let mut catalog = Catalog::new(process, options.disk_images.clone())
+            let mut catalog = Catalog::new(process, base, options.disk_images.clone())
                 .map_err(|e| not_ready("building x86 pop catalog", e))?;
             catalog.configure(options.disk_images.as_ref(), options.cancel().cloned());
             for (site, requests) in pop_requests(&slots, environment.state()) {
@@ -407,12 +408,8 @@ impl<'p> ProbeEnvironment<'p> {
                 unbound: bound.unbound,
                 bound_iat,
                 pop_catalog,
-                unreadable_modules: bound
-                    .unreadable_ranges
-                    .into_iter()
-                    .zip(bound.findings.entries)
-                    .map(|((start, end), finding)| (start, end, finding))
-                    .collect(),
+                disk_images: options.disk_images.clone(),
+                unreadable_modules: bound.unreadable_ranges,
             }),
         })
     }
@@ -1079,10 +1076,13 @@ impl<'p> EnvState<'p> {
         };
         let sp_after_minus_entry =
             (ending == ProbeEnding::Returned).then(|| sp_after as i64 - entry_sp as i64);
-        let run_id = input
-            .run_id
-            .clone()
-            .unwrap_or_else(|| derived_run_id(&self.image_key, input));
+        let run_id = input.run_id.clone().unwrap_or_else(|| {
+            derived_run_id(
+                &self.image_key,
+                input,
+                options.disk_images.as_ref().or(self.disk_images.as_ref()),
+            )
+        });
         Ok(ProbeReport {
             ending,
             regs_entry,
@@ -1151,19 +1151,24 @@ fn argument_slots(input: &ProbeInput<'_>, width: AddressWidth) -> usize {
 
 /// `lowercase hex` of the first 16 bytes of SHA-256(image key, entry,
 /// the input's `Debug` text without its references) (§3).
-fn derived_run_id(image_key: &[u8], input: &ProbeInput<'_>) -> String {
+fn derived_run_id(
+    image_key: &[u8],
+    input: &ProbeInput<'_>,
+    disk: Option<&crate::disk_image::DiskImageOptions>,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(image_key);
     hasher.update(input.entry_va.to_le_bytes());
     hasher.update(
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             input.abi,
             input.args,
             input.sentinels,
             input.limits,
             input.unmodelled,
-            input.import_pops
+            input.import_pops,
+            disk
         )
         .as_bytes(),
     );
@@ -1456,6 +1461,9 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         if self.stop.is_some() {
             return Ok(HookAction::Stop);
         }
+        // A nonfallible VM search may have recorded a work stop. It remains
+        // authoritative even when the guest continues without data accesses.
+        self.work.access(0)?;
         if self.steps >= self.limits.max_steps {
             return Ok(self.stop_with(engine, ProbeStop::StepLimit));
         }

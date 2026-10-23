@@ -551,7 +551,8 @@ pub struct ProbeReport {
     /// Instructions executed.
     pub steps: u64,
     /// Completed guest-store and metered bulk-shim bytes; shim bytes are not
-    /// included in the instruction write log.
+    /// included in the instruction write log. Committing zeroed pages does
+    /// not count: page commits spend the access budget only.
     pub bytes_written: u64,
     /// Data reads and writes seen.
     pub accesses: u64,
@@ -583,6 +584,22 @@ impl ProbeReport {
     /// Evidence tier of the reported SP delta, when the function returned.
     pub fn sp_after_minus_entry_tier(&self) -> Option<Tier> {
         self.sp_after_minus_entry.map(|_| self.ending_tier())
+    }
+    /// Evidence tier of a GPR by its number (`rax` 0, `rbx` 3, etc.).
+    /// `Run` is Observed only when no unchecked call occurred; otherwise it
+    /// is Candidate, including values computed from a placeholder. Shim
+    /// answers and poison have no evidence tier; invalid numbers return None.
+    pub fn register_tier(&self, reg: u8) -> Option<Tier> {
+        match self.reg_provenance.gpr.get(usize::from(reg))? {
+            Provenance::Run => Some(self.ending_tier()),
+            Provenance::Placeholder { .. } => Some(Tier::Candidate),
+            Provenance::CrtContract { tier, .. } => Some(if self.unchecked_from_step.is_some() {
+                Tier::Candidate
+            } else {
+                tier.clone()
+            }),
+            Provenance::ShimReturn { .. } | Provenance::Poisoned { .. } => None,
+        }
     }
     /// The consumer's `sp_delta`: bytes the callee popped beyond its return
     /// address. `ret` gives 0, an x86 `ret 12` gives 12, a Win64 `ret` 0.
@@ -620,7 +637,7 @@ pub struct RegisterProvenance {
     pub xmm: Vec<Provenance>,
 }
 
-/// What one register's value rests on. Only [`Run`](Self::Run) is observed.
+/// What one register's value rests on. `Run` after an unchecked call is Candidate.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provenance {

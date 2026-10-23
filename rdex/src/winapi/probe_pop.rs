@@ -1,4 +1,8 @@
 //! Bounded x86 callee-pop derivation. Captured bytes or explicitly named files only.
+//!
+//! This is an Inferred rule: a call is assumed to return to its fallthrough.
+//! A noreturn call followed by 0x90 padding and a neighbouring function's RET
+//! is the named case in which that assumption can yield the wrong pop.
 use crate::apiset::ApiSetMap;
 use crate::cancel::{CancelProbe, Checkpoint};
 use crate::disk_image::DiskImageOptions;
@@ -96,7 +100,13 @@ impl Module {
         let mut b = [0; 15];
         let mut len = 0;
         self.with_memory(|memory| {
-            while len < b.len() && memory.read(va + len as u64, &mut b[len..len + 1]).is_ok() {
+            while len < b.len() {
+                let Some(at) = va.checked_add(len as u64) else {
+                    break;
+                };
+                if memory.read(at, &mut b[len..len + 1]).is_err() {
+                    break;
+                }
                 len += 1;
             }
         });
@@ -112,6 +122,11 @@ impl Module {
         image: Option<PeImage>,
         file: Option<FileProof>,
     ) -> Option<Self> {
+        // This catalog decodes x86 only. A captured module spanning past
+        // its address space cannot supply a valid target, even on a u64 host.
+        if info.base_address.checked_add(info.size)? > (1u64 << 32) {
+            return None;
+        }
         let mut m = Self {
             name: info.name,
             base: info.base_address,
@@ -147,11 +162,10 @@ impl Module {
         m.executable = sections
             .into_iter()
             .filter(|s| s.characteristics & 0x20000000 != 0)
-            .map(|s| {
-                (
-                    m.base + u64::from(s.rva),
-                    m.base + u64::from(s.rva) + u64::from(s.mapped_size.max(s.virtual_size)),
-                )
+            .filter_map(|s| {
+                let start = m.base.checked_add(u64::from(s.rva))?;
+                let end = start.checked_add(u64::from(s.mapped_size.max(s.virtual_size)))?;
+                (end <= (1u64 << 32)).then_some((start, end))
             })
             .collect();
         Some(m)
@@ -179,10 +193,18 @@ pub(crate) fn library_key(name: &str) -> String {
 }
 impl Catalog {
     #[cfg_attr(not(feature = "oracle"), expect(dead_code, reason = "built by probe"))]
-    pub fn new(process: &dyn ProcessTrait, disk: Option<DiskImageOptions>) -> anyhow::Result<Self> {
+    pub fn new(
+        process: &dyn ProcessTrait,
+        image_base: u64,
+        disk: Option<DiskImageOptions>,
+    ) -> anyhow::Result<Self> {
         let memory = process.create_memory()?;
         let infos = process.list_modules();
-        let importer = infos.first().map(|m| m.name.clone()).unwrap_or_default();
+        let importer = infos
+            .iter()
+            .find(|m| m.base_address == image_base)
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
         let modules: Vec<_> = infos
             .into_iter()
             .filter_map(|info| Module::make(info, memory.clone(), None, None))
@@ -192,7 +214,7 @@ impl Catalog {
             process
                 .get_teb_address()
                 .ok()
-                .and_then(|teb| memory.read_u32(teb + 0x30).ok())
+                .and_then(|teb| memory.read_u32(teb.checked_add(0x30)?).ok())
                 .and_then(|peb| {
                     ApiSetMap::from_peb(memory.as_ref(), u64::from(peb), ProcessArchitecture::X86)
                         .ok()
@@ -436,7 +458,10 @@ impl Catalog {
             return Err(Refused::Unknown);
         }
         let module = &self.modules[index];
-        let start = module.base + u64::from(rva);
+        let start = module
+            .base
+            .checked_add(u64::from(rva))
+            .ok_or(Refused::Unknown)?;
         if !module.code(start) {
             return Err(Refused::Unknown);
         }
@@ -454,7 +479,7 @@ impl Catalog {
                     let import = module
                         .imports
                         .iter()
-                        .find(|i| module.base + u64::from(i.iat_rva) == slot)
+                        .find(|i| module.base.checked_add(u64::from(i.iat_rva)) == Some(slot))
                         .ok_or(Refused::Unknown)?;
                     let library = import.library.clone();
                     let name = match &import.name {

@@ -243,10 +243,8 @@ fn t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode() {
     );
     let p = x86_caller(2);
     let mut env = ProbeEnvironment::new_with(&p, p.image(), &files.options()).unwrap();
-    assert!(has(
-        &probe_function(&mut env, &continued(&p)).unwrap(),
-        "PE0339"
-    ));
+    let plain = probe_function(&mut env, &continued(&p)).unwrap();
+    assert!(has(&plain, "PE0339"));
 }
 #[test]
 fn t_c9_forwarders_share_the_four_hop_bound() {
@@ -320,13 +318,13 @@ fn t_c11_file_own_iat_stub_has_a_file_witness_and_needs_explicit_options() {
     files.put("target.dll", bytes);
     let p = x86_caller(2);
     let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
-    assert!(has(
-        &probe_function(&mut env, &continued(&p)).unwrap(),
-        "PE0339"
-    ));
+    let plain = probe_function(&mut env, &continued(&p)).unwrap();
+    assert!(has(&plain, "PE0339"));
     let r = probe_function_with(&mut env, &continued(&p), &files.options()).unwrap();
     assert_eq!(r.ending, ProbeEnding::Returned);
     let plain_again = probe_function(&mut env, &continued(&p)).unwrap();
+    assert_ne!(plain.run_id, r.run_id);
+    assert_eq!(plain.run_id, plain_again.run_id);
     assert!(
         has(&plain_again, "PE0339"),
         "a per-call disk permission must not become the environment default"
@@ -416,10 +414,8 @@ fn t_c12_api_set_resolution_uses_only_the_caller_map() {
         dll("kernel32.dll", vec![0xc2, 8, 0], Exported::Rva(0x1000)),
     );
     let mut env = ProbeEnvironment::new_with(&p, p.image(), &files.options()).unwrap();
-    assert!(has(
-        &probe_function(&mut env, &continued(&p)).unwrap(),
-        "PE0339"
-    ));
+    let plain = probe_function(&mut env, &continued(&p)).unwrap();
+    assert!(has(&plain, "PE0339"));
     let options = ProbeOptions::new().with_disk_images(
         DiskImageOptions::new()
             .nt_symbol_path(false)
@@ -592,4 +588,46 @@ fn lazy_declared_pop_uses_a_unique_captured_export_and_refuses_conflicts() {
             );
         }
     }
+}
+
+#[test]
+fn computed_register_after_placeholder_is_candidate() {
+    let blob = imports(true, &["Missing"]);
+    let mut code = vec![];
+    call(&mut code, true, blob.slot_of("Missing"), false);
+    code.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x95, 0xc3, 0xc3]); // test eax,eax; setnz bl; ret
+    let p = file(true, &blob, code);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    let r = probe_function(&mut env, &continued(&p)).unwrap();
+    assert_eq!(r.ending, ProbeEnding::Returned);
+    assert_eq!(r.reg_provenance.gpr[3], Provenance::Run);
+    assert_eq!(r.register_tier(3), Some(Tier::Candidate));
+    let checked = file(true, &imports(true, &[]), vec![0xc3]);
+    let mut env = ProbeEnvironment::new(&checked, checked.image()).unwrap();
+    let r = probe_function(&mut env, &input(&checked)).unwrap();
+    assert!(matches!(r.register_tier(3), Some(Tier::Observed { .. })));
+    assert_eq!(r.register_tier(16), None);
+}
+
+#[test]
+fn overflowing_x86_capture_range_builds_but_cannot_prove_a_pop() {
+    let blob = imports(false, &["Missing"]);
+    let p = x86_caller(2);
+    let kernel = dependency(
+        false,
+        "kernel32.dll",
+        0xffff0000,
+        &[(Some("Missing"), Exported::Rva(0x1000))],
+    );
+    let mut dump = Dump::new(p, vec![kernel]);
+    dump.modules[1].size = 0x20000; // crosses the x86 address-space end
+    dump.target(blob.slot_of("Missing"), 0xffff1000);
+    dump.patch(0xffff1000, &[0xc2, 8, 0]);
+    let mut env = ProbeEnvironment::new(&dump, dump.primary.image()).unwrap();
+    let r = probe_function(&mut env, &continued(&dump.primary)).unwrap();
+    assert!(matches!(
+        r.ending,
+        ProbeEnding::StoppedAtUnmodelledImport { .. }
+    ));
+    assert!(has(&r, "PE0339"));
 }

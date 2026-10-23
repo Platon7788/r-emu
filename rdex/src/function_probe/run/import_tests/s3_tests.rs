@@ -318,7 +318,7 @@ fn t_p1_peb_refusal_keeps_the_field_and_instruction_including_nested_calls() {
 }
 
 #[test]
-fn fatal_and_unbound_syscall_records_survive_nested_runs_and_reset() {
+fn fatal_and_unbound_syscall_records_survive_nested_runs() {
     for wide in [false, true] {
         for nested in [false, true].into_iter().filter(|nested| wide || !nested) {
             for fatal in [false, true] {

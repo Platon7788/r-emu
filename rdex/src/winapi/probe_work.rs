@@ -215,14 +215,9 @@ pub(super) fn map_page(
     page: u64,
     permission: remu64::Permission,
 ) -> Result<()> {
-    let work = active();
-    if let Some(work) = &work {
-        work.check_write(4096)?;
-    }
+    // Committing pages is allocation work, not a guest/shim store. The
+    // caller charges one access per page; its zero backing spends no bytes.
     engine.memory.map(page, 4096, permission)?;
-    if let Some(work) = &work {
-        work.complete(4096);
-    }
     Ok(())
 }
 
