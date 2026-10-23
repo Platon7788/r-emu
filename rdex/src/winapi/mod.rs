@@ -272,6 +272,7 @@ pub use exceptions::{
 };
 use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
 pub(crate) mod probe_assist;
+pub(crate) mod probe_contract;
 pub(crate) mod probe_pop;
 pub(crate) mod probe_work;
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
@@ -1632,6 +1633,50 @@ impl WindowsEnvironment {
                 .assist
                 .as_ref()
                 .and_then(|a| a.unbound.get(&site).copied());
+            if unbound.is_none() && !modelled {
+                let contract = self
+                    .state
+                    .run_records
+                    .assist
+                    .as_ref()
+                    .expect("installed")
+                    .contracts
+                    .get(&site)
+                    .cloned();
+                if let Some(contract) = contract {
+                    let stopped = match contract {
+                        Ok(contract) => self
+                            .state
+                            .run_records
+                            .assist
+                            .as_mut()
+                            .expect("installed")
+                            .contract(
+                                engine,
+                                index,
+                                &contract,
+                                entry_sp,
+                                (self.layout.stack().base, self.layout.stack().end()),
+                            )?,
+                        Err(()) => Some(probe_contract::ContractStop::Refused),
+                    };
+                    if let Some(stop) = stopped {
+                        let assist = self.state.run_records.assist.as_mut().expect("installed");
+                        assist.contract_stop = Some((index, stop));
+                        assist.stop = Some(probe_assist::AssistStop {
+                            index,
+                            by_dispatcher: depth > 0,
+                            exception_address,
+                            unbound: None,
+                            refused: None,
+                        });
+                        return Err(self.state.run_records.missing(&name, entry_sp, site));
+                    }
+                    engine.try_reg_write(Register::RIP, return_address)?;
+                    crate::api_census::record(&name);
+                    return Ok(());
+                }
+            }
             if unbound.is_none()
                 && !modelled
                 && depth == 0

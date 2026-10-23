@@ -111,6 +111,7 @@ pub(crate) struct AssistEntry {
     pub modelled: bool,
     pub returned: Option<u64>,
     pub unchecked: Option<Pop>,
+    pub contract: Option<super::probe_contract::Contract>,
     pub after_unchecked: bool,
     pub dispatcher: bool,
     pub resumed: bool,
@@ -145,6 +146,8 @@ pub(crate) struct TrampolineAssist {
     pub catalog: Option<Arc<Mutex<Catalog>>>,
     pub fallbacks: BTreeMap<u64, std::result::Result<Pop, Refused>>,
     pub unchecked_used: u32,
+    pub contracts: BTreeMap<u64, std::result::Result<super::probe_contract::Contract, ()>>,
+    pub contract_stop: Option<(u64, super::probe_contract::ContractStop)>,
 }
 
 impl TrampolineAssist {
@@ -166,6 +169,8 @@ impl TrampolineAssist {
             catalog: None,
             fallbacks: BTreeMap::new(),
             unchecked_used: 0,
+            contracts: BTreeMap::new(),
+            contract_stop: None,
         }
     }
 
@@ -181,6 +186,7 @@ impl TrampolineAssist {
             site,
             returned: None,
             unchecked: None,
+            contract: None,
             after_unchecked: self.unchecked_used != 0,
             exception_address,
             modelled,

@@ -45,6 +45,8 @@ use crate::winapi::tls::TlsSlots;
 use crate::winapi::trampoline::Trampolines;
 use crate::winapi::virtual_memory::VirtualRegions;
 
+mod contracts;
+
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
@@ -767,6 +769,14 @@ impl<'p> EnvState<'p> {
                     .configure(options.disk_images.as_ref(), options.cancel().cloned());
             }
             assist.requests = pop_requests(slots, environment.state());
+            assist.contracts = contracts::build(
+                input.crt_helpers,
+                slots,
+                self.image.0,
+                &self.executor.vm_context.engine.memory,
+                width,
+                &self.image_key,
+            );
             environment.state_mut().run_records.assist = Some(assist);
             let result = environment.run_guest(
                 &mut self.executor.vm_context.engine,
@@ -859,6 +869,11 @@ impl<'p> EnvState<'p> {
                         CallModel::Unchecked {
                             placeholder: entry.returned.expect("unchecked return"),
                         }
+                    } else if let Some(contract) = &entry.contract {
+                        CallModel::CrtContract {
+                            kind: contract.kind.clone(),
+                            tier: contract.tier.clone(),
+                        }
                     } else if !entry.modelled {
                         CallModel::Unmodelled
                     } else if entry.dispatcher {
@@ -946,6 +961,34 @@ impl<'p> EnvState<'p> {
                     what: EnvironmentRefusal::PebField { field },
                 },
             }
+        } else if let Some((index, stop)) = assist.contract_stop
+            && !matches!(stop, crate::winapi::probe_contract::ContractStop::Refused)
+        {
+            use crate::winapi::probe_contract::ContractStop;
+            let at = assist.log[index as usize]
+                .exception_address
+                .or_else(|| {
+                    record
+                        .hits
+                        .iter()
+                        .find(|h| h.index == index)
+                        .map(|h| h.site)
+                })
+                .unwrap_or(record.last_hit_site);
+            match stop {
+                ContractStop::FastFail => ProbeEnding::FastFail { code: 2, at },
+                ContractStop::Stack { address } => ProbeEnding::UnmappedAccess {
+                    address,
+                    at,
+                    kind: AccessKind::Write,
+                },
+                ContractStop::Cookie { address } => ProbeEnding::UnmappedAccess {
+                    address,
+                    at,
+                    kind: AccessKind::Read,
+                },
+                ContractStop::Refused => unreachable!("excluded above"),
+            }
         } else if let Some(ending) = typed_stop {
             ending
         } else {
@@ -1031,8 +1074,21 @@ impl<'p> EnvState<'p> {
         if work.unchecked_step.get() != 0 {
             findings.push(Refusal::degraded(subject.clone(),format!("execution continued on a placeholder from step {}; later facts and the ending are Candidate",work.unchecked_step.get()),crate::diagnostics::PROBE_CONTINUED_UNCHECKED));
         }
+        for entry in &assist.log {
+            if let Some(contract) = &entry.contract {
+                findings.push(Refusal::note(
+                    subject.clone(),
+                    format!("CRT contract {} applied ({})", contract.kind, contract.tier),
+                    crate::diagnostics::PROBE_CRT_CONTRACT_APPLIED,
+                ));
+            }
+        }
+        let contract_refused = assist.contract_stop.is_some_and(|(_, stop)| {
+            matches!(stop, crate::winapi::probe_contract::ContractStop::Refused)
+        });
         let refused = assist.stop.as_ref().and_then(|stop| stop.refused);
         match &ending {
+            ProbeEnding::StoppedAtUnmodelledImport { .. } if contract_refused => findings.push(Refusal::note(subject,"CRT contract refused: conflicting slot contracts or unmet precondition",crate::diagnostics::PROBE_CONTRACT_REFUSED)),
             ProbeEnding::StoppedAtUnmodelledImport { .. } if refused.is_some()=>findings.push(Refusal::note(subject,format!("continue refused: {:?}",refused.expect("checked")),crate::diagnostics::PROBE_CONTINUE_REFUSED)),
             ProbeEnding::StoppedAtUnmodelledImport { name, .. } => findings.push(Refusal::note(subject, format!("import {name} has no model"), crate::diagnostics::PROBE_STOPPED_AT_UNMODELLED_IMPORT)),
             ProbeEnding::StoppedAtUnboundSlot { iat_va, .. } => findings.push(Refusal::note(subject, format!("dump IAT slot {iat_va:#x} has no loader export name"), crate::diagnostics::PROBE_STOPPED_AT_UNBOUND_SLOT)),
@@ -1161,14 +1217,15 @@ fn derived_run_id(
     hasher.update(input.entry_va.to_le_bytes());
     hasher.update(
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             input.abi,
             input.args,
             input.sentinels,
             input.limits,
             input.unmodelled,
             input.import_pops,
-            disk
+            disk,
+            input.crt_helpers
         )
         .as_bytes(),
     );
@@ -1722,6 +1779,11 @@ fn provenance(assist: &TrampolineAssist, value: u128, xmm: bool) -> Provenance {
     {
         return if assist.log[call as usize].unchecked.is_some() {
             Provenance::Placeholder { call }
+        } else if let Some(contract) = &assist.log[call as usize].contract {
+            Provenance::CrtContract {
+                call,
+                tier: contract.tier.clone(),
+            }
         } else {
             Provenance::ShimReturn { call }
         };

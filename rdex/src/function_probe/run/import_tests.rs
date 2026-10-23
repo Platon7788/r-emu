@@ -1072,3 +1072,5 @@ mod s3_tests;
 mod s3fix_tests;
 
 mod s4_tests;
+
+mod s5_tests;

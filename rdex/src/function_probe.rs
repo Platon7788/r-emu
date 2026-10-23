@@ -325,14 +325,12 @@ impl<'a> ProbeInput<'a> {
     }
 
     /// The image's CRT helpers (R22).
-    /// Inert until the contract implementation in S5.
     pub fn with_crt_helpers(mut self, crt_helpers: &'a CrtHelpers) -> Self {
         self.crt_helpers = Some(crt_helpers);
         self
     }
 
     /// x86: the stack pops the caller knows.
-    /// Inert until the x86 fallback implementation in S4.
     pub fn with_import_pops(mut self, import_pops: &'a ImportPops) -> Self {
         self.import_pops = Some(import_pops);
         self
