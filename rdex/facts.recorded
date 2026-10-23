@@ -781,3 +781,44 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 + pe_imports_rebuild::rebuild_delay_imports_from_memory_with
 # Not items: PeImportsRebuildError::Cancelled's sentence names the rebuild too; codes
 # PE0310..PE0331 (PE0305..PE0309 left to task R40's range)
+
+version 28 additive 2026-10-23 (task R22, VectRE request R22: the CRT helpers of an image by role and behaviour, each certified by runs in rdex's emulation sandbox; task CANCEL-COLD-GAPS published with it adds no item; unpublished)
+baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
+# The door, its options and its answer
++ crt_helpers::crt_helpers
++ crt_helpers::CrtHelperOptions
++ crt_helpers::CrtHelpers
++ crt_helpers::CrtHelper
++ crt_helpers::CrtHelperKind
++ crt_helpers::CrtHelperCandidate
++ crt_helpers::CrtHelpersPartialReason
+# Where the body is, and what decided its role
++ crt_helpers::HelperBody
++ crt_helpers::Identity
++ crt_helpers::IdentitySource
++ crt_helpers::CrtHelperNameSource
++ crt_helpers::AnchorShape
++ crt_helpers::ShapeEvidence
+# Where the effect on the caller comes from, the ABI, and the runs behind it
++ crt_helpers::Effect
++ crt_helpers::HelperAbi
++ crt_helpers::ObservedAbi
++ crt_helpers::SpEffect
++ crt_helpers::StackTouch
++ crt_helpers::HelperExit
++ crt_helpers::MismatchPath
++ crt_helpers::FailureReport
++ crt_helpers::GprSet
++ crt_helpers::CertificateRun
++ crt_helpers::RunInputs
++ crt_helpers::RunEnding
++ crt_helpers::RunLimit
+# The door's two new ceilings (MAX_CERTIFICATE_STEPS and MAX_CERTIFICATE_PAGES are in
+# the facade since task K3d)
++ limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE
++ limits::MAX_CRT_HELPER_STEPS_PER_IMAGE
+# CrtHelperNameSource and CrtHelpersPartialReason carry the module's prefix: the facade
+# holds function_map::NameSource and data_map::PartialReason already.
+# Not items: crt_helpers::certify_at (one body, one role) and what only it answers
+# (CertificateOutcome, CertificateRefusal, NotRunCause), at their module path; codes
+# PE0332..PE0335

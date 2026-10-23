@@ -424,6 +424,32 @@
 //!   [`StackAdjust`] and [`Terminator`] exhaustive enums, as they were before
 //!   they entered the facade: the unwinder's fixtures build them, and the
 //!   `x64` unwind format they mirror is fixed. Codes `PE0310`..`PE0331`.
+//! * **Since version 28 (task R22, VectRE request R22, CRT helpers by role
+//!   and behaviour):** one door, [`crt_helpers`], over a parsed image and
+//!   its function map, with its options [`CrtHelperOptions`] (a cancel
+//!   probe, the caller's symbols as a resolver and, the fast path, as a
+//!   list, and the image's own names on or off) and its answer
+//!   [`CrtHelpers`]: each helper ([`CrtHelper`]) with its body
+//!   ([`HelperBody`]), its role ([`CrtHelperKind`]), what decided the role
+//!   ([`Identity`], [`IdentitySource`], [`CrtHelperNameSource`], [`AnchorShape`],
+//!   [`ShapeEvidence`]) and where its effect on the caller comes from
+//!   ([`Effect`]: observed on listed sandbox runs, by name, or refuted); the
+//!   effect's ABI ([`HelperAbi`], [`ObservedAbi`], [`SpEffect`],
+//!   [`StackTouch`], [`HelperExit`], [`MismatchPath`], [`FailureReport`],
+//!   [`GprSet`]) and the runs behind it ([`CertificateRun`], [`RunInputs`],
+//!   [`RunEnding`], [`RunLimit`]); the bodies proposed and not confirmed
+//!   ([`CrtHelperCandidate`]) and why an answer is partial
+//!   ([`CrtHelpersPartialReason`]); the two new ceilings
+//!   [`MAX_CRT_HELPER_CANDIDATES_PER_SHAPE`] and
+//!   [`MAX_CRT_HELPER_STEPS_PER_IMAGE`]. `crt_helpers::certify_at` (one body,
+//!   one role) and what only it answers (`CertificateOutcome`,
+//!   `CertificateRefusal`, `NotRunCause`) stay at their module path. Every
+//!   new enum and every new struct with public fields is
+//!   `#[non_exhaustive]`, except [`GprSet`], a bit set whose one field is
+//!   the set. Two names carry the module's prefix because the facade holds
+//!   the plain ones already (`function_map::NameSource`,
+//!   `data_map::PartialReason`): [`CrtHelperNameSource`] and
+//!   [`CrtHelpersPartialReason`]. Codes `PE0332`..`PE0335`.
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a
@@ -476,8 +502,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 27);`.
-pub const FACTS_VERSION: u32 = 27;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 28);`.
+pub const FACTS_VERSION: u32 = 28;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -786,3 +812,12 @@ pub use crate::pe_image::{MappedSectionsError, mapped_sections};
 pub use crate::pe_imports_rebuild::{
     rebuild_delay_imports_from_memory_with, rebuild_imports_from_memory_with,
 };
+
+// ── The CRT helpers by role and behaviour (R22) ─────────────────────────────────────
+pub use crate::crt_helpers::{
+    AnchorShape, CertificateRun, CrtHelper, CrtHelperCandidate, CrtHelperKind, CrtHelperNameSource,
+    CrtHelperOptions, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport, GprSet,
+    HelperAbi, HelperBody, HelperExit, Identity, IdentitySource, MismatchPath, ObservedAbi,
+    RunEnding, RunInputs, RunLimit, ShapeEvidence, SpEffect, StackTouch, crt_helpers,
+};
+pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE};

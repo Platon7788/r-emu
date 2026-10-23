@@ -5,7 +5,7 @@
 use iced_x86::code_asm::*;
 
 use super::*;
-use crate::crt_helpers::{CrtHelperOptions, HelperBody, PartialReason, certify_at};
+use crate::crt_helpers::{CrtHelperOptions, CrtHelpersPartialReason, HelperBody, certify_at};
 use crate::function_map::test_image::{self, CODE, RDATA};
 use crate::pe_exception::HandlerKind;
 use crate::pe_image::PeImage;
@@ -1429,7 +1429,7 @@ fn an_uncalled_symbol_named_body_in_a_run_with_no_site_is_answered() {
         matches!(
             &helper.identity.decided_by,
             IdentitySource::Name {
-                source: crate::crt_helpers::NameSource::Symbols,
+                source: crate::crt_helpers::CrtHelperNameSource::Symbols,
                 ..
             }
         ),
@@ -1737,11 +1737,12 @@ fn a_hundred_thousand_anchor_sites_over_distinct_decoys_keep_the_cap() {
         crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE
     );
     assert!(
-        got.partial.contains(&PartialReason::CandidateCap {
-            shape: crate::crt_helpers::AnchorShape::AllocaNoSub,
-            proposed: 100_000,
-            kept: crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE,
-        }),
+        got.partial
+            .contains(&CrtHelpersPartialReason::CandidateCap {
+                shape: crate::crt_helpers::AnchorShape::AllocaNoSub,
+                proposed: 100_000,
+                kept: crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE,
+            }),
         "{:?}",
         got.partial
     );
@@ -1770,7 +1771,7 @@ fn spinning_anchored_decoys_cost_three_runs_each() {
     let budget_stops = got
         .partial
         .iter()
-        .filter(|p| matches!(p, PartialReason::CertificateBudget { .. }))
+        .filter(|p| matches!(p, CrtHelpersPartialReason::CertificateBudget { .. }))
         .count();
     assert_eq!(budget_stops, cap, "{:?}", got.partial);
     assert_eq!(
@@ -1808,7 +1809,7 @@ fn named_spinners_spend_the_image_budget_and_no_more() {
     let got = got.expect("not cancelled");
     assert!(
         got.partial.iter().any(
-            |p| matches!(p, PartialReason::StepBudget { bodies_left, .. } if *bodies_left > 0)
+            |p| matches!(p, CrtHelpersPartialReason::StepBudget { bodies_left, .. } if *bodies_left > 0)
         ),
         "{:?}",
         got.partial
@@ -2228,6 +2229,6 @@ fn the_committed_crt_helpers_seeds_are_the_test_images() {
         answered("hostile-named-spinners", false)
             .partial
             .iter()
-            .any(|p| matches!(p, PartialReason::StepBudget { .. }))
+            .any(|p| matches!(p, CrtHelpersPartialReason::StepBudget { .. }))
     );
 }

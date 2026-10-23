@@ -35,7 +35,7 @@
 use std::time::Duration;
 
 use rdex::crt_helpers::{
-    AnchorShape, CrtHelperOptions, CrtHelpers, IdentitySource, NameSource, crt_helpers,
+    AnchorShape, CrtHelperNameSource, CrtHelperOptions, CrtHelpers, IdentitySource, crt_helpers,
 };
 use rdex::limits::{
     MAX_CERTIFICATE_STEPS, MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE,
@@ -281,7 +281,7 @@ fn door(
     // I-2, both halves; R1-M3 lists one).
     for helper in &answer.helpers {
         if let IdentitySource::Name {
-            source: NameSource::Symbols,
+            source: CrtHelperNameSource::Symbols,
             name: named,
         } = &helper.identity.decided_by
             && named

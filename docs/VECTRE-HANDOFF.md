@@ -90,6 +90,8 @@ table wants both kinds and the tool only finds one of them.
 | the cold cost of your PE open and function map: `pointer_tables_from_parsed_with` and `FunctionMap::of_parsed_with` decoded every function with per-instruction overhead — a decoder built and the image's stored runs looked up per instruction, a SipHash set insert per instruction, iced's `InstructionInfoFactory` over every instruction of every function whether or not it dispatches, a SipHash lookup of every 4-byte word of every section in the MSVC RTTI scan, two allocations per `UNWIND_INFO` read | **performance only, 2026-10-20, task R39 Phase A** — the same signatures, the same answers (every output of your open's and map's calls pinned on 31 shipped images including SysWOW64 PE32s and on the blind fixtures, `rdex/tests/reopen_identity.rs`; every cancellable door asks its probe exactly as often as before, `cancel_asks.expected`), no facts version for this row. A range is borrowed once and decoded by one decoder, the walk's visited set is kept and hashed by a 64-bit finaliser, the register index of a jump-table unit is built only when the dispatch analysis asks, the RTTI word scans test the keys' span before hashing, `read_unwind_info` reads its codes on the stack | measured on this host 2026-10-20 (`rdex/examples/reopen_cost.rs`, release, `--no-default-features` as you build, least of 15 rounds interleaved under the host lock): mshtml `pointer_tables` 783 → 440 ms, the map 585 → 279 ms, your calls' total 1406 → 755 ms; shell32 474 → 243 ms; combase 213 → 112 ms. A `parallel` fan-out of both decodes was built, answered identically, and measured at no gain (rayon's wake-ups cost what the decode saved), so it was withdrawn | nothing to call differently. `parallel` gives you nothing measurable here either; keep it off |
 | the gate's tree digest (`cargo xtask gate`'s pass line, `tree <digest>`) hashed every digested file's raw bytes, so one commit checked out with CRLF on disk (a `core.autocrlf` checkout) and with LF digested apart; and the facts marker moved over a green gate whose digested inputs included files git does not track | **gate only, 2026-10-21, task xtask A (TREE-DIGEST-WORKTREE)** — not rdex's API and no baseline move. Text inputs are hashed with CRLF read as LF (`bin` and `root` inputs raw), and each path and content is length-prefixed, so two checkouts of one commit digest alike. **Every tree digest changed once with this task**: a digest quoted before it is not comparable with one after (c9c2d49f: `935072b3d66572a1` before, `bcd8bb734db1a982` after). A digested input git does not track is named in the pass line (`, K untracked input(s): …`) and stops the facts marker (`facts marker not moved: untracked inputs under the digested roots (…)`, or `… untracked inputs not checked` when git could not say) | re-take any tree digest you keep for comparison from a gate run after this task; a marker that did not move names its reason in the pass line, §6 |
 | your `vect-image` `directories::has_handler` read one `UNWIND_INFO` byte and counted a bare `/GS` cookie check as a handler; `vect-ui` `chunk_build.rs` kept its own `UWOP_*` decoder; `pe::module_section_spans` parsed the 40-byte section headers itself; `rebuild_imports_from_memory*` and `MinidumpLoader::thread_stacks_all` could not be cancelled (your R19′, R20, the R8 repeat) | **additive, 2026-10-20, task FACADE4** (facts version 27, baseline `428cf9c` unmoved, not yet published). **R19′:** `frame_facts(memory: &dyn MemoryTrait, base: u64, function: &PeRuntimeFunction) -> Result<FrameFacts, FrameFactsError>` and `frame_facts_resolving(memory, base, function, handler_names: &dyn Fn(u64) -> Option<String>) -> Result<FrameFacts, FrameFactsError>` (`rdex/src/frame_facts.rs`). `FrameFacts` (`#[non_exhaustive]`, every field public): `function`, `resolved` (after `RUNTIME_FUNCTION_INDIRECT`), `chain: Vec<ChainLink { entry, info: UnwindInfo }>` (the entry's own first, the primary last), `version`, `size_of_prolog` (the entry's own), `saved_integers` and `saved_xmm: Vec<SavedRegister { register, slot: i64, how: SaveHow::{Push, Move { displacement }}, code_offset, link }>` in execution order over the folded chain (the primary's codes first; `integer_slot(reg)` / `xmm_slot(reg)` give the caller's value's slot, the first save), `frame: Option<FrameRegister { register, offset, value: i64, link }>`, `establisher_frame: i64`, `stack_allocation: u64` (eight per push plus every `UWOP_ALLOC_*`), `machine_frame: Option<MachineFrame>`, `epilogs: Epilogs::{NotApplicable, None, Described { size, starts }}` and `handler: Option<Handler { flags, rva, language_data_rva, kind: Option<HandlerKind> }>` (the primary's; `GsHandlerCheck` for a bare `/GS` check, apart from `__C_specific_handler`, `__CxxFrameHandler3/4` and `__GSHandlerCheck_SEH/_EH/_EH4`; by code shape in `frame_facts`, by your resolver first in `frame_facts_resolving` — an import thunk of `__C_specific_handler` is `None` by shape alone). **Every slot and the allocation are bytes from the stack pointer the function was entered with** (the return address's slot) — **except when `machine_frame` is `Some`**: then they are bytes from the stack pointer at the first instruction of an interrupt or exception entry, the CPU's machine frame above it, and the unwinder takes `Rip` and `Rsp` out of that frame. **`stack_allocation` is the fixed frame**: with a frame register the body may allocate more (`alloca`, a run-time `_chkstk`), which it does not count, so the body's `Rsp` is the entry's minus it only when `frame` is `None`. **These are the facts the unwinder honours, not what the code does**: nothing reads the prologue's instructions, and a hostile image can state saves its code never makes, so on an image that may be hostile do not rank them above evidence from the code. and the invariant is the unwinder's: at a pc in the body, past `SizeOfProlog` and in no epilogue, `virtual_unwind` and the host's `RtlVirtualUnwind` restore each named register from the named slot and leave `Rsp` at the entry's plus eight (`rdex/tests/frame_facts_host_oracle.rs`, `RDEX_REQUIRE_FRAME_FACTS_ORACLE`; the figures are in the FACADE4 report row of `docs/VECTRE-REQUESTS-STATUS.md` row 54). A fragment answers for the whole function: its primary's prologue, then its own codes; the moved saves are relative to the entry's establisher frame, as the unwinder takes them. Refusals: `FrameFactsError`, `#[non_exhaustive]`, `code()` — `NoUnwindInfo` `PE0317` (an `UnwindInfoAddress` of zero: neither unreadable nor refused), `IndirectUnresolved` `PE0318`, `Info { depth, entry, error: UnwindInfoError }` with the reader's own code (`Indirect` `PE0310`, `AddressOverflow` `PE0311`, `Unreadable` `PE0312` — a chained record whose primary the memory does not hold is this, at the primary's depth, never the fragment's facts alone — `Version` `PE0313`, `CodesPastCount` `PE0314`, `SpareCode` `PE0315`, `UnknownOp` `PE0316`), `ChainedIndirect` `PE0319`, `ChainCycle` `PE0320`, `ChainTooDeep` `PE0321` (past `MAX_CHAIN_DEPTH`, the unwinder's bound), `EpilogInVersion1` `PE0322` (op 6 in a version-1 info: the retired `UWOP_SAVE_XMM`, a no-op to the host, so what it saved is not stated), `SetFpregWithoutFrameRegister` `PE0323`, `FrameRegisterNeverSet` `PE0324`, `EpilogOutsideFunction` `PE0325`, `Inconsistent` `PE0329` (codes that, undone in the unwinder's order from the body, state another frame than they state forward — two `SET_FPREG`s around a push of the frame register; found by the `frame_facts` fuzz target, never on System32), `MachineFrameMisplaced` `PE0330` (a `UWOP_PUSH_MACHFRAME` that is not the first code the prologue runs, or a second one), `StackPointerOperand` `PE0331` (`rsp` pushed, saved or named the frame register; fix round 1). **Your alternative is there too**: `read_unwind_info` (its `anyhow` error now downcasts to `UnwindInfoError`, the sentences the same with the memory's own after a failed read), `read_unwind_info_typed`, `UnwindInfo`, `UnwindCode`, the `UNW_FLAG_*` constants, `RUNTIME_FUNCTION_INDIRECT`, `HandlerKind`, `identify_handler_by_code`, `resolve_handler_kind`, `virtual_unwind`, `ContextPointers`, `epilogue_at` and what they name (§6's frame row): `chunk_build.rs`'s decoder can go, and `has_handler`'s byte becomes `frame_facts(..)?.handler.and_then(|h| h.kind)`. **R20:** `mapped_sections(memory: &dyn MemoryTrait, base: u64) -> Result<Vec<MappedSection>, MappedSectionsError>` (`rdex/src/pe_image.rs`) reads `NumberOfSections` headers at the optional header plus `SizeOfOptionalHeader`, one 40-byte read each, never `SizeOfImage`; each section mapped by the loader's own rule (`mapped_size` is `VirtualSize`, or `SizeOfRawData` when it is zero, rounded to `SectionAlignment`; `permission` from `Characteristics`), so it equals `PeImage::sections` of the module's file. Refusals, `#[non_exhaustive]`, `code()`: `Headers` `PE0326` (`mapped_headers` refused them), `TableOutsideHeaders` `PE0327` (the table runs past `SizeOfHeaders`), `Unreadable` `PE0328`, `Geometry { error: PeLoadError }` with the loader's code (`PE0003`, `PE0004`, `PE0013`, `PE0015`). **Where it answers otherwise than your `section_table::sections`:** your parse keeps a table with overlapping sections and sizes each by `max(VirtualSize, SizeOfRawData)`; this door refuses an overlapping table (`PE0004`) as the loader does and sizes by the loader's rule, so a hostile table that your `disjoint` smoothed over is a refusal here — keep your `None` path for it. One carve-out from "equals `PeImage::sections`": a table running past `SizeOfHeaders` is `PE0327` here, where `PeImage::load` of the file reads it from the file. **R8 repeat:** §7's `rebuild_imports_from_memory_with`, `rebuild_delay_imports_from_memory_with` and `MinidumpLoader::thread_stacks_all_with`; `PeImportsRebuildError::Cancelled`'s sentence now names the rebuild too | `const _: () = assert!(rdex::facts::FACTS_VERSION == 27);` once published; nothing you call today changes |
+| — (nothing in rdex named an image's statically linked CRT helpers; your R22 asked for them by code shape, as `Vec<(rva, CrtHelper)>`, and your text said the x64 cookie check preserves everything but the flags) | **additive, 2026-10-23, task R22** (facts version 28, baseline `428cf9c` unmoved, not yet published). `crt_helpers(parsed: &ParsedImage<'_>, map: &FunctionMap, options: &CrtHelperOptions) -> Result<CrtHelpers, Cancelled>` (`rdex/src/crt_helpers.rs`): each helper by **role** (`CrtHelperKind`), its body (`HelperBody::InImage { rva, thunks }` or `Imported { slot_rva, library, name }`), what decided the role (`Identity`: a name, an anchor shape confirmed by sandbox runs, a GS handler's code shape, or the cookie check's mismatch target) and where its effect comes from (`Effect::{Observed, ByName, Refuted}`; `Refuted` carries no usable ABI, `PE0333`). Candidates not confirmed are answered with their refusal (`CrtHelperCandidate`, `PE0332`); an `AnchorShape::ImportCall` candidate's `rva` is the **IAT slot**, and `AnchorShape::Named` is a named body a sandbox limit kept from a verdict. Ceilings `MAX_CRT_HELPER_CANDIDATES_PER_SHAPE`, `MAX_CRT_HELPER_STEPS_PER_IMAGE` (`PE0334`), the certificate budget `PE0335`. `CrtHelperOptions::with_symbols` (a symbol that **starts** at the address, the first your source lists there) and `with_symbol_list` (the fast path: only role-named code addresses are asked; `__imp_` names, import slots and addresses outside held executable bytes are refused); a resolver alone gives the same answers at a bounded higher cost. **Corrections:** x64 `__security_check_cookie` changes `rcx` (`rol(K, 16)` on every run); an x86 alloca probe writes its own scratch below the caller's stack pointer. The rules (the CRT and loader library list, including `ntoskrnl.exe` and `win32k.sys`; the aligning stub that hands off to the plain probe; the two shapes of a body a limit kept from a verdict; `tcblaunch.exe`'s `ret 0` check answered by name; noreturn from names; R21's helper rule; R22b announced) are in §1.4's "CRT helpers by role and behaviour" | `const _: () = assert!(rdex::facts::FACTS_VERSION == 28);` once published; stop assuming the x64 cookie check preserves `rcx`; nothing you call today changes |
+| `FunctionMap::of_with_type_recovery_with` / `of_file_with`, `rtti::recover_types_with`, `pointer_tables_from_memory_with`, `objects::census_of_dump`, `data_map_of_dump_module` / `data_map_of_memory`: on a cold dump of a large module (`msedge.dll`), stretches of 75 to 470 ms passed without asking your cancel probe (the zero-page check of a lent section, each module's disk-image search in the census, the data map's last merge and gather) | **2026-10-23, task CANCEL-COLD-GAPS — same signatures, same answers, more asks** (no facts version, no baseline move). The probe is now asked per page in those stretches; on `mshtml.dll` a type recovery makes 4 or 5 more asks in all, a data map up to 198 more (`rdex/tests/cancel_asks.expected`). A cancel lands sooner; nothing else changes | nothing; your probe is called more often, so keep it cheap (an atomic load) |
 
 ## 1. What to use, by job
 
@@ -1595,6 +1597,158 @@ bare file name), and it means `PeSymbolizer` will now find PDBs it used to
 miss — more names, never different ones. If you relied on a module's
 symbols *not* resolving, that is the line that changed.
 
+#### CRT helpers by role and behaviour (`rdex::crt_helpers`; task R22, your R22, facts version 28, not yet published)
+
+**The door:** `crt_helpers(parsed: &ParsedImage<'_>, map: &FunctionMap, options: &CrtHelperOptions) -> Result<CrtHelpers, Cancelled>`.
+`CrtHelpers { helpers: Vec<CrtHelper>, candidates: Vec<CrtHelperCandidate>, partial: Vec<CrtHelpersPartialReason>, diagnostics }`;
+`CrtHelpers::at(rva)` finds a helper by its body, a thunk to it, or its import slot. Every type is in
+`rdex::facts` (§6's CRT helpers row). `certify_at` (one body, one role) stays at `rdex::crt_helpers`.
+
+**Kinds are roles, not names.** `CrtHelperKind::{StackProbe, AllocaProbe, AllocaProbeAligned { align: 8 | 16 },
+SecurityCheckCookie, ReportGsFailure, GsHandlerCheck(HandlerKind)}`. The names each role is known by:
+- `StackProbe`: x64 `__chkstk` and `_alloca_probe`; MinGW `___chkstk_ms` (both widths).
+- `AllocaProbe`: x86 `_chkstk`, `_alloca_probe`, libgcc `___chkstk`, `__alloca`.
+- `AllocaProbeAligned`: x86 `_alloca_probe_8`, `_alloca_probe_16`.
+- `SecurityCheckCookie`: `__security_check_cookie` (x86 `@__security_check_cookie@4`).
+- `ReportGsFailure`: `__report_gsfailure`.
+- `GsHandlerCheck(..)`: `__GSHandlerCheck`, `_SEH`, `_EH`, `_EH4` (x64).
+
+MinGW's and libgcc's spellings are identified only when an anchor and a certificate agree; they are not
+measured on this host (no ground truth here).
+
+**What decided the kind** (`Identity { tier, decided_by: IdentitySource }`):
+- `Name { source: CrtHelperNameSource::{ExportTable, ImportDirectory, Symbols}, name }`: tier `Proven`.
+  (`CrtHelperNameSource` and `CrtHelpersPartialReason` carry the prefix because `rdex::facts` already
+  holds `function_map::NameSource` and `data_map::PartialReason`.)
+- `Anchor { shape, sites }`: a call-site shape (`AnchorShape`) confirmed by the certificate's runs, tier `Inferred`.
+- `HandlerShape(ShapeEvidence)`: a GS handler by its code shape.
+- `MismatchTarget { checker_rva }`: the local function a certified cookie check's mismatch run left for.
+
+A name decides the kind before an anchor, an anchor before a handler shape. A name never decides the effect:
+the body is still run.
+
+**Where the effect comes from** (`Effect`, the only part you should put into a summary):
+- `Observed { abi, runs }`: every run lay inside the role's contract. That means **on the listed runs**, with
+  their inputs in `runs` (`CertificateRun { inputs: RunInputs, ending: RunEnding, .. }`), not proven for every
+  input.
+- `ByName { abi }`: the role's contract, unverified. No run was made: an imported body, a handler, a body
+  whose certificate could not run (below), or a run that left through an import.
+- `Refuted { observed, contract, why, runs }`: a run left the contract. **No ABI is usable**: do not use the
+  effect for summaries, and treat the call as unknown. It comes with `PE0333` (`crt-helper-name-disagrees`)
+  when a name gave the kind.
+- `Effect::usable_abi()` answers `Some` for `Observed` and `ByName` only.
+- A `CertificateRun.uncovered` entry names an encoding the run executed that remu64's differential oracle
+  does not check against the host: the effect was observed in an emulator that is not host-checked on it.
+- Any sandbox can be detected by hostile code, so a body written to tell can pass as a role it does not play
+  on real input. There is no host-execution oracle yet (a later task); R21's `Execute` default is the
+  independent check.
+
+**The contracts** (`HelperAbi { reads, may_clobber, flags_clobbered, sp, exit, stack_touch }`), measured
+over every PDB-named body of System32, SysWOW64, the kernel images and the compiled fixtures:
+- `StackProbe` changes nothing; x64 `__chkstk` saves and restores `r10` and `r11`.
+- `AllocaProbe` and `AllocaProbeAligned` change `eax` and move the stack pointer down by `eax` (then align).
+- **x64 `SecurityCheckCookie` changes `rcx`:** on every run it returned with `rcx = rol(K, 16)`, K the
+  cookie. Your text "preserves everything except the flags" is wrong for `rcx`. x86 changes no register.
+- An x86 alloca probe writes nothing at or above the stack pointer it was called with. It does write its
+  own scratch below it and moves the return address, so "its only write in the new region is the return
+  address" is wrong.
+- `ReportGsFailure` never returns on a run: `NoReturnObserved` at `int 29h` code 2 or
+  `RaiseFailFastException`, or `Unresolved` (below).
+
+**Noreturn.** `ReportGsFailure`'s exit is `HelperExit::NoReturnObserved` only when a run reached a fast fail or
+`RaiseFailFastException`. The Windows build's own `__report_gsfailure` (kernelbase, kernel32, ntdll, user32
+and others) first captures the context into `.data` and through `RtlCaptureContext`, which no run models.
+So it is answered with `IdentitySource::MismatchTarget`, effect `ByName`, exit `Unresolved { reached }` with
+the stop named. A vcruntime body stops at `IsProcessorFeaturePresent`, also `Unresolved`. Take noreturn
+from names first, as you do now.
+
+**x64 frames.** On x64 the frame after `__chkstk` is already in the caller's `UNWIND_INFO` (`frame_facts`).
+R22 adds the register effect. The stack-pointer effect matters on x86.
+
+**Imports.** A helper called through an import slot is `HelperBody::Imported { slot_rva, library, name }`,
+effect `ByName`. An import's name gives a role only when its library is a CRT or loader library:
+- compared without case and without `.dll`;
+- `ntdll`, `kernelbase` and `kernel32` exactly;
+- `ucrtbase*`, `vcruntime*`, `msvcr*` and `api-ms-win-*` as prefixes;
+- for a driver, `ntoskrnl.exe` and `win32k.sys` exactly (`win32kbase_rs.sys` imports `WIN32K.SYS!__chkstk`).
+
+From any other library the import is a `CrtHelperCandidate` with `shape: AnchorShape::ImportCall` and
+`PE0332`, naming the library. **For an `ImportCall` candidate, `rva` is the IAT slot, not a body.**
+
+**An aligning stub that hands off to the plain probe (the N1 rule).** SysWOW64 kernelbase's
+`_alloca_probe_8` and `_16` round the size and tail-`jmp` to the import `ntdll!_alloca_probe`. Such a stub is
+answered as the aligning role when the anchor proposed that role, the rounding was checked on the runs,
+and the import is a plain `AllocaProbe` from a CRT or loader library. Its effect is `ByName`, exit
+`HelperExit::TransfersToImport { import }`.
+
+**A body a limit kept from a verdict (N5).** A named body whose certificate hit a sandbox limit reads one of
+two ways. Both carry `PE0335` (`crt-helper-certificate-budget`) and a `CrtHelpersPartialReason::CertificateBudget`:
+- **No run could start** (no room in the sandbox, its arithmetic did not fit): the body stays a helper,
+  identity by name, effect `ByName`.
+- **A run started and was stopped at the limit** before it showed the role: the body is a
+  `CrtHelperCandidate` with `shape: AnchorShape::Named` (or the anchor's shape, when an anchor proposed
+  the body too) and the run's limit in its refusal. It is not a helper, because a run was made and did
+  not show the role.
+
+Both mean "undetermined because of the limit, not because of anything the body did". A missing input (an
+image whose load config states no `SecurityCookie`) is not a limit: the answer is complete, the body
+answered by name, `ByName`, with `PE0335` naming the missing field. Example: `tcblaunch.exe`'s folded
+`__security_check_cookie` is `ret 0`; it is answered by name with a `ByName` contract whose "transfers on
+mismatch" is false for that body. That is the `ByName` caveat above.
+
+**Your symbols** (`CrtHelperOptions`):
+- **`with_symbols(resolver)`** names an address only when a symbol **starts** there. Never pass a
+  nearest-preceding lookup: the answer asks at interior entries too, where such a resolver would name the
+  block after a check's `ret` as the check. When several symbols start at one address (identical-code
+  folding), answer the first your source lists, not the one with a role's name. rdex's oracle takes a
+  PDB's publics in global-stream order, then its procedures.
+- **`with_symbol_list(list: Arc<[(va, name)]>)`** is the fast path. Give every symbol the resolver answers,
+  with its name. The answer then asks the resolver only at the function map's starts, the exports, and the
+  listed addresses whose name is a role's. It does not decode the code to find entries. Measured on
+  SysWOW64, the named pass costs 0.50 to 0.72 of the function map's build (medians).
+- **What the list refuses:** a listed `__imp_` name (it names an import slot, never a body), an address that
+  is an import slot or inside the IAT directory, and an address outside the held bytes of an executable
+  section. A caller's `__imp_` name is dropped on the resolver-only path too.
+- **A list without `with_symbols` is ignored**: the list chooses where to ask, and the resolver names.
+- **Resolver only, no list:** full coverage. Every run of the code is decoded whole to find the entries it
+  asks at. Same answers as the listed pass on every L1 and L2 image; it costs more, bounded (under 30 ms
+  per image measured).
+- `ignore_image_names(true)` reads no export or import name (the oracle's blind pass); every kind then
+  comes from an anchor and a certificate.
+
+**Limits and codes.**
+- `MAX_CRT_HELPER_CANDIDATES_PER_SHAPE` (32; `SmallN` a quarter) and `MAX_CRT_HELPER_STEPS_PER_IMAGE`
+  (2^20), each `PE0334` and partial when reached; `MAX_CERTIFICATE_STEPS` and `MAX_CERTIFICATE_PAGES` per run.
+- `PE0332` candidate refused (note), `PE0333` name disagrees (degraded), `PE0334` ceiling (degraded),
+  `PE0335` certificate budget (degraded).
+- `with_cancel(probe)`: a cancel is `Err(Cancelled)`, never a partial answer (§7).
+
+**Measured** (`rdex/tests/crt_helpers_oracle.rs`, `RDEX_REQUIRE_CRT_HELPERS_ORACLE`, in the gate):
+- L1, 25 System32/SysWOW64 images by their PDBs, and L2, the compiled fixture matrix (MSVC 14.44, 14.51,
+  14.52 and clang-cl 22, x64 and x86): every PDB-named helper in the oracle's denominators answered on the
+  named pass and on the blind pass, the exceptions pinned by name (an image whose load config states no
+  `SecurityCookie`; two SysWOW64 `_alloca_probe_16` bodies outside the blind anchor windows).
+- Blind precision 1.0, `PE0333` 0, nothing partial.
+- The fuzz target `crt_helpers` (`rdex/fuzz`) holds every pass (image names on and off, your resolver
+  alone, your list) to work, heap and CPU bounds linear in the bytes the image holds; its runs are dated
+  in `rdex/fuzz/README.md`, and the gate replays its findings and seeds.
+- Off-line, the FuncPEval corpus (`rdex/tests/crt_helpers_funcpeval.recorded`): 286 of 286 answered bodies
+  per padding variant sit at a ground-truth function start. That corpus has no names, so roles are not
+  checked there.
+
+**R22b, separate and announced now.** x86 `_SEH_prolog4`, `_SEH_prolog4_GS`, `_SEH_epilog4`,
+`_SEH_epilog4_GS`, `_EH_prolog3*` and `_EH_epilog3*` build or tear down the **caller's** frame (they move
+`esp` and `ebp`). R22 does not identify them; task R22b covers them. Until then, the x86 frame of a function
+that calls one (`__try`, `/GS` with EH, C++ EH under `/O1`/`/O2`) is unknown after the call, and summaries
+that cross it should stay open.
+
+**For R21 (stated now so R21's design adopts it).** A `call` or tail `jmp` whose target (after thunks, or
+the IAT slot) is `CrtHelpers::at(..)` is **executed** in the probe environment by default. R21 checks what
+it observes against `effect.usable_abi()`, a cross-check at new inputs. It is **modelled** only when it
+cannot be executed, and only with a usable ABI: `sp` per `SpEffect`, every `may_clobber` register and the
+flags poisoned, recorded as `Modelled`. Treat `may_clobber` as unverified after a modelled call. A
+`Refuted` helper is never modelled.
+
 ### 1.5 The engine directly (`remu64::Engine`)
 
 `Engine::<OwnedMemory>::new(EngineMode::Mode64)`, `Engine::new_memory(mode, mem)`,
@@ -1950,26 +2104,12 @@ caller (the capture is measured by the child's probe; lifting the refusal is a
 small follow-up) — each refused by name. If VectRE needs one of these first, say
 which — the order is by what a guest asks for.
 
-**Coming with task R22 (CRT helpers by role and behaviour; branch `r22`, not merged, no
-facts version yet).** Two corrections to what your R22 request assumes, measured on this
-host's System32/SysWOW64 and the fixtures, so do not build on the old text:
-- **x64 `__security_check_cookie` changes `rcx`.** On every matching run it returned with
-  `rcx` = `rol(K, 16)` (its top-16-bits test leaves the cookie rotated); "preserves
-  everything except the flags" is wrong for `rcx`. x86 `@__security_check_cookie@4` changes
-  no register.
-- **An x86 alloca probe (`_chkstk`/`_alloca_probe`, `_8`, `_16`) writes nothing at or above
-  the stack pointer it was called with.** Below it, it writes its own scratch and moves the
-  return address; "its only write in the new region is the return address" is wrong (the
-  CRT probe's own scratch push).
-
-Two answers you will see that are not refusals: the Windows build's own
-`__report_gsfailure` (kernelbase, kernel32, ntdll, user32 and others) captures the context
-into `.data` and through `RtlCaptureContext`, which no certificate run models, so its kind
-is inferred from being the cookie check's mismatch target and its effect is by name, exit
-`Unresolved` with the stop named (the check itself is still certified, observed); and
-SysWOW64 kernelbase's `_alloca_probe_8`/`_16` tail-jump to the import
-`ntdll!_alloca_probe`, so they are inferred by name with the import named. Noreturn of
-`__report_gsfailure` comes from names, as before.
+**Task R22 (CRT helpers by role and behaviour) is in §1.4** ("CRT helpers by role and
+behaviour", facts version 28), with its two corrections to what your R22 request assumed:
+x64 `__security_check_cookie` changes `rcx` (`rol(K, 16)`), and an x86 alloca probe writes
+its own scratch below the stack pointer it was called with. **Task R22b is separate:** the
+x86 SEH/EH prolog and epilog helpers (`_SEH_prolog4*`, `_SEH_epilog4*`, `_EH_prolog3*`,
+`_EH_epilog3*`), which move the caller's `esp` and `ebp`; §1.4 says what to do until then.
 
 ## 5. Running remu64's own gate from VectRE's side
 
@@ -2067,16 +2207,16 @@ module that defines it, so `rdex::facts::PeImage` *is*
 drift. The old paths stay; move your imports at your own pace. The facade
 compiles in the shape you build (`default-features = false`).
 
-**`rdex::facts::FACTS_VERSION: u32`, now `27`. It tracks membership plus
+**`rdex::facts::FACTS_VERSION: u32`, now `28`. It tracks membership plus
 every declared break,** and nothing else. It goes up by one when an item is
 added to or removed from the facade, **and** whenever a declared break moves
 `rdex/semver-baseline.rev` (§5), whether the break re-types a facade item or
 something elsewhere in rdex or remu64. An additive change outside the facade
 leaves it alone. To hear about each of those changes at one line of your
-build: `const _: () = assert!(rdex::facts::FACTS_VERSION == 23);`, taken
-from a published commit (23 is the last published one; 24, 25, 26 and 27 are in
-this tree and not yet pushed) (below: at or behind `refs/facts/published` or
-`origin/main`).
+build: `const _: () = assert!(rdex::facts::FACTS_VERSION == 27);`, taken
+from a published commit (27 is the last published one, 2026-10-23, which also
+published 24, 25 and 26; 28 is in this tree and not yet pushed) (below: at or
+behind `refs/facts/published` or `origin/main`).
 `rdex/facts.recorded` says what each version changed: a block
 `version N additive <date>` or `version N breaking: <why>`, its
 `baseline: <hash>` (the semver baseline it was written against), then one
@@ -2084,8 +2224,8 @@ line per item: `+ <path>` added, `- <path>` removed, `~ <path>` kept but
 changed by the block's break. A breaking block that lists no path is a break
 outside the facade that you may still want to read about.
 
-**Version 27, 505 items** — version 1's 76, the thirteen version 2 added (version
-3 changed one of them) in the last row, and the four version 4 added (R1) in the seeds row; versions 5 and 6 moved the baseline and changed no item; version 7 added fifteen (task FACADE2) in the PE image, rebuilt imports and memory rows, and version 8 changed one of them, `MappedSection`; version 9 added twelve (task R8) in the cancellation row; version 10 added twenty-eight (task FACADE3) in the PE image, function map and last four rows, and version 11 changed one of them, `Demangled`; version 12 (task FUZZ-F1, a declared break) changed `PeImage` — `image()` answers a `SparseImage` — and added eleven: `SparseImage` in the PE image row, `relocation_blocks_typed` in the base relocations row, and — in fix round 1 of the same task, the same version, nothing pushed between — the eight of `byte_source` in the PE image row and `remu64::memory::Stretch` in the memory row; version 13 (task DEMANGLE-SIG) added thirty-one, the structure of an MSVC name, in its own row; version 14 (task R25, a declared break) changed `PeExport` — every name of its slot, the first in table order as `name` — and added five, the export notes doors, in the exports row; version 15 (task R27, a declared break: `DiskImageOptions`'s fields went private as it entered the facade) added seven, a dump module's image from disk and the view's one search's answer per module in the minidump disk-images row, and `MinidumpMemory` (what `DumpWithDiskImages::dump` answers) in the minidump loader row; version 16 (task P4) added twenty-one, the virtual-call query, the evidence vocabulary and the two ids an answer names, in their own row; version 17 (task K1) added twenty-four, the heaps of a dump, in their own row; version 18 (task PEB-TEB64) added seven, the PEB of each world of a dump, in their own row; version 19 (task K2) added eighteen, the object census, in its own row, then six more in stage GREEN part 2 (the typed words of a reported object) and four in fix round G5 (an object's lifecycle, apart from its identity) and one in fix round G5b (`TypesReason`), and — task WOW64-CTX folded into the same unpublished version — three, a thread's context at a width, in its own row, and — task MODSRC folded in the same way — twelve, the authoritative module set of a dump, in its own row (`HeaderVerdict` on each `SetModule`); version 20 (task FACTS20, your R30) added nine, the debug directory and its coded refusal, in its own row, and one, `ObjectExtent`, in the object-at-an-address row; version 21 (task K3b, plan K3, not yet published) added thirty-three, the data map of a module, in its own row, and — task K3f folded into the same unpublished version — three, the ceilings of the widths and strings it reads from the code, in the same row, and — task K3d folded in the same way — two, the CRT functions an emulation certificate identified, in the same row, and — task K3e folded in the same way — six, the ceilings of the initializer search, in the same row, and — task K3g folded in the same way — six, a dump item's current value and its edge into the census and the dump door's four ceilings, in the same row, and — task K3h folded in the same way — thirteen, every other ceiling the data map runs under, in the same row, and — task K3h-g folded in the same way — one, `MAX_DATA_PROOFS_PER_RULE`, the proofs of one rule an item keeps, in the same row; version 22 (task R38.4, your R38.4, not yet published) added twenty-five, type recovery's whole vocabulary, in the types-without-the-function-map row, and — task R38.2 folded into the same unpublished version — one, the delay-load memory door with diagnostics, in the imports row; and fix round 1 made it a declared break (reviews I3 and M1: every field-carrying variant of those enums `#[non_exhaustive]`, and `data_map::RttiObject` out, `rtti::RttiObject` in, in the types and data map rows); version 23 (task ARCH-AUDIT-2a1, not yet published; written as 22 on its branch and renumbered when it merged after R38) added thirty-one, one process as captured, every byte with its origin, in its own row; version 24 (task ARCH-AUDIT-2a2, not yet published) added twenty-three, a dumper's folder as one process snapshot, its key and both WoW64 worlds, in its own row; version 25 (task R39, not yet published) added one, the digest of the code that produced this rdex, in its own row; version 26 (task R40, your R40, not yet published) added fifteen, an image's language from its resources, in its own row; version 27 (task FACADE4, your R19′, R20 and the R8 repeat, not yet published; written as 26 on its branch and renumbered 27 when it was rebased onto R40's 26) added thirty-seven: a function's frame from its `UNWIND_INFO` with the readers under it in their own row, the mapped section table in the PE image row, and the two cancellable rebuilds in the rebuilt-imports row. **The number above is derived, not counted by hand:** `facts_test::the_handoff_says_the_facade_version_and_item_count_the_record_does` reads this file and `rdex/facts.recorded` and is red if they disagree — it was wrong by eight (267 against 275) until task K2 stage GREEN part 2, and the version table below stopped at 16. (Paths below are where each item is defined):
+**Version 28, 533 items** — version 1's 76, the thirteen version 2 added (version
+3 changed one of them) in the last row, and the four version 4 added (R1) in the seeds row; versions 5 and 6 moved the baseline and changed no item; version 7 added fifteen (task FACADE2) in the PE image, rebuilt imports and memory rows, and version 8 changed one of them, `MappedSection`; version 9 added twelve (task R8) in the cancellation row; version 10 added twenty-eight (task FACADE3) in the PE image, function map and last four rows, and version 11 changed one of them, `Demangled`; version 12 (task FUZZ-F1, a declared break) changed `PeImage` — `image()` answers a `SparseImage` — and added eleven: `SparseImage` in the PE image row, `relocation_blocks_typed` in the base relocations row, and — in fix round 1 of the same task, the same version, nothing pushed between — the eight of `byte_source` in the PE image row and `remu64::memory::Stretch` in the memory row; version 13 (task DEMANGLE-SIG) added thirty-one, the structure of an MSVC name, in its own row; version 14 (task R25, a declared break) changed `PeExport` — every name of its slot, the first in table order as `name` — and added five, the export notes doors, in the exports row; version 15 (task R27, a declared break: `DiskImageOptions`'s fields went private as it entered the facade) added seven, a dump module's image from disk and the view's one search's answer per module in the minidump disk-images row, and `MinidumpMemory` (what `DumpWithDiskImages::dump` answers) in the minidump loader row; version 16 (task P4) added twenty-one, the virtual-call query, the evidence vocabulary and the two ids an answer names, in their own row; version 17 (task K1) added twenty-four, the heaps of a dump, in their own row; version 18 (task PEB-TEB64) added seven, the PEB of each world of a dump, in their own row; version 19 (task K2) added eighteen, the object census, in its own row, then six more in stage GREEN part 2 (the typed words of a reported object) and four in fix round G5 (an object's lifecycle, apart from its identity) and one in fix round G5b (`TypesReason`), and — task WOW64-CTX folded into the same unpublished version — three, a thread's context at a width, in its own row, and — task MODSRC folded in the same way — twelve, the authoritative module set of a dump, in its own row (`HeaderVerdict` on each `SetModule`); version 20 (task FACTS20, your R30) added nine, the debug directory and its coded refusal, in its own row, and one, `ObjectExtent`, in the object-at-an-address row; version 21 (task K3b, plan K3, not yet published) added thirty-three, the data map of a module, in its own row, and — task K3f folded into the same unpublished version — three, the ceilings of the widths and strings it reads from the code, in the same row, and — task K3d folded in the same way — two, the CRT functions an emulation certificate identified, in the same row, and — task K3e folded in the same way — six, the ceilings of the initializer search, in the same row, and — task K3g folded in the same way — six, a dump item's current value and its edge into the census and the dump door's four ceilings, in the same row, and — task K3h folded in the same way — thirteen, every other ceiling the data map runs under, in the same row, and — task K3h-g folded in the same way — one, `MAX_DATA_PROOFS_PER_RULE`, the proofs of one rule an item keeps, in the same row; version 22 (task R38.4, your R38.4, not yet published) added twenty-five, type recovery's whole vocabulary, in the types-without-the-function-map row, and — task R38.2 folded into the same unpublished version — one, the delay-load memory door with diagnostics, in the imports row; and fix round 1 made it a declared break (reviews I3 and M1: every field-carrying variant of those enums `#[non_exhaustive]`, and `data_map::RttiObject` out, `rtti::RttiObject` in, in the types and data map rows); version 23 (task ARCH-AUDIT-2a1, not yet published; written as 22 on its branch and renumbered when it merged after R38) added thirty-one, one process as captured, every byte with its origin, in its own row; version 24 (task ARCH-AUDIT-2a2, not yet published) added twenty-three, a dumper's folder as one process snapshot, its key and both WoW64 worlds, in its own row; version 25 (task R39, not yet published) added one, the digest of the code that produced this rdex, in its own row; version 26 (task R40, your R40, not yet published) added fifteen, an image's language from its resources, in its own row; version 27 (task FACADE4, your R19′, R20 and the R8 repeat, not yet published; written as 26 on its branch and renumbered 27 when it was rebased onto R40's 26) added thirty-seven: a function's frame from its `UNWIND_INFO` with the readers under it in their own row, the mapped section table in the PE image row, and the two cancellable rebuilds in the rebuilt-imports row; version 28 (task R22, your R22, not yet published) added twenty-eight, the CRT helpers by role and behaviour and their two ceilings, in their own row. **The number above is derived, not counted by hand:** `facts_test::the_handoff_says_the_facade_version_and_item_count_the_record_does` reads this file and `rdex/facts.recorded` and is red if they disagree — it was wrong by eight (267 against 275) until task K2 stage GREEN part 2, and the version table below stopped at 16. (Paths below are where each item is defined):
 
 | group | items |
 |---|---|
@@ -2095,6 +2235,7 @@ outside the facade that you may still want to read about.
 | imports rebuilt out of a dump (wave 6 task 7; in the facade since version 7, FACADE2) | `pe_imports::iat_range_from_memory` (the `iat` range to hand in); `pe_imports_rebuild::{rebuild_imports_from_memory, rebuild_imports_from_memory_typed, rebuild_imports_from_memory_with_diagnostics, rebuild_delay_imports_from_memory, rebuild_delay_imports_from_memory_typed, find_iat_candidates, find_iat_candidates_typed}`; what they name: `pe_imports_rebuild::{ExportsOf, RebuiltImports, UnresolvedSlot, PeImportsRebuildError}`; since version 27 (FACADE4, your R8 repeat): `pe_imports_rebuild::{rebuild_imports_from_memory_with, rebuild_delay_imports_from_memory_with}` (§7) |
 | exception directory | `pe_exception::{PeRuntimeFunction, PeExceptionError, HandlerNames, chain_parent, read_pe_exception_directory, read_pe_exception_directory_typed, read_pe_exception_directory_from_memory, read_pe_exception_directory_from_memory_typed}` |
 | a function's frame from its `UNWIND_INFO` (task FACADE4, version 27, not yet published; your R19′) | the door: `frame_facts::{frame_facts, frame_facts_resolving, FrameFacts, FrameFactsError, ChainLink, SavedRegister, SaveHow, FrameRegister, MachineFrame, Epilogs, Handler}` (§0's FACADE4 row); the readers under it, so you render `UNWIND_INFO` without a decoder of your own (your alternative, kept beside the door): `pe_exception::{read_unwind_info, read_unwind_info_typed, UnwindInfoError, UnwindInfoPart, UnwindInfo, UnwindCode, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UNW_FLAG_CHAININFO, RUNTIME_FUNCTION_INDIRECT, HandlerKind, identify_handler_by_code, resolve_handler_kind}`, `limits::MAX_CHAIN_DEPTH`, `unwind::{virtual_unwind, HandlerType, Unwound, ContextPointers, epilogue_at, Epilogue, StackAdjust, Terminator}` |
+| CRT helpers by role and behaviour (task R22, version 28, not yet published; your R22) | the door and its answer: `crt_helpers::{crt_helpers, CrtHelperOptions, CrtHelpers, CrtHelper, CrtHelperKind, CrtHelperCandidate, CrtHelpersPartialReason}`; what decided the role: `crt_helpers::{HelperBody, Identity, IdentitySource, CrtHelperNameSource, AnchorShape, ShapeEvidence}`; the effect, its ABI and its runs: `crt_helpers::{Effect, HelperAbi, ObservedAbi, SpEffect, StackTouch, HelperExit, MismatchPath, FailureReport, GprSet, CertificateRun, RunInputs, RunEnding, RunLimit}`; the ceilings: `limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE}` (§1.4's "CRT helpers by role and behaviour"; `crt_helpers::certify_at` and what only it answers stay at the module path) |
 | seeds | `pe_seeds::{Seed, EntryKind, CxxFuncletKind, entry_points_with_diagnostics, scope_seeds, cxx_seeds}`; `pointer_tables::{PtrTable, TableShape, TableEnd, PointerTablesError, pointer_tables_with_diagnostics}`; `rtti::TypeInfo`; since version 4 (R1): `parsed_image::ParsedImage`, `pe_seeds::{scope_seeds_from_parsed, cxx_seeds_from_parsed}`, `pointer_tables::pointer_tables_from_parsed` |
 | minidump: loader, captured memory (R4), streams | `minidump_loader::{MinidumpLoader, ExceptionRecord}`; `minidump_memory::{CapturedRegion, ProtectionSource}`; since version 15 (R27): `minidump_memory::MinidumpMemory` (what `DumpWithDiskImages::dump` answers); `minidump_streams::MiscInfo` |
 | minidump: stacks, crash, hidden modules | `call_stack::{Frame, FrameKind, WalkStop}`; `minidump_modules::{CrashSummary, HiddenModule, HiddenEvidence}`; `peb::LdrList` |
@@ -2253,6 +2394,7 @@ facade test is what catches such a removal.
 | 25 | 2026-10-20 | additive, +1 item, 453 items, not yet published (task R39 Phase A, your request): `producer::PRODUCER_DIGEST`, the digest of the code that produced this rdex (the row above), computed by `rdex/build.rs`; baseline `428cf9c` unmoved |
 | 26 | 2026-10-20 | additive, +15 items, 468 items with R39's 25, not yet published (task R40, your R40; written as 26 after R39's 25): `pe_resources::{resource_facts, resource_facts_from, ResourceFacts, LanguageCount, TypeCount, ResourceId, VersionInfoState, VersionInfo, Translations, Translation, PeResourceError, ResourcePart, ResourceCeiling}` and `limits::{MAX_RESOURCE_ENTRIES, MAX_RESOURCE_NAME_UNITS}` — an image's languages and its `VS_VERSIONINFO` `Translation` pairs (§1.4), codes `PE0290`..`PE0304`; `read_pe_resources`' and `walk_resource_directory`'s `anyhow` errors now downcast to `PeResourceError`, sentences unchanged except `PE0298`'s (a byte source's refusal is wrapped, §1.4); the walker's new refusals reach every resource door (§1.4, fix round 1); baseline `428cf9c` unmoved |
 | 27 | 2026-10-20 | additive, +37 items, 505 items, not yet published (task FACADE4, your R19′, R20 and the R8 repeat; written as 26 on its branch, renumbered 27 when it was rebased onto task R40's 26): the frame-facts door and the `UNWIND_INFO` readers and unwinder under it (the frame row above), `pe_image::{mapped_sections, MappedSectionsError}`, `pe_imports_rebuild::{rebuild_imports_from_memory_with, rebuild_delay_imports_from_memory_with}`; codes `PE0310`..`PE0331`; baseline `428cf9c` unmoved |
+| 28 | 2026-10-23 | additive, +28 items, 533 items, not yet published (task R22, your R22): the CRT helpers door, its answer, the effect vocabulary and the two ceilings (the CRT helpers row above); codes `PE0332`..`PE0335`; baseline `428cf9c` unmoved (`cargo semver-checks` against the last declared baseline move `d296851`: no semver update required, rdex and remu64) |
 
 **Version 19, in one place** (unpublished; additive at baseline `22516bd`; +44 items, 298 in all). Three tasks, folded into one number because none was published before the next was ready: **K2, the object census** (29 items: `census_of_dump` and its parts, the typed words of a reported object, its lifecycle, `TypesReason`; codes `PE0190`..`PE0197`); **WOW64-CTX, a thread's context at a width** (3 items: `ContextOfWidth`, `ContextSource`, `Wow64ContextRefusal`; codes `PE0200`..`PE0212`; the census reads every world's stack pointer through it); **MODSRC, the authoritative module set** (12 items: `ModuleSet` and its parts, two limits; codes `PE0220`..`PE0235`; the census reads its modules from it, and `hidden_modules` shares its judgement of a header). No facade item changed signature, so no `breaking:` line and no baseline move; `hidden_modules`' changed refusals are behaviour, said in §1.1's row and in §0's MODSRC row.
 
@@ -2354,6 +2496,7 @@ door by `cancel_latency.rs`):
 | `rebuild_imports_from_memory_typed` (task FACADE4, your R8 repeat, facts version 27) | `rebuild_imports_from_memory_with(memory: &dyn MemoryTrait, base: u64, iat: (u32, u32), modules: &[ModuleInfo], exports_of: &ExportsOf<'_>, options: &ReadOptions) -> Result<RebuiltImports, PeImportsRebuildError>` — the probe asked once before the IAT is read, every 64 of its pages, and before each owning module's exports are asked of your `exports_of` (never inside it); `rebuild_imports_from_memory` and `_with_diagnostics` are the same work: map the `RebuiltImports` as they do. Held by `cancel_latency.rs`'s `rebuild_imports` doors over the full dump of the test process, found rather than pinned | `PeImportsRebuildError::Cancelled` |
 | `rebuild_delay_imports_from_memory_typed` (FACADE4) | `rebuild_delay_imports_from_memory_with(memory: &dyn MemoryTrait, base: u64, modules: &[ModuleInfo], exports_of: &ExportsOf<'_>, options: &ReadOptions) -> Result<RebuiltImports, PeImportsRebuildError>` — asked before the directory walk, every 64 slot reads, and before each owning module's exports | `PeImportsRebuildError::Cancelled` |
 | `MinidumpLoader::thread_stacks_all` (FACADE4) | `MinidumpLoader::thread_stacks_all_with(&self, max_frames: usize, options: &ReadOptions) -> Result<Vec<(u32, Vec<Frame>)>, Cancelled>` — asked before each thread's walk, on every worker under `parallel`; never the stacks of some of the threads. Held by `cancel_latency.rs`'s `thread_stacks_all` door over the full dump | `Cancelled` |
+| — (task R22, facts version 28; a new door, cancellable from the start) | `crt_helpers(parsed, map, &CrtHelperOptions::new().with_cancel(probe)) -> Result<CrtHelpers, Cancelled>` — asked in the anchor scan, the listed symbols' walk and between certificates; never a partial answer for a cancel (a ceiling is `partial`, a cancel is `Err`). Held by unit tests (a cancel mid-scan, mid-answer); **not yet** a `cancel_latency.rs` door, so its latency is not measured | `Cancelled` |
 | `ByteSource::chunks` (since FUZZ-F1 fix round 1) | `ByteSource::chunks_with(&self, at: u64, len: u64, probe: &CancelProbe) -> CancellableChunks` — items `Result<Chunk, Cancelled>`, the probe asked before every chunk, a held chunk at most `CANCEL_CHUNK` (1 MiB) so the work a caller does per chunk is bounded between two asks; pinned in `cancel_asks.expected` as `ByteSource::chunks_with (a strings scan)` | one `Err(Cancelled)`, then the walk ends |
 | `VirtualCallIndex::resolve_all` (task P4, facts version 16) | `VirtualCallIndex::resolve_all_with(&self, queries: &[VirtualCallQuery], options: &ReadOptions) -> Result<Vec<VirtualCallAnswer>, Cancelled>` — the probe asked before each query, weighed by the work the one before took (candidates and classes visited, a stride of 1,024), never after the last; the index's build is not cancellable (linear in the `TypeInfo`, about 10 ms on Engine.dll-sized RTTI: `rdex/benches/virtual_calls.recorded`). Held by `cancel_latency.rs`'s `virtual_calls_resolve_all` doors over System32 and SysWOW64 `mfc140u.dll` (`mshtml.dll` states no RTTI vtable), found rather than pinned: not in `cancel_asks.expected` | `Cancelled` |
 | — (task K1, facts version 17) | `dump_heap::walk_dump_heaps(loader: &MinidumpLoader<'_>, options: &HeapWalkOptions) -> Result<DumpHeaps, Cancelled>` (`HeapWalkOptions::with_cancel`, or `HeapWalkOptions::from(&ReadOptions)`) — there is no door without options; the probe is asked every 1,024 TEBs, per world, every 1,024 words of the heap-list search and region starts of the scan, per heap, every 64 blocks or chunks of a segment, every 64 LFH subsegments and 64 candidates of the segment LFH key search, per segment heap's large-block tree, and per heap at the start of the last pass — never after the last piece of work (K1 fix round 1: the probe that followed the debug-CRT pass is gone). Held by `cancel_latency.rs`'s `dump_heaps` door over the full dump of the test process (release: run 0.7 ms, 32 asks, largest gap 0.15 ms warm and 0.34 ms cold, worst cancel 0.09 ms; cancelled from asks 1, 16 and 32 of 32), found rather than pinned: not in `cancel_asks.expected` | `Cancelled` |

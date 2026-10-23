@@ -150,7 +150,7 @@ fn report_by_name() -> Effect {
 
 #[derive(Default)]
 struct Fake {
-    names: HashMap<u32, Vec<(NameSource, String)>>,
+    names: HashMap<u32, Vec<(CrtHelperNameSource, String)>>,
     stubs: HashSet<u32>,
     jumps: HashMap<u32, u32>,
     outcomes: HashMap<(u32, CrtHelperKind), CertificateOutcome>,
@@ -163,7 +163,7 @@ impl Fake {
         self.names
             .entry(rva)
             .or_default()
-            .push((NameSource::Symbols, name.to_string()));
+            .push((CrtHelperNameSource::Symbols, name.to_string()));
         self
     }
 
@@ -182,7 +182,7 @@ impl Env for Fake {
         WIDE
     }
 
-    fn names_at(&self, rva: u32) -> Vec<(NameSource, String)> {
+    fn names_at(&self, rva: u32) -> Vec<(CrtHelperNameSource, String)> {
         self.names.get(&rva).cloned().unwrap_or_default()
     }
 
@@ -276,7 +276,7 @@ fn a_name_decides_the_kind_before_an_anchor_and_the_anchor_sizes_are_run() {
         Identity {
             tier: Tier::Proven,
             decided_by: IdentitySource::Name {
-                source: NameSource::Symbols,
+                source: CrtHelperNameSource::Symbols,
                 name: "__chkstk".to_string()
             }
         }
@@ -540,7 +540,7 @@ fn a_certificate_the_sandbox_cannot_run_is_pe0335_and_partial() {
         .partial
         .iter()
         .map(|p| match p {
-            PartialReason::CertificateBudget { rva, cause, .. } => (*rva, *cause),
+            CrtHelpersPartialReason::CertificateBudget { rva, cause, .. } => (*rva, *cause),
             other => panic!("{other:?}"),
         })
         .collect();
@@ -631,12 +631,12 @@ fn a_run_stopped_by_a_sandbox_limit_is_pe0335_and_partial_named_or_anchored() {
     assert_eq!(
         got.partial,
         vec![
-            PartialReason::CertificateBudget {
+            CrtHelpersPartialReason::CertificateBudget {
                 rva: 0x1000,
                 kind: STACK,
                 cause: RunLimit::Arithmetic
             },
-            PartialReason::CertificateBudget {
+            CrtHelpersPartialReason::CertificateBudget {
                 rva: 0x2000,
                 kind: STACK,
                 cause: RunLimit::Steps
@@ -829,7 +829,7 @@ fn each_shape_keeps_its_cap_ranked_by_size_then_sites_and_says_so() {
     assert_eq!(run, BTreeSet::from([0x1000, 0x2000]));
     assert_eq!(
         got.partial,
-        vec![PartialReason::CandidateCap {
+        vec![CrtHelpersPartialReason::CandidateCap {
             shape: AnchorShape::AllocaNoSub,
             proposed: 3,
             kept: 2
@@ -866,7 +866,7 @@ fn the_small_size_shape_keeps_a_quarter_of_the_cap() {
     assert_eq!(env.calls.len(), 2);
     assert_eq!(
         got.partial,
-        vec![PartialReason::CandidateCap {
+        vec![CrtHelpersPartialReason::CandidateCap {
             shape: AnchorShape::SmallN,
             proposed: 3,
             kept: 2
@@ -901,7 +901,7 @@ fn the_step_budget_leaves_bodies_unrun_and_says_so() {
     assert!(got.at(0x3000).is_none());
     assert_eq!(
         got.partial,
-        vec![PartialReason::StepBudget {
+        vec![CrtHelpersPartialReason::StepBudget {
             spent: 100,
             bodies_left: 1
         }]
@@ -933,7 +933,7 @@ fn a_named_report_the_spent_budget_leaves_unrun_is_counted_not_dropped() {
     assert!(got.at(0x2000).is_none());
     assert_eq!(
         got.partial,
-        vec![PartialReason::StepBudget {
+        vec![CrtHelpersPartialReason::StepBudget {
             spent: 50,
             bodies_left: 1
         }]
@@ -952,7 +952,7 @@ fn a_scan_past_its_byte_budget_is_partial() {
     );
     assert_eq!(
         got.partial,
-        vec![PartialReason::ScanBudget { decoded: 0x1234 }]
+        vec![CrtHelpersPartialReason::ScanBudget { decoded: 0x1234 }]
     );
     assert_eq!(codes(&got), vec![CRT_HELPER_CEILING]);
 }
@@ -1000,7 +1000,7 @@ fn imports_are_answered_by_name_after_the_bodies_and_a_jmp_iat_stub_is_no_body()
     assert_eq!(
         import.identity.decided_by,
         IdentitySource::Name {
-            source: NameSource::ImportDirectory,
+            source: CrtHelperNameSource::ImportDirectory,
             name: "__chkstk".to_string()
         }
     );

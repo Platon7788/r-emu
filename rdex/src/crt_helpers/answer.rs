@@ -20,7 +20,7 @@
 //! | `PE0332` | an anchored body whose certificate did not hold: a candidate |
 //! | `PE0333` | a named body whose runs refuted the role (or refused it): identity kept, effect `Refuted` |
 //! | `PE0334` | a per-shape candidate cap, the per-image step budget or the scan's byte budget reached: the answer is partial |
-//! | `PE0335` | a certificate reached no verdict, with the reason: a limit of the sandbox (a run's step or page budget, no room, its arithmetic; typed as [`RunLimit`], and the answer is partial, [`PartialReason::CertificateBudget`]), or an input the image does not state (no `SecurityCookie`: a complete answer, not partial) |
+//! | `PE0335` | a certificate reached no verdict, with the reason: a limit of the sandbox (a run's step or page budget, no room, its arithmetic; typed as [`RunLimit`], and the answer is partial, [`CrtHelpersPartialReason::CertificateBudget`]), or an input the image does not state (no `SecurityCookie`: a complete answer, not partial) |
 //!
 //! # Limits
 //!
@@ -28,7 +28,7 @@
 //! bodies (a quarter of it for `SmallN`), ranked by whether a site asks for
 //! a page or more, then by the number of sites; the certificates of one
 //! image execute at most [`MAX_CRT_HELPER_STEPS_PER_IMAGE`] instructions.
-//! Reaching either is a [`PartialReason`] and a `PE0334`, never a silent
+//! Reaching either is a [`CrtHelpersPartialReason`] and a `PE0334`, never a silent
 //! cut.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,8 +39,9 @@ use super::handlers::HandlerRecord;
 use super::names::{crt_library, role_of_name, role_of_reached};
 use super::{
     AnchorShape, CertificateOutcome, CertificateRefusal, CrtHelper, CrtHelperCandidate,
-    CrtHelperKind, CrtHelpers, Effect, FailureReport, HelperBody, HelperExit, Identity,
-    IdentitySource, MismatchPath, NameSource, ObservedAbi, PartialReason, RunEnding, RunLimit,
+    CrtHelperKind, CrtHelperNameSource, CrtHelpers, CrtHelpersPartialReason, Effect, FailureReport,
+    HelperBody, HelperExit, Identity, IdentitySource, MismatchPath, ObservedAbi, RunEnding,
+    RunLimit,
 };
 use crate::cancel::Cancelled;
 use crate::diagnostics::{
@@ -58,7 +59,7 @@ pub(super) trait Env {
     fn wide(&self) -> bool;
     /// The names the image (unless its names are ignored) and the caller's
     /// symbols give `rva`, in that order.
-    fn names_at(&self, rva: u32) -> Vec<(NameSource, String)>;
+    fn names_at(&self, rva: u32) -> Vec<(CrtHelperNameSource, String)>;
     /// Whether `rva` is a `jmp [IAT]` stub: no body, the helper is the
     /// import.
     fn is_import_stub(&self, rva: u32) -> bool;
@@ -184,11 +185,12 @@ fn stopped_by_budget(refusal: &CertificateRefusal) -> bool {
 /// The partial reason a body's certificate that reached a sandbox limit
 /// is (review I2): its role is undetermined because of the limit.
 fn budget_partial(out: &mut CrtHelpers, rva: u32, kind: &CrtHelperKind, cause: RunLimit) {
-    out.partial.push(PartialReason::CertificateBudget {
-        rva,
-        kind: kind.clone(),
-        cause,
-    });
+    out.partial
+        .push(CrtHelpersPartialReason::CertificateBudget {
+            rva,
+            kind: kind.clone(),
+            cause,
+        });
 }
 
 /// The effect precedence over two sources for one body: `Refuted` is kept
@@ -203,7 +205,7 @@ pub(super) fn stronger_effect(a: Effect, b: Effect) -> Effect {
     }
 }
 
-fn name_identity(source: NameSource, name: &str) -> Identity {
+fn name_identity(source: CrtHelperNameSource, name: &str) -> Identity {
     Identity {
         tier: Tier::Proven,
         decided_by: IdentitySource::Name {
@@ -230,7 +232,7 @@ struct Proposal {
 #[derive(Debug, Default)]
 struct Entry {
     thunks: Vec<u32>,
-    name: Option<(NameSource, String, CrtHelperKind)>,
+    name: Option<(CrtHelperNameSource, String, CrtHelperKind)>,
     proposals: Vec<Proposal>,
     handler: Option<HandlerRecord>,
     /// A certified cookie check's mismatch run went here: the check, and
@@ -564,7 +566,7 @@ fn proposals(
         });
         let cap = limits.cap(shape);
         if ranked.len() > cap {
-            out.partial.push(PartialReason::CandidateCap {
+            out.partial.push(CrtHelpersPartialReason::CandidateCap {
                 shape,
                 proposed: ranked.len(),
                 kept: cap,
@@ -599,7 +601,7 @@ fn proposals(
 
 /// The role a body's names give it at this width: the first name that is
 /// a role's.
-fn named_role(env: &dyn Env, rva: u32) -> Option<(NameSource, String, CrtHelperKind)> {
+fn named_role(env: &dyn Env, rva: u32) -> Option<(CrtHelperNameSource, String, CrtHelperKind)> {
     if env.is_import_stub(rva) {
         return None;
     }
@@ -609,7 +611,7 @@ fn named_role(env: &dyn Env, rva: u32) -> Option<(NameSource, String, CrtHelperK
     env.names_at(rva)
         .into_iter()
         .filter(|(source, name)| {
-            !(*source == NameSource::Symbols && super::names::is_import_slot_name(name))
+            !(*source == CrtHelperNameSource::Symbols && super::names::is_import_slot_name(name))
         })
         .find_map(|(source, name)| role_of_name(&name, wide).map(|kind| (source, name, kind)))
 }
@@ -623,7 +625,8 @@ pub(super) fn assemble(
     let wide = env.wide();
     let mut out = CrtHelpers::default();
     if let Some(decoded) = inputs.scan_capped {
-        out.partial.push(PartialReason::ScanBudget { decoded });
+        out.partial
+            .push(CrtHelpersPartialReason::ScanBudget { decoded });
         out.diagnostics.push(Refusal::degraded(
             "anchor scan",
             format!(
@@ -732,7 +735,7 @@ pub(super) fn assemble(
         )?;
     }
     if budget.left > 0 {
-        out.partial.push(PartialReason::StepBudget {
+        out.partial.push(CrtHelpersPartialReason::StepBudget {
             spent: budget.spent,
             bodies_left: budget.left,
         });
@@ -773,7 +776,7 @@ pub(super) fn assemble(
                 library: import.library,
                 name: import.name.clone(),
             },
-            identity: name_identity(NameSource::ImportDirectory, &import.name),
+            identity: name_identity(CrtHelperNameSource::ImportDirectory, &import.name),
             effect: Effect::ByName {
                 abi: contract(&import.kind, wide, by_name_exit(&import.kind, None)),
             },

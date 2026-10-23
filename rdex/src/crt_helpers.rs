@@ -5,7 +5,7 @@
 //! (`crt_helpers/names.rs`), each body is certified (`certificate.rs`), the
 //! GS handlers come through their shape (`handlers.rs`), and the answer is
 //! assembled by a precedence (`answer.rs`), with every limit reached a
-//! [`PartialReason`] and a coded finding (`PE0332`..`PE0335`).
+//! [`CrtHelpersPartialReason`] and a coded finding (`PE0332`..`PE0335`).
 //! [`certify_at`] runs the behavioural certificate of a role on the body at
 //! an address (S0b; the runs and the rules are `certificate.rs`'s module
 //! doc), and answers whether the body plays the role
@@ -238,7 +238,7 @@ pub struct CrtHelpers {
     /// Anchored bodies that were not confirmed, each with its refusal.
     pub candidates: Vec<CrtHelperCandidate>,
     /// Why the answer is not the whole image's; empty when it is.
-    pub partial: Vec<PartialReason>,
+    pub partial: Vec<CrtHelpersPartialReason>,
     /// What was found along the way.
     pub diagnostics: Diagnostics,
 }
@@ -257,7 +257,7 @@ impl CrtHelpers {
 /// Why a [`CrtHelpers`] answer does not cover the whole image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum PartialReason {
+pub enum CrtHelpersPartialReason {
     /// An anchor shape proposed more bodies than
     /// [`MAX_CRT_HELPER_CANDIDATES_PER_SHAPE`](crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE)
     /// (a quarter of it for [`AnchorShape::SmallN`]): those ranked past the
@@ -355,7 +355,7 @@ pub enum IdentitySource {
     /// A name the image or the caller's symbols give the body.
     Name {
         /// Where the name came from.
-        source: NameSource,
+        source: CrtHelperNameSource,
         /// The name.
         name: String,
     },
@@ -379,7 +379,7 @@ pub enum IdentitySource {
 /// Where a name came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum NameSource {
+pub enum CrtHelperNameSource {
     /// The image's export table.
     ExportTable,
     /// The image's import directory.
@@ -1142,18 +1142,18 @@ impl answer::Env for ImageEnv<'_, '_, '_> {
         self.parsed.image().is_64_bit()
     }
 
-    fn names_at(&self, rva: u32) -> Vec<(NameSource, String)> {
-        let mut names: Vec<(NameSource, String)> = self
+    fn names_at(&self, rva: u32) -> Vec<(CrtHelperNameSource, String)> {
+        let mut names: Vec<(CrtHelperNameSource, String)> = self
             .exports
             .get(&rva)
             .into_iter()
             .flatten()
-            .map(|name| (NameSource::ExportTable, name.clone()))
+            .map(|name| (CrtHelperNameSource::ExportTable, name.clone()))
             .collect();
         if let Some(symbols) = &self.options.symbols
             && let Some(name) = symbols(self.parsed.image().base().saturating_add(u64::from(rva)))
         {
-            names.push((NameSource::Symbols, name));
+            names.push((CrtHelperNameSource::Symbols, name));
         }
         names
     }
