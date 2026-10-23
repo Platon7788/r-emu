@@ -1020,6 +1020,145 @@ fn a_probe_that_tail_jumps_through_an_import_is_inferred_by_name() {
     );
 }
 
+/// x86 wrapper: `mov ecx, eax; jmp [IAT]` (review C1): `esp` unchanged at
+/// the jump, `ecx` changed.
+fn wrapper_moving_ecx() -> Body {
+    Box::new(|a, _| {
+        a.mov(ecx, eax)?;
+        a.jmp(dword_ptr(BASE32 + u64::from(IAT_RVA)))
+    })
+}
+
+/// x86 wrapper: `mov edi, edi; jmp [IAT]`: a pure stub that is no `jmp
+/// [IAT]` of its own.
+fn wrapper_pure() -> Body {
+    Box::new(|a, _| {
+        a.mov(edi, edi)?;
+        a.jmp(dword_ptr(BASE32 + u64::from(IAT_RVA)))
+    })
+}
+
+fn one_import(library: &str, function: &str) -> Vec<PeImport> {
+    vec![PeImport {
+        library: library.to_string(),
+        name: ImportName::Named(function.to_string()),
+        iat_rva: IAT_RVA,
+    }]
+}
+
+#[test]
+fn a_tail_jump_is_judged_by_what_the_role_promises_at_the_jump() {
+    let image = image(
+        false,
+        &[
+            aligned32_through_import(8, false),
+            wrapper_moving_ecx(),
+            aligned32_through_import(16, false),
+        ],
+        0,
+    );
+    let imports = one_import("ntdll.dll", "_alloca_probe");
+    // Rounds `eax` for 8: not 16 at the jump (SysWOW64 kernelbase's
+    // `_alloca_probe_8` certified as the 16 role).
+    let refused = refusal(&certify(
+        &image,
+        &imports,
+        0,
+        CrtHelperKind::AllocaProbeAligned { align: 16 },
+    ));
+    assert!(
+        refused.why.contains("at the tail jump") && refused.why.contains("multiple of 16"),
+        "{}",
+        refused.why
+    );
+    // ... and is the 8 role at the jump.
+    assert!(matches!(
+        certify(
+            &image,
+            &imports,
+            0,
+            CrtHelperKind::AllocaProbeAligned { align: 8 }
+        ),
+        CertificateOutcome::Inferred { .. }
+    ));
+    // Changes `ecx` before the jump: no pure stub, whatever the import.
+    let refused = refusal(&certify(&image, &imports, 1, CrtHelperKind::AllocaProbe));
+    assert!(
+        refused.why.contains("before the tail jump") && refused.why.contains("ecx"),
+        "{}",
+        refused.why
+    );
+    // The plain role at a body that rounds `eax`: the size is not passed on.
+    let refused = refusal(&certify(&image, &imports, 2, CrtHelperKind::AllocaProbe));
+    assert!(refused.why.contains("at the tail jump"), "{}", refused.why);
+}
+
+/// `crt_helpers` over `image` with `imports`, no names but the import
+/// directory's (the blind pass's environment).
+fn answer_with_imports(image: &PeImage, imports: &[PeImport]) -> crate::crt_helpers::CrtHelpers {
+    let parsed =
+        ParsedImage::new(image).with_imports(imports.to_vec(), Vec::<ImportNote>::new());
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    let options = CrtHelperOptions::new().ignore_image_names(true);
+    crate::crt_helpers::crt_helpers(&parsed, &map, &options).expect("not cancelled")
+}
+
+#[test]
+fn an_anchored_tail_jump_to_an_import_of_no_role_is_a_candidate() {
+    for (slot_body, imports, why) in [
+        (
+            wrapper_pure(),
+            one_import("KERNEL32.dll", "HeapAlloc"),
+            "maps to no role",
+        ),
+        (
+            wrapper_moving_ecx(),
+            one_import("KERNEL32.dll", "HeapAlloc"),
+            "before the tail jump",
+        ),
+        (
+            aligned32_through_import(16, false),
+            one_import("ntdll.dll", "_alloca_probe"),
+            "maps to AllocaProbe",
+        ),
+    ] {
+        let image = image(false, &[slot_body, calls_with_size32(0x2000, 0)], 0);
+        let got = answer_with_imports(&image, &imports);
+        assert!(got.helpers.is_empty(), "{why}: {:?}", got.helpers);
+        assert_eq!(got.candidates.len(), 1, "{why}");
+        let candidate = &got.candidates[0];
+        assert_eq!(
+            candidate.refusal.code,
+            crate::diagnostics::CRT_HELPER_CANDIDATE_REFUSED
+        );
+        assert!(
+            got.diagnostics
+                .by_code(crate::diagnostics::CRT_HELPER_CANDIDATE_REFUSED)
+                .iter()
+                .any(|f| f.message.contains(why)),
+            "{why}: {:?}",
+            got.diagnostics
+        );
+    }
+}
+
+#[test]
+fn an_anchored_tail_jump_to_an_import_of_its_own_role_is_inferred() {
+    let image = image(false, &[wrapper_pure(), calls_with_size32(0x2000, 0)], 0);
+    let got = answer_with_imports(&image, &one_import("ntdll.dll", "_alloca_probe"));
+    let helper = got.at(rva(0)).expect("inferred through the import");
+    assert_eq!(helper.kind, CrtHelperKind::AllocaProbe);
+    match &helper.effect {
+        Effect::ByName { abi } => assert_eq!(
+            abi.exit,
+            HelperExit::TransfersToImport {
+                import: "ntdll.dll!_alloca_probe".to_string()
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn a_run_names_the_encodings_the_differential_oracle_does_not_check() {
     let image = image(true, &[probe64()], 0);

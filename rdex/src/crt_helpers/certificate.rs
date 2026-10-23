@@ -35,9 +35,13 @@
 //!   frame ends in, and nothing below that page. A probe whose first run
 //!   leaves by a tail `jmp` through an import (the stack pointer where the
 //!   call left it) must leave through that import on every run, writing
-//!   nothing of the caller's frame: it is then
+//!   nothing of the caller's frame, as a pure stub of the role that hands
+//!   the import what the role promises (fix round 1, review C1: no register
+//!   outside the contract changed, the size unchanged, or for an aligning
+//!   probe grown to the alignment, judged as in the image): it is then
 //!   [`CertificateOutcome::Inferred`], its effect the role's contract by
-//!   name, the import named.
+//!   name, the import named. Whether the import plays the role is its
+//!   name's to say, which the assembly reads on the anchor path.
 //! * **The cookie check** returns on run A, and on run B does not return
 //!   to the caller and either **leaves the check** for a local function F —
 //!   the first unconditional `jmp`, or `call` that never came back
@@ -787,6 +791,48 @@ fn failure_report(
     FailureReport { identity, effect }
 }
 
+/// What a probe role promises of the state it hands an import on a tail
+/// `jmp` (review C1): the body is a **pure stub** (no register outside
+/// the contract's `may_clobber` changed before the jump), and the size in
+/// `eax`/`rax` is the role's: unchanged for `StackProbe` and
+/// `AllocaProbe`; for `AllocaProbeAligned{a}`, grown so that the stack the
+/// import leaves, `eax` below the stack pointer before the call, is the
+/// size rounded down to a multiple of `a` — judged as the in-image case
+/// is.
+fn at_the_jump(kind: &CrtHelperKind, made: &Made, size: u64, wide: bool) -> Result<(), String> {
+    let o = &made.report.observed;
+    let may = contract(kind, wide, HelperExit::Returns).may_clobber;
+    let extra = GprSet(o.clobbered.0 & !may.0);
+    if extra != GprSet::EMPTY {
+        return Err(format!(
+            "it changed {:?} before the tail jump through the import: no pure stub of the role",
+            extra.names(wide)
+        ));
+    }
+    let mask = if wide { u64::MAX } else { 0xFFFF_FFFF };
+    let eax = made.run.registers[0] & mask;
+    match kind {
+        CrtHelperKind::StackProbe | CrtHelperKind::AllocaProbe if eax != size => Err(format!(
+            "at the tail jump the size register is {eax:#x}, not the size {size:#x}: the role's input is not what the import is handed"
+        )),
+        CrtHelperKind::AllocaProbeAligned { align } => {
+            let align = u64::from(*align);
+            let wanted = made.sp_before - size;
+            match made.sp_before.checked_sub(eax) {
+                Some(after)
+                    if after.is_multiple_of(align) && after <= wanted && wanted - after < align =>
+                {
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "at the tail jump the size register is {eax:#x}: the stack the import leaves is not the size {size:#x} rounded down to a multiple of {align}"
+                )),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A probe role's runs: each judged by [`probe_identity`], unless the
 /// first left by a tail `jmp` through an import, in which case every run
 /// must have left through that import, writing nothing of the caller's
@@ -805,9 +851,11 @@ fn probe_runs(
         let judged = match (made.is_empty(), &via, tail) {
             (true, _, Some(import)) => {
                 via = Some(import);
-                Ok(())
+                at_the_jump(&kind, &one, size, wide)
             }
-            (false, Some(first), tail) if tail.as_ref() == Some(first) => Ok(()),
+            (false, Some(first), tail) if tail.as_ref() == Some(first) => {
+                at_the_jump(&kind, &one, size, wide)
+            }
             (false, Some(first), _) => Err(format!(
                 "the first run left by a tail jmp through {first}, and this one ended as {}",
                 one.report.ending

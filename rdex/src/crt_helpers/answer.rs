@@ -372,7 +372,25 @@ fn named_verdict(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: Certificat
                 CRT_HELPER_NAME_DISAGREES,
             )),
         ),
-        CertificateOutcome::Inferred { effect, .. } => Named::Effect(effect, None),
+        // The name decides the kind; a tail jump through an import gives
+        // the role's contract by name (S0b ruling: kernelbase's aligning
+        // probes go on to `ntdll!_alloca_probe`).
+        CertificateOutcome::Inferred {
+            kind: got, effect, ..
+        } if got == *kind => Named::Effect(effect, None),
+        CertificateOutcome::Inferred { kind: got, .. } => Named::Effect(
+            Effect::Refuted {
+                observed: ObservedAbi::default(),
+                contract: contract(kind, wide, by_name_exit(kind, None)),
+                why: format!("the runs inferred it as {got}"),
+                runs: Vec::new(),
+            },
+            Some(Refusal::degraded(
+                &subject,
+                format!("named {kind}, and its runs inferred it as {got}; no effect is reported"),
+                CRT_HELPER_NAME_DISAGREES,
+            )),
+        ),
         CertificateOutcome::Refused { refusal } if stopped_by_budget(&refusal) => {
             Named::Candidate(Refusal::degraded(
                 &subject,
@@ -427,10 +445,19 @@ fn anchored_refusal(
     kind: &CrtHelperKind,
     shape: AnchorShape,
     rva: u32,
+    wide: bool,
     outcome: &CertificateOutcome,
 ) -> Refusal {
     let subject = subject(kind, rva);
     match outcome {
+        CertificateOutcome::Inferred { reached, .. } => Refusal::note(
+            &subject,
+            format!(
+                "anchored by {shape:?}; every run left by a tail jmp through {reached}, whose name maps to {}: nothing says the import plays {kind}",
+                role_of_name(reached, wide).map_or_else(|| "no role".to_string(), |r| r.to_string())
+            ),
+            CRT_HELPER_CANDIDATE_REFUSED,
+        ),
         CertificateOutcome::NotRun { reason, .. } => Refusal::degraded(
             &subject,
             format!("anchored by {shape:?}; its certificate could not run: {reason}"),
@@ -824,9 +851,15 @@ fn decide(
                     out.helpers.push(helper(got, identity, effect, sites));
                     return Ok(());
                 }
+                // A tail jump through an import decides a kind on the
+                // anchor path only when the import's name is the same role
+                // (review C1); else a candidate naming what failed.
                 CertificateOutcome::Inferred {
-                    kind: got, effect, ..
-                } if got == *kind => {
+                    kind: got,
+                    effect,
+                    reached,
+                    ..
+                } if got == *kind && role_of_name(&reached, wide).as_ref() == Some(kind) => {
                     out.helpers
                         .push(helper(got, identity, effect, anchor_sites));
                     return Ok(());
@@ -836,7 +869,7 @@ fn decide(
                         IdentitySource::Anchor { shape, .. } => *shape,
                         _ => AnchorShape::AllocLarge,
                     };
-                    let refusal = anchored_refusal(kind, shape, rva, &other);
+                    let refusal = anchored_refusal(kind, shape, rva, wide, &other);
                     if let Some(cause) = other.limit() {
                         limited.get_or_insert((kind.clone(), cause));
                     }
