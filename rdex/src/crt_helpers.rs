@@ -1,14 +1,16 @@
 //! Statically linked CRT helpers, by role and by behaviour — task R22.
 //!
-//! **Slices S0a and S0b.** This module states the answer the oracle
-//! (`tests/crt_helpers_oracle.rs`) holds rdex to. [`crt_helpers`] still
-//! returns no helper and says it did not search
-//! ([`PartialReason::NotImplemented`]): the anchors that propose candidates
-//! are slice S2. [`certify_at`] runs the behavioural certificate of a role
-//! on the body at an address (S0b; the runs and the rules are
-//! `crt_helpers/certificate.rs`'s module doc), and answers whether the body
-//! plays the role ([`CertificateOutcome`]) and with which effect
-//! ([`Effect`]). The registry codes of the refusals are S2's.
+//! [`crt_helpers`] answers an image's helpers (slices S2 and S3): anchors
+//! propose bodies (`crt_helpers/anchors.rs`), names name them
+//! (`crt_helpers/names.rs`), each body is certified (`certificate.rs`), the
+//! GS handlers come through their shape (`handlers.rs`), and the answer is
+//! assembled by a precedence (`answer.rs`), with every limit reached a
+//! [`PartialReason`] and a coded finding (`PE0332`..`PE0335`).
+//! [`certify_at`] runs the behavioural certificate of a role on the body at
+//! an address (S0b; the runs and the rules are `certificate.rs`'s module
+//! doc), and answers whether the body plays the role
+//! ([`CertificateOutcome`]) and with which effect ([`Effect`]); the oracle
+//! (`tests/crt_helpers_oracle.rs`) holds both to the PDBs (review M1).
 //!
 //! # The contracts, as fixed by S0b's observations
 //!
@@ -29,6 +31,12 @@
 //! called with (its own scratch, and the return address it moves) but
 //! **nothing at or above it** — not "its only write in the new region is
 //! the return address", which the CRT probe's own scratch push breaks.
+//! That rule holds for every role at both widths: on x64 the 32-byte home
+//! area above the return address counts as the caller's frame, so a helper
+//! that spills its arguments there (a debug-CRT or MinGW variant) is
+//! refuted. That is stricter than the x64 convention, which gives the
+//! callee its home area, and was chosen so that no write outside the role's
+//! own region is believed (review M12; no measured body spills there).
 //!
 //! # The cookie check and its failure report (ruling C, 2026-10-23)
 //!
@@ -162,9 +170,13 @@ impl CrtHelperOptions {
         self
     }
 
-    /// The caller's symbols: a virtual address to its name (a PDB is one
-    /// source). A name decides a kind only as a name; the effect is still
-    /// observed.
+    /// The caller's symbols: a virtual address to the name of a symbol that
+    /// **starts** at that address (a PDB is one source), never the nearest
+    /// one before it: the answer asks at interior entries too (the
+    /// boundaries of the anchor scan), where a nearest-preceding resolver
+    /// would name, say, the block after a check's `ret` as the check itself
+    /// (review M8). A name decides a kind only as a name; the effect is
+    /// still observed.
     #[must_use]
     pub fn with_symbols(
         mut self,

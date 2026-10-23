@@ -359,12 +359,16 @@ fn named_verdict(kind: &CrtHelperKind, rva: u32, wide: bool, outcome: Certificat
                 .flatten();
             Named::Effect(effect, finding)
         }
-        CertificateOutcome::Certified { kind: got, .. } => Named::Effect(
+        CertificateOutcome::Certified { kind: got, effect } => Named::Effect(
             Effect::Refuted {
                 observed: ObservedAbi::default(),
                 contract: contract(kind, wide, by_name_exit(kind, None)),
                 why: format!("the runs certified it as {got}"),
-                runs: Vec::new(),
+                // The runs that showed it (review M5).
+                runs: match effect {
+                    Effect::Observed { runs, .. } | Effect::Refuted { runs, .. } => runs,
+                    Effect::ByName { .. } => Vec::new(),
+                },
             },
             Some(Refusal::degraded(
                 &subject,
@@ -628,6 +632,7 @@ pub(super) fn assemble(
     };
     // First pass: the cookie checks, whose mismatch runs judge the reports.
     let mut cookie_not_run: Option<(String, Option<RunLimit>)> = None;
+    let mut cookie_certified = false;
     let mut reports: Vec<(u32, Vec<u32>, u32, FailureReport)> = Vec::new();
     for (&rva, entry) in entries.iter_mut() {
         if !entry.is_cookie() {
@@ -643,6 +648,7 @@ pub(super) fn assemble(
                 effect: Effect::Observed { abi, .. },
                 ..
             } => {
+                cookie_certified = true;
                 if let HelperExit::ReturnsUnlessCookieMismatch {
                     on_mismatch:
                         MismatchPath::TransfersTo {
@@ -661,6 +667,12 @@ pub(super) fn assemble(
             _ => {}
         }
         entry.cookie = Some(outcome);
+    }
+    // A named check that could not run judges no report when another check
+    // certified: a report no certified check reached is then run alone
+    // (review M6).
+    if cookie_certified {
+        cookie_not_run = None;
     }
     for (body, thunks, checker, report) in reports {
         let fresh = !entries.contains_key(&body);

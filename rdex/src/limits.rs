@@ -1934,10 +1934,14 @@ pub const MAX_CERTIFICATE_PAGES: usize = 512;
 pub const MAX_CRT_HELPER_CANDIDATES_PER_SHAPE: usize = 32;
 
 /// The most instructions the CRT helper certificates of one image execute
-/// in all (task R22 §4.3): 2^20. One certificate makes at most eleven runs
-/// of at most [`MAX_CERTIFICATE_STEPS`] each, and a real body takes tens to
-/// a few hundred instructions a run. Before each body the steps spent are
-/// compared with it; past it the bodies left are not run, a `PE0334` names
+/// in all (task R22 §4.3): 2^20. One certificate makes at most eight runs
+/// of at most [`MAX_CERTIFICATE_STEPS`] each (`StackProbe` 3 + 4 anchor
+/// sizes, `AllocaProbe` 4 + 4, `AllocaProbeAligned` 3 + 4, the cookie check
+/// 3, the report 1), and one alloca-family body is tried as up to three
+/// roles, 22 runs (fix round 1, review M3). A real body takes tens to a few
+/// hundred instructions a run. Before each certificate the steps spent are
+/// compared with it, so the last certificate may overshoot it by at most
+/// eight runs' steps; past it the bodies left are not run, a `PE0334` names
 /// the steps spent and the bodies left, and the answer is partial.
 ///
 /// Enforced by `crt_helpers/answer.rs`.

@@ -632,6 +632,60 @@ fn a_run_stopped_by_a_sandbox_limit_is_pe0335_and_partial_named_or_anchored() {
 }
 
 #[test]
+fn a_named_report_another_check_certified_beside_one_that_could_not_run_is_run_alone() {
+    // Review M6: one named check certified (its mismatch reached 0x1200),
+    // another could not run; the named report at 0x1300 no check reached
+    // is judged by its own certificate, not by the check that did not run.
+    let mut env = Fake::default()
+        .name(0x1100, "__security_check_cookie")
+        .name(0x1150, "__security_check_cookie")
+        .name(0x1300, "__report_gsfailure")
+        .outcome(
+            0x1100,
+            COOKIE,
+            check_leaving_for(0x1100, 0x1200, report_observed()),
+        )
+        .outcome(0x1150, COOKIE, not_run("the run could not be laid"))
+        .outcome(0x1300, REPORT, observed(REPORT));
+    let got = answer(
+        &mut env,
+        Inputs {
+            starts: vec![0x1100, 0x1150, 0x1300],
+            ..Inputs::default()
+        },
+    );
+    let report = got.at(0x1300).expect("the named report");
+    assert!(
+        matches!(report.effect, Effect::Observed { .. }),
+        "{:?}",
+        report.effect
+    );
+    assert!(env.kinds_run().contains(&(0x1300, REPORT)));
+}
+
+#[test]
+fn a_named_body_certified_as_another_kind_keeps_its_runs() {
+    // Review M5.
+    let mut env = Fake::default()
+        .name(0x1000, "__chkstk")
+        .outcome(0x1000, STACK, observed(CrtHelperKind::AllocaProbe));
+    let got = answer(
+        &mut env,
+        Inputs {
+            starts: vec![0x1000],
+            ..Inputs::default()
+        },
+    );
+    match &got.at(0x1000).expect("answered").effect {
+        Effect::Refuted { runs, why, .. } => {
+            assert!(why.contains("AllocaProbe"), "{why}");
+            assert_eq!(runs.len(), 1, "the runs that showed it");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn a_named_report_whose_check_could_not_run_is_by_name_with_pe0335() {
     let why = "the image states no SecurityCookie";
     let mut env = Fake::default()
