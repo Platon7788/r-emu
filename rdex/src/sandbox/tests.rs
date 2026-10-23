@@ -811,4 +811,25 @@ fn the_unconditional_transfers_are_kept_in_order() {
             (BASE64 + 0x1010, BASE64 + 0x1020)
         ]
     );
+    // The call came back to 0x1015; the jmp has no return address.
+    assert_eq!(run.resumed, [BASE64 + 0x1010]);
+}
+
+#[test]
+fn a_call_whose_callee_never_comes_back_is_not_resumed() {
+    // 0x1000: call 0x1010; ret
+    // 0x1010: int 29h (the run ends inside the callee)
+    let mut code = vec![0xCCu8; 0x20];
+    code[0] = 0xE8;
+    code[1..5].copy_from_slice(&rel(0x1010, 0x1005));
+    code[5] = 0xC3;
+    code[0x10] = 0xCD;
+    code[0x11] = 0x29;
+    let (run, _) = run64(&code);
+    assert!(
+        matches!(run.ending, Ending::Interrupt { vector: 0x29, .. }),
+        "{run:?}"
+    );
+    assert_eq!(run.transfers, [(BASE64 + 0x1000, BASE64 + 0x1010)]);
+    assert!(run.resumed.is_empty(), "{:?}", run.resumed);
 }

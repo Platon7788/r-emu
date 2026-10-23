@@ -56,7 +56,8 @@
 //! * since task R22 S0b: every **general register** and `RFLAGS` at the end
 //!   ([`Run::registers`], [`Run::rflags`]), the **span of the stack
 //!   writes** ([`Run::stack_write_span`]), and the
-//!   **unconditional transfers** the image's code made ([`Run::transfers`]).
+//!   **unconditional transfers** the image's code made ([`Run::transfers`]),
+//!   with the `call`s among them whose callee came back ([`Run::resumed`]).
 //!
 //! A run states its registers ([`Spec::registers`], laid after the
 //! arguments) and may start below the usual stack pointer
@@ -382,6 +383,11 @@ pub(crate) struct Run {
     /// order. A transfer to an import stub or the return address is not
     /// here: it ended the run.
     pub(crate) transfers: Vec<(u64, u64)>,
+    /// The `call`s of [`Run::transfers`] (by the call's own address) whose
+    /// return address execution later reached: the callee came back (task
+    /// R22, ruling C: a cookie check's mismatch arm must leave the check
+    /// without coming back to it). In the order first reached.
+    pub(crate) resumed: Vec<u64>,
 }
 
 /// One run's inputs.
@@ -907,8 +913,10 @@ impl<'a> Sandbox<'a> {
             encodings: BTreeSet::new(),
             stack_write_span: None,
             transfers: Vec::new(),
-            transfer_at: HashSet::new(),
+            transfer_at: HashMap::new(),
             pending_transfer: None,
+            awaiting: HashMap::new(),
+            resumed: Vec::new(),
         };
         let result = engine.emu_start_with_hooks(
             spec.entry,
@@ -942,6 +950,7 @@ impl<'a> Sandbox<'a> {
             rflags: engine.reg_read(Register::RFLAGS),
             stack_write_span: hooks.stack_write_span,
             transfers: hooks.transfers,
+            resumed: hooks.resumed,
         })
     }
 }
@@ -964,10 +973,16 @@ struct Hooks<'s, 'a, 'c, 'p> {
     stack_write_span: Option<(u64, u64)>,
     transfers: Vec<(u64, u64)>,
     /// The visited image addresses whose instruction is an unconditional
-    /// near `jmp` or `call`.
-    transfer_at: HashSet<u64>,
-    /// The `jmp` or `call` the previous instruction was, if it was one.
-    pending_transfer: Option<u64>,
+    /// near `jmp` or `call`, each with its return address when it is a
+    /// `call`.
+    transfer_at: HashMap<u64, Option<u64>>,
+    /// The `jmp` or `call` the previous instruction was, if it was one,
+    /// with its return address when it is a `call`.
+    pending_transfer: Option<(u64, Option<u64>)>,
+    /// The return addresses of the kept `call`s, each with its call's
+    /// address, not yet reached.
+    awaiting: HashMap<u64, u64>,
+    resumed: Vec<u64>,
 }
 
 impl Hooks<'_, '_, '_, '_> {
@@ -1144,13 +1159,14 @@ impl Hooks<'_, '_, '_, '_> {
         if instruction.is_invalid() {
             return;
         }
-        if instruction.is_call_near()
-            || instruction.is_call_near_indirect()
-            || instruction.is_jmp_near()
+        if instruction.is_call_near() || instruction.is_call_near_indirect() {
+            self.transfer_at
+                .insert(address, Some(instruction.next_ip()));
+        } else if instruction.is_jmp_near()
             || instruction.is_jmp_short()
             || instruction.is_jmp_near_indirect()
         {
-            self.transfer_at.insert(address);
+            self.transfer_at.insert(address, None);
         }
         self.encodings.insert(Encoding {
             code: instruction.code(),
@@ -1178,14 +1194,20 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
             self.end(engine, Ending::Steps);
             return Ok(HookAction::Stop);
         }
-        if let Some(from) = self.pending_transfer.take()
+        if let Some((from, back)) = self.pending_transfer.take()
             && self.transfers.len() < TRANSFERS_KEPT
         {
             self.transfers.push((from, address));
+            if let Some(back) = back {
+                self.awaiting.insert(back, from);
+            }
+        }
+        if let Some(call) = self.awaiting.remove(&address) {
+            self.resumed.push(call);
         }
         self.record_encoding(engine, address, size);
-        if self.transfer_at.contains(&address) {
-            self.pending_transfer = Some(address);
+        if let Some(&back) = self.transfer_at.get(&address) {
+            self.pending_transfer = Some((address, back));
         }
         let stubs = self.sandbox.stubs;
         if (stubs..self.sandbox.stubs_end).contains(&address) {
