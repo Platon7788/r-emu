@@ -278,13 +278,19 @@ fn probe32() -> Body {
 /// x86 alloca probe: probes to the new frame's return slot, moves the
 /// return address there, returns with `esp` down by `eax`; `eax` scratch.
 fn alloca32() -> Body {
-    Box::new(|a, _| {
+    alloca32_off_by(0)
+}
+
+/// [`alloca32`] that leaves `esp` `slack` bytes further down than the size
+/// (up when negative): a probe one slot off.
+fn alloca32_off_by(slack: i32) -> Body {
+    Box::new(move |a, _| {
         let mut top = a.create_label();
         let mut moved = a.create_label();
         a.push(ecx)?;
         a.lea(ecx, ptr(esp + 8))?;
         a.sub(ecx, eax)?;
-        a.sub(ecx, 4)?;
+        a.sub(ecx, 4 + slack)?;
         a.mov(eax, esp)?;
         a.and(eax, 0xFFFF_F000u32 as i32)?;
         a.set_label(&mut top)?;
@@ -564,6 +570,23 @@ fn an_x86_alloca_probe_moves_the_stack_pointer_by_exactly_the_size() {
         "{}",
         refusal.why
     );
+}
+
+/// Mutation probe 3 (design §3.6): an alloca probe one slot off either way
+/// is refused by its stack-pointer delta, not by its pages: a delta of the
+/// size ± 4 is not the role.
+#[test]
+fn an_alloca_probe_one_slot_off_is_refused_by_its_stack_pointer() {
+    for slack in [4, -4] {
+        let image = image(false, &[alloca32_off_by(slack)], 0);
+        let refusal = refusal(&certify(&image, &[], 0, CrtHelperKind::AllocaProbe));
+        assert!(
+            refusal.why.contains("moved the stack pointer by")
+                && refusal.why.contains("not down by the size"),
+            "{slack}: {}",
+            refusal.why
+        );
+    }
 }
 
 #[test]
