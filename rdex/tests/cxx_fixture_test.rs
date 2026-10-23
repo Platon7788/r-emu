@@ -837,7 +837,9 @@ fn every_listed_toolset_and_the_clang_cl_pin_build_a_fixture() {
 /// named, never used.
 #[test]
 fn clang_cl_discovery_refuses_an_absent_override_and_another_major_by_name() {
-    let missing = std::env::temp_dir().join("rdex-no-such-dir").join("clang-cl.exe");
+    let missing = std::env::temp_dir()
+        .join("rdex-no-such-dir")
+        .join("clang-cl.exe");
     match cxx_fixture::discover_clang_cl(
         Some(missing.clone().into_os_string()),
         std::env::var_os("PATH"),
@@ -851,11 +853,8 @@ fn clang_cl_discovery_refuses_an_absent_override_and_another_major_by_name() {
             skip.reason
         ),
     }
-    let pinned = cxx_fixture::discover_clang_cl(
-        None,
-        std::env::var_os("PATH"),
-        cxx_fixture::CLANG_CL_MAJOR,
-    );
+    let pinned =
+        cxx_fixture::discover_clang_cl(None, std::env::var_os("PATH"), cxx_fixture::CLANG_CL_MAJOR);
     let (found, banner) = match pinned {
         Ok(found) => found,
         Err(skip) => {
