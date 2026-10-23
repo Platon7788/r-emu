@@ -79,23 +79,32 @@
 //!   effect, or one `PE0333`.
 //! * **`partial`, cap 0** on L1 and L2: red on any reason the answer is not
 //!   the whole image's.
-//! * **Lookalikes**: each must be refused with a coded refusal when
-//!   certified as the role it imitates; the hand-written probe must certify.
+//! * **Lookalikes**: each must be refused with `PE0332` when certified as
+//!   the role it imitates, on the run and for the reason [`LOOKALIKES`]
+//!   states; the hand-written probe must certify.
 //!
 //! # The certificates (slice S0b)
 //!
 //! Every PDB-named body of L1 and L2 that is not a `jmp [IAT]` stub or a
 //! language handler is certified at its address as the role its name gives
-//! (`crt_helpers::certify_at`, no anchor, no name read), and so are the
-//! ntdll reference exports (L1-ref). Outside the kernel images and the
-//! folded bodies, each must certify with an observed effect; a cookie
-//! check's mismatch must go to a PDB-named failure report; every (leg,
-//! width, role) row has a floor on its certified count
-//! ([`MIN_CERTIFIED`]). The lookalikes of `crt_lookalikes.c` must be refused
-//! and its hand probe certified. The union of the encodings the certified
-//! runs executed is `crt_helpers_encodings.recorded`, which remu64's
-//! differential census holds to its cases; an encoding a run executes that
-//! the record lacks is red.
+//! (`crt_helpers::certify_at` on the blind pass's image, no anchor, no name
+//! read), and so are the ntdll reference exports (L1-ref). Outside the
+//! kernel images and the folded bodies, each must be answered: certified
+//! with an observed effect, or inferred by name. Under the controller's
+//! ruling C (2026-10-23) a cookie check is certified once its mismatch run
+//! leaves it for a local function that does not come back; that function
+//! (the failure report) is judged by the rest of the same run — observed at
+//! a listed ending, inferred by name with the stop named at any other (the
+//! Windows build's own `gs_report`) — and must be a PDB-named failure
+//! report. A probe whose runs all leave by a tail `jmp` through an import
+//! is inferred by name. Every (leg, width, role) row has a floor on its
+//! answered and its observed counts ([`MIN_CERTIFIED`]); the bodies no
+//! certificate answers are pinned by name ([`NOT_CERTIFIABLE`]). The
+//! lookalikes of `crt_lookalikes.c` must be refused, each for its stated
+//! reason, and its hand probe certified. The union of the encodings the
+//! certified and inferred runs executed is `crt_helpers_encodings.recorded`,
+//! which remu64's differential census holds to its cases; an encoding a
+//! run executes that the record lacks is red.
 //!
 //! # Host requirements
 //!
@@ -383,25 +392,95 @@ pub const FIXTURE_ROLE_INSTANCES: &[(Role, Width, &str)] =
     &[(Role::StackProbe, Width::X86, "rdex_hand_stack_probe")];
 
 /// The lookalikes of `crt_lookalikes.c`: the body, the width it exists at,
-/// and the role it imitates. Each must be refused with a code when
-/// certified as that role, and never be reported as a helper.
-pub const LOOKALIKES: &[(&str, Width, Role)] = &[
-    ("lookalike_ret_only", Width::X64, Role::StackProbe),
-    ("lookalike_ret_only", Width::X86, Role::AllocaProbe),
-    ("lookalike_memset", Width::X64, Role::StackProbe),
-    ("lookalike_memset", Width::X86, Role::AllocaProbe),
-    ("lookalike_probe_no_move", Width::X86, Role::AllocaProbe),
-    (
-        "lookalike_cookie_check",
-        Width::X64,
-        Role::SecurityCheckCookie,
-    ),
-    (
-        "lookalike_cookie_check",
-        Width::X86,
-        Role::SecurityCheckCookie,
-    ),
+/// the role it imitates, and the reason it must be refused for — the run
+/// that refuses it and a fragment of the refusal's sentence. Each must be
+/// refused with `PE0332` for that reason when certified as that role, and
+/// never be reported as a helper. A lookalike refused for another reason
+/// is red: it no longer tests what it was written to.
+pub const LOOKALIKES: &[Lookalike] = &[
+    Lookalike {
+        name: "lookalike_ret_only",
+        width: Width::X64,
+        role: Role::StackProbe,
+        run: "size 0x7000",
+        why: "never touched the stack page",
+    },
+    Lookalike {
+        name: "lookalike_ret_only",
+        width: Width::X86,
+        role: Role::AllocaProbe,
+        run: "size 0x3000",
+        why: "not down by the size",
+    },
+    Lookalike {
+        name: "lookalike_memset",
+        width: Width::X64,
+        role: Role::StackProbe,
+        run: "size 0x7000",
+        why: "did not return",
+    },
+    Lookalike {
+        name: "lookalike_memset",
+        width: Width::X86,
+        role: Role::AllocaProbe,
+        run: "size 0x3000",
+        why: "not down by the size",
+    },
+    Lookalike {
+        name: "lookalike_probe_no_move",
+        width: Width::X86,
+        role: Role::AllocaProbe,
+        run: "size 0x3000",
+        why: "not down by the size",
+    },
+    // Writes a global: refused on the matching run, where the write stops
+    // it.
+    Lookalike {
+        name: "lookalike_cookie_check",
+        width: Width::X64,
+        role: Role::SecurityCheckCookie,
+        run: "cookie matches",
+        why: "did not return",
+    },
+    Lookalike {
+        name: "lookalike_cookie_check",
+        width: Width::X86,
+        role: Role::SecurityCheckCookie,
+        run: "cookie matches",
+        why: "did not return",
+    },
+    // Writes nothing and returns on both sides: only the mismatch run tells
+    // it from a check (the run that accepting any mismatch ending would
+    // let through).
+    Lookalike {
+        name: "lookalike_cookie_compare",
+        width: Width::X64,
+        role: Role::SecurityCheckCookie,
+        run: "cookie mismatches",
+        why: "returned to the caller",
+    },
+    Lookalike {
+        name: "lookalike_cookie_compare",
+        width: Width::X86,
+        role: Role::SecurityCheckCookie,
+        run: "cookie mismatches",
+        why: "returned to the caller",
+    },
 ];
+
+/// One row of [`LOOKALIKES`].
+pub struct Lookalike {
+    /// The body's name in the PDB, undecorated.
+    pub name: &'static str,
+    /// The width it exists at.
+    pub width: Width,
+    /// The role it imitates.
+    pub role: Role,
+    /// The run that must refuse it.
+    pub run: &'static str,
+    /// A fragment of the refusal's sentence.
+    pub why: &'static str,
+}
 
 /// A PDB public's name without its x86 decoration: `_name` (cdecl),
 /// `_name@N` (stdcall) and `@name@N` (fastcall) all give `name`. x64 names
@@ -676,40 +755,64 @@ const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
 
 /// The fewest PDB-named bodies (outside the kernel images, the folded
 /// bodies, the `jmp [IAT]` stubs and the language handlers) each (leg,
-/// width, role) row certifies as its role with an observed effect (task R22
-/// S0b). Every row with a body run has one, and a row with none run is red.
+/// width, role) row answers, then the fewest of those with an observed
+/// effect (task R22 S0b, and the fix round under ruling C). Every row with
+/// a body run has one, and a row with none run is red.
 ///
-/// **A floor, not the target**: the target is every body. On L1 the
-/// `SecurityCheckCookie` and `ReportGsFailure` rows certify only the bodies
-/// linked from the Visual C++ runtime's `gs_report`; the Windows build's own
-/// `__report_gsfailure` (and the cookie checks that reach it) captures the
-/// context into `.data` and through `RtlCaptureContext`,
-/// `RtlLookupFunctionEntry` and `RtlVirtualUnwind`, and ends at
-/// `UnhandledExceptionFilter` and `TerminateProcess`, which the sandbox
-/// does not model and the closed list of endings does not hold (R22 S0b
-/// report: the falsifier's reading). Those bodies stay red by name in
-/// `l1_every_pdb_named_body_certifies_as_its_role`.
+/// "Answered" is observed, or inferred by name: a failure report judged by
+/// its certified check's mismatch run at a stop off the closed list (the
+/// Windows build's own `gs_report` captures the context into `.data` and
+/// through `RtlCaptureContext`, which no run models), or a probe whose
+/// runs all leave by a tail `jmp` through an import (SysWOW64 kernelbase's
+/// `_alloca_probe_8`/`_16`). The second column is what keeps that from
+/// growing silently: a body that falls from observed to inferred is red
+/// there. The bodies no certificate answers are [`NOT_CERTIFIABLE`].
 ///
 /// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle certifies -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.51.36231)
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-const MIN_CERTIFIED: &[(Leg, Width, Role, usize)] = &[
-    (Leg::L1, Width::X64, Role::StackProbe, 12),
-    (Leg::L1, Width::X64, Role::SecurityCheckCookie, 6),
-    (Leg::L1, Width::X64, Role::ReportGsFailure, 6),
-    (Leg::L1, Width::X86, Role::AllocaProbe, 3),
-    (Leg::L1, Width::X86, Role::AllocaProbe8, 3),
-    (Leg::L1, Width::X86, Role::AllocaProbe16, 3),
-    (Leg::L1, Width::X86, Role::SecurityCheckCookie, 2),
-    (Leg::L1, Width::X86, Role::ReportGsFailure, 2),
-    (Leg::L2, Width::X64, Role::StackProbe, 9),
-    (Leg::L2, Width::X64, Role::SecurityCheckCookie, 8),
-    (Leg::L2, Width::X64, Role::ReportGsFailure, 8),
-    (Leg::L2, Width::X86, Role::StackProbe, 2),
-    (Leg::L2, Width::X86, Role::AllocaProbe, 9),
-    (Leg::L2, Width::X86, Role::AllocaProbe8, 7),
-    (Leg::L2, Width::X86, Role::AllocaProbe16, 7),
-    (Leg::L2, Width::X86, Role::SecurityCheckCookie, 11),
-    (Leg::L2, Width::X86, Role::ReportGsFailure, 11),
+const MIN_CERTIFIED: &[(Leg, Width, Role, usize, usize)] = &[
+    (Leg::L1, Width::X64, Role::StackProbe, 12, 12),
+    (Leg::L1, Width::X64, Role::SecurityCheckCookie, 14, 14),
+    (Leg::L1, Width::X64, Role::ReportGsFailure, 14, 6),
+    (Leg::L1, Width::X86, Role::AllocaProbe, 3, 3),
+    (Leg::L1, Width::X86, Role::AllocaProbe8, 4, 3),
+    (Leg::L1, Width::X86, Role::AllocaProbe16, 4, 3),
+    (Leg::L1, Width::X86, Role::SecurityCheckCookie, 6, 6),
+    (Leg::L1, Width::X86, Role::ReportGsFailure, 6, 2),
+    (Leg::L2, Width::X64, Role::StackProbe, 9, 9),
+    (Leg::L2, Width::X64, Role::SecurityCheckCookie, 8, 8),
+    (Leg::L2, Width::X64, Role::ReportGsFailure, 8, 8),
+    (Leg::L2, Width::X86, Role::StackProbe, 2, 2),
+    (Leg::L2, Width::X86, Role::AllocaProbe, 9, 9),
+    (Leg::L2, Width::X86, Role::AllocaProbe8, 7, 7),
+    (Leg::L2, Width::X86, Role::AllocaProbe16, 7, 7),
+    (Leg::L2, Width::X86, Role::SecurityCheckCookie, 11, 11),
+    (Leg::L2, Width::X86, Role::ReportGsFailure, 11, 11),
+];
+
+/// The user-mode PDB-named bodies no certificate can answer, each with a
+/// fragment of why, exactly these, both ways: a listed body that is
+/// answered, or unanswered for another reason, is red.
+///
+/// mscories.dll's load config states no `SecurityCookie`, so the check's
+/// runs cannot lay the cookie (finding the global from the check's own
+/// bytes would be an input chosen per layout: the design's falsifier), and
+/// with no certified check nothing infers its failure report, which alone
+/// stops at `RtlCaptureContext` (R22 S0b report; fix round of 2026-10-23).
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const NOT_CERTIFIABLE: &[(Leg, &str, Role, &str)] = &[
+    (
+        Leg::L1,
+        "System32\\mscories.dll",
+        Role::SecurityCheckCookie,
+        "the image states no SecurityCookie",
+    ),
+    (
+        Leg::L1,
+        "System32\\mscories.dll",
+        Role::ReportGsFailure,
+        "RtlCaptureContext",
+    ),
 ];
 
 /// ntdll's exports whose names are roles, pinned from the export tables of
@@ -784,8 +887,8 @@ mod oracle {
     use pdb::FallibleIterator;
     use rdex::FunctionMap;
     use rdex::crt_helpers::{
-        self, CertificateOutcome, CertificateRun, CrtHelperOptions, CrtHelpers, Effect, GprSet,
-        HelperBody, HelperExit, IdentitySource, MismatchPath, RunEnding,
+        self, CertificateOutcome, CertificateRun, CrtHelperOptions, CrtHelpers, Effect,
+        FailureReport, GprSet, HelperBody, HelperExit, IdentitySource, MismatchPath, RunEnding,
     };
     use rdex::parsed_image::ParsedImage;
     use rdex::pe_image::PeImage;
@@ -867,18 +970,25 @@ mod oracle {
         /// Which fixture source, for L2 (`None` on L1).
         source: Option<&'static str>,
         image: PeImage,
-        /// The same file with its export, import, bound-import and
-        /// delay-import directories removed: what the blind pass is given,
-        /// so it cannot read a name whatever it reports ([`scrub_names`]).
+        /// The same file with its export and debug directories removed:
+        /// what the blind pass is given, so it cannot read a name the image
+        /// gives a helper itself, nor find its PDB, whatever it reports
+        /// ([`scrub_names`]).
         blind: PeImage,
         pdb: Pdb,
     }
 
-    /// `bytes` with the data directories that carry names zeroed: export
-    /// (0), import (1), bound import (11), delay import (13). The code, the
-    /// exception directory, the load config and the relocations stay, so
-    /// every RVA means what it meant; the image loads with no export and no
-    /// import to read. Checked after loading.
+    /// `bytes` with the data directories that name a helper itself zeroed:
+    /// export (0) and debug (6, the `RSDS` record that leads to the PDB).
+    /// **The import directories stay** (ruling of 2026-10-23): blind means
+    /// no name of the helper itself; what a body calls is its environment,
+    /// not its identity, and without the imports no run could reach a
+    /// listed ending through `IsProcessorFeaturePresent`. The answer is
+    /// still held to reading no import name as a helper's
+    /// ([`judge`]'s `blind-import`). The code, the exception directory, the
+    /// load config and the relocations stay, so every RVA means what it
+    /// meant. Checked after loading: no export, no debug directory, and
+    /// every import of the original.
     pub(super) fn scrub_names(label: &str, bytes: &[u8]) -> PeImage {
         let mut bytes = bytes.to_vec();
         let at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
@@ -891,7 +1001,16 @@ mod oracle {
             other => panic!("{label}: optional header magic {other:#x}"),
         };
         let count = at(&bytes, count_at) as usize;
-        for index in [0usize, 1, 11, 13] {
+        let original = PeImage::load(&bytes)
+            .unwrap_or_else(|e| panic!("{label}: the image does not load: {e:#}"));
+        let imports_of = |image: &PeImage| {
+            (
+                rdex::read_pe_imports(image).unwrap_or_default().len(),
+                rdex::read_pe_delay_imports(image).unwrap_or_default().len(),
+            )
+        };
+        let kept = imports_of(&original);
+        for index in [0usize, DEBUG_DIRECTORY] {
             if index < count {
                 let entry = dirs_at + 8 * index;
                 bytes[entry..entry + 8].fill(0);
@@ -900,17 +1019,22 @@ mod oracle {
         let image = PeImage::load(&bytes)
             .unwrap_or_else(|e| panic!("{label}: the scrubbed image does not load: {e:#}"));
         let exports = rdex::read_pe_exports(&image).unwrap_or_default().len();
-        let imports = rdex::read_pe_imports(&image).unwrap_or_default().len();
-        let delay = rdex::read_pe_delay_imports(&image)
-            .unwrap_or_default()
-            .len();
+        let debug = image.data_directory_rva(DEBUG_DIRECTORY);
         assert_eq!(
-            (exports, imports, delay),
-            (0, 0, 0),
-            "{label}: the scrubbed image still has names to read"
+            (exports, debug),
+            (0, None),
+            "{label}: the scrubbed image still names its helpers or its PDB"
+        );
+        assert_eq!(
+            imports_of(&image),
+            kept,
+            "{label}: the scrubbed image lost imports, the environment its bodies call into"
         );
         image
     }
+
+    /// `IMAGE_DIRECTORY_ENTRY_DEBUG`.
+    const DEBUG_DIRECTORY: usize = 6;
 
     fn width_of(image: &PeImage) -> Width {
         if image.is_64_bit() {
@@ -1992,17 +2116,36 @@ mod oracle {
                 .map(|(&rva, _)| rva)
         };
         // Certified on the scrubbed image: the lookalikes' exported names
-        // must not be what refuses them. Any coded refusal is accepted here;
-        // slice S2 registers `PE0332` and pins the refusal to that code.
+        // must not be what refuses them. The refusal must be `PE0332`, on
+        // the run and for the reason the row states.
         let parsed = ParsedImage::new(&t.subject.blind);
         let options = CrtHelperOptions::new().ignore_image_names(true);
-        for &(name, _, role) in LOOKALIKES.iter().filter(|(_, w, _)| *w == width) {
+        for row in LOOKALIKES.iter().filter(|l| l.width == width) {
+            let (name, role) = (row.name, row.role);
             let Some(rva) = rva_of(name) else {
                 red.push(format!("{}: the PDB names no {name}", t.subject.label));
                 continue;
             };
             match crt_helpers::certify_at(&parsed, rva, role.kind(), &options) {
-                Ok(CertificateOutcome::Refused { .. }) => {}
+                Ok(outcome @ CertificateOutcome::Refused { .. }) => {
+                    let CertificateOutcome::Refused { refusal, .. } = &outcome else {
+                        unreachable!()
+                    };
+                    let code = outcome.finding(name).map(|f| f.code);
+                    eprintln!(
+                        "  {} lookalike {name} as {role:?}: {code:?} {refusal}",
+                        t.subject.label
+                    );
+                    if code != Some("PE0332")
+                        || refusal.run != row.run
+                        || !refusal.why.contains(row.why)
+                    {
+                        red.push(format!(
+                            "{}: the lookalike {name} at {rva:#x}, certified as {role:?}, was refused as {code:?} {refusal}, not PE0332 on the run `{}` for \"{}\"",
+                            t.subject.label, row.run, row.why
+                        ));
+                    }
+                }
                 Ok(other) => red.push(format!(
                     "{}: the lookalike {name} at {rva:#x}, certified as {role:?}, answered {other:?}, not a coded refusal",
                     t.subject.label
@@ -2146,10 +2289,12 @@ mod oracle {
         message
     }
 
-    /// The blind pass's image has no name left for rdex to read: neither it
-    /// nor a function map built from it carries any export or import name
-    /// of the original, while the original's map does (so this check can
-    /// fail). Over both ntdlls, the images whose exports name the roles.
+    /// The blind pass's image has no name of a helper itself left for rdex
+    /// to read: neither it nor a function map built from it carries any
+    /// export name of the original, while the original's map does (so this
+    /// check can fail). Over both ntdlls, the images whose exports name the
+    /// roles. The imports, which stay, are the environment ([`scrub_names`]
+    /// checks every one is kept).
     pub(super) fn the_blind_pass_is_given_an_image_with_no_name_to_read() {
         for (path, _) in NTDLL {
             let bytes = match host_files::read(path) {
@@ -2241,6 +2386,11 @@ mod oracle {
         rva: u32,
         names: Vec<String>,
         outcome: CertificateOutcome,
+        /// For a failure report a certified cookie check's mismatch run
+        /// went to (ruling C): the check, and the report as that run judged
+        /// it. `outcome` is then the report's own certificate, run alone,
+        /// printed and not judged.
+        via_check: Option<(u32, FailureReport)>,
         /// For a cookie check: the PDB's failure reports in the image, with
         /// their thunks, which a mismatch must go to.
         reports: Vec<u32>,
@@ -2259,17 +2409,34 @@ mod oracle {
         }
 
         fn runs(&self) -> &[CertificateRun] {
+            if let Some((_, report)) = &self.via_check {
+                return match &report.effect {
+                    Effect::Observed { runs, .. } => runs,
+                    _ => &[],
+                };
+            }
             match &self.outcome {
                 CertificateOutcome::Certified {
                     effect: Effect::Observed { runs, .. } | Effect::Refuted { runs, .. },
                     ..
-                } => runs,
+                }
+                | CertificateOutcome::Inferred { runs, .. } => runs,
                 CertificateOutcome::Refused { refusal, .. } => &refusal.runs,
                 _ => &[],
             }
         }
 
+        /// `observed` (certified, an observed effect), `inferred` (by name:
+        /// a probe that leaves through an import, or a failure report
+        /// judged by its check's run at an unlisted stop), or why neither.
         fn verdict(&self) -> &'static str {
+            if let Some((_, report)) = &self.via_check {
+                return match &report.effect {
+                    Effect::Observed { .. } => "observed",
+                    Effect::ByName { .. } => "inferred",
+                    _ => "other-effect",
+                };
+            }
             match &self.outcome {
                 CertificateOutcome::Certified { kind, effect, .. } if *kind == self.role.kind() => {
                     match effect {
@@ -2278,11 +2445,23 @@ mod oracle {
                         _ => "other-effect",
                     }
                 }
-                CertificateOutcome::Certified { .. } => "another-role",
+                CertificateOutcome::Inferred {
+                    kind,
+                    effect: Effect::ByName { .. },
+                    ..
+                } if *kind == self.role.kind() => "inferred",
+                CertificateOutcome::Certified { .. } | CertificateOutcome::Inferred { .. } => {
+                    "another-role"
+                }
                 CertificateOutcome::Refused { .. } => "refused",
                 CertificateOutcome::NotRun { .. } => "not-run",
                 _ => "other",
             }
+        }
+
+        /// Whether the body counts as answered: observed or inferred.
+        fn accepted(&self) -> bool {
+            matches!(self.verdict(), "observed" | "inferred")
         }
     }
 
@@ -2291,15 +2470,21 @@ mod oracle {
     /// its kind comes through the handler shape). Kernel images are run
     /// and reported, outside the floors.
     ///
-    /// The body is run in the image as shipped, with no symbols and
-    /// `ignore_image_names`: `certify_at` reads no name, and uses the import
-    /// directory only to tell a listed ending when a run calls through it
-    /// (`IsProcessorFeaturePresent`, `RaiseFailFastException`), which the
-    /// scrubbed image the blind pass gets would not let it.
+    /// The body is run in the image the blind pass gets (no export, no
+    /// debug directory), with no symbols and `ignore_image_names`:
+    /// `certify_at` reads no name, and uses the import directory, which the
+    /// scrub keeps, only to tell a listed ending when a run calls through
+    /// it (`IsProcessorFeaturePresent`, `RaiseFailFastException`).
+    ///
+    /// A failure report that a certified cookie check of the image left for
+    /// on its mismatch run (at its address or a thunk of it) is judged by
+    /// that run (ruling C, `via_check`); one no check reaches is judged by
+    /// its own certificate.
     fn certify_all(truths: &[Truth]) -> Vec<BodyCertificate> {
         let mut out = Vec::new();
         for t in truths {
-            let parsed = ParsedImage::new(&t.subject.image);
+            let first = out.len();
+            let parsed = ParsedImage::new(&t.subject.blind);
             let options = CrtHelperOptions::new().ignore_image_names(true);
             let reports: Vec<u32> = t
                 .instances
@@ -2322,8 +2507,41 @@ mod oracle {
                     rva: i.rva,
                     names: i.names.clone(),
                     outcome,
+                    via_check: None,
                     reports: reports.clone(),
                 });
+            }
+            let judged: Vec<(u32, u32, FailureReport)> = out[first..]
+                .iter()
+                .filter_map(|c| match &c.outcome {
+                    CertificateOutcome::Certified {
+                        kind,
+                        effect: Effect::Observed { abi, .. },
+                        ..
+                    } if *kind == Role::SecurityCheckCookie.kind() => match &abi.exit {
+                        HelperExit::ReturnsUnlessCookieMismatch {
+                            on_mismatch: MismatchPath::TransfersTo { rva, report, .. },
+                            ..
+                        } => Some((c.rva, *rva, (**report).clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            for c in out[first..]
+                .iter_mut()
+                .filter(|c| c.role == Role::ReportGsFailure)
+            {
+                let thunks: Vec<u32> = t
+                    .instances
+                    .iter()
+                    .filter(|i| i.rva == c.rva)
+                    .flat_map(|i| i.thunks.iter().copied())
+                    .collect();
+                c.via_check = judged
+                    .iter()
+                    .find(|(_, to, _)| *to == c.rva || thunks.contains(to))
+                    .map(|(check, _, report)| (*check, report.clone()));
             }
         }
         out
@@ -2342,6 +2560,32 @@ mod oracle {
 
     /// What the runs of one certified body showed, in a line.
     fn certificate_detail(c: &BodyCertificate) -> String {
+        if let Some((check, report)) = &c.via_check {
+            let exit = match &report.effect {
+                Effect::Observed { abi, .. } | Effect::ByName { abi, .. } => {
+                    format!("{:?}", abi.exit)
+                }
+                other => format!("{other:?}"),
+            };
+            let alone = match &c.outcome {
+                CertificateOutcome::Certified { .. } => "certified".to_string(),
+                CertificateOutcome::Refused { refusal, .. } => format!("refused: {refusal}"),
+                other => format!("{other:?}"),
+            };
+            return format!(
+                "judged by the mismatch run of the check at {check:#x}: identity {:?}, exit {exit}; alone: {alone}",
+                report.identity.decided_by
+            );
+        }
+        if let CertificateOutcome::Inferred { reached, runs, .. } = &c.outcome {
+            return format!(
+                "inferred: every run left by a tail jmp through {reached}; runs {}",
+                runs.iter()
+                    .map(|r| format!("[{}: {}, {} steps]", r.inputs.label, r.ending, r.steps))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
         match &c.outcome {
             CertificateOutcome::Certified { effect, .. } => match effect {
                 Effect::Observed { abi, runs, .. } => {
@@ -2421,7 +2665,9 @@ mod oracle {
         let mut verdicts: BTreeMap<(Width, Role, &str), BTreeMap<&str, usize>> = BTreeMap::new();
         let mut clobbers: BTreeMap<(Width, Role), u16> = BTreeMap::new();
         let mut observations: BTreeMap<(Width, Role, String), usize> = BTreeMap::new();
-        let mut certified: BTreeMap<(Width, Role), usize> = BTreeMap::new();
+        // (accepted, observed) per width and role.
+        let mut certified: BTreeMap<(Width, Role), (usize, usize)> = BTreeMap::new();
+        let mut pinned: BTreeSet<(&str, Role)> = BTreeSet::new();
         for c in all {
             let scope = c.scope();
             eprintln!(
@@ -2454,29 +2700,35 @@ mod oracle {
                 };
                 *observations.entry((c.width, c.role, what)).or_default() += 1;
             }
+            if let Some((_, report)) = &c.via_check {
+                let reached = match &report.effect {
+                    Effect::Observed { abi, .. } | Effect::ByName { abi, .. } => match &abi.exit {
+                        HelperExit::NoReturnObserved { ending } => format!("no return at {ending}"),
+                        HelperExit::Unresolved { reached } => format!("unresolved at {reached}"),
+                        other => format!("{other:?}"),
+                    },
+                    other => format!("{other:?}"),
+                };
+                *observations
+                    .entry((c.width, c.role, format!("via the check: {reached}")))
+                    .or_default() += 1;
+            }
             if c.scope() != "user" {
                 continue;
             }
-            match &c.outcome {
-                CertificateOutcome::Certified {
-                    kind,
-                    effect: Effect::Observed { abi, .. },
-                    ..
-                } if *kind == c.role.kind() => {
-                    *certified.entry((c.width, c.role)).or_default() += 1;
-                    if let HelperExit::ReturnsUnlessCookieMismatch {
-                        on_mismatch: MismatchPath::TransfersTo { rva, .. },
-                        ..
-                    } = &abi.exit
-                        && !c.reports.contains(rva)
-                    {
-                        red.push(format!(
-                            "{} {:?} {:#x}: the cookie check's mismatch went to {rva:#x}, which the PDB does not name a failure report (they are at {:x?})",
-                            c.label, c.width, c.rva, c.reports
-                        ));
-                    }
+            if !c.accepted()
+                && let Some(pin) = NOT_CERTIFIABLE.iter().find(|&&(l, label, role, _)| {
+                    (l, label, role) == (leg, c.label.as_str(), c.role)
+                })
+            {
+                let detail = certificate_detail(c);
+                if detail.contains(pin.3) {
+                    pinned.insert((pin.1, pin.2));
+                    continue;
                 }
-                _ => red.push(format!(
+            }
+            if !c.accepted() {
+                red.push(format!(
                     "{} {:?} {:?} {:#x} {:?}: certificate: {}: {}",
                     c.label,
                     c.width,
@@ -2485,7 +2737,28 @@ mod oracle {
                     c.names,
                     c.verdict(),
                     certificate_detail(c)
-                )),
+                ));
+                continue;
+            }
+            let row = certified.entry((c.width, c.role)).or_default();
+            row.0 += 1;
+            if c.verdict() == "observed" {
+                row.1 += 1;
+            }
+            if let CertificateOutcome::Certified {
+                effect: Effect::Observed { abi, .. },
+                ..
+            } = &c.outcome
+                && let HelperExit::ReturnsUnlessCookieMismatch {
+                    on_mismatch: MismatchPath::TransfersTo { rva, .. },
+                    ..
+                } = &abi.exit
+                && !c.reports.contains(rva)
+            {
+                red.push(format!(
+                    "{} {:?} {:#x}: the cookie check's mismatch went to {rva:#x}, which the PDB does not name a failure report (they are at {:x?})",
+                    c.label, c.width, c.rva, c.reports
+                ));
             }
         }
         eprintln!("{leg:?} certificates (width, role, scope): verdicts");
@@ -2512,13 +2785,21 @@ mod oracle {
         for (&(width, role), &count) in &rows {
             match MIN_CERTIFIED
                 .iter()
-                .find(|&&(l, w, r, _)| (l, w, r) == (leg, width, role))
+                .find(|&&(l, w, r, ..)| (l, w, r) == (leg, width, role))
             {
-                Some(&(.., minimum)) => {
-                    let have = certified.get(&(width, role)).copied().unwrap_or(0);
-                    if have < minimum {
+                Some(&(.., accepted, observed)) => {
+                    let (have, seen) = certified.get(&(width, role)).copied().unwrap_or((0, 0));
+                    eprintln!(
+                        "  {leg:?} {width:?} {role:?}: {have} of {count} answered, {seen} observed (MIN_CERTIFIED {accepted}, {observed})"
+                    );
+                    if have < accepted {
                         red.push(format!(
-                            "{leg:?} {width:?} {role:?}: {have} bodies certified, below its MIN_CERTIFIED floor {minimum}"
+                            "{leg:?} {width:?} {role:?}: {have} bodies answered, below its MIN_CERTIFIED floor {accepted}"
+                        ));
+                    }
+                    if seen < observed {
+                        red.push(format!(
+                            "{leg:?} {width:?} {role:?}: {seen} bodies observed, below its MIN_CERTIFIED observed floor {observed}"
                         ));
                     }
                 }
@@ -2527,10 +2808,17 @@ mod oracle {
                 )),
             }
         }
-        for &(l, width, role, minimum) in MIN_CERTIFIED {
+        for &(l, label, role, why) in NOT_CERTIFIABLE {
+            if l == leg && !pinned.contains(&(label, role)) {
+                red.push(format!(
+                    "{leg:?} {label} {role:?}: pinned in NOT_CERTIFIABLE (\"{why}\"), and not a user body left unanswered for that reason: take it out"
+                ));
+            }
+        }
+        for &(l, width, role, accepted, _) in MIN_CERTIFIED {
             if l == leg && !rows.contains_key(&(width, role)) {
                 red.push(format!(
-                    "{leg:?} {width:?} {role:?}: no body run, below its MIN_CERTIFIED floor {minimum}"
+                    "{leg:?} {width:?} {role:?}: no body run, below its MIN_CERTIFIED floor {accepted}"
                 ));
             }
         }
@@ -2578,7 +2866,10 @@ mod oracle {
                 return;
             };
             for c in all {
-                if !matches!(c.outcome, CertificateOutcome::Certified { .. }) {
+                if !matches!(
+                    c.outcome,
+                    CertificateOutcome::Certified { .. } | CertificateOutcome::Inferred { .. }
+                ) {
                     continue;
                 }
                 for run in c.runs() {
@@ -2789,7 +3080,7 @@ fn a_missing_record_is_red_not_unmeasured() {
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 #[test]
-fn l2_both_passes_answer_every_pdb_named_helper_and_refuse_every_lookalike() {
+fn l2_both_passes_answer_every_pdb_named_helper_and_no_other() {
     oracle::both_passes_answer(Leg::L2);
 }
 

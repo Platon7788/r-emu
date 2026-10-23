@@ -11,8 +11,12 @@
  *   over the stack's pages in descending order;
  * - `lookalike_probe_no_move` (x86): touches the pages below esp and
  *   returns with esp unchanged — the alloca probe's reads without its move;
- * - `lookalike_cookie_check`: takes the cookie and always returns, so a
- *   mismatched cookie never reaches a fast-fail ending.
+ * - `lookalike_cookie_check`: takes the cookie, stores it in a global and
+ *   always returns (refused on the matching run, where the store stops it);
+ * - `lookalike_cookie_compare`: compares the cookie with the global the
+ *   check reads and returns the answer, writing nothing, so it returns on
+ *   the matching run as a check does and only the mismatched run, which
+ *   returns to its caller, tells it apart.
  *
  * `rdex_hand_stack_probe` (x86) is the other side: MinGW's `___chkstk_ms`
  * algorithm written by hand, a balanced probe that preserves eax and ecx.
@@ -44,6 +48,21 @@ EXPORT void lookalike_cookie_check(unsigned __int64 cookie) {
 #else
 EXPORT void __fastcall lookalike_cookie_check(unsigned int cookie) {
     sink = (int)cookie;
+}
+#endif
+
+/* The CRT's cookie, the global `__security_check_cookie` compares with. */
+#ifdef _WIN64
+extern unsigned __int64 __security_cookie;
+
+EXPORT int lookalike_cookie_compare(unsigned __int64 cookie) {
+    return cookie == __security_cookie ? 0 : -1;
+}
+#else
+extern unsigned int __security_cookie;
+
+EXPORT int __fastcall lookalike_cookie_compare(unsigned int cookie) {
+    return cookie == __security_cookie ? 0 : -1;
 }
 #endif
 
