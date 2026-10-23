@@ -996,3 +996,102 @@ fn a_language_handler_is_not_run_and_a_cancelled_caller_is_told() {
     let options = CrtHelperOptions::new().with_cancel(std::sync::Arc::new(|| true));
     assert!(certify_at(&parsed, rva(0), CrtHelperKind::StackProbe, &options).is_err());
 }
+
+// ----- the whole answer (`crt_helpers`, task R22 S2) -----
+
+/// `crt_helpers` over `image`, with `names` as the caller's symbols (by
+/// slot) when given.
+fn answer(image: &PeImage, names: &[(u32, &str)]) -> crate::crt_helpers::CrtHelpers {
+    let parsed = ParsedImage::new(image);
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    let mut options = CrtHelperOptions::new();
+    if !names.is_empty() {
+        let base = image.base();
+        let names: Vec<(u64, String)> = names
+            .iter()
+            .map(|&(slot, name)| (base + u64::from(rva(slot)), name.to_string()))
+            .collect();
+        options = options.with_symbols(std::sync::Arc::new(move |va| {
+            names
+                .iter()
+                .find(|(at, _)| *at == va)
+                .map(|(_, n)| n.clone())
+        }));
+    }
+    crate::crt_helpers::crt_helpers(&parsed, &map, &options).expect("not cancelled")
+}
+
+/// x86: `mov eax, size; call <slot target>; ret`: an `AllocaNoSub` anchor
+/// at a function's entry.
+fn calls_with_size32(size: i32, target: u32) -> Body {
+    Box::new(move |a, _| {
+        a.mov(eax, size)?;
+        a.call(BASE32 + u64::from(rva(target)))?;
+        a.ret()
+    })
+}
+
+#[test]
+fn a_body_named_as_the_cookie_check_that_clears_rbx_is_answered_refuted_with_pe0333() {
+    let image = image(true, &[cookie64_clobbering_rbx(1), fast_fail(2)], K64);
+    let got = answer(&image, &[(0, "__security_check_cookie")]);
+    let helper = got
+        .at(rva(0))
+        .expect("answered: the name keeps the identity");
+    assert_eq!(helper.kind, CrtHelperKind::SecurityCheckCookie);
+    assert!(matches!(
+        helper.identity.decided_by,
+        IdentitySource::Name { .. }
+    ));
+    assert!(
+        matches!(helper.effect, Effect::Refuted { .. }),
+        "{:?}",
+        helper.effect
+    );
+    assert_eq!(helper.effect.usable_abi(), None);
+    assert_eq!(
+        got.diagnostics
+            .by_code(crate::diagnostics::CRT_HELPER_NAME_DISAGREES)
+            .len(),
+        1
+    );
+    assert!(got.partial.is_empty(), "{:?}", got.partial);
+}
+
+#[test]
+fn an_anchored_alloca_probe_is_answered_by_its_anchor_with_an_observed_effect() {
+    let image = image(false, &[alloca32(), calls_with_size32(0x2000, 0)], 0);
+    let got = answer(&image, &[]);
+    let helper = got.at(rva(0)).expect("the probe");
+    assert_eq!(helper.kind, CrtHelperKind::AllocaProbe);
+    assert_eq!(
+        helper.identity.decided_by,
+        IdentitySource::Anchor {
+            shape: crate::crt_helpers::AnchorShape::AllocaNoSub,
+            sites: 1
+        }
+    );
+    match &helper.effect {
+        Effect::Observed { runs, .. } => assert!(
+            runs.iter().any(|r| r.inputs.label == "anchor size 0x2000"),
+            "the anchor's own size is run: {:?}",
+            runs.iter().map(|r| &r.inputs.label).collect::<Vec<_>>()
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_anchored_decoy_is_a_candidate_with_pe0332_and_never_a_helper() {
+    let image = image(false, &[ret_only(), calls_with_size32(0x2000, 0)], 0);
+    let got = answer(&image, &[]);
+    assert!(got.helpers.is_empty(), "{:?}", got.helpers);
+    assert_eq!(got.candidates.len(), 1);
+    let candidate = &got.candidates[0];
+    assert_eq!(candidate.rva, rva(0));
+    assert_eq!(candidate.proposed, CrtHelperKind::AllocaProbe);
+    assert_eq!(
+        candidate.refusal.code,
+        crate::diagnostics::CRT_HELPER_CANDIDATE_REFUSED
+    );
+}

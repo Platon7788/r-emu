@@ -62,10 +62,11 @@
 //! never dropped; "not searched" is [`CrtHelpers::partial`], never an empty
 //! list.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::cancel::{CancelProbe, Cancelled};
+use crate::cancel::{CancelProbe, Cancelled, Checkpoint};
 use crate::diagnostics::{
     CRT_HELPER_CANDIDATE_REFUSED, CRT_HELPER_NAME_DISAGREES, Diagnostics, Refusal,
 };
@@ -73,9 +74,16 @@ use crate::evidence::Tier;
 use crate::function_map::FunctionMap;
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::HandlerKind;
+use crate::pe_exports::PeExportTarget;
+use crate::pe_imports::{ImportName, PeImport};
 
+mod anchors;
+mod answer;
+mod bodies;
 mod certificate;
+mod handlers;
 mod host_checked;
+mod names;
 
 /// The role a CRT helper plays. The names each role is known by (MSVC,
 /// MinGW, libgcc, ntdll's exports) are documentation and the oracle's
@@ -211,9 +219,34 @@ impl CrtHelpers {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PartialReason {
-    /// Nothing was searched: the analysis is not written yet (task R22,
-    /// slice S0a).
-    NotImplemented,
+    /// An anchor shape proposed more bodies than
+    /// [`MAX_CRT_HELPER_CANDIDATES_PER_SHAPE`](crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE)
+    /// (a quarter of it for [`AnchorShape::SmallN`]): those ranked past the
+    /// cap were not certified (`PE0334`).
+    CandidateCap {
+        /// The shape.
+        shape: AnchorShape,
+        /// How many bodies it proposed.
+        proposed: usize,
+        /// How many were certified.
+        kept: usize,
+    },
+    /// The certificates spent
+    /// [`MAX_CRT_HELPER_STEPS_PER_IMAGE`](crate::limits::MAX_CRT_HELPER_STEPS_PER_IMAGE)
+    /// instructions: the bodies left were not certified (`PE0334`).
+    StepBudget {
+        /// Instructions spent.
+        spent: u64,
+        /// Bodies not certified.
+        bodies_left: usize,
+    },
+    /// The anchor scan reached
+    /// [`MAX_CODE_SCAN_BYTES_PER_IMAGE`](crate::limits::MAX_CODE_SCAN_BYTES_PER_IMAGE):
+    /// the code past it was not searched (`PE0334`).
+    ScanBudget {
+        /// Bytes decoded.
+        decoded: u64,
+    },
 }
 
 /// One helper: where, which role, what decided it, and its effect.
@@ -305,7 +338,7 @@ pub enum NameSource {
 }
 
 /// The call-site shapes that propose a candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum AnchorShape {
     /// x64: `mov eax,N; call X; sub rsp,rax` in the prologue, bound to the
@@ -786,22 +819,151 @@ impl fmt::Display for CertificateRefusal {
     }
 }
 
-/// The CRT helpers of `parsed`, over the functions of `map`.
+/// The CRT helpers of `parsed`, over the functions of `map` (slices S2
+/// and S3).
 ///
-/// **S0a stub:** answers no helper, with [`PartialReason::NotImplemented`].
+/// The anchors of the image's code propose bodies for roles; its names
+/// (exports and imports, unless
+/// [`ignore_image_names`](CrtHelperOptions::ignore_image_names)) and the
+/// caller's symbols name bodies; `.pdata`'s language handlers name the GS
+/// handlers. Every body proposed or named is certified (a handler is not
+/// run), and the answer is assembled by the precedence of
+/// `crt_helpers/answer.rs`: a name decides the kind before an anchor, an
+/// anchor before a handler shape, and a refuted effect is kept whatever a
+/// name says.
 pub fn crt_helpers(
     parsed: &ParsedImage<'_>,
     map: &FunctionMap,
     options: &CrtHelperOptions,
 ) -> Result<CrtHelpers, Cancelled> {
-    let _ = (parsed, map);
     if options.cancelled() {
         return Err(Cancelled);
     }
-    Ok(CrtHelpers {
-        partial: vec![PartialReason::NotImplemented],
-        ..CrtHelpers::default()
-    })
+    let image = parsed.image();
+    let wide = image.is_64_bit();
+    let checkpoint = Checkpoint::new(options.cancel.as_ref());
+    let cookie_va = certificate::cookie(parsed).ok().map(|(va, ..)| va);
+    let mut scan = anchors::scan(
+        parsed,
+        map,
+        cookie_va,
+        options.symbols.is_some(),
+        &checkpoint,
+    )?;
+    let imports: &[PeImport] = parsed
+        .imports_with_notes()
+        .map(|(imports, _)| imports)
+        .unwrap_or(&[]);
+    let handlers = handlers::handler_records(image, imports, &scan.handlers);
+    let mut exports: HashMap<u32, Vec<String>> = HashMap::new();
+    if !options.ignore_image_names
+        && let Ok(table) = parsed.exports()
+    {
+        for export in table {
+            if let PeExportTarget::Address { rva } = export.target {
+                exports
+                    .entry(rva)
+                    .or_default()
+                    .extend(export.name.iter().chain(export.aliases.iter()).cloned());
+            }
+        }
+    }
+    let named_imports = if options.ignore_image_names {
+        Vec::new()
+    } else {
+        imports
+            .iter()
+            .filter_map(|import| match &import.name {
+                ImportName::Named(name) => {
+                    names::role_of_name(name, wide).map(|kind| answer::NamedImport {
+                        slot_rva: import.iat_rva,
+                        library: import.library.clone(),
+                        name: name.clone(),
+                        kind,
+                    })
+                }
+                ImportName::Ordinal(_) => None,
+            })
+            .collect()
+    };
+    let mut starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
+    starts.extend(map.candidates().iter().map(|c| c.start));
+    starts.extend(exports.keys().copied());
+    // The caller's symbols are asked at every entry the linear pass found
+    // as well: a label the map holds no start for (task R22 S2, ruling 2).
+    starts.append(&mut scan.entries);
+    let inputs = answer::Inputs {
+        starts,
+        imports: named_imports,
+        sites: scan.sites,
+        handlers,
+        scan_capped: scan.capped.then_some(scan.decoded),
+    };
+    let mut env = ImageEnv {
+        parsed,
+        options,
+        imports,
+        exports,
+    };
+    answer::assemble(&mut env, inputs, answer::Limits::IMAGE)
+}
+
+/// [`answer::Env`] over one image.
+struct ImageEnv<'p, 'a, 'o> {
+    parsed: &'p ParsedImage<'a>,
+    options: &'o CrtHelperOptions,
+    imports: &'p [PeImport],
+    /// The export names by address; empty when the image's names are
+    /// ignored.
+    exports: HashMap<u32, Vec<String>>,
+}
+
+impl answer::Env for ImageEnv<'_, '_, '_> {
+    fn wide(&self) -> bool {
+        self.parsed.image().is_64_bit()
+    }
+
+    fn names_at(&self, rva: u32) -> Vec<(NameSource, String)> {
+        let mut names: Vec<(NameSource, String)> = self
+            .exports
+            .get(&rva)
+            .into_iter()
+            .flatten()
+            .map(|name| (NameSource::ExportTable, name.clone()))
+            .collect();
+        if let Some(symbols) = &self.options.symbols
+            && let Some(name) = symbols(self.parsed.image().base().saturating_add(u64::from(rva)))
+        {
+            names.push((NameSource::Symbols, name));
+        }
+        names
+    }
+
+    fn is_import_stub(&self, rva: u32) -> bool {
+        bodies::import_stub(self.parsed.image(), rva, self.imports).is_some()
+    }
+
+    fn follow(&self, rva: u32) -> (u32, Vec<u32>) {
+        bodies::follow_jumps(self.parsed.image(), rva)
+    }
+
+    fn certify(
+        &mut self,
+        rva: u32,
+        kind: &CrtHelperKind,
+        sizes: &[u64],
+    ) -> Result<CertificateOutcome, Cancelled> {
+        if self.options.cancelled() {
+            return Err(Cancelled);
+        }
+        certificate::certify(
+            self.parsed,
+            rva,
+            kind.clone(),
+            sizes,
+            self.options.cancel.as_ref(),
+        )
+    }
 }
 
 /// Certify the body at `rva` as `kind`, without an anchor: the oracle's
