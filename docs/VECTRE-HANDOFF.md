@@ -1950,6 +1950,27 @@ caller (the capture is measured by the child's probe; lifting the refusal is a
 small follow-up) — each refused by name. If VectRE needs one of these first, say
 which — the order is by what a guest asks for.
 
+**Coming with task R22 (CRT helpers by role and behaviour; branch `r22`, not merged, no
+facts version yet).** Two corrections to what your R22 request assumes, measured on this
+host's System32/SysWOW64 and the fixtures, so do not build on the old text:
+- **x64 `__security_check_cookie` changes `rcx`.** On every matching run it returned with
+  `rcx` = `rol(K, 16)` (its top-16-bits test leaves the cookie rotated); "preserves
+  everything except the flags" is wrong for `rcx`. x86 `@__security_check_cookie@4` changes
+  no register.
+- **An x86 alloca probe (`_chkstk`/`_alloca_probe`, `_8`, `_16`) writes nothing at or above
+  the stack pointer it was called with.** Below it, it writes its own scratch and moves the
+  return address; "its only write in the new region is the return address" is wrong (the
+  CRT probe's own scratch push).
+
+Two answers you will see that are not refusals: the Windows build's own
+`__report_gsfailure` (kernelbase, kernel32, ntdll, user32 and others) captures the context
+into `.data` and through `RtlCaptureContext`, which no certificate run models, so its kind
+is inferred from being the cookie check's mismatch target and its effect is by name, exit
+`Unresolved` with the stop named (the check itself is still certified, observed); and
+SysWOW64 kernelbase's `_alloca_probe_8`/`_16` tail-jump to the import
+`ntdll!_alloca_probe`, so they are inferred by name with the import named. Noreturn of
+`__report_gsfailure` comes from names, as before.
+
 ## 5. Running remu64's own gate from VectRE's side
 
 remu64/rdex are path-deps; after bumping the path, run
