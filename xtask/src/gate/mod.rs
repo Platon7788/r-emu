@@ -313,6 +313,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
                 step.env,
                 mode,
                 &format!("gate: {}", step.name),
+                true,
             );
             match run {
                 Ok(run) => {
@@ -406,6 +407,7 @@ pub(crate) fn run_gate(mode: LockMode) -> ExitCode {
                     step.env,
                     mode,
                     &format!("gate: {}", step.name),
+                    false,
                 )
                 .map(|run| {
                     test_runs += 1;

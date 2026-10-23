@@ -142,6 +142,7 @@ pub(crate) struct EnvState<'p> {
 /// state. The shared caches (`modules`, `resource_languages`, `teb`,
 /// `teb_layout`) are not restored; `unwind_tables` keeps the entries present
 /// here and drops every entry filled after (R2-4).
+/// Memory mapped at install is the frozen backing, so unmapping it is refused.
 pub(crate) struct Snapshot {
     memory: CowMemory<VmMemory>,
     cpu: CpuState,
@@ -201,6 +202,12 @@ fn not_ready(what: &str, error: impl std::fmt::Display) -> ProbeRefusal {
     ProbeRefusal::EnvironmentNotReady(EnvironmentCause::Build {
         message: format!("{what}: {error:#}"),
     })
+}
+
+fn frame_failure(what: &str, error: impl std::fmt::Display) -> ProbeRefusal {
+    ProbeRefusal::FrameSetup {
+        message: format!("{what}: {error:#}"),
+    }
 }
 
 /// `KERNEL32.dll` as `kernel32`: the library part of a `library!name` key.
@@ -572,18 +579,18 @@ impl<'p> EnvState<'p> {
                 scratch_pointer(self.arena_base, n)
             }
             _ => {
-                let default = plain_sentinel(n);
+                let default = at_width(plain_sentinel(n), self.width);
                 let chosen = if n < STACK_SLOT_BASE {
                     sentinels
                         .plain_gpr
                         .iter()
                         .find(|(register, _)| *register == n)
-                        .map_or(default, |(_, value)| *value)
+                        .map_or(default, |(_, value)| at_width(*value, self.width))
                 } else {
                     default
                 };
                 if chosen == default {
-                    at_width(default, self.width) + self.sentinel_base
+                    default + self.sentinel_base
                 } else {
                     at_width(chosen, self.width)
                 }
@@ -660,7 +667,7 @@ impl<'p> EnvState<'p> {
                     .collect();
                 let stack_args = args.len().saturating_sub(4) as u64;
                 CallingConvention::setup_fastcall(vm, args, return_address, ReturnKind::InRegister)
-                    .map_err(|e| not_ready("laying the Win64 frame", e))?;
+                    .map_err(|e| frame_failure("laying the Win64 frame", e))?;
                 let entry_sp = vm.engine.reg_read(Register::RSP);
                 (entry_sp, entry_sp + 0x28 + 8 * stack_args, 8)
             }
@@ -669,7 +676,13 @@ impl<'p> EnvState<'p> {
                     ProbeAbi::Cdecl => Abi::Cdecl32,
                     ProbeAbi::Stdcall => Abi::Stdcall32,
                     ProbeAbi::Fastcall => Abi::Fastcall32,
-                    _ => Abi::Thiscall32,
+                    ProbeAbi::Thiscall => Abi::Thiscall32,
+                    ProbeAbi::Win64 => {
+                        return Err(ProbeRefusal::AbiNotForWidth {
+                            abi: input.abi,
+                            width,
+                        });
+                    }
                 };
                 let args: Vec<Win32Argument> = slot_values
                     .iter()
@@ -681,7 +694,7 @@ impl<'p> EnvState<'p> {
                     .collect();
                 let marshalled =
                     setup_win32_call(vm, abi, args, return_address, ReturnKind::InRegister)
-                        .map_err(|e| not_ready("laying the 32-bit frame", e))?;
+                        .map_err(|e| frame_failure("laying the 32-bit frame", e))?;
                 (
                     marshalled.entry_esp,
                     marshalled.entry_esp + 4 + marshalled.argument_bytes,
@@ -730,6 +743,7 @@ impl<'p> EnvState<'p> {
                 writes_truncated: 0,
                 bytes_written: 0,
                 accesses: 0,
+                pending_write: None,
             };
             let environment = self
                 .executor
@@ -743,6 +757,9 @@ impl<'p> EnvState<'p> {
                 return_address,
                 "the function probe",
             );
+            if result.is_ok() {
+                hooks.complete_write();
+            }
             (
                 result,
                 RunRecord {
@@ -849,7 +866,7 @@ impl<'p> EnvState<'p> {
             .engine
             .memory
             .write(at, &data[..bytes as usize])
-            .map_err(|e| not_ready("writing a sentinel stack word", e))
+            .map_err(|e| frame_failure("writing a sentinel stack word", e))
     }
 
     fn registers(&self) -> RegisterFile {
@@ -1005,6 +1022,8 @@ struct ProbeHooks<'h, 'c, 'p> {
     writes_truncated: u64,
     bytes_written: u64,
     accesses: u64,
+    /// Commit the pre-write notification only after it has succeeded.
+    pending_write: Option<(u64, u64)>,
 }
 
 impl ProbeHooks<'_, '_, '_> {
@@ -1015,7 +1034,7 @@ impl ProbeHooks<'_, '_, '_> {
     }
 
     fn record_write(&mut self, start: u64, length: u64) {
-        let end = start + length;
+        let end = start.saturating_add(length);
         let region = self.regions.classify(start);
         if let Some(last) = self.writes.last_mut()
             && last.region == region
@@ -1038,6 +1057,13 @@ impl ProbeHooks<'_, '_, '_> {
             after_unchecked: false,
         });
     }
+
+    fn complete_write(&mut self) {
+        if let Some((start, length)) = self.pending_write.take() {
+            self.bytes_written = self.bytes_written.saturating_add(length);
+            self.record_write(start, length);
+        }
+    }
 }
 
 impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
@@ -1047,6 +1073,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         _address: u64,
         _size: usize,
     ) -> remu64::Result<HookAction> {
+        self.complete_write();
         if self.stop.is_some() {
             return Ok(HookAction::Stop);
         }
@@ -1066,6 +1093,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         address: u64,
         size: usize,
     ) -> remu64::Result<()> {
+        self.complete_write();
         self.accesses += 1;
         self.inner.on_mem_read(engine, address, size)
     }
@@ -1076,9 +1104,9 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         address: u64,
         data: &[u8],
     ) -> remu64::Result<()> {
+        self.complete_write();
         self.accesses += 1;
-        self.bytes_written += data.len() as u64;
-        self.record_write(address, data.len() as u64);
+        self.pending_write = Some((address, data.len() as u64));
         Ok(())
     }
 
@@ -1089,7 +1117,37 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         address: u64,
         size: usize,
     ) -> remu64::Result<FaultOutcome> {
+        if kind == AccessKind::Write {
+            self.pending_write = None;
+        } else {
+            self.complete_write();
+        }
         self.inner.on_mem_fault(engine, kind, address, size)
+    }
+
+    fn on_prot_fault(
+        &mut self,
+        engine: &mut GuestEngine,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        if kind == AccessKind::Write {
+            self.pending_write = None;
+        } else {
+            self.complete_write();
+        }
+        self.inner.on_prot_fault(engine, kind, address, size)
+    }
+
+    fn on_fetch(
+        &mut self,
+        _engine: &mut GuestEngine,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<()> {
+        self.complete_write();
+        Ok(())
     }
 }
 

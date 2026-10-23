@@ -225,6 +225,7 @@ pub(crate) fn run_test_split(
     env: &[(&str, &str)],
     mode: LockMode,
     step: &str,
+    require_oracle: bool,
 ) -> Result<TestRun, TestRunError> {
     let command = |args: &[&str]| {
         let mut command = Command::new(cargo);
@@ -270,7 +271,7 @@ pub(crate) fn run_test_split(
     if status.success() {
         let binaries =
             check_split(&build, &captured, binary_floor(args)).map_err(TestRunError::Refused)?;
-        if step == "gate: test" {
+        if require_oracle {
             check_oracle_canary(&build, &captured).map_err(TestRunError::Refused)?;
         }
         eprintln!(

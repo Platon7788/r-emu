@@ -203,10 +203,8 @@ fn eh4_transfers(image: &PeImage, label: &str) {
 }
 
 #[test]
+#[ignore = "off-line: RDEX_PROBE_S1_MEASURE=1 cargo xtask host-lock -- cargo test -p rdex --features oracle --lib function_probe::run::measurements -- --ignored"]
 fn s1_measurements() {
-    if std::env::var_os("RDEX_PROBE_S1_MEASURE").is_none() {
-        return;
-    }
     let windows =
         std::env::var_os("SystemRoot").expect("Windows image measurements need SystemRoot");
     for folder in ["System32", "SysWOW64"] {

@@ -82,6 +82,16 @@ fn t_r1_returns_its_first_argument() {
             let report = probe_function(&mut env, &input).unwrap();
             assert_eq!(report.ending, ProbeEnding::Returned);
             assert_eq!(report.regs_after.gpr[0], 0x1234);
+            if kind == SentinelKind::Plain {
+                assert_eq!(
+                    report.regs_after.gpr[3],
+                    if wide {
+                        0x5EED_0000_5EED_0300
+                    } else {
+                        0x5EED_0300
+                    } + report.sentinel_base
+                );
+            }
             for i in 1..report.regs_after.gpr.len() {
                 if i != 4 {
                     assert_eq!(
@@ -160,6 +170,11 @@ fn t_r4_scratch_is_zeroed_restored_and_guarded() {
             "{:?}",
             report.ending
         );
+        assert!(
+            report.writes.is_empty(),
+            "the guard-page store did not complete"
+        );
+        assert_eq!(report.bytes_written, 0);
     }
 }
 
@@ -177,6 +192,14 @@ fn t_s1_counts_exactly_the_instructions_before_the_stop() {
             input.limits.max_steps = limit;
             let report = probe_function(&mut env, &input).unwrap();
             assert_eq!(report.steps, limit);
+            if !returned {
+                assert!(
+                    report
+                        .findings
+                        .iter()
+                        .any(|finding| finding.code == "PE0337")
+                );
+            }
             assert_eq!(
                 report.ending,
                 if returned {
@@ -210,20 +233,37 @@ fn t_x_refuses_the_wrong_abi_noncode_and_excessive_limits() {
             probe_function(&mut env, &bad),
             Err(ProbeRefusal::AbiNotForWidth { .. })
         ));
-        for limit in 0..5 {
+        for limit in 0..6 {
             let mut bad = input(&process);
             match limit {
                 0 => bad.limits.max_steps = PROBE_MAX_STEPS_CEILING + 1,
                 1 => bad.limits.max_bytes_written = PROBE_MAX_BYTES_WRITTEN_CEILING + 1,
                 2 => bad.limits.max_accesses = PROBE_MAX_ACCESSES_CEILING + 1,
                 3 => bad.limits.max_writes_recorded = PROBE_MAX_WRITES_RECORDED_CEILING + 1,
-                _ => bad.limits.max_calls_recorded = PROBE_MAX_CALLS_RECORDED_CEILING + 1,
+                4 => bad.limits.max_calls_recorded = PROBE_MAX_CALLS_RECORDED_CEILING + 1,
+                _ => bad.sentinels.stack_words = PROBE_MAX_STACK_WORDS + 1,
             }
             assert!(matches!(
                 probe_function(&mut env, &bad),
-                Err(ProbeRefusal::LimitAboveCeiling { .. })
+                Err(ProbeRefusal::LimitAboveCeiling { limit: name, .. })
+                    if name == [ProbeLimitName::MaxSteps, ProbeLimitName::MaxBytesWritten,
+                        ProbeLimitName::MaxAccesses, ProbeLimitName::MaxWritesRecorded,
+                        ProbeLimitName::MaxCallsRecorded, ProbeLimitName::StackWords][limit]
             ));
         }
+        let mut ceiling = input(&process);
+        ceiling.limits = ProbeLimits {
+            max_steps: PROBE_MAX_STEPS_CEILING,
+            max_bytes_written: PROBE_MAX_BYTES_WRITTEN_CEILING,
+            max_accesses: PROBE_MAX_ACCESSES_CEILING,
+            max_writes_recorded: PROBE_MAX_WRITES_RECORDED_CEILING,
+            max_calls_recorded: PROBE_MAX_CALLS_RECORDED_CEILING,
+        };
+        ceiling.sentinels.stack_words = PROBE_MAX_STACK_WORDS;
+        assert_eq!(
+            probe_function(&mut env, &ceiling).unwrap().ending,
+            ProbeEnding::Returned
+        );
         let mut bad = input(&process);
         bad.args = vec![ProbeArg::Sentinel; 33];
         assert!(matches!(
@@ -412,7 +452,7 @@ fn t_d3_a_guest_write_to_pdata_cannot_change_the_next_probes_dispatch() {
 
 #[test]
 fn t_d4_restores_closed_handles_and_allocator_state() {
-    use crate::winapi::object::{CloseOutcome, CreateOutcome, HandleStatus};
+    use crate::winapi::object::{CreateOutcome, HandleStatus};
     let process = process(true, &[0xC3]);
     let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
     let CreateOutcome::Created(handle) = env
@@ -423,17 +463,46 @@ fn t_d4_restores_closed_handles_and_allocator_state() {
     else {
         panic!("event creation failed");
     };
+    let close = env
+        .state
+        .win_state()
+        .trampolines
+        .address_of("CloseHandle")
+        .unwrap();
+    let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8];
+    code.extend_from_slice(&close.to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    let a = input(&process).with_args(vec![ProbeArg::Int(handle)]);
+    env.state
+        .engine()
+        .memory
+        .write_code(a.entry_va, &code)
+        .unwrap();
+    env.state
+        .engine()
+        .memory
+        .write_code(a.entry_va + 128, &[0xC3])
+        .unwrap();
     env.state.retake_snapshot();
     assert_eq!(
-        env.state.win_state().objects.close(handle),
-        CloseOutcome::Closed
+        probe_function(&mut env, &a).unwrap().ending,
+        ProbeEnding::Returned
+    );
+    assert_eq!(
+        env.state.win_state().objects.status(handle),
+        HandleStatus::Closed
     );
     let after_close = env
         .state
         .win_state()
         .objects
         .create_event(true, false, None);
-    env.state.restore();
+    let mut b = input(&process);
+    b.entry_va += 128;
+    assert_eq!(
+        probe_function(&mut env, &b).unwrap().ending,
+        ProbeEnding::Returned
+    );
     assert!(matches!(
         env.state.win_state().objects.status(handle),
         HandleStatus::Live { .. }
@@ -444,6 +513,78 @@ fn t_d4_restores_closed_handles_and_allocator_state() {
             .win_state()
             .objects
             .create_event(true, false, None)
+    );
+}
+
+#[test]
+fn failed_stores_do_not_claim_writes_or_overflow_the_recorder() {
+    for address in [0x1_4000_2000u64, u64::MAX] {
+        let mut code = vec![0x48, 0xB8];
+        code.extend_from_slice(&address.to_le_bytes());
+        code.extend_from_slice(&[0xC7, 0, 1, 0, 0, 0, 0xC3]);
+        let process = process(true, &code);
+        let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+        let report = probe_function(&mut env, &input(&process)).unwrap();
+        assert_ne!(report.ending, ProbeEnding::Returned);
+        assert!(report.writes.is_empty(), "{:?}", report.writes);
+        assert_eq!(report.bytes_written, 0);
+    }
+}
+
+#[test]
+fn a_faulting_rep_keeps_only_its_completed_elements() {
+    // mov rdi,rcx; mov ecx,801h; rep stosb; ret. ScratchPointers starts
+    // halfway through a page; the last element lands in its guard page.
+    let process = process(
+        true,
+        &[0x48, 0x89, 0xCF, 0xB9, 1, 8, 0, 0, 0xF3, 0xAA, 0xC3],
+    );
+    let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+    let report = probe_function(
+        &mut env,
+        &input(&process).with_args(vec![ProbeArg::Sentinel]),
+    )
+    .unwrap();
+    assert!(matches!(
+        report.ending,
+        ProbeEnding::UnmappedAccess {
+            kind: AccessKind::Write,
+            ..
+        }
+    ));
+    assert_eq!(report.bytes_written, 0x800);
+    assert_eq!(report.writes.len(), 1);
+    assert_eq!(report.writes[0].end - report.writes[0].start, 0x800);
+}
+
+#[test]
+fn a_width_sized_default_sentinel_receives_the_safety_offset() {
+    let mut file =
+        test_image::build_file(false, &[(".text", 0x1000, CODE, vec![0xC3])], &[], 0x1000);
+    file[0x58 + 28..0x58 + 32].copy_from_slice(&0x5EEC_F000u32.to_le_bytes());
+    let process = PeProcess::from_bytes("sentinel-overlap.dll", &file).unwrap();
+    let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+    let mut input = input(&process);
+    input.sentinels.kind = SentinelKind::Plain;
+    input.sentinels.plain_gpr = vec![(3, 0x5EED_0300)];
+    let report = probe_function(&mut env, &input).unwrap();
+    assert_eq!(report.sentinel_base, 0x0100_0000);
+    assert_eq!(report.regs_entry.gpr[3], 0x5FED_0300);
+}
+
+#[test]
+fn a_bad_probe_frame_does_not_refuse_the_reusable_environment() {
+    let process = process(false, &[0xC3]);
+    let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+    let bad = ProbeInput::new(process.image().base() + 0x1000, ProbeAbi::Thiscall)
+        .with_args(vec![ProbeArg::Int64Pair(1)]);
+    assert!(matches!(
+        probe_function(&mut env, &bad),
+        Err(ProbeRefusal::FrameSetup { .. })
+    ));
+    assert_eq!(
+        probe_function(&mut env, &input(&process)).unwrap().ending,
+        ProbeEnding::Returned
     );
 }
 

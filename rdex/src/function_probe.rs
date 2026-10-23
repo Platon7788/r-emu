@@ -26,6 +26,8 @@
 //! `GuestException` or `EngineStopped`, and a cancel refuses. Calls through
 //! imports run their shims but are not yet logged, modelled or poisoned
 //! (slice S2); every register's provenance is `Run` until then.
+//! Byte/access work limits become effective in S3; `unmodelled` policies
+//! in S4, `import_pops` in S4 and `crt_helpers` in S5 are currently inert.
 //!
 //! # Not `Send`
 //!
@@ -98,6 +100,8 @@ pub struct ProbeEnvironment<'p> {
 
 impl ProbeEnvironment<'_> {
     /// Every IAT slot of the probed image, as bound.
+    /// S1 uses disk import-directory semantics only; dump loader naming,
+    /// `original_target`, `by` and unresolved delay-slot semantics arrive in S2.
     pub fn slots(&self) -> &[ProbeImportSlot] {
         &self.slots
     }
@@ -255,6 +259,7 @@ pub struct ProbeInput<'a> {
     /// The run's bounds.
     pub limits: ProbeLimits,
     /// What a call to an import with no model does.
+    /// Inert until the policy implementation in S4 (typed stops arrive in S2).
     pub unmodelled: UnmodelledPolicy,
     /// The image's CRT helpers (R22), computed once per image by the caller.
     pub crt_helpers: Option<&'a CrtHelpers>,
@@ -307,12 +312,14 @@ impl<'a> ProbeInput<'a> {
     }
 
     /// The image's CRT helpers (R22).
+    /// Inert until the contract implementation in S5.
     pub fn with_crt_helpers(mut self, crt_helpers: &'a CrtHelpers) -> Self {
         self.crt_helpers = Some(crt_helpers);
         self
     }
 
     /// x86: the stack pops the caller knows.
+    /// Inert until the x86 fallback implementation in S4.
     pub fn with_import_pops(mut self, import_pops: &'a ImportPops) -> Self {
         self.import_pops = Some(import_pops);
         self
@@ -438,9 +445,11 @@ pub struct ProbeLimits {
     /// Instructions; `PROBE_MAX_STEPS` by default.
     pub max_steps: u64,
     /// Bytes written; `PROBE_MAX_BYTES_WRITTEN` by default.
+    /// The ceiling is checked now; spending this budget starts in S3.
     pub max_bytes_written: u64,
     /// Data reads and writes, one per element of a REP form;
     /// `PROBE_MAX_ACCESSES` by default.
+    /// The ceiling is checked now; spending this budget starts in S3.
     pub max_accesses: u64,
     /// Write ranges listed; `PROBE_MAX_WRITES_RECORDED` by default.
     pub max_writes_recorded: usize,
@@ -927,6 +936,13 @@ pub enum ProbeRefusal {
     },
     /// The environment cannot be built or used.
     EnvironmentNotReady(EnvironmentCause),
+    /// This input's frame or sentinel words could not be laid out. The
+    /// reusable environment itself is still valid.
+    #[non_exhaustive]
+    FrameSetup {
+        /// What failed while setting up this probe.
+        message: String,
+    },
 }
 
 /// A caller-set limit, by name.
