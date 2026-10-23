@@ -2965,11 +2965,91 @@ const BLIND_HANDLER_SHAPE_GAPS: &[(Leg, &str)] = &[
 /// (SysWOW64 ntdll `0x10bef7`, after `int3` padding): the old window
 /// opened after every `jmp`, `ret`, `int3` and `nop`, which the review
 /// judged a hole. The named pass answers them by name.
+///
+/// Each pin holds for the build it was measured on, by its `RSDS` key, as
+/// the answered floors do (review N4): on another build of the image the
+/// pin judges nothing and is listed instead (the body excused when not
+/// answered, a note when answered, and an unused pin a note), so a Windows
+/// update alone is not red.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-const BLIND_ANCHOR_WINDOW_GAPS: &[(Leg, &str, Role)] = &[
-    (Leg::L1, "SysWOW64\\ntdll.dll", Role::AllocaProbe16),
-    (Leg::L1, "SysWOW64\\combase.dll", Role::AllocaProbe16),
+const BLIND_ANCHOR_WINDOW_GAPS: &[WindowGap] = &[
+    WindowGap {
+        leg: Leg::L1,
+        label: "SysWOW64\\ntdll.dll",
+        key: "AB913EB299DA20C88774FA999509732A1",
+        role: Role::AllocaProbe16,
+    },
+    WindowGap {
+        leg: Leg::L1,
+        label: "SysWOW64\\combase.dll",
+        key: "2C29122008AF470ACB01C6575DE3623D1",
+        role: Role::AllocaProbe16,
+    },
 ];
+
+/// One [`BLIND_ANCHOR_WINDOW_GAPS`] pin.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowGap {
+    leg: Leg,
+    label: &'static str,
+    /// The build it was measured on: the image's `RSDS` GUID and age.
+    key: &'static str,
+    role: Role,
+}
+
+/// The pin a blind body of `label`, build `key` and `role` falls under on
+/// `leg`, and whether it is the pin's own build.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn window_pin<'p>(
+    pins: &'p [WindowGap],
+    leg: Leg,
+    label: &str,
+    key: &str,
+    role: Role,
+) -> Option<(&'p WindowGap, bool)> {
+    pins.iter()
+        .find(|p| p.leg == leg && p.label == label && p.role == role)
+        .map(|p| (p, p.key == key))
+}
+
+/// The pins of `leg` against the blind bodies `seen` (label, key, role)
+/// that fell under one: (red, notes). A pin whose build was seen is used;
+/// one whose image was seen only under another build is a note; one whose
+/// image and role were not seen at all is red.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn window_gap_findings(
+    pins: &[WindowGap],
+    leg: Leg,
+    seen: &std::collections::BTreeSet<(String, String, Role)>,
+) -> (Vec<String>, Vec<String>) {
+    let (mut red, mut notes) = (Vec::new(), Vec::new());
+    for pin in pins.iter().filter(|p| p.leg == leg) {
+        let builds: Vec<&String> = seen
+            .iter()
+            .filter(|(label, _, role)| label == pin.label && *role == pin.role)
+            .map(|(_, key, _)| key)
+            .collect();
+        if builds.iter().any(|k| k.as_str() == pin.key) {
+            continue;
+        }
+        if builds.is_empty() {
+            red.push(format!(
+                "{leg:?}: BLIND_ANCHOR_WINDOW_GAPS pins {} {:?}, and no such body was in the blind denominator: take it out",
+                pin.label, pin.role
+            ));
+        } else {
+            notes.push(format!(
+                "{leg:?}: BLIND_ANCHOR_WINDOW_GAPS pins {} {:?} for build {}, and this run has build {}: the pin judges nothing here; re-measure",
+                pin.label,
+                pin.role,
+                pin.key,
+                builds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    (red, notes)
+}
 
 /// ntdll's exports whose names are roles, pinned from the export tables of
 /// this host's ntdll (x64 and x86). The x64 ntdll exports `__chkstk` only;
@@ -4303,21 +4383,26 @@ mod oracle {
 
     // ----- the answer -----
 
+    /// The one name a symbol resolver gives an address several symbols
+    /// start at (ICF folding; review M8): the PDB's first, in a fixed order
+    /// that knows nothing of roles — the public symbols in the global
+    /// stream's order, then the procedures in module order ([`read_pdb`]
+    /// builds each list so). Only symbols that **start** at the address are
+    /// listed; no nearest-preceding name is ever given. A role name folded
+    /// behind another name is not preferred: that would be kinder to the
+    /// answer than a consumer's resolver is.
+    pub(super) fn symbol_at(names: &[String]) -> Option<&String> {
+        names.first()
+    }
+
     fn symbols_of(t: &Truth) -> Arc<dyn Fn(u64) -> Option<String> + Send + Sync> {
         let base = t.subject.image.base();
-        let width = t.subject.width;
         let names: HashMap<u32, String> = t
             .subject
             .pdb
             .names
             .iter()
-            .filter_map(|(&rva, names)| {
-                let best = names
-                    .iter()
-                    .find(|n| role_of_pdb_name(n, width).is_some())
-                    .or_else(|| names.first())?;
-                Some((rva, best.clone()))
-            })
+            .filter_map(|(&rva, names)| Some((rva, symbol_at(names)?.clone())))
             .collect();
         Arc::new(move |va: u64| {
             va.checked_sub(base)
@@ -4365,7 +4450,7 @@ mod oracle {
         /// The [`BLIND_HANDLER_SHAPE_GAPS`] pins that excused a body.
         gaps_used: BTreeSet<&'static str>,
         /// The [`BLIND_ANCHOR_WINDOW_GAPS`] pins that excused a body.
-        window_gaps_used: BTreeSet<(&'static str, Role)>,
+        window_gaps_used: BTreeSet<(String, String, Role)>,
         /// (toolchain, pass, width, role) -> (answered, observed): the
         /// denominator's instances answered as their role, and those of
         /// them with an observed effect ([`MIN_ANSWERED`]).
@@ -4720,18 +4805,32 @@ mod oracle {
             }
             if pass == Pass::Blind
                 && in_blind_denominator(i)
-                && let Some(&(_, pinned, role)) =
-                    BLIND_ANCHOR_WINDOW_GAPS.iter().find(|&&(l, pinned, role)| {
-                        l == leg && label.as_str() == pinned && role == i.role
-                    })
+                && let Some((pin, own_build)) = window_pin(
+                    BLIND_ANCHOR_WINDOW_GAPS,
+                    leg,
+                    label.as_str(),
+                    &t.subject.key,
+                    i.role,
+                )
             {
-                window_gaps_used.insert((pinned, role));
-                match hit {
-                    None => continue,
-                    Some(_) => red.push(format!(
+                window_gaps_used.insert((label.clone(), t.subject.key.clone(), pin.role));
+                match (hit, own_build) {
+                    (None, true) => continue,
+                    (None, false) => {
+                        eprintln!(
+                            "{label} Blind: {:?} at {:#x} not answered; BLIND_ANCHOR_WINDOW_GAPS pins it for build {}, not this one ({}): excused, re-measure",
+                            i.role, i.rva, pin.key, t.subject.key
+                        );
+                        continue;
+                    }
+                    (Some(_), true) => red.push(format!(
                         "{label} Blind: {:?} at {:#x} was answered, and it is pinned in BLIND_ANCHOR_WINDOW_GAPS: take it out",
                         i.role, i.rva
                     )),
+                    (Some(_), false) => eprintln!(
+                        "{label} Blind: {:?} at {:#x} answered on build {}; BLIND_ANCHOR_WINDOW_GAPS pins it for build {}: re-measure",
+                        i.role, i.rva, t.subject.key, pin.key
+                    ),
                 }
             }
             if let Some(helper) = hit {
@@ -4914,12 +5013,11 @@ mod oracle {
                 ));
             }
         }
-        for &(l, pinned, role) in BLIND_ANCHOR_WINDOW_GAPS {
-            if l == leg && !window_gaps_used.contains(&(pinned, role)) {
-                red.push(format!(
-                    "{leg:?}: BLIND_ANCHOR_WINDOW_GAPS pins {pinned} {role:?}, and no such body was in the blind denominator: take it out"
-                ));
-            }
+        let (gap_red, gap_notes) =
+            window_gap_findings(BLIND_ANCHOR_WINDOW_GAPS, leg, &window_gaps_used);
+        red.extend(gap_red);
+        for note in gap_notes {
+            eprintln!("{note}");
         }
         eprintln!("{leg:?} answers by pass, width, kind, tier and source: {tallies:#?}");
         if leg == Leg::L2 {
@@ -5877,6 +5975,82 @@ fn the_blind_pass_is_given_an_image_with_no_name_to_read() {
 #[test]
 fn an_update_of_one_l1_image_alone_is_not_red() {
     oracle::an_update_of_one_image_alone_is_not_red();
+}
+
+/// Review M8: of the symbols that start at one address, the resolver
+/// gives the first in the PDB's order, never the role's name for being a
+/// role's.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn a_folded_address_is_named_by_the_first_symbol_not_the_role() {
+    let folded = ["memcpy_folded".to_string(), "__chkstk".to_string()];
+    assert_eq!(
+        oracle::symbol_at(&folded).map(String::as_str),
+        Some("memcpy_folded")
+    );
+    let role_first = ["__chkstk".to_string(), "memcpy_folded".to_string()];
+    assert_eq!(
+        oracle::symbol_at(&role_first).map(String::as_str),
+        Some("__chkstk")
+    );
+    assert_eq!(oracle::symbol_at(&[]), None);
+}
+
+/// Review N4: a window-gap pin holds for its own build only. Another
+/// build of the image is a note, not red; its own build is judged both
+/// ways.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn a_window_gap_pin_judges_only_the_build_it_was_measured_on() {
+    let pins = [WindowGap {
+        leg: Leg::L1,
+        label: "SysWOW64\\example.dll",
+        key: "KEY-BEFORE",
+        role: Role::AllocaProbe16,
+    }];
+    let seen = |key: &str| {
+        std::collections::BTreeSet::from([(
+            "SysWOW64\\example.dll".to_string(),
+            key.to_string(),
+            Role::AllocaProbe16,
+        )])
+    };
+    // The body under its own build: the pin is used, both ways.
+    assert_eq!(
+        window_pin(
+            &pins,
+            Leg::L1,
+            "SysWOW64\\example.dll",
+            "KEY-BEFORE",
+            Role::AllocaProbe16
+        )
+        .map(|(_, own)| own),
+        Some(true)
+    );
+    let (red, notes) = window_gap_findings(&pins, Leg::L1, &seen("KEY-BEFORE"));
+    assert!(red.is_empty() && notes.is_empty(), "{red:?} {notes:?}");
+    // An update: another build. The pin judges nothing, and says so.
+    assert_eq!(
+        window_pin(
+            &pins,
+            Leg::L1,
+            "SysWOW64\\example.dll",
+            "KEY-AFTER",
+            Role::AllocaProbe16
+        )
+        .map(|(_, own)| own),
+        Some(false)
+    );
+    let (red, notes) = window_gap_findings(&pins, Leg::L1, &seen("KEY-AFTER"));
+    assert!(red.is_empty(), "{red:?}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("KEY-AFTER"), "{notes:?}");
+    // No body of the image and role at all: the pin is stale, red.
+    let (red, _) = window_gap_findings(&pins, Leg::L1, &std::collections::BTreeSet::new());
+    assert_eq!(red.len(), 1, "{red:?}");
+    // Another leg's pins are not this leg's.
+    let (red, notes) = window_gap_findings(&pins, Leg::L2, &std::collections::BTreeSet::new());
+    assert!(red.is_empty() && notes.is_empty());
 }
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
