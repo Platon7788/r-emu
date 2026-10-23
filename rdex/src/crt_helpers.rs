@@ -1,13 +1,26 @@
 //! Statically linked CRT helpers, by role and by behaviour — task R22.
 //!
-//! **Slice S0a: the shape only.** This module states the answer the oracle
-//! (`tests/crt_helpers_oracle.rs`) holds rdex to, and answers nothing yet:
-//! [`crt_helpers`] returns no helper and says it did not search
-//! ([`PartialReason::NotImplemented`]), and [`certify_at`] runs nothing
-//! ([`CertificateOutcome::NotRun`]). The oracle lands red against it, by
-//! name, before any anchor or certificate exists (the design's red-first
-//! rule). The anchors, the behavioural certificate in the sandbox, the
-//! effects and the diagnostics come in the later slices.
+//! **Slices S0a and S0b.** This module states the answer the oracle
+//! (`tests/crt_helpers_oracle.rs`) holds rdex to. [`crt_helpers`] still
+//! returns no helper and says it did not search
+//! ([`PartialReason::NotImplemented`]): the anchors that propose candidates
+//! are slice S2. [`certify_at`] runs the behavioural certificate of a role
+//! on the body at an address (S0b; the runs and the rules are
+//! `crt_helpers/certificate.rs`'s module doc), and answers whether the body
+//! plays the role ([`CertificateOutcome`]) and with which effect
+//! ([`Effect`]). The registry codes of the refusals are S2's.
+//!
+//! # The contracts, as fixed by S0b's observations
+//!
+//! Over every PDB-named body of System32, SysWOW64, the kernel images and
+//! the fixtures that certified (the oracle prints the union per role):
+//!
+//! | role | may change | stack pointer | exit |
+//! |---|---|---|---|
+//! | `StackProbe` | nothing (x64 `__chkstk` saves and restores `r10`, `r11`) | balanced | returns |
+//! | `AllocaProbe`, `AllocaProbeAligned{8,16}` | `eax` | down by `eax` (then aligned) | returns |
+//! | `SecurityCheckCookie` | x64 `rcx` (`rol(K, 16)` on every run), x86 nothing | balanced | returns unless the cookie mismatches |
+//! | `ReportGsFailure` | (never returns on a run) | — | `int 29h` code 2, or `Unresolved` at `IsProcessorFeaturePresent(23)` |
 //!
 //! # What the answer will be
 //!
@@ -29,6 +42,8 @@ use crate::evidence::Tier;
 use crate::function_map::FunctionMap;
 use crate::parsed_image::ParsedImage;
 use crate::pe_exception::HandlerKind;
+
+mod certificate;
 
 /// The role a CRT helper plays. The names each role is known by (MSVC,
 /// MinGW, libgcc, ntdll's exports) are documentation and the oracle's
@@ -287,14 +302,33 @@ pub enum Effect {
     /// Every run of the certificate lay inside the role's contract: observed
     /// on those runs, not proven for every input.
     #[non_exhaustive]
-    Observed {},
+    Observed {
+        /// The role's contract, with what the runs fixed (the mismatch
+        /// path, the exit).
+        abi: HelperAbi,
+        /// The runs, with their inputs.
+        runs: Vec<CertificateRun>,
+    },
     /// No run: an imported body, or a handler. The role's contract,
     /// unverified.
     #[non_exhaustive]
-    ByName {},
-    /// A run left the role's contract. No effect is usable.
+    ByName {
+        /// The role's contract.
+        abi: HelperAbi,
+    },
+    /// A run left the role's contract. **No ABI is usable**: what was
+    /// observed, and the contract it broke.
     #[non_exhaustive]
-    Refuted {},
+    Refuted {
+        /// The first run outside the contract, as observed.
+        observed: ObservedAbi,
+        /// The contract it broke.
+        contract: HelperAbi,
+        /// What broke it, in a sentence.
+        why: String,
+        /// The runs.
+        runs: Vec<CertificateRun>,
+    },
 }
 
 impl Effect {
@@ -302,8 +336,272 @@ impl Effect {
     /// and [`ByName`](Self::ByName), never [`Refuted`](Self::Refuted).
     #[must_use]
     pub fn is_usable(&self) -> bool {
-        !matches!(self, Effect::Refuted { .. })
+        self.usable_abi().is_some()
     }
+
+    /// The ABI a consumer may use: an [`Observed`](Self::Observed) or a
+    /// [`ByName`](Self::ByName) effect's; never a
+    /// [`Refuted`](Self::Refuted) one's.
+    #[must_use]
+    pub fn usable_abi(&self) -> Option<&HelperAbi> {
+        match self {
+            Effect::Observed { abi, .. } | Effect::ByName { abi } => Some(abi),
+            Effect::Refuted { .. } => None,
+        }
+    }
+}
+
+/// A set of general registers: bit `n` is register `n` in encoding order
+/// (`rax`, `rcx`, `rdx`, `rbx`, `rsp`, `rbp`, `rsi`, `rdi`, `r8`..`r15`),
+/// the convention `frame_facts` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct GprSet(pub u16);
+
+impl GprSet {
+    /// No register.
+    pub const EMPTY: GprSet = GprSet(0);
+    /// `rax` (`eax`).
+    pub const RAX: GprSet = GprSet(1 << 0);
+    /// `rcx` (`ecx`).
+    pub const RCX: GprSet = GprSet(1 << 1);
+    /// Every register but the stack pointer.
+    pub const ALL_BUT_SP: GprSet = GprSet(!(1 << 4));
+
+    /// Whether register `n` is in the set.
+    #[must_use]
+    pub fn contains(self, n: u8) -> bool {
+        n < 16 && self.0 & (1 << n) != 0
+    }
+
+    /// Whether every register of `self` is in `other`.
+    #[must_use]
+    pub fn is_subset(self, other: GprSet) -> bool {
+        self.0 & !other.0 == 0
+    }
+
+    /// The registers' names at a width (`rax`.. or `eax`..), in encoding
+    /// order.
+    #[must_use]
+    pub fn names(self, wide: bool) -> Vec<&'static str> {
+        const WIDE: [&str; 16] = [
+            "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+            "r12", "r13", "r14", "r15",
+        ];
+        const NARROW: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+        (0..16u8)
+            .filter(|&n| self.contains(n))
+            .map(|n| {
+                if wide {
+                    WIDE[n as usize]
+                } else {
+                    NARROW.get(n as usize).copied().unwrap_or("r?")
+                }
+            })
+            .collect()
+    }
+}
+
+/// What a call does to the stack pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SpEffect {
+    /// Back where it was before the call.
+    Balanced,
+    /// Down by the register's value (`eax` for an alloca probe), then
+    /// rounded down to `align` when there is one.
+    DownByRegister {
+        /// The register's number in encoding order.
+        register: u8,
+        /// The alignment the new stack pointer is rounded down to.
+        align: Option<u8>,
+    },
+}
+
+/// Which stack pages a call touches, beside its own frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StackTouch {
+    /// Nothing below its own frame, and nothing of the caller's.
+    OwnFrame,
+    /// Every page between the stack limit (or its entry page, if higher)
+    /// and the end of the size asked for, in descending order and nothing
+    /// below it; nothing of the caller's frame is written.
+    ProbesDescending,
+}
+
+/// How a call ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HelperExit {
+    /// It returns.
+    Returns,
+    /// It did not return on the listed runs: it reached `ending` (a
+    /// fast fail, or `RaiseFailFastException`).
+    NoReturnObserved {
+        /// The ending reached.
+        ending: RunEnding,
+    },
+    /// The runs stopped where the path on is not known: at the processor
+    /// feature test, whose `FALSE` path was never taken.
+    Unresolved {
+        /// What it reached (`library!function`).
+        reached: String,
+    },
+    /// It returns when the cookie matches the global at `cookie_va`, and
+    /// takes `on_mismatch` when it does not.
+    ReturnsUnlessCookieMismatch {
+        /// The global the cookie is compared with.
+        cookie_va: u64,
+        /// What a mismatch does.
+        on_mismatch: MismatchPath,
+    },
+    /// A language handler's disposition (not run).
+    HandlerDisposition,
+}
+
+/// What a cookie check does on a mismatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MismatchPath {
+    /// It goes to the local function at `rva` (the failure report), which
+    /// reached a listed ending on the run.
+    TransfersTo {
+        /// The function.
+        rva: u32,
+        /// The listed ending it reached.
+        ending: RunEnding,
+    },
+    /// It reached the listed ending itself.
+    Ends(RunEnding),
+}
+
+/// A role's contract: what a call may do to its caller's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HelperAbi {
+    /// The registers it reads as inputs.
+    pub reads: GprSet,
+    /// The registers it may change (beside the flags).
+    pub may_clobber: GprSet,
+    /// Whether it may change the status flags.
+    pub flags_clobbered: bool,
+    /// What it does to the stack pointer.
+    pub sp: SpEffect,
+    /// How it ends.
+    pub exit: HelperExit,
+    /// Which stack pages it touches.
+    pub stack_touch: StackTouch,
+}
+
+/// How one certificate run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunEnding {
+    /// It returned to the run's caller.
+    Returned,
+    /// `int 29h` (`__fastfail`) with its code (`rcx`/`ecx`).
+    FastFail {
+        /// The fast-fail code.
+        code: u64,
+    },
+    /// Another interrupt or a system call.
+    Interrupt {
+        /// The vector.
+        vector: u64,
+        /// `rcx`/`ecx` when it was raised.
+        code: u64,
+    },
+    /// A call through an import, which no run follows.
+    Import {
+        /// `library!function`.
+        name: String,
+        /// Its first argument.
+        first_argument: u64,
+    },
+    /// A fault, the step or page budget, or a checked computation that did
+    /// not fit: the sandbox's sentence.
+    Stopped(String),
+}
+
+impl fmt::Display for RunEnding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RunEnding::Returned => f.write_str("returned"),
+            RunEnding::FastFail { code } => write!(f, "int 29h with code {code}"),
+            RunEnding::Interrupt { vector, code } => {
+                write!(f, "interrupt {vector:#x} with rcx {code:#x}")
+            }
+            RunEnding::Import {
+                name,
+                first_argument,
+            } => write!(f, "a call through {name} ({first_argument:#x})"),
+            RunEnding::Stopped(why) => write!(f, "stopped: {why}"),
+        }
+    }
+}
+
+/// One run's inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RunInputs {
+    /// Which run of the role's certificate (`"size 0x7000"`, `"cookie
+    /// matches"`, ...).
+    pub label: String,
+    /// The registers stated, by number in encoding order. Every general
+    /// register but the stack pointer is stated: the role's inputs, and a
+    /// distinct marker in each other one.
+    pub registers: Vec<(u8, u64)>,
+    /// The stack pointer before the call (the return address below it).
+    pub sp: u64,
+    /// The thread block's `StackLimit`.
+    pub stack_limit: u64,
+    /// The cookie laid over the image's `SecurityCookie` global, and where
+    /// its value came from (`"image"` or `"default"`).
+    pub cookie: Option<(u64, u64, &'static str)>,
+}
+
+/// What one run did to its caller's state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ObservedAbi {
+    /// The registers whose value at the end differs from the input (the
+    /// stack pointer is [`sp_delta`](Self::sp_delta)).
+    pub clobbered: GprSet,
+    /// Whether a status flag changed.
+    pub flags_changed: bool,
+    /// Whether the direction flag was set at the end.
+    pub direction_set: bool,
+    /// The stack pointer at the return less the one before the call; `None`
+    /// when the run did not return.
+    pub sp_delta: Option<i64>,
+    /// The stack pages below the entry's page the run touched, as pages
+    /// below the page of the stack pointer before the call, in the order
+    /// first touched (consecutive repeats folded).
+    pub pages_below: Vec<u64>,
+    /// Whether the run wrote at or above the stack pointer before the
+    /// call: the caller's frame.
+    pub caller_frame_written: bool,
+    /// `rcx` (`ecx`) at the end.
+    pub rcx_after: u64,
+}
+
+/// One certificate run: its inputs, its ending, what it did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CertificateRun {
+    /// The inputs.
+    pub inputs: RunInputs,
+    /// How it ended.
+    pub ending: RunEnding,
+    /// What it did.
+    pub observed: ObservedAbi,
+    /// Instructions executed.
+    pub steps: u64,
+    /// Every encoding it executed in the image, by `iced_x86::Code` name,
+    /// with `+f2`, `+f3` or `+seg` for a prefix that changes what it
+    /// decodes to or does (task R22 §3.5: each is held to remu64's
+    /// differential census by `rdex/tests/crt_helpers_encodings.recorded`).
+    pub encodings: Vec<String>,
 }
 
 /// An anchored body that was not confirmed.
@@ -323,6 +621,14 @@ pub struct CrtHelperCandidate {
 }
 
 /// What [`certify_at`] answers.
+///
+/// The role's **identity** (does the body behave as the role at all: probe
+/// the pages and move the stack pointer; return on a matching cookie and
+/// reach a listed ending on a mismatched one) is told apart from its
+/// **effect** (do the runs lie inside the role's contract). A body that
+/// behaves as the role and leaves the contract is
+/// [`Certified`](Self::Certified) with an [`Effect::Refuted`]; a body that
+/// does not behave as the role is [`Refused`](Self::Refused).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum CertificateOutcome {
@@ -331,14 +637,14 @@ pub enum CertificateOutcome {
     Certified {
         /// The role certified.
         kind: CrtHelperKind,
-        /// The effect observed.
+        /// The effect: observed inside the contract, or refuted.
         effect: Effect,
     },
     /// A run contradicted the role.
     #[non_exhaustive]
     Refused {
         /// Which run, and what it showed instead.
-        refusal: Refusal,
+        refusal: CertificateRefusal,
     },
     /// No run was made.
     #[non_exhaustive]
@@ -346,6 +652,25 @@ pub enum CertificateOutcome {
         /// Why.
         reason: String,
     },
+}
+
+/// Why a body was not certified as a role: the run, and what it showed.
+/// Slice S2 gives it its registry code (`PE0332`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CertificateRefusal {
+    /// The run's label.
+    pub run: String,
+    /// What it showed instead of the role's behaviour.
+    pub why: String,
+    /// Every run made, the refusing one last.
+    pub runs: Vec<CertificateRun>,
+}
+
+impl fmt::Display for CertificateRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "run `{}`: {}", self.run, self.why)
+    }
 }
 
 /// The CRT helpers of `parsed`, over the functions of `map`.
@@ -367,20 +692,20 @@ pub fn crt_helpers(
 }
 
 /// Certify the body at `rva` as `kind`, without an anchor: the oracle's
-/// door, and the measurement slice S0b runs.
-///
-/// **S0a stub:** runs nothing ([`CertificateOutcome::NotRun`]).
+/// door, and the measurement slice S0b runs (the runs are
+/// `certificate.rs`'s module doc). A language handler is not run
+/// ([`CertificateOutcome::NotRun`]): its kind comes through the handler
+/// shape (slice S3). No name is read: the import directory is used only to
+/// tell a listed ending (`IsProcessorFeaturePresent`,
+/// `RaiseFailFastException`) when a run calls through it.
 pub fn certify_at(
     parsed: &ParsedImage<'_>,
     rva: u32,
     kind: CrtHelperKind,
     options: &CrtHelperOptions,
 ) -> Result<CertificateOutcome, Cancelled> {
-    let _ = (parsed, rva, kind);
     if options.cancelled() {
         return Err(Cancelled);
     }
-    Ok(CertificateOutcome::NotRun {
-        reason: "the certificate is not written yet (task R22, slice S0a)".to_string(),
-    })
+    certificate::certify(parsed, rva, kind, options.cancel.as_ref())
 }
