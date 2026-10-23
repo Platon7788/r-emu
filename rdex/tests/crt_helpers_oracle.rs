@@ -4395,6 +4395,23 @@ mod oracle {
         names.first()
     }
 
+    /// The named pass's options: the PDB's names as the caller's symbols,
+    /// with the addresses they start at listed (task R22 S4b follow-up).
+    fn named_options(t: &Truth) -> CrtHelperOptions {
+        let base = t.subject.image.base();
+        let starts: Arc<[u64]> = t
+            .subject
+            .pdb
+            .names
+            .iter()
+            .filter(|(_, names)| symbol_at(names).is_some())
+            .map(|(&rva, _)| base + u64::from(rva))
+            .collect();
+        CrtHelperOptions::new()
+            .with_symbols(symbols_of(t))
+            .with_symbol_starts(starts)
+    }
+
     fn symbols_of(t: &Truth) -> Arc<dyn Fn(u64) -> Option<String> + Send + Sync> {
         let base = t.subject.image.base();
         let names: HashMap<u32, String> = t
@@ -4416,10 +4433,7 @@ mod oracle {
     /// whatever `ignore_image_names` does or the answer reports.
     fn answer(t: &Truth, pass: Pass) -> CrtHelpers {
         let (image, options) = match pass {
-            Pass::Named => (
-                &t.subject.image,
-                CrtHelperOptions::new().with_symbols(symbols_of(t)),
-            ),
+            Pass::Named => (&t.subject.image, named_options(t)),
             Pass::Blind => (
                 &t.subject.blind,
                 CrtHelperOptions::new().ignore_image_names(true),
@@ -4997,7 +5011,7 @@ mod oracle {
             let parsed = ParsedImage::new(&t.subject.image);
             let map_time = fastest(&|| drop(FunctionMap::of_parsed(&parsed, None)));
             let map = FunctionMap::of_parsed(&parsed, None);
-            let options = CrtHelperOptions::new().with_symbols(symbols_of(t));
+            let options = named_options(t);
             let named = || drop(crt_helpers::crt_helpers(&parsed, &map, &options));
             let named_time = fastest(&named);
             let (_, work) = rdex::work_meter::measure(named);

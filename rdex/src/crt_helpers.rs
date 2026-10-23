@@ -144,6 +144,7 @@ pub struct CrtHelperOptions {
     cancel: Option<CancelProbe>,
     symbols: Option<Arc<dyn Fn(u64) -> Option<String> + Send + Sync>>,
     ignore_image_names: bool,
+    symbol_starts: Option<Arc<[u64]>>,
 }
 
 impl fmt::Debug for CrtHelperOptions {
@@ -151,6 +152,10 @@ impl fmt::Debug for CrtHelperOptions {
         f.debug_struct("CrtHelperOptions")
             .field("cancel", &self.cancel.is_some())
             .field("symbols", &self.symbols.is_some())
+            .field(
+                "symbol_starts",
+                &self.symbol_starts.as_ref().map(|starts| starts.len()),
+            )
             .field("ignore_image_names", &self.ignore_image_names)
             .finish()
     }
@@ -183,6 +188,20 @@ impl CrtHelperOptions {
         symbols: Arc<dyn Fn(u64) -> Option<String> + Send + Sync>,
     ) -> Self {
         self.symbols = Some(symbols);
+        self
+    }
+
+    /// Every virtual address the [`with_symbols`](Self::with_symbols)
+    /// resolver names (a PDB's publics and procedures, say). With it the
+    /// answer asks the symbols at each of these, the function map's starts
+    /// and the exports, and need not decode the code to find the entries
+    /// it would otherwise ask at; the anchor scan then decodes only what
+    /// its sites need (task R22 S4b). Without it, the scan decodes every
+    /// run of the code whole to find those entries. An address the list
+    /// leaves out is asked only if it is a start or an entry anyway.
+    #[must_use]
+    pub fn with_symbol_starts(mut self, starts: Arc<[u64]>) -> Self {
+        self.symbol_starts = Some(starts);
         self
     }
 
@@ -958,7 +977,7 @@ pub fn crt_helpers(
         parsed,
         map,
         cookie_va,
-        options.symbols.is_some(),
+        options.symbols.is_some() && options.symbol_starts.is_none(),
         &checkpoint,
     )?;
     let imports: &[PeImport] = parsed
@@ -1000,11 +1019,24 @@ pub fn crt_helpers(
     let mut starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
     starts.extend(map.candidates().iter().map(|c| c.start));
     starts.extend(exports.keys().copied());
-    // The caller's symbols are asked at every entry the linear pass found
-    // as well: a label the map holds no start for (task R22 S2, ruling 2).
-    // On x86 the pass decodes only the runs that can hold a site; the
-    // entries of the others are asked near a body a name or an anchor gives
-    // a role ([`answer::Env::entries_near`], task R22 S4b).
+    // The caller's symbols are asked at every address they start at, when
+    // the caller lists those; otherwise at every entry of the code, which
+    // the linear pass then decodes whole: a label the map holds no start
+    // for (task R22 S2, ruling 2). Never only where the anchor prefilter
+    // decoded (the controller's ruling on S4b).
+    if options.symbols.is_some()
+        && let Some(listed) = &options.symbol_starts
+    {
+        // Only the ones in code: a symbol on data (an `__imp_` slot) names
+        // no body, and no entry of the code is there.
+        let base = image.base();
+        starts.extend(
+            listed
+                .iter()
+                .filter_map(|va| va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok()))
+                .filter(|&rva| image.is_code_rva(rva)),
+        );
+    }
     starts.append(&mut scan.entries);
     let inputs = answer::Inputs {
         starts,
@@ -1018,7 +1050,6 @@ pub fn crt_helpers(
         options,
         imports,
         exports,
-        later: scan.later,
     };
     answer::assemble(&mut env, inputs, answer::Limits::IMAGE)
 }
@@ -1031,9 +1062,6 @@ struct ImageEnv<'p, 'a, 'o> {
     /// The export names by address; empty when the image's names are
     /// ignored.
     exports: HashMap<u32, Vec<String>>,
-    /// The runs the anchor scan's x86 prefilter left undecoded, when the
-    /// caller's symbols are to be asked at their entries.
-    later: Option<anchors::Later>,
 }
 
 impl answer::Env for ImageEnv<'_, '_, '_> {
@@ -1063,19 +1091,6 @@ impl answer::Env for ImageEnv<'_, '_, '_> {
 
     fn follow(&self, rva: u32) -> (u32, Vec<u32>) {
         bodies::follow_jumps(self.parsed.image(), rva)
-    }
-
-    fn entries_near(&mut self, rvas: &[u32]) -> Result<Vec<u32>, Cancelled> {
-        let Some(later) = &self.later else {
-            return Ok(Vec::new());
-        };
-        let checkpoint = Checkpoint::new(self.options.cancel.as_ref());
-        anchors::entries_near(
-            self.parsed.image(),
-            later,
-            rvas.iter().copied(),
-            &checkpoint,
-        )
     }
 
     fn certify(

@@ -1404,6 +1404,72 @@ fn answer(image: &PeImage, names: &[(u32, &str)]) -> crate::crt_helpers::CrtHelp
     crate::crt_helpers::crt_helpers(&parsed, &map, &options).expect("not cancelled")
 }
 
+/// S2 ruling 2, held after S4b's prefilter (controller ruling on
+/// `entries_near`): on the named pass, a body the caller's symbols give a
+/// role is answered though nothing calls it, no start of the map is there,
+/// and its run holds no anchor site, so the prefilter decodes none of it.
+/// The run from the entry (slot 0, `ret`) holds the probe at slot 1 after
+/// the padding.
+#[test]
+fn an_uncalled_symbol_named_body_in_a_run_with_no_site_is_answered() {
+    let image = image_entered_at(false, &[ret_only(), alloca32()], 0, 0);
+    let parsed = ParsedImage::new(&image);
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    assert!(
+        map.functions().iter().all(|f| f.start != rva(1))
+            && map.candidates().iter().all(|c| c.start != rva(1)),
+        "the map holds no start at the body"
+    );
+    let got = answer(&image, &[(1, "__alloca_probe")]);
+    let helper = got.at(rva(1)).unwrap_or_else(|| panic!("{got:#?}"));
+    assert_eq!(helper.kind, CrtHelperKind::AllocaProbe);
+    assert!(
+        matches!(
+            &helper.identity.decided_by,
+            IdentitySource::Name {
+                source: crate::crt_helpers::NameSource::Symbols,
+                ..
+            }
+        ),
+        "{helper:?}"
+    );
+}
+
+/// The same body with the symbols' starts listed
+/// ([`CrtHelperOptions::with_symbol_starts`]): asked there, answered, and
+/// no entry of the code is decoded for it. With the closure alone the code
+/// is decoded whole to find the entries.
+#[test]
+fn listed_symbol_starts_answer_the_uncalled_body_without_decoding_for_entries() {
+    let image = image_entered_at(false, &[ret_only(), alloca32()], 0, 0);
+    let parsed = ParsedImage::new(&image);
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    let at = image.base() + u64::from(rva(1));
+    let resolver: std::sync::Arc<dyn Fn(u64) -> Option<String> + Send + Sync> =
+        std::sync::Arc::new(move |va| (va == at).then(|| "__alloca_probe".to_string()));
+    let closure_only = CrtHelperOptions::new().with_symbols(resolver.clone());
+    let listed = closure_only
+        .clone()
+        .with_symbol_starts(std::sync::Arc::from(vec![at]));
+    let run = |options: &CrtHelperOptions| {
+        crate::work_meter::measure(|| {
+            crate::crt_helpers::crt_helpers(&parsed, &map, options).expect("not cancelled")
+        })
+    };
+    let (by_list, listed_work) = run(&listed);
+    let (by_entries, closure_work) = run(&closure_only);
+    for got in [&by_list, &by_entries] {
+        let helper = got.at(rva(1)).unwrap_or_else(|| panic!("{got:#?}"));
+        assert_eq!(helper.kind, CrtHelperKind::AllocaProbe);
+    }
+    // The certificate's own decode is the same in both; the entries' decode
+    // of the code is the closure's alone.
+    assert!(
+        listed_work.decoded < closure_work.decoded,
+        "{listed_work:?} {closure_work:?}"
+    );
+}
+
 /// x86: `mov eax, size; call <slot target>; ret`: an `AllocaNoSub` anchor
 /// at a function's entry.
 fn calls_with_size32(size: i32, target: u32) -> Body {

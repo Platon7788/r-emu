@@ -53,10 +53,12 @@
 //! times the function map's build on SysWOW64, because a whole linear
 //! decode of x86 code alone costs about what the map does (11.7 ms against
 //! 11.3 ms on SysWOW64 kernelbase, measured); with the prefilter, 0.43 to
-//! 0.60 (medians of three runs). What changed with it is where the caller's symbols are asked: at
-//! the entries of the runs decoded, and of the runs that hold a body a name
-//! or an anchor gives a role ([`entries_near`]), no longer at every entry
-//! of the code. Recall held on every row of L1 and L2. On x64 every run is
+//! 0.60 (medians of three runs). The prefilter serves the anchors only: a
+//! pass asked for the entries (the caller's symbols, with no list of where
+//! they start) decodes every run whole, so what the named pass asks never
+//! depends on which runs could hold a site; given that list
+//! ([`CrtHelperOptions::with_symbol_starts`](super::CrtHelperOptions::with_symbol_starts)),
+//! the named pass asks there and needs no entry. On x64 every run is
 //! decoded whole, as before.
 
 use std::collections::{HashMap, HashSet};
@@ -126,9 +128,6 @@ pub(super) struct Scan {
     /// function map's starts (a label the map holds no start for, such as
     /// `_alloca_probe_8` after `_alloca_probe_16`'s tail jump).
     pub(super) entries: Vec<u32>,
-    /// The x86 prefilter's undecoded runs, when the entries are asked for
-    /// ([`entries_near`]).
-    pub(super) later: Option<Later>,
 }
 
 /// The absolute address a memory operand names: RIP-relative (x64) or a
@@ -327,10 +326,12 @@ fn scan_from(
         wide,
         collect_entries,
         max_bytes,
+        // The entries are every run's (S2 ruling 2): a pass asked for them
+        // decodes every run whole, prefilter or not (the controller's
+        // ruling on S4b).
         filter: match sweep {
-            Sweep::Prefiltered => SiteFilter::for_x86(wide, cookie_va),
-            #[cfg(test)]
-            Sweep::Whole => None,
+            Sweep::Prefiltered if !collect_entries => SiteFilter::for_x86(wide, cookie_va),
+            _ => None,
         },
     };
     linear(image, known, &pass, checkpoint, &mut out)?;
@@ -614,8 +615,7 @@ fn held_end(image: &PeImage, start: u32, end: u32) -> Option<u32> {
 
 /// The linear pass: every run between two starts, decoded once; with the
 /// x86 prefilter ([`SiteFilter`]), each run only as far as a site can end
-/// in it, the runs not decoded whole kept for [`entries_near`] when the
-/// entries are asked for.
+/// in it.
 fn linear(
     image: &PeImage,
     known: &[u32],
@@ -636,10 +636,9 @@ fn linear(
     starts.sort_unstable();
     starts.dedup();
     let mut stride = checkpoint.stride(PER_DECODED_KIB);
-    // The runs searched, `(start, end, decoded)`, ascending: every run is
-    // charged to the byte budget whether the prefilter lets it be decoded
-    // or not, so the budget, and where it stops, are the whole sweep's.
-    let mut runs: Vec<(u32, u32, bool)> = Vec::new();
+    // Every run is charged to the byte budget whether the prefilter lets it
+    // be decoded or not, so the budget, and where it stops, are the whole
+    // sweep's.
     for (i, &start) in starts.iter().enumerate() {
         let Some(section) = sections
             .iter()
@@ -682,78 +681,8 @@ fn linear(
         if let Some(limit) = limit {
             decode_run(image, start, &bytes, limit, &known_starts, pass, out);
         }
-        runs.push((start, end, limit.is_some_and(|limit| limit >= bytes.len())));
-    }
-    if pass.filter.is_some() && pass.collect_entries {
-        out.later = Some(Later {
-            runs,
-            known_starts,
-            cookie_va: pass.cookie_va,
-        });
     }
     Ok(())
-}
-
-/// The runs the x86 prefilter did not decode whole, kept for
-/// [`entries_near`].
-#[derive(Debug)]
-pub(super) struct Later {
-    /// Every run searched, `(start, end, decoded whole)`, ascending.
-    runs: Vec<(u32, u32, bool)>,
-    known_starts: HashSet<u32>,
-    cookie_va: Option<u64>,
-}
-
-/// The entries of the runs not decoded whole that hold one of `rvas`: the
-/// labels a role's name may sit on without a start of the map, such as
-/// `_alloca_probe_8` after `_alloca_probe_16`'s tail jump, asked for only
-/// near a body that is a role's by a name or an anchor (task R22 S4b).
-/// Each such run is decoded whole once; its bytes were charged to the scan
-/// budget already.
-pub(super) fn entries_near(
-    image: &PeImage,
-    later: &Later,
-    rvas: impl IntoIterator<Item = u32>,
-    checkpoint: &Checkpoint<'_>,
-) -> Result<Vec<u32>, Cancelled> {
-    let runs = &later.runs;
-    let mut wanted: Vec<usize> = rvas
-        .into_iter()
-        .filter_map(|rva| {
-            let i = runs.partition_point(|run| run.0 <= rva).checked_sub(1)?;
-            (rva < runs[i].1 && !runs[i].2).then_some(i)
-        })
-        .collect();
-    wanted.sort_unstable();
-    wanted.dedup();
-    let pass = Pass {
-        cookie_va: later.cookie_va,
-        wide: image.is_64_bit(),
-        collect_entries: true,
-        max_bytes: MAX_CODE_SCAN_BYTES_PER_IMAGE,
-        filter: None,
-    };
-    let mut stride = checkpoint.stride(PER_DECODED_KIB);
-    let mut out = Scan::default();
-    for i in wanted {
-        let (start, end, _) = runs[i];
-        if stride.tick_by((end - start).div_ceil(1024)) {
-            return Err(Cancelled);
-        }
-        let Some(bytes) = crate::work_meter::image(image).get(start as usize..end as usize) else {
-            continue;
-        };
-        decode_run(
-            image,
-            start,
-            &bytes,
-            bytes.len(),
-            &later.known_starts,
-            &pass,
-            &mut out,
-        );
-    }
-    Ok(out.entries)
 }
 
 /// Decode one run, `bytes` from `start`, through the shapes, up to the

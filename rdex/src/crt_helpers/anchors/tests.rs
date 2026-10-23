@@ -842,18 +842,11 @@ fn the_entries_are_collected_only_when_asked_and_never_at_padding() {
     assert_eq!(near_f(&whole.entries), marks);
     let not_asked = scan_with(&image, &[F], None, false, MAX_CODE_SCAN_BYTES_PER_IMAGE);
     assert!(not_asked.entries.is_empty());
-    assert!(not_asked.later.is_none());
-    // Task R22 S4b: F's run can hold no site, so the prefiltered pass does
-    // not decode it; its entries are there when F is asked for.
+    // F's run can hold no site, so the prefilter alone would decode none of
+    // it; asked for the entries, the pass decodes it whole all the same
+    // (the controller's ruling on S4b).
     let asked = scan_with(&image, &[F], None, true, MAX_CODE_SCAN_BYTES_PER_IMAGE);
-    assert!(near_f(&asked.entries).is_empty(), "{:?}", asked.entries);
-    let later = asked.later.as_ref().expect("kept for the entries");
-    let near = entries_near(&image, later, [F + 3], &Checkpoint::new(None)).expect("not cancelled");
-    assert_eq!(near_f(&near), marks);
-    // An address in no run (`.rdata`) decodes nothing.
-    let elsewhere = entries_near(&image, later, [RDATA_RVA + 0x10], &Checkpoint::new(None))
-        .expect("not cancelled");
-    assert!(elsewhere.is_empty(), "{elsewhere:?}");
+    assert_eq!(near_f(&asked.entries), marks);
 }
 
 #[test]
