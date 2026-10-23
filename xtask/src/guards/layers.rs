@@ -131,6 +131,9 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("tracer", 3),
     ("pe_process", 3),
     ("api_census", 3),
+    // One function run on synthetic inputs (task R21, behind `oracle`): the
+    // execution environment, R22's CRT helpers and the evidence tiers.
+    ("function_probe", 3),
     // 4 facade: the published facts of a module, and the binary, which
     // reaches the library through `rdex::` and is not read here.
     ("facts", 4),

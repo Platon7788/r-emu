@@ -180,6 +180,11 @@ mod sandbox;
 // Task R22: statically linked CRT helpers by role and behaviour (slice S0a:
 // the answer's shape, answering nothing, so its oracle lands red by name).
 pub mod crt_helpers;
+// Task R21: one function run on synthetic inputs and reported (VectRE's
+// R21), behind the off-by-default `oracle` feature (slice S0: the
+// vocabulary; the environment and the doors are S1's).
+#[cfg(feature = "oracle")]
+pub mod function_probe;
 #[doc(hidden)]
 pub use loader_written::{classify_differences_for_oracle, loader_written_ranges_for_oracle};
 

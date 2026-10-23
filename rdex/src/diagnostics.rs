@@ -294,6 +294,18 @@
 //! | `PE0333` | `crt-helper-name-disagrees` | Degraded | [`CertificateOutcome::finding`](crate::crt_helpers::CertificateOutcome::finding), [`crt_helpers`](crate::crt_helpers::crt_helpers) — a name gives a body a CRT helper role and a run of its certificate left the role's contract: the identity is kept, no effect is reported (task R22) |
 //! | `PE0334` | `crt-helper-ceiling` | Degraded | [`crt_helpers`](crate::crt_helpers::crt_helpers) — a per-shape candidate cap, the per-image certificate step budget or the code scan's byte budget reached: the limit, the count, and the answer is partial (task R22 S2) |
 //! | `PE0335` | `crt-helper-certificate-budget` | Degraded | [`crt_helpers`](crate::crt_helpers::crt_helpers) — a certificate run reached `MAX_CERTIFICATE_STEPS` or `MAX_CERTIFICATE_PAGES`, or the sandbox had no room or its arithmetic did not fit (a typed `RunLimit`): the body is not certified, and the answer is partial (`CrtHelpersPartialReason::CertificateBudget`); or an input the certificate needs is absent from the image (the load config states no `SecurityCookie`): a named body is answered by name, and the answer is complete (task R22 S2, fix round 1) |
+//! | `PE0336` | `probe-stopped-at-unmodelled-import` | Note | `function_probe` (feature `oracle`) — a probe run ended at an import with no model (`StoppedAtUnmodelledImport`): the name, every candidate library, and whether the exception dispatcher made the call (task R21) |
+//! | `PE0337` | `probe-step-limit` | Degraded | `function_probe` — a probe run reached its instruction budget (`StepLimit`): the run was not seen to its end, no verdict on the function (task R21) |
+//! | `PE0338` | `probe-continued-unchecked` | Degraded | `function_probe` — the first call a `ContinueUnchecked` run continued past with a placeholder: the step from which the run's facts are `Candidate` (task R21) |
+//! | `PE0339` | `probe-continue-refused` | Note | `function_probe` — `ContinueUnchecked` was asked and refused: the x86 callee pop unknown or ambiguous, or the unchecked-call cap reached (task R21) |
+//! | `PE0340` | `probe-writes-truncated` | Degraded | `function_probe` — a report's write list reached `max_writes_recorded`: the count past it (task R21) |
+//! | `PE0341` | `probe-calls-truncated` | Degraded | `function_probe` — a report's call list reached `max_calls_recorded`: the count past it (task R21) |
+//! | `PE0342` | `probe-crt-contract-applied` | Note | `function_probe` — a call stepped over by an R22 CRT helper contract: its kind and tier (task R21) |
+//! | `PE0343` | `probe-engine-stopped` | Degraded | `function_probe` — a probe run ended by an engine error that is none of the typed endings (`EngineStopped`) (task R21) |
+//! | `PE0344` | `probe-work-limit` | Degraded | `function_probe` — a probe run reached `max_bytes_written` or `max_accesses` (`WorkLimit`, the bound named), typically inside a REP string instruction, read-only forms included: no verdict on the function (task R21) |
+//! | `PE0345` | `probe-environment-refused` | Note | `function_probe` — a probe run asked the environment for what it does not model (`EnvironmentRefused`): an unmodelled PEB field read or an unbound syscall, with what was asked (task R21) |
+//! | `PE0346` | `probe-contract-refused` | Note | `function_probe` — a CRT helper contract was not applied: its precondition failed, or two helpers put different contracts on one slot; the run ends as an unmodelled import naming the slot (task R21) |
+//! | `PE0347` | `probe-stopped-at-unbound-slot` | Note | `function_probe` — a dump IAT slot whose original target is outside every module, at no export, or an export that jumps out of its module (`StoppedAtUnboundSlot`): the slot, the target and the reason, no name (task R21) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:
@@ -1305,6 +1317,30 @@ pub const CRT_HELPER_NAME_DISAGREES: &str = "PE0333";
 pub const CRT_HELPER_CEILING: &str = "PE0334";
 /// `PE0335`. A CRT helper certificate run reached its own budget.
 pub const CRT_HELPER_CERTIFICATE_BUDGET: &str = "PE0335";
+/// `PE0336`. A probe run stopped at an import with no model.
+pub const PROBE_STOPPED_AT_UNMODELLED_IMPORT: &str = "PE0336";
+/// `PE0337`. A probe run reached its instruction budget.
+pub const PROBE_STEP_LIMIT: &str = "PE0337";
+/// `PE0338`. A probe run continued past an unmodelled call with a placeholder.
+pub const PROBE_CONTINUED_UNCHECKED: &str = "PE0338";
+/// `PE0339`. A probe's `ContinueUnchecked` was refused.
+pub const PROBE_CONTINUE_REFUSED: &str = "PE0339";
+/// `PE0340`. A probe report's write list was truncated.
+pub const PROBE_WRITES_TRUNCATED: &str = "PE0340";
+/// `PE0341`. A probe report's call list was truncated.
+pub const PROBE_CALLS_TRUNCATED: &str = "PE0341";
+/// `PE0342`. A probe stepped over a call by a CRT helper contract.
+pub const PROBE_CRT_CONTRACT_APPLIED: &str = "PE0342";
+/// `PE0343`. A probe run ended by an untyped engine error.
+pub const PROBE_ENGINE_STOPPED: &str = "PE0343";
+/// `PE0344`. A probe run reached a work bound (bytes written or accesses).
+pub const PROBE_WORK_LIMIT: &str = "PE0344";
+/// `PE0345`. A probe run asked the environment for what it does not model.
+pub const PROBE_ENVIRONMENT_REFUSED: &str = "PE0345";
+/// `PE0346`. A probe's CRT helper contract was not applied.
+pub const PROBE_CONTRACT_REFUSED: &str = "PE0346";
+/// `PE0347`. A probe run stopped at a dump IAT slot it could not name.
+pub const PROBE_STOPPED_AT_UNBOUND_SLOT: &str = "PE0347";
 
 /// The `PE0xxx` table, in code order — the module doc's table as data, so a
 /// test can hold the two to each other and a consumer can list what a code
@@ -2606,6 +2642,66 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: CRT_HELPER_CERTIFICATE_BUDGET,
         name: "crt-helper-certificate-budget",
         severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_STOPPED_AT_UNMODELLED_IMPORT,
+        name: "probe-stopped-at-unmodelled-import",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PROBE_STEP_LIMIT,
+        name: "probe-step-limit",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_CONTINUED_UNCHECKED,
+        name: "probe-continued-unchecked",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_CONTINUE_REFUSED,
+        name: "probe-continue-refused",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PROBE_WRITES_TRUNCATED,
+        name: "probe-writes-truncated",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_CALLS_TRUNCATED,
+        name: "probe-calls-truncated",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_CRT_CONTRACT_APPLIED,
+        name: "probe-crt-contract-applied",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PROBE_ENGINE_STOPPED,
+        name: "probe-engine-stopped",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_WORK_LIMIT,
+        name: "probe-work-limit",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_ENVIRONMENT_REFUSED,
+        name: "probe-environment-refused",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PROBE_CONTRACT_REFUSED,
+        name: "probe-contract-refused",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: PROBE_STOPPED_AT_UNBOUND_SLOT,
+        name: "probe-stopped-at-unbound-slot",
+        severities: &[Severity::Note],
     },
 ];
 

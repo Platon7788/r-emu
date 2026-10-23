@@ -2251,6 +2251,93 @@ pub(crate) const MAX_DUMP_SMALL_LIST: usize = 1 << 18;
 /// internal table, and a module past it is named by its `PE0278` note.
 pub(crate) const MAX_LOADER_WRITTEN_RANGES: usize = 1 << 21;
 
+// Task R21: `rdex::function_probe` (behind the `oracle` feature). The
+// defaults of the probe's caller-set limits, each with the ceiling above
+// which a caller's value is refused (`ProbeRefusal::LimitAboveCeiling`,
+// before any run), and the probe's fixed bounds. Not `MAX_*`-named because
+// they are a probe's work bounds, not reader allocation caps; they live here
+// so the ceilings census can enumerate them all the same. Dated 2026-10-23
+// (the R21 design, revision 4).
+
+/// The default instruction budget of one probe run: 20,000, VectRE's own
+/// summary fuel (`VECTRE_SUMMARY_FUEL`), so the reach rdex reports compares
+/// like with like with the consumer's 2,603 of 9,546 runs. A run that
+/// reaches it ends `StepLimit`, which is no verdict on the function.
+///
+/// Enforced by `function_probe` (the probe's `on_code`).
+pub const PROBE_MAX_STEPS: u64 = 20_000;
+
+/// The highest `max_steps` a caller may set: 10,000,000, 500 times the
+/// default. The probe's per-run model log grows at most one entry per step,
+/// so this ceiling is what bounds it, and with it the report's memory.
+pub const PROBE_MAX_STEPS_CEILING: u64 = 10_000_000;
+
+/// The default bound on bytes one probe run writes: 1 MiB. A REP string
+/// instruction counts as one step however many elements it writes, so the
+/// step budget alone does not bound REP work; a function that writes more
+/// than a mebibyte on synthetic inputs is not a summary case. Reaching it
+/// ends the run `WorkLimit { bound: BytesWritten }`.
+///
+/// Enforced by `function_probe` (the probe's `on_mem_write`).
+pub const PROBE_MAX_BYTES_WRITTEN: u64 = 1 << 20;
+
+/// The highest `max_bytes_written` a caller may set: 1 GiB.
+pub const PROBE_MAX_BYTES_WRITTEN_CEILING: u64 = 1 << 30;
+
+/// The default bound on data accesses (reads and writes, one per element of
+/// a REP form) of one probe run: 2^20. It counts iterations, not bytes: the
+/// read-only forms (`repne scasb` with `rcx = -1`, the classic `strlen`)
+/// write nothing, so only this bound stops them. 20,000 ordinary steps make
+/// a few tens of thousands of accesses, so it bites only on REP work.
+/// Reaching it ends the run `WorkLimit { bound: Accesses }`.
+///
+/// Enforced by `function_probe` (the probe's `on_mem_read` and
+/// `on_mem_write`).
+pub const PROBE_MAX_ACCESSES: u64 = 1 << 20;
+
+/// The highest `max_accesses` a caller may set: 2^30.
+pub const PROBE_MAX_ACCESSES_CEILING: u64 = 1 << 30;
+
+/// The default number of coalesced write ranges one report lists: 4,096;
+/// past it the report counts them (`writes_truncated`, `PE0340`), so the
+/// report's size stays linear in the cap.
+pub const PROBE_MAX_WRITES_RECORDED: usize = 4_096;
+
+/// The highest `max_writes_recorded` a caller may set: 2^20.
+pub const PROBE_MAX_WRITES_RECORDED_CEILING: usize = 1 << 20;
+
+/// The default number of calls one report lists: 1,024; past it the report
+/// counts them (`calls_truncated`, `PE0341`).
+pub const PROBE_MAX_CALLS_RECORDED: usize = 1_024;
+
+/// The highest `max_calls_recorded` a caller may set: 2^20.
+pub const PROBE_MAX_CALLS_RECORDED_CEILING: usize = 1 << 20;
+
+/// The most unmodelled imports one run continues past with a placeholder
+/// under `ContinueUnchecked`: 16. The 17th ends the run (`PE0339`), which
+/// bounds how far a run built on placeholders can go.
+pub const PROBE_MAX_UNCHECKED_CALLS: u32 = 16;
+
+/// The most argument slots a probe input may carry: 32. Above it the probe
+/// refuses (`TooManyArguments`); the argument slots also index the probe
+/// arena's scratch pages (slot `80 + j`), so the bound sizes the arena.
+pub const PROBE_MAX_ARG_SLOTS: usize = 32;
+
+/// The most sentinel stack words a probe input may ask for: 64. It keeps
+/// the plain sentinel formula collision-free and sizes the arena's stack
+/// slots (`16 + k`).
+pub const PROBE_MAX_STACK_WORDS: u16 = 64;
+
+/// The most forwarder steps and own-IAT stub hops followed when naming a
+/// dump's IAT slot or deriving an x86 import's pop: 4. A chain past it is
+/// `ExportRedirected` (naming) or an unknown pop (derivation).
+pub const PROBE_MAX_FORWARD_HOPS: u8 = 4;
+
+/// The most instructions the bounded decode of one export walks when it
+/// derives an x86 import's stack pop: 4,096, each address once. A hostile
+/// export costs at most this; the bound reached makes the pop unknown.
+pub const PROBE_POP_DECODE_MAX_INSTRUCTIONS: usize = 4_096;
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};

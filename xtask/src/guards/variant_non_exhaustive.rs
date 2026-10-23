@@ -14,11 +14,13 @@
 
 use crate::util::workspace_root;
 
-/// The files whose every public enum is held, all of them 2a1's.
+/// The files whose every public enum is held: 2a1's, and task R21's probe
+/// (its design makes every struct and struct variant `#[non_exhaustive]`).
 const WHOLE_FILES: &[&str] = &[
     "rdex/src/process_snapshot.rs",
     "rdex/src/origin.rs",
     "rdex/src/piece_memory.rs",
+    "rdex/src/function_probe.rs",
 ];
 
 /// Variants 2a1 added to older enums elsewhere: `(file, variant)`.
