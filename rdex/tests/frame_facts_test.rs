@@ -800,9 +800,12 @@ fn a_chain_cycle_is_refused() {
 #[test]
 fn a_chain_past_the_depth_cap_is_refused() {
     let mut memory = memory();
-    // MAX_CHAIN_DEPTH + 2 distinct infos, each chaining to the next.
+    // MAX_CHAIN_DEPTH + 2 distinct infos, each chaining to the next but the
+    // last, which ends the chain: one link past the deepest the unwinder
+    // follows, and no further (build slot, probe 5: a chain that ran on
+    // past the cap was refused by a cap one deeper too).
     let links = MAX_CHAIN_DEPTH + 2;
-    for index in 0..links as u32 {
+    for index in 0..links as u32 - 1 {
         let next = entry(0x1000, 0x1040, 0x4000 + 0x20 * (index + 1));
         put(
             &mut memory,
@@ -810,6 +813,11 @@ fn a_chain_past_the_depth_cap_is_refused() {
             &info(1, UNW_FLAG_CHAININFO, 0, (0, 0), &[], &entry_bytes(&next)),
         );
     }
+    put(
+        &mut memory,
+        0x4000 + 0x20 * (links as u32 - 1),
+        &info(1, 0, 1, (0, 0), &[push(1, RBX)], &[]),
+    );
     let error = refusal(&memory, BASE, entry(0x1000, 0x1040, 0x4000));
     assert!(
         matches!(error, FrameFactsError::ChainTooDeep { max, .. } if max == MAX_CHAIN_DEPTH),
