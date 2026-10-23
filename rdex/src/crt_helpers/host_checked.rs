@@ -46,6 +46,7 @@ pub(crate) const HOST_CHECKED: &[(&str, &str, &str)] = &[
     ("CODE32", "Sub_EAX_imm32", "-"),
     ("CODE32", "Sub_r32_rm32", "-"),
     ("CODE32", "Sub_rm32_imm32", "-"),
+    ("CODE32", "Sub_rm32_r32", "-"),
     ("CODE32", "Test_rm32_r32", "-"),
     ("CODE32", "Xchg_r32_EAX", "-"),
     ("CODE64", "Add_rm64_imm8", "-"),

@@ -19,8 +19,10 @@
 //!   ([`NTDLL_REFERENCE_EXPORTS`]) from the export table, and each must
 //!   certify as the role its name gives through `crt_helpers::certify_at`.
 //! * **L2**: `crt_helpers.c`, `crt_helpers.cpp` and `crt_lookalikes.c`
-//!   built by `cl.exe` x64 and x86 over the flag matrix ([`l2_matrix`]),
-//!   with their full PDBs.
+//!   built x64 and x86 over the flag matrix ([`l2_matrix`]), with their
+//!   full PDBs, by every toolchain of [`L2_TOOLCHAINS`] (slice S0c): MSVC
+//!   14.44, 14.51 and 14.52 through `cxx_fixture`'s direct path builder,
+//!   and clang-cl pinned to LLVM 22. Floors and tallies are per toolchain.
 //!
 //! Each L1 and L2 image is answered twice. **Named**: the image's names and
 //! the PDB's as the caller's symbols. **Blind**: `ignore_image_names(true)`
@@ -109,9 +111,11 @@
 //! # Host requirements
 //!
 //! Windows on x86-64, the `pdb-symbols` feature, the PDBs of the 25 images
-//! in the local symbol store, and `cl.exe` for both widths.
+//! in the local symbol store, the MSVC toolsets 14.44, 14.51 and 14.52 for
+//! both widths, and clang-cl 22 at the stock LLVM path.
 //! `RDEX_REQUIRE_CRT_HELPERS_ORACLE=1` turns every skip into a failure
-//! naming this variable; `cargo xtask gate` sets it.
+//! naming this variable — a missing toolchain by its tag and what was
+//! looked for; `cargo xtask gate` sets it.
 
 mod cxx_fixture;
 mod host_files;
@@ -626,131 +630,1066 @@ const RECALL_FLOOR: f64 = 1.0;
 /// that stopped calling a helper, a Windows build that dropped one, or an
 /// oracle change that stopped seeing it). Named: every PDB-named body
 /// outside `kernel-contract`, `folded` and `import-thunk`, plus the role
-/// imports; blind: the `anchored` bodies.
+/// imports; blind: the `anchored` bodies. Per toolchain (slice S0c): L1's
+/// is [`L1_TOOLCHAIN`], L2's each of [`L2_TOOLCHAINS`], so a toolchain
+/// that loses an instance is red even when another gains one. The test
+/// prints the measured rows in this table's form.
 ///
-/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.51.36231, the toolset find_tool yields on this host)
+/// clang-cl x64 has 2 of each GS handler where MSVC has 8, 6, 3 and 1: its
+/// own `/GS` frames name no `__GSHandlerCheck*` in their `UNWIND_INFO`
+/// (the epilogue's cookie check alone), so the only handlers in its builds
+/// are the static CRT's own, in the `/MT` and `/MTd` rows, and never the
+/// `_EH4` one (clang-cl emits no `__CxxFrameHandler4`).
+///
+/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.44.35207 (cl 19.44.35229), 14.51.36231 (19.51.36260) and 14.52.36725 (19.52.36725), and clang-cl 22.1.8 on MSVC 14.51.36231's libraries; the three MSVC toolsets measured the same counts)
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-const MIN_DENOMINATORS: &[(Leg, Pass, Width, Role, usize)] = &[
-    (Leg::L1, Pass::Named, Width::X64, Role::StackProbe, 16),
+const MIN_DENOMINATORS: &[(Leg, &str, Pass, Width, Role, usize)] = &[
     (
         Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X64,
+        Role::StackProbe,
+        16,
+    ),
+    (
+        Leg::L1,
+        "windows",
         Pass::Named,
         Width::X64,
         Role::SecurityCheckCookie,
         15,
     ),
-    (Leg::L1, Pass::Named, Width::X64, Role::ReportGsFailure, 15),
-    (Leg::L1, Pass::Named, Width::X64, Role::GsHandlerCheck, 15),
     (
         Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X64,
+        Role::ReportGsFailure,
+        15,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheck,
+        15,
+    ),
+    (
+        Leg::L1,
+        "windows",
         Pass::Named,
         Width::X64,
         Role::GsHandlerCheckSeh,
         12,
     ),
-    (Leg::L1, Pass::Named, Width::X64, Role::GsHandlerCheckEh, 2),
-    (Leg::L1, Pass::Named, Width::X64, Role::GsHandlerCheckEh4, 7),
-    (Leg::L1, Pass::Named, Width::X86, Role::AllocaProbe, 7),
-    (Leg::L1, Pass::Named, Width::X86, Role::AllocaProbe8, 4),
-    (Leg::L1, Pass::Named, Width::X86, Role::AllocaProbe16, 4),
     (
         Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        2,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        7,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe,
+        7,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe8,
+        4,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe16,
+        4,
+    ),
+    (
+        Leg::L1,
+        "windows",
         Pass::Named,
         Width::X86,
         Role::SecurityCheckCookie,
         6,
     ),
-    (Leg::L1, Pass::Named, Width::X86, Role::ReportGsFailure, 6),
-    (Leg::L1, Pass::Blind, Width::X64, Role::StackProbe, 11),
     (
         Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X86,
+        Role::ReportGsFailure,
+        6,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X64,
+        Role::StackProbe,
+        11,
+    ),
+    (
+        Leg::L1,
+        "windows",
         Pass::Blind,
         Width::X64,
         Role::SecurityCheckCookie,
         14,
     ),
-    (Leg::L1, Pass::Blind, Width::X64, Role::ReportGsFailure, 15),
-    (Leg::L1, Pass::Blind, Width::X64, Role::GsHandlerCheck, 15),
     (
         Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X64,
+        Role::ReportGsFailure,
+        15,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheck,
+        15,
+    ),
+    (
+        Leg::L1,
+        "windows",
         Pass::Blind,
         Width::X64,
         Role::GsHandlerCheckSeh,
         12,
     ),
-    (Leg::L1, Pass::Blind, Width::X64, Role::GsHandlerCheckEh, 2),
-    (Leg::L1, Pass::Blind, Width::X64, Role::GsHandlerCheckEh4, 7),
-    (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe, 3),
-    (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe16, 2),
     (
         Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        2,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        7,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe,
+        3,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe16,
+        2,
+    ),
+    (
+        Leg::L1,
+        "windows",
         Pass::Blind,
         Width::X86,
         Role::SecurityCheckCookie,
         6,
     ),
-    (Leg::L1, Pass::Blind, Width::X86, Role::ReportGsFailure, 6),
-    (Leg::L2, Pass::Named, Width::X64, Role::StackProbe, 9),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X86,
+        Role::ReportGsFailure,
+        6,
+    ),
     (
         Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
         Pass::Named,
         Width::X64,
         Role::SecurityCheckCookie,
         8,
     ),
-    (Leg::L2, Pass::Named, Width::X64, Role::ReportGsFailure, 8),
-    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheck, 8),
-    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheckSeh, 6),
-    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheckEh, 3),
-    (Leg::L2, Pass::Named, Width::X64, Role::GsHandlerCheckEh4, 1),
-    (Leg::L2, Pass::Named, Width::X86, Role::StackProbe, 2),
-    (Leg::L2, Pass::Named, Width::X86, Role::AllocaProbe, 9),
-    (Leg::L2, Pass::Named, Width::X86, Role::AllocaProbe8, 7),
-    (Leg::L2, Pass::Named, Width::X86, Role::AllocaProbe16, 7),
     (
         Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheck,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
         Pass::Named,
         Width::X86,
         Role::SecurityCheckCookie,
         11,
     ),
-    (Leg::L2, Pass::Named, Width::X86, Role::ReportGsFailure, 11),
-    (Leg::L2, Pass::Blind, Width::X64, Role::StackProbe, 9),
     (
         Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
         Pass::Blind,
         Width::X64,
         Role::SecurityCheckCookie,
         8,
     ),
-    (Leg::L2, Pass::Blind, Width::X64, Role::ReportGsFailure, 8),
-    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheck, 6),
-    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheckSeh, 6),
-    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheckEh, 3),
-    (Leg::L2, Pass::Blind, Width::X64, Role::GsHandlerCheckEh4, 1),
-    (Leg::L2, Pass::Blind, Width::X86, Role::StackProbe, 2),
-    (Leg::L2, Pass::Blind, Width::X86, Role::AllocaProbe, 9),
-    (Leg::L2, Pass::Blind, Width::X86, Role::AllocaProbe8, 7),
-    (Leg::L2, Pass::Blind, Width::X86, Role::AllocaProbe16, 7),
     (
         Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheck,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
         Pass::Blind,
         Width::X86,
         Role::SecurityCheckCookie,
         8,
     ),
-    (Leg::L2, Pass::Blind, Width::X86, Role::ReportGsFailure, 11),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheck,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        3,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        1,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Named,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheck,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        3,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        1,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Pass::Blind,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheck,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        3,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        1,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Named,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheck,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        3,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        1,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Pass::Blind,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheck,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        3,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        1,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Named,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::StackProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheck,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckSeh,
+        6,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh,
+        3,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+        1,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X86,
+        Role::StackProbe,
+        2,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe,
+        9,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe8,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X86,
+        Role::SecurityCheckCookie,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Pass::Blind,
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+    ),
 ];
 
-/// The (leg, pass, width, role) rows with no instance at all: exactly
-/// these, both ways. L1 has no x86 balanced probe (MSVC x86 has none, and
-/// no MinGW image is in the leg), and SysWOW64's four `_alloca_probe_8`
-/// bodies are never called, so the blind pass has no anchored one.
+/// The (leg, toolchain, pass, width, role) rows with no instance at all:
+/// exactly these, both ways. L1 has no x86 balanced probe (MSVC x86 has
+/// none, and no MinGW image is in the leg), and SysWOW64's four
+/// `_alloca_probe_8` bodies are never called, so the blind pass has no
+/// anchored one. clang-cl has no `__GSHandlerCheck_EH4`: it emits no
+/// `__CxxFrameHandler4`, and the static CRT objects its `/MT` builds link
+/// do not carry that handler either ([`MIN_DENOMINATORS`]).
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
-    (Leg::L1, Pass::Named, Width::X86, Role::StackProbe),
-    (Leg::L1, Pass::Blind, Width::X86, Role::StackProbe),
-    (Leg::L1, Pass::Blind, Width::X86, Role::AllocaProbe8),
+const NOT_COVERED_BY_LEG: &[(Leg, &str, Pass, Width, Role)] = &[
+    (
+        Leg::L1,
+        "windows",
+        Pass::Named,
+        Width::X86,
+        Role::StackProbe,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X86,
+        Role::StackProbe,
+    ),
+    (
+        Leg::L1,
+        "windows",
+        Pass::Blind,
+        Width::X86,
+        Role::AllocaProbe8,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Named,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Pass::Blind,
+        Width::X64,
+        Role::GsHandlerCheckEh4,
+    ),
 ];
 
 /// The fewest PDB-named bodies (outside the kernel images, the folded
@@ -768,26 +1707,228 @@ const NOT_COVERED_BY_LEG: &[(Leg, Pass, Width, Role)] = &[
 /// growing silently: a body that falls from observed to inferred is red
 /// there. The bodies no certificate answers are [`NOT_CERTIFIABLE`].
 ///
-/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle certifies -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.51.36231)
+/// Per toolchain (slice S0c), as [`MIN_DENOMINATORS`]: on L2 every body of
+/// every toolchain certified with an observed effect, the same counts on
+/// each. The test prints the measured rows in this table's form.
+///
+/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle certifies -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.44.35207, 14.51.36231 and 14.52.36725, and clang-cl 22.1.8 on MSVC 14.51.36231's libraries)
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-const MIN_CERTIFIED: &[(Leg, Width, Role, usize, usize)] = &[
-    (Leg::L1, Width::X64, Role::StackProbe, 12, 12),
-    (Leg::L1, Width::X64, Role::SecurityCheckCookie, 14, 14),
-    (Leg::L1, Width::X64, Role::ReportGsFailure, 14, 6),
-    (Leg::L1, Width::X86, Role::AllocaProbe, 3, 3),
-    (Leg::L1, Width::X86, Role::AllocaProbe8, 4, 3),
-    (Leg::L1, Width::X86, Role::AllocaProbe16, 4, 3),
-    (Leg::L1, Width::X86, Role::SecurityCheckCookie, 6, 6),
-    (Leg::L1, Width::X86, Role::ReportGsFailure, 6, 2),
-    (Leg::L2, Width::X64, Role::StackProbe, 9, 9),
-    (Leg::L2, Width::X64, Role::SecurityCheckCookie, 8, 8),
-    (Leg::L2, Width::X64, Role::ReportGsFailure, 8, 8),
-    (Leg::L2, Width::X86, Role::StackProbe, 2, 2),
-    (Leg::L2, Width::X86, Role::AllocaProbe, 9, 9),
-    (Leg::L2, Width::X86, Role::AllocaProbe8, 7, 7),
-    (Leg::L2, Width::X86, Role::AllocaProbe16, 7, 7),
-    (Leg::L2, Width::X86, Role::SecurityCheckCookie, 11, 11),
-    (Leg::L2, Width::X86, Role::ReportGsFailure, 11, 11),
+const MIN_CERTIFIED: &[(Leg, &str, Width, Role, usize, usize)] = &[
+    (Leg::L1, "windows", Width::X64, Role::StackProbe, 12, 12),
+    (
+        Leg::L1,
+        "windows",
+        Width::X64,
+        Role::SecurityCheckCookie,
+        14,
+        14,
+    ),
+    (Leg::L1, "windows", Width::X64, Role::ReportGsFailure, 14, 6),
+    (Leg::L1, "windows", Width::X86, Role::AllocaProbe, 3, 3),
+    (Leg::L1, "windows", Width::X86, Role::AllocaProbe8, 4, 3),
+    (Leg::L1, "windows", Width::X86, Role::AllocaProbe16, 4, 3),
+    (
+        Leg::L1,
+        "windows",
+        Width::X86,
+        Role::SecurityCheckCookie,
+        6,
+        6,
+    ),
+    (Leg::L1, "windows", Width::X86, Role::ReportGsFailure, 6, 2),
+    (Leg::L2, "clang-cl-22", Width::X64, Role::StackProbe, 9, 9),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+        8,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+        8,
+    ),
+    (Leg::L2, "clang-cl-22", Width::X86, Role::StackProbe, 2, 2),
+    (Leg::L2, "clang-cl-22", Width::X86, Role::AllocaProbe, 9, 9),
+    (Leg::L2, "clang-cl-22", Width::X86, Role::AllocaProbe8, 7, 7),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Width::X86,
+        Role::AllocaProbe16,
+        7,
+        7,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+        11,
+    ),
+    (
+        Leg::L2,
+        "clang-cl-22",
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+        11,
+    ),
+    (Leg::L2, "msvc-14.44", Width::X64, Role::StackProbe, 9, 9),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+        8,
+    ),
+    (Leg::L2, "msvc-14.44", Width::X86, Role::StackProbe, 2, 2),
+    (Leg::L2, "msvc-14.44", Width::X86, Role::AllocaProbe, 9, 9),
+    (Leg::L2, "msvc-14.44", Width::X86, Role::AllocaProbe8, 7, 7),
+    (Leg::L2, "msvc-14.44", Width::X86, Role::AllocaProbe16, 7, 7),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.44",
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+        11,
+    ),
+    (Leg::L2, "msvc-14.51", Width::X64, Role::StackProbe, 9, 9),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+        8,
+    ),
+    (Leg::L2, "msvc-14.51", Width::X86, Role::StackProbe, 2, 2),
+    (Leg::L2, "msvc-14.51", Width::X86, Role::AllocaProbe, 9, 9),
+    (Leg::L2, "msvc-14.51", Width::X86, Role::AllocaProbe8, 7, 7),
+    (Leg::L2, "msvc-14.51", Width::X86, Role::AllocaProbe16, 7, 7),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.51",
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+        11,
+    ),
+    (Leg::L2, "msvc-14.52", Width::X64, Role::StackProbe, 9, 9),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Width::X64,
+        Role::SecurityCheckCookie,
+        8,
+        8,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Width::X64,
+        Role::ReportGsFailure,
+        8,
+        8,
+    ),
+    (Leg::L2, "msvc-14.52", Width::X86, Role::StackProbe, 2, 2),
+    (Leg::L2, "msvc-14.52", Width::X86, Role::AllocaProbe, 9, 9),
+    (Leg::L2, "msvc-14.52", Width::X86, Role::AllocaProbe8, 7, 7),
+    (Leg::L2, "msvc-14.52", Width::X86, Role::AllocaProbe16, 7, 7),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Width::X86,
+        Role::SecurityCheckCookie,
+        11,
+        11,
+    ),
+    (
+        Leg::L2,
+        "msvc-14.52",
+        Width::X86,
+        Role::ReportGsFailure,
+        11,
+        11,
+    ),
+];
+
+/// How each L2 toolchain's failure report ends at each width, as its cookie
+/// check's mismatch run judged it (ruling C): exactly these, both ways, so
+/// a toolset whose report changes its ending is red by name rather than
+/// still green under another exit. A difference between toolchains is
+/// recorded here, not papered over: MSVC 14.44's `__report_gsfailure`
+/// tests `IsProcessorFeaturePresent(PF_FASTFAIL_AVAILABLE)` first (E2, the
+/// exit stays unresolved), while 14.51's and 14.52's, and clang-cl's on
+/// 14.51's libraries, fast-fail at once (E1, `int 29h` with code 2).
+///
+/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle l2_every -- --nocapture
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const L2_REPORT_EXITS: &[(&str, Width, &str)] = &[
+    (
+        "clang-cl-22",
+        Width::X64,
+        "no return at int 29h with code 2",
+    ),
+    (
+        "clang-cl-22",
+        Width::X86,
+        "no return at int 29h with code 2",
+    ),
+    (
+        "msvc-14.44",
+        Width::X64,
+        "unresolved at KERNEL32.dll!IsProcessorFeaturePresent",
+    ),
+    (
+        "msvc-14.44",
+        Width::X86,
+        "unresolved at KERNEL32.dll!IsProcessorFeaturePresent",
+    ),
+    ("msvc-14.51", Width::X64, "no return at int 29h with code 2"),
+    ("msvc-14.51", Width::X86, "no return at int 29h with code 2"),
+    ("msvc-14.52", Width::X64, "no return at int 29h with code 2"),
+    ("msvc-14.52", Width::X86, "no return at int 29h with code 2"),
 ];
 
 /// The user-mode PDB-named bodies no certificate can answer, each with a
@@ -827,13 +1968,99 @@ const NTDLL_REFERENCE_EXPORTS: &[(Width, &str)] = &[
     (Width::X86, "_chkstk"),
 ];
 
-/// The L2 matrix on the toolset `find_tool` yields: (source, build, label).
-/// Slice S0c adds the other MSVC toolsets and clang-cl.
+/// The toolchain of every L1 image: the Windows build's own.
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
-fn l2_matrix() -> Vec<(&'static str, cxx_fixture::Target, String)> {
-    use cxx_fixture::Target;
+const L1_TOOLCHAIN: &str = "windows";
+
+/// The L2 toolchains (slice S0c): every MSVC toolset of
+/// `cxx_fixture::MSVC_TOOLSETS` through the direct path builder, and the
+/// pinned clang-cl (LLVM 22, on the MSVC libraries of
+/// `cxx_fixture::CLANG_CL_MSVC_TOOLSET`, linked by `lld-link`): the tag,
+/// the x64 base and the x86 base. A host without one is refused by name
+/// under the strict variable.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+const L2_TOOLCHAINS: [(&str, cxx_fixture::Target, cxx_fixture::Target); 4] = {
+    use cxx_fixture::{MSVC_TOOLSETS, Target};
+    [
+        (
+            "msvc-14.44",
+            Target::MSVC_X64.with_msvc_toolset(MSVC_TOOLSETS[0]),
+            Target::MSVC_X86.with_msvc_toolset(MSVC_TOOLSETS[0]),
+        ),
+        (
+            "msvc-14.51",
+            Target::MSVC_X64.with_msvc_toolset(MSVC_TOOLSETS[1]),
+            Target::MSVC_X86.with_msvc_toolset(MSVC_TOOLSETS[1]),
+        ),
+        (
+            "msvc-14.52",
+            Target::MSVC_X64.with_msvc_toolset(MSVC_TOOLSETS[2]),
+            Target::MSVC_X86.with_msvc_toolset(MSVC_TOOLSETS[2]),
+        ),
+        ("clang-cl-22", Target::CLANG_CL_X64, Target::CLANG_CL_X86),
+    ]
+};
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn the_l2_toolchains_are_the_listed_toolsets_and_the_clang_cl_pin() {
+    let msvc: Vec<String> = L2_TOOLCHAINS
+        .iter()
+        .filter_map(|(tag, x64, x86)| {
+            assert_eq!(x64.msvc_toolset, x86.msvc_toolset, "{tag}");
+            tag.strip_prefix("msvc-").map(|toolset| {
+                assert_eq!(x64.msvc_toolset, Some(toolset), "{tag}");
+                toolset.to_string()
+            })
+        })
+        .collect();
+    assert_eq!(msvc, cxx_fixture::MSVC_TOOLSETS);
+    let clang = L2_TOOLCHAINS
+        .iter()
+        .find(|(tag, ..)| tag.starts_with("clang-cl-"))
+        .expect("a clang-cl row");
+    assert!(
+        cxx_fixture::CLANG_CL_MAJOR.ends_with(&format!(" {}.", &clang.0["clang-cl-".len()..])),
+        "the clang-cl tag names the pinned major"
+    );
+}
+
+/// The L2 matrix: every toolchain of [`L2_TOOLCHAINS`] over the same
+/// sources and flags: (source, build, label, toolchain tag). The label
+/// leads with the tag.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn l2_matrix() -> Vec<(&'static str, cxx_fixture::Target, String, &'static str)> {
     let mut matrix = Vec::new();
-    for (base, width) in [(Target::MSVC_X64, "x64"), (Target::MSVC_X86, "x86")] {
+    for &(tag, x64, x86) in &L2_TOOLCHAINS {
+        for (source, target, label) in l2_builds(x64, x86) {
+            matrix.push((source, target, format!("{tag} {label}"), tag));
+        }
+    }
+    matrix
+}
+
+/// One toolchain's builds: (source, build, label without the toolchain).
+///
+/// The same rows for every toolchain, with one spelling difference: on
+/// clang-cl the `/INCREMENTAL` row turns the guard off at the link only,
+/// because clang-cl hands a compile-side `/guard:cf-` to `lld-link` as
+/// `-guard:cf-`, which `lld-link` refuses (measured, LLVM 22.1.8).
+/// `lld-link` builds no incremental-link thunks, so on clang-cl that row
+/// is an `/Od` build without the guard, not an ILT one; and clang-cl has
+/// no `__CxxFrameHandler4`, so its `/d2FH4-` row is its default.
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+fn l2_builds(
+    x64: cxx_fixture::Target,
+    x86: cxx_fixture::Target,
+) -> Vec<(&'static str, cxx_fixture::Target, String)> {
+    use cxx_fixture::{Target, Toolchain};
+    let mut matrix = Vec::new();
+    for (base, width) in [(x64, "x64"), (x86, "x86")] {
+        let clang_cl = matches!(
+            base.toolchain,
+            Toolchain::ClangClX64 | Toolchain::ClangClX86
+        );
+        let unguarded: &'static [&'static str] = if clang_cl { &[] } else { &["/guard:cf-"] };
         let c: [(Target, &str); 7] = [
             (base, "/Od"),
             (base.optimized(), "/O2"),
@@ -842,7 +2069,7 @@ fn l2_matrix() -> Vec<(&'static str, cxx_fixture::Target, String)> {
             (base.optimized().with_flags(&["/GS-"], &[]), "/O2 /GS-"),
             (base.with_flags(&["/Gs0"], &[]), "/Od /Gs0"),
             (
-                base.with_flags(&["/guard:cf-"], &["/GUARD:NO", "/INCREMENTAL"]),
+                base.with_flags(unguarded, &["/GUARD:NO", "/INCREMENTAL"]),
                 "/Od /INCREMENTAL",
             ),
         ];
@@ -969,6 +2196,9 @@ mod oracle {
         kernel: bool,
         /// Which fixture source, for L2 (`None` on L1).
         source: Option<&'static str>,
+        /// The toolchain that built it: an [`L2_TOOLCHAINS`] tag, or
+        /// [`L1_TOOLCHAIN`] for the Windows build's own images.
+        toolchain: &'static str,
         image: PeImage,
         /// The same file with its export and debug directories removed:
         /// what the blind pass is given, so it cannot read a name the image
@@ -1077,6 +2307,7 @@ mod oracle {
                     width: width_of(&image),
                     kernel: image.subsystem() == SUBSYSTEM_NATIVE,
                     source: None,
+                    toolchain: L1_TOOLCHAIN,
                     blind: scrub_names(path, &bytes),
                     image,
                     pdb,
@@ -1113,11 +2344,36 @@ mod oracle {
             .collect()
     }
 
-    /// The L2 subjects, and whether the matrix is whole.
+    /// The L2 subjects, and whether the matrix is whole. Every toolchain is
+    /// probed first, so a host without one is refused by name before any
+    /// build; then the matrix is built (one compile at a time, under the
+    /// fixture's build lock), and the time each toolchain's builds took,
+    /// cold and cached, is printed.
     fn l2_subjects() -> (Vec<Subject>, bool) {
         let mut subjects = Vec::new();
         let mut whole = true;
-        for (source, target, label) in l2_matrix() {
+        for &(tag, x64, x86) in &L2_TOOLCHAINS {
+            for target in [x64, x86] {
+                match cxx_fixture::probe(target) {
+                    Ok(compiler) => eprintln!("L2 toolchain {tag}: {compiler}"),
+                    Err(why) => {
+                        let why = cxx_fixture::Skip {
+                            reason: format!("the L2 toolchain {tag} is missing: {}", why.reason),
+                        };
+                        why.require(STRICT);
+                        whole = false;
+                    }
+                }
+            }
+        }
+        if !whole {
+            return (subjects, whole);
+        }
+        // (tag) -> (builds compiled, seconds compiling, builds cached).
+        let mut timing: BTreeMap<&str, (usize, f64, usize)> = BTreeMap::new();
+        let started = std::time::Instant::now();
+        for (source, target, label, tag) in l2_matrix() {
+            let clock = std::time::Instant::now();
             let built = match cxx_fixture::build(source, target) {
                 Ok(built) => built,
                 Err(why) => {
@@ -1126,6 +2382,13 @@ mod oracle {
                     continue;
                 }
             };
+            let row = timing.entry(tag).or_default();
+            if built.cached {
+                row.2 += 1;
+            } else {
+                row.0 += 1;
+                row.1 += clock.elapsed().as_secs_f64();
+            }
             let key = fixture_key(source, &label, &built.compiler);
             let bytes = built.bytes();
             let image = PeImage::load(&bytes)
@@ -1141,10 +2404,26 @@ mod oracle {
                 width: width_of(&image),
                 kernel: false,
                 source: Some(source),
+                toolchain: tag,
                 blind,
                 image,
                 pdb,
             });
+        }
+        eprintln!(
+            "L2 matrix: {} builds read in {:.1}s",
+            subjects.len(),
+            started.elapsed().as_secs_f64()
+        );
+        for (tag, (compiled, seconds, cached)) in &timing {
+            eprintln!(
+                "  {tag}: {compiled} compiled in {seconds:.1}s ({:.2}s each), {cached} cached",
+                if *compiled > 0 {
+                    seconds / *compiled as f64
+                } else {
+                    0.0
+                }
+            );
         }
         (subjects, whole)
     }
@@ -1600,28 +2879,37 @@ mod oracle {
         instance.bucket == Bucket::Anchored
     }
 
-    /// Every (pass, width, role) row of a leg and its instance count.
-    fn denominators(truths: &[Truth]) -> BTreeMap<(Pass, Width, Role), usize> {
+    /// A denominator row: (toolchain, pass, width, role).
+    type DenominatorRow = (&'static str, Pass, Width, Role);
+
+    /// Every (toolchain, pass, width, role) row of a leg and its instance
+    /// count, over every toolchain the leg's subjects were built by.
+    fn denominators(truths: &[Truth]) -> BTreeMap<DenominatorRow, usize> {
         let mut rows = BTreeMap::new();
-        for pass in [Pass::Named, Pass::Blind] {
-            for width in [Width::X64, Width::X86] {
-                for role in Role::ALL.into_iter().filter(|r| r.exists_at(width)) {
-                    rows.insert((pass, width, role), 0usize);
+        let toolchains: BTreeSet<&'static str> =
+            truths.iter().map(|t| t.subject.toolchain).collect();
+        for &toolchain in &toolchains {
+            for pass in [Pass::Named, Pass::Blind] {
+                for width in [Width::X64, Width::X86] {
+                    for role in Role::ALL.into_iter().filter(|r| r.exists_at(width)) {
+                        rows.insert((toolchain, pass, width, role), 0usize);
+                    }
                 }
             }
         }
         for t in truths {
             let w = t.subject.width;
+            let c = t.subject.toolchain;
             for i in &t.instances {
                 if in_named_denominator(i) {
-                    *rows.entry((Pass::Named, w, i.role)).or_default() += 1;
+                    *rows.entry((c, Pass::Named, w, i.role)).or_default() += 1;
                 }
                 if in_blind_denominator(i) {
-                    *rows.entry((Pass::Blind, w, i.role)).or_default() += 1;
+                    *rows.entry((c, Pass::Blind, w, i.role)).or_default() += 1;
                 }
             }
             for import in &t.imports {
-                *rows.entry((Pass::Named, w, import.role)).or_default() += 1;
+                *rows.entry((c, Pass::Named, w, import.role)).or_default() += 1;
             }
         }
         rows
@@ -1794,9 +3082,20 @@ mod oracle {
             }
         }
         let rows = denominators(truths);
-        eprintln!("{leg:?} denominators (pass, width, role):");
+        eprintln!("{leg:?} denominators (toolchain, pass, width, role):");
         for (row, count) in &rows {
             eprintln!("  {row:?}: {count}");
+        }
+        // The same, as the rows of the two tables, for a re-take by hand.
+        eprintln!("{leg:?} measured MIN_DENOMINATORS / NOT_COVERED_BY_LEG rows:");
+        for (&(c, p, w, r), count) in &rows {
+            if *count > 0 {
+                eprintln!(
+                    "  (Leg::{leg:?}, {c:?}, Pass::{p:?}, Width::{w:?}, Role::{r:?}, {count}),"
+                );
+            } else {
+                eprintln!("  (Leg::{leg:?}, {c:?}, Pass::{p:?}, Width::{w:?}, Role::{r:?}),");
+            }
         }
         // A bless writes the record and then goes on: the floors below are
         // not the record's, and a bless must not pass them unchecked.
@@ -1839,15 +3138,15 @@ mod oracle {
             );
         }
         // Minimum denominators, and the empty rows pinned exactly.
-        let empty: BTreeSet<(Pass, Width, Role)> = rows
+        let empty: BTreeSet<DenominatorRow> = rows
             .iter()
             .filter(|(_, n)| **n == 0)
             .map(|(row, _)| *row)
             .collect();
-        let pinned: BTreeSet<(Pass, Width, Role)> = NOT_COVERED_BY_LEG
+        let pinned: BTreeSet<DenominatorRow> = NOT_COVERED_BY_LEG
             .iter()
             .filter(|(l, ..)| *l == leg)
-            .map(|&(_, p, w, r)| (p, w, r))
+            .map(|&(_, c, p, w, r)| (c, p, w, r))
             .collect();
         for row in empty.difference(&pinned) {
             red.push(format!(
@@ -1860,18 +3159,21 @@ mod oracle {
                 rows.get(row).copied().unwrap_or(0)
             ));
         }
-        for &(l, pass, width, role, minimum) in MIN_DENOMINATORS {
-            let have = rows.get(&(pass, width, role)).copied().unwrap_or(0);
+        for &(l, toolchain, pass, width, role, minimum) in MIN_DENOMINATORS {
+            let have = rows
+                .get(&(toolchain, pass, width, role))
+                .copied()
+                .unwrap_or(0);
             if l == leg && have < minimum {
                 red.push(format!(
-                    "{leg:?} {pass:?} {width:?} {role:?}: {have} instances, below its minimum denominator {minimum}"
+                    "{leg:?} {toolchain} {pass:?} {width:?} {role:?}: {have} instances, below its minimum denominator {minimum}"
                 ));
             }
         }
         for (row, count) in &rows {
             let has_minimum = MIN_DENOMINATORS
                 .iter()
-                .any(|&(l, p, w, r, _)| l == leg && (p, w, r) == *row);
+                .any(|&(l, c, p, w, r, _)| l == leg && (c, p, w, r) == *row);
             if *count > 0 && !has_minimum {
                 red.push(format!(
                     "{leg:?} {row:?}: {count} instances and no MIN_DENOMINATORS row"
@@ -2229,12 +3531,13 @@ mod oracle {
     /// `other`), every class is counted in the header, and what the
     /// message cuts is counted by class at its end, so nothing is
     /// invisible.
-    pub(super) const CLASSES: [(&str, &str); 17] = [
+    pub(super) const CLASSES: [(&str, &str); 18] = [
         ("blind-name", "the blind pass must not read names"),
         ("blind-import", "the blind pass reads no import name"),
         ("certificate", ": certificate: "),
         ("cookie-transfer", "the cookie check's mismatch"),
         ("certificate-floor", "MIN_CERTIFIED"),
+        ("report-exit", "L2_REPORT_EXITS"),
         ("recall-row", "RECALL_FLOOR"),
         ("presence", "presence floor"),
         ("lookalike", "the lookalike "),
@@ -2377,6 +3680,8 @@ mod oracle {
     /// gives, with no anchor (`crt_helpers::certify_at`).
     pub(super) struct BodyCertificate {
         label: String,
+        /// The toolchain that built the image (slice S0c).
+        toolchain: &'static str,
         width: Width,
         kernel: bool,
         /// Identical code folded under a non-role name too: could not
@@ -2500,6 +3805,7 @@ mod oracle {
                     .unwrap_or_else(|_| panic!("{}: cancelled without a probe", t.subject.label));
                 out.push(BodyCertificate {
                     label: t.subject.label.clone(),
+                    toolchain: t.subject.toolchain,
                     width: t.subject.width,
                     kernel: t.subject.kernel,
                     folded: i.bucket == Bucket::Folded,
@@ -2662,11 +3968,17 @@ mod oracle {
             return;
         };
         let mut red = Vec::new();
-        let mut verdicts: BTreeMap<(Width, Role, &str), BTreeMap<&str, usize>> = BTreeMap::new();
-        let mut clobbers: BTreeMap<(Width, Role), u16> = BTreeMap::new();
-        let mut observations: BTreeMap<(Width, Role, String), usize> = BTreeMap::new();
-        // (accepted, observed) per width and role.
-        let mut certified: BTreeMap<(Width, Role), (usize, usize)> = BTreeMap::new();
+        // Every tally is per toolchain (slice S0c): what one toolchain's
+        // bodies do is recorded beside another's, never merged into it.
+        type Row = (&'static str, Width, Role);
+        let mut verdicts: BTreeMap<(&str, Width, Role, &str), BTreeMap<&str, usize>> =
+            BTreeMap::new();
+        let mut clobbers: BTreeMap<Row, u16> = BTreeMap::new();
+        let mut observations: BTreeMap<(&str, Width, Role, String), usize> = BTreeMap::new();
+        // (accepted, observed) per toolchain, width and role.
+        let mut certified: BTreeMap<Row, (usize, usize)> = BTreeMap::new();
+        // L2: how each toolchain's failure report ended, by width.
+        let mut report_exits: BTreeSet<(&str, Width, String)> = BTreeSet::new();
         let mut pinned: BTreeSet<(&str, Role)> = BTreeSet::new();
         for c in all {
             let scope = c.scope();
@@ -2681,13 +3993,14 @@ mod oracle {
                 certificate_detail(c)
             );
             *verdicts
-                .entry((c.width, c.role, scope))
+                .entry((c.toolchain, c.width, c.role, scope))
                 .or_default()
                 .entry(c.verdict())
                 .or_default() += 1;
             for run in c.runs() {
                 if run.ending == RunEnding::Returned {
-                    *clobbers.entry((c.width, c.role)).or_default() |= run.observed.clobbered.0;
+                    *clobbers.entry((c.toolchain, c.width, c.role)).or_default() |=
+                        run.observed.clobbered.0;
                 }
                 let what = match run.inputs.label.as_str() {
                     "cookie matches" => {
@@ -2698,7 +4011,9 @@ mod oracle {
                     "failure reported" => format!("report: {}", run.ending),
                     _ => continue,
                 };
-                *observations.entry((c.width, c.role, what)).or_default() += 1;
+                *observations
+                    .entry((c.toolchain, c.width, c.role, what))
+                    .or_default() += 1;
             }
             if let Some((_, report)) = &c.via_check {
                 let reached = match &report.effect {
@@ -2709,8 +4024,16 @@ mod oracle {
                     },
                     other => format!("{other:?}"),
                 };
+                if leg == Leg::L2 && c.scope() == "user" {
+                    report_exits.insert((c.toolchain, c.width, reached.clone()));
+                }
                 *observations
-                    .entry((c.width, c.role, format!("via the check: {reached}")))
+                    .entry((
+                        c.toolchain,
+                        c.width,
+                        c.role,
+                        format!("via the check: {reached}"),
+                    ))
                     .or_default() += 1;
             }
             if c.scope() != "user" {
@@ -2740,7 +4063,7 @@ mod oracle {
                 ));
                 continue;
             }
-            let row = certified.entry((c.width, c.role)).or_default();
+            let row = certified.entry((c.toolchain, c.width, c.role)).or_default();
             row.0 += 1;
             if c.verdict() == "observed" {
                 row.1 += 1;
@@ -2761,14 +4084,16 @@ mod oracle {
                 ));
             }
         }
-        eprintln!("{leg:?} certificates (width, role, scope): verdicts");
+        eprintln!("{leg:?} certificates (toolchain, width, role, scope): verdicts");
         for (row, counts) in &verdicts {
             eprintln!("  {row:?}: {counts:?}");
         }
-        eprintln!("{leg:?} registers changed on the runs that returned, by width and role:");
-        for ((width, role), set) in &clobbers {
+        eprintln!(
+            "{leg:?} registers changed on the runs that returned, by toolchain, width and role:"
+        );
+        for ((toolchain, width, role), set) in &clobbers {
             eprintln!(
-                "  {width:?} {role:?}: {:?}",
+                "  {toolchain} {width:?} {role:?}: {:?}",
                 GprSet(*set).names(*width == Width::X64)
             );
         }
@@ -2778,35 +4103,46 @@ mod oracle {
         }
         // The floors: every row's certified count at least its minimum,
         // and every row with a body has a minimum.
-        let mut rows: BTreeMap<(Width, Role), usize> = BTreeMap::new();
+        let mut rows: BTreeMap<Row, usize> = BTreeMap::new();
         for c in all.iter().filter(|c| c.scope() == "user") {
-            *rows.entry((c.width, c.role)).or_default() += 1;
+            *rows.entry((c.toolchain, c.width, c.role)).or_default() += 1;
         }
-        for (&(width, role), &count) in &rows {
+        let mut measured_rows = Vec::new();
+        for (&(toolchain, width, role), &count) in &rows {
+            let (have, seen) = certified
+                .get(&(toolchain, width, role))
+                .copied()
+                .unwrap_or((0, 0));
+            measured_rows.push(format!(
+                "  (Leg::{leg:?}, {toolchain:?}, Width::{width:?}, Role::{role:?}, {have}, {seen}),"
+            ));
             match MIN_CERTIFIED
                 .iter()
-                .find(|&&(l, w, r, ..)| (l, w, r) == (leg, width, role))
+                .find(|&&(l, c, w, r, ..)| (l, c, w, r) == (leg, toolchain, width, role))
             {
                 Some(&(.., accepted, observed)) => {
-                    let (have, seen) = certified.get(&(width, role)).copied().unwrap_or((0, 0));
                     eprintln!(
-                        "  {leg:?} {width:?} {role:?}: {have} of {count} answered, {seen} observed (MIN_CERTIFIED {accepted}, {observed})"
+                        "  {leg:?} {toolchain} {width:?} {role:?}: {have} of {count} answered, {seen} observed (MIN_CERTIFIED {accepted}, {observed})"
                     );
                     if have < accepted {
                         red.push(format!(
-                            "{leg:?} {width:?} {role:?}: {have} bodies answered, below its MIN_CERTIFIED floor {accepted}"
+                            "{leg:?} {toolchain} {width:?} {role:?}: {have} bodies answered, below its MIN_CERTIFIED floor {accepted}"
                         ));
                     }
                     if seen < observed {
                         red.push(format!(
-                            "{leg:?} {width:?} {role:?}: {seen} bodies observed, below its MIN_CERTIFIED observed floor {observed}"
+                            "{leg:?} {toolchain} {width:?} {role:?}: {seen} bodies observed, below its MIN_CERTIFIED observed floor {observed}"
                         ));
                     }
                 }
                 None => red.push(format!(
-                    "{leg:?} {width:?} {role:?}: {count} bodies run and no MIN_CERTIFIED floor"
+                    "{leg:?} {toolchain} {width:?} {role:?}: {count} bodies run and no MIN_CERTIFIED floor"
                 )),
             }
+        }
+        eprintln!("{leg:?} measured MIN_CERTIFIED rows:");
+        for line in &measured_rows {
+            eprintln!("{line}");
         }
         for &(l, label, role, why) in NOT_CERTIFIABLE {
             if l == leg && !pinned.contains(&(label, role)) {
@@ -2815,14 +4151,28 @@ mod oracle {
                 ));
             }
         }
-        for &(l, width, role, accepted, _) in MIN_CERTIFIED {
-            if l == leg && !rows.contains_key(&(width, role)) {
+        for &(l, toolchain, width, role, accepted, _) in MIN_CERTIFIED {
+            if l == leg && !rows.contains_key(&(toolchain, width, role)) {
                 red.push(format!(
-                    "{leg:?} {width:?} {role:?}: no body run, below its MIN_CERTIFIED floor {accepted}"
+                    "{leg:?} {toolchain} {width:?} {role:?}: no body run, below its MIN_CERTIFIED floor {accepted}"
                 ));
             }
         }
         if leg == Leg::L2 {
+            let pinned: BTreeSet<(&str, Width, String)> = L2_REPORT_EXITS
+                .iter()
+                .map(|&(c, w, exit)| (c, w, exit.to_string()))
+                .collect();
+            for (c, w, exit) in report_exits.difference(&pinned) {
+                red.push(format!(
+                    "L2 {c} {w:?}: a failure report ended `{exit}`, which L2_REPORT_EXITS does not pin for that toolchain and width"
+                ));
+            }
+            for (c, w, exit) in pinned.difference(&report_exits) {
+                red.push(format!(
+                    "L2 {c} {w:?}: L2_REPORT_EXITS pins the failure report's ending `{exit}`, and no report of that toolchain and width ended so"
+                ));
+            }
             for t in truths {
                 red.extend(lookalikes(t));
             }
