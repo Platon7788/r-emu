@@ -234,6 +234,25 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         1,
         "the range's bytes are present (bytes_at lent or copied them) and at most MAX_FUNCTION_DECODE_BYTES: a quarter of their count in instructions, proportional to the bytes present",
     ),
+    // --- data_map/arbiter.rs (task CANCEL-COLD-GAPS) ---
+    (
+        "data_map/arbiter.rs",
+        "level.len()",
+        1,
+        "into_items sizes its output by the BTreeMap level it consumes: the length of a list already held, sized once so no doubling copy of millions of items runs between two asks",
+    ),
+    (
+        "data_map/arbiter.rs",
+        "items.len()",
+        3,
+        "sorted_under's merge buffer and ordered_under's key and slot vectors, each sized by the claims, words or metas vector it was handed: the length of a list already held, sized once so no doubling copy runs between two asks",
+    ),
+    (
+        "data_map/arbiter.rs",
+        "slots.len()",
+        1,
+        "ordered_under's gathered output, sized by its slot vector, one per item handed in: the length of a list already held, sized once so no doubling copy runs between two asks",
+    ),
     // --- dump_folder/ (task ARCH-AUDIT-2a2) ---
     (
         "dump_folder/manifest.rs",

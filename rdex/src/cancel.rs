@@ -301,6 +301,17 @@ impl<'p> Checkpoint<'p> {
         }
     }
 
+    /// How many values [`bury`](Self::bury) holds for the reaper: a test's
+    /// proof that a cancel path buried what it built rather than dropping it
+    /// on the returning thread (task CANCEL-COLD-GAPS fix round 1, M4).
+    #[cfg(test)]
+    pub(crate) fn buried(&self) -> usize {
+        self.graveyard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// Whether the call is cancelled: the sticky flag, or else the probe
     /// asked now (and its `true` made sticky).
     #[inline]

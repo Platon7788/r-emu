@@ -1310,6 +1310,10 @@ pub(super) fn sorted_under<T: Copy, K: Ord>(
         checkpoint.check()?;
         part.sort_by_key(&key);
     }
+    // One piece: no merge pass runs, and no buffer is reserved for one.
+    if items.len() <= SORT_CHUNK {
+        return Ok(items);
+    }
     let mut buffer: Vec<T> = Vec::with_capacity(items.len());
     let mut width = SORT_CHUNK;
     // Asked per item merged, every `SORT_CHUNK` items (task

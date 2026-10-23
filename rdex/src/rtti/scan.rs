@@ -793,7 +793,11 @@ const ZERO_CHECK_PAGE: u64 = 0x1000;
 /// CANCEL-COLD-GAPS): a memory lends a section's whole region as one chunk,
 /// and the check touches every page of it — on a dump mapped for the first
 /// time each touch is a page fault, which held the probe unasked for 110 to
-/// 170 ms over a Chromium image. `Err` once the call is cancelled.
+/// 170 ms over a Chromium image. `Err` once the call is cancelled; the
+/// segments built so far are then dropped on the returning thread, as at
+/// the caller's own per-chunk ask — cheap while every memory lends its
+/// bytes (a borrowed chunk), a copy freed inline if a source ever hands an
+/// owned one (fix round 1, M2).
 fn push_held<'a>(
     segments: &mut Vec<(usize, Segment<'a>)>,
     start: u64,

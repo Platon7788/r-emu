@@ -737,7 +737,8 @@ fn the_cancellable_sort_ends_after_a_bounded_number_of_asks() {
 /// sort's last merge they held the probe unasked for 75–111 ms over the
 /// Chromium image's claims. 4 pieces of owned items: 4 asks for the pieces,
 /// 8 for the two merge passes, 12 for its own three passes. A probe saying
-/// `true` from any of those asks cancels the call.
+/// `true` from any of those asks cancels the call, and what the pass held
+/// is buried for the reaper.
 #[test]
 fn the_ordered_gather_asks_per_piece_in_each_of_its_passes() {
     use super::super::arbiter::ordered_under;
@@ -763,6 +764,13 @@ fn the_ordered_gather_asks_per_piece_in_each_of_its_passes() {
         assert!(
             ordered_under(make(), |item| item[0], &checkpoint).is_err(),
             "a probe saying true from ask {from} of {asks} did not cancel the gather"
+        );
+        // Fix round 1, M4: what the cancelled pass held went to the reaper,
+        // not dropped on the returning thread.
+        assert_eq!(
+            checkpoint.buried(),
+            1,
+            "cancelled from ask {from} of {asks}, the gather did not bury what it held"
         );
     }
 }
