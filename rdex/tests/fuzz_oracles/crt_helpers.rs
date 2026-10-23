@@ -85,6 +85,15 @@ pub const DECODE_PER_BYTE: u64 = 4;
 /// [`DECODE_PER_BYTE`].
 pub const READ_PER_BYTE: u64 = 16;
 
+/// Bytes an input may read whatever it holds: a few words at the image's
+/// fixed places (the entry point's six-byte `jmp [IAT]` test, a thunk's
+/// five bytes, the load config's cookie). The two first `crt_helpers`
+/// findings (2026-10-23) read 4,103 and 8,199 bytes of images holding
+/// none: the anchor scan read a section's zero fill, fixed in
+/// `crt_helpers::anchors` (only held bytes are scanned); after it they read
+/// 7 bytes.
+pub const READ_BASE: u64 = 4096;
+
 /// Image pages a certificate run may copy per instruction it executes: the
 /// fetch's and two operands'.
 pub const PAGE_READS_PER_STEP: u64 = 3;
@@ -223,7 +232,8 @@ fn judge(name: &str, file: &[u8], held: u64, door: &Door) -> Vec<String> {
         ));
     }
     let bodies = (door.answered.0 + door.answered.1) as u64;
-    let reads = READ_PER_BYTE * held
+    let reads = READ_BASE
+        + READ_PER_BYTE * held
         + PAGE_READS_PER_STEP * 4096 * w.emulated.min(EMULATION_BOUND)
         + RUNS_PER_BODY * 4096 * bodies;
     if w.bytes_read > reads {

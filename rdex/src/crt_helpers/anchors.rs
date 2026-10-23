@@ -348,6 +348,11 @@ fn prologues_x64(
         let Some(end) = function.begin.checked_add(prolog) else {
             continue;
         };
+        // Every byte held, as in the linear pass: a prologue that runs into
+        // zero fill, or past the image, is no prologue.
+        if held_end(image, function.begin, end) != Some(end) {
+            continue;
+        }
         let Some(bytes) =
             crate::work_meter::image(image).get(function.begin as usize..end as usize)
         else {
@@ -407,6 +412,17 @@ fn prologues_x64(
     Ok(())
 }
 
+/// The end of the bytes `image` holds in `[start, end)` (the end of the
+/// last present piece there), or `None` when it holds none: past it is zero
+/// fill, which holds no anchor.
+fn held_end(image: &PeImage, start: u32, end: u32) -> Option<u32> {
+    image
+        .image()
+        .runs(start as usize..end as usize)
+        .last()
+        .and_then(|(rva, bytes)| u32::try_from(rva + bytes.len()).ok())
+}
+
 /// The linear pass: every run between two starts, decoded once.
 fn linear(
     image: &PeImage,
@@ -441,6 +457,12 @@ fn linear(
         let end = starts
             .get(i + 1)
             .map_or(section.end_rva(), |&next| next.min(section.end_rva()));
+        // Only the bytes the image holds: the zero fill past a section's
+        // raw data holds no anchor (task R22 S4, a fuzz finding: a 600-byte
+        // file declared a section the scan read whole).
+        let Some(end) = held_end(image, start, end) else {
+            continue;
+        };
         if end <= start {
             continue;
         }

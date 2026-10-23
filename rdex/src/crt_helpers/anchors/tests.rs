@@ -721,6 +721,37 @@ fn the_byte_budget_caps_the_linear_pass() {
     assert_eq!(got.decoded, 0x200);
 }
 
+/// Fuzz finding (task R22 S4, `crt_helpers`): a code section whose virtual
+/// size runs past its raw data. The zero fill holds no anchor (`mov
+/// eax,N; call X` is not zeros), so the linear pass reads and decodes the
+/// held bytes only, not the section's declared size.
+#[test]
+fn the_linear_pass_reads_only_the_bytes_the_image_holds() {
+    let mut text = vec![0xCCu8; 0x200];
+    // `mov eax, 0x2000; call +0x10; ret` at the entry.
+    text[..11].copy_from_slice(&[0xB8, 0, 0x20, 0, 0, 0xE8, 0x10, 0, 0, 0, 0xC3]);
+    let mut file = test_image::build_file(false, &[(".text", 0x1000, CODE, text)], &[], 0x1000);
+    // `.text`'s VirtualSize: 1 MiB, of which 0x200 bytes are held.
+    let table = test_image::OPTIONAL_HEADER + 0xE0;
+    file[table + 8..table + 12].copy_from_slice(&0x10_0000u32.to_le_bytes());
+    let size_of_image = test_image::OPTIONAL_HEADER + 56;
+    file[size_of_image..size_of_image + 4].copy_from_slice(&0x10_1000u32.to_le_bytes());
+    let image = PeImage::load(&file).expect("loads");
+    let (got, work) = crate::work_meter::measure(|| scan(&image, &[0x1000], None));
+    assert_eq!(
+        sites(&got),
+        vec![(
+            AnchorShape::AllocaNoSub,
+            Family::Alloca,
+            0x1005,
+            0x101A,
+            Some(0x2000)
+        )]
+    );
+    assert!(got.decoded <= 0x200, "{}", got.decoded);
+    assert!(work.bytes_read <= 0x200, "{work:?}");
+}
+
 #[test]
 fn a_start_outside_every_executable_section_is_skipped() {
     // Case 26: the probe shape written into `.rdata`, at a start there.

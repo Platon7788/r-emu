@@ -1649,6 +1649,48 @@ fn a_candidate_that_writes_the_image_or_the_peb_is_no_observed_helper() {
     }
 }
 
+/// Mutation probe 12 (design §3.6): the blind pass reads no export and no
+/// import name. An image exporting `_chkstk` at an unanchored probe and
+/// importing `_alloca_probe` from ntdll answers both on the named pass and
+/// nothing on the blind one (the oracle's blind pass runs a scrubbed image,
+/// so only a test on an image that keeps its names can see this).
+#[test]
+fn the_blind_pass_reads_no_export_and_no_import_name() {
+    let (edata, size) = export_section(0x3000, &[(rva(0), "_chkstk")]);
+    let file = image_file(
+        false,
+        &[alloca32()],
+        0,
+        0,
+        &[(".edata", 0x3000, RDATA, edata)],
+        &[(0, 0x3000, size)],
+    );
+    let image = PeImage::load(&file).expect("the test image loads");
+    let imports = one_import("ntdll.dll", "_alloca_probe");
+    let run = |blind: bool| {
+        let parsed =
+            ParsedImage::new(&image).with_imports(imports.clone(), Vec::<ImportNote>::new());
+        let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+        crate::crt_helpers::crt_helpers(
+            &parsed,
+            &map,
+            &CrtHelperOptions::new().ignore_image_names(blind),
+        )
+        .expect("not cancelled")
+    };
+    let named = run(false);
+    assert!(named.at(rva(0)).is_some(), "{named:?}");
+    assert!(
+        named
+            .helpers
+            .iter()
+            .any(|h| matches!(h.body, HelperBody::Imported { .. })),
+        "{named:?}"
+    );
+    let blind = run(true);
+    assert!(blind.helpers.is_empty(), "{:?}", blind.helpers);
+}
+
 // ----- the fuzz seeds (task R22 S4) -----
 
 /// An export directory at `rva` naming each `(body rva, name)`, and its
