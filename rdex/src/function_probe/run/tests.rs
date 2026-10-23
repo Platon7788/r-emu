@@ -607,3 +607,23 @@ fn t_p2_poison_range_moves_clear_of_a_mapped_page() {
         );
     }
 }
+
+#[test]
+fn cached_disk_digest_tracks_effective_nt_path_and_option_changes() {
+    let mut cache = None;
+    let on = crate::disk_image::DiskImageOptions::new();
+    let first = DiskCache::get(&mut cache, Some(&on), Some("one".into()));
+    assert_eq!(
+        first,
+        DiskCache::get(&mut cache, Some(&on), Some("one".into()))
+    );
+    assert_ne!(
+        first,
+        DiskCache::get(&mut cache, Some(&on), Some("two".into()))
+    );
+    let off = on.nt_symbol_path(false);
+    assert_eq!(
+        DiskCache::get(&mut cache, Some(&off), Some("one".into())),
+        DiskCache::get(&mut cache, Some(&off), Some("two".into()))
+    );
+}

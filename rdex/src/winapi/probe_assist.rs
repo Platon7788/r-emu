@@ -147,6 +147,7 @@ pub(crate) struct TrampolineAssist {
     pub fallbacks: BTreeMap<u64, std::result::Result<Pop, Refused>>,
     pub unchecked_used: u32,
     pub contracts: BTreeMap<u64, std::result::Result<super::probe_contract::Contract, ()>>,
+    pub preconditions: BTreeMap<u64, (std::collections::BTreeSet<u64>, u8)>,
     pub contract_stop: Option<(u64, super::probe_contract::ContractStop)>,
 }
 
@@ -170,6 +171,7 @@ impl TrampolineAssist {
             fallbacks: BTreeMap::new(),
             unchecked_used: 0,
             contracts: BTreeMap::new(),
+            preconditions: BTreeMap::new(),
             contract_stop: None,
         }
     }

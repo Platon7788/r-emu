@@ -1644,6 +1644,18 @@ impl WindowsEnvironment {
                     .get(&site)
                     .cloned();
                 if let Some(contract) = contract {
+                    let hit_site = self.state.run_records.work.as_ref().map(|w| w.site.get());
+                    let alignment = self
+                        .state
+                        .run_records
+                        .assist
+                        .as_ref()
+                        .expect("installed")
+                        .preconditions
+                        .values()
+                        .find_map(|(body, align)| {
+                            hit_site.filter(|site| body.contains(site)).map(|_| *align)
+                        });
                     let stopped = match contract {
                         Ok(contract) => self
                             .state
@@ -1657,6 +1669,7 @@ impl WindowsEnvironment {
                                 &contract,
                                 entry_sp,
                                 (self.layout.stack().base, self.layout.stack().end()),
+                                alignment,
                             )?,
                         Err(()) => Some(probe_contract::ContractStop::Refused),
                     };

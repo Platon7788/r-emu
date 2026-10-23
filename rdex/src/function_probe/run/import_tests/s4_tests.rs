@@ -620,6 +620,10 @@ fn overflowing_x86_capture_range_builds_but_cannot_prove_a_pop() {
         &[(Some("Missing"), Exported::Rva(0x1000))],
     );
     let mut dump = Dump::new(p, vec![kernel]);
+    let mut impossible = dump.modules[1].clone();
+    impossible.base_address = u64::MAX - 0x100;
+    impossible.size = 0x20000;
+    dump.modules.push(impossible);
     dump.modules[1].size = 0x20000; // crosses the x86 address-space end
     dump.target(blob.slot_of("Missing"), 0xffff1000);
     dump.patch(0xffff1000, &[0xc2, 8, 0]);

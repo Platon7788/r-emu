@@ -192,20 +192,31 @@ fn t_h6_alloca_underflow_or_below_stack_never_wraps() {
     let p = file(false, &blob, code);
     let h = helpers(helper(blob.slot_of("Role"), CrtHelperKind::AllocaProbe));
     let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
-    for size in [None, Some(0x1000_0000)] {
+    for size in [None, Some(0x1000_0000), Some(0xffff_fff0)] {
         let mut i = input(&p).with_crt_helpers(&h);
         i.sentinels.kind = SentinelKind::Plain;
         if let Some(size) = size {
             i.sentinels.plain_gpr[0].1 = size;
         }
         let r = probe_function(&mut env, &i).unwrap();
-        assert!(matches!(
-            r.ending,
-            ProbeEnding::UnmappedAccess {
-                kind: AccessKind::Write,
-                ..
-            }
-        ));
+        if size == Some(0xffff_fff0) {
+            assert!(u64::from(0xffff_fff0u32) > r.regs_entry.gpr[4] + 4);
+            assert!(matches!(
+                r.ending,
+                ProbeEnding::StackOutOfRange {
+                    requested: 0xffff_fff0,
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                r.ending,
+                ProbeEnding::UnmappedAccess {
+                    kind: AccessKind::Write,
+                    ..
+                }
+            ));
+        }
         assert_eq!(r.regs_after.gpr[4], r.regs_entry.gpr[4]);
         assert_ne!(r.reg_provenance.gpr[0], Provenance::Poisoned { call: 0 });
     }
@@ -388,6 +399,9 @@ fn observed_contract_and_cookie_copy_keep_their_tier_past_call_log_cap() {
     ));
     assert_eq!(r.reg_provenance.gpr[3], r.reg_provenance.gpr[1]);
     assert!(matches!(r.register_tier(3), Some(Tier::Observed { .. })));
+    let tier = format!("{:?}", r.register_tier(3));
+    assert!(tier.contains("r22-"), "derived Observed id: {tier}");
+    assert_eq!(r, probe_function(&mut env, &i).unwrap());
 }
 #[test]
 fn contract_fallback_also_runs_inside_an_exception_handler() {
@@ -463,4 +477,96 @@ fn cookie_contract_small_values_share_the_model_match_floor() {
         );
         assert!(matches!(r.calls[0].modelled, CallModel::CrtContract { .. }));
     }
+}
+
+#[test]
+fn helper_preconditions_are_scoped_to_each_body_not_the_shared_slot() {
+    let blob = imports(false, &["Role"]);
+    let mut code = vec![0x90; 0x300];
+    let mut h = CrtHelpers::default();
+    for (offset, align) in [(0u32, 8u8), (0x40, 16), (0x80, 0)] {
+        let mut caller = vec![0x55, 0x89, 0xe5, 0xb8, 1, 0x10, 0, 0];
+        if align != 0 {
+            let body = 0x1100 + offset;
+            caller.push(0xe8);
+            caller.extend_from_slice(&(body - (0x1000 + offset + 13)).to_le_bytes());
+            let mut bytes = vec![
+                0x51,
+                0x8d,
+                0x4c,
+                0x24,
+                8,
+                0x29,
+                0xc1,
+                0x83,
+                0xe1,
+                align - 1,
+                0x01,
+                0xc8,
+                0x59,
+            ];
+            call(&mut bytes, false, blob.slot_of("Role"), true);
+            let at = (body - 0x1000) as usize;
+            code[at..at + bytes.len()].copy_from_slice(&bytes);
+            let mut role = helper(
+                blob.slot_of("Role"),
+                CrtHelperKind::AllocaProbeAligned { align },
+            );
+            role.body = HelperBody::InImage {
+                rva: body,
+                thunks: vec![],
+            };
+            if let Effect::ByName { abi } = &mut role.effect {
+                abi.exit = HelperExit::TransfersToImport {
+                    import: "kernel32.dll!Role".into(),
+                };
+            }
+            h.helpers.push(role);
+        } else {
+            call(&mut caller, false, blob.slot_of("Role"), false);
+        }
+        caller.extend_from_slice(&[0x89, 0xe3, 0x89, 0xec, 0x5d, 0xc3]);
+        code[offset as usize..offset as usize + caller.len()].copy_from_slice(&caller);
+    }
+    let p = file(false, &blob, code);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    for (offset, align) in [(0, 8u64), (0x40, 16), (0x80, 0)] {
+        let mut i = input(&p).with_crt_helpers(&h);
+        i.entry_va += offset;
+        let r = probe_function(&mut env, &i).unwrap();
+        assert_eq!(
+            r.ending,
+            ProbeEnding::Returned,
+            "offset {offset:x}: {:?}",
+            r.findings
+        );
+        assert!(!has(&r, "PE0346"));
+        let raw = r.regs_entry.gpr[4] - 4 - 0x1001;
+        assert_eq!(
+            r.regs_after.gpr[3],
+            if align == 0 { raw } else { raw & !(align - 1) }
+        );
+    }
+}
+
+#[test]
+fn helper_cache_rebuilds_after_public_role_mutation() {
+    let (p, mut h) = alloca_body(false, false);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    let before = probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap();
+    h.helpers[0].kind = CrtHelperKind::AllocaProbe;
+    if let Effect::ByName { abi } = &mut h.helpers[0].effect {
+        abi.sp = SpEffect::DownByRegister {
+            register: 0,
+            align: None,
+        };
+    }
+    let after = probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap();
+    assert_eq!(after.ending, ProbeEnding::Returned);
+    assert_ne!(before.run_id, after.run_id);
+    assert_ne!(before.regs_after.gpr[3], after.regs_after.gpr[3]);
+    assert_eq!(
+        after,
+        probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap()
+    );
 }

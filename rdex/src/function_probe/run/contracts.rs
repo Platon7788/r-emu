@@ -1,4 +1,4 @@
-//! Translate usable R22 roles to bound import slots, once per probe run.
+//! Translate usable R22 roles to bound import slots, once per helper configuration.
 use super::*;
 use crate::crt_helpers::{CrtHelper, CrtHelperKind, Effect, HelperBody, HelperExit};
 use crate::winapi::probe_contract::Contract;
@@ -30,7 +30,6 @@ fn contract(helper: &CrtHelper, image_key: &[u8]) -> Option<Contract> {
         kind: helper.kind.clone(),
         abi,
         tier,
-        alignment: None,
     })
 }
 fn put(map: &mut Contracts, site: u64, value: Contract) {
@@ -40,10 +39,7 @@ fn put(map: &mut Contracts, site: u64, value: Contract) {
         }
         std::collections::btree_map::Entry::Occupied(mut entry) => {
             if let Ok(old) = entry.get_mut() {
-                if old.kind != value.kind
-                    || old.abi != value.abi
-                    || old.alignment != value.alignment
-                {
+                if old.kind != value.kind || old.abi != value.abi {
                     let _ = entry.insert(Err(()));
                 } else if value.tier == Tier::Inferred {
                     old.tier = Tier::Inferred;
@@ -52,6 +48,67 @@ fn put(map: &mut Contracts, site: u64, value: Contract) {
         }
     }
 }
+#[derive(Clone, Default)]
+pub(super) struct Prepared {
+    pub slots: Contracts,
+    pub preconditions: BTreeMap<u64, (BTreeSet<u64>, u8)>,
+}
+
+// Decode the helper's own control-flow graph. CALLs do not claim the callee's
+// body; indirect jumps and returns end a path. In particular, an adjacent
+// large-frame caller never inherits the helper's alignment precondition.
+fn body_sites(
+    start: u64,
+    memory: &dyn MemoryTrait,
+    width: AddressWidth,
+    boundaries: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let mut sites = BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(mut at) = pending.pop() {
+        while sites.len() < 4096
+            && at.abs_diff(start) < 65536
+            && !sites.contains(&at)
+            && (at == start || !boundaries.contains(&at))
+        {
+            let mut bytes = [0; 15];
+            if memory.read(at, &mut bytes).is_err() {
+                break;
+            }
+            let ins = Decoder::with_ip(
+                if width == AddressWidth::Bits32 {
+                    32
+                } else {
+                    64
+                },
+                &bytes,
+                at,
+                DecoderOptions::NONE,
+            )
+            .decode();
+            if ins.is_invalid() {
+                break;
+            }
+            sites.insert(at);
+            match ins.flow_control() {
+                FlowControl::Return
+                | FlowControl::IndirectBranch
+                | FlowControl::Exception
+                | FlowControl::Interrupt => break,
+                FlowControl::UnconditionalBranch => {
+                    at = ins.near_branch_target();
+                }
+                FlowControl::ConditionalBranch => {
+                    pending.push(ins.near_branch_target());
+                    at = ins.next_ip();
+                }
+                _ => at = ins.next_ip(),
+            }
+        }
+    }
+    sites
+}
 pub(super) fn build(
     helpers: Option<&CrtHelpers>,
     slots: &[ProbeImportSlot],
@@ -59,9 +116,9 @@ pub(super) fn build(
     memory: &dyn MemoryTrait,
     width: AddressWidth,
     image_key: &[u8],
-) -> Contracts {
+) -> Prepared {
     let Some(helpers) = helpers else {
-        return BTreeMap::new();
+        return Prepared::default();
     };
     let site = |slot: &ProbeImportSlot| {
         let SlotBinding::Named { bound_as, .. } = &slot.binding else {
@@ -87,7 +144,16 @@ pub(super) fn build(
             put(&mut imported, at, value);
         }
     }
+    let boundaries = helpers
+        .helpers
+        .iter()
+        .filter_map(|h| match h.body {
+            HelperBody::InImage { rva, .. } => base.checked_add(u64::from(rva)),
+            _ => None,
+        })
+        .collect();
     let mut transferred = BTreeMap::new();
+    let mut preconditions = BTreeMap::new();
     for helper in &helpers.helpers {
         if !matches!(helper.body, HelperBody::InImage { .. }) {
             continue;
@@ -134,8 +200,12 @@ pub(super) fn build(
             }
             if let CrtHelperKind::AllocaProbeAligned { align } = helper.kind
                 && value.kind == CrtHelperKind::AllocaProbe
+                && let HelperBody::InImage { rva, .. } = helper.body
+                && let Some(start) = base.checked_add(u64::from(rva))
             {
-                value.alignment = Some(align)
+                preconditions
+                    .entry(start)
+                    .or_insert_with(|| (body_sites(start, memory, width, &boundaries), align));
             }
             put(&mut transferred, at, value);
         }
@@ -146,5 +216,8 @@ pub(super) fn build(
             result.insert(at, value);
         }
     }
-    result
+    Prepared {
+        slots: result,
+        preconditions,
+    }
 }

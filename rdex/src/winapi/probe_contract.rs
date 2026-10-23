@@ -12,7 +12,6 @@ pub(crate) struct Contract {
     pub kind: CrtHelperKind,
     pub abi: HelperAbi,
     pub tier: Tier,
-    pub alignment: Option<u8>,
 }
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "oracle"), expect(dead_code, reason = "read by probe"))]
@@ -20,6 +19,7 @@ pub(crate) enum ContractStop {
     Refused,
     FastFail,
     Stack { address: u64 },
+    Underflow { entry_sp: u64, requested: u64 },
     Cookie { address: u64 },
 }
 impl TrampolineAssist {
@@ -32,6 +32,7 @@ impl TrampolineAssist {
         contract: &Contract,
         entry_sp: u64,
         stack: (u64, u64),
+        alignment: Option<u8>,
     ) -> remu64::Result<Option<ContractStop>> {
         let width = if self.is_x86 { 4 } else { 8 };
         let Some(mut sp) = entry_sp.checked_add(width) else {
@@ -46,7 +47,10 @@ impl TrampolineAssist {
                 let size = engine.reg_read(Register::EAX);
                 let Some(after) = sp.checked_sub(size) else {
                     self.log[index as usize].contract = Some(contract.clone());
-                    return Ok(Some(ContractStop::Stack { address: 0 }));
+                    return Ok(Some(ContractStop::Underflow {
+                        entry_sp,
+                        requested: size,
+                    }));
                 };
                 sp = after;
                 if let CrtHelperKind::AllocaProbeAligned { align } = contract.kind {
@@ -55,7 +59,7 @@ impl TrampolineAssist {
                     }
                     sp &= !(u64::from(align) - 1);
                 }
-                if let Some(a) = contract.alignment
+                if let Some(a) = alignment
                     && (!matches!(a, 8 | 16) || !sp.is_multiple_of(u64::from(a)))
                 {
                     return Ok(Some(ContractStop::Refused));

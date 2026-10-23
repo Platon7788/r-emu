@@ -206,10 +206,20 @@ mod comparison {
             _ => panic!("fixture export is forwarded"),
         }
     }
-    fn child() -> Option<PathBuf> {
+    struct Child {
+        dir: PathBuf,
+        exe: PathBuf,
+    }
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    fn child() -> Option<Child> {
         let dir = std::env::temp_dir().join(format!("rdex-probe-oracle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("probe32.exe");
+        let child = Child { dir, exe };
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/probe_fixture/native.rs");
         let output = Command::new("rustc")
             .args([
@@ -225,9 +235,15 @@ mod comparison {
             ])
             .arg(source)
             .arg("-o")
-            .arg(&exe)
-            .output()
-            .expect("launch rustc");
+            .arg(&child.exe)
+            .output();
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                super::unavailable(&format!("cannot launch rustc: {error}"));
+                return None;
+            }
+        };
         if !output.status.success() {
             super::unavailable(&format!(
                 "cannot build WoW64 harness (install i686-pc-windows-msvc): {}",
@@ -235,7 +251,7 @@ mod comparison {
             ));
             return None;
         }
-        Some(exe)
+        Some(child)
     }
     fn parse_frame(gpr: &str, xmm: &str) -> Frame {
         Frame {
@@ -325,6 +341,15 @@ mod comparison {
         }
         Value::Raw(v)
     }
+    // §4.2: cookie and native-stack dependent volatile values, by name.
+    const COOKIE_VOLATILE_EXCLUSIONS: &[(bool, &str, &str, usize)] = &[
+        (false, "probe_gs", "ECX", 1),
+        (false, "probe_gs", "EDX", 2),
+        (false, "probe_alloca", "ECX", 1),
+        (false, "probe_alloca", "EDX", 2),
+        (true, "probe_gs", "RCX", 1),
+        (true, "probe_alloca", "RCX", 1),
+    ];
     fn compare(case: &Case, wide: bool, scratch: bool, r: &ProbeReport, n: &Native, buffer: u64) {
         assert_eq!(
             r.ending,
@@ -369,7 +394,10 @@ mod comparison {
                 );
                 continue;
             }
-            if wide && reg == 1 && case.check == Check::Gs {
+            if COOKIE_VOLATILE_EXCLUSIONS
+                .iter()
+                .any(|&(w, name, _, n)| w == wide && name == case.name && n == reg)
+            {
                 continue;
             } // cookie/stack dependent RCX, explicitly excluded
             if matches!(case.check, Check::ShimBuffer | Check::ShimPointer) {
@@ -498,7 +526,8 @@ mod comparison {
         );
         let mut widths = 0;
         let mut comparisons = 0;
-        let Some(child) = child() else { return };
+        let mut expected_comparisons = 0;
+
         assert!(
             !WindowsEnvironment::new(0)
                 .implemented_names()
@@ -507,6 +536,13 @@ mod comparison {
             "fixed probe_unmodelled import GetCurrentProcessorNumber acquired a shim; replace the fixture's fixed source deliberately"
         );
         for wide in [true, false] {
+            let child = if wide {
+                None
+            } else {
+                let Some(child) = child() else { continue };
+                Some(child)
+            };
+            let mut contract_count = 0;
             let target = if wide {
                 cxx_fixture::Target::MSVC_X64
             } else {
@@ -518,7 +554,7 @@ mod comparison {
                 Ok(b) => b,
                 Err(skip) => {
                     skip.require(super::STRICT);
-                    return;
+                    continue;
                 }
             };
             eprintln!(
@@ -574,6 +610,11 @@ mod comparison {
                         SentinelKind::Plain
                     };
                     let r = probe_function(&mut env, &i).unwrap();
+                    contract_count += r
+                        .calls
+                        .iter()
+                        .filter(|c| matches!(c.modelled, CallModel::CrtContract { .. }))
+                        .count();
                     let native_case = if case.check == Check::Fault {
                         Case {
                             name: "probe_native_fault",
@@ -595,7 +636,7 @@ mod comparison {
                         symbol
                     };
                     let n = native_run(
-                        (!wide).then_some(child.as_path()),
+                        child.as_ref().map(|c| c.exe.as_path()),
                         &built.dll,
                         symbol,
                         &native_case,
@@ -628,14 +669,24 @@ mod comparison {
                     );
                 }
             }
+            eprintln!(
+                "{} CRT-contract calls: {contract_count} (expected 0)",
+                if wide { "x64" } else { "x86" }
+            );
+            assert_eq!(contract_count, 0);
+            expected_comparisons += if wide { 42 } else { 40 };
             widths += 1;
         }
-        assert_eq!(widths, 2, "both widths must execute");
+        if std::env::var(super::STRICT).as_deref() == Ok("1") {
+            assert_eq!(widths, 2, "both widths must execute");
+        }
         assert_eq!(
-            comparisons, 82,
+            comparisons, expected_comparisons,
             "21 x64 and 20 x86 cases, both sentinel kinds"
         );
-        eprintln!("probe known truth: {comparisons} comparisons, both widths and sentinel kinds");
+        eprintln!(
+            "probe known truth: {comparisons} comparisons, {widths} widths and both sentinel kinds"
+        );
     }
 }
 #[test]

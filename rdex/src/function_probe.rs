@@ -849,6 +849,16 @@ pub enum ProbeEnding {
         /// The transferring instruction.
         call_site: u64,
     },
+    /// A CRT stack allocation underflowed the guest address space.
+    #[non_exhaustive]
+    StackOutOfRange {
+        /// The helper entry instruction.
+        at: u64,
+        /// Stack pointer at helper entry.
+        entry_sp: u64,
+        /// Requested allocation size.
+        requested: u64,
+    },
     /// An access to an unmapped address.
     #[non_exhaustive]
     UnmappedAccess {

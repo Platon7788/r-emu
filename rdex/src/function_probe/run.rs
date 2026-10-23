@@ -148,6 +148,41 @@ pub(crate) struct EnvState<'p> {
     unreadable_modules: Vec<(u64, u64, Refusal)>,
     pop_catalog: Option<Arc<Mutex<Catalog>>>,
     disk_images: Option<crate::disk_image::DiskImageOptions>,
+    helper_cache: Option<HelperCache>,
+    disk_cache: Option<DiskCache>,
+}
+
+struct HelperCache {
+    helpers: Vec<crate::crt_helpers::CrtHelper>,
+    digest: [u8; 32],
+    prepared: contracts::Prepared,
+}
+struct DiskCache {
+    options: Option<crate::disk_image::DiskImageOptions>,
+    nt: Option<std::ffi::OsString>,
+    digest: [u8; 32],
+}
+impl DiskCache {
+    fn get(
+        cache: &mut Option<Self>,
+        options: Option<&crate::disk_image::DiskImageOptions>,
+        nt: Option<std::ffi::OsString>,
+    ) -> [u8; 32] {
+        // The caller supplies the effective environment value; disabled search
+        // must not make a run identity depend on an irrelevant host variable.
+        let nt = options.filter(|o| o.uses_nt_symbol_path()).and(nt);
+        if !cache
+            .as_ref()
+            .is_some_and(|old| old.options.as_ref() == options && old.nt == nt)
+        {
+            *cache = Some(Self {
+                options: options.cloned(),
+                digest: Sha256::digest(format!("{options:?}|{nt:?}").as_bytes()).into(),
+                nt,
+            });
+        }
+        cache.as_ref().expect("cached").digest
+    }
 }
 
 /// The guest state every probe starts from (§2.2 step 4): the memory, the
@@ -411,6 +446,8 @@ impl<'p> ProbeEnvironment<'p> {
                 bound_iat,
                 pop_catalog,
                 disk_images: options.disk_images.clone(),
+                helper_cache: None,
+                disk_cache: None,
                 unreadable_modules: bound.unreadable_ranges,
             }),
         })
@@ -704,6 +741,46 @@ impl<'p> EnvState<'p> {
         }
         let regs_entry = self.registers();
 
+        let (helper_digest, prepared) = if let Some(helpers) = input.crt_helpers {
+            let matches =
+                self.helper_cache.as_ref().is_some_and(|old| {
+                    old.helpers.len() == helpers.helpers.len()
+                        && old.helpers.iter().zip(&helpers.helpers).all(|(a, b)| {
+                            a.body == b.body && a.kind == b.kind && a.effect == b.effect
+                        })
+                });
+            if !matches {
+                let roles: Vec<_> = helpers
+                    .helpers
+                    .iter()
+                    .map(|h| (&h.body, &h.kind, &h.effect))
+                    .collect();
+                let digest = Sha256::digest(format!("{roles:?}").as_bytes()).into();
+                let prepared = contracts::build(
+                    Some(helpers),
+                    slots,
+                    self.image.0,
+                    &self.executor.vm_context.engine.memory,
+                    width,
+                    &self.image_key,
+                );
+                self.helper_cache = Some(HelperCache {
+                    helpers: helpers.helpers.clone(),
+                    digest,
+                    prepared,
+                });
+            }
+            let cached = self.helper_cache.as_ref().expect("cached");
+            (cached.digest, cached.prepared.clone())
+        } else {
+            ([0; 32], contracts::Prepared::default())
+        };
+        let disk = options.disk_images.as_ref().or(self.disk_images.as_ref());
+        let nt = disk
+            .filter(|d| d.uses_nt_symbol_path())
+            .and_then(|_| std::env::var_os("_NT_SYMBOL_PATH"));
+        let disk_digest = DiskCache::get(&mut self.disk_cache, disk, nt);
+        let config_digest = (helper_digest, disk_digest);
         // Step 4: the run.
         let engine = &mut self.executor.vm_context.engine;
         engine.reg_write(Register::RIP, input.entry_va);
@@ -769,14 +846,8 @@ impl<'p> EnvState<'p> {
                     .configure(options.disk_images.as_ref(), options.cancel().cloned());
             }
             assist.requests = pop_requests(slots, environment.state());
-            assist.contracts = contracts::build(
-                input.crt_helpers,
-                slots,
-                self.image.0,
-                &self.executor.vm_context.engine.memory,
-                width,
-                &self.image_key,
-            );
+            assist.contracts = prepared.slots;
+            assist.preconditions = prepared.preconditions;
             environment.state_mut().run_records.assist = Some(assist);
             let result = environment.run_guest(
                 &mut self.executor.vm_context.engine,
@@ -976,6 +1047,14 @@ impl<'p> EnvState<'p> {
                 })
                 .unwrap_or(record.last_hit_site);
             match stop {
+                ContractStop::Underflow {
+                    entry_sp,
+                    requested,
+                } => ProbeEnding::StackOutOfRange {
+                    at,
+                    entry_sp,
+                    requested,
+                },
                 ContractStop::FastFail => ProbeEnding::FastFail { code: 2, at },
                 ContractStop::Stack { address } => ProbeEnding::UnmappedAccess {
                     address,
@@ -1132,13 +1211,10 @@ impl<'p> EnvState<'p> {
         };
         let sp_after_minus_entry =
             (ending == ProbeEnding::Returned).then(|| sp_after as i64 - entry_sp as i64);
-        let run_id = input.run_id.clone().unwrap_or_else(|| {
-            derived_run_id(
-                &self.image_key,
-                input,
-                options.disk_images.as_ref().or(self.disk_images.as_ref()),
-            )
-        });
+        let run_id = input
+            .run_id
+            .clone()
+            .unwrap_or_else(|| derived_run_id(&self.image_key, input, &config_digest));
         Ok(ProbeReport {
             ending,
             regs_entry,
@@ -1210,25 +1286,25 @@ fn argument_slots(input: &ProbeInput<'_>, width: AddressWidth) -> usize {
 fn derived_run_id(
     image_key: &[u8],
     input: &ProbeInput<'_>,
-    disk: Option<&crate::disk_image::DiskImageOptions>,
+    config: &([u8; 32], [u8; 32]),
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(image_key);
     hasher.update(input.entry_va.to_le_bytes());
     hasher.update(
         format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             input.abi,
             input.args,
             input.sentinels,
             input.limits,
             input.unmodelled,
-            input.import_pops,
-            disk,
-            input.crt_helpers
+            input.import_pops
         )
         .as_bytes(),
     );
+    hasher.update(config.0);
+    hasher.update(config.1);
     hasher.finalize()[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
