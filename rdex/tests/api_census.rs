@@ -1464,6 +1464,7 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // the gate images, ntdll's exports and the C fixtures.
     // Forty-nine since R21 S6: RDEX_REQUIRE_PROBE_ORACLE compares the
     // function probe with native MSVC functions at both widths.
+    // Fifty since R21 S7: RDEX_REQUIRE_PROBE_REACH floors system reach.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1480,8 +1481,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        49,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 49. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        50,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 50. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -507,6 +507,8 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("RDEX_REQUIRE_CRT_HELPERS_ORACLE", "1"),
     // R21 known-truth probe fixture, built and executed at both widths.
     ("RDEX_REQUIRE_PROBE_ORACLE", "1"),
+    // R21 S7: system L-scratch / Stop / R22 reach floor, cap and frame checks.
+    ("RDEX_REQUIRE_PROBE_REACH", "1"),
     // `rdex/tests/win32_metadata/mod.rs`'s gate — task R9, slice T0. Every R9
     // leg that reads Microsoft's Win32 and WDK metadata opens it through that
     // module, which returns a file only when its SHA-256 is the pinned one;

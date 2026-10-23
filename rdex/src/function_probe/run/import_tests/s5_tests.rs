@@ -434,6 +434,11 @@ fn contract_fallback_also_runs_inside_an_exception_handler() {
             .any(|c| matches!(c.modelled, CallModel::CrtContract { .. }))
     );
     assert!(has(&r, "PE0342"));
+    assert_eq!(r.guest_handler_dispatches, 1);
+    assert_eq!(
+        r,
+        probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap()
+    );
 }
 
 #[test]
@@ -485,7 +490,7 @@ fn helper_preconditions_are_scoped_to_each_body_not_the_shared_slot() {
     let mut code = vec![0x90; 0x300];
     let mut h = CrtHelpers::default();
     for (offset, align) in [(0u32, 8u8), (0x40, 16), (0x80, 0)] {
-        let mut caller = vec![0x55, 0x89, 0xe5, 0xb8, 1, 0x10, 0, 0];
+        let mut caller = vec![0x55, 0x89, 0xe5, 0xb8, 9, 0x10, 0, 0];
         if align != 0 {
             let body = 0x1100 + offset;
             caller.push(0xe8);
@@ -541,7 +546,14 @@ fn helper_preconditions_are_scoped_to_each_body_not_the_shared_slot() {
             r.findings
         );
         assert!(!has(&r, "PE0346"));
-        let raw = r.regs_entry.gpr[4] - 4 - 0x1001;
+        if align == 8 {
+            assert_eq!(
+                r.regs_after.gpr[3] % 16,
+                8,
+                "the _8 path must not accidentally satisfy _16"
+            );
+        }
+        let raw = r.regs_entry.gpr[4] - 4 - 0x1009;
         assert_eq!(
             r.regs_after.gpr[3],
             if align == 0 { raw } else { raw & !(align - 1) }

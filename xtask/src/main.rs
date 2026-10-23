@@ -52,6 +52,7 @@ mod guards;
 mod host_lock;
 mod job;
 mod mutants;
+mod probe_reach;
 mod test_support;
 mod util;
 mod worktrees;
@@ -87,6 +88,7 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: it reads ~100 files from\n\
          \x20           outside the repository that exist only on a Windows host,\n\
          \x20           so it is a command someone runs, not a cost every push pays.\n\
+         \x20 probe-reach report function reach: [--images list] [--per-image 1..400] [--vectre-corpus dir]\n\
          \x20 funcpeval measure rdex's function-start precision and recall against a\n\
          \x20           corpus whose ground truth came from PDBs. Precision and recall\n\
          \x20           are separate numbers and coverage-per-mille is recall, not\n\
@@ -227,6 +229,7 @@ fn main() -> ExitCode {
         // Forwards `--corpus <dir>`, `--only <substring>` and `--quiet`; the
         // corpus is not in this repository and never will be.
         Some("funcpeval") => run_funcpeval(&args[1..]),
+        Some("probe-reach") => probe_reach::run_probe_reach(&args[1..]),
         // Forwards `--corpus <dir>`, `--out <dir>`, `--write-sample <dir>` and
         // `--sample-size <n>`; task DEMANGLE-UNDNAME.
         Some("demangle-eval") => run_demangle_eval(&args[1..]),

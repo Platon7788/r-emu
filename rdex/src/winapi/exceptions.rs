@@ -2590,6 +2590,9 @@ impl WindowsEnvironment {
         let dispatch_site = self.state.run_records.dispatch_site;
         if let Some(record) = while_dispatching {
             self.state.run_records.dispatch_site = Some(record.address);
+            if let Some(assist) = &mut self.state.run_records.assist {
+                assist.guest_handler_dispatches += 1;
+            }
         }
         let end = self.run_guest(engine, rest, function, sentinel, purpose);
         self.state.run_records.dispatch_site = dispatch_site;

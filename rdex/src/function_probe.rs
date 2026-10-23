@@ -539,6 +539,9 @@ pub struct ProbeReport {
     pub sp_after_minus_entry: Option<i64>,
     /// The calls the run made, in order, capped.
     pub calls: Vec<ProbeCall>,
+    /// Number of dispatcher calls into guest handlers, including handlers
+    /// that call no imports. Reset for each probe.
+    pub guest_handler_dispatches: u64,
     /// Calls past the cap.
     pub calls_truncated: u64,
     /// Guest instruction writes, coalesced, capped, sorted by start address.

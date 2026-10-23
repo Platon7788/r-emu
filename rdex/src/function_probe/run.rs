@@ -1223,6 +1223,7 @@ impl<'p> EnvState<'p> {
             reg_provenance,
             sp_after_minus_entry,
             calls,
+            guest_handler_dispatches: assist.guest_handler_dispatches,
             calls_truncated: record.calls_truncated,
             writes: record.writes,
             writes_truncated: record.writes_truncated,
