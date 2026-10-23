@@ -4,7 +4,7 @@
 //!
 //! The types here are compiled in every feature shape (the coordinator's
 //! ruling at S0: the facade names them without a `cfg`). The environment and
-//! the doors — [`ProbeEnvironment::new`], `probe_function`,
+//! the doors — `ProbeEnvironment::new`, `probe_function`,
 //! `probe_function_with` — are behind the `oracle` feature, off by default:
 //! an oracle for a consumer's summaries, not a reader. The gate builds and
 //! runs them (`--features rdex/oracle` in its `clippy` and `test` steps).
