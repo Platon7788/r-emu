@@ -844,7 +844,10 @@ fn into_items(
     layout: &Layout,
     stride: &mut crate::cancel::Stride<'_, '_>,
 ) -> Result<Vec<DataItem>, Cancelled> {
-    let mut out = Vec::new();
+    // Sized once (task CANCEL-COLD-GAPS): grown by doubling, the top level's
+    // last reallocation copied every item made so far — millions on the
+    // Chromium image, the 95–107 ms its map spent between two asks here.
+    let mut out = Vec::with_capacity(level.len());
     for (_, node) in level {
         if stride.tick() {
             return Err(Cancelled);
@@ -1307,17 +1310,24 @@ pub(super) fn sorted_under<T: Copy, K: Ord>(
         checkpoint.check()?;
         part.sort_by_key(&key);
     }
-    let mut buffer: Vec<T> = Vec::new();
+    let mut buffer: Vec<T> = Vec::with_capacity(items.len());
     let mut width = SORT_CHUNK;
+    // Asked per item merged, every `SORT_CHUNK` items (task
+    // CANCEL-COLD-GAPS): asking once per pair of runs left the last pass —
+    // two runs of half the input each — one stretch over every item, part
+    // of the 75–111 ms the Chromium image's claims went unasked.
+    let mut merged = checkpoint.stride(SORT_CHUNK as u32);
     while width < items.len() {
         buffer.clear();
         let mut at = 0;
         while at < items.len() {
-            checkpoint.check()?;
             let mid = at.saturating_add(width).min(items.len());
             let end = at.saturating_add(width.saturating_mul(2)).min(items.len());
             let (mut i, mut j) = (at, mid);
             while i < mid || j < end {
+                if merged.tick() {
+                    return Err(Cancelled);
+                }
                 if j >= end || (i < mid && key(&items[i]) <= key(&items[j])) {
                     buffer.push(items[i]);
                     i += 1;
@@ -1335,19 +1345,50 @@ pub(super) fn sorted_under<T: Copy, K: Ord>(
 }
 
 /// `items` in the order of `key`, through [`sorted_under`] on their indices.
-pub(super) fn ordered_under<T, K: Ord + Copy>(
+pub(super) fn ordered_under<T: Send + 'static, K: Ord + Copy>(
     items: Vec<T>,
     key: impl Fn(&T) -> K,
     checkpoint: &Checkpoint<'_>,
 ) -> Result<Vec<T>, Cancelled> {
-    let mut keys = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        keys.push((key(item), index));
+    // Each pass over the items asks every `SORT_CHUNK` of them (task
+    // CANCEL-COLD-GAPS): the gather by sorted index moves millions of claims
+    // in random order, which with the sort's last merge held the probe
+    // unasked for 75–111 ms on the Chromium image.
+    // Each vector is sized once: grown by doubling, a reallocation copies
+    // every item so far in one stretch. Once cancelled, what is held goes to
+    // the reaper, not freed between the ask and the return: a claim owns its
+    // proofs.
+    let mut stride = checkpoint.stride(SORT_CHUNK as u32);
+    let mut keys = Vec::with_capacity(items.len());
+    for index in 0..items.len() {
+        if stride.tick() {
+            checkpoint.bury(items);
+            return Err(Cancelled);
+        }
+        keys.push((key(&items[index]), index));
     }
-    let keys = sorted_under(keys, |k| *k, checkpoint)?;
-    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    let mut out = Vec::new();
+    let keys = match sorted_under(keys, |k| *k, checkpoint) {
+        Ok(keys) => keys,
+        Err(cancelled) => {
+            checkpoint.bury(items);
+            return Err(cancelled);
+        }
+    };
+    let mut slots: Vec<Option<T>> = Vec::with_capacity(items.len());
+    let mut rest = items.into_iter();
+    while let Some(item) = rest.next() {
+        if stride.tick() {
+            checkpoint.bury((slots, rest, item));
+            return Err(Cancelled);
+        }
+        slots.push(Some(item));
+    }
+    let mut out = Vec::with_capacity(slots.len());
     for (_, index) in keys {
+        if stride.tick() {
+            checkpoint.bury((slots, out));
+            return Err(Cancelled);
+        }
         if let Some(item) = slots.get_mut(index).and_then(Option::take) {
             out.push(item);
         }

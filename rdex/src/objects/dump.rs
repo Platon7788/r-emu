@@ -750,6 +750,12 @@ fn module_types(
         } = &records[i];
         let (path, base, size) = (path.clone(), *base, *size);
         checkpoint.check()?;
+        // The module's one disk-image search, made here under the probe
+        // (task CANCEL-COLD-GAPS): `disk_image_outcome` below and the first
+        // read the type recovery makes would each search without asking —
+        // reading and loading `msedge.dll`'s file held the probe unasked for
+        // 280–470 ms. The search is kept, so neither searches again.
+        code.disk_image_under(base, checkpoint)?;
         if let Some(DiskImageOutcome::SetAsideByLayout {
             path: file,
             difference,

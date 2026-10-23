@@ -788,12 +788,19 @@ const ZERO_CHECK_PAGE: u64 = 0x1000;
 /// would otherwise make the scans walk every byte of an extent the headers
 /// may declare at a gigabyte (the `pe_image` fuzz target's
 /// `size-of-image-1gib-section-claims-the-image`).
+///
+/// Each page checked is one tick of `runs`, the caller's stride (task
+/// CANCEL-COLD-GAPS): a memory lends a section's whole region as one chunk,
+/// and the check touches every page of it — on a dump mapped for the first
+/// time each touch is a page fault, which held the probe unasked for 110 to
+/// 170 ms over a Chromium image. `Err` once the call is cancelled.
 fn push_held<'a>(
     segments: &mut Vec<(usize, Segment<'a>)>,
     start: u64,
     at: u64,
     bytes: Cow<'a, [u8]>,
-) {
+    runs: &mut cancel::Stride<'_, '_>,
+) -> Result<(), cancel::Cancelled> {
     let end = at + bytes.len() as u64;
     // `[from, to)` of `bytes` as a segment.
     let push = |segments: &mut Vec<(usize, Segment<'a>)>, from: u64, to: u64| {
@@ -808,6 +815,9 @@ fn push_held<'a>(
     let mut open: Option<u64> = None;
     let mut page = at;
     while page < end {
+        if runs.tick() {
+            return Err(cancel::Cancelled);
+        }
         let next = (page / ZERO_CHECK_PAGE + 1)
             .saturating_mul(ZERO_CHECK_PAGE)
             .min(end);
@@ -826,6 +836,7 @@ fn push_held<'a>(
     if let Some(from) = open {
         push(segments, from, end);
     }
+    Ok(())
 }
 
 /// `(rva, end)` of each range of `missing`, sorted and joined.
@@ -955,7 +966,7 @@ impl<'a> Module<'a> {
                 let n = chunk.len();
                 match chunk {
                     Chunk::Held(bytes) => {
-                        push_held(&mut segments, start, at, bytes);
+                        push_held(&mut segments, start, at, bytes, &mut runs)?;
                     }
                     Chunk::Zero(_) | Chunk::Unmapped(_) | Chunk::Truncated(_) => {}
                     // `Absent`, and any state a later source measures.
@@ -2740,6 +2751,46 @@ mod tests {
             .unwrap()
             .rich_verified,
             "the memory door reads the Rich block where the file door does"
+        );
+    }
+
+    /// How often [`Module::from_mapped`] asks a never-cancelling probe over
+    /// an image whose `.text` is `pages` pages of code.
+    fn section_read_asks(pages: usize) -> usize {
+        let file = Fixture::x64()
+            .size_of_image(((pages + 1) * 0x1000) as u32)
+            .section(Section::text(vec![0xC3; pages * 0x1000]))
+            .build();
+        let image = PeImage::load(&file).unwrap();
+        let mut memory = OwnedMemory::new();
+        image.map_into(&mut memory).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = asked.clone();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+        let checkpoint = Checkpoint::new(Some(&probe));
+        let mapped = MappedModule::new(&memory, image.base()).unwrap();
+        drop(Module::from_mapped(&mapped, &memory, &RecoverOptions::new(), &checkpoint).unwrap());
+        asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Task CANCEL-COLD-GAPS: a memory that lends a section's region whole
+    /// hands the section read one chunk, and the zero-page check over it
+    /// touches every page; on a dump mapped for the first time each touch is
+    /// a page fault, and the probe went unasked for 110 to 170 ms before the
+    /// first ask of the Chromium image's type recovery and pointer-table
+    /// scan. Each page checked is a tick of the stride now: 4,096 more pages
+    /// are at least four more asks (one per `PER_ITEM` pages).
+    #[test]
+    fn the_section_read_asks_per_page_checked_not_per_chunk() {
+        let (small, large) = (section_read_asks(1), section_read_asks(1 + 4096));
+        let more = 4096 / cancel::PER_ITEM as usize;
+        assert!(
+            large >= small + more,
+            "4,096 more pages of one section made {} more asks ({small} for one page, {large} for 4,097), not at least {more}: the zero-page check over a section lent whole runs without asking",
+            large.saturating_sub(small)
         );
     }
 

@@ -729,3 +729,40 @@ fn the_cancellable_sort_ends_after_a_bounded_number_of_asks() {
         assert_eq!(asked.load(Ordering::Relaxed), expected, "{len} items");
     }
 }
+
+/// Task CANCEL-COLD-GAPS: `ordered_under` asks every `SORT_CHUNK` items in
+/// each of its own passes over the items (the keys, the slots, the gather
+/// in sorted order) as the sort asks per piece and per piece's worth of
+/// items merged — before, its passes were one stretch each, and with the
+/// sort's last merge they held the probe unasked for 75–111 ms over the
+/// Chromium image's claims. 4 pieces of owned items: 4 asks for the pieces,
+/// 8 for the two merge passes, 12 for its own three passes. A probe saying
+/// `true` from any of those asks cancels the call.
+#[test]
+fn the_ordered_gather_asks_per_piece_in_each_of_its_passes() {
+    use super::super::arbiter::ordered_under;
+    const CHUNK: usize = 1 << 14;
+    let n = 4 * CHUNK;
+    let make = || -> Vec<Vec<u8>> { (0..n).map(|i| vec![(n - i) as u8; 2]).collect() };
+    let (probe, asked) = counting_probe(usize::MAX);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    let ordered = ordered_under(make(), |item| item[0], &checkpoint)
+        .unwrap_or_else(|_| panic!("a probe that never says true cancelled the gather"));
+    assert!(
+        ordered.windows(2).all(|pair| pair[0][0] <= pair[1][0]) && ordered.len() == n,
+        "the gather did not answer the items in key order"
+    );
+    let asks = asked.load(Ordering::Relaxed);
+    assert_eq!(
+        asks, 24,
+        "{n} items: 4 asks for the sort's pieces, 8 for its two merge passes and 12 for the gather's three passes"
+    );
+    for from in [1, 13, 17, 21, asks] {
+        let (probe, _) = counting_probe(from);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(
+            ordered_under(make(), |item| item[0], &checkpoint).is_err(),
+            "a probe saying true from ask {from} of {asks} did not cancel the gather"
+        );
+    }
+}

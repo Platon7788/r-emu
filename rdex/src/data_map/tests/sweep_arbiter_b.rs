@@ -506,7 +506,9 @@ fn a_word_made_a_child_counts_in_its_parents_height() {
 
 /// [`sorted_under`] past one piece: the order of a stable sort (equal keys
 /// in the order they came), and one ask of the probe per piece and per
-/// merged run, no idle merge pass when the length is a power of the piece.
+/// piece's worth of items merged (per merged run before task
+/// CANCEL-COLD-GAPS), no idle merge pass when the length is a power of the
+/// piece.
 #[test]
 fn the_arbiters_sort_is_stable_past_one_piece_and_asks_once_per_piece() {
     let make = |n: usize| -> Vec<(u32, u32)> {
@@ -521,7 +523,8 @@ fn the_arbiters_sort_is_stable_past_one_piece_and_asks_once_per_piece() {
         let got = sorted_under(items, |&(k, _)| k, &Checkpoint::never()).expect("no probe");
         assert!(got == want, "n = {n}: not the stable sort's order");
     }
-    for (n, asks) in [(CHUNK, 1), (2 * CHUNK, 3)] {
+    // 2 pieces: two asks, and the one merge of 2 × CHUNK items two more.
+    for (n, asks) in [(CHUNK, 1), (2 * CHUNK, 4)] {
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = count.clone();
         let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
@@ -533,7 +536,7 @@ fn the_arbiters_sort_is_stable_past_one_piece_and_asks_once_per_piece() {
         assert_eq!(
             count.load(std::sync::atomic::Ordering::Relaxed),
             asks,
-            "n = {n}: one ask per piece and per merged run"
+            "n = {n}: one ask per piece and per piece's worth of items merged"
         );
     }
 }

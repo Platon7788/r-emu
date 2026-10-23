@@ -766,6 +766,54 @@ fn a_probe_that_answers_true_cancels_the_census_of_a_dump() {
     assert!(CensusOptions::new().cancel().is_none());
 }
 
+/// Task CANCEL-COLD-GAPS: each module's disk-image search is made under the
+/// census's probe. It ran without asking, on the first question about the
+/// module's outcome, and reading and loading `msedge.dll`'s file held the
+/// probe unasked for 280–470 ms. The dump captures the witness whole, so the
+/// file changes nothing the census reads: the asks a found file adds are
+/// the search's own, per chunk of the file read and around its load.
+#[test]
+fn the_census_searches_each_modules_file_under_its_probe() {
+    let dir = std::env::temp_dir().join(format!(
+        "rdex-census-search-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let stamp = PeImage::load(WITNESS_X64)
+        .expect("the witness loads")
+        .time_date_stamp();
+    let found = dir.join("witness.exe");
+    std::fs::write(&found, WITNESS_X64).expect("the file is written");
+    let mut asks = Vec::new();
+    for (tag, path) in [("found", found.clone()), ("absent", dir.join("absent.exe"))] {
+        let (mut spec, base) = standard();
+        spec.modules[0].0 = path.to_string_lossy().into_owned();
+        spec.stamps.insert(base, stamp);
+        let file = DumpFile::write(tag, &spec);
+        let loader = file.load();
+        let heaps = DumpHeaps::from_parts(Vec::new(), Vec::new());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = asked.clone();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        });
+        census_of_dump(&loader, &heaps, &CensusOptions::new().with_cancel(probe))
+            .expect("a probe that never says true does not cancel");
+        asks.push(asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        asks[0] > asks[1],
+        "the census asked {} times with the module's file found and {} times with none: the file's search and load ran without asking",
+        asks[0],
+        asks[1]
+    );
+}
+
 /// A mapped x64 image with no class, no import and no export, its three
 /// pages captured whole: analysed, a frame boundary, and nothing open about
 /// it.
