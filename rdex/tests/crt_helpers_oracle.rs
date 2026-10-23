@@ -1941,207 +1941,16 @@ const MIN_CERTIFIED: &[(Leg, &str, Width, Role, usize, usize)] = &[
 /// report judged by its check's run at an unlisted stop is answered, not
 /// observed. The test prints the measured rows in this table's form.
 ///
-/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle both_passes -- --nocapture (L1 on the RSDS keys in crt_helpers_l1.recorded; L2 on MSVC 14.44.35207, 14.51.36231 and 14.52.36725, and clang-cl 22.1.8 on MSVC 14.51.36231's libraries)
+/// **L2 only** (fix round 1, review I5): L2's keys are the fixtures'
+/// banners, so its sums are exact. L1's builds move with every Windows
+/// update, so its floors are per image, under the image's `RSDS` key, in
+/// `crt_helpers_l1.recorded`'s `answered` lines (`per_image_findings`): an
+/// image whose build the record does not hold is named and judged by the
+/// build-independent rules alone.
+///
+/// measured: on 2026-10-23 by RDEX_REQUIRE_CRT_HELPERS_ORACLE=1 cargo test -p rdex --test crt_helpers_oracle both_passes -- --nocapture (L2 on MSVC 14.44.35207, 14.51.36231 and 14.52.36725, and clang-cl 22.1.8 on MSVC 14.51.36231's libraries)
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
 const MIN_ANSWERED: &[(Leg, &str, Pass, Width, Role, usize, usize)] = &[
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::StackProbe,
-        16,
-        12,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::SecurityCheckCookie,
-        15,
-        14,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::ReportGsFailure,
-        15,
-        6,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::GsHandlerCheck,
-        15,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::GsHandlerCheckSeh,
-        12,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::GsHandlerCheckEh,
-        2,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X64,
-        Role::GsHandlerCheckEh4,
-        7,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X86,
-        Role::AllocaProbe,
-        7,
-        3,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X86,
-        Role::AllocaProbe8,
-        4,
-        3,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X86,
-        Role::AllocaProbe16,
-        4,
-        3,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X86,
-        Role::SecurityCheckCookie,
-        6,
-        6,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Named,
-        Width::X86,
-        Role::ReportGsFailure,
-        6,
-        2,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::StackProbe,
-        11,
-        11,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::SecurityCheckCookie,
-        13,
-        13,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::ReportGsFailure,
-        13,
-        6,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::GsHandlerCheck,
-        14,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::GsHandlerCheckSeh,
-        12,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::GsHandlerCheckEh,
-        2,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X64,
-        Role::GsHandlerCheckEh4,
-        7,
-        0,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X86,
-        Role::AllocaProbe,
-        3,
-        3,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X86,
-        Role::SecurityCheckCookie,
-        6,
-        6,
-    ),
-    (
-        Leg::L1,
-        "windows",
-        Pass::Blind,
-        Width::X86,
-        Role::ReportGsFailure,
-        6,
-        2,
-    ),
     (
         Leg::L2,
         "clang-cl-22",
@@ -4145,6 +3954,9 @@ mod oracle {
     struct Record {
         caps: BTreeMap<(String, String), Vec<usize>>,
         layouts: BTreeMap<(String, String), BTreeSet<String>>,
+        /// L1's answered floors per image and build (review I5), written
+        /// by `both_passes` under the bless.
+        answered: PerImage,
     }
 
     /// The capped buckets, in the record's column order.
@@ -4203,6 +4015,14 @@ mod oracle {
                         .or_default()
                         .insert(rest.join("\t"));
                 }
+                ["answered", label, key, pass, width, role, a, o] => {
+                    let count = |s: &str| s.parse::<usize>().expect("an answered count");
+                    record
+                        .answered
+                        .entry((label.to_string(), key.to_string()))
+                        .or_default()
+                        .insert(format!("{pass}\t{width}\t{role}"), (count(a), count(o)));
+                }
                 _ => panic!(
                     "{}: a line this file does not write: {line}",
                     path.display()
@@ -4214,6 +4034,39 @@ mod oracle {
 
     /// A record that is not there gates nothing, so it is red: only a
     /// bless run may start without one.
+    /// Review I5: a monthly update that moves one L1 image's counts by one
+    /// is not red by itself.
+    pub(super) fn an_update_of_one_image_alone_is_not_red() {
+        let label = "System32\\example.dll".to_string();
+        let id = (label.clone(), "KEY-BEFORE".to_string());
+        let row = answered_row(Pass::Named, Width::X64, Role::StackProbe);
+        let mut record = Record::default();
+        record.caps.insert(id.clone(), vec![0; CAPPED.len()]);
+        record
+            .answered
+            .entry(id.clone())
+            .or_default()
+            .insert(row.clone(), (1, 1));
+        let measured = |key: &str, counts: (usize, usize)| {
+            let mut m = PerImage::new();
+            m.entry((label.clone(), key.to_string()))
+                .or_default()
+                .insert(row.clone(), counts);
+            m
+        };
+        // The update: another build, one probe fewer. Named, not red.
+        let (red, unmeasured) = per_image_findings(&record, &measured("KEY-AFTER", (0, 0)));
+        assert!(red.is_empty(), "{red:#?}");
+        assert_eq!(unmeasured, vec![label.clone()]);
+        // The same loss under the recorded build is red; the pin holds and
+        // can fail.
+        let (red, _) = per_image_findings(&record, &measured("KEY-BEFORE", (0, 0)));
+        assert_eq!(red.len(), 1, "{red:#?}");
+        let held = measured("KEY-BEFORE", (1, 1));
+        assert!(per_image_findings(&record, &held).0.is_empty());
+        assert!(per_image_floors_can_fail(&record, &held).is_empty());
+    }
+
     pub(super) fn a_missing_record_is_red() {
         let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("crt_helpers_no_such.recorded");
         let _ = std::fs::remove_file(&path);
@@ -4230,10 +4083,13 @@ mod oracle {
              # Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture\n\
              # caps<TAB>label<TAB>key<TAB>uncalled<TAB>called-not-anchored<TAB>folded<TAB>kernel-contract<TAB>import-thunk\n\
              # layout<TAB>label<TAB>key<TAB>role<TAB>rva<TAB>extent<TAB>masked-bytes-sha256-prefix\n\
+             # answered<TAB>label<TAB>key<TAB>pass<TAB>width<TAB>role<TAB>answered<TAB>observed (L1, by both_passes)\n\
              # A key is the image's RSDS GUID and age, or a fixture's: its source, its\n\
              # flags and the compiler's version banner, never the compiler's path. A\n\
              # record for another key does not gate (a Windows update, another toolset).\n",
         );
+        // The answered rows are both_passes': kept for the builds still here.
+        let kept = std::panic::catch_unwind(|| read_record(leg).answered).unwrap_or_default();
         for t in truths {
             let caps = measured_caps(t);
             let counts: Vec<String> = caps.iter().map(usize::to_string).collect();
@@ -4249,8 +4105,46 @@ mod oracle {
                     t.subject.label, t.subject.key
                 ));
             }
+            let id = (t.subject.label.clone(), t.subject.key.clone());
+            text.push_str(&answered_lines(&id, kept.get(&id)));
         }
         std::fs::write(record_path(leg), text).expect("writing the record");
+    }
+
+    fn answered_lines(id: &(String, String), rows: Option<&BTreeMap<String, (usize, usize)>>) -> String {
+        rows.into_iter()
+            .flatten()
+            .map(|(row, (a, o))| format!("answered\t{}\t{}\t{row}\t{a}\t{o}\n", id.0, id.1))
+            .collect()
+    }
+
+    /// The bless of the L1 answered rows: every `answered` line of the
+    /// record replaced by this run's, each after its image's other lines.
+    fn write_answered(leg: Leg, measured: &PerImage) {
+        let path = record_path(leg);
+        let text = host_files::read_to_string(&path)
+            .unwrap_or_else(|failure| panic!("the record cannot be read ({failure}): bless the ground truth first"));
+        let mut out = String::new();
+        let mut current: Option<(String, String)> = None;
+        let flush = |out: &mut String, id: &Option<(String, String)>| {
+            if let Some(id) = id {
+                out.push_str(&answered_lines(id, measured.get(id)));
+            }
+        };
+        for line in text.lines() {
+            if line.starts_with("answered\t") {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            if let ["caps", label, key, ..] = fields.as_slice() {
+                flush(&mut out, &current);
+                current = Some((label.to_string(), key.to_string()));
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        flush(&mut out, &current);
+        std::fs::write(&path, out).expect("writing the record");
     }
 
     // ----- the ground-truth test -----
@@ -4472,6 +4366,93 @@ mod oracle {
         /// denominator's instances answered as their role, and those of
         /// them with an observed effect ([`MIN_ANSWERED`]).
         answered: BTreeMap<DenominatorRow, (usize, usize)>,
+        /// The same per image, keyed by (label, build key), then by
+        /// [`answered_row`]: the L1 floors, which hold per build (review
+        /// I5).
+        per_image: PerImage,
+    }
+
+    /// (label, build key) -> ("pass\twidth\trole" -> (answered, observed)).
+    type PerImage = BTreeMap<(String, String), BTreeMap<String, (usize, usize)>>;
+
+    /// One per-image row's key, as the record spells it.
+    fn answered_row(pass: Pass, width: Width, role: Role) -> String {
+        format!("{pass:?}\t{width:?}\t{role:?}")
+    }
+
+    /// The L1 answered floors, per image and build (review I5). An image
+    /// whose build key the record holds (its `caps` line) is pinned
+    /// exactly, both ways, row by row: a row measured and not recorded, or
+    /// recorded and not measured, or differing, is red. An image whose
+    /// build the record does not hold (a Windows update) is reported by
+    /// name and judged by the build-independent rules alone: recall 1.0 on
+    /// every row ([`RECALL_FLOOR`]), precision, and `partial` and `PE0333`
+    /// at 0, which `judge` applies to every image whatever its build.
+    /// Returns the red lines and the images not measured.
+    fn per_image_findings(record: &Record, measured: &PerImage) -> (Vec<String>, Vec<String>) {
+        let mut red = Vec::new();
+        let mut unmeasured = Vec::new();
+        for (id, rows) in measured {
+            if !record.caps.contains_key(id) {
+                unmeasured.push(id.0.clone());
+                continue;
+            }
+            let recorded = record.answered.get(id).cloned().unwrap_or_default();
+            let keys: BTreeSet<&String> = rows.keys().chain(recorded.keys()).collect();
+            for key in keys {
+                let have = rows.get(key).copied().unwrap_or((0, 0));
+                let want = recorded.get(key).copied().unwrap_or((0, 0));
+                if have != want {
+                    red.push(format!(
+                        "{} {}: {} answered, {} observed; the record for this build ({}) says {}, {} (MIN_ANSWERED per image)",
+                        id.0,
+                        key.replace('\t', " "),
+                        have.0,
+                        have.1,
+                        id.1,
+                        want.0,
+                        want.1
+                    ));
+                }
+            }
+        }
+        (red, unmeasured)
+    }
+
+    /// Each recorded per-image row raised by one (answered, then observed)
+    /// must be red on this run's measurement: the pin can fail.
+    fn per_image_floors_can_fail(record: &Record, measured: &PerImage) -> Vec<String> {
+        let mut red = Vec::new();
+        for (id, rows) in &record.answered {
+            if !measured.contains_key(id) {
+                continue;
+            }
+            for (key, &(a, o)) in rows {
+                for (which, raised) in [("answered", (a + 1, o)), ("observed", (a, o + 1))] {
+                    let mut moved = Record {
+                        caps: record.caps.clone(),
+                        layouts: BTreeMap::new(),
+                        answered: record.answered.clone(),
+                    };
+                    moved
+                        .answered
+                        .get_mut(id)
+                        .expect("the row's image")
+                        .insert(key.clone(), raised);
+                    let mark = format!("{} {}:", id.0, key.replace('\t', " "));
+                    let fires = per_image_findings(&moved, measured)
+                        .0
+                        .iter()
+                        .any(|line| line.starts_with(&mark));
+                    if !fires {
+                        red.push(format!(
+                            "{mark} its MIN_ANSWERED per-image {which} row raised by one is not red: the pin cannot fail"
+                        ));
+                    }
+                }
+            }
+        }
+        red
     }
 
     /// The floors of [`MIN_ANSWERED`] over a leg's measured
@@ -4560,6 +4541,7 @@ mod oracle {
             gaps_used,
             window_gaps_used,
             answered,
+            per_image,
         } = judged;
         let label = &t.subject.label;
         let width = t.subject.width;
@@ -4765,11 +4747,18 @@ mod oracle {
                 let tally = answered
                     .entry((t.subject.toolchain, pass, width, i.role))
                     .or_default();
+                let mine = per_image
+                    .entry((t.subject.label.clone(), t.subject.key.clone()))
+                    .or_default()
+                    .entry(answered_row(pass, width, i.role))
+                    .or_default();
                 if let Some(helper) = hit {
                     row.0 += 1;
                     tally.0 += 1;
+                    mine.0 += 1;
                     if matches!(helper.effect, Effect::Observed { .. }) {
                         tally.1 += 1;
+                        mine.1 += 1;
                     }
                 } else {
                     red.push(format!(
@@ -4786,9 +4775,15 @@ mod oracle {
                 let tally = answered
                     .entry((t.subject.toolchain, pass, width, import.role))
                     .or_default();
+                let mine = per_image
+                    .entry((t.subject.label.clone(), t.subject.key.clone()))
+                    .or_default()
+                    .entry(answered_row(pass, width, import.role))
+                    .or_default();
                 if found(answer, import.slot_rva, import.role).is_some() {
                     row.0 += 1;
                     tally.0 += 1;
+                    mine.0 += 1;
                 } else {
                     red.push(format!(
                         "{label} Named: recall: the import {}!{} ({:?}) at slot {:#x} not answered",
@@ -4898,6 +4893,7 @@ mod oracle {
             gaps_used,
             window_gaps_used,
             answered,
+            per_image,
         } = judged;
         eprintln!("{leg:?} recall (found/denominator):");
         for (row, (hit, of)) in &recall {
@@ -4942,8 +4938,34 @@ mod oracle {
         for (&(c, p, w, r), &(a, o)) in &answered {
             eprintln!("  (Leg::{leg:?}, {c:?}, Pass::{p:?}, Width::{w:?}, Role::{r:?}, {a}, {o}),");
         }
-        red.extend(answered_floor_findings(leg, &answered, MIN_ANSWERED));
-        red.extend(answered_floors_can_fail(leg, &answered));
+        match leg {
+            // L2's keys are the fixtures' banners: exact sums per toolchain.
+            Leg::L2 => {
+                red.extend(answered_floor_findings(leg, &answered, MIN_ANSWERED));
+                red.extend(answered_floors_can_fail(leg, &answered));
+            }
+            // L1's builds move with every Windows update: per image, under
+            // the build key the record holds (review I5).
+            Leg::L1 => {
+                if std::env::var(BLESS).as_deref() == Ok("1") {
+                    write_answered(leg, &per_image);
+                    eprintln!("{leg:?}: wrote the answered rows to {}", record_path(leg).display());
+                }
+                let record = read_record(leg);
+                let (lines, unmeasured) = per_image_findings(&record, &per_image);
+                red.extend(lines);
+                red.extend(per_image_floors_can_fail(&record, &per_image));
+                if !unmeasured.is_empty() {
+                    eprintln!(
+                        "{leg:?}: answered floors not measured for this build of {}: judged by the build-independent rules alone (RECALL_FLOOR on every row, precision, partial and PE0333 at 0); re-take with {BLESS}=1",
+                        unmeasured.join(", ")
+                    );
+                }
+                if MIN_ANSWERED.iter().any(|row| row.0 == Leg::L1) {
+                    red.push("L1 has MIN_ANSWERED rows: its floors are per image in the record (review I5), take them out".to_string());
+                }
+            }
+        }
         assert!(red.is_empty(), "{}", findings_message(leg, red));
     }
 
@@ -5843,6 +5865,12 @@ fn every_finding_is_counted_and_the_blind_breach_leads() {
 #[test]
 fn the_blind_pass_is_given_an_image_with_no_name_to_read() {
     oracle::the_blind_pass_is_given_an_image_with_no_name_to_read();
+}
+
+#[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
+#[test]
+fn an_update_of_one_l1_image_alone_is_not_red() {
+    oracle::an_update_of_one_image_alone_is_not_red();
 }
 
 #[cfg(all(windows, target_arch = "x86_64", feature = "pdb-symbols"))]
