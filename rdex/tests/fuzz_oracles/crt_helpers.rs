@@ -328,8 +328,8 @@ fn run_doors(image: &PeImage, map: &rdex::function_map::FunctionMap) -> Result<D
         &CrtHelperOptions::new().ignore_image_names(true),
         &mut over,
     )?;
-    // Review M-5 (task R22 fix round 2): the caller's symbols, naming every
-    // start of the map a probe, alone (every run decoded for its entries)
+    // Review M-5 (task R22 fix round 2): the caller's symbols, naming
+    // starts of the map a probe, alone (every run decoded for its entries)
     // and listed (the prefilter kept): both named paths held to the bounds.
     let role = if image.is_64_bit() {
         "__chkstk"
@@ -337,11 +337,16 @@ fn run_doors(image: &PeImage, map: &rdex::function_map::FunctionMap) -> Result<D
         "_chkstk"
     };
     let base = image.base();
+    // Eight starts, not all: naming every start spent the per-image step
+    // budget on each input, and the fuzzer ran 6 inputs a second (fix
+    // round 2, measured). Eight drive both paths through naming, the
+    // certificates and the bounds.
     let list: Vec<(u64, String)> = map
         .functions()
         .iter()
         .map(|f| f.start)
         .chain(map.candidates().iter().map(|c| c.start))
+        .take(8)
         .map(|rva| (base + u64::from(rva), role.to_string()))
         .collect();
     let names: std::collections::HashMap<u64, String> = list.iter().cloned().collect();
