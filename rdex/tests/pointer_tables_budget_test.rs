@@ -23,10 +23,16 @@ mod pe_fixture;
 /// The calling thread's CPU clock (task GATEFLAKE-A).
 mod thread_clock;
 
-use std::alloc::{GlobalAlloc, Layout, System};
+/// The fuzz oracles' counting allocator (task FUZZREG-FLAKE follow-up):
+/// its attribution keeps a finished test's allocations, and its frees, out
+/// of a measurement another test is making.
+#[path = "fuzz_oracles/alloc.rs"]
+mod alloc;
+
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use alloc::allocations_of;
 
 use iced_x86::code_asm::*;
 use iced_x86::{BlockEncoderOptions, Code, Instruction, MemoryOperand};
@@ -34,76 +40,28 @@ use pe_fixture::{PREFERRED_BASE_64, Section, build_exception_blob, write64};
 use rdex::pe_image::PeImage;
 use rdex::pointer_tables::{self, PointerTablesError, TableShape};
 
-/// Counts the bytes currently allocated, and the most since [`peak_of`] began.
-struct Counting;
-
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-/// Allocations of exactly [`WATCHED`] bytes since [`allocations_of`] began.
-static WATCHED: AtomicUsize = AtomicUsize::new(usize::MAX);
-static WATCHED_HITS: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: every call is forwarded to `System` unchanged; the counters only
-// observe the sizes.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded as received.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            if layout.size() == WATCHED.load(Ordering::Relaxed) {
-                WATCHED_HITS.fetch_add(1, Ordering::Relaxed);
-            }
-            let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
-        }
-        p
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: forwarded as received.
-        unsafe { System.dealloc(ptr, layout) };
-        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwarded as received.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            if new_size == WATCHED.load(Ordering::Relaxed) {
-                WATCHED_HITS.fetch_add(1, Ordering::Relaxed);
-            }
-            if new_size >= layout.size() {
-                let grow = new_size - layout.size();
-                let now = CURRENT.fetch_add(grow, Ordering::Relaxed) + grow;
-                PEAK.fetch_max(now, Ordering::Relaxed);
-            } else {
-                CURRENT.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
-            }
-        }
-        p
-    }
-}
-
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: alloc::Counting = alloc::Counting;
 
 /// One test at a time: the allocator's counters are the process's.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The measurement lock, and the check that the counting allocator is this
+/// binary's. The check is a measurement, so from here on this test's
+/// thread is one that has measured: what it allocates after it releases
+/// the lock (libtest's copy of its captured output) is kept out of the next
+/// test's measurement.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    alloc::assert_installed("pointer-table budget");
+    guard
+}
+
 /// The bytes allocated at the peak of `f`, above what was allocated when it
 /// started.
 fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let start = CURRENT.load(Ordering::Relaxed);
-    PEAK.store(start, Ordering::Relaxed);
-    let out = f();
-    (out, PEAK.load(Ordering::Relaxed) - start)
-}
-
-/// How many allocations of exactly `size` bytes `f` made.
-fn allocations_of<T>(size: usize, f: impl FnOnce() -> T) -> (T, usize) {
-    WATCHED_HITS.store(0, Ordering::Relaxed);
-    WATCHED.store(size, Ordering::Relaxed);
-    let out = f();
-    WATCHED.store(usize::MAX, Ordering::Relaxed);
-    (out, WATCHED_HITS.load(Ordering::Relaxed))
+    let (out, usage) = alloc::measure(f);
+    (out, usage.peak)
 }
 
 const BASE: u64 = PREFERRED_BASE_64;
@@ -196,7 +154,7 @@ const PEAK_BOUND: usize = 4 << 20;
 
 #[test]
 fn many_sites_over_one_table_hold_it_once_and_the_peak_is_bounded() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut peaks = Vec::new();
     for sites in [16usize, 1_000] {
         let (file, table_va) = many_sites(sites);
@@ -247,7 +205,7 @@ fn many_sites_over_one_table_hold_it_once_and_the_peak_is_bounded() {
 /// ceiling (the real one takes 32 MiB of pointers to reach).
 #[test]
 fn the_image_slot_ceiling_refuses_by_name_before_allocating() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let (file, _) = many_sites(4);
     let image = PeImage::load(&file).unwrap();
     let (result, peak) =
@@ -507,7 +465,7 @@ fn growth_verdict(g: &Growth) -> Result<(), String> {
 
 #[test]
 fn the_work_per_site_does_not_grow_with_the_function() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let g = growth(|_| {});
     if let Some((small, large, ratio)) = g.least_ratio() {
         eprintln!(
@@ -618,7 +576,7 @@ fn rescan_per_two_thousand_sites(big: &[u8]) -> impl Fn(usize) + '_ {
 /// mutant is not kept).
 #[test]
 fn the_per_site_bound_goes_red_just_above_the_limit() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let big = unwritten_base(8_000);
     let g = growth(rescan_per_two_thousand_sites(&big));
     let verdict = growth_verdict(&g);
@@ -653,7 +611,7 @@ fn entries_read(diagnostics: &rdex::diagnostics::Diagnostics) -> u64 {
 /// about 18 ms a site (4,000 sites 75 s in the re-review, debug build).
 #[test]
 fn many_sites_over_one_table_read_it_once() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const SITES: usize = 4_000;
     let top = 0xFFFFu32;
     let low = top - (SITES as u32 - 1);
@@ -766,7 +724,7 @@ fn many_functions_over_one_refused_table(functions: usize) -> Vec<u8> {
 #[test]
 fn many_functions_over_one_refused_table_stop_at_the_image_read_budget() {
     use rdex::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const FUNCTIONS: usize = 300;
     let file = many_functions_over_one_refused_table(FUNCTIONS);
     let image = PeImage::load(&file).unwrap();
@@ -912,7 +870,7 @@ fn unread_sites(diagnostics: &rdex::diagnostics::Diagnostics) -> Option<usize> {
 #[test]
 fn byte_indexed_sites_stop_at_the_image_read_budget() {
     use rdex::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const SITES: usize = 300;
     let (file, _) = byte_indexed_sites(SITES);
     let image = PeImage::load(&file).unwrap();
@@ -945,7 +903,7 @@ fn byte_indexed_sites_stop_at_the_image_read_budget() {
 /// the same way — one function of 300 byte-indexed sites asked for alone.
 #[test]
 fn jump_tables_in_names_the_read_budget() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const SITES: usize = 300;
     let (file, function) = byte_indexed_sites(SITES);
     let image = PeImage::load(&file).unwrap();
@@ -1049,7 +1007,7 @@ fn refused_then_valid(refused: usize, last: usize) -> Vec<u8> {
 #[test]
 fn a_hold_past_the_budget_is_not_read() {
     use rdex::limits::MAX_JUMP_TABLE_ENTRIES_READ_PER_IMAGE;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const REFUSED: usize = 255;
     const LAST: usize = 40_000;
     let file = refused_then_valid(REFUSED, LAST);
@@ -1361,7 +1319,7 @@ fn four_doors(image: &PeImage) -> Vec<(&'static str, DoorResult, Duration)> {
 /// outer function's unit, once in the primary's.
 #[test]
 fn nested_entries_with_chains_are_decoded_once_on_every_door() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const NESTED: u32 = 1_000;
     let text = 0x30000u64;
     let mut wrong: Vec<String> = Vec::new();
@@ -1440,7 +1398,7 @@ fn nested_entries_with_chains_are_decoded_once_on_every_door() {
 /// the cycle would cost sixty-four.
 #[test]
 fn a_cycle_through_the_whole_table_resolves_in_linear_work() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let mut cycles = Vec::new();
     for pairs in [5_000u32, 40_000] {
         let image = PeImage::load(&one_long_cycle(pairs)).unwrap();
@@ -1485,7 +1443,7 @@ fn a_cycle_through_the_whole_table_resolves_in_linear_work() {
 #[test]
 fn nested_fragments_of_primaries_outside_are_held_by_the_budget_on_every_door() {
     use rdex::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const CHAINS: u32 = 64;
     let image = PeImage::load(&primaries_outside_with_nested_fragments(CHAINS)).unwrap();
     let size_of_image = image.size_of_image();
@@ -1547,7 +1505,7 @@ fn decoded_bytes(diagnostics: &rdex::diagnostics::Diagnostics) -> u64 {
 /// bytes, 7–11 ms.
 #[test]
 fn overlapping_pdata_entries_decode_each_byte_once_on_every_door() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const ENTRIES: u32 = 1_064;
     let file = overlapping_pdata(true, ENTRIES);
     let image = PeImage::load(&file).unwrap();
@@ -1648,7 +1606,7 @@ fn overlapping_pdata_entries_decode_each_byte_once_on_every_door() {
 /// Either way each byte is decoded once: `.text` whole on the empty door.
 #[test]
 fn every_overlapping_pdata_entry_is_named() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const ENTRIES: u32 = 8;
     let begin = |i: u32| TEXT + i * 0xB0;
     let common_end = TEXT + 0x30000 - 0x100;
@@ -1727,7 +1685,7 @@ fn every_overlapping_pdata_entry_is_named() {
 #[test]
 fn the_image_budget_is_proportional_to_size_of_image_and_named_when_spent() {
     use rdex::limits::MAX_DECODE_BYTES_PER_IMAGE_BYTE;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     const RANGES: u32 = 64;
     let file = overlapping_pdata(false, 0);
     let image = PeImage::load(&file).unwrap();

@@ -45,6 +45,17 @@ static ALLOCATOR: fuzz_oracles::alloc::Counting = fuzz_oracles::alloc::Counting;
 /// allocations count").
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// The lock, and the check that the counting allocator is this binary's.
+/// The check is a measurement, so from here on this test's thread is one
+/// that has measured, and what it allocates after it releases the lock is
+/// kept out of the next test's measurement — whether or not the test
+/// measures anything itself.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    fuzz_oracles::alloc::assert_installed("fuzz replay");
+    guard
+}
+
 /// The allocator's attribution, pinned (task FUZZREG-FLAKE). Inside one
 /// measurement:
 ///
@@ -64,7 +75,7 @@ fn the_measure_counts_its_helpers_and_not_a_finished_measurer() {
     use std::hint::black_box;
     use std::sync::mpsc::channel;
     const MIB: usize = 1 << 20;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     fuzz_oracles::alloc::assert_installed("attribution");
     let (ready_tx, ready_rx) = channel::<()>();
     let (go_tx, go_rx) = channel::<()>();
@@ -116,7 +127,7 @@ fn inputs_in(dir: &Path) -> Vec<PathBuf> {
 /// The committed regressions and seeds of `target`, each through `check`;
 /// `(regressions, seeds)` replayed. Every failure is collected and named.
 fn replay(target: &str, check: impl Fn(&[u8]) -> Result<String, String>) -> (usize, usize) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     assert!(
         fuzz_oracles::alloc::is_installed(),
         "the counting allocator is not this binary's: every memory bound would pass"
@@ -217,7 +228,7 @@ fn every_pointer_tables_finding_and_seed_holds_to_its_oracle() {
 #[ignore = "writes rdex/tests/fuzz_seeds/pointer_tables; run by hand after a change to the seed recipe"]
 fn bless_the_pointer_tables_fuzz_seeds() {
     use fuzz_oracles::pdata::{PdataInput, check, seeds};
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/pointer_tables");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
     let mut total = 0;
@@ -447,7 +458,7 @@ fn bless_the_pe_image_inputs() {
 /// oracle's, `4 × the bytes the loader copies (in pages) + 8 MiB`.
 #[test]
 fn the_x86_call_walk_holds_what_the_image_holds() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     fuzz_oracles::alloc::assert_installed("function map");
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/function_map_regressions/pe32-1gib-x86-walk.bin");
@@ -550,7 +561,7 @@ fn every_dump_folder_manifest_finding_and_seed_holds_to_its_oracle() {
 #[test]
 #[ignore = "writes rdex/tests/fuzz_seeds/dump_folder_manifest; run by hand after a change to the seed recipe"]
 fn bless_the_dump_folder_manifest_seeds() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/dump_folder_manifest");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
     for (name, bytes) in fuzz_oracles::dump_folder::seed_manifests() {
@@ -621,7 +632,7 @@ fn every_pe_resources_finding_and_seed_holds_to_its_oracle() {
 #[test]
 #[ignore = "writes rdex/tests/fuzz_seeds/pe_resources; run by hand after a change to the seed recipe"]
 fn bless_the_pe_resources_seeds() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/pe_resources");
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("creating {}: {e}", dir.display()));
     for (name, bytes) in fuzz_oracles::resources::seeds() {
@@ -638,7 +649,7 @@ fn bless_the_pe_resources_seeds() {
 #[test]
 #[ignore = "off-line: RDEX_FUZZ_CORPUS=<dir> names a saved demangle corpus"]
 fn every_saved_demangle_corpus_input_holds_to_its_oracle() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let dir = std::env::var_os("RDEX_FUZZ_CORPUS").expect("RDEX_FUZZ_CORPUS names the corpus");
     let mut inputs = 0usize;
     let mut findings = Vec::new();
@@ -673,7 +684,7 @@ fn every_saved_demangle_corpus_input_holds_to_its_oracle() {
 #[test]
 #[ignore = "off-line: RDEX_FUZZ_CORPUS=<dir> names a saved minidump_streams corpus"]
 fn measure_the_heap_work() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = inputs_in(&crate_dir.join("tests/fuzz_regressions/minidump_streams"));
     files.extend(inputs_in(
@@ -743,7 +754,7 @@ fn each_clr_metadata_finding_keeps_its_fix_without_the_host() {
     use rdex::clr_metadata::attributes::AttrError;
     use rdex::clr_metadata::interop::{ClrReadLimits, InteropDeparture, read_interop};
     use rdex::clr_metadata::{ClrMetadataError, read_managed_image};
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_regressions/clr_metadata");
     let root = |name: &str| {
         let path = dir.join(format!("{name}.root"));
@@ -876,7 +887,7 @@ fn each_clr_metadata_finding_keeps_its_fix_without_the_host() {
 /// sections whose raw data is all past the end of the file.
 #[test]
 fn sixty_five_thousand_aliasing_sections_hold_to_the_oracle() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0);
     report_every_door("65,535 aliasing sections", &file);
 }
@@ -886,7 +897,7 @@ fn sixty_five_thousand_aliasing_sections_hold_to_the_oracle() {
 /// against a bound of 314.7 MB.
 #[test]
 fn sixty_five_thousand_overlapping_sections_hold_to_the_oracle() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0x200);
     report_every_door("65,535 overlapping sections", &file);
 }
@@ -896,7 +907,7 @@ fn sixty_five_thousand_overlapping_sections_hold_to_the_oracle() {
 /// against 79.1 MB.
 #[test]
 fn four_million_relocation_sites_hold_to_the_oracle() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let file = fuzz_oracles::image::relocated_aliasing_image(64, 126, 512);
     report_every_door("4,128,768 relocation sites", &file);
 }
@@ -904,7 +915,7 @@ fn four_million_relocation_sites_hold_to_the_oracle() {
 /// See [`sixty_five_thousand_aliasing_sections_hold_to_the_oracle`].
 #[test]
 fn sixty_five_thousand_truncated_sections_hold_to_the_oracle() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     let file = fuzz_oracles::image::truncated_sections_image(u16::MAX);
     report_every_door("65,535 truncated sections", &file);
 }
@@ -934,7 +945,7 @@ fn report_every_door(name: &str, file: &[u8]) {
 
 #[test]
 fn sections_aliasing_one_raw_range_hold_the_file_once() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     fuzz_oracles::alloc::assert_installed("aliasing sections");
     let file = fuzz_oracles::image::aliasing_image(u16::MAX, 0x3000, 0);
     let (image, usage) = fuzz_oracles::alloc::measure(|| rdex::PeImage::load(&file));
@@ -963,7 +974,7 @@ fn sections_aliasing_one_raw_range_hold_the_file_once() {
 fn a_dump_modules_sections_aliasing_one_region_are_read_once() {
     use remu64::Permission;
     use remu64::memory::{MemoryTrait, OwnedMemory};
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     fuzz_oracles::alloc::assert_installed("aliasing dump sections");
     const SECTIONS: u16 = 4096;
     let mut file = fuzz_oracles::image::aliasing_image(SECTIONS, 0x4000, 0);
@@ -1013,7 +1024,7 @@ fn a_dump_modules_sections_aliasing_one_region_are_read_once() {
 #[test]
 #[ignore = "a measurement, several seconds of CPU; run by hand when the doors change"]
 fn calibrate_the_image_cpu_slope() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     // (name, whether it is a real DLL, the file)
     let mut inputs: Vec<(String, bool, Vec<u8>)> = Vec::new();
     for (sections, raw) in [
@@ -1196,7 +1207,7 @@ fn a_delay_directory_of_many_descriptors_over_one_table_is_bounded_per_directory
     const DESCRIPTORS: u32 = 2048;
     const SLOTS: u32 = 1024;
     const BASE: u64 = 0x0005_0000_0000;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = serial();
     fuzz_oracles::alloc::assert_installed("imports rebuild");
 
     // The name table (also the IAT): ordinals, then the terminator; one

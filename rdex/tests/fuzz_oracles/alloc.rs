@@ -2,7 +2,9 @@
 //!
 //! Each binary that runs an oracle — a fuzz target under `rdex/fuzz/`, the
 //! regression replay `tests/fuzz_regressions.rs`, the reservation guard
-//! `tests/declared_count_reservations.rs` — installs [`Counting`] as its
+//! `tests/declared_count_reservations.rs`, the per-row cost
+//! `tests/clr_metadata_memory.rs` and the pointer-table budget
+//! `tests/pointer_tables_budget_test.rs` — installs [`Counting`] as its
 //! global allocator; [`measure`] then reports, for one call, the bytes held
 //! at its peak above what was held when it began, and the bytes and
 //! allocations it asked for in all. The counters are the process's, so a
@@ -107,6 +109,17 @@ fn grew(by: usize) {
     TOTAL.fetch_add(by, Ordering::Relaxed);
 }
 
+/// The size [`allocations_of`] watches (`usize::MAX`: none), and how many
+/// counted allocations (or reallocations to it) had that size.
+static WATCHED: AtomicUsize = AtomicUsize::new(usize::MAX);
+static WATCHED_HITS: AtomicUsize = AtomicUsize::new(0);
+
+fn watched(size: usize) {
+    if size == WATCHED.load(Ordering::Relaxed) {
+        WATCHED_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn shrank(by: usize) {
     CURRENT.fetch_sub(by, Ordering::Relaxed);
 }
@@ -130,6 +143,7 @@ unsafe fn admit(base: *mut u8, size: usize, align: usize) -> *mut u8 {
     CALLS.fetch_add(usize::from(counted), Ordering::Relaxed);
     if counted {
         grew(size);
+        watched(size);
     } else {
         EXCLUDED.fetch_add(size, Ordering::Relaxed);
     }
@@ -208,6 +222,9 @@ unsafe impl GlobalAlloc for Counting {
         let was = unsafe { user.sub(1).read() } == COUNTED;
         let now = counts_here();
         CALLS.fetch_add(usize::from(now), Ordering::Relaxed);
+        if now {
+            watched(new_size);
+        }
         match (was, now) {
             (true, true) if new_size >= layout.size() => grew(new_size - layout.size()),
             (true, true) => shrank(layout.size() - new_size),
@@ -253,20 +270,41 @@ impl Drop for Role {
     }
 }
 
+/// Makes this thread the measuring one until the guard drops; then it is a
+/// thread that has measured. A measurement nested in one stays measuring
+/// when it returns.
+fn measuring() -> Role {
+    let before = ROLE.with(|role| role.replace(MEASURING));
+    Role(if before == MEASURING {
+        MEASURING
+    } else {
+        MEASURED
+    })
+}
+
+/// Run `f` and report how many allocations of exactly `size` bytes it made
+/// (a reallocation to `size` counts), under the same attribution as
+/// [`measure`]; one such count at a time, and not inside a [`measure`] of
+/// another thread.
+#[allow(
+    dead_code,
+    reason = "used by pointer_tables_budget_test only; the other binaries include this file too"
+)]
+pub fn allocations_of<T>(size: usize, f: impl FnOnce() -> T) -> (T, usize) {
+    let _role = measuring();
+    WATCHED_HITS.store(0, Ordering::Relaxed);
+    WATCHED.store(size, Ordering::Relaxed);
+    let out = f();
+    WATCHED.store(usize::MAX, Ordering::Relaxed);
+    (out, WATCHED_HITS.load(Ordering::Relaxed))
+}
+
 /// Run `f` and report what it allocated. Meaningful only in a binary whose
 /// global allocator is [`Counting`], one measurement at a time. From its
 /// first call on, this thread's allocations outside a measurement are
 /// excluded from every other thread's.
 pub fn measure<T>(f: impl FnOnce() -> T) -> (T, Usage) {
-    let _role = {
-        // A measurement nested in one stays measuring when it returns.
-        let before = ROLE.with(|role| role.replace(MEASURING));
-        Role(if before == MEASURING {
-            MEASURING
-        } else {
-            MEASURED
-        })
-    };
+    let _role = measuring();
     let start = CURRENT.load(Ordering::Relaxed);
     PEAK.store(start, Ordering::Relaxed);
     let total = TOTAL.load(Ordering::Relaxed);
