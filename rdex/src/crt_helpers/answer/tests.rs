@@ -712,6 +712,38 @@ fn the_step_budget_leaves_bodies_unrun_and_says_so() {
 }
 
 #[test]
+fn a_named_report_the_spent_budget_leaves_unrun_is_counted_not_dropped() {
+    // The probe spends the budget; the named report is the last body and
+    // no certified check reached it (review I3).
+    let mut env = Fake::default()
+        .name(0x1000, "__chkstk")
+        .name(0x2000, "__report_gsfailure")
+        .outcome(0x1000, STACK, observed(STACK));
+    let got = assemble(
+        &mut env,
+        Inputs {
+            starts: vec![0x1000, 0x2000],
+            ..Inputs::default()
+        },
+        Limits {
+            per_shape: 32,
+            steps: 40,
+        },
+    )
+    .expect("not cancelled");
+    assert_eq!(env.kinds_run(), vec![(0x1000, STACK)]);
+    assert!(got.at(0x2000).is_none());
+    assert_eq!(
+        got.partial,
+        vec![PartialReason::StepBudget {
+            spent: 50,
+            bodies_left: 1
+        }]
+    );
+    assert_eq!(got.diagnostics.by_code(CRT_HELPER_CEILING).len(), 1);
+}
+
+#[test]
 fn a_scan_past_its_byte_budget_is_partial() {
     let got = answer(
         &mut Fake::default(),

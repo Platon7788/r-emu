@@ -720,7 +720,11 @@ fn decide(
             CrtHelperKind::ReportGsFailure => {
                 match report_effect(env, rva, &entry, wide, cookie_not_run, budget)? {
                     Some(named) => named,
-                    None => return Ok(()),
+                    // The budget is spent: counted, never dropped (review I3).
+                    None => {
+                        budget.left += 1;
+                        return Ok(());
+                    }
                 }
             }
             _ => match budget.certify(env, rva, &kind, &entry.sizes())? {
