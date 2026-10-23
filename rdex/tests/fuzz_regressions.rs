@@ -315,6 +315,43 @@ fn every_data_map_finding_and_seed_holds_to_its_oracle() {
     eprintln!("data_map: {regressions} regression(s) and {seeds} seed(s) replayed");
 }
 
+/// Task R22 S4: the `crt_helpers` target's findings and seeds — synthetic
+/// images the CRT helper tests lay (`crt_helpers::certificate::tests`, the
+/// bodies each written here, never a CRT's bytes) — each through
+/// `fuzz_oracles::crt_helpers` on the named and the blind pass: the
+/// emulated instructions within the per-image budget and one certificate's
+/// overshoot, each anchor shape within its cap, the reads, decodes, peak
+/// heap and CPU within their linear bounds. The seeds hold both kinds of
+/// answer: some answer a helper, and the hostile ones go partial.
+#[test]
+fn every_crt_helpers_finding_and_seed_holds_to_its_oracle() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let answered = AtomicUsize::new(0);
+    let partial = AtomicUsize::new(0);
+    let (regressions, seeds) = replay("crt_helpers", |bytes| {
+        let checked = fuzz_oracles::crt_helpers::check(bytes)?;
+        for (_, door) in &checked.doors {
+            if door.answered.0 > 0 {
+                answered.fetch_add(1, Ordering::Relaxed);
+            }
+            if door.answered.2 > 0 {
+                partial.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(fuzz_oracles::crt_helpers::summary(&checked))
+    });
+    assert!(
+        seeds >= 8,
+        "the crt_helpers target replayed {seeds} seed(s) from rdex/tests/fuzz_seeds/crt_helpers: a replay of nothing proves nothing"
+    );
+    let (answered, partial) = (answered.into_inner(), partial.into_inner());
+    assert!(
+        answered > 0 && partial > 0,
+        "the crt_helpers seeds answered a helper on {answered} pass(es) and went partial on {partial}: a seed set that never answers, or never reaches a ceiling, does not reach the bounds it is replayed for"
+    );
+    eprintln!("crt_helpers: {regressions} regression(s) and {seeds} seed(s) replayed");
+}
+
 /// The `pe_image` seeds and the two findings of task
 /// FUZZ-F1, written from the fixture builder
 /// (`fuzz_oracles::image::seeds`). Run by hand after a change to either:

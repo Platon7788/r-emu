@@ -381,6 +381,10 @@ pub enum AnchorShape {
     ImportCall,
     /// A handler named by an `UNWIND_INFO`.
     HandlerRecord,
+    /// No call site: the body's own name (an export or a caller's symbol)
+    /// proposed the role (task R22 S4: a named body a sandbox limit kept
+    /// from a verdict is a candidate of this shape, not of an anchor's).
+    Named,
 }
 
 /// The evidence behind a handler's kind from its code shape.

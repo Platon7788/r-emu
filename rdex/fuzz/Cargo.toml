@@ -124,3 +124,10 @@ path = "fuzz_targets/mapped_sections.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "crt_helpers"
+path = "fuzz_targets/crt_helpers.rs"
+test = false
+doc = false
+bench = false

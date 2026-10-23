@@ -745,7 +745,7 @@ pub(super) fn assemble(
         // (ruling N2): from any other it is a candidate naming the library.
         if !crt_library(&import.library) {
             let refusal = Refusal::note(
-                &format!("{} import slot {:#x}", import.kind, import.slot_rva),
+                format!("{} import slot {:#x}", import.kind, import.slot_rva),
                 format!(
                     "imported as {}!{}: the name is {}'s, and {} is no CRT or loader library, so its import names no role",
                     import.library, import.name, import.kind, import.library
@@ -862,10 +862,12 @@ fn decide(
                     budget_partial(out, rva, &kind, cause);
                 }
                 out.diagnostics.push(refusal.clone());
+                // The name proposed it; an anchor of the body, if any, is
+                // only beside it (its sizes were run).
                 let shape = entry
                     .proposals
                     .first()
-                    .map_or(AnchorShape::AllocLarge, |p| p.shape);
+                    .map_or(AnchorShape::Named, |p| p.shape);
                 out.candidates.push(CrtHelperCandidate {
                     rva,
                     proposed: kind,

@@ -1,0 +1,326 @@
+//! The CRT helpers' oracle (task R22 S4): a file of arbitrary bytes through
+//! `rdex::crt_helpers`, on the named pass (the image's exports and imports
+//! read) and the blind one (`ignore_image_names`), each held to a bound on
+//! the work an **independent** counter (`rdex::work_meter`) saw it do, on
+//! its anchor proposals, on its peak heap and on this thread's CPU.
+//!
+//! It is the `crt_helpers` fuzz target's oracle (`rdex/fuzz/fuzz_targets/
+//! crt_helpers.rs`, `cargo xtask fuzz crt_helpers`) and the replay's
+//! (`tests/fuzz_regressions.rs`, over `tests/fuzz_regressions/crt_helpers/`
+//! and `tests/fuzz_seeds/crt_helpers/`). The seeds are synthetic: written
+//! by `crt_helpers::certificate::tests` from the bodies its own tests lay
+//! (`cargo test -p rdex --lib bless_the_crt_helpers_fuzz_seeds --
+//! --ignored`), never cut from a shipped image.
+//!
+//! # The linear-work constant (task R22 design §3.6, M-8)
+//!
+//! * **Emulated:** every certificate run of one image together executes at
+//!   most `MAX_CRT_HELPER_STEPS_PER_IMAGE`, plus the overshoot the limit
+//!   states: the budget is compared before each certificate, and one
+//!   certificate makes at most eight runs of `MAX_CERTIFICATE_STEPS` (the
+//!   run that reaches it counted one past it).
+//! * **Proposals:** at most `MAX_CRT_HELPER_CANDIDATES_PER_SHAPE` bodies per
+//!   anchor shape (a quarter for `SmallN`) are answered, as a helper decided
+//!   by that anchor or as a candidate: the per-shape cap, which mutation
+//!   probe 9 lifts.
+//! * **Decoded:** the anchor scan decodes each code byte at most once a
+//!   pass (`MAX_CODE_SCAN_BYTES_PER_IMAGE` past that), the x64 prologues at
+//!   most theirs, and the sandbox one instruction per distinct instruction
+//!   a run executes: [`DECODE_PER_BYTE`] a byte held, plus the emulation
+//!   bound.
+//! * **Read:** a run copies an image page at most once; a step touches at
+//!   most two new pages: [`READ_PER_BYTE`] a byte held, plus two pages per
+//!   emulated instruction.
+
+use std::time::Duration;
+
+use rdex::crt_helpers::{AnchorShape, CrtHelperOptions, CrtHelpers, IdentitySource, crt_helpers};
+use rdex::limits::{
+    MAX_CERTIFICATE_STEPS, MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE,
+};
+use rdex::parsed_image::ParsedImage;
+use rdex::pe_image::PeImage;
+use rdex::work_meter::{Work, measure as meter};
+
+use super::alloc::{Usage, measure};
+
+/// What one pass did.
+#[derive(Debug, Clone)]
+pub struct Door {
+    pub work: Work,
+    pub usage: Usage,
+    pub cpu: Duration,
+    /// Helpers, candidates and partial reasons answered.
+    pub answered: (usize, usize, usize),
+}
+
+/// What one input did: the held bytes and each pass.
+#[derive(Debug)]
+pub struct Checked {
+    pub held: u64,
+    pub doors: Vec<(&'static str, Door)>,
+}
+
+/// The certificate instructions one image may execute: the per-image
+/// budget and one certificate's overshoot (eight runs).
+pub const EMULATION_BOUND: u64 = MAX_CRT_HELPER_STEPS_PER_IMAGE + 8 * (MAX_CERTIFICATE_STEPS + 1);
+
+/// Instructions decoded per byte the image holds, past the emulation bound.
+///
+/// # The constants
+///
+/// Measured 2026-10-23 by the replay (`every_crt_helpers_finding_and_seed_
+/// holds_to_its_oracle -- --nocapture`, debug build) over the ten synthetic
+/// seeds, both passes: at most 0.31 instructions decoded per byte held
+/// (`hostile-named-spinners`, 6,408 over 20,480), at most 0.25 bytes read
+/// per byte held where no certificate ran, at most 1.4 MB of peak heap
+/// (`x86-named-by-exports`), and about 1.04 µs of CPU per unit of counted
+/// work (`hostile-named-spinners`: 1.09 s over 1,048,832 emulated
+/// instructions, the image's step budget spent). Each per-byte and
+/// per-unit figure is about ten times the most measured; the budget terms
+/// are the limits' own.
+pub const DECODE_PER_BYTE: u64 = 4;
+
+/// Bytes read per byte the image holds, past the certificates' pages: see
+/// [`DECODE_PER_BYTE`].
+pub const READ_PER_BYTE: u64 = 16;
+
+/// Image pages a certificate run may copy per instruction it executes: the
+/// fetch's and two operands'.
+pub const PAGE_READS_PER_STEP: u64 = 3;
+
+/// Image pages a body's certificate may copy before its first instruction:
+/// one a run, at most 22 runs (three roles of the alloca family, run out;
+/// `rdex::limits::MAX_CRT_HELPER_STEPS_PER_IMAGE`'s doc). Every body run is
+/// answered, as a helper or as a candidate, or counted as left.
+pub const RUNS_PER_BODY: u64 = 22;
+
+/// This thread's CPU per byte held and per unit of counted work, and per
+/// input (see [`DECODE_PER_BYTE`]).
+pub const CPU: super::work::Linear = super::work::Linear {
+    per_unit: Duration::from_nanos(10_000),
+    base: Duration::from_millis(200),
+};
+
+/// The peak heap a pass may hold: 64 bytes per byte held, 16 per byte of
+/// the file, 32 KiB per answered body (its runs, each with its inputs,
+/// encodings and page log: about 3.3 KB a body measured,
+/// `hostile-named-spinners`), and 16 MiB (a run's sandbox: its pages are
+/// at most `MAX_CERTIFICATE_PAGES`, freed with the run).
+pub fn peak_bound(file: &[u8], held: u64, bodies: u64) -> u64 {
+    64 * held + 16 * file.len() as u64 + (32 << 10) * bodies + (16 << 20)
+}
+
+/// The cap of a shape (the answer's rule, stated again here).
+fn cap(shape: AnchorShape) -> usize {
+    if shape == AnchorShape::SmallN {
+        (MAX_CRT_HELPER_CANDIDATES_PER_SHAPE / 4).max(1)
+    } else {
+        MAX_CRT_HELPER_CANDIDATES_PER_SHAPE
+    }
+}
+
+/// The bodies each anchor shape answered: candidates by their shape, and
+/// helpers whose identity an anchor decided. The shapes no certificate is
+/// capped by are left out: a body's own name (`Named`), an import
+/// (`ImportCall`, never run) and a handler record (never run).
+fn per_shape(answer: &CrtHelpers) -> Vec<(AnchorShape, usize)> {
+    let mut counts: Vec<(AnchorShape, usize)> = Vec::new();
+    let mut add = |shape: AnchorShape| {
+        if matches!(
+            shape,
+            AnchorShape::Named | AnchorShape::ImportCall | AnchorShape::HandlerRecord
+        ) {
+            return;
+        }
+        match counts.iter_mut().find(|(s, _)| *s == shape) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((shape, 1)),
+        }
+    };
+    for candidate in &answer.candidates {
+        add(candidate.shape);
+    }
+    for helper in &answer.helpers {
+        if let IdentitySource::Anchor { shape, .. } = &helper.identity.decided_by {
+            add(*shape);
+        }
+    }
+    counts
+}
+
+/// Every pass over `file`, each held to its bounds.
+pub fn check(file: &[u8]) -> Result<Checked, String> {
+    super::alloc::assert_installed("crt_helpers");
+    let Ok((image, _)) = PeImage::load_lenient(file) else {
+        return Ok(Checked {
+            held: 0,
+            doors: Vec::new(),
+        });
+    };
+    let held = super::image::held_pages(&image);
+    let map = rdex::function_map::FunctionMap::of(&image, None);
+    let (mut doors, mut over) = run_doors(&image, &map)?;
+    for (name, door) in &doors {
+        over.extend(judge(name, file, held, door));
+    }
+    // CPU on the fastest of up to three runs, as the other oracles do.
+    let mut runs = 1;
+    while runs < 3 && doors.iter().any(|(_, d)| cpu_over(held, d).is_some()) {
+        let (again, _) = run_doors(&image, &map)?;
+        for ((_, best), (_, now)) in doors.iter_mut().zip(again) {
+            if now.cpu < best.cpu {
+                best.cpu = now.cpu;
+            }
+        }
+        runs += 1;
+    }
+    for (name, door) in &doors {
+        if let Some(limit) = cpu_over(held, door) {
+            over.push(format!(
+                "{name}: {:?} of this thread's CPU in the fastest of {runs} run(s), above {limit:?} ({:?} per byte held and per unit of counted work, {} + {} units, and {:?}): time the counter does not explain",
+                door.cpu,
+                CPU.per_unit,
+                held,
+                units(&door.work),
+                CPU.base
+            ));
+        }
+    }
+    if over.is_empty() {
+        Ok(Checked { held, doors })
+    } else {
+        Err(over.join("; "))
+    }
+}
+
+fn units(work: &Work) -> u64 {
+    work.bytes_read
+        .saturating_add(work.decoded)
+        .saturating_add(work.emulated)
+}
+
+fn cpu_over(held: u64, door: &Door) -> Option<Duration> {
+    let limit = CPU.at(held.saturating_add(units(&door.work)));
+    (door.cpu > limit).then_some(limit)
+}
+
+/// Every bound but CPU's and the shapes'.
+fn judge(name: &str, file: &[u8], held: u64, door: &Door) -> Vec<String> {
+    let mut over = Vec::new();
+    let w = door.work;
+    if w.emulated > EMULATION_BOUND {
+        over.push(format!(
+            "{name}: emulated {} instructions, above {EMULATION_BOUND} (MAX_CRT_HELPER_STEPS_PER_IMAGE and one certificate's eight runs past it)",
+            w.emulated
+        ));
+    }
+    let decodes = DECODE_PER_BYTE * held + EMULATION_BOUND;
+    if w.decoded > decodes {
+        over.push(format!(
+            "{name}: decoded {} instructions of an image holding {held} bytes, above {decodes} ({DECODE_PER_BYTE} a byte held and the emulation bound): decoding no budget charges",
+            w.decoded
+        ));
+    }
+    let bodies = (door.answered.0 + door.answered.1) as u64;
+    let reads = READ_PER_BYTE * held
+        + PAGE_READS_PER_STEP * 4096 * w.emulated.min(EMULATION_BOUND)
+        + RUNS_PER_BODY * 4096 * bodies;
+    if w.bytes_read > reads {
+        over.push(format!(
+            "{name}: read {} bytes of an image holding {held}, above {reads} ({READ_PER_BYTE} a byte held, {PAGE_READS_PER_STEP} pages an emulated instruction and {RUNS_PER_BODY} an answered body, {bodies} bodies): reading no budget charges",
+            w.bytes_read
+        ));
+    }
+    let peak = peak_bound(file, held, bodies);
+    if door.usage.peak as u64 > peak {
+        over.push(format!(
+            "{name}: held {} bytes at its peak, above {peak} (64 a byte held, 16 a byte of the file, 32 KiB an answered body, and 16 MiB)",
+            door.usage.peak
+        ));
+    }
+    over
+}
+
+/// One pass, measured three ways, and its shapes judged.
+fn door(
+    name: &'static str,
+    parsed: &ParsedImage<'_>,
+    map: &rdex::function_map::FunctionMap,
+    options: &CrtHelperOptions,
+    over: &mut Vec<String>,
+) -> Result<Door, String> {
+    let (((answer, work), usage), cpu) =
+        super::work::timed(|| measure(|| meter(|| crt_helpers(parsed, map, options))));
+    let answer = answer.map_err(|_| format!("{name}: cancelled without a cancel probe"))?;
+    for (shape, n) in per_shape(&answer) {
+        if n > cap(shape) {
+            over.push(format!(
+                "{name}: {n} bodies answered by the {shape:?} anchor, above its cap of {} (MAX_CRT_HELPER_CANDIDATES_PER_SHAPE): work past the per-shape cap",
+                cap(shape)
+            ));
+        }
+    }
+    Ok(Door {
+        work,
+        usage,
+        cpu,
+        answered: (
+            answer.helpers.len(),
+            answer.candidates.len(),
+            answer.partial.len(),
+        ),
+    })
+}
+
+/// The passes by name, and the shape findings.
+type Doors = (Vec<(&'static str, Door)>, Vec<String>);
+
+/// Each pass once: (doors, the shape findings).
+fn run_doors(image: &PeImage, map: &rdex::function_map::FunctionMap) -> Result<Doors, String> {
+    let parsed = ParsedImage::new(image);
+    let mut over = Vec::new();
+    let named = door(
+        "crt_helpers (named)",
+        &parsed,
+        map,
+        &CrtHelperOptions::new(),
+        &mut over,
+    )?;
+    let blind = door(
+        "crt_helpers (blind)",
+        &parsed,
+        map,
+        &CrtHelperOptions::new().ignore_image_names(true),
+        &mut over,
+    )?;
+    Ok((
+        vec![
+            ("crt_helpers (named)", named),
+            ("crt_helpers (blind)", blind),
+        ],
+        over,
+    ))
+}
+
+/// A one-line summary for the replay.
+pub fn summary(checked: &Checked) -> String {
+    let doors: Vec<String> = checked
+        .doors
+        .iter()
+        .map(|(name, d)| {
+            format!(
+                "{name}: helpers {} candidates {} partial {}; read {} decoded {} emulated {} peak {} cpu {:?}",
+                d.answered.0,
+                d.answered.1,
+                d.answered.2,
+                d.work.bytes_read,
+                d.work.decoded,
+                d.work.emulated,
+                d.usage.peak,
+                d.cpu
+            )
+        })
+        .collect();
+    format!("held {}; {}", checked.held, doors.join("; "))
+}

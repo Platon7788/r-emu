@@ -5,7 +5,7 @@
 use iced_x86::code_asm::*;
 
 use super::*;
-use crate::crt_helpers::{CrtHelperOptions, certify_at};
+use crate::crt_helpers::{CrtHelperOptions, HelperBody, PartialReason, certify_at};
 use crate::function_map::test_image::{self, CODE, RDATA};
 use crate::pe_exception::HandlerKind;
 use crate::pe_image::PeImage;
@@ -37,6 +37,21 @@ fn image(wide: bool, bodies: &[Body], cookie: u64) -> PeImage {
 /// [`image`] whose entry point is the body at `entry` (a function start of
 /// the map: an anchor's caller opens its prologue window there).
 fn image_entered_at(wide: bool, bodies: &[Body], cookie: u64, entry: u32) -> PeImage {
+    PeImage::load(&image_file(wide, bodies, cookie, entry, &[], &[])).expect("the test image loads")
+}
+
+/// [`image_entered_at`]'s file, with `extra` sections at `0x3000` and up
+/// and `directories` beside the load config's (a fuzz seed's exports or
+/// `.pdata`).
+fn image_file(
+    wide: bool,
+    bodies: &[Body],
+    cookie: u64,
+    entry: u32,
+    extra: &[test_image::Section<'_>],
+    directories: &[(usize, u32, u32)],
+) -> Vec<u8> {
+    assert!(bodies.len() <= 16, "the bodies fit `.text` below `.rdata`");
     let mut text = vec![0xCCu8; 0x100 * bodies.len().max(1)];
     for (slot, body) in bodies.iter().enumerate() {
         let mut a = CodeAssembler::new(if wide { 64 } else { 32 }).expect("bitness");
@@ -58,15 +73,14 @@ fn image_entered_at(wide: bool, bodies: &[Body], cookie: u64, entry: u32) -> PeI
         rdata[0x100..0x104].copy_from_slice(&(cookie as u32).to_le_bytes());
     }
     let size = if wide { 0x60 } else { 0x48 };
-    test_image::build(
-        wide,
-        &[
-            (".text", 0x1000, CODE, text),
-            (".rdata", 0x2000, RDATA, rdata),
-        ],
-        &[(10, 0x2000, size)],
-        rva(entry),
-    )
+    let mut sections = vec![
+        (".text", 0x1000, CODE, text),
+        (".rdata", 0x2000, RDATA, rdata),
+    ];
+    sections.extend(extra.iter().cloned());
+    let mut all = vec![(10, 0x2000, size)];
+    all.extend_from_slice(directories);
+    test_image::build_file(wide, &sections, &all, rva(entry))
 }
 
 fn import(function: &str) -> Vec<PeImport> {
@@ -1411,5 +1425,518 @@ fn an_anchored_decoy_is_a_candidate_with_pe0332_and_never_a_helper() {
     assert_eq!(
         candidate.refusal.code,
         crate::diagnostics::CRT_HELPER_CANDIDATE_REFUSED
+    );
+}
+
+// ----- hostile inputs (task R22 design §1.4 and §2: S4) -----
+
+/// x86 `.text` of `count` callers, each a function the entry calls (so a
+/// start the map holds) doing `mov eax, 0x2000; call decoy_i; ret`, and
+/// `count` distinct decoys, each `decoy`'s bytes: the hostile "an anchor
+/// site at every distinct target" image, as a file.
+fn decoys32_file(count: u32, decoy: &[u8]) -> Vec<u8> {
+    let callers = 0x1000 + (5 * count + 1).div_ceil(0x10) * 0x10;
+    let decoys = callers + 0x10 * count;
+    let stride = decoy.len().max(1) as u32;
+    let len = (decoys + stride * count - 0x1000) as usize;
+    let mut text = vec![0xCCu8; len];
+    let rel = |from_end: u32, to: u32| (to.wrapping_sub(from_end)).to_le_bytes();
+    for i in 0..count {
+        let call_at = 0x1000 + 5 * i;
+        let caller = callers + 0x10 * i;
+        let decoy_at = decoys + stride * i;
+        let at = (call_at - 0x1000) as usize;
+        text[at] = 0xE8;
+        text[at + 1..at + 5].copy_from_slice(&rel(call_at + 5, caller));
+        let at = (caller - 0x1000) as usize;
+        text[at] = 0xB8;
+        text[at + 1..at + 5].copy_from_slice(&0x2000u32.to_le_bytes());
+        text[at + 5] = 0xE8;
+        text[at + 6..at + 10].copy_from_slice(&rel(caller + 10, decoy_at));
+        text[at + 10] = 0xC3;
+        let at = (decoy_at - 0x1000) as usize;
+        text[at..at + decoy.len()].copy_from_slice(decoy);
+    }
+    text[(5 * count) as usize] = 0xC3;
+    test_image::build_file(false, &[(".text", 0x1000, CODE, text)], &[], 0x1000)
+}
+
+/// `count` decoys in a `crt_helpers` answer over `file`, measured.
+fn answer_file(
+    file: &[u8],
+    blind: bool,
+) -> (crate::crt_helpers::CrtHelpers, crate::work_meter::Work) {
+    let image = PeImage::load(file).expect("the test image loads");
+    let parsed = ParsedImage::new(&image);
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    let options = CrtHelperOptions::new().ignore_image_names(blind);
+    let (got, work) =
+        crate::work_meter::measure(|| crate::crt_helpers::crt_helpers(&parsed, &map, &options));
+    (got.expect("not cancelled"), work)
+}
+
+/// Design §2, hostile: 10^5 anchor sites over distinct targets. Each shape
+/// keeps its cap: 32 bodies are run, the rest are named in a `PE0334` and
+/// the answer is partial; the certificates stay within the step budget.
+#[test]
+fn a_hundred_thousand_anchor_sites_over_distinct_decoys_keep_the_cap() {
+    let file = decoys32_file(100_000, &[0xC3]);
+    let (got, work) = answer_file(&file, true);
+    assert!(got.helpers.is_empty(), "{:?}", got.helpers);
+    assert_eq!(
+        got.candidates.len(),
+        crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE
+    );
+    assert!(
+        got.partial.contains(&PartialReason::CandidateCap {
+            shape: crate::crt_helpers::AnchorShape::AllocaNoSub,
+            proposed: 100_000,
+            kept: crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE,
+        }),
+        "{:?}",
+        got.partial
+    );
+    assert!(
+        !got.diagnostics
+            .by_code(crate::diagnostics::CRT_HELPER_CEILING)
+            .is_empty()
+    );
+    assert!(
+        work.emulated <= crate::limits::MAX_CRT_HELPER_STEPS_PER_IMAGE,
+        "{work:?}"
+    );
+}
+
+/// Design §2, hostile: anchored decoys that spin. The cap keeps 32; each
+/// of the alloca family's three roles stops at its first run's own step
+/// limit (`PE0335`, partial), so a decoy costs three runs, not the 22 of
+/// three roles run out.
+#[test]
+fn spinning_anchored_decoys_cost_one_run_each() {
+    let file = decoys32_file(40, &[0xEB, 0xFE]);
+    let (got, work) = answer_file(&file, true);
+    let cap = crate::limits::MAX_CRT_HELPER_CANDIDATES_PER_SHAPE;
+    assert!(got.helpers.is_empty(), "{:?}", got.helpers);
+    assert_eq!(got.candidates.len(), cap);
+    let budget_stops = got
+        .partial
+        .iter()
+        .filter(|p| matches!(p, PartialReason::CertificateBudget { .. }))
+        .count();
+    assert_eq!(budget_stops, cap, "{:?}", got.partial);
+    assert_eq!(
+        work.emulated,
+        3 * cap as u64 * (crate::limits::MAX_CERTIFICATE_STEPS + 1),
+        "{work:?}"
+    );
+}
+
+/// Design §2, hostile: 300 spinning bodies a caller's symbols name as a
+/// probe (a name is not capped per shape). The image's step budget is
+/// spent, the bodies left are counted and not run (`PE0334`, partial), and
+/// the emulated total stays within the budget and one certificate's
+/// overshoot.
+#[test]
+fn named_spinners_spend_the_image_budget_and_no_more() {
+    const N: u32 = 300;
+    let mut text = vec![0xCCu8; 0x10 * N as usize];
+    for i in 0..N as usize {
+        // `mov eax, eax; jmp $`: an entry after `int3` padding, where the
+        // linear pass asks the symbols.
+        text[0x10 * i..0x10 * i + 4].copy_from_slice(&[0x89, 0xC0, 0xEB, 0xFE]);
+    }
+    let image = test_image::build(false, &[(".text", 0x1000, CODE, text)], &[], 0x1000);
+    let parsed = ParsedImage::new(&image);
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    let base = image.base();
+    let options = CrtHelperOptions::new().with_symbols(std::sync::Arc::new(move |va| {
+        let rva = va.checked_sub(base)?;
+        (rva >= 0x1000 && rva < 0x1000 + 0x10 * u64::from(N) && rva.is_multiple_of(0x10))
+            .then(|| "_chkstk".to_string())
+    }));
+    let (got, work) =
+        crate::work_meter::measure(|| crate::crt_helpers::crt_helpers(&parsed, &map, &options));
+    let got = got.expect("not cancelled");
+    assert!(
+        got.partial.iter().any(
+            |p| matches!(p, PartialReason::StepBudget { bodies_left, .. } if *bodies_left > 0)
+        ),
+        "{:?}",
+        got.partial
+    );
+    let overshoot = 8 * (crate::limits::MAX_CERTIFICATE_STEPS + 1);
+    assert!(
+        work.emulated >= crate::limits::MAX_CRT_HELPER_STEPS_PER_IMAGE
+            && work.emulated <= crate::limits::MAX_CRT_HELPER_STEPS_PER_IMAGE + overshoot,
+        "{work:?}"
+    );
+}
+
+/// Design §2, hostile: a register-convention call, `mov eax, imm; call f`,
+/// to an ordinary function that takes `eax` as an argument. It is
+/// anchored, run, and refused: a candidate, never a helper.
+#[test]
+fn a_register_convention_call_is_a_refused_candidate() {
+    let scale: Body = Box::new(|a, _| {
+        a.mov(ecx, eax)?;
+        a.shl(ecx, 2)?;
+        a.mov(eax, ecx)?;
+        a.ret()
+    });
+    let image = image_entered_at(false, &[scale, calls_with_size32(0x2000, 0)], 0, 1);
+    let got = answer(&image, &[]);
+    assert!(got.helpers.is_empty(), "{:?}", got.helpers);
+    assert_eq!(got.candidates.len(), 1, "{:?}", got.candidates);
+    assert_eq!(
+        got.candidates[0].refusal.code,
+        crate::diagnostics::CRT_HELPER_CANDIDATE_REFUSED
+    );
+}
+
+/// Design §2, hostile: a candidate that probes as the role but also writes
+/// over the image's code, and one that tests the sandbox (reads the PEB
+/// through `fs:[30h]` and writes it). Neither is a helper with an observed
+/// effect.
+#[test]
+fn a_candidate_that_writes_the_image_or_the_peb_is_no_observed_helper() {
+    let writes_image: Body = Box::new(|a, _| {
+        a.mov(dword_ptr(BASE32 + u64::from(rva(3))), 0x9090_9090u32 as i32)?;
+        a.jmp(BASE32 + u64::from(rva(2)))
+    });
+    let writes_peb: Body = Box::new(|a, _| {
+        a.push(ecx)?;
+        a.mov(ecx, dword_ptr(0x30).fs())?;
+        a.mov(byte_ptr(ecx + 2), 1)?;
+        a.pop(ecx)?;
+        a.jmp(BASE32 + u64::from(rva(2)))
+    });
+    for (what, body) in [("the image", writes_image), ("the PEB", writes_peb)] {
+        let image = image_entered_at(
+            false,
+            &[body, calls_with_size32(0x2000, 0), alloca32(), ret_only()],
+            0,
+            1,
+        );
+        let got = answer(&image, &[]);
+        let observed = got.helpers.iter().any(|h| {
+            matches!(h.body, HelperBody::InImage { rva: r, .. } if r == rva(0))
+                && matches!(h.effect, Effect::Observed { .. })
+        });
+        assert!(!observed, "{what}: {:#?}", got.helpers);
+    }
+}
+
+// ----- the fuzz seeds (task R22 S4) -----
+
+/// An export directory at `rva` naming each `(body rva, name)`, and its
+/// size: the `.edata` section of a seed.
+fn export_section(rva: u32, exports: &[(u32, &str)]) -> (Vec<u8>, u32) {
+    let mut sorted: Vec<(u32, &str)> = exports.to_vec();
+    sorted.sort_by_key(|&(_, name)| name);
+    let n = sorted.len() as u32;
+    let functions = rva + 0x28;
+    let names = functions + 4 * n;
+    let ordinals = names + 4 * n;
+    let mut strings_at = ordinals + 2 * n;
+    let mut bytes = vec![0u8; 0x28];
+    let module = strings_at;
+    let mut strings = b"seed.dll\0".to_vec();
+    strings_at += strings.len() as u32;
+    let put = |bytes: &mut Vec<u8>, at: usize, v: u32| {
+        bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put(&mut bytes, 0x0C, module);
+    put(&mut bytes, 0x10, 1);
+    put(&mut bytes, 0x14, n);
+    put(&mut bytes, 0x18, n);
+    put(&mut bytes, 0x1C, functions);
+    put(&mut bytes, 0x20, names);
+    put(&mut bytes, 0x24, ordinals);
+    let mut name_rvas = Vec::new();
+    for &(_, name) in &sorted {
+        name_rvas.push(strings_at);
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+        strings_at += name.len() as u32 + 1;
+    }
+    for &(body, _) in &sorted {
+        bytes.extend_from_slice(&body.to_le_bytes());
+    }
+    for at in name_rvas {
+        bytes.extend_from_slice(&at.to_le_bytes());
+    }
+    for i in 0..n as u16 {
+        bytes.extend_from_slice(&i.to_le_bytes());
+    }
+    bytes.extend_from_slice(&strings);
+    let size = bytes.len() as u32;
+    (bytes, size)
+}
+
+/// x86 `/GS` frame: the prologue stores `cookie ^ ebp` to `[ebp-4]`; the
+/// epilogue loads it, `xor`s it with `ebp` and calls the check at `check`.
+fn gs_frame32(check: u32) -> Body {
+    Box::new(move |a, _| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8)?;
+        a.mov(eax, dword_ptr(BASE32 + u64::from(COOKIE_RVA)))?;
+        a.xor(eax, ebp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.xor(ecx, ebp)?;
+        a.call(BASE32 + u64::from(rva(check)))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    })
+}
+
+/// x64 function whose prologue asks the probe at `target` for `size` and
+/// subtracts it, `.pdata` and unwind info at `0x3000` binding the size.
+fn calls_with_size64(size: i32, target: u32) -> Body {
+    Box::new(move |a, _| {
+        a.mov(eax, size)?;
+        a.call(BASE64 + u64::from(rva(target)))?;
+        a.sub(rsp, rax)?;
+        a.add(rsp, rax)?;
+        a.ret()
+    })
+}
+
+/// The `.xdata` section at `0x3000` for [`calls_with_size64`] at `slot`:
+/// its `UNWIND_INFO` (a 13-byte prologue, `UWOP_ALLOC_LARGE` of `size` at
+/// offset 13) then its `.pdata` entry, and the exception directory.
+fn x64_unwind_for(slot: u32, size: u32) -> (test_image::Section<'static>, (usize, u32, u32)) {
+    let slots = (size / 8) as u16;
+    let mut bytes = vec![0x01, 13, 2, 0, 13, 0x01];
+    bytes.extend_from_slice(&slots.to_le_bytes());
+    bytes.resize(0x10, 0);
+    let pdata = test_image::pdata(&[(rva(slot), rva(slot) + 0x14, 0x3000)]);
+    bytes.extend_from_slice(&pdata);
+    ((".xdata", 0x3000, RDATA, bytes), (3, 0x3010, 12))
+}
+
+/// The synthetic seeds of the `crt_helpers` fuzz target, by name: each a
+/// shape this file's tests lay, written from its own bodies.
+fn fuzz_seeds() -> Vec<(&'static str, Vec<u8>)> {
+    const K32: u64 = 0xBB40_E64E;
+    let (edata32, edata32_size) = export_section(
+        0x3000,
+        &[(rva(0), "_chkstk"), (rva(1), "@__security_check_cookie@4")],
+    );
+    let (edata64, edata64_size) = export_section(0x3000, &[(rva(0), "__security_check_cookie")]);
+    let (xdata, pdata_dir) = x64_unwind_for(1, 0x2000);
+    vec![
+        (
+            "x86-alloca-probe-anchored",
+            image_file(
+                false,
+                &[alloca32(), calls_with_size32(0x2000, 0)],
+                0,
+                1,
+                &[],
+                &[],
+            ),
+        ),
+        (
+            "x86-aligned-probe-anchored",
+            image_file(
+                false,
+                &[alloca32(), aligned32(16, 0), calls_with_size32(0x2000, 1)],
+                0,
+                2,
+                &[],
+                &[],
+            ),
+        ),
+        (
+            "x86-cookie-slot-paired",
+            image_file(
+                false,
+                &[cookie32(1), fast_fail(2), gs_frame32(0)],
+                K32,
+                2,
+                &[],
+                &[],
+            ),
+        ),
+        (
+            "x86-named-by-exports",
+            image_file(
+                false,
+                &[alloca32(), cookie32(2), fast_fail(2)],
+                K32,
+                0,
+                &[(".edata", 0x3000, RDATA, edata32)],
+                &[(0, 0x3000, edata32_size)],
+            ),
+        ),
+        (
+            "x64-probe-bound-to-its-unwind",
+            image_file(
+                true,
+                &[probe64(), calls_with_size64(0x2000, 0)],
+                0,
+                1,
+                &[xdata],
+                &[pdata_dir],
+            ),
+        ),
+        (
+            "x64-cookie-named-by-export",
+            image_file(
+                true,
+                &[cookie64(1), fast_fail(2)],
+                K64,
+                0,
+                &[(".edata", 0x3000, RDATA, edata64)],
+                &[(0, 0x3000, edata64_size)],
+            ),
+        ),
+        (
+            "hostile-thunk-cycle",
+            image_file(
+                false,
+                &[
+                    Box::new(|a: &mut CodeAssembler, _| a.jmp(BASE32 + u64::from(rva(1)))),
+                    Box::new(|a: &mut CodeAssembler, _| a.jmp(BASE32 + u64::from(rva(0)))),
+                    calls_with_size32(0x2000, 0),
+                ],
+                0,
+                2,
+                &[],
+                &[],
+            ),
+        ),
+        ("hostile-decoys-past-the-cap", decoys32_file(40, &[0xC3])),
+        ("hostile-spinning-decoys", decoys32_file(40, &[0xEB, 0xFE])),
+        ("hostile-named-spinners", named_spinners32_file(300)),
+    ]
+}
+
+/// x86 image of `count` bodies `mov eax, eax; jmp $`, every one exported as
+/// `_chkstk`: the named pass certifies each (a name is not capped per
+/// shape) until the image's step budget is spent.
+fn named_spinners32_file(count: u32) -> Vec<u8> {
+    let mut text = vec![0xCCu8; 0x10 * count as usize];
+    let mut exports = Vec::new();
+    for i in 0..count {
+        let at = 0x10 * i as usize;
+        text[at..at + 4].copy_from_slice(&[0x89, 0xC0, 0xEB, 0xFE]);
+        exports.push((0x1000 + 0x10 * i, "_chkstk"));
+    }
+    let edata_rva = 0x1000 + (text.len() as u32).div_ceil(0x1000) * 0x1000;
+    let (edata, size) = export_section(edata_rva, &exports);
+    test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, CODE, text),
+            (".edata", edata_rva, RDATA, edata),
+        ],
+        &[(0, edata_rva, size)],
+        0x1000,
+    )
+}
+
+/// Where the seeds are committed.
+fn seed_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fuzz_seeds/crt_helpers")
+}
+
+/// Writes every seed. Run by hand after a change to a builder:
+/// `cargo test -p rdex --lib bless_the_crt_helpers_fuzz_seeds -- --ignored`.
+#[test]
+#[ignore = "writes rdex/tests/fuzz_seeds/crt_helpers; run by hand after a change to a seed's builder"]
+fn bless_the_crt_helpers_fuzz_seeds() {
+    let dir = seed_dir();
+    std::fs::create_dir_all(&dir).expect("the seed directory");
+    for (name, bytes) in fuzz_seeds() {
+        let path = dir.join(format!("{name}.bin"));
+        std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+}
+
+/// The committed seeds are exactly what the builders lay, every one loads,
+/// and the named ones answer what they were laid for.
+#[test]
+fn the_committed_crt_helpers_seeds_are_the_test_images() {
+    let dir = seed_dir();
+    let built = fuzz_seeds();
+    for (name, bytes) in &built {
+        PeImage::load(bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let path = dir.join(format!("{name}.bin"));
+        let committed = std::fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}; run `cargo test -p rdex --lib bless_the_crt_helpers_fuzz_seeds -- --ignored`",
+                path.display()
+            )
+        });
+        assert!(
+            committed == *bytes,
+            "{} is not the image its builder lays now; re-bless it",
+            path.display()
+        );
+    }
+    let committed = std::fs::read_dir(&dir)
+        .expect("the seed directory")
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(
+        committed,
+        built.len(),
+        "{} holds a file no builder writes",
+        dir.display()
+    );
+    // What the shaped seeds answer, so a seed that silently stopped
+    // reaching its path is red.
+    let answered = |name: &str, blind: bool| {
+        let (_, bytes) = built.iter().find(|(n, _)| *n == name).expect("a seed");
+        answer_file(bytes, blind).0
+    };
+    let kinds = |got: &crate::crt_helpers::CrtHelpers| -> Vec<CrtHelperKind> {
+        got.helpers.iter().map(|h| h.kind.clone()).collect()
+    };
+    assert_eq!(
+        kinds(&answered("x86-alloca-probe-anchored", true)),
+        vec![CrtHelperKind::AllocaProbe]
+    );
+    assert!(
+        kinds(&answered("x86-aligned-probe-anchored", true))
+            .contains(&CrtHelperKind::AllocaProbeAligned { align: 16 })
+    );
+    assert!(
+        kinds(&answered("x86-cookie-slot-paired", true))
+            .contains(&CrtHelperKind::SecurityCheckCookie)
+    );
+    let named = answered("x86-named-by-exports", false);
+    assert!(
+        kinds(&named).contains(&CrtHelperKind::AllocaProbe),
+        "{named:?}"
+    );
+    assert!(
+        kinds(&named).contains(&CrtHelperKind::SecurityCheckCookie),
+        "{named:?}"
+    );
+    assert!(answered("x86-named-by-exports", true).helpers.is_empty());
+    assert_eq!(
+        kinds(&answered("x64-probe-bound-to-its-unwind", true)),
+        vec![CrtHelperKind::StackProbe]
+    );
+    assert!(
+        kinds(&answered("x64-cookie-named-by-export", false))
+            .contains(&CrtHelperKind::SecurityCheckCookie)
+    );
+    assert!(
+        !answered("hostile-decoys-past-the-cap", true)
+            .partial
+            .is_empty()
+    );
+    assert!(!answered("hostile-spinning-decoys", true).partial.is_empty());
+    assert!(
+        answered("hostile-named-spinners", false)
+            .partial
+            .iter()
+            .any(|p| matches!(p, PartialReason::StepBudget { .. }))
     );
 }

@@ -624,6 +624,10 @@ fn a_run_stopped_by_a_sandbox_limit_is_pe0335_and_partial_named_or_anchored() {
     );
     let rvas: Vec<u32> = got.candidates.iter().map(|c| c.rva).collect();
     assert_eq!(rvas, vec![0x1000, 0x2000]);
+    // The named body had no anchor: its name proposed it (S4: it was
+    // labelled `AllocLarge`, which the fuzz oracle's per-shape cap caught).
+    assert_eq!(got.candidates[0].shape, AnchorShape::Named);
+    assert_ne!(got.candidates[1].shape, AnchorShape::Named);
     assert_eq!(
         got.partial,
         vec![

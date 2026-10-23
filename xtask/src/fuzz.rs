@@ -28,18 +28,14 @@ const FUZZ_DEFAULT_JOBS: u32 = 4;
 /// The per-input time limit, in seconds, past which libFuzzer names an
 /// input a `timeout-*` artifact, per target: 2 s for the readers that take
 /// microseconds to milliseconds an input in the fuzz build, 10 s for
-/// `pointer_tables` and `data_map` (task K3h), whose input is a whole image
-/// through every door. Task
+/// `pointer_tables` and `data_map` (task K3h) and `crt_helpers` (task R22
+/// S4), whose input is a whole image through every door. Task
 /// FUZZ fix round 1 (review M5) replaced one 20 s limit, which let a
 /// 0.2 ms `clr_metadata` input grow 100,000 times before anything named it;
 /// each oracle also holds its own CPU time to a bound linear in the input
 /// (`rdex/tests/fuzz_oracles/work.rs`), so this is the outer net.
 fn fuzz_input_timeout(target: &str) -> u32 {
-    if matches!(target, "pointer_tables" | "data_map") {
-        10
-    } else {
-        2
-    }
+    if is_whole_image_target(target) { 10 } else { 2 }
 }
 
 /// The time, in seconds, past which libFuzzer writes a `slow-unit-*`
@@ -48,6 +44,13 @@ fn fuzz_input_timeout(target: &str) -> u32 {
 /// failure, but a number a reader of the run sees.
 fn fuzz_slow_unit(target: &str) -> u32 {
     (fuzz_input_timeout(target) / 4).max(1)
+}
+
+/// The targets whose input is a whole image through every door, each run
+/// a few dozen a second: `pointer_tables` and `data_map` (task K3h), and
+/// `crt_helpers` (task R22 S4, the certificates of every proposed body).
+fn is_whole_image_target(target: &str) -> bool {
+    matches!(target, "pointer_tables" | "data_map" | "crt_helpers")
 }
 
 /// One `cargo xtask fuzz` run, parsed.
@@ -222,7 +225,8 @@ fn fuzz_args(run: &FuzzRun, root: &Path) -> Vec<String> {
 /// `corpus/`, `artifacts/`, `last/` — and libFuzzer's `-fork` scratch goes
 /// to `target/fuzz/tmp/` (`TEMP`/`TMP`), so a run on a host whose system
 /// drive is small does not fill it. `RDEX_FUZZ_LAST_INPUT_DIR` is set for
-/// `pointer_tables` and `data_map` only: their inputs run a few dozen a
+/// the whole-image targets only (`pointer_tables`, `data_map`,
+/// `crt_helpers`; [`is_whole_image_target`]): their inputs run a few dozen a
 /// second (each a whole image through every door), where writing
 /// each one down costs nothing and is the only record of an input a process
 /// dies on without a panic (`rdex/fuzz/fuzz_targets/last_input.rs`); the
@@ -270,7 +274,7 @@ pub(crate) fn run_fuzz(args: &[String]) -> ExitCode {
         .current_dir(&root)
         .env("TEMP", &temp)
         .env("TMP", &temp);
-    if matches!(run.target.as_str(), "pointer_tables" | "data_map") {
+    if is_whole_image_target(&run.target) {
         command.env("RDEX_FUZZ_LAST_INPUT_DIR", home.join("last"));
     }
     let outcome = run_fuzz_with(command, &run, &home.join("artifacts"));
@@ -715,7 +719,8 @@ mod tests {
                 "dump_folder_manifest",
                 "pe_resources",
                 "frame_facts",
-                "mapped_sections"
+                "mapped_sections",
+                "crt_helpers"
             ]
         );
         for target in &targets {
