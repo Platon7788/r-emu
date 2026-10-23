@@ -34,7 +34,9 @@
 
 use std::time::Duration;
 
-use rdex::crt_helpers::{AnchorShape, CrtHelperOptions, CrtHelpers, IdentitySource, crt_helpers};
+use rdex::crt_helpers::{
+    AnchorShape, CrtHelperOptions, CrtHelpers, IdentitySource, NameSource, crt_helpers,
+};
 use rdex::limits::{
     MAX_CERTIFICATE_STEPS, MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE,
 };
@@ -275,6 +277,25 @@ fn door(
     let (((answer, work), usage), cpu) =
         super::work::timed(|| measure(|| meter(|| crt_helpers(parsed, map, options))));
     let answer = answer.map_err(|_| format!("{name}: cancelled without a cancel probe"))?;
+    // A caller's `__imp_` name names an import slot, never a body (review
+    // I-2, both halves; R1-M3 lists one).
+    for helper in &answer.helpers {
+        if let IdentitySource::Name {
+            source: NameSource::Symbols,
+            name: named,
+        } = &helper.identity.decided_by
+            && named
+                .rsplit('!')
+                .next()
+                .unwrap_or(named)
+                .starts_with("__imp_")
+        {
+            over.push(format!(
+                "{name}: a helper named by the caller's import slot name {named:?}: {:?}",
+                helper.body
+            ));
+        }
+    }
     for (shape, n) in per_shape(&answer) {
         if n > cap(shape) {
             over.push(format!(
@@ -341,15 +362,50 @@ fn run_doors(image: &PeImage, map: &rdex::function_map::FunctionMap) -> Result<D
     // budget on each input, and the fuzzer ran 6 inputs a second (fix
     // round 2, measured). Eight drive both paths through naming, the
     // certificates and the bounds.
-    let list: Vec<(u64, String)> = map
+    let mut starts = map
         .functions()
         .iter()
         .map(|f| f.start)
-        .chain(map.candidates().iter().map(|c| c.start))
+        .chain(map.candidates().iter().map(|c| c.start));
+    let mut list: Vec<(u64, String)> = starts
+        .by_ref()
         .take(8)
         .map(|rva| (base + u64::from(rva), role.to_string()))
         .collect();
-    let names: std::collections::HashMap<u64, String> = list.iter().cloned().collect();
+    // Review R1-M3: three entries the list must refuse, so the fuzzer runs
+    // each refusal: the ninth start named as its import slot (`__imp_`),
+    // the first import's slot named as the role, and the first byte past
+    // the last executable section named as the role. Only the first is
+    // judged (below, on every door): no helper is ever named `__imp_` by
+    // the caller. The other two may coincide with a start the resolver is
+    // asked at anyway, so they are run, not judged.
+    if let Some(ninth) = starts.next() {
+        list.push((base + u64::from(ninth), format!("__imp_{role}")));
+    }
+    if let Some(slot) = parsed
+        .imports_with_notes()
+        .ok()
+        .and_then(|imports| imports.0.first().map(|import| import.iat_rva))
+    {
+        list.push((base + u64::from(slot), role.to_string()));
+    }
+    // `IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE`, spelled out: the fuzz
+    // crate that includes this file does not depend on `object`.
+    const CODE: u32 = 0x2000_0000 | 0x0000_0020;
+    let past_code = image
+        .sections()
+        .iter()
+        .filter(|s| s.characteristics & CODE != 0)
+        .map(|s| s.end_rva())
+        .max();
+    if let Some(past) = past_code {
+        list.push((base + u64::from(past), role.to_string()));
+    }
+    // One name an address: the first listed wins, as a caller's map would.
+    let mut names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    for (va, name) in &list {
+        names.entry(*va).or_insert_with(|| name.clone());
+    }
     let resolver: std::sync::Arc<dyn Fn(u64) -> Option<String> + Send + Sync> =
         std::sync::Arc::new(move |va| names.get(&va).cloned());
     let resolved = door(

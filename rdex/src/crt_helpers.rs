@@ -1039,16 +1039,15 @@ pub fn crt_helpers(
         // byte the image holds (not merely on its page), that no import
         // slot or the IAT directory holds.
         let base = image.base();
-        let code: Vec<(u32, u32)> = image
-            .sections()
-            .iter()
-            .filter(|s| {
-                s.characteristics
-                    & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
-                    != 0
-            })
-            .map(|s| (s.rva, s.end_rva()))
-            .collect();
+        // The executable sections are indexed once, as sorted disjoint
+        // ranges, so each listed name costs one binary search rather than a
+        // walk over every section a hostile image declares (review R1-M2).
+        let code = CodeRanges::of(image.sections().iter().filter_map(|s| {
+            (s.characteristics
+                & (object::pe::IMAGE_SCN_MEM_EXECUTE.0 | object::pe::IMAGE_SCN_CNT_CODE.0)
+                != 0)
+                .then(|| (s.rva, s.end_rva()))
+        }));
         let iat = image.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_IAT);
         let slots: std::collections::HashSet<u32> =
             imports.iter().map(|import| import.iat_rva).collect();
@@ -1076,7 +1075,7 @@ pub fn crt_helpers(
                 .runs(rva as usize..rva as usize + 1)
                 .next()
                 .is_some();
-            if held && code.iter().any(|&(from, to)| rva >= from && rva < to) && !is_slot(rva) {
+            if held && code.contains(rva) && !is_slot(rva) {
                 starts.push(rva);
             }
         }
@@ -1096,6 +1095,36 @@ pub fn crt_helpers(
         exports,
     };
     answer::assemble(&mut env, inputs, answer::Limits::IMAGE)
+}
+
+/// Half-open RVA ranges, sorted and merged where they overlap or touch, so
+/// that a containment test is one binary search (review R1-M2). Built once
+/// per image: sorting is `O(s log s)` in the sections declared, and each
+/// listed symbol then costs `O(log s)`.
+struct CodeRanges(Vec<(u32, u32)>);
+
+impl CodeRanges {
+    fn of(ranges: impl Iterator<Item = (u32, u32)>) -> Self {
+        let mut sorted: Vec<(u32, u32)> = ranges.filter(|&(from, to)| from < to).collect();
+        sorted.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (from, to) in sorted {
+            match merged.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        Self(merged)
+    }
+
+    fn contains(&self, rva: u32) -> bool {
+        // The last range starting at or below `rva`; merged ranges are
+        // disjoint, so no earlier one can hold it.
+        let after = self.0.partition_point(|&(from, _)| from <= rva);
+        after
+            .checked_sub(1)
+            .is_some_and(|index| rva < self.0[index].1)
+    }
 }
 
 /// [`answer::Env`] over one image.

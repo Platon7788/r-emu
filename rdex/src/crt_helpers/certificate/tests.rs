@@ -1497,6 +1497,73 @@ fn a_listed_import_slot_or_a_byte_past_the_code_is_never_a_helper() {
     assert!(!holds_body_at(&got, past), "{got:#?}");
 }
 
+/// Review R1-M1, the resolver's half of the `__imp_` refusal on its own: no
+/// list, the caller's resolver names the map's entry `__imp___alloca_probe`,
+/// and the body there is still no helper. The list's half cannot reach this
+/// address (there is no list), so only `named_role`'s filter holds it.
+#[test]
+fn a_resolver_naming_an_import_slot_at_a_map_start_names_no_body() {
+    let image = image_entered_at(false, &[ret_only(), ret_only()], 0, 0);
+    let got = answer(&image, &[(0, "__imp___alloca_probe")]);
+    assert!(!holds_body_at(&got, rva(0)), "{got:#?}");
+    assert!(got.helpers.is_empty(), "{got:#?}");
+}
+
+/// Review R1-M1, the list's half of the `__imp_` refusal on its own: a
+/// listed `__imp_` name inside the code, where no map start or entry lies,
+/// is never asked of the resolver. `named_role` would drop the name if it
+/// were asked, so the answer alone cannot tell the halves apart; what the
+/// resolver is asked can.
+#[test]
+fn a_listed_import_slot_name_is_never_asked_of_the_resolver() {
+    let image = image_entered_at(false, &[ret_only(), ret_only()], 0, 0);
+    let parsed = ParsedImage::new(&image);
+    let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
+    let inside = image.base() + u64::from(rva(1) + 0x10);
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let log = asked.clone();
+    let options = CrtHelperOptions::new()
+        .with_symbols(std::sync::Arc::new(move |va| {
+            log.lock().expect("not poisoned").push(va);
+            (va == inside).then(|| "__imp___alloca_probe".to_string())
+        }))
+        .with_symbol_list(std::sync::Arc::from(vec![(
+            inside,
+            "__imp___alloca_probe".to_string(),
+        )]));
+    let got = crate::crt_helpers::crt_helpers(&parsed, &map, &options).expect("not cancelled");
+    assert!(got.helpers.is_empty(), "{got:#?}");
+    let asked = asked.lock().expect("not poisoned");
+    assert!(
+        !asked.contains(&inside),
+        "the listed `__imp_` address was asked: {asked:x?}"
+    );
+}
+
+/// Review R1-M2: the listed pass's code ranges are merged once, so a
+/// section nested in or overlapping another still holds what the outer one
+/// holds; a lookup by the last range starting at or below the address would
+/// miss `0x70` below.
+#[test]
+fn the_listed_pass_code_ranges_hold_what_overlapping_sections_hold() {
+    let code = crate::crt_helpers::CodeRanges::of(
+        [
+            (0x0, 0x100),
+            (0x10, 0x20),
+            (0x50, 0x60),
+            (0x200, 0x200),
+            (0x300, 0x310),
+        ]
+        .into_iter(),
+    );
+    for inside in [0x0, 0x15, 0x55, 0x70, 0xff, 0x300, 0x30f] {
+        assert!(code.contains(inside), "{inside:#x}");
+    }
+    for outside in [0x100, 0x1ff, 0x200, 0x2ff, 0x310, u32::MAX] {
+        assert!(!code.contains(outside), "{outside:#x}");
+    }
+}
+
 /// The same body with the symbols listed
 /// ([`CrtHelperOptions::with_symbol_list`]): asked there, answered, and no
 /// entry of the code is decoded for it. With the closure alone the code is
