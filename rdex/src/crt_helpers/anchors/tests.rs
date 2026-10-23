@@ -440,6 +440,23 @@ fn the_size_filters_hold_at_their_bounds() {
 }
 
 #[test]
+fn only_the_alloca_shape_asks_for_a_multiple_of_four() {
+    // Review M10 (design §4.1): `N % 4 == 0` is AllocaNoSub's filter, not
+    // ProbeThenSub's or SmallN's.
+    for (size, then_sub, shape) in [
+        (0x2001u32, true, Some(AnchorShape::ProbeThenSub)),
+        (0x801, true, Some(AnchorShape::SmallN)),
+        (0x801, false, Some(AnchorShape::SmallN)),
+        (0x2001, false, None),
+    ] {
+        let mut img = Img::new(false);
+        mov_call(&mut img, F, size, then_sub);
+        let got: Vec<AnchorShape> = x86_sites(&mut img, &[F]).iter().map(|s| s.0).collect();
+        assert_eq!(got, shape.into_iter().collect::<Vec<_>>(), "{size:#x} sub {then_sub}");
+    }
+}
+
+#[test]
 fn a_mov_call_pair_that_ends_a_run_is_judged() {
     // Case 15 (review M9): the next start follows the `call` at once; the
     // pair is judged as not followed by `sub esp, eax`.

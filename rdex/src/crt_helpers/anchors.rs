@@ -536,10 +536,16 @@ fn probe_shape(state: &RunState, next: Option<&Instruction>, base: u64, out: &mu
         from.is_some_and(|from| mov.ip() >= from && mov.ip() < from + u64::from(FRAME_WINDOW))
     };
     let in_window = mov_at_entry || within(state.frame_end) || within(state.entry_ip);
-    if !in_window || size == 0 || size >= ALLOCA_N_END || !size.is_multiple_of(4) {
+    if !in_window || size == 0 || size >= ALLOCA_N_END {
         return;
     }
     let then_sub = next.is_some_and(|i| is_sub_sp_ax(i, false));
+    // `N % 4 == 0` is the alloca shape's filter only (design §4.1, review
+    // M10): a probe followed by `sub esp, eax`, or a small one, may take
+    // any size.
+    if !then_sub && size >= LARGE_N && !size.is_multiple_of(4) {
+        return;
+    }
     let (shape, family) = match (then_sub, size < LARGE_N) {
         (true, false) => (AnchorShape::ProbeThenSub, Family::Balanced),
         (true, true) => (AnchorShape::SmallN, Family::Balanced),
