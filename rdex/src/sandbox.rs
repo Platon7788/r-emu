@@ -19,7 +19,9 @@
 //!   run uncertified;
 //! * a synthetic table page, a stack, and a thread environment block whose
 //!   TLS array points at a writable copy of the image's TLS template. These
-//!   and the stack are the only writable memory;
+//!   and the stack are the only writable memory. The stack's reservation is
+//!   2 MiB; its top 64 KiB is mapped when the run is laid, and a page below
+//!   that is mapped when the run first reads or writes it (task R22 S0b);
 //! * a return address mapped to nothing: fetching it is the return.
 //!
 //! # The thread block
@@ -50,7 +52,15 @@
 //! * the **executed encodings** ([`Run::encodings`]): every
 //!   `iced_x86::Code` the run executed in the image, with whether it carried
 //!   an `F2`, an `F3` or a segment prefix (task R22 §3.5: each is to be held
-//!   to the differential oracle's census).
+//!   to the differential oracle's census);
+//! * since task R22 S0b: every **general register** and `RFLAGS` at the end
+//!   ([`Run::registers`], [`Run::rflags`]), the **span of the stack
+//!   writes** ([`Run::stack_write_span`]), and the
+//!   **unconditional transfers** the image's code made ([`Run::transfers`]).
+//!
+//! A run states its registers ([`Spec::registers`], laid after the
+//! arguments) and may start below the usual stack pointer
+//! ([`Spec::sp_bias`]).
 //!
 //! An interrupt or a system call ends the run as [`Ending::Interrupt`]; a
 //! fetch or a read outside the image and the sandbox's pages, or a write
@@ -101,18 +111,47 @@ const TLS_ARRAY_AT: u64 = 0x4000;
 /// The process environment block the thread block names: zeroed, read-only,
 /// mapped on its first read.
 const PEB_AT: u64 = 0x5000;
-/// The stack, `[STACK_AT, STACK_TOP)`.
-const STACK_AT: u64 = 0x1_0000;
-const STACK_TOP: u64 = 0x2_0000;
+/// The stack's reservation, `[STACK_FLOOR, STACK_TOP)`: 2 MiB (task R22
+/// S0b, for probe runs over a large size). Its top 64 KiB, `[STACK_AT,
+/// STACK_TOP)`, is mapped when the run is laid; a read or a write below
+/// `STACK_AT` and inside the reservation maps its page then, counted
+/// against [`MAX_CERTIFICATE_PAGES`] like an image page.
+const STACK_FLOOR: u64 = 0x1_0000;
+const STACK_AT: u64 = 0x20_0000;
+const STACK_TOP: u64 = 0x21_0000;
 /// The thread block's `StackLimit` below the stack's top, unless the run
 /// states its own: 16 KiB, so 48 KiB of the mapped stack lie below it.
 pub(crate) const STACK_LIMIT_BELOW_TOP: u64 = 0x4000;
 /// How far below the stack's top a run starts.
 const START_BELOW_TOP: u64 = 0x200;
-/// The copy of the TLS template, up to `IMPORTS_AT`.
-const TLS_BLOCK_AT: u64 = 0x2_0000;
+/// The copy of the TLS template, up to `IMPORTS_AT` (896 KiB, as before the
+/// stack's reservation grew).
+const TLS_BLOCK_AT: u64 = 0x21_0000;
 /// The import stubs: one byte each, never mapped.
-const IMPORTS_AT: u64 = 0x10_0000;
+const IMPORTS_AT: u64 = 0x2F_0000;
+/// How many unconditional transfers a run keeps ([`Run::transfers`]).
+pub(crate) const TRANSFERS_KEPT: usize = 64;
+/// The general registers in encoding order (`rax`, `rcx`, `rdx`, `rbx`,
+/// `rsp`, `rbp`, `rsi`, `rdi`, `r8`..`r15`): the order of
+/// [`Run::registers`] and of a register's number elsewhere.
+pub(crate) const GPRS: [Register; 16] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::RBX,
+    Register::RSP,
+    Register::RBP,
+    Register::RSI,
+    Register::RDI,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
+];
 /// How many sentinels a run may lay ([`MAX_CERTIFICATE_SENTINELS`]); the
 /// tripwires follow them.
 pub(crate) const SENTINELS: usize = MAX_CERTIFICATE_SENTINELS;
@@ -166,13 +205,6 @@ pub(crate) const FAST_FAIL_IMPORTS: [(&str, &[&str]); 2] = [
 
 /// One of the closed list of endings (task R22 §2.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "task R22 S0b's certificates read it; until then only the sandbox's tests do"
-    )
-)]
 pub(crate) enum ListedEnding {
     /// E1: `int 29h` with code 2 (`FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`).
     FastFail,
@@ -185,13 +217,6 @@ pub(crate) enum ListedEnding {
 
 /// The listed ending a `library!function` import is, given its first
 /// argument; `None` for any other import or argument.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "task R22 S0b's certificates call it; until then only the sandbox's tests do"
-    )
-)]
 pub(crate) fn listed_import_ending(name: &str, first_argument: u64) -> Option<ListedEnding> {
     let (library, function) = name.split_once('!')?;
     let library = library.to_ascii_lowercase();
@@ -271,13 +296,6 @@ pub(crate) enum Word {
     Sentinel(usize),
     Tripwire(usize),
     /// A value of the caller's: a cookie, a count (task R22).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task R22 S0b's cookie runs lay it; until then only the sandbox's tests do"
-        )
-    )]
     Value(u64),
 }
 
@@ -325,13 +343,6 @@ pub(crate) struct Encoding {
 
 impl Encoding {
     /// The `iced_x86::Code`'s name, as the differential census spells it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task R22 S0b's encoding record reads it; until then only the sandbox's tests do"
-        )
-    )]
     pub(crate) fn name(&self) -> String {
         format!("{:?}", self.code)
     }
@@ -339,13 +350,6 @@ impl Encoding {
 
 /// What one run saw.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the stack log and the encodings are read by task R22 S0b's certificates; until then only the sandbox's tests do"
-    )
-)]
 pub(crate) struct Run {
     /// The sentinels called, in order.
     pub(crate) calls: Vec<usize>,
@@ -366,6 +370,18 @@ pub(crate) struct Run {
     pub(crate) stack_log: Vec<StackAccess>,
     /// Every encoding executed in the image.
     pub(crate) encodings: BTreeSet<Encoding>,
+    /// Every general register at the end, in encoding order ([`GPRS`]).
+    pub(crate) registers: [u64; 16],
+    /// `RFLAGS` at the end.
+    pub(crate) rflags: u64,
+    /// The lowest address and the end of the highest of every write to the
+    /// stack; `None` when the run wrote none.
+    pub(crate) stack_write_span: Option<(u64, u64)>,
+    /// The first [`TRANSFERS_KEPT`] unconditional near `jmp`s and `call`s
+    /// the image's code executed, as (the instruction, where it went), in
+    /// order. A transfer to an import stub or the return address is not
+    /// here: it ended the run.
+    pub(crate) transfers: Vec<(u64, u64)>,
 }
 
 /// One run's inputs.
@@ -383,6 +399,13 @@ pub(crate) struct Spec<'s> {
     /// The thread block's `StackLimit`; absent, the stack's top less
     /// [`STACK_LIMIT_BELOW_TOP`].
     pub(crate) stack_limit: Option<u64>,
+    /// Registers set after the arguments, overriding them (task R22 S0b: a
+    /// probe's size in `rax`, a cookie in `rcx`). `RSP` is the sandbox's and
+    /// is refused here.
+    pub(crate) registers: &'s [(Register, u64)],
+    /// How many bytes below the usual starting stack pointer the run
+    /// starts (task R22 S0b: an aligned probe's two alignments of `esp`).
+    pub(crate) sp_bias: u64,
 }
 
 /// The image, ready to be paged into one run after another.
@@ -397,6 +420,7 @@ pub(crate) struct Sandbox<'a> {
     teb: u64,
     tls_array: u64,
     peb: u64,
+    stack_floor: u64,
     stack: u64,
     stack_top: u64,
     tls_block: u64,
@@ -500,6 +524,7 @@ impl<'a> Sandbox<'a> {
             teb: at(TEB_AT, "sandbox's thread block")?,
             tls_array: at(TLS_ARRAY_AT, "sandbox's TLS array")?,
             peb: at(PEB_AT, "sandbox's process block")?,
+            stack_floor: at(STACK_FLOOR, "sandbox's stack reservation")?,
             stack: at(STACK_AT, "sandbox's stack")?,
             stack_top: at(STACK_TOP, "sandbox's stack top")?,
             tls_block: at(TLS_BLOCK_AT, "sandbox's TLS block")?,
@@ -587,27 +612,19 @@ impl<'a> Sandbox<'a> {
         self.peb
     }
 
-    /// The stack's mapped range, `[bottom, top)`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task R22 S0b's certificates read it; until then only the sandbox's tests do"
-        )
-    )]
+    /// The stack's range mapped when a run is laid, `[bottom, top)`.
     pub(crate) fn stack(&self) -> (u64, u64) {
         (self.stack, self.stack_top)
     }
 
+    /// The lowest address of the stack's reservation: a page between it
+    /// and [`Sandbox::stack`]'s bottom is mapped on its first access.
+    pub(crate) fn stack_floor(&self) -> u64 {
+        self.stack_floor
+    }
+
     /// The stack pointer a run starts at (before its arguments and its
-    /// return address are pushed).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task R22 S0b's certificates read it; until then only the sandbox's tests do"
-        )
-    )]
+    /// return address are pushed), less the run's [`Spec::sp_bias`].
     pub(crate) fn start_top(&self) -> u64 {
         self.stack_top - START_BELOW_TOP
     }
@@ -618,13 +635,6 @@ impl<'a> Sandbox<'a> {
     }
 
     /// The listed ending `run` stopped at, if any (task R22 §2.7).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "task R22 S0b's certificates call it; until then only the sandbox's tests do"
-        )
-    )]
     pub(crate) fn listed_ending(&self, run: &Run) -> Option<ListedEnding> {
         match run.ending {
             Ending::Interrupt { vector, code }
@@ -816,7 +826,18 @@ impl<'a> Sandbox<'a> {
             Permission::READ | Permission::WRITE,
             "stack",
         )?;
-        let top = sub(self.stack_top, START_BELOW_TOP, "stack's starting top")?;
+        // A bias leaves at least a page of the mapped stack above the start.
+        if spec.sp_bias > STACK_TOP - STACK_AT - START_BELOW_TOP - PAGE {
+            return Err(SandboxError::Refused(format!(
+                "the run's stack bias {:#x} leaves the mapped stack",
+                spec.sp_bias
+            )));
+        }
+        let top = sub(
+            sub(self.stack_top, START_BELOW_TOP, "stack's starting top")?,
+            spec.sp_bias,
+            "stack's starting top less the run's bias",
+        )?;
         let expected_sp;
         if self.is_64() {
             let registers = [Register::RCX, Register::RDX, Register::R8, Register::R9];
@@ -856,6 +877,14 @@ impl<'a> Sandbox<'a> {
                 .map_err(|e| fail("stack", e))?;
             engine.reg_write(Register::RSP, sp);
         }
+        for &(register, value) in spec.registers {
+            if register.parent_64() == Some(Register::RSP) {
+                return Err(SandboxError::Refused(
+                    "a run may not state the stack pointer: it is the sandbox's".to_string(),
+                ));
+            }
+            engine.reg_write(register, value);
+        }
         let mut overrides: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
         for (va, word) in spec.overrides {
             overrides
@@ -876,6 +905,10 @@ impl<'a> Sandbox<'a> {
             stack_log: Vec::new(),
             visited: HashSet::new(),
             encodings: BTreeSet::new(),
+            stack_write_span: None,
+            transfers: Vec::new(),
+            transfer_at: HashSet::new(),
+            pending_transfer: None,
         };
         let result = engine.emu_start_with_hooks(
             spec.entry,
@@ -890,6 +923,10 @@ impl<'a> Sandbox<'a> {
             (None, Err(error)) => Ending::Fault(format!("the run stopped: {error}")),
         };
         let sp = engine.reg_read(Register::RSP);
+        let mut registers = [0u64; 16];
+        for (slot, register) in registers.iter_mut().zip(GPRS) {
+            *slot = engine.reg_read(register);
+        }
         Ok(Run {
             calls: hooks.calls,
             ending,
@@ -901,6 +938,10 @@ impl<'a> Sandbox<'a> {
             this_args: hooks.this_args,
             stack_log: hooks.stack_log,
             encodings: hooks.encodings,
+            registers,
+            rflags: engine.reg_read(Register::RFLAGS),
+            stack_write_span: hooks.stack_write_span,
+            transfers: hooks.transfers,
         })
     }
 }
@@ -920,9 +961,49 @@ struct Hooks<'s, 'a, 'c, 'p> {
     /// The image addresses whose instruction is already in `encodings`.
     visited: HashSet<u64>,
     encodings: BTreeSet<Encoding>,
+    stack_write_span: Option<(u64, u64)>,
+    transfers: Vec<(u64, u64)>,
+    /// The visited image addresses whose instruction is an unconditional
+    /// near `jmp` or `call`.
+    transfer_at: HashSet<u64>,
+    /// The `jmp` or `call` the previous instruction was, if it was one.
+    pending_transfer: Option<u64>,
 }
 
 impl Hooks<'_, '_, '_, '_> {
+    /// Widen the span of the stack writes by one write.
+    fn log_stack_write(&mut self, address: u64, size: usize) {
+        let (floor, top) = (self.sandbox.stack_floor, self.sandbox.stack_top);
+        if !(floor..top).contains(&address) {
+            return;
+        }
+        let end = address.saturating_add(size.max(1) as u64);
+        self.stack_write_span = Some(match self.stack_write_span {
+            Some((low, high)) => (low.min(address), high.max(end)),
+            None => (address, end),
+        });
+    }
+
+    /// Map the stack's page holding `va`, below the part mapped when the
+    /// run was laid; `false` past the page budget.
+    fn page_in_stack(&mut self, engine: &mut Engine<OwnedMemory>, va: u64) -> Result<bool, Ending> {
+        let page = va & !(PAGE - 1);
+        if engine.memory.is_mapped(page) {
+            return Ok(true);
+        }
+        if self.pages >= MAX_CERTIFICATE_PAGES {
+            return Ok(false);
+        }
+        engine
+            .memory
+            .map(page, PAGE as usize, Permission::READ | Permission::WRITE)
+            .map_err(|e| {
+                Ending::Fault(format!("the stack page {page:#x} could not be mapped: {e}"))
+            })?;
+        self.pages += 1;
+        Ok(true)
+    }
+
     fn end(&mut self, engine: &mut Engine<OwnedMemory>, ending: Ending) {
         if self.ending.is_none() {
             self.ending = Some(ending);
@@ -1026,7 +1107,7 @@ impl Hooks<'_, '_, '_, '_> {
     /// Log a data access of `size` bytes at `address` when it touches the
     /// stack: each stack page it touches, in ascending order.
     fn log_stack(&mut self, address: u64, size: usize, write: bool) {
-        let (bottom, top) = (self.sandbox.stack, self.sandbox.stack_top);
+        let (bottom, top) = (self.sandbox.stack_floor, self.sandbox.stack_top);
         let last = address.saturating_add((size.max(1) - 1) as u64);
         let mut page = address & !(PAGE - 1);
         while page <= last {
@@ -1063,6 +1144,14 @@ impl Hooks<'_, '_, '_, '_> {
         if instruction.is_invalid() {
             return;
         }
+        if instruction.is_call_near()
+            || instruction.is_call_near_indirect()
+            || instruction.is_jmp_near()
+            || instruction.is_jmp_short()
+            || instruction.is_jmp_near_indirect()
+        {
+            self.transfer_at.insert(address);
+        }
         self.encodings.insert(Encoding {
             code: instruction.code(),
             f2: instruction.has_repne_prefix(),
@@ -1089,7 +1178,15 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
             self.end(engine, Ending::Steps);
             return Ok(HookAction::Stop);
         }
+        if let Some(from) = self.pending_transfer.take()
+            && self.transfers.len() < TRANSFERS_KEPT
+        {
+            self.transfers.push((from, address));
+        }
         self.record_encoding(engine, address, size);
+        if self.transfer_at.contains(&address) {
+            self.pending_transfer = Some(address);
+        }
         let stubs = self.sandbox.stubs;
         if (stubs..self.sandbox.stubs_end).contains(&address) {
             let offset = match sub(address, stubs, "sentinel's offset in its page") {
@@ -1170,6 +1267,7 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
         data: &[u8],
     ) -> remu64::Result<()> {
         self.log_stack(address, data.len(), true);
+        self.log_stack_write(address, data.len());
         Ok(())
     }
 
@@ -1250,6 +1348,26 @@ impl HookManager<OwnedMemory> for Hooks<'_, '_, '_, '_> {
                     Ok(FaultOutcome::Stop)
                 }
             };
+        }
+        let reserved = self.sandbox.stack_floor..self.sandbox.stack;
+        if kind != AccessKind::Fetch && reserved.contains(&address) {
+            for va in [address, last] {
+                if !reserved.contains(&va) {
+                    continue;
+                }
+                match self.page_in_stack(engine, va) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.end(engine, Ending::Pages);
+                        return Ok(FaultOutcome::Stop);
+                    }
+                    Err(ending) => {
+                        self.end(engine, ending);
+                        return Ok(FaultOutcome::Stop);
+                    }
+                }
+            }
+            return Ok(FaultOutcome::Handled);
         }
         if kind != AccessKind::Write && self.in_image(address) {
             for va in [address, last] {

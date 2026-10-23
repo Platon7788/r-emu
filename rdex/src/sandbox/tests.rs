@@ -39,6 +39,8 @@ fn spec(entry: u64) -> Spec<'static> {
         overrides: &[],
         returns: &[],
         stack_limit: None,
+        registers: &[],
+        sp_bias: 0,
     }
 }
 
@@ -619,4 +621,194 @@ fn the_sentinels_encodings_are_not_the_images() {
         "the sentinel's `mov eax, imm32` is the sandbox's, not the image's: {codes:?}"
     );
     assert!(codes.contains(&Code::Call_rm64), "{codes:?}");
+}
+
+// ===========================================================================
+// Task R22 S0b: register inputs, the register snapshot, the stack's
+// reservation, the stack writes and the transfers
+// ===========================================================================
+
+#[test]
+fn a_run_states_its_registers_and_reports_every_one_at_the_end() {
+    // lea rax, [rcx + rdx]; mov r11, rax; ret
+    let code = [0x48, 0x8D, 0x04, 0x11, 0x49, 0x89, 0xC3, 0xC3];
+    let image = image(true, code.to_vec(), None);
+    let sandbox = sandbox(&image, &[]);
+    let run = run(
+        &sandbox,
+        &Spec {
+            args: &[1, 2],
+            registers: &[(Register::RCX, 5), (Register::RDX, 7), (Register::R15, 9)],
+            ..spec(BASE64 + 0x1000)
+        },
+    );
+    returned(&run);
+    // The registers are laid after the arguments, so they win.
+    assert_eq!(run.registers[0], 12, "rax");
+    assert_eq!(run.registers[1], 5, "rcx");
+    assert_eq!(run.registers[2], 7, "rdx");
+    assert_eq!(run.registers[11], 12, "r11");
+    assert_eq!(run.registers[15], 9, "r15");
+    assert_eq!(
+        run.registers[4],
+        sandbox.start_top(),
+        "rsp after the return"
+    );
+}
+
+#[test]
+fn a_run_may_not_state_the_stack_pointer() {
+    let image = image(true, vec![0xC3], None);
+    let sandbox = sandbox(&image, &[]);
+    for register in [Register::RSP, Register::ESP] {
+        let refused = sandbox.run(
+            &Spec {
+                registers: &[(register, 0x1000)],
+                ..spec(BASE64 + 0x1000)
+            },
+            &Checkpoint::never(),
+        );
+        assert!(
+            matches!(refused, Err(SandboxError::Refused(_))),
+            "{register:?}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn a_run_with_a_bias_starts_that_far_below() {
+    // mov eax, esp; ret
+    let image = image(false, vec![0x89, 0xE0, 0xC3], None);
+    let sandbox = sandbox(&image, &[]);
+    for bias in [0u64, 4, 8, 12] {
+        let run = run(
+            &sandbox,
+            &Spec {
+                sp_bias: bias,
+                ..spec(BASE32 + 0x1000)
+            },
+        );
+        returned(&run);
+        assert!(run.balanced, "{bias}");
+        assert_eq!(
+            run.rax & 0xFFFF_FFFF,
+            (sandbox.start_top() - bias - 4) & 0xFFFF_FFFF,
+            "{bias}"
+        );
+    }
+    let refused = sandbox.run(
+        &Spec {
+            sp_bias: 0x10_0000,
+            ..spec(BASE32 + 0x1000)
+        },
+        &Checkpoint::never(),
+    );
+    assert!(
+        matches!(refused, Err(SandboxError::Refused(_))),
+        "{refused:?}"
+    );
+}
+
+/// `mov rax, rsp; sub rax, imm32; mov [rax], al; ret`.
+fn store_below(distance: u32) -> Vec<u8> {
+    let mut code = vec![0x48, 0x89, 0xE0, 0x48, 0x2D];
+    code.extend_from_slice(&distance.to_le_bytes());
+    code.extend_from_slice(&[0x88, 0x00, 0xC3]);
+    code
+}
+
+#[test]
+fn the_stack_grows_on_demand_to_its_reservation_and_counts_each_page() {
+    let (near, _) = run64(&store_below(0x100));
+    returned(&near);
+    // 1 MiB below: past the 64 KiB mapped when the run is laid.
+    let (far, sandbox) = run64(&store_below(0x10_0000));
+    returned(&far);
+    assert_eq!(
+        far.pages,
+        near.pages + 1,
+        "the far page is mapped and counted"
+    );
+    let at = sandbox.start_top() - 8 - 0x10_0000;
+    assert!(
+        far.stack_log.contains(&StackAccess {
+            page: at & !(PAGE - 1),
+            write: true
+        }),
+        "{:?}",
+        far.stack_log
+    );
+    assert!(at >= sandbox.stack_floor() && at < sandbox.stack().0);
+    // Below the reservation: a fault, not a page.
+    let (below, sandbox) = run64(&store_below(0x20_0000));
+    let Ending::Fault(why) = &below.ending else {
+        panic!("a write below the stack's reservation faults: {below:?}");
+    };
+    assert!(why.contains("outside the image and the sandbox"), "{why}");
+    assert!(sandbox.start_top() - 8 - 0x20_0000 < sandbox.stack_floor());
+}
+
+#[test]
+fn the_reservation_is_two_mib() {
+    let image = image(true, vec![0xC3], None);
+    let sandbox = sandbox(&image, &[]);
+    let (bottom, top) = sandbox.stack();
+    assert_eq!(top - bottom, 0x1_0000, "64 KiB mapped when laid");
+    assert_eq!(top - sandbox.stack_floor(), 0x20_0000, "2 MiB reserved");
+}
+
+#[test]
+fn the_stack_writes_span_from_the_lowest_to_the_end_of_the_highest() {
+    // push rax; push rcx; pop rcx; pop rax; ret
+    let (run, sandbox) = run64(&[0x50, 0x51, 0x59, 0x58, 0xC3]);
+    returned(&run);
+    let sp = sandbox.start_top() - 8;
+    assert_eq!(run.stack_write_span, Some((sp - 16, sp)));
+    let (none, _) = run64(&[0xC3]);
+    assert_eq!(none.stack_write_span, None);
+    // mov [rsp + 8], rcx; ret: a write above the return address (the
+    // caller's home area) ends the span above the entry's stack pointer.
+    let (above, sandbox) = run64(&[0x48, 0x89, 0x4C, 0x24, 0x08, 0xC3]);
+    returned(&above);
+    let sp = sandbox.start_top() - 8;
+    assert_eq!(above.stack_write_span, Some((sp + 8, sp + 16)));
+}
+
+#[test]
+fn the_span_covers_every_write_of_a_long_run() {
+    // mov ecx, 300; loop: push rax; dec ecx; jnz loop; add rsp, 300*8; ret
+    let mut code = vec![0xB9];
+    code.extend_from_slice(&300u32.to_le_bytes());
+    code.extend_from_slice(&[0x50, 0xFF, 0xC9, 0x75, 0xFB, 0x48, 0x81, 0xC4]);
+    code.extend_from_slice(&(300u32 * 8).to_le_bytes());
+    code.push(0xC3);
+    let (run, sandbox) = run64(&code);
+    returned(&run);
+    let sp = sandbox.start_top() - 8;
+    assert_eq!(run.stack_write_span, Some((sp - 300 * 8, sp)));
+}
+
+#[test]
+fn the_unconditional_transfers_are_kept_in_order() {
+    // 0x1000: jmp 0x1010
+    // 0x1010: call 0x1020; ret
+    // 0x1020: jz 0x1024 (taken or not, conditional: not a transfer); ret
+    let mut code = vec![0xCCu8; 0x30];
+    code[0] = 0xEB;
+    code[1] = 0x0E;
+    code[0x10] = 0xE8;
+    code[0x11..0x15].copy_from_slice(&rel(0x1020, 0x1015));
+    code[0x15] = 0xC3;
+    code[0x20] = 0x74;
+    code[0x21] = 0x00;
+    code[0x22] = 0xC3;
+    let (run, _) = run64(&code);
+    returned(&run);
+    assert_eq!(
+        run.transfers,
+        [
+            (BASE64 + 0x1000, BASE64 + 0x1010),
+            (BASE64 + 0x1010, BASE64 + 0x1020)
+        ]
+    );
 }
