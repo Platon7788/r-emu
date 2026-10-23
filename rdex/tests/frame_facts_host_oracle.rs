@@ -33,8 +33,22 @@
 //! compare" — a function too short for a body pc, a frame reaching past the
 //! pattern stack — is counted by its reason and each reason capped at its
 //! measured size; the named images are held to no refusal at all (review
-//! M2). Where a module exports the handler a record names, the kind its
-//! code's shape gives is held to the export's name (review M4).
+//! M2).
+//!
+//! # The handler kind held to a name
+//!
+//! `frame_facts` is asked with no name resolver, so a handler's kind is the
+//! one its code's shape gives. That kind is held to the handler's name where
+//! one is known (review M4): the module's export at the handler's RVA, and
+//! the image's PDB publics at that RVA, read from the local symbol store
+//! (`symbol_store`, GUID and age the image's). The exports never name one —
+//! the `__GSHandlerCheck*` family is linked statically and not exported — so
+//! the PDB is the witness that compares. Every compared kind must equal
+//! [`HandlerKind::from_name`] of a public at its RVA, and the comparisons
+//! are floored ([`FLOOR_KINDS_BY_PDB`]) over the named images whose PDB the
+//! gate's pre-flight guarantees (`symbol_store::GATE_IMAGES`), so a run that
+//! compared nothing is red, not `0 of 0`. A PDB is read only with the
+//! `pdb-symbols` feature (rdex's default, the gate's suite).
 //!
 //! # The `/GS` witness
 //!
@@ -59,6 +73,10 @@ mod frame_check;
 
 #[path = "cxx_fixture/mod.rs"]
 mod cxx_fixture;
+
+/// The local symbol store: the PDB names a handler's kind by shape is held
+/// to (task FACADE4 M4).
+mod symbol_store;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -443,6 +461,67 @@ mod oracle {
         /// and how many of those the name confirmed (review M4).
         kinds_by_name: usize,
         kinds_confirmed: usize,
+        /// The same against the image's PDB publics: compared, and confirmed
+        /// (task FACADE4 M4). `_on_gate` counts those on the named images
+        /// whose PDB the gate's pre-flight guarantees, by the kind the code
+        /// gave, which the floors hold.
+        kinds_by_pdb: usize,
+        kinds_by_pdb_confirmed: usize,
+        kinds_by_pdb_on_gate: BTreeMap<String, usize>,
+        /// A shape-given kind whose handler RVA the PDB has no public for.
+        kinds_pdb_unnamed: usize,
+        /// Handlers the PDB names as a known kind the code's shape did not
+        /// give (`None`): reported, not judged — the shape is not claimed
+        /// to know every build.
+        kinds_pdb_only: BTreeMap<String, usize>,
+        /// Images whose PDB was read, and the named gate images whose PDB
+        /// was not (with why).
+        pdb_images: Vec<String>,
+        pdb_missing_on_gate: Vec<String>,
+    }
+
+    /// The PDB publics of the image at `path`, by RVA, from the local symbol
+    /// store (only a PDB whose GUID and age are the image's).
+    #[cfg(feature = "pdb-symbols")]
+    fn pdb_publics(path: &Path) -> Result<BTreeMap<u32, Vec<String>>, String> {
+        use pdb::FallibleIterator;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let image = PeImage::load(&bytes).map_err(|e| format!("{}: {e:#}", path.display()))?;
+        let pdb_path = super::symbol_store::store_pdb(&image)?;
+        let file =
+            std::fs::File::open(&pdb_path).map_err(|e| format!("{}: {e}", pdb_path.display()))?;
+        let mut pdb = pdb::PDB::open(file).map_err(|e| format!("{}: {e}", pdb_path.display()))?;
+        let address_map = pdb.address_map().map_err(|e| e.to_string())?;
+        let globals = pdb.global_symbols().map_err(|e| e.to_string())?;
+        let mut iter = globals.iter();
+        let mut publics: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+        while let Some(symbol) = iter.next().map_err(|e| e.to_string())? {
+            if let Ok(pdb::SymbolData::Public(data)) = symbol.parse()
+                && let Some(rva) = data.offset.to_rva(&address_map)
+            {
+                publics
+                    .entry(rva.0)
+                    .or_default()
+                    .push(data.name.to_string().into_owned());
+            }
+        }
+        Ok(publics)
+    }
+
+    #[cfg(not(feature = "pdb-symbols"))]
+    fn pdb_publics(_: &Path) -> Result<BTreeMap<u32, Vec<String>>, String> {
+        Err("this test was built without rdex's pdb-symbols feature".to_string())
+    }
+
+    /// Whether `name` is the file name of an image in
+    /// `symbol_store::GATE_IMAGES` under System32: one whose PDB the gate's
+    /// pre-flight guarantees.
+    fn on_gate(name: &str) -> bool {
+        super::symbol_store::GATE_IMAGES.iter().any(|image| {
+            image
+                .strip_prefix("C:\\Windows\\System32\\")
+                .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        })
     }
 
     /// The System32 DLLs of the sweep: every [`SWEEP_STEP`]th by name,
@@ -511,6 +590,21 @@ mod oracle {
                 _ => None,
             })
             .collect();
+        // The image's PDB publics by RVA (M4): the witness that names the
+        // statically linked handlers the exports never do.
+        let gate = required && on_gate(&name);
+        let publics = match pdb_publics(path) {
+            Ok(publics) => {
+                tally.pdb_images.push(name.clone());
+                Some(publics)
+            }
+            Err(why) => {
+                if gate {
+                    tally.pdb_missing_on_gate.push(format!("{name}: {why}"));
+                }
+                None
+            }
+        };
         for (index, function) in table.iter().enumerate() {
             tally.records += 1;
             let facts = match frame_facts(&memory, base, function) {
@@ -537,6 +631,39 @@ mod oracle {
                         "{name} entry {index}: the handler at RVA {:#x} is {kind} by its code and exported as `{exported}`",
                         handler.rva
                     ));
+                }
+            }
+            if let Some(handler) = &facts.handler
+                && let Some(publics) = &publics
+            {
+                let named = publics.get(&handler.rva);
+                match (&handler.kind, named) {
+                    (Some(kind), Some(names)) => {
+                        tally.kinds_by_pdb += 1;
+                        if gate {
+                            *tally
+                                .kinds_by_pdb_on_gate
+                                .entry(kind.to_string())
+                                .or_default() += 1;
+                        }
+                        if names.iter().any(|n| HandlerKind::from_name(n) == *kind) {
+                            tally.kinds_by_pdb_confirmed += 1;
+                        } else {
+                            tally.disagreements.push(format!(
+                                "{name} entry {index}: the handler at RVA {:#x} is {kind} by its code and the PDB names it {names:?}",
+                                handler.rva
+                            ));
+                        }
+                    }
+                    (Some(_), None) => tally.kinds_pdb_unnamed += 1,
+                    (None, Some(names)) => {
+                        for n in names {
+                            if !matches!(HandlerKind::from_name(n), HandlerKind::Other(_)) {
+                                *tally.kinds_pdb_only.entry(n.clone()).or_default() += 1;
+                            }
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
             let primary = facts.chain.len() == 1;
@@ -660,6 +787,16 @@ mod oracle {
             "  handler kinds {:?}; /GS-only (GsHandlerCheck): {}; kinds by code held to an export's name: {} of {}",
             tally.kinds, tally.gs_only, tally.kinds_confirmed, tally.kinds_by_name
         );
+        eprintln!(
+            "  kinds by code held to the PDB's name: {} of {} (on the gate images {:?}), {} with no public at the handler; named by the PDB only (the shape gave none): {:?}; PDBs read for {} images: {}",
+            tally.kinds_by_pdb_confirmed,
+            tally.kinds_by_pdb,
+            tally.kinds_by_pdb_on_gate,
+            tally.kinds_pdb_unnamed,
+            tally.kinds_pdb_only,
+            tally.pdb_images.len(),
+            tally.pdb_images.join(", ")
+        );
         eprintln!("  images: {}", tally.images.join(", "));
         assert!(
             tally.disagreements.is_empty(),
@@ -695,6 +832,34 @@ mod oracle {
             "{} /GS-only functions",
             tally.gs_only
         );
+        // M4: the shape-given kinds held to the PDB's names, floored over
+        // the named images whose PDB the gate guarantees. Without those
+        // PDBs the comparison did not run: red under the strict variable.
+        if tally.pdb_missing_on_gate.is_empty() {
+            for (kind, floor) in FLOORS_KINDS_BY_PDB {
+                let compared = tally
+                    .kinds_by_pdb_on_gate
+                    .get(&kind.to_string())
+                    .copied()
+                    .unwrap_or(0);
+                assert!(
+                    compared >= *floor,
+                    "{compared} handler(s) the code gives {kind} held to the PDB's name on the gate images, under the floor of {floor}: {:?}",
+                    tally.kinds_by_pdb_on_gate
+                );
+            }
+        } else {
+            let why = format!(
+                "the PDB of {} named gate image(s) was not read, so the handler kinds were not held to a name: {}",
+                tally.pdb_missing_on_gate.len(),
+                tally.pdb_missing_on_gate.join("; ")
+            );
+            assert!(
+                std::env::var(STRICT).as_deref() != Ok("1"),
+                "{STRICT}=1 but {why}"
+            );
+            eprintln!("skipping the PDB floor: {why}");
+        }
         // Review M2: no refusal on the named images, and every bucket capped
         // by its own reason at its measured size, not one share of all.
         assert!(
@@ -735,6 +900,17 @@ mod oracle {
     const FLOOR_IMAGES: usize = 36;
     const FLOOR_PRIMARIES: usize = 140_000;
     const FLOOR_GS_ONLY: usize = 15_000;
+    /// Handler kinds by code held to the PDB's name on the named images
+    /// whose PDB the gate guarantees (ntdll, kernelbase, combase; task
+    /// FACADE4 M4), each kind the code gives floored on its own, so a shape
+    /// that read one kind as the other cannot keep the total. Measured
+    /// 2026-10-23 on Windows 10.0.26200: 4,051 `__GSHandlerCheck` and 104
+    /// `__GSHandlerCheck_SEH`, every one confirmed, none without a public;
+    /// set about 7% below, as the floors above are.
+    const FLOORS_KINDS_BY_PDB: &[(HandlerKind, usize)] = &[
+        (HandlerKind::GsHandlerCheck, 3_800),
+        (HandlerKind::GsHandlerCheckSeh, 95),
+    ];
     /// Each "could not compare" reason's cap, from the measurement of
     /// 2026-10-20 (94 records with no body pc outside an epilogue); a reason
     /// not listed is capped at zero. The 4 machine frames that were a
