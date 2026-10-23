@@ -2,6 +2,7 @@
 # Written by RDEX_CRT_HELPERS_BLESS=1 cargo test -p rdex --test crt_helpers_oracle -- --nocapture
 # caps<TAB>label<TAB>key<TAB>uncalled<TAB>called-not-anchored<TAB>folded<TAB>kernel-contract<TAB>import-thunk
 # layout<TAB>label<TAB>key<TAB>role<TAB>rva<TAB>extent<TAB>masked-bytes-sha256-prefix
+# answered<TAB>label<TAB>key<TAB>pass<TAB>width<TAB>role<TAB>answered<TAB>observed (L1, by both_passes)
 # A key is the image's RSDS GUID and age, or a fixture's: its source, its
 # flags and the compiler's version banner, never the compiler's path. A
 # record for another key does not gate (a Windows update, another toolset).
@@ -57,8 +58,8 @@ layout	msvc-14.44 crt_helpers.cpp x64 /O2 /d2FH4-	f9119a57fb902b31	GsHandlerChec
 layout	msvc-14.44 crt_helpers.cpp x64 /O2 /d2FH4-	f9119a57fb902b31	ReportGsFailure	0x1960	211	d57671f15d91be64
 layout	msvc-14.44 crt_helpers.cpp x64 /O2 /d2FH4-	f9119a57fb902b31	SecurityCheckCookie	0x14c0	30	75efb09aabe63d6f
 layout	msvc-14.44 crt_helpers.cpp x64 /O2 /d2FH4-	f9119a57fb902b31	StackProbe	0x1460	78	24ba2f8e6f97e3f8
-caps	msvc-14.44 crt_lookalikes.c x64 /Od	e2d20a771ba76d84	0	0	0	0	0
-caps	msvc-14.44 crt_lookalikes.c x64 /O2	2dcf1b7d228d87ca	0	0	0	0	0
+caps	msvc-14.44 crt_lookalikes.c x64 /Od	636d67bfa582a197	0	0	0	0	0
+caps	msvc-14.44 crt_lookalikes.c x64 /O2	1d7ebabbe71f097a	0	0	0	0	0
 caps	msvc-14.44 crt_helpers.c x86 /Od	54519855a8d9a16f	0	0	0	0	0
 layout	msvc-14.44 crt_helpers.c x86 /Od	54519855a8d9a16f	AllocaProbe	0x1330	43	f8675b4976f7b8ef
 layout	msvc-14.44 crt_helpers.c x86 /Od	54519855a8d9a16f	AllocaProbe16	0x1360	44	e65cc318753fcf08
@@ -109,14 +110,14 @@ caps	msvc-14.44 crt_helpers.cpp x86 /O2 /d2FH4-	c270f64e432c41e8	0	0	0	0	0
 layout	msvc-14.44 crt_helpers.cpp x86 /O2 /d2FH4-	c270f64e432c41e8	AllocaProbe	0x12a0	43	f8675b4976f7b8ef
 layout	msvc-14.44 crt_helpers.cpp x86 /O2 /d2FH4-	c270f64e432c41e8	ReportGsFailure	0x16bb	251	484effd6caac8270
 layout	msvc-14.44 crt_helpers.cpp x86 /O2 /d2FH4-	c270f64e432c41e8	SecurityCheckCookie	0x1290	14	257ee7804525c227
-caps	msvc-14.44 crt_lookalikes.c x86 /Od	79b89e3dd17f55c9	2	0	0	0	0
-layout	msvc-14.44 crt_lookalikes.c x86 /Od	79b89e3dd17f55c9	ReportGsFailure	0x21c6	251	484effd6caac8270
-layout	msvc-14.44 crt_lookalikes.c x86 /Od	79b89e3dd17f55c9	SecurityCheckCookie	0x2190	14	257ee7804525c227
-layout	msvc-14.44 crt_lookalikes.c x86 /Od	79b89e3dd17f55c9	StackProbe	0x10b0	42	2251f0b567bdf900
-caps	msvc-14.44 crt_lookalikes.c x86 /O2	5d6d7bd9f899ab66	2	0	0	0	0
-layout	msvc-14.44 crt_lookalikes.c x86 /O2	5d6d7bd9f899ab66	ReportGsFailure	0x2186	251	484effd6caac8270
-layout	msvc-14.44 crt_lookalikes.c x86 /O2	5d6d7bd9f899ab66	SecurityCheckCookie	0x2150	14	257ee7804525c227
-layout	msvc-14.44 crt_lookalikes.c x86 /O2	5d6d7bd9f899ab66	StackProbe	0x10e0	42	2251f0b567bdf900
+caps	msvc-14.44 crt_lookalikes.c x86 /Od	2764c8f8825729d3	2	0	0	0	0
+layout	msvc-14.44 crt_lookalikes.c x86 /Od	2764c8f8825729d3	ReportGsFailure	0x21e6	251	484effd6caac8270
+layout	msvc-14.44 crt_lookalikes.c x86 /Od	2764c8f8825729d3	SecurityCheckCookie	0x21b0	14	257ee7804525c227
+layout	msvc-14.44 crt_lookalikes.c x86 /Od	2764c8f8825729d3	StackProbe	0x10d0	42	2251f0b567bdf900
+caps	msvc-14.44 crt_lookalikes.c x86 /O2	4457a96ce29583ad	2	0	0	0	0
+layout	msvc-14.44 crt_lookalikes.c x86 /O2	4457a96ce29583ad	ReportGsFailure	0x2196	251	484effd6caac8270
+layout	msvc-14.44 crt_lookalikes.c x86 /O2	4457a96ce29583ad	SecurityCheckCookie	0x2160	14	257ee7804525c227
+layout	msvc-14.44 crt_lookalikes.c x86 /O2	4457a96ce29583ad	StackProbe	0x10f0	42	2251f0b567bdf900
 caps	msvc-14.51 crt_helpers.c x64 /Od	4a9e114eaac9a63d	0	0	0	0	0
 layout	msvc-14.51 crt_helpers.c x64 /Od	4a9e114eaac9a63d	GsHandlerCheck	0x1720	29	e5b975b9c03a7e15
 layout	msvc-14.51 crt_helpers.c x64 /Od	4a9e114eaac9a63d	GsHandlerCheckSeh	0x1920	114	c6110fdea9f05f76
@@ -169,8 +170,8 @@ layout	msvc-14.51 crt_helpers.cpp x64 /O2 /d2FH4-	ad2d8577ed2d4668	GsHandlerChec
 layout	msvc-14.51 crt_helpers.cpp x64 /O2 /d2FH4-	ad2d8577ed2d4668	ReportGsFailure	0x1db0	8	eb30b453a5781ad2
 layout	msvc-14.51 crt_helpers.cpp x64 /O2 /d2FH4-	ad2d8577ed2d4668	SecurityCheckCookie	0x1370	30	75efb09aabe63d6f
 layout	msvc-14.51 crt_helpers.cpp x64 /O2 /d2FH4-	ad2d8577ed2d4668	StackProbe	0x1310	78	24ba2f8e6f97e3f8
-caps	msvc-14.51 crt_lookalikes.c x64 /Od	3136771c17775d40	0	0	0	0	0
-caps	msvc-14.51 crt_lookalikes.c x64 /O2	509433a68d7c73fb	0	0	0	0	0
+caps	msvc-14.51 crt_lookalikes.c x64 /Od	0799edcae50556f6	0	0	0	0	0
+caps	msvc-14.51 crt_lookalikes.c x64 /O2	e208d24233c89e3a	0	0	0	0	0
 caps	msvc-14.51 crt_helpers.c x86 /Od	c48449e7407e25ea	0	0	0	0	0
 layout	msvc-14.51 crt_helpers.c x86 /Od	c48449e7407e25ea	AllocaProbe	0x1330	43	f8675b4976f7b8ef
 layout	msvc-14.51 crt_helpers.c x86 /Od	c48449e7407e25ea	AllocaProbe16	0x1360	44	e65cc318753fcf08
@@ -221,14 +222,14 @@ caps	msvc-14.51 crt_helpers.cpp x86 /O2 /d2FH4-	00cd2605d972bb9a	0	0	0	0	0
 layout	msvc-14.51 crt_helpers.cpp x86 /O2 /d2FH4-	00cd2605d972bb9a	AllocaProbe	0x1280	43	f8675b4976f7b8ef
 layout	msvc-14.51 crt_helpers.cpp x86 /O2 /d2FH4-	00cd2605d972bb9a	ReportGsFailure	0x17c0	8	eb30b453a5781ad2
 layout	msvc-14.51 crt_helpers.cpp x86 /O2 /d2FH4-	00cd2605d972bb9a	SecurityCheckCookie	0x1270	14	257ee7804525c227
-caps	msvc-14.51 crt_lookalikes.c x86 /Od	5171cf59d5bc9cd4	2	0	0	0	0
-layout	msvc-14.51 crt_lookalikes.c x86 /Od	5171cf59d5bc9cd4	ReportGsFailure	0x24f0	8	eb30b453a5781ad2
-layout	msvc-14.51 crt_lookalikes.c x86 /Od	5171cf59d5bc9cd4	SecurityCheckCookie	0x24e0	14	257ee7804525c227
-layout	msvc-14.51 crt_lookalikes.c x86 /Od	5171cf59d5bc9cd4	StackProbe	0x10b0	42	2251f0b567bdf900
-caps	msvc-14.51 crt_lookalikes.c x86 /O2	75e5d08f315924cf	2	0	0	0	0
-layout	msvc-14.51 crt_lookalikes.c x86 /O2	75e5d08f315924cf	ReportGsFailure	0x24b0	8	eb30b453a5781ad2
-layout	msvc-14.51 crt_lookalikes.c x86 /O2	75e5d08f315924cf	SecurityCheckCookie	0x24a0	14	257ee7804525c227
-layout	msvc-14.51 crt_lookalikes.c x86 /O2	75e5d08f315924cf	StackProbe	0x10e0	42	2251f0b567bdf900
+caps	msvc-14.51 crt_lookalikes.c x86 /Od	1e883c85663ff6a7	2	0	0	0	0
+layout	msvc-14.51 crt_lookalikes.c x86 /Od	1e883c85663ff6a7	ReportGsFailure	0x2510	8	eb30b453a5781ad2
+layout	msvc-14.51 crt_lookalikes.c x86 /Od	1e883c85663ff6a7	SecurityCheckCookie	0x2500	14	257ee7804525c227
+layout	msvc-14.51 crt_lookalikes.c x86 /Od	1e883c85663ff6a7	StackProbe	0x10d0	42	2251f0b567bdf900
+caps	msvc-14.51 crt_lookalikes.c x86 /O2	aec9db1dda923258	2	0	0	0	0
+layout	msvc-14.51 crt_lookalikes.c x86 /O2	aec9db1dda923258	ReportGsFailure	0x24c0	8	eb30b453a5781ad2
+layout	msvc-14.51 crt_lookalikes.c x86 /O2	aec9db1dda923258	SecurityCheckCookie	0x24b0	14	257ee7804525c227
+layout	msvc-14.51 crt_lookalikes.c x86 /O2	aec9db1dda923258	StackProbe	0x10f0	42	2251f0b567bdf900
 caps	msvc-14.52 crt_helpers.c x64 /Od	7b0ff53001ee89db	0	0	0	0	0
 layout	msvc-14.52 crt_helpers.c x64 /Od	7b0ff53001ee89db	GsHandlerCheck	0x1720	29	e5b975b9c03a7e15
 layout	msvc-14.52 crt_helpers.c x64 /Od	7b0ff53001ee89db	GsHandlerCheckSeh	0x1920	114	c6110fdea9f05f76
@@ -281,8 +282,8 @@ layout	msvc-14.52 crt_helpers.cpp x64 /O2 /d2FH4-	854acb17ea5bbaaf	GsHandlerChec
 layout	msvc-14.52 crt_helpers.cpp x64 /O2 /d2FH4-	854acb17ea5bbaaf	ReportGsFailure	0x1da0	8	eb30b453a5781ad2
 layout	msvc-14.52 crt_helpers.cpp x64 /O2 /d2FH4-	854acb17ea5bbaaf	SecurityCheckCookie	0x1370	30	75efb09aabe63d6f
 layout	msvc-14.52 crt_helpers.cpp x64 /O2 /d2FH4-	854acb17ea5bbaaf	StackProbe	0x1310	78	24ba2f8e6f97e3f8
-caps	msvc-14.52 crt_lookalikes.c x64 /Od	3603142ed7768e4f	0	0	0	0	0
-caps	msvc-14.52 crt_lookalikes.c x64 /O2	f9af99375ac41c81	0	0	0	0	0
+caps	msvc-14.52 crt_lookalikes.c x64 /Od	e457853ccf750296	0	0	0	0	0
+caps	msvc-14.52 crt_lookalikes.c x64 /O2	87e765f397391774	0	0	0	0	0
 caps	msvc-14.52 crt_helpers.c x86 /Od	aa07fe4abc473882	0	0	0	0	0
 layout	msvc-14.52 crt_helpers.c x86 /Od	aa07fe4abc473882	AllocaProbe	0x1330	43	f8675b4976f7b8ef
 layout	msvc-14.52 crt_helpers.c x86 /Od	aa07fe4abc473882	AllocaProbe16	0x1360	44	e65cc318753fcf08
@@ -333,14 +334,14 @@ caps	msvc-14.52 crt_helpers.cpp x86 /O2 /d2FH4-	ba4cfad9615d0e31	0	0	0	0	0
 layout	msvc-14.52 crt_helpers.cpp x86 /O2 /d2FH4-	ba4cfad9615d0e31	AllocaProbe	0x1280	43	f8675b4976f7b8ef
 layout	msvc-14.52 crt_helpers.cpp x86 /O2 /d2FH4-	ba4cfad9615d0e31	ReportGsFailure	0x17c0	8	eb30b453a5781ad2
 layout	msvc-14.52 crt_helpers.cpp x86 /O2 /d2FH4-	ba4cfad9615d0e31	SecurityCheckCookie	0x1270	14	257ee7804525c227
-caps	msvc-14.52 crt_lookalikes.c x86 /Od	bf8e4de4a2bf0051	2	0	0	0	0
-layout	msvc-14.52 crt_lookalikes.c x86 /Od	bf8e4de4a2bf0051	ReportGsFailure	0x2570	8	eb30b453a5781ad2
-layout	msvc-14.52 crt_lookalikes.c x86 /Od	bf8e4de4a2bf0051	SecurityCheckCookie	0x24c0	14	257ee7804525c227
-layout	msvc-14.52 crt_lookalikes.c x86 /Od	bf8e4de4a2bf0051	StackProbe	0x10b0	42	2251f0b567bdf900
-caps	msvc-14.52 crt_lookalikes.c x86 /O2	c8bc8fa6955f73c1	2	0	0	0	0
-layout	msvc-14.52 crt_lookalikes.c x86 /O2	c8bc8fa6955f73c1	ReportGsFailure	0x2530	8	eb30b453a5781ad2
-layout	msvc-14.52 crt_lookalikes.c x86 /O2	c8bc8fa6955f73c1	SecurityCheckCookie	0x2480	14	257ee7804525c227
-layout	msvc-14.52 crt_lookalikes.c x86 /O2	c8bc8fa6955f73c1	StackProbe	0x10e0	42	2251f0b567bdf900
+caps	msvc-14.52 crt_lookalikes.c x86 /Od	3ac7f47837e9551b	2	0	0	0	0
+layout	msvc-14.52 crt_lookalikes.c x86 /Od	3ac7f47837e9551b	ReportGsFailure	0x2590	8	eb30b453a5781ad2
+layout	msvc-14.52 crt_lookalikes.c x86 /Od	3ac7f47837e9551b	SecurityCheckCookie	0x24e0	14	257ee7804525c227
+layout	msvc-14.52 crt_lookalikes.c x86 /Od	3ac7f47837e9551b	StackProbe	0x10d0	42	2251f0b567bdf900
+caps	msvc-14.52 crt_lookalikes.c x86 /O2	fdbb0f4f3507ad10	2	0	0	0	0
+layout	msvc-14.52 crt_lookalikes.c x86 /O2	fdbb0f4f3507ad10	ReportGsFailure	0x2540	8	eb30b453a5781ad2
+layout	msvc-14.52 crt_lookalikes.c x86 /O2	fdbb0f4f3507ad10	SecurityCheckCookie	0x2490	14	257ee7804525c227
+layout	msvc-14.52 crt_lookalikes.c x86 /O2	fdbb0f4f3507ad10	StackProbe	0x10f0	42	2251f0b567bdf900
 caps	clang-cl-22 crt_helpers.c x64 /Od	d6833160a56d48f0	0	0	0	0	0
 layout	clang-cl-22 crt_helpers.c x64 /Od	d6833160a56d48f0	ReportGsFailure	0x1470	8	eb30b453a5781ad2
 layout	clang-cl-22 crt_helpers.c x64 /Od	d6833160a56d48f0	SecurityCheckCookie	0x1420	30	75efb09aabe63d6f
@@ -381,8 +382,8 @@ caps	clang-cl-22 crt_helpers.cpp x64 /O2 /d2FH4-	464cdef33ba25e04	0	0	0	0	0
 layout	clang-cl-22 crt_helpers.cpp x64 /O2 /d2FH4-	464cdef33ba25e04	ReportGsFailure	0x1450	8	eb30b453a5781ad2
 layout	clang-cl-22 crt_helpers.cpp x64 /O2 /d2FH4-	464cdef33ba25e04	SecurityCheckCookie	0x13f0	30	75efb09aabe63d6f
 layout	clang-cl-22 crt_helpers.cpp x64 /O2 /d2FH4-	464cdef33ba25e04	StackProbe	0x1390	78	24ba2f8e6f97e3f8
-caps	clang-cl-22 crt_lookalikes.c x64 /Od	f63804db67e0c701	0	0	0	0	0
-caps	clang-cl-22 crt_lookalikes.c x64 /O2	27d982aec6d15c71	0	0	0	0	0
+caps	clang-cl-22 crt_lookalikes.c x64 /Od	b5eeba16bfa6bfab	0	0	0	0	0
+caps	clang-cl-22 crt_lookalikes.c x64 /O2	5bab1435d902a717	0	0	0	0	0
 caps	clang-cl-22 crt_helpers.c x86 /Od	6c366c4dfc3568c7	0	0	0	0	0
 layout	clang-cl-22 crt_helpers.c x86 /Od	6c366c4dfc3568c7	AllocaProbe	0x13d0	43	f8675b4976f7b8ef
 layout	clang-cl-22 crt_helpers.c x86 /Od	6c366c4dfc3568c7	AllocaProbe16	0x1400	44	e65cc318753fcf08
@@ -433,11 +434,11 @@ caps	clang-cl-22 crt_helpers.cpp x86 /O2 /d2FH4-	70970c6d5acaf5d8	0	0	0	0	0
 layout	clang-cl-22 crt_helpers.cpp x86 /O2 /d2FH4-	70970c6d5acaf5d8	AllocaProbe	0x1350	43	f8675b4976f7b8ef
 layout	clang-cl-22 crt_helpers.cpp x86 /O2 /d2FH4-	70970c6d5acaf5d8	ReportGsFailure	0x13c0	8	eb30b453a5781ad2
 layout	clang-cl-22 crt_helpers.cpp x86 /O2 /d2FH4-	70970c6d5acaf5d8	SecurityCheckCookie	0x1340	14	257ee7804525c227
-caps	clang-cl-22 crt_lookalikes.c x86 /Od	c2c9b3454459aed2	2	0	0	0	0
-layout	clang-cl-22 crt_lookalikes.c x86 /Od	c2c9b3454459aed2	ReportGsFailure	0x2530	8	eb30b453a5781ad2
-layout	clang-cl-22 crt_lookalikes.c x86 /Od	c2c9b3454459aed2	SecurityCheckCookie	0x24f0	14	257ee7804525c227
-layout	clang-cl-22 crt_lookalikes.c x86 /Od	c2c9b3454459aed2	StackProbe	0x10b0	42	b915dc3f683a5841
-caps	clang-cl-22 crt_lookalikes.c x86 /O2	73d071860453bff9	2	0	0	0	0
-layout	clang-cl-22 crt_lookalikes.c x86 /O2	73d071860453bff9	ReportGsFailure	0x2530	8	eb30b453a5781ad2
-layout	clang-cl-22 crt_lookalikes.c x86 /O2	73d071860453bff9	SecurityCheckCookie	0x24f0	14	257ee7804525c227
-layout	clang-cl-22 crt_lookalikes.c x86 /O2	73d071860453bff9	StackProbe	0x10c0	42	b915dc3f683a5841
+caps	clang-cl-22 crt_lookalikes.c x86 /Od	91e05b132bd55b75	2	0	0	0	0
+layout	clang-cl-22 crt_lookalikes.c x86 /Od	91e05b132bd55b75	ReportGsFailure	0x2550	8	eb30b453a5781ad2
+layout	clang-cl-22 crt_lookalikes.c x86 /Od	91e05b132bd55b75	SecurityCheckCookie	0x2510	14	257ee7804525c227
+layout	clang-cl-22 crt_lookalikes.c x86 /Od	91e05b132bd55b75	StackProbe	0x10d0	42	b915dc3f683a5841
+caps	clang-cl-22 crt_lookalikes.c x86 /O2	a912bc3efe078e2e	2	0	0	0	0
+layout	clang-cl-22 crt_lookalikes.c x86 /O2	a912bc3efe078e2e	ReportGsFailure	0x2550	8	eb30b453a5781ad2
+layout	clang-cl-22 crt_lookalikes.c x86 /O2	a912bc3efe078e2e	SecurityCheckCookie	0x2510	14	257ee7804525c227
+layout	clang-cl-22 crt_lookalikes.c x86 /O2	a912bc3efe078e2e	StackProbe	0x10e0	42	b915dc3f683a5841
