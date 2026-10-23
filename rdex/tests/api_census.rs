@@ -2174,6 +2174,57 @@ fn progress_child(name: &str, role: &str) -> Command {
     command
 }
 
+/// [`progress_child`] as `role`, run under [`PROGRESS_STALL`] by the
+/// census's runner and named `label`, with one retry for a child that
+/// **never began** (task SEH-FLAKE fix 2).
+///
+/// A child killed before it printed a single line never reached the code
+/// these tests are about: libtest prints `running 1 test` before any test
+/// runs. Under a loaded gate (pub-0421 publish, parallel fuzz and compiles) a
+/// talker was killed at 41 s with no line and 0.0 s of CPU, its job's CPU
+/// growing by a few milliseconds at a time while it started, and the test
+/// called it a slow child "not left to finish". That collapsed two states:
+/// a child killed while it progressed refutes the claim; one the host never
+/// started does not test it. So such a child is started once more, and if
+/// the second never begins either, the failure names that state. A kill
+/// after any line, the verdict missing, is returned as it was, for the
+/// caller to judge.
+fn run_progress_role(name: &str, role: &str, label: &str) -> child_run::Outcome {
+    let run = || {
+        child_run::run_until_stalled(
+            progress_child(name, role),
+            label,
+            PROGRESS_STALL,
+            OUTLIVES,
+            std::time::Duration::from_secs(60),
+        )
+    };
+    let first = run();
+    let child_run::Outcome::TimedOut {
+        lines_seen: 0,
+        elapsed: first_elapsed,
+        report: first_report,
+        ..
+    } = &first
+    else {
+        return first;
+    };
+    self::report(&format!(
+        "api_census progress test ({role}): the child never began (no line in {first_elapsed:?}), so it is started once more: {first_report}\n"
+    ));
+    match run() {
+        child_run::Outcome::TimedOut {
+            lines_seen: 0,
+            elapsed,
+            report: again,
+            ..
+        } => panic!(
+            "the host did not start the {role} child within {first_elapsed:?}, nor a fresh one within {elapsed:?}: neither printed a line, not even libtest's `running 1 test`, before {PROGRESS_STALL:?} without progress ended it, so the claim is untested (not refuted). First: {first_report} Then: {again}"
+        ),
+        other => other,
+    }
+}
+
 /// **A child that makes no progress is killed and named** (task GATEFLAKE-A
 /// fix round 1, I2): it prints one line and then sleeps, so its job's CPU
 /// time and its output both stop. The runner must kill it one stall window
@@ -2187,13 +2238,7 @@ fn a_child_that_makes_no_progress_is_killed_and_named() {
         std::thread::sleep(OUTLIVES);
         return;
     }
-    let outcome = child_run::run_until_stalled(
-        progress_child(NAME, "staller"),
-        "the staller",
-        PROGRESS_STALL,
-        OUTLIVES,
-        std::time::Duration::from_secs(60),
-    );
+    let outcome = run_progress_role(NAME, "staller", "the staller");
     let (elapsed, report) = match outcome {
         child_run::Outcome::TimedOut {
             elapsed, report, ..
@@ -2251,13 +2296,10 @@ fn a_slow_child_that_keeps_making_progress_is_not_killed() {
         _ => {}
     }
     for role in ["spinner", "talker"] {
-        let outcome = child_run::run_until_stalled(
-            progress_child(NAME, role),
-            role,
-            PROGRESS_STALL,
-            OUTLIVES,
-            std::time::Duration::from_secs(60),
-        );
+        // A child that never began is started once more, and named if the
+        // second never begins either (`run_progress_role`); what reaches
+        // the match below printed at least one line.
+        let outcome = run_progress_role(NAME, role, role);
         match outcome {
             child_run::Outcome::Finished(done) => {
                 assert!(

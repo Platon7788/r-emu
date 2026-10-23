@@ -121,6 +121,15 @@ pub enum Outcome {
         pid: u32,
         report: String,
         job_refused: Option<String>,
+        /// How many lines it printed, on either stream, before the kill.
+        /// Zero is its own state, and the report says so: a child that
+        /// printed nothing at all may never have begun its work (a test
+        /// binary prints libtest's `running N tests` before any test runs),
+        /// so it was killed for what the host did to its start, not for
+        /// anything it did (task SEH-FLAKE fix 2: a talker child killed at
+        /// 41 s with no line and 0.0 s of CPU was reported as a slow child
+        /// "not left to finish").
+        lines_seen: u64,
     },
     /// Waiting for the child failed (`try_wait` returned an error); it was
     /// killed. Distinct from a timeout (fix round 1, M1): nothing ran out of
@@ -392,6 +401,7 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
             // hold a pipe.
             let _ = drain(&readers, Duration::from_secs(2));
             let last = last_lines(&collected, LAST_LINES);
+            let lines_seen = collected.lock().unwrap_or_else(|p| p.into_inner()).seen;
             let cpu = match cpu_at_end {
                 Some(cpu) => format!("{:.1} s", cpu.as_secs_f64()),
                 None => "unknown".to_string(),
@@ -411,16 +421,23 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
                     limit.backstop.as_secs()
                 ),
             };
+            let output = if lines_seen == 0 {
+                "It printed no line of output at all, so nothing shows that it ever began its work.\n".to_string()
+            } else {
+                format!(
+                    "Its last {} line(s) of output:\n{}",
+                    last.len(),
+                    quote(&last)
+                )
+            };
             let report = format!(
-                "{name} (pid {pid}) {why}: killed after {:.1} s, {}. Its last {} line(s) of output:\n{}",
+                "{name} (pid {pid}) {why}: killed after {:.1} s, {}. {output}",
                 elapsed.as_secs_f64(),
                 if job_refused.is_none() {
                     "with everything it had started"
                 } else {
                     "but it was in no job, so what it started may still be running"
                 },
-                last.len(),
-                quote(&last)
             );
             return Outcome::TimedOut {
                 name: name.to_string(),
@@ -429,6 +446,7 @@ fn run_with(mut command: Command, name: &str, limit: Limit, heartbeat: Duration)
                 pid,
                 report,
                 job_refused,
+                lines_seen,
             };
         }
     };
