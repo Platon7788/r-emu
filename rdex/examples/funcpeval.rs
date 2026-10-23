@@ -56,8 +56,12 @@
 //! # Usage
 //!
 //! ```text
-//! cargo xtask funcpeval -- --corpus <dir> [--corpus <dir>]... [--only <substring>]
+//! cargo xtask funcpeval -- --corpus <dir> [--corpus <dir>]... [--only <substring>] [--crt-helpers]
 //! ```
+//!
+//! `--crt-helpers` adds `rdex::crt_helpers`' leg L5 (task R22): each sample's
+//! helpers, named and blind, placed against the ground truth's starts.
+//! Its record is `rdex/tests/crt_helpers_funcpeval.recorded`.
 //!
 //! This is an off-line measurement like `cargo xtask coverage`, **not** a gate
 //! step: it needs a corpus that is not in this repository and never will be.
@@ -332,7 +336,84 @@ fn read_truth(path: &Path, image: &PeImage) -> std::io::Result<Truth> {
     })
 }
 
-fn measure(sample: &Sample) -> Result<(Measured, String), String> {
+/// Where an address lies against the ground truth: at a function start,
+/// inside a function, or outside every function.
+fn placed(truth: &Truth, rva: u32) -> usize {
+    if truth.starts.binary_search(&rva).is_ok() {
+        0
+    } else if truth.contains(rva) {
+        1
+    } else {
+        2
+    }
+}
+
+/// `--crt-helpers` (task R22, leg L5): `rdex::crt_helpers` on the image and
+/// its map, the image's names on and off, each in-image body placed against
+/// the ground truth. The corpus's ground truth holds addresses, not names,
+/// so this is a start-agreement leg, not a by-name one: an answered body
+/// that is no function start is a wrong answer, but a role is not checked.
+fn crt_helpers_leg(image: &PeImage, map: &FunctionMap, truth: &Truth) -> String {
+    use rdex::crt_helpers::{CrtHelperOptions, HelperBody, crt_helpers};
+    let parsed = rdex::parsed_image::ParsedImage::new(image);
+    let mut lines = Vec::new();
+    for (pass, options) in [
+        ("named", CrtHelperOptions::new()),
+        ("blind", CrtHelperOptions::new().ignore_image_names(true)),
+    ] {
+        let began = Instant::now();
+        let Ok(got) = crt_helpers(&parsed, map, &options) else {
+            lines.push(format!("crt_helpers {pass}: cancelled without a probe"));
+            continue;
+        };
+        let took = began.elapsed();
+        let mut at = [0usize; 3];
+        let mut imported = 0usize;
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut off_start: Vec<String> = Vec::new();
+        for helper in &got.helpers {
+            *kinds
+                .entry(format!("{:?}/{:?}", helper.kind, helper.identity.tier))
+                .or_default() += 1;
+            match &helper.body {
+                HelperBody::InImage { rva, .. } => {
+                    let where_ = placed(truth, *rva);
+                    at[where_] += 1;
+                    if where_ != 0 {
+                        off_start.push(format!("{:?} at 0x{rva:x}", helper.kind));
+                    }
+                }
+                HelperBody::Imported { .. } => imported += 1,
+                _ => {}
+            }
+        }
+        let mut cand = [0usize; 3];
+        for candidate in &got.candidates {
+            cand[placed(truth, candidate.rva)] += 1;
+        }
+        lines.push(format!(
+            "crt_helpers {pass}: {} in-image helpers ({} at a ground-truth start, {} inside a function, {} outside), {imported} imported; {} candidates ({}/{}/{}); partial {}; {:.1} ms; {kinds:?}{}",
+            at.iter().sum::<usize>(),
+            at[0],
+            at[1],
+            at[2],
+            got.candidates.len(),
+            cand[0],
+            cand[1],
+            cand[2],
+            got.partial.len(),
+            took.as_secs_f64() * 1e3,
+            if off_start.is_empty() {
+                String::new()
+            } else {
+                format!("; not at a start: {off_start:?}")
+            }
+        ));
+    }
+    lines.join("\n   ")
+}
+
+fn measure(sample: &Sample, crt: bool) -> Result<(Measured, String), String> {
     let bytes = std::fs::read(&sample.binary).map_err(|e| format!("{}: {e}", sample.label()))?;
     let image = PeImage::load(&bytes)
         .map_err(|e| format!("{}: the loader refused it: {e}", sample.label()))?;
@@ -467,6 +548,11 @@ fn measure(sample: &Sample) -> Result<(Measured, String), String> {
         in_code,
         build.as_secs_f64()
     );
+    let note = if crt {
+        format!("{note}\n   {}", crt_helpers_leg(&image, &map, &truth))
+    } else {
+        note
+    };
     Ok((m, note))
 }
 
@@ -622,7 +708,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval -- --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet]"
+        "usage: cargo xtask funcpeval -- --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -639,6 +725,7 @@ fn main() {
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut only: Option<String> = None;
     let mut quiet = false;
+    let mut crt = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -653,6 +740,7 @@ fn main() {
                 only = Some(value.clone());
             }
             "--quiet" => quiet = true,
+            "--crt-helpers" => crt = true,
             _ => usage(),
         }
         i += 1;
@@ -688,7 +776,7 @@ fn main() {
     let mut by_group: BTreeMap<String, Measured> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
     for sample in &samples {
-        match measure(sample) {
+        match measure(sample, crt) {
             Ok((m, note)) => {
                 println!("== {}", sample.label());
                 println!("   {note}");

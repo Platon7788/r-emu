@@ -1,0 +1,66 @@
+# rdex::crt_helpers against the FuncPEval corpus: leg L5 of task R22.
+#
+#   cargo xtask host-lock -- cargo xtask funcpeval --corpus <FuncPEval dataset root> --corpus <Conti root> --crt-helpers --quiet
+#
+# THIS IS NOT A GATE STEP, AND NOTHING COMPARES AGAINST IT AUTOMATICALLY.
+# The corpus and its provenance are described in rdex/tests/funcpeval.recorded;
+# the Conti half was parsed, never executed (the certificates run in rdex's own
+# emulator sandbox, not on the host).
+#
+# WHAT THIS LEG CAN AND CANNOT SAY
+#
+# The design asked for the corpus's PDBs as a third by-name leg. The corpus has
+# no PDBs and no names: its ground truth is `<start> <end>` address pairs only.
+# So this is a START-AGREEMENT leg, not a by-name one:
+#   - every in-image body crt_helpers answers is placed against the ground
+#     truth: at a function start, inside a function, or outside every function;
+#     a body that is no function start would be a wrong answer;
+#   - the role is NOT checked (no names), and recall is NOT measured (no list of
+#     which functions are CRT helpers);
+#   - the binaries are stripped and export no role names, so the "named" pass
+#     (the image's names on) and the "blind" pass (ignore_image_names) answer
+#     the same here, every identity Inferred (anchor + certificate). No caller
+#     symbols were given.
+# The by-name legs stay L1 (System32/SysWOW64 with PDBs) and L2 (the compiled
+# fixture matrix), both in the gate.
+#
+# 2026-10-23, release build, r22 at the S5 commits (after d48de73b), under the
+# host lock. The map is FunctionMap::of_with_type_recovery, as funcpeval builds
+# it. Both passes gave the same counts on every sample; one row per pass shape.
+#
+# dataset / padding / arch       samples  in-image  at-start  inside  outside  imported  candidates (start/inside/outside)  partial
+byteweight normal  x86                67       143       143       0        0         0          81 (81/0/0)                      0
+byteweight random  x86                67       143       143       0        0         0          55 (55/0/0)                      0
+byteweight normal  x86-64             68       126       126       0        0         0           0                               0
+byteweight random  x86-64             68       126       126       0        0         0           0                               0
+chromium   normal  x86                 1         3         3       0        0         0           1 (0/0/1)                        0
+chromium   random  x86                 1         3         3       0        0         0           1 (0/0/1)                        0
+chromium   normal  x86-64              1         6         6       0        0         0           0                               0
+chromium   random  x86-64              1         6         6       0        0         0           0                               0
+conti      normal  x86                 1         3         3       0        0         0           0                               0
+conti      random  x86                 1         3         3       0        0         0           0                               0
+conti      normal  x86-64              1         5         5       0        0         0           0                               0
+conti      random  x86-64              1         5         5       0        0         0           0                               0
+#
+# Start agreement: 286 of 286 answered bodies per padding variant (572 of 572
+# over both) sit at a ground-truth function start; none inside or outside.
+#
+# Roles answered (normal padding; random padding is the same):
+#   byteweight x86     AllocaProbe 43, SecurityCheckCookie 50, ReportGsFailure 50
+#   byteweight x86-64  StackProbe 44, SecurityCheckCookie 12, ReportGsFailure 12,
+#                      GsHandlerCheck 58
+#   chromium x86       AllocaProbe, SecurityCheckCookie, ReportGsFailure
+#   chromium x86-64    StackProbe, SecurityCheckCookie, ReportGsFailure,
+#                      GsHandlerCheck, GsHandlerCheckEh, GsHandlerCheckSeh
+#   conti x86          AllocaProbe, SecurityCheckCookie, ReportGsFailure
+#   conti x86-64       StackProbe, SecurityCheckCookie, ReportGsFailure,
+#                      GsHandlerCheck, GsHandlerCheckEh
+#
+# The padding negative control: the answers do not move. The byteweight x86
+# candidates (anchored bodies whose certificates refused) do, 81 -> 55: a
+# candidate is proposed from call sites the map's decode reaches, and random
+# padding changes what the x86 map reaches. A candidate is not an answer.
+# chromium x86's one candidate lies outside every ground-truth function.
+#
+# Cost (named pass, one run, not compared): chrome.dll x86 1.03 s against the
+# map's 3.6 s; x86-64 1.30 s against 3.8 s. Every other sample under 10 ms.
