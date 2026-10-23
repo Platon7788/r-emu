@@ -24,6 +24,13 @@
 //! A `mov eax,N; call X` pair that ends a run is judged as not followed
 //! by `sub esp, eax` (review M9).
 //!
+//! No site outside a window is anchored. An out-of-window tier (a target
+//! with at least two `N >= 0x1000` sites outside every window, ranked after
+//! the in-window shapes) was measured in slice S4 on 2026-10-23 and not
+//! adopted: L1 and L2 hold one such site in all (SysWOW64 ntdll, `N =
+//! 0x1000`, at its `_alloca_probe_16`), so the tier proposed nothing and
+//! gained no recall.
+//!
 //! **What is independent of the run.** The x64 probe anchor is bound to the
 //! unwind code the compiler wrote for the same frame: the `.pdata` record
 //! states the allocation the call site asks the probe for. The cookie
