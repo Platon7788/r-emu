@@ -144,7 +144,7 @@ pub struct CrtHelperOptions {
     cancel: Option<CancelProbe>,
     symbols: Option<Arc<dyn Fn(u64) -> Option<String> + Send + Sync>>,
     ignore_image_names: bool,
-    symbol_starts: Option<Arc<[u64]>>,
+    symbol_list: Option<Arc<[(u64, String)]>>,
 }
 
 impl fmt::Debug for CrtHelperOptions {
@@ -153,8 +153,8 @@ impl fmt::Debug for CrtHelperOptions {
             .field("cancel", &self.cancel.is_some())
             .field("symbols", &self.symbols.is_some())
             .field(
-                "symbol_starts",
-                &self.symbol_starts.as_ref().map(|starts| starts.len()),
+                "symbol_list",
+                &self.symbol_list.as_ref().map(|list| list.len()),
             )
             .field("ignore_image_names", &self.ignore_image_names)
             .finish()
@@ -191,17 +191,19 @@ impl CrtHelperOptions {
         self
     }
 
-    /// Every virtual address the [`with_symbols`](Self::with_symbols)
-    /// resolver names (a PDB's publics and procedures, say). With it the
-    /// answer asks the symbols at each of these, the function map's starts
-    /// and the exports, and need not decode the code to find the entries
-    /// it would otherwise ask at; the anchor scan then decodes only what
-    /// its sites need (task R22 S4b). Without it, the scan decodes every
-    /// run of the code whole to find those entries. An address the list
-    /// leaves out is asked only if it is a start or an entry anyway.
+    /// Every symbol the [`with_symbols`](Self::with_symbols) resolver
+    /// answers, as `(virtual address, name)`, the name the resolver gives
+    /// there (a PDB's publics and procedures, say). With it the answer asks
+    /// the resolver at the function map's starts, the exports, and every
+    /// listed address in code whose listed name is a role's, and need not
+    /// decode the code to find the entries it would otherwise ask at; the
+    /// anchor scan then decodes only what its sites need (task R22 S4b).
+    /// Without it, the scan decodes every run of the code whole to find
+    /// those entries. The list chooses where to ask; the resolver still
+    /// names.
     #[must_use]
-    pub fn with_symbol_starts(mut self, starts: Arc<[u64]>) -> Self {
-        self.symbol_starts = Some(starts);
+    pub fn with_symbol_list(mut self, list: Arc<[(u64, String)]>) -> Self {
+        self.symbol_list = Some(list);
         self
     }
 
@@ -977,7 +979,7 @@ pub fn crt_helpers(
         parsed,
         map,
         cookie_va,
-        options.symbols.is_some() && options.symbol_starts.is_none(),
+        options.symbols.is_some() && options.symbol_list.is_none(),
         &checkpoint,
     )?;
     let imports: &[PeImport] = parsed
@@ -1019,13 +1021,13 @@ pub fn crt_helpers(
     let mut starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
     starts.extend(map.candidates().iter().map(|c| c.start));
     starts.extend(exports.keys().copied());
-    // The caller's symbols are asked at every address they start at, when
-    // the caller lists those; otherwise at every entry of the code, which
-    // the linear pass then decodes whole: a label the map holds no start
-    // for (task R22 S2, ruling 2). Never only where the anchor prefilter
-    // decoded (the controller's ruling on S4b).
+    // The caller's symbols are asked at every listed symbol whose name is a
+    // role's, when the caller lists them; otherwise at every entry of the
+    // code, which the linear pass then decodes whole: a label the map holds
+    // no start for (task R22 S2, ruling 2). Never only where the anchor
+    // prefilter decoded (the controller's ruling on S4b).
     if options.symbols.is_some()
-        && let Some(listed) = &options.symbol_starts
+        && let Some(listed) = &options.symbol_list
     {
         // Only the ones in code: a symbol on data (an `__imp_` slot) names
         // no body, and no entry of the code is there.
@@ -1033,7 +1035,8 @@ pub fn crt_helpers(
         starts.extend(
             listed
                 .iter()
-                .filter_map(|va| va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok()))
+                .filter(|(_, name)| names::role_of_name(name, wide).is_some())
+                .filter_map(|(va, _)| va.checked_sub(base).and_then(|rva| u32::try_from(rva).ok()))
                 .filter(|&rva| image.is_code_rva(rva)),
         );
     }

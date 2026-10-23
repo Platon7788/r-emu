@@ -4396,20 +4396,20 @@ mod oracle {
     }
 
     /// The named pass's options: the PDB's names as the caller's symbols,
-    /// with the addresses they start at listed (task R22 S4b follow-up).
+    /// listed with the addresses they start at (task R22 S4b follow-up):
+    /// the resolver's own answers, so the two cannot disagree.
     fn named_options(t: &Truth) -> CrtHelperOptions {
         let base = t.subject.image.base();
-        let starts: Arc<[u64]> = t
+        let list: Arc<[(u64, String)]> = t
             .subject
             .pdb
             .names
             .iter()
-            .filter(|(_, names)| symbol_at(names).is_some())
-            .map(|(&rva, _)| base + u64::from(rva))
+            .filter_map(|(&rva, names)| Some((base + u64::from(rva), symbol_at(names)?.clone())))
             .collect();
         CrtHelperOptions::new()
             .with_symbols(symbols_of(t))
-            .with_symbol_starts(starts)
+            .with_symbol_list(list)
     }
 
     fn symbols_of(t: &Truth) -> Arc<dyn Fn(u64) -> Option<String> + Send + Sync> {

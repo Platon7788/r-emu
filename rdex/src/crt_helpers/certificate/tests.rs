@@ -1435,12 +1435,12 @@ fn an_uncalled_symbol_named_body_in_a_run_with_no_site_is_answered() {
     );
 }
 
-/// The same body with the symbols' starts listed
-/// ([`CrtHelperOptions::with_symbol_starts`]): asked there, answered, and
-/// no entry of the code is decoded for it. With the closure alone the code
-/// is decoded whole to find the entries.
+/// The same body with the symbols listed
+/// ([`CrtHelperOptions::with_symbol_list`]): asked there, answered, and no
+/// entry of the code is decoded for it. With the closure alone the code is
+/// decoded whole to find the entries.
 #[test]
-fn listed_symbol_starts_answer_the_uncalled_body_without_decoding_for_entries() {
+fn a_listed_symbol_answers_the_uncalled_body_without_decoding_for_entries() {
     let image = image_entered_at(false, &[ret_only(), alloca32()], 0, 0);
     let parsed = ParsedImage::new(&image);
     let map = crate::function_map::FunctionMap::of_parsed(&parsed, None);
@@ -1450,7 +1450,10 @@ fn listed_symbol_starts_answer_the_uncalled_body_without_decoding_for_entries() 
     let closure_only = CrtHelperOptions::new().with_symbols(resolver.clone());
     let listed = closure_only
         .clone()
-        .with_symbol_starts(std::sync::Arc::from(vec![at]));
+        .with_symbol_list(std::sync::Arc::from(vec![(
+            at,
+            "__alloca_probe".to_string(),
+        )]));
     let run = |options: &CrtHelperOptions| {
         crate::work_meter::measure(|| {
             crate::crt_helpers::crt_helpers(&parsed, &map, options).expect("not cancelled")

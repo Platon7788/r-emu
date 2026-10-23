@@ -57,7 +57,7 @@
 //! pass asked for the entries (the caller's symbols, with no list of where
 //! they start) decodes every run whole, so what the named pass asks never
 //! depends on which runs could hold a site; given that list
-//! ([`CrtHelperOptions::with_symbol_starts`](super::CrtHelperOptions::with_symbol_starts)),
+//! ([`CrtHelperOptions::with_symbol_list`](super::CrtHelperOptions::with_symbol_list)),
 //! the named pass asks there and needs no entry. On x64 every run is
 //! decoded whole, as before.
 
