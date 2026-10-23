@@ -5005,3 +5005,177 @@ fn a_day_old_report_is_removed_and_a_fresh_one_kept() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(left, (false, true, true), "(old, fresh, other) still there");
 }
+
+// ---------------------------------------------------------------------------
+// rdex's CRT helper certificates (task R22 S0b, design §3.5)
+// ---------------------------------------------------------------------------
+
+/// Every encoding a certified CRT helper run executed in `rdex`'s sandbox,
+/// by mode, with the prefixes that change what it decodes to or does. Written
+/// by `rdex/tests/crt_helpers_oracle.rs` (`RDEX_CRT_HELPERS_BLESS=1`), read
+/// here: a helper's effect is *observed in remu64*, so it is worth what
+/// remu64's instructions on that path are worth, and this is where that is
+/// asked of the census.
+const CRT_HELPER_ENCODINGS: &str = "../rdex/tests/crt_helpers_encodings.recorded";
+
+/// The lines of [`CRT_HELPER_ENCODINGS`] this suite has no comparison
+/// behind, each named with why: (mode, `Code`, prefixes, reason). Exactly
+/// these, both ways: a gap the census now covers is stale and red, and so
+/// is one the record no longer holds.
+///
+/// A prefixed line is always here or red: the census's keys are
+/// `isa_surface.expected`'s, `<TAG> <Code>`, which do not separate a
+/// prefix, so a covered `Code` says nothing about its prefixed form.
+const CRT_HELPER_ENCODING_GAPS: &[(&str, &str, &str, &str)] = &[(
+    "CODE64",
+    "Mov_r64_rm64",
+    "seg",
+    "a load through gs (x64 __chkstk reads the thread block's StackLimit): the host oracle cannot give remu64 the host thread's gs base, so no case compares a gs-relative load; rdex's sandbox tests pin the value read (sandbox::tests::the_x64_thread_block_names_its_stack_itself_and_a_process_block)",
+)];
+
+/// How each line of the CRT helper record stands against the census:
+/// `covered`, `twin-covered`, or why neither.
+fn crt_helper_encoding_status(
+    mode: &str,
+    code: &str,
+    prefixes: &str,
+    covered: &BTreeSet<String>,
+    twins: &BTreeMap<String, BTreeSet<Vec<u8>>>,
+) -> Result<&'static str, String> {
+    if prefixes != "-" {
+        return Err(format!(
+            "prefixed ({prefixes}): the census does not separate prefixes"
+        ));
+    }
+    if covered.contains(&format!("{mode} {code}")) {
+        return Ok("covered");
+    }
+    if mode == "CODE32" {
+        let Some(blobs) = twins.get(code) else {
+            return Err(
+                "no case at CODE32, and no CODE64 twin covered as a case's subject".to_string(),
+            );
+        };
+        let verdicts: Vec<crate::mode_probe::Verdict> = blobs
+            .iter()
+            .take(TWIN_BLOBS_PROBED)
+            .map(|bytes| crate::mode_probe::probe(bytes))
+            .collect();
+        if verdicts
+            .iter()
+            .all(|v| *v == crate::mode_probe::Verdict::Equivalent)
+        {
+            return Ok("twin-covered");
+        }
+        return Err(format!(
+            "no case at CODE32, and the mode probe did not find its CODE64 twin equivalent: {}",
+            verdicts
+                .iter()
+                .map(|v| v.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Err(format!("no case at {mode}"))
+}
+
+/// Each line of [`CRT_HELPER_ENCODINGS`] is covered in its mode,
+/// twin-covered at `CODE32`, exempted by this suite's own rules (printed
+/// with the rule's reason, never counted as covered), or named in
+/// [`CRT_HELPER_ENCODING_GAPS`] — and the gap list is exactly the lines
+/// that are none of these.
+#[test]
+fn census_holds_the_crt_helper_encodings() {
+    if std::env::var_os(CENSUS_CHILD_ENV).is_some() {
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(CRT_HELPER_ENCODINGS);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{} cannot be read ({e}): a missing record asks the census nothing, so it is red",
+            path.display()
+        )
+    });
+    let lines: BTreeSet<(String, String, String)> = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let fields: Vec<&str> = l.trim_end().split('\t').collect();
+            match fields.as_slice() {
+                [mode, code, prefixes] if matches!(*mode, "CODE64" | "CODE32") => {
+                    (mode.to_string(), code.to_string(), prefixes.to_string())
+                }
+                _ => panic!("{}: a line this test does not read: {l:?}", path.display()),
+            }
+        })
+        .collect();
+    assert!(
+        !lines.is_empty(),
+        "{} holds no encoding, so this check could not fail",
+        path.display()
+    );
+    let run = census_run();
+    let covered = code_rows(&run.census);
+    let twins = twin_bytes(&run.census);
+    let by_name = codes_by_name();
+    let rules = exemptions();
+    let mut red = Vec::new();
+    let mut text =
+        String::from("\nCRT helper encodings (rdex/tests/crt_helpers_encodings.recorded)\n");
+    let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
+    for (mode, code, prefixes) in &lines {
+        let status = crt_helper_encoding_status(mode, code, prefixes, &covered, &twins);
+        let gap = CRT_HELPER_ENCODING_GAPS
+            .iter()
+            .find(|(m, c, p, _)| (*m, *c, *p) == (mode.as_str(), code.as_str(), prefixes.as_str()));
+        match (&status, gap) {
+            (Ok(how), None) => {
+                *tally.entry(how).or_default() += 1;
+            }
+            (Ok(how), Some(_)) => red.push(format!(
+                "{mode} {code} {prefixes} is {how} and still in CRT_HELPER_ENCODING_GAPS: take it out"
+            )),
+            (Err(_), Some((.., reason))) => {
+                *tally.entry("named gap").or_default() += 1;
+                text.push_str(&format!("  gap: {mode} {code} {prefixes}: {reason}\n"));
+            }
+            // Not covered, and already named by this suite's own exemptions
+            // (`int 29h`: delegated to an interrupt hook, which remu64 does
+            // deliberately and the hardware does not): the rule's label and
+            // reason are the gap's, printed, never counted as covered.
+            (Err(why), None) => match prefixes
+                .as_str()
+                .eq("-")
+                .then(|| by_name.get(code.as_str()).copied())
+                .flatten()
+                .and_then(|c| rules.iter().find(|r| (r.covers)(c)))
+            {
+                Some(rule) => {
+                    *tally.entry("exempt by the suite's rule").or_default() += 1;
+                    text.push_str(&format!(
+                        "  exempt: {mode} {code}: {} -- {}\n",
+                        rule.label, rule.reason
+                    ));
+                }
+                None => red.push(format!(
+                    "{mode} {code} {prefixes}: {why}; add a differential case, or name it in CRT_HELPER_ENCODING_GAPS with why"
+                )),
+            },
+        }
+    }
+    for (mode, code, prefixes, _) in CRT_HELPER_ENCODING_GAPS {
+        if !lines.contains(&(mode.to_string(), code.to_string(), prefixes.to_string())) {
+            red.push(format!(
+                "CRT_HELPER_ENCODING_GAPS names {mode} {code} {prefixes}, which the record does not hold: take it out"
+            ));
+        }
+    }
+    text.push_str(&format!("  {} lines: {tally:?}\n", lines.len()));
+    report(&text);
+    assert!(
+        red.is_empty(),
+        "{} CRT helper encoding(s) the census does not hold:\n{}",
+        red.len(),
+        red.join("\n")
+    );
+}
