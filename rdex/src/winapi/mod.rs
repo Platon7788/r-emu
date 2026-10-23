@@ -272,6 +272,7 @@ pub use exceptions::{
 };
 use exceptions::{Invoked, NoRest, REENTRANT_NAMES, Reentrant};
 pub(crate) mod probe_assist;
+pub(crate) mod probe_work;
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
@@ -793,7 +794,7 @@ impl<'a> ApiCall<'a> {
 
         let mut out = String::new();
         for offset in 0..MAX_GUEST_STRING_BYTES as u64 {
-            let byte = self.engine.memory.read_u8(pointer + offset)?;
+            let byte = probe_work::read_u8(self.engine, pointer + offset)?;
             if byte == 0 {
                 return Ok(out);
             }
@@ -814,7 +815,7 @@ impl<'a> ApiCall<'a> {
 
         let mut units = Vec::new();
         for offset in (0..MAX_GUEST_STRING_BYTES as u64).step_by(2) {
-            let unit = self.engine.memory.read_u16(pointer + offset)?;
+            let unit = probe_work::read_u16(self.engine, pointer + offset)?;
             if unit == 0 {
                 return Ok(String::from_utf16_lossy(&units));
             }
@@ -1679,6 +1680,9 @@ impl WindowsEnvironment {
             }
         };
 
+        if let Some(work) = &self.state.run_records.work {
+            work.access(0)?;
+        }
         engine.try_reg_write(return_register, value)?;
         let wide = pointer_bytes == 4 && self.state.trampolines.returns_edx_eax_at(site)?;
         if wide {
@@ -1708,6 +1712,12 @@ impl WindowsEnvironment {
         trap: Trap,
         rest: &mut GuestHooks<'_>,
     ) -> Result<Invoked> {
+        let _work_scope = self
+            .state
+            .run_records
+            .work
+            .clone()
+            .map(probe_work::Scope::enter);
         let Trap {
             entry_rsp,
             site,
@@ -2601,10 +2611,9 @@ impl WindowsEnvironment {
         number: u64,
         site: u64,
     ) -> Result<u64> {
-        let name = self.syscalls.get(&number).cloned().ok_or_else(|| {
+        let name = (number <= u64::from(u32::MAX)).then(|| self.syscalls.get(&number).cloned()).flatten().ok_or_else(|| {
             self.state.run_records.unbound_syscall = Some(probe_assist::UnboundSyscall {
-                // Windows service identifiers occupy EAX.
-                number: number as u32,
+                number,
                 site,
             });
             EmulatorError::HookError(format!(

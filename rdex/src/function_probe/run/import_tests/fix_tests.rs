@@ -25,7 +25,7 @@ fn a_repaired_store_is_counted_once_after_success() {
         steps: 0,
         stop: None,
         stride: checkpoint.stride(CANCEL_STRIDE),
-        access_stride: checkpoint.stride(ACCESS_CANCEL_STRIDE),
+        work: Work::new(1 << 20, 1 << 20, None),
         regions: Regions {
             arena: (0, 0),
             stack: (layout.stack().base, layout.stack().end()),
@@ -37,9 +37,8 @@ fn a_repaired_store_is_counted_once_after_success() {
         },
         writes: Vec::new(),
         write_index: BTreeMap::new(),
+        last_write: None,
         writes_truncated: 0,
-        bytes_written: 0,
-        accesses: 0,
         pending_write: None,
         hits: Vec::new(),
         next_hit: 0,
@@ -55,7 +54,7 @@ fn a_repaired_store_is_counted_once_after_success() {
         .unwrap();
     hooks.complete_write();
     assert_eq!(engine.memory.read_u32(0x10000).unwrap(), 0x11223344);
-    assert_eq!(hooks.bytes_written, 4);
+    assert_eq!(hooks.work.bytes.get(), 4);
     assert_eq!(hooks.writes.len(), 1);
     assert_eq!(
         (hooks.writes[0].start, hooks.writes[0].end),
@@ -96,17 +95,25 @@ fn unreadable_dependency_does_not_refuse_other_probes() {
         );
         let report = probe_function(&mut env, &input(&dump.primary)).unwrap();
         assert_eq!(report.ending, ProbeEnding::Returned);
+        assert!(!report.findings.entries.iter().any(|f| f.code == "PE0348"));
         assert!(
-            report
-                .findings
+            env.build_findings()
                 .entries
                 .iter()
                 .any(|f| f.code == "PE0348" && f.subject.contains("missing.dll"))
         );
         let mut bad_input = input(&dump.primary);
         bad_input.entry_va += 0x40;
+        let bad_report = probe_function(&mut env, &bad_input).unwrap();
+        assert!(
+            bad_report
+                .findings
+                .entries
+                .iter()
+                .any(|f| f.code == "PE0348")
+        );
         assert!(matches!(
-            probe_function(&mut env, &bad_input).unwrap().ending,
+            bad_report.ending,
             ProbeEnding::StoppedAtUnboundSlot {
                 reason: UnboundReason::Unreadable,
                 ..

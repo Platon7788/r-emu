@@ -33,6 +33,9 @@ impl<T: ?Sized> Fallback for IsSync<T> {}
 /// `true` for a type that is.
 #[test]
 fn the_environment_is_neither_send_nor_sync() {
+    // Private probe records must preserve this published type's auto traits.
+    fn public_state<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    public_state::<crate::winapi::WinEnvState>();
     // Decided at compile time: a change that made the environment `Send`
     // fails this crate's test build, not only a run.
     const { assert!(!IsSend::<ProbeEnvironment<'static>>::SEND) };

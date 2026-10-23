@@ -36,6 +36,7 @@ impl std::error::Error for NoModel {}
 #[derive(Clone, Default)]
 pub(crate) struct RunRecords {
     pub no_model: Option<NoModel>,
+    pub work: Option<std::sync::Arc<super::probe_work::Work>>,
     pub assist: Option<TrampolineAssist>,
     pub fatal: Option<FatalInterrupt>,
     pub unbound_syscall: Option<UnboundSyscall>,
@@ -60,7 +61,7 @@ pub(crate) struct FatalInterrupt {
     expect(dead_code, reason = "read by the probe (feature oracle)")
 )]
 pub(crate) struct UnboundSyscall {
-    pub number: u32,
+    pub number: u64,
     pub site: u64,
 }
 

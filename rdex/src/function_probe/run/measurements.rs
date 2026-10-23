@@ -246,3 +246,42 @@ fn s1_measurements() {
         measure(&dump, &image, "minidump/ntdll.dll");
     }
 }
+
+/// Offline A6 measurement: use identical debug/release shape before and after.
+#[test]
+#[ignore = "offline one-MiB REP recorder timing; run under host-lock"]
+fn one_mib_rep_stosb_recorder() {
+    let process = super::tests::process(true, &[0xf3, 0xaa, 0xc3]);
+    let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+    env.state
+        .engine()
+        .memory
+        .map(0x10000, 1 << 20, Permission::READ | Permission::WRITE)
+        .unwrap();
+    env.state.retake_snapshot();
+    let mut input = ProbeInput::new(process.image().base() + 0x1000, ProbeAbi::Win64);
+    input.sentinels.kind = SentinelKind::Plain;
+    for (reg, value) in &mut input.sentinels.plain_gpr {
+        match reg {
+            0 => *value = 0x5a,
+            1 => *value = 1 << 20,
+            7 => *value = 0x10000,
+            _ => {}
+        }
+    }
+    input.limits.max_accesses = 2 << 20;
+    let mut times = vec![];
+    for n in 0..8 {
+        let start = Instant::now();
+        let report = probe_function(&mut env, &input).unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(report.ending, ProbeEnding::Returned);
+        assert_eq!(report.bytes_written, 1 << 20);
+        assert_eq!(report.writes.len(), 1);
+        if n != 0 {
+            times.push(ms);
+        }
+    }
+    let (median, p99) = milliseconds(times);
+    eprintln!("one-MiB REP STOSB: median={median:.3} ms p99={p99:.3} ms (7, one warmup)");
+}

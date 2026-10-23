@@ -98,15 +98,20 @@ pub struct ProbeEnvironment<'p> {
     process: &'p dyn ProcessTrait,
     /// Every IAT slot of the probed image, as bound.
     slots: Vec<ProbeImportSlot>,
+    build_findings: Diagnostics,
     /// The executor, the snapshot and the arena (feature `oracle`).
     #[cfg(feature = "oracle")]
     state: Box<run::EnvState<'p>>,
 }
 
 impl ProbeEnvironment<'_> {
-    /// Every IAT slot of the probed image, as bound.
-    /// Dumps use captured loader exports, with the import directory as witness.
-    /// Files and unresolved delay slots use import-directory names.
+    /// Module metadata issues found once while building the environment.
+    /// A probe repeats an issue only when it actually reaches that module's unreadable slot.
+    pub fn build_findings(&self) -> &Diagnostics {
+        &self.build_findings
+    }
+
+    /// Every bound IAT slot: captured loader exports on dumps, directory names on files.
     pub fn slots(&self) -> &[ProbeImportSlot] {
         &self.slots
     }
@@ -454,7 +459,8 @@ pub struct ProbeLimits {
     /// Bytes written; `PROBE_MAX_BYTES_WRITTEN` by default.
     pub max_bytes_written: u64,
     /// Data reads and writes, one per element of a REP form;
-    /// `PROBE_MAX_ACCESSES` by default.
+    /// `PROBE_MAX_ACCESSES` by default. Bulk shim byte accesses and virtual
+    /// memory page visits also spend this bound.
     pub max_accesses: u64,
     /// Write ranges listed; `PROBE_MAX_WRITES_RECORDED` by default.
     pub max_writes_recorded: usize,
@@ -536,13 +542,15 @@ pub struct ProbeReport {
     pub calls: Vec<ProbeCall>,
     /// Calls past the cap.
     pub calls_truncated: u64,
-    /// The guest's writes, coalesced, capped.
+    /// Guest instruction writes, coalesced, capped, sorted by start address.
+    /// Shim bulk writes spend the work budgets but are not logged here.
     pub writes: Vec<WriteRange>,
     /// Write ranges past the cap.
     pub writes_truncated: u64,
     /// Instructions executed.
     pub steps: u64,
-    /// Bytes the guest wrote.
+    /// Completed guest-store and metered bulk-shim bytes; shim bytes are not
+    /// included in the instruction write log.
     pub bytes_written: u64,
     /// Data reads and writes seen.
     pub accesses: u64,
@@ -554,7 +562,7 @@ pub struct ProbeReport {
     pub poison_base: u64,
     /// The run's id.
     pub run_id: String,
-    /// What was found along the way (`PE0336`..`PE0347`).
+    /// What was found along the way (`PE0336`..`PE0348`).
     pub findings: Diagnostics,
 }
 
@@ -888,6 +896,12 @@ pub enum EnvironmentRefusal {
     PebField {
         /// The field.
         field: String,
+    },
+    /// A service identifier with a nonzero high half (no lookup is attempted).
+    #[non_exhaustive]
+    InvalidSyscallNumber {
+        /// The full refused identifier.
+        number: u64,
     },
     /// A system call with no binding.
     #[non_exhaustive]

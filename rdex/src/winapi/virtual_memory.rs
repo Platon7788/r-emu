@@ -280,6 +280,9 @@ impl VirtualRegions {
         }
         let mut page = base;
         while page < end {
+            if super::probe_work::access(1).is_err() {
+                return false;
+            }
             if engine.memory.is_mapped(page) {
                 return false;
             }
@@ -303,6 +306,7 @@ impl VirtualRegions {
         let limit = self.search_base.checked_add(self.search_span)?;
         let mut candidate = self.search_base;
         while candidate.checked_add(size)? <= limit {
+            super::probe_work::access(1).ok()?;
             if self.range_is_free(engine, candidate, size) {
                 return Some(candidate);
             }
@@ -386,7 +390,7 @@ fn commit_page(engine: &mut GuestEngine, page: u64, permission: Permission) -> R
     if engine.memory.is_mapped(page) {
         engine.memory.protect(page, PAGE as usize, permission)
     } else {
-        engine.memory.map(page, PAGE as usize, permission)
+        super::probe_work::map_page(engine, page, permission)
     }
 }
 
@@ -503,6 +507,7 @@ fn reserve(
     if allocation_type & MEM_COMMIT != 0 {
         let mut page = base;
         while page < base + reserved {
+            super::probe_work::access(1)?;
             commit_page(engine, page, permission)?;
             state
                 .virtual_memory
@@ -535,6 +540,7 @@ fn commit(call: &mut ApiCall<'_>, address: u64, end: u64, permission: Permission
 
     let mut page = base;
     while page < end {
+        super::probe_work::access(1)?;
         commit_page(engine, page, permission)?;
         state
             .virtual_memory
@@ -583,6 +589,7 @@ fn release(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
     };
 
     for page in reservation.committed {
+        super::probe_work::access(1)?;
         engine.memory.unmap(page, PAGE as usize)?;
     }
     Ok(1)
@@ -626,6 +633,7 @@ fn decommit(call: &mut ApiCall<'_>, address: u64, size: u64) -> Result<u64> {
     // that is, which is measured host behaviour rather than a convenience.
     let mut page = base;
     while page < end {
+        super::probe_work::access(1)?;
         let was_committed = state
             .virtual_memory
             .reservations
@@ -675,6 +683,7 @@ pub fn virtual_query(call: &mut ApiCall<'_>) -> Result<u64> {
         && end <= MAXIMUM_APPLICATION_ADDRESS
         && facts_at(&state.virtual_memory, engine, end) == facts
     {
+        super::probe_work::access(1)?;
         end += PAGE;
     }
 

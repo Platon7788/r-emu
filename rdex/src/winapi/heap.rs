@@ -259,9 +259,13 @@ impl HeapAllocator {
             // without leaving its own block, and leaving the last owner's data
             // in them would make a `HEAP_ZERO_MEMORY` allocation's contents
             // depend on the allocator's rounding.
-            engine
-                .memory
-                .write(address, &vec![0u8; committed as usize])?;
+            if super::probe_work::is_active() {
+                super::crt::fill(engine, address, 0, committed)?;
+            } else {
+                engine
+                    .memory
+                    .write(address, &vec![0u8; committed as usize])?;
+            }
         }
 
         Ok(Some(address))
@@ -321,10 +325,19 @@ impl HeapAllocator {
                 block.committed
             };
             if zero && bytes > block.requested {
-                engine.memory.write(
-                    address + block.requested,
-                    &vec![0u8; (bytes - block.requested) as usize],
-                )?;
+                if super::probe_work::is_active() {
+                    super::crt::fill(
+                        engine,
+                        address + block.requested,
+                        0,
+                        bytes - block.requested,
+                    )?;
+                } else {
+                    engine.memory.write(
+                        address + block.requested,
+                        &vec![0u8; (bytes - block.requested) as usize],
+                    )?;
+                }
             }
             self.live.insert(
                 address,
@@ -347,14 +360,22 @@ impl HeapAllocator {
         };
         let carried = block.requested.min(bytes);
         if carried > 0 {
-            let mut contents = vec![0u8; carried as usize];
-            engine.memory.read(address, &mut contents)?;
-            engine.memory.write(moved, &contents)?;
+            if super::probe_work::is_active() {
+                super::crt::copy_forward(engine, moved, address, carried)?;
+            } else {
+                let mut contents = vec![0u8; carried as usize];
+                engine.memory.read(address, &mut contents)?;
+                engine.memory.write(moved, &contents)?;
+            }
         }
         if zero && bytes > carried {
-            engine
-                .memory
-                .write(moved + carried, &vec![0u8; (bytes - carried) as usize])?;
+            if super::probe_work::is_active() {
+                super::crt::fill(engine, moved + carried, 0, bytes - carried)?;
+            } else {
+                engine
+                    .memory
+                    .write(moved + carried, &vec![0u8; (bytes - carried) as usize])?;
+            }
         }
         self.free(address);
         Ok(Some(moved))

@@ -149,6 +149,7 @@
 //! decrypted buffer — rather than over a DLL name.
 
 use remu64::Result;
+#[cfg(test)]
 use remu64::memory::MemoryTrait;
 
 use crate::syscall::GuestEngine;
@@ -217,7 +218,7 @@ pub fn fill(engine: &mut GuestEngine, destination: u64, value: u8, count: u64) -
     let mut done = 0u64;
     while done < count {
         let step = step_to_page_end(destination + done, count - done);
-        engine.memory.write(destination + done, &block[..step])?;
+        super::probe_work::write(engine, destination + done, &block[..step])?;
         done += step as u64;
     }
     Ok(())
@@ -239,8 +240,8 @@ pub fn copy_forward(
     let mut done = 0u64;
     while done < count {
         let step = step_to_page_end(destination + done, count - done);
-        engine.memory.read(source + done, &mut block[..step])?;
-        engine.memory.write(destination + done, &block[..step])?;
+        super::probe_work::read(engine, source + done, &mut block[..step])?;
+        super::probe_work::write(engine, destination + done, &block[..step])?;
         done += step as u64;
     }
     Ok(())
@@ -262,8 +263,8 @@ fn copy_backward(
     while left > 0 {
         let step = step_from_page_start(destination + left, left);
         left -= step as u64;
-        engine.memory.read(source + left, &mut block[..step])?;
-        engine.memory.write(destination + left, &block[..step])?;
+        super::probe_work::read(engine, source + left, &mut block[..step])?;
+        super::probe_work::write(engine, destination + left, &block[..step])?;
     }
     Ok(())
 }
@@ -290,8 +291,8 @@ pub fn compare(engine: &GuestEngine, left: u64, right: u64, count: u64) -> Resul
     let mut done = 0u64;
     while done < count {
         let step = (count - done).min(CHUNK as u64) as usize;
-        engine.memory.read(left + done, &mut a[..step])?;
-        engine.memory.read(right + done, &mut b[..step])?;
+        super::probe_work::read(engine, left + done, &mut a[..step])?;
+        super::probe_work::read(engine, right + done, &mut b[..step])?;
         for i in 0..step {
             if a[i] != b[i] {
                 return Ok(if a[i] < b[i] { -1 } else { 1 });
@@ -316,8 +317,8 @@ pub use crate::limits::MAX_WIDE_COMPARE_UNITS;
 /// two runaway pointers would be inventing the one thing the guest asked.
 pub fn compare_wide(engine: &GuestEngine, left: u64, right: u64) -> Result<Option<i64>> {
     for step in 0..MAX_WIDE_COMPARE_UNITS {
-        let a = engine.memory.read_u16(left + 2 * step)?;
-        let b = engine.memory.read_u16(right + 2 * step)?;
+        let a = super::probe_work::read_u16(engine, left + 2 * step)?;
+        let b = super::probe_work::read_u16(engine, right + 2 * step)?;
         if a != b {
             return Ok(Some(if a < b { -1 } else { 1 }));
         }
@@ -615,8 +616,8 @@ impl Width {
 
     fn read(self, engine: &GuestEngine, address: u64) -> Result<u32> {
         match self {
-            Width::Byte => Ok(u32::from(engine.memory.read_u8(address)?)),
-            Width::Wide => Ok(u32::from(engine.memory.read_u16(address)?)),
+            Width::Byte => Ok(u32::from(super::probe_work::read_u8(engine, address)?)),
+            Width::Wide => Ok(u32::from(super::probe_work::read_u16(engine, address)?)),
         }
     }
 }
@@ -911,9 +912,7 @@ pub fn memchr(call: &mut ApiCall<'_>) -> Result<u64> {
     let mut done = 0u64;
     while done < count {
         let step = (count - done).min(CHUNK as u64) as usize;
-        call.engine_ref()
-            .memory
-            .read(block + done, &mut buffer[..step])?;
+        super::probe_work::read(call.engine_ref(), block + done, &mut buffer[..step])?;
         if let Some(offset) = buffer[..step].iter().position(|byte| *byte == wanted) {
             return Ok(block + done + offset as u64);
         }

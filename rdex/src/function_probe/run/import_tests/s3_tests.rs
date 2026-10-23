@@ -349,17 +349,6 @@ fn fatal_and_unbound_syscall_records_survive_nested_runs_and_reset() {
                         }
                     }
                 );
-                // A new run must not inherit a terminal record, even outside a probe.
-                env.state
-                    .engine()
-                    .memory
-                    .write_code(base(wide) + 0x1000, &[0xc3])
-                    .unwrap();
-                env.state.retake_snapshot();
-                assert_eq!(
-                    probe_function(&mut env, &input(&p)).unwrap().ending,
-                    ProbeEnding::Returned
-                );
             }
         }
     }
@@ -419,8 +408,7 @@ fn t_w1_coalesces_adjacency_but_not_a_gap_for_scratch_and_image() {
                 } else {
                     env.state.arena_base + 80 * 0x2000 + 0x800
                 };
-                let mut ranges: Vec<_> = r.writes.iter().map(|w| (w.start, w.end)).collect();
-                ranges.sort();
+                let ranges: Vec<_> = r.writes.iter().map(|w| (w.start, w.end)).collect();
                 assert_eq!(
                     ranges,
                     if gap {
@@ -541,12 +529,9 @@ fn t_w4_log_cap_counts_omissions_but_keeps_full_byte_and_access_counts() {
         assert_eq!(r.bytes_written, 6);
         assert_eq!(r.accesses, if wide { 7 } else { 8 });
         finding(&r, "PE0340", crate::diagnostics::Severity::Degraded);
-        assert!(
-            r.findings
-                .entries
-                .iter()
-                .any(|f| f.code == "PE0340" && f.message.contains('3'))
-        );
+        assert!(r.findings.entries.iter().any(|f| f.code == "PE0340"
+            && f.message
+                == "3 additional completed guest writes were omitted from the public log"));
     }
 }
 
@@ -632,4 +617,68 @@ fn unrelated_hook_error_is_engine_stopped_even_if_it_mentions_known_stops() {
     let r = probe_function(&mut env, &input(&p)).unwrap();
     assert!(matches!(r.ending, ProbeEnding::EngineStopped { .. }));
     finding(&r, "PE0343", crate::diagnostics::Severity::Degraded);
+}
+
+#[test]
+fn owned_run_clears_fatal_and_syscall_records_without_snapshot_restore() {
+    for fatal in [false, true] {
+        let code = if fatal {
+            vec![0xb9, 2, 0, 0, 0, 0xcd, 0x29, 0xc3]
+        } else {
+            vec![0xb8, 0xad, 0xde, 0, 0, 0xcd, 0x80, 0xc3]
+        };
+        let p = file(true, &imports(true, &[]), code);
+        let mut executor = FunctionExecutor::new(&p).unwrap();
+        executor.install_windows_environment().unwrap();
+        let engine = &mut executor.vm_context.engine;
+        let mut tracer = InstructionTracer::new(false);
+        let mut hooks = ExecutionHooks::new(&p, &mut tracer, None);
+        hooks.environment = executor.environment.as_mut();
+        assert!(
+            ExecutionController::execute_guest(engine, base(true) + 0x1000, 0, &mut hooks).is_err()
+        );
+        let records = &hooks.environment.as_ref().unwrap().state().run_records;
+        assert_eq!(records.fatal.is_some(), fatal);
+        assert_eq!(records.unbound_syscall.is_some(), !fatal);
+        engine
+            .memory
+            .write_code(base(true) + 0x1000, &[0x90])
+            .unwrap();
+        ExecutionController::execute_guest(
+            engine,
+            base(true) + 0x1000,
+            base(true) + 0x1001,
+            &mut hooks,
+        )
+        .unwrap();
+        let records = &hooks.environment.as_ref().unwrap().state().run_records;
+        assert!(records.fatal.is_none());
+        assert!(records.unbound_syscall.is_none());
+    }
+}
+
+#[test]
+fn high_syscall_identifier_is_refused_without_truncating_or_lookup() {
+    let mut code = vec![0x48, 0xb8];
+    code.extend_from_slice(&0x1_0000_0055u64.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x05, 0xc3]);
+    let p = file(true, &imports(true, &[]), code);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    env.state
+        .executor
+        .environment
+        .as_mut()
+        .unwrap()
+        .bind_syscall(0x1_0000_0055, "GetProcessHeap")
+        .unwrap();
+    let r = probe_function(&mut env, &input(&p)).unwrap();
+    assert_eq!(
+        r.ending,
+        ProbeEnding::EnvironmentRefused {
+            at: base(true) + 0x100a,
+            what: EnvironmentRefusal::InvalidSyscallNumber {
+                number: 0x1_0000_0055
+            }
+        }
+    );
 }

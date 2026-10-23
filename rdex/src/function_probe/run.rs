@@ -2,6 +2,7 @@
 //! §2.2 (the build and the snapshot), §2.3 steps 1–6 (one run) and the
 //! typed endings, work bounds and completed guest writes.
 
+use crate::winapi::probe_work::{Stop as WorkStop, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -74,7 +75,6 @@ const POISON_32: u64 = 0x9015_0000;
 
 /// How often the run asks the caller's cancel probe: every 64 steps.
 const CANCEL_STRIDE: u32 = 64;
-const ACCESS_CANCEL_STRIDE: u32 = 4096;
 
 /// The GPRs by number, at 64 bits; a 32-bit guest uses the first eight.
 const GPRS: [Register; 16] = [
@@ -142,7 +142,7 @@ pub(crate) struct EnvState<'p> {
     pub(crate) snapshot: Snapshot,
     unbound: BTreeMap<u64, u64>,
     bound_iat: BTreeSet<u64>,
-    build_findings: Diagnostics,
+    unreadable_modules: Vec<(u64, u64, Refusal)>,
 }
 
 /// The guest state every probe starts from (§2.2 step 4): the memory, the
@@ -362,6 +362,7 @@ impl<'p> ProbeEnvironment<'p> {
         Ok(ProbeEnvironment {
             process,
             slots,
+            build_findings: bound.findings.clone(),
             state: Box::new(EnvState {
                 executor,
                 tracer: InstructionTracer::new(false),
@@ -377,7 +378,12 @@ impl<'p> ProbeEnvironment<'p> {
                 snapshot,
                 unbound: bound.unbound,
                 bound_iat,
-                build_findings: bound.findings,
+                unreadable_modules: bound
+                    .unreadable_ranges
+                    .into_iter()
+                    .zip(bound.findings.entries)
+                    .map(|((start, end), finding)| (start, end, finding))
+                    .collect(),
             }),
         })
     }
@@ -556,6 +562,7 @@ impl<'p> EnvState<'p> {
         slots: &[ProbeImportSlot],
         input: &ProbeInput<'_>,
         checkpoint: &Checkpoint<'_>,
+        cancel: Option<crate::cancel::CancelProbe>,
     ) -> Result<ProbeReport, ProbeRefusal> {
         self.restore();
         self.refuse(input)?;
@@ -682,6 +689,11 @@ impl<'p> EnvState<'p> {
             teb: self.teb,
             peb: self.peb,
         };
+        let work = Work::new(
+            input.limits.max_bytes_written,
+            input.limits.max_accesses,
+            cancel,
+        );
         let (outcome, record, assist, fatal, syscall) = {
             let mut hooks = ProbeHooks {
                 inner: ExecutionHooks::new(process, &mut self.tracer, None),
@@ -689,13 +701,12 @@ impl<'p> EnvState<'p> {
                 steps: 0,
                 stop: None,
                 stride: checkpoint.stride(CANCEL_STRIDE),
-                access_stride: checkpoint.stride(ACCESS_CANCEL_STRIDE),
+                work: work.clone(),
                 regions,
                 writes: Vec::new(),
                 write_index: BTreeMap::new(),
+                last_write: None,
                 writes_truncated: 0,
-                bytes_written: 0,
-                accesses: 0,
                 pending_write: None,
                 hits: Vec::new(),
                 next_hit: 0,
@@ -711,6 +722,7 @@ impl<'p> EnvState<'p> {
                 .environment
                 .as_mut()
                 .expect("installed at build");
+            environment.state_mut().run_records.work = Some(work.clone());
             environment.state_mut().run_records.assist = Some(TrampolineAssist::new(
                 width == AddressWidth::Bits32,
                 self.poison_base,
@@ -726,15 +738,31 @@ impl<'p> EnvState<'p> {
             if result.is_ok() {
                 hooks.complete_write();
             }
+            environment.state_mut().run_records.work = None;
+            hooks.writes.sort_by_key(|write| write.start);
             (
                 result,
                 RunRecord {
                     steps: hooks.steps,
-                    stop: hooks.stop,
+                    stop: hooks.stop.or_else(|| {
+                        work.stop.get().map(|stop| match stop {
+                            WorkStop::Cancelled => ProbeStop::Cancelled,
+                            WorkStop::Bytes { count, at } => ProbeStop::WorkLimit {
+                                bound: WorkBound::BytesWritten,
+                                count,
+                                at,
+                            },
+                            WorkStop::Accesses { count, at } => ProbeStop::WorkLimit {
+                                bound: WorkBound::Accesses,
+                                count,
+                                at,
+                            },
+                        })
+                    }),
                     writes: hooks.writes,
                     writes_truncated: hooks.writes_truncated,
-                    bytes_written: hooks.bytes_written,
-                    accesses: hooks.accesses,
+                    bytes_written: work.bytes.get(),
+                    accesses: work.accesses.get(),
                     last_hit_site: hooks.last_hit_site,
                     hits: hooks.hits,
                     calls_truncated: hooks.calls_truncated,
@@ -889,8 +917,11 @@ impl<'p> EnvState<'p> {
                     let syscall = syscall.expect("checked above");
                     ProbeEnding::EnvironmentRefused {
                         at: syscall.site,
-                        what: EnvironmentRefusal::UnboundSyscall {
-                            number: syscall.number,
+                        what: match u32::try_from(syscall.number) {
+                            Ok(number) => EnvironmentRefusal::UnboundSyscall { number },
+                            Err(_) => EnvironmentRefusal::InvalidSyscallNumber {
+                                number: syscall.number,
+                            },
                         },
                     }
                 }
@@ -912,7 +943,19 @@ impl<'p> EnvState<'p> {
             }
         };
 
-        let mut findings = self.build_findings.clone();
+        let mut findings = Diagnostics::default();
+        for (start, end, finding) in &self.unreadable_modules {
+            if assist
+                .log
+                .iter()
+                .filter_map(|entry| self.unbound.get(&entry.site))
+                .filter_map(|iat| slots.iter().find(|slot| slot.iat_va == *iat))
+                .filter_map(|slot| slot.original_target)
+                .any(|target| *start <= target && target < *end)
+            {
+                findings.push(finding.clone());
+            }
+        }
         let subject = format!("function at {:#x}", input.entry_va);
         if record.calls_truncated != 0 {
             findings.push(Refusal::degraded(
@@ -1195,13 +1238,12 @@ struct ProbeHooks<'h, 'c, 'p> {
     steps: u64,
     stop: Option<ProbeStop>,
     stride: Stride<'c, 'c>,
-    access_stride: Stride<'c, 'c>,
+    work: Arc<Work>,
     regions: Regions,
     writes: Vec<WriteRange>,
     write_index: BTreeMap<u64, usize>,
+    last_write: Option<usize>,
     writes_truncated: u64,
-    bytes_written: u64,
-    accesses: u64,
     /// Commit the pre-write notification only after it has succeeded.
     pending_write: Option<(u64, u64)>,
     hits: Vec<Hit>,
@@ -1225,38 +1267,8 @@ impl ProbeHooks<'_, '_, '_> {
         self.last_instruction.map(|i| i.ip()).unwrap_or(0)
     }
 
-    /// A hook error aborts the current REP element immediately. emu_stop
-    /// alone only takes effect after the entire instruction finishes.
-    fn memory_stop(&mut self, engine: &mut GuestEngine, stop: ProbeStop) -> remu64::Result<()> {
-        self.stop.get_or_insert(stop);
-        engine.emu_stop();
-        Err(remu64::EmulatorError::HookError(
-            "function probe memory stop".into(),
-        ))
-    }
-
-    fn access(&mut self, engine: &mut GuestEngine) -> remu64::Result<()> {
-        if self.stop.is_some() {
-            return self.memory_stop(engine, ProbeStop::Cancelled);
-        }
-        self.accesses = self.accesses.saturating_add(1);
-        if self.access_stride.tick() {
-            return self.memory_stop(engine, ProbeStop::Cancelled);
-        }
-        if self.accesses > self.limits.max_accesses {
-            return self.memory_stop(
-                engine,
-                ProbeStop::WorkLimit {
-                    bound: WorkBound::Accesses,
-                    count: self.accesses,
-                    at: self.instruction_site(),
-                },
-            );
-        }
-        Ok(())
-    }
-
     fn remove_write(&mut self, index: usize) -> WriteRange {
+        self.last_write = None;
         let removed = self.writes.swap_remove(index);
         self.write_index.remove(&removed.start);
         if let Some(moved) = self.writes.get(index) {
@@ -1268,6 +1280,26 @@ impl ProbeHooks<'_, '_, '_> {
     fn record_write(&mut self, mut start: u64, length: u64) {
         let mut end = start.saturating_add(length);
         let region = self.regions.classify(start);
+        if let Some(index) = self.last_write {
+            let range = &mut self.writes[index];
+            if start == range.end
+                && range.region == region
+                && self.write_index.range(start..=end).next().is_none()
+            {
+                range.end = end;
+                return;
+            }
+            if start == range.end
+                && matches!(
+                    (&range.region, &region),
+                    (WriteRegion::Image { .. }, WriteRegion::Image { .. })
+                )
+                && self.write_index.range(start..=end).next().is_none()
+            {
+                range.end = end;
+                return;
+            }
+        }
         let compatible = |other: &WriteRegion| {
             *other == region
                 || matches!(
@@ -1301,6 +1333,7 @@ impl ProbeHooks<'_, '_, '_> {
             self.writes_truncated += 1;
             return;
         }
+        self.last_write = Some(self.writes.len());
         self.write_index.insert(start, self.writes.len());
         self.writes.push(WriteRange {
             start,
@@ -1313,7 +1346,7 @@ impl ProbeHooks<'_, '_, '_> {
 
     fn complete_write(&mut self) {
         if let Some((start, length)) = self.pending_write.take() {
-            self.bytes_written = self.bytes_written.saturating_add(length);
+            self.work.complete(length);
             let end = start.saturating_add(length);
             let mut part = start;
             while part < end {
@@ -1343,9 +1376,11 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         if self.stride.tick() {
             return Ok(self.stop_with(engine, ProbeStop::Cancelled));
         }
+        self.work.site.set(address);
         if self.trampoline_band.0 <= address && address < self.trampoline_band.1 {
             let previous = self.last_instruction;
             self.last_hit_site = previous.map(|i| i.ip()).unwrap_or(address);
+            self.work.site.set(self.last_hit_site);
             if self.hits.len() < self.limits.max_calls_recorded {
                 let return_address = previous
                     .filter(|i| {
@@ -1415,7 +1450,7 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
         size: usize,
     ) -> remu64::Result<()> {
         self.complete_write();
-        self.access(engine)?;
+        self.work.access(1)?;
         let result = self.inner.on_mem_read(engine, address, size);
         if let Some(field) = self.inner.peb_refusal.take() {
             self.stop.get_or_insert(ProbeStop::PebRefused {
@@ -1428,23 +1463,13 @@ impl HookManager<CowMemory<VmMemory>> for ProbeHooks<'_, '_, '_> {
 
     fn on_mem_write(
         &mut self,
-        engine: &mut GuestEngine,
+        _engine: &mut GuestEngine,
         address: u64,
         data: &[u8],
     ) -> remu64::Result<()> {
         self.complete_write();
-        self.access(engine)?;
-        let count = self.bytes_written.saturating_add(data.len() as u64);
-        if count > self.limits.max_bytes_written {
-            return self.memory_stop(
-                engine,
-                ProbeStop::WorkLimit {
-                    bound: WorkBound::BytesWritten,
-                    count,
-                    at: self.instruction_site(),
-                },
-            );
-        }
+        self.work.access(1)?;
+        self.work.check_write(data.len() as u64)?;
         self.pending_write = Some((address, data.len() as u64));
         Ok(())
     }
@@ -1517,7 +1542,13 @@ pub fn probe_function_with(
         return Err(ProbeRefusal::Cancelled);
     }
     let process = env.process;
-    env.state.probe(process, &env.slots, input, &checkpoint)
+    env.state.probe(
+        process,
+        &env.slots,
+        input,
+        &checkpoint,
+        options.cancel().cloned(),
+    )
 }
 
 struct Hit {

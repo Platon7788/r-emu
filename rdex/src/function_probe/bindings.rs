@@ -317,6 +317,7 @@ pub(super) struct BoundSlots {
     pub slots: Vec<ProbeImportSlot>,
     pub unbound: BTreeMap<u64, u64>,
     pub findings: Diagnostics,
+    pub unreadable_ranges: Vec<(u64, u64)>,
 }
 
 pub(super) fn bind(
@@ -396,6 +397,17 @@ pub(super) fn bind(
     let mut result = BoundSlots {
         slots: Vec::new(),
         unbound: BTreeMap::new(),
+        unreadable_ranges: loader
+            .modules
+            .iter()
+            .filter(|m| m.unreadable)
+            .map(|m| {
+                (
+                    m.info.base_address,
+                    m.info.base_address.saturating_add(m.info.size),
+                )
+            })
+            .collect(),
         findings,
     };
     for iat_va in sites {
