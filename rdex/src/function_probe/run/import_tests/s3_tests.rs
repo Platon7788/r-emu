@@ -702,6 +702,11 @@ fn shim_refusals_are_typed_at_source_and_reset_between_runs() {
                 ShimRefusalReason::UnknownHeapHandle,
             ),
             (
+                "DuplicateHandle",
+                vec![ProbeArg::Int(0); 7],
+                ShimRefusalReason::UnknownObjectHandle,
+            ),
+            (
                 "CloseHandle",
                 vec![ProbeArg::Int(0x1234)],
                 ShimRefusalReason::UnknownObjectHandle,

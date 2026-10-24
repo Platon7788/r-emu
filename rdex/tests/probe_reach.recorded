@@ -1140,12 +1140,12 @@
           "L-scratch +R22": {
             "crt_contract_calls": 0,
             "endings": {
-              "EngineStopped": 2,
+              "EngineStopped": 1,
               "EnvironmentRefused": 0,
               "FastFail": 2,
               "GuestException": 2,
               "Returned": 154,
-              "ShimRefused": 19,
+              "ShimRefused": 20,
               "StackOutOfRange": 0,
               "StepLimit": 0,
               "StoppedAtUnboundSlot": 0,
@@ -1176,7 +1176,7 @@
             "saved_unjudged": 0,
             "typed_reasons": {
               "CloseHandle:UnknownObjectHandle": 1,
-              "EngineStopped:Hook": 1,
+              "DuplicateHandle:UnknownObjectHandle": 1,
               "EngineStopped:InvalidArgument": 1,
               "GetModuleHandleW:ModuleNotInProcess": 7,
               "LoadLibraryExW:ModuleNotInProcess": 6,
@@ -1189,12 +1189,12 @@
           "L-scratch -R22": {
             "crt_contract_calls": 0,
             "endings": {
-              "EngineStopped": 2,
+              "EngineStopped": 1,
               "EnvironmentRefused": 0,
               "FastFail": 2,
               "GuestException": 2,
               "Returned": 154,
-              "ShimRefused": 19,
+              "ShimRefused": 20,
               "StackOutOfRange": 0,
               "StepLimit": 0,
               "StoppedAtUnboundSlot": 0,
@@ -1225,7 +1225,7 @@
             "saved_unjudged": 0,
             "typed_reasons": {
               "CloseHandle:UnknownObjectHandle": 1,
-              "EngineStopped:Hook": 1,
+              "DuplicateHandle:UnknownObjectHandle": 1,
               "EngineStopped:InvalidArgument": 1,
               "GetModuleHandleW:ModuleNotInProcess": 7,
               "LoadLibraryExW:ModuleNotInProcess": 6,
@@ -4668,7 +4668,7 @@
     "population_header": null,
     "population_label": "rdex FunctionMap system population",
     "primary_reach_percent": 36.280800821355236,
-    "seconds": 117.6283617,
+    "seconds": 117.9338124,
     "skipped": [],
     "totals": {
       "kernel combined L-scratch +R22": {
@@ -5010,12 +5010,12 @@
       "system combined L-scratch +R22": {
         "crt_contract_calls": 38,
         "endings": {
-          "EngineStopped": 23,
+          "EngineStopped": 22,
           "EnvironmentRefused": 108,
           "FastFail": 49,
           "GuestException": 49,
           "Returned": 2827,
-          "ShimRefused": 464,
+          "ShimRefused": 465,
           "StackOutOfRange": 0,
           "StepLimit": 23,
           "StoppedAtUnboundSlot": 0,
@@ -5047,7 +5047,8 @@
         "typed_reasons": {
           "CloseHandle:UnknownObjectHandle": 7,
           "CoTaskMemRealloc:NotALiveBlock": 1,
-          "EngineStopped:Hook": 18,
+          "DuplicateHandle:UnknownObjectHandle": 1,
+          "EngineStopped:Hook": 17,
           "EngineStopped:InvalidArgument": 5,
           "FindResourceExA:ModuleNotInProcess": 2,
           "FindResourceExW:ModuleNotInProcess": 2,
@@ -5086,12 +5087,12 @@
       "system combined L-scratch -R22": {
         "crt_contract_calls": 0,
         "endings": {
-          "EngineStopped": 23,
+          "EngineStopped": 22,
           "EnvironmentRefused": 108,
           "FastFail": 41,
           "GuestException": 49,
           "Returned": 2815,
-          "ShimRefused": 464,
+          "ShimRefused": 465,
           "StackOutOfRange": 0,
           "StepLimit": 23,
           "StoppedAtUnboundSlot": 0,
@@ -5123,7 +5124,8 @@
         "typed_reasons": {
           "CloseHandle:UnknownObjectHandle": 7,
           "CoTaskMemRealloc:NotALiveBlock": 1,
-          "EngineStopped:Hook": 18,
+          "DuplicateHandle:UnknownObjectHandle": 1,
+          "EngineStopped:Hook": 17,
           "EngineStopped:InvalidArgument": 5,
           "FindResourceExA:ModuleNotInProcess": 2,
           "FindResourceExW:ModuleNotInProcess": 2,
@@ -5292,12 +5294,12 @@
       "system x64 L-scratch +R22": {
         "crt_contract_calls": 29,
         "endings": {
-          "EngineStopped": 14,
+          "EngineStopped": 13,
           "EnvironmentRefused": 69,
           "FastFail": 39,
           "GuestException": 39,
           "Returned": 1955,
-          "ShimRefused": 380,
+          "ShimRefused": 381,
           "StackOutOfRange": 0,
           "StepLimit": 17,
           "StoppedAtUnboundSlot": 0,
@@ -5329,7 +5331,8 @@
         "typed_reasons": {
           "CloseHandle:UnknownObjectHandle": 5,
           "CoTaskMemRealloc:NotALiveBlock": 1,
-          "EngineStopped:Hook": 9,
+          "DuplicateHandle:UnknownObjectHandle": 1,
+          "EngineStopped:Hook": 8,
           "EngineStopped:InvalidArgument": 5,
           "FindResourceExA:ModuleNotInProcess": 1,
           "FindResourceExW:ModuleNotInProcess": 1,
@@ -5364,12 +5367,12 @@
       "system x64 L-scratch -R22": {
         "crt_contract_calls": 0,
         "endings": {
-          "EngineStopped": 14,
+          "EngineStopped": 13,
           "EnvironmentRefused": 69,
           "FastFail": 31,
           "GuestException": 39,
           "Returned": 1946,
-          "ShimRefused": 380,
+          "ShimRefused": 381,
           "StackOutOfRange": 0,
           "StepLimit": 17,
           "StoppedAtUnboundSlot": 0,
@@ -5401,7 +5404,8 @@
         "typed_reasons": {
           "CloseHandle:UnknownObjectHandle": 5,
           "CoTaskMemRealloc:NotALiveBlock": 1,
-          "EngineStopped:Hook": 9,
+          "DuplicateHandle:UnknownObjectHandle": 1,
+          "EngineStopped:Hook": 8,
           "EngineStopped:InvalidArgument": 5,
           "FindResourceExA:ModuleNotInProcess": 1,
           "FindResourceExW:ModuleNotInProcess": 1,
@@ -6144,12 +6148,12 @@
           "L-scratch +R22": {
             "crt_contract_calls": 0,
             "endings": {
-              "EngineStopped": 2,
+              "EngineStopped": 1,
               "EnvironmentRefused": 0,
               "FastFail": 2,
               "GuestException": 2,
               "Returned": 154,
-              "ShimRefused": 19,
+              "ShimRefused": 20,
               "StackOutOfRange": 0,
               "StepLimit": 0,
               "StoppedAtUnboundSlot": 0,
@@ -6180,7 +6184,7 @@
             "saved_unjudged": 0,
             "typed_reasons": {
               "CloseHandle:UnknownObjectHandle": 1,
-              "EngineStopped:Hook": 1,
+              "DuplicateHandle:UnknownObjectHandle": 1,
               "EngineStopped:InvalidArgument": 1,
               "GetModuleHandleW:ModuleNotInProcess": 7,
               "LoadLibraryExW:ModuleNotInProcess": 6,
@@ -6997,12 +7001,12 @@
       "system combined L-scratch +R22": {
         "crt_contract_calls": 38,
         "endings": {
-          "EngineStopped": 23,
+          "EngineStopped": 22,
           "EnvironmentRefused": 108,
           "FastFail": 49,
           "GuestException": 49,
           "Returned": 2827,
-          "ShimRefused": 464,
+          "ShimRefused": 465,
           "StackOutOfRange": 0,
           "StepLimit": 23,
           "StoppedAtUnboundSlot": 0,
@@ -7034,7 +7038,8 @@
         "typed_reasons": {
           "CloseHandle:UnknownObjectHandle": 7,
           "CoTaskMemRealloc:NotALiveBlock": 1,
-          "EngineStopped:Hook": 18,
+          "DuplicateHandle:UnknownObjectHandle": 1,
+          "EngineStopped:Hook": 17,
           "EngineStopped:InvalidArgument": 5,
           "FindResourceExA:ModuleNotInProcess": 2,
           "FindResourceExW:ModuleNotInProcess": 2,
@@ -7073,12 +7078,12 @@
       "system x64 L-scratch +R22": {
         "crt_contract_calls": 29,
         "endings": {
-          "EngineStopped": 14,
+          "EngineStopped": 13,
           "EnvironmentRefused": 69,
           "FastFail": 39,
           "GuestException": 39,
           "Returned": 1955,
-          "ShimRefused": 380,
+          "ShimRefused": 381,
           "StackOutOfRange": 0,
           "StepLimit": 17,
           "StoppedAtUnboundSlot": 0,
@@ -7110,7 +7115,8 @@
         "typed_reasons": {
           "CloseHandle:UnknownObjectHandle": 5,
           "CoTaskMemRealloc:NotALiveBlock": 1,
-          "EngineStopped:Hook": 9,
+          "DuplicateHandle:UnknownObjectHandle": 1,
+          "EngineStopped:Hook": 8,
           "EngineStopped:InvalidArgument": 5,
           "FindResourceExA:ModuleNotInProcess": 1,
           "FindResourceExW:ModuleNotInProcess": 1,
@@ -7216,13 +7222,13 @@
       101,
       101
     ],
-    "median_seconds": 29.995036100001016,
+    "median_seconds": 36.64577459999418,
     "method": "prebuilt binary wall time inside host-lock; startup and shutdown included; build excluded",
     "per_image": 400,
     "samples_seconds": [
-      30.336834399997315,
-      29.91127620000043,
-      29.995036100001016
+      36.52221399999689,
+      37.19013339999947,
+      36.64577459999418
     ]
   },
   "population": {

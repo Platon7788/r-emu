@@ -286,17 +286,18 @@ mod measurement {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/probe_reach.recorded")
         }
     }
-    fn read_record(path: &Path, optional: bool) -> Value {
+    fn read_record(path: &Path, optional: bool) -> Option<Value> {
         match host_files::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text)
-                .unwrap_or_else(|error| panic!("invalid reach record {}: {error}", path.display())),
+            Ok(text) => Some(serde_json::from_str(&text).unwrap_or_else(|error| {
+                panic!("invalid reach record {}: {error}", path.display())
+            })),
             Err(failure)
                 if optional && failure.is_absent() && matches!(path.try_exists(), Ok(false)) =>
             {
                 eprintln!(
                     "no previous optional reach record: {failure}; collecting a new measurement"
                 );
-                json!({})
+                None
             }
             Err(failure) => panic!("cannot read reach record: {failure}"),
         }
@@ -311,7 +312,7 @@ mod measurement {
                 .unwrap()
                 .as_nanos()
         ));
-        assert_eq!(read_record(&missing, true), json!({}));
+        assert_eq!(read_record(&missing, true), None);
         let required = std::panic::catch_unwind(|| read_record(&missing, false)).unwrap_err();
         let message = required.downcast_ref::<String>().expect("string panic");
         assert!(message.contains(&missing.display().to_string()));
@@ -340,10 +341,10 @@ mod measurement {
     fn bless_enabled(strict: bool, requested: bool) -> bool {
         requested && !strict
     }
-    fn record_floor(old: &Value, mode: &str) -> Result<f64, String> {
-        if old.as_object().is_some_and(|o| o.is_empty()) {
+    fn record_floor(old: Option<&Value>, mode: &str) -> Result<f64, String> {
+        let Some(old) = old else {
             return Ok(28.0);
-        }
+        };
         let n = old[mode]["floor_percent"]
             .as_f64()
             .ok_or_else(|| format!("{mode}.floor_percent missing from existing record"))?;
@@ -460,8 +461,9 @@ mod measurement {
             Ok(())
         }
     }
-    fn blessed_system(mut full: Value, old: &Value) -> Value {
-        let prior_floor = record_floor(old, "gate").expect("previous gate floor");
+    fn blessed_system(mut full: Value, previous: Option<&Value>) -> Value {
+        let prior_floor = record_floor(previous, "gate").expect("previous gate floor");
+        let old = previous.unwrap_or(&Value::Null);
         full["floor_percent"] = json!(
             full["floor_percent"]
                 .as_f64()
@@ -641,6 +643,16 @@ mod measurement {
             rows,
         })
     }
+    fn population_coverage(requested: usize, matched: usize, c: &Counts) -> Value {
+        assert!(matched <= requested);
+        let refused: u64 = c.refusals.values().sum();
+        assert_eq!(
+            c.runs() + refused,
+            matched as u64,
+            "every matched TSV start has a verdict"
+        );
+        json!({"requested":requested,"matched":matched,"unmatched":requested-matched,"runs":c.runs(),"refusals":refused,"returned":c.returned(),"reach_percent_of_requested":100.0*c.returned() as f64/requested.max(1) as f64})
+    }
     fn unmatched_reason(row: &Start, images: &[Value], skipped: &[Value]) -> String {
         if skipped
             .iter()
@@ -775,9 +787,11 @@ mod measurement {
     #[test]
     fn ratchets_denominators_activity_and_bless_are_falsifiable() {
         let old = json!({"gate":{"floor_percent":33.8,"images":[{"label":"a","key":"old","bucket":"system","columns":{"L-scratch +R22":{"reach_percent":50.0}}}]}});
-        assert_eq!(record_floor(&old, "gate").unwrap(), 33.8); // unknown DLL keys do not participate
-        assert!(record_floor(&json!({"gate":{}}), "gate").is_err());
-        assert_eq!(record_floor(&json!({}), "gate").unwrap(), 28.0);
+        assert_eq!(record_floor(Some(&old), "gate").unwrap(), 33.8); // unknown DLL keys do not participate
+        assert!(record_floor(Some(&json!({"gate":{}})), "gate").is_err());
+        assert!(record_floor(Some(&json!({})), "gate").is_err());
+        assert!(record_floor(Some(&Value::Null), "gate").is_err());
+        assert_eq!(record_floor(None, "gate").unwrap(), 28.0);
         let image = json!({"label":"a","key":"old","bucket":"system","selected":100,"columns":{"L-scratch +R22":{"runs":100,"reach_percent":46.9}}});
         assert_eq!(
             image_ratchets(&old["gate"], std::slice::from_ref(&image)).len(),
@@ -803,7 +817,7 @@ mod measurement {
         assert!(!bless_enabled(true, true));
         assert!(bless_enabled(false, true));
         let full = json!({"floor_percent":34.0,"images":[image],"totals":{},"seconds":123});
-        let blessed = blessed_system(full, &old);
+        let blessed = blessed_system(full, Some(&old));
         assert_eq!(blessed["gate"]["floor_percent"], 34.0);
         assert_eq!(blessed["full"]["floor_percent"], 34.0);
         assert!(blessed.get("selection").is_none());
@@ -846,6 +860,18 @@ mod measurement {
         assert!(parse_starts(&text.replace("count=2", "count=3")).is_err());
         assert!(parse_starts(&text.replace("\t1\ttrue\treturned", "\t0\ttrue\treturned")).is_err());
         assert!(parse_starts(&text.replace("\t64\t", "\t16\t")).is_err());
+        let mut c = Counts::default();
+        c.endings.insert("Returned".into(), 1);
+        assert_eq!(
+            population_coverage(2, 1, &c)["reach_percent_of_requested"],
+            50.0
+        );
+        c.refusals.insert("EnvironmentNotReady".into(), 1);
+        assert_eq!(
+            population_coverage(2, 2, &c)["reach_percent_of_requested"],
+            50.0
+        );
+        assert_eq!(population_coverage(2, 2, &c)["refusals"], 1);
     }
     fn prepared_or_skip<T, E: std::fmt::Display>(
         label: &str,
@@ -856,7 +882,9 @@ mod measurement {
         match result {
             Ok(value) => Some(value),
             Err(error) => {
-                skipped.push(json!({"label":label,"reason":format!("{stage}: {error}")}));
+                skipped.push(
+                    json!({"label":label,"stage":stage,"reason":format!("{stage}: {error}")}),
+                );
                 None
             }
         }
@@ -944,7 +972,8 @@ mod measurement {
         if let Some(dir) = &corpus {
             validate_record_destination(&record_file, dir).expect("record must be outside corpus");
         }
-        let old = read_record(&record_file, optional_record);
+        let previous_record = read_record(&record_file, optional_record);
+        let old = previous_record.as_ref().unwrap_or(&Value::Null);
         let starts = if let Some(path) = offline
             .then(|| std::env::var_os("RDEX_PROBE_REACH_STARTS"))
             .flatten()
@@ -980,7 +1009,7 @@ mod measurement {
                 Ok(process) => process,
                 Err(e) => {
                     skipped.push(
-                        json!({"label":path.display().to_string(),"reason":format!("open: {e:#}")}),
+                        json!({"label":path.file_name().unwrap_or_default().to_string_lossy(),"stage":"open","reason":format!("open: {e:#}")}),
                     );
                     continue;
                 }
@@ -1255,12 +1284,15 @@ mod measurement {
             if !offline && user_widths.len() != 2 {
                 violations.push("gate must measure both widths".into());
             }
-            let ratchet =
-                record_floor(&old, mode).expect("existing reach record must contain floor_percent");
+            let ratchet = record_floor(previous_record.as_ref(), mode)
+                .expect("existing reach record must contain floor_percent");
             violations.extend(image_ratchets(&old[mode], &images));
             violations.extend(denominator_violations(&images));
             for row in &skipped {
-                violations.push(format!("skipped image: {row}"));
+                violations.push(format!(
+                    "skipped image: {} ({})",
+                    row["label"], row["stage"]
+                ));
             }
             if primary.reach() + 1e-9 < ratchet {
                 violations.push(format!(
@@ -1300,7 +1332,19 @@ mod measurement {
                 ));
             }
         }
-        let value = json!({"per_image":limit,"violations":violations,"engine_stopped_cap_percent":1,"nested_review_threshold_percent":5,"seconds":seconds,"primary_reach_percent":primary.reach(),"floor_percent":if corpus.is_none() {Some(floor(primary.reach()))} else {None},"images":images,"skipped":skipped,"population_label":starts.as_ref().map(|s| format!("VectRE population @{}",s.commit)).unwrap_or_else(|| if corpus.is_some() { "rdex FunctionMap population, not comparable to VectRE's 27.3%".into() } else { "rdex FunctionMap system population".into() }),"population_header":starts.as_ref().map(|s| &s.header),"population_counts":starts.as_ref().map(|s|json!({"requested":s.rows.len(),"matched":matched_starts.len(),"unmatched":s.rows.len()-matched_starts.len()})),"per_start_verdicts":if starts.is_some(){Some(&start_results)}else{None},"unmatched_starts":starts.as_ref().map(|s| s.rows.iter().enumerate().filter(|(i,_)| !matched_starts.contains(i)).map(|(i,row)| json!({"row":i,"exe":row.exe,"rva":row.rva,"reason":unmatched_reason(row,&images,&skipped)})).collect::<Vec<_>>()),"totals":totals.iter().map(|(k,v)|(k.clone(),v.json())).collect::<BTreeMap<_,_>>()});
+        let mut value = json!({"per_image":limit,"violations":violations,"engine_stopped_cap_percent":1,"nested_review_threshold_percent":5,"seconds":seconds,"primary_reach_percent":primary.reach(),"floor_percent":if corpus.is_none() {Some(floor(primary.reach()))} else {None},"images":images,"skipped":if corpus.is_some(){skipped.clone()}else{skipped.iter().map(|row|json!({"label":row["label"],"stage":row["stage"]})).collect::<Vec<_>>()},"population_label":starts.as_ref().map(|s| format!("VectRE population @{}",s.commit)).unwrap_or_else(|| if corpus.is_some() { "rdex FunctionMap population, not comparable to VectRE's 27.3%".into() } else { "rdex FunctionMap system population".into() }),"population_header":starts.as_ref().map(|s| &s.header),"population_counts":starts.as_ref().map(|s|json!({"requested":s.rows.len(),"matched":matched_starts.len(),"unmatched":s.rows.len()-matched_starts.len()})),"per_start_verdicts":if starts.is_some(){Some(&start_results)}else{None},"unmatched_starts":starts.as_ref().map(|s| s.rows.iter().enumerate().filter(|(i,_)| !matched_starts.contains(i)).map(|(i,row)| json!({"row":i,"exe":row.exe,"rva":row.rva,"reason":unmatched_reason(row,&images,&skipped)})).collect::<Vec<_>>()),"totals":totals.iter().map(|(k,v)|(k.clone(),v.json())).collect::<BTreeMap<_,_>>()});
+        if let Some(starts) = &starts {
+            let mut coverage = BTreeMap::new();
+            for (name, c) in totals
+                .iter()
+                .filter(|(name, _)| name.starts_with("vectre combined "))
+            {
+                let summary = population_coverage(starts.rows.len(), matched_starts.len(), c);
+                eprintln!("COMMON POPULATION @{} {name}: {summary}", starts.commit);
+                coverage.insert(name, summary);
+            }
+            value["common_population_coverage"] = json!(coverage);
+        }
         if !nested_records.is_empty() {
             write_record(
                 &std::env::temp_dir().join("r21-s7fix-nested-runs.json"),
@@ -1326,7 +1370,10 @@ mod measurement {
                     offline,
                     "tracked blessing must be an offline full measurement"
                 );
-                write_record(&record_file, &blessed_system(value, &old));
+                write_record(
+                    &record_file,
+                    &blessed_system(value, previous_record.as_ref()),
+                );
             }
         }
         for violation in &violations {

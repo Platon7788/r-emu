@@ -2097,12 +2097,15 @@ pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
 
     for (which, process) in [("source", source_process), ("target", target_process)] {
         if process != CURRENT_PROCESS_HANDLE {
-            return Err(call.fail(format!(
-                "the {} process handle is {:#x} rather than the current-process pseudo-handle \
+            return Err(call.refuse(
+                super::ShimRefusalReason::UnknownObjectHandle,
+                format!(
+                    "the {} process handle is {:#x} rather than the current-process pseudo-handle \
                  {:#x}: this environment models one process, so a handle into another one names \
                  an object in an address space that does not exist here",
-                which, process, CURRENT_PROCESS_HANDLE
-            )));
+                    which, process, CURRENT_PROCESS_HANDLE
+                ),
+            ));
         }
     }
 
