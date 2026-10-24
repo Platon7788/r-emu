@@ -903,6 +903,47 @@ impl BridgeWalk {
     }
 }
 
+// Borrow the environment itself so recursive calls can reborrow it safely;
+// no pointer into movable exception state survives across a guest callback.
+#[derive(Clone, Copy)]
+enum ExceptionCounter {
+    DispatchNesting,
+    GuestCallDepth,
+}
+impl ExceptionCounter {
+    fn get(self, environment: &mut WindowsEnvironment) -> &mut usize {
+        match self {
+            Self::DispatchNesting => &mut environment.state.exceptions.dispatch_nesting,
+            Self::GuestCallDepth => &mut environment.state.exceptions.depth,
+        }
+    }
+}
+struct ExceptionCounterGuard<'a> {
+    environment: &'a mut WindowsEnvironment,
+    counter: ExceptionCounter,
+    previous: usize,
+}
+impl<'a> ExceptionCounterGuard<'a> {
+    fn enter(environment: &'a mut WindowsEnvironment, counter: ExceptionCounter) -> Self {
+        let value = counter.get(environment);
+        let previous = *value;
+        *value += 1;
+        Self {
+            environment,
+            counter,
+            previous,
+        }
+    }
+    fn environment(&mut self) -> &mut WindowsEnvironment {
+        self.environment
+    }
+}
+impl Drop for ExceptionCounterGuard<'_> {
+    fn drop(&mut self) {
+        *self.counter.get(self.environment) = self.previous;
+    }
+}
+
 impl ExceptionState {
     fn reset_in_flight(&mut self) {
         self.dispatch_frames.clear();
@@ -1968,10 +2009,17 @@ impl WindowsEnvironment {
                 "exception dispatch is nested MAX_DISPATCH_NESTING ({MAX_DISPATCH_NESTING}) deep and {record} would be the next: the handlers keep continuing a noncontinuable exception (each continue is answered with STATUS_NONCONTINUABLE_EXCEPTION, which they continue too) or keep faulting. Windows raises each STATUS_NONCONTINUABLE_EXCEPTION from inside its dispatcher, so there the guest's own stack grows with every nested raise until the thread's stack is exhausted (not measured here); this dispatcher re-dispatches in the first exception's context, so the guest stack does not grow, and the chain is refused here instead of exhausting the host's stack"
             )));
         }
-        self.state.exceptions.dispatch_nesting = nesting + 1;
-        let outcome = self.dispatch_at_this_nesting(engine, rest, record, context, context_flags);
-        self.state.exceptions.dispatch_nesting = nesting;
-        outcome
+        let mut nesting_guard =
+            ExceptionCounterGuard::enter(self, ExceptionCounter::DispatchNesting);
+        #[cfg(test)]
+        tests::panic_at_counter_scope(tests::CounterPanicPoint::Dispatch);
+        nesting_guard.environment().dispatch_at_this_nesting(
+            engine,
+            rest,
+            record,
+            context,
+            context_flags,
+        )
     }
 
     /// [`dispatch`](Self::dispatch)'s body, one nesting level in.
@@ -2820,59 +2868,68 @@ impl WindowsEnvironment {
         if let Some(active) = active {
             self.state.exceptions.chain_handlers.push(active);
         }
-        self.state.exceptions.depth = depth + 1;
-        let dispatch_site = self.state.run_records.dispatch_site;
+        let mut depth_guard = ExceptionCounterGuard::enter(self, ExceptionCounter::GuestCallDepth);
+        let environment = depth_guard.environment();
+        #[cfg(test)]
+        tests::panic_at_counter_scope(tests::CounterPanicPoint::GuestCall);
+        let dispatch_site = environment.state.run_records.dispatch_site;
         if let Some(record) = while_dispatching {
-            self.state.run_records.dispatch_site = Some(record.address);
-            if let Some(assist) = &mut self.state.run_records.assist {
+            environment.state.run_records.dispatch_site = Some(record.address);
+            if let Some(assist) = &mut environment.state.run_records.assist {
                 assist.guest_handler_dispatches += 1;
             }
         }
         let trace_index = while_dispatching.and_then(|record| {
-            self.state.run_records.assist.as_mut().and_then(|assist| {
-                if assist.handler_runs.len() >= assist.max_handler_runs {
-                    assist.handler_runs_truncated += 1;
-                    return None;
-                }
-                let index = assist.handler_runs.len();
-                assist.handler_runs.push(super::ProbeHandlerRun {
-                    code: record.code,
-                    flags: record.flags,
-                    information: record.information.clone(),
-                    fault: record.address,
-                    handler: function,
-                    depth: depth + 1,
-                    role,
-                    registration,
-                    returned: None,
-                    resumed: None,
-                    failed: false,
-                });
-                Some(index)
-            })
+            environment
+                .state
+                .run_records
+                .assist
+                .as_mut()
+                .and_then(|assist| {
+                    if assist.handler_runs.len() >= assist.max_handler_runs {
+                        assist.handler_runs_truncated += 1;
+                        return None;
+                    }
+                    let index = assist.handler_runs.len();
+                    assist.handler_runs.push(super::ProbeHandlerRun {
+                        code: record.code,
+                        flags: record.flags,
+                        information: record.information.clone(),
+                        fault: record.address,
+                        handler: function,
+                        depth: depth + 1,
+                        role,
+                        registration,
+                        returned: None,
+                        resumed: None,
+                        failed: false,
+                    });
+                    Some(index)
+                })
         });
-        let end = self.run_guest(engine, rest, function, sentinel, purpose);
+        let end = environment.run_guest(engine, rest, function, sentinel, purpose);
         if let Some(active) = active {
-            self.state
+            environment
+                .state
                 .exceptions
                 .chain_handlers
                 .retain(|entry| *entry != active);
         }
         if let Some(index) = trace_index {
             let returned = matches!(&end, Ok(RunEnd::Reached)).then(|| {
-                engine.reg_read(if self.is_x86() {
+                engine.reg_read(if environment.is_x86() {
                     Register::EAX
                 } else {
                     Register::RAX
                 })
             });
-            let resumed = self
+            let resumed = environment
                 .state
                 .exceptions
                 .landing
                 .as_ref()
                 .map(|landing| landing.context.registers.rip);
-            let trace = &mut self
+            let trace = &mut environment
                 .state
                 .run_records
                 .assist
@@ -2883,8 +2940,8 @@ impl WindowsEnvironment {
             trace.resumed = resumed;
             trace.failed = end.is_err();
         }
-        self.state.run_records.dispatch_site = dispatch_site;
-        self.state.exceptions.depth = depth;
+        environment.state.run_records.dispatch_site = dispatch_site;
+        drop(depth_guard);
 
         match end {
             Ok(RunEnd::Reached) => {
@@ -4318,6 +4375,119 @@ fn read_dispatcher_context(memory: &dyn MemoryTrait, address: u64) -> Result<Dis
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum CounterPanicPoint {
+        Dispatch,
+        GuestCall,
+    }
+    thread_local! {
+        static COUNTER_PANIC_POINT: std::cell::Cell<Option<CounterPanicPoint>> = const {
+            std::cell::Cell::new(None)
+        };
+    }
+    // One-shot, test-only panics before run_guest can catch and clean them up.
+    pub(super) fn panic_at_counter_scope(point: CounterPanicPoint) {
+        COUNTER_PANIC_POINT.with(|armed| {
+            if armed.get() == Some(point) {
+                armed.set(None);
+                panic!("counter scope panic: {point:?}");
+            }
+        });
+    }
+
+    fn plain_hooks_counter_panic_then_fresh_run(point: CounterPanicPoint) {
+        use crate::function_map::test_image::{CODE, build_file};
+        let file = build_file(
+            true,
+            &[(".text", 0x1000, CODE, vec![0xcc, 0xc3, 0xc3])],
+            &[],
+            0x1000,
+        );
+        let process = crate::pe_process::PeProcess::from_bytes("counter-panic.dll", &file).unwrap();
+        let mut executor = crate::FunctionExecutor::new(&process).unwrap();
+        executor.install_windows_environment().unwrap();
+        let start = process.image().base() + 0x1000;
+        let sentinel = executor.vm_context.layout.return_sentinel();
+        crate::CallingConvention::setup_fastcall(
+            &mut executor.vm_context,
+            vec![],
+            sentinel,
+            crate::ReturnKind::InRegister,
+        )
+        .unwrap();
+        if point == CounterPanicPoint::GuestCall {
+            executor
+                .environment
+                .as_mut()
+                .unwrap()
+                .state
+                .exceptions
+                .add_vectored(true, start + 2);
+        }
+        COUNTER_PANIC_POINT.with(|armed| {
+            assert!(armed.replace(Some(point)).is_none());
+        });
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tracer = crate::tracer::InstructionTracer::new(false);
+            let mut hooks = crate::ExecutionHooks::new(&process, &mut tracer, None)
+                .with_environment(executor.environment.as_mut().unwrap());
+            crate::ExecutionController::execute_with_hooks(
+                &mut executor.vm_context.engine,
+                start,
+                sentinel,
+                &mut hooks,
+            )
+        }))
+        .expect_err("the armed counter checkpoint must panic");
+        assert_eq!(
+            panic.downcast_ref::<String>().unwrap(),
+            &format!("counter scope panic: {point:?}")
+        );
+        COUNTER_PANIC_POINT.with(|armed| assert!(armed.get().is_none()));
+        let state = &mut executor.environment.as_mut().unwrap().state.exceptions;
+        assert_eq!(
+            (state.owned_runs, state.depth, state.dispatch_nesting),
+            (0, 0, 0),
+            "{point:?}"
+        );
+        // An abandoned walk can retain these collections even after the
+        // counters are restored. The next owned entry must clear all three.
+        let context = ThreadContext::new_x64(0, 0);
+        state.dispatch_frames.push(DispatchFrame {
+            frame: 0x1000,
+            owner_depth: 0,
+            context: context.clone(),
+        });
+        state.scope_bridges.push(ScopeBridge {
+            sentinel: nested_sentinel(1),
+            context,
+            owner_depth: 0,
+            frame: 0x1000,
+        });
+        state.chain_handlers.push((0x1000, 0, 0x800));
+        executor.reset_call_stack();
+        executor.execute_function(start + 1, vec![]).unwrap();
+        let state = &executor.environment.as_ref().unwrap().state.exceptions;
+        assert_eq!(
+            (state.owned_runs, state.depth, state.dispatch_nesting),
+            (0, 0, 0)
+        );
+        assert!(
+            state.dispatch_frames.is_empty()
+                && state.scope_bridges.is_empty()
+                && state.chain_handlers.is_empty()
+        );
+    }
+
+    #[test]
+    fn plain_hooks_dispatch_counter_recovers_from_a_panic_before_a_handler_run() {
+        plain_hooks_counter_panic_then_fresh_run(CounterPanicPoint::Dispatch);
+    }
+    #[test]
+    fn plain_hooks_guest_call_counter_recovers_from_a_panic_before_run_guest() {
+        plain_hooks_counter_panic_then_fresh_run(CounterPanicPoint::GuestCall);
+    }
 
     #[test]
     fn a_known_bridge_frame_never_reads_the_fallback_guest_context() {

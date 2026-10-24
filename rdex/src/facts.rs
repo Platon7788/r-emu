@@ -456,10 +456,10 @@
 //!   Only `probe_function` and `probe_function_with` require `oracle`;
 //!   the vocabulary is available without it. [`ProbeNameSource`] is the
 //!   probe's name witness; [`NameSource`] remains the function map's type.
-//!   RunError (+NoModel, non_exhaustive) and WinEnvState (non_exhaustive)
+//!   `rdex::winapi::RunError` (+NoModel, non_exhaustive) and
+//!   `rdex::winapi::WinEnvState` (non_exhaustive)
 //!   are declared breaks outside this facade, with construction/matching
 //!   guidance in `docs/VECTRE-HANDOFF.md`.
-//!
 //! * **What is not in it:** the test hook `cancel::reaper_backlog`
 //!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
 //!   version guards it), deeper payloads (the class and vtable ids inside a

@@ -3342,6 +3342,7 @@ mod oracle {
         let ours = module.guest_results(&guest);
         eprintln!("nested x64 GUEST: {ours:?}; outcome {guest_value:?}");
         if plain {
+            // The literal is the host's filter order up to the refused landing.
             assert_eq!(
                 ours.log_names(),
                 ["filter(inner)", "filter(inner)", "filter(outer)"]
