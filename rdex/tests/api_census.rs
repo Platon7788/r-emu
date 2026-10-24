@@ -217,7 +217,7 @@ fn population() -> &'static BTreeMap<String, String> {
 /// Same shape, and the same rule, as `NOT_A_HAND_WRITTEN_CHECK` in
 /// `remu64/tests/differential/census.rs`: a set that can be shortened quietly
 /// is a number that can be made flattering quietly, so the set is pinned by
-/// name in [`the_binaries_argued_out_of_the_count_are_exactly_this_one`] and a
+/// name in [`the_binaries_argued_out_of_the_count_are_exactly_these_two`] and a
 /// change to it needs the argument written beside it here.
 struct NotACheck {
     /// The test target's name — its file's stem under `rdex/tests/`.
@@ -228,26 +228,38 @@ struct NotACheck {
 
 /// The binaries argued out of the count.
 ///
-/// **One**, and the asymmetry with `remu64` — which had to argue out four — is
+/// **Two**, and the asymmetry with `remu64` — which had to argue out four — is
 /// itself a finding worth recording. `remu64`'s exclusions are whole-population
 /// sweeps: `isa_surface` builds and executes every claimed encoding from
 /// iced's own metadata, so leaving it in makes the answer zero by construction.
 /// Measured on this tree, `rdex` has no such harness on this surface. The
 /// closest thing is `win32_abi_test.rs`, which *enumerates* the shim set with
 /// `registered_abis()` — but what it does with each row is compare a stack
-/// discipline, and it calls only the handful it also names. The one exclusion
+/// discipline, and it calls only the handful it also names. The first exclusion
 /// below is this file itself, for the reason the census gives about its own
 /// child: the meter is not part of what it measures.
 ///
 /// [`PER_BINARY_UNNAMED_CEILING`] is what keeps that emptiness honest, because
-/// a sweep added tomorrow would not be on this list.
-const NOT_A_CHECK: &[NotACheck] = &[NotACheck {
-    binary: "api_census",
-    reason: "this file. It stands up an environment to read the population out \
-             of it and runs no guest code at all, so it calls nothing -- but a \
-             meter that counted itself would be one edit away from calling \
-             everything.",
-}];
+/// a sweep added tomorrow would not be on this list. Task R21's `probe_reach`
+/// was that sweep: the ceiling refused it (12 APIs called, none named) in the
+/// first gate over R21, and it is argued out below.
+const NOT_A_CHECK: &[NotACheck] = &[
+    NotACheck {
+        binary: "api_census",
+        reason: "this file. It stands up an environment to read the population out \
+                 of it and runs no guest code at all, so it calls nothing -- but a \
+                 meter that counted itself would be one edit away from calling \
+                 everything.",
+    },
+    NotACheck {
+        binary: "probe_reach",
+        reason: "a reach measurement, not a check of any API. It probes up to 400 \
+                 function starts in each shipped image and counts how many return; \
+                 which APIs those functions call is decided by the images, not by \
+                 the file, and no call's result is compared with anything. Counted, \
+                 it would mark whatever the corpus happens to call as checked.",
+    },
+];
 
 /// Every test target under `rdex/tests/`, less the ones [`NOT_A_CHECK`] argues
 /// out.
@@ -1144,12 +1156,12 @@ const PER_TEST_API_CEILING: usize = 10;
 /// crate over: a wave that wants to add or drop one writes the argument in
 /// [`NOT_A_CHECK`] and updates this list in the same change.
 #[test]
-fn the_binaries_argued_out_of_the_count_are_exactly_this_one() {
+fn the_binaries_argued_out_of_the_count_are_exactly_these_two() {
     let mut named: Vec<&str> = NOT_A_CHECK.iter().map(|n| n.binary).collect();
     named.sort_unstable();
     assert_eq!(
         named,
-        ["api_census"],
+        ["api_census", "probe_reach"],
         "the set of binaries argued out of `the_population_nothing_calls` changed. \
          Each one added makes the reported number smaller with no ratchet firing, \
          so the set is pinned here and a change to it needs the argument written \
@@ -1824,7 +1836,7 @@ fn the_population_nothing_calls() {
          somebody wrote about an API. Counting one as a check makes every API it \
          touches stop being 'called by nothing' without anybody deciding that. \
          Either argue it out in NOT_A_CHECK (and update \
-         `the_binaries_argued_out_of_the_count_are_exactly_this_one` in the same \
+         `the_binaries_argued_out_of_the_count_are_exactly_these_two` in the same \
          change), or raise this ceiling with the reason:\n{}",
         busiest.join("\n")
     );
@@ -1860,7 +1872,7 @@ fn the_population_nothing_calls() {
          rather than of a test somebody wrote about an API. Counting one as a \
          check makes every API it touches stop being 'called by nothing' without \
          anybody deciding that. Split it, argue it out in NOT_A_CHECK (and update \
-         `the_binaries_argued_out_of_the_count_are_exactly_this_one` in the same \
+         `the_binaries_argued_out_of_the_count_are_exactly_these_two` in the same \
          change), or raise this ceiling with the reason:\n{}",
         overloaded.join("\n")
     );
