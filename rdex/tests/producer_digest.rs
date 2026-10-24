@@ -220,6 +220,45 @@ fn an_absent_root_is_named_and_recorded() {
     let _ = std::fs::remove_dir_all(&at);
 }
 
+/// Every feature of rdex's `[features]` table, as `build.rs` sees it
+/// (`CARGO_FEATURE_<NAME>` lowercased), and whether this test was built
+/// with it. Task R21 S0 added `oracle`, which the gate builds, and this list
+/// did not hear of it: the first gate over R21 was red here.
+const FEATURES: [(&str, bool); 6] = [
+    ("cli", cfg!(feature = "cli")),
+    ("default", cfg!(feature = "default")),
+    ("oracle", cfg!(feature = "oracle")),
+    ("parallel", cfg!(feature = "parallel")),
+    ("pdb_symbols", cfg!(feature = "pdb-symbols")),
+    ("serde", cfg!(feature = "serde")),
+];
+
+/// The list above is rdex's `[features]` table, so a feature added there
+/// cannot leave the comparison below short of what the build hashed.
+#[test]
+fn the_feature_list_is_the_manifests() {
+    let manifest =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .expect("rdex/Cargo.toml");
+    let mut table = false;
+    let mut declared = Vec::new();
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            table = line == "[features]";
+        } else if table && !line.is_empty() && !line.starts_with('#') {
+            let name = line.split('=').next().unwrap_or("").trim();
+            declared.push(name.replace('-', "_"));
+        }
+    }
+    declared.sort();
+    let listed: Vec<String> = FEATURES.iter().map(|(name, _)| name.to_string()).collect();
+    assert_eq!(
+        listed, declared,
+        "tests/producer_digest.rs's FEATURES is not rdex's [features] table: a feature build.rs hashes would be missing from the comparison"
+    );
+}
+
 /// The digest the build compiled in is the one this tree gives now, with
 /// the features this test was built with: no input the build reads is left
 /// out of `producer_digest.rs`, and nothing unrepeatable (a time, a path)
@@ -228,13 +267,7 @@ fn an_absent_root_is_named_and_recorded() {
 fn the_compiled_digest_is_the_digest_of_this_tree() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut features = Vec::new();
-    for (name, on) in [
-        ("cli", cfg!(feature = "cli")),
-        ("default", cfg!(feature = "default")),
-        ("parallel", cfg!(feature = "parallel")),
-        ("pdb_symbols", cfg!(feature = "pdb-symbols")),
-        ("serde", cfg!(feature = "serde")),
-    ] {
+    for (name, on) in FEATURES {
         if on {
             features.push(name.to_string());
         }
