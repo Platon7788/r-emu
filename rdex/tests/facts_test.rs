@@ -26,11 +26,13 @@
 //! Everything a looser parser would get wrong is refused by line number
 //! instead of guessed: a glob (`*`, whose set changes when the module
 //! changes, without this file changing), a name that is a `pub mod` of the
-//! module it is taken from (a glob in effect), a rename (`as`), an attribute
-//! (`#[cfg]` makes the compiled set depend on features), a `pub fn` /
+//! module it is taken from (a glob in effect), a rename (`as`), any attribute
+//! except the exact oracle guard on the two R21 execution doors, a `pub fn` /
 //! `pub type` / `pub mod` (a second API instead of a re-export), a
-//! `self`/`super` path. So the parsed set is the compiled set, and the
-//! compiler has already checked that each path resolves.
+//! `self`/`super` path. The inventory describes the feature-complete set; the
+//! compiler checks each path in its feature shape. The inventory includes
+//! both oracle execution doors; the non-oracle compiled facade omits exactly
+//! those two, and the all-target clippy checks compile both shapes.
 //!
 //! # What goes red
 //!
@@ -193,6 +195,7 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
     let mut names = BTreeSet::new();
     let mut version = None;
     let mut open: Option<(usize, String)> = None;
+    let mut oracle_doors = false;
     for (index, raw) in source.lines().enumerate() {
         let line = index + 1;
         let text = raw.trim();
@@ -205,6 +208,18 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
             Some(_) => {}
             None if text.is_empty() || text.starts_with("//") => continue,
             None => {
+                if text == r#"#[cfg(feature = "oracle")]"# {
+                    if oracle_doors {
+                        return Err(format!("line {line}: duplicate oracle guard"));
+                    }
+                    oracle_doors = true;
+                    continue;
+                }
+                if oracle_doors && !text.starts_with("pub use ") {
+                    return Err(format!(
+                        "line {line}: oracle guard must apply to the R21 execution doors"
+                    ));
+                }
                 if let Some(rest) = text.strip_prefix("pub const FACTS_VERSION: u32 = ") {
                     let number = rest
                         .strip_suffix(';')
@@ -237,7 +252,29 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
         if text.ends_with(';') {
             let (start, statement) = open.take().expect("a statement is open");
             let statement = statement.replace("{ ", "{").replace(" }", "}");
-            for path in parse_use(&statement, start, submodules)? {
+            let items = parse_use(&statement, start, submodules)?;
+            if oracle_doors {
+                let expected = BTreeSet::from([
+                    "function_probe::probe_function",
+                    "function_probe::probe_function_with",
+                ]);
+                if items.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected {
+                    return Err(format!(
+                        "line {start}: oracle guard is only allowed on both R21 execution doors"
+                    ));
+                }
+                oracle_doors = false;
+            } else if items.iter().any(|p| {
+                matches!(
+                    p.as_str(),
+                    "function_probe::probe_function" | "function_probe::probe_function_with"
+                )
+            }) {
+                return Err(format!(
+                    "line {start}: R21 execution doors require the oracle guard"
+                ));
+            }
+            for path in items {
                 let name = path
                     .rsplit("::")
                     .next()
@@ -254,6 +291,9 @@ fn parse_facade(source: &str, submodules: Submodules) -> Result<Facade, String> 
         return Err(format!(
             "line {start}: a `pub use` that never ends with `;`"
         ));
+    }
+    if oracle_doors {
+        return Err("dangling oracle guard".into());
     }
     let version = version.ok_or("no `pub const FACTS_VERSION: u32 = N;` line")?;
     Ok(Facade { paths, version })
@@ -866,6 +906,34 @@ fn a_record_line_the_grammar_does_not_know_is_refused_not_a_panic() {
     }
     let no_baseline = RECORD_V1.replace(&format!("baseline: {BASE}\n"), "");
     assert!(red(SOURCE_V1, &no_baseline).contains("has no `baseline:` line"));
+}
+
+#[test]
+fn only_the_two_r21_execution_doors_may_have_an_oracle_guard() {
+    let source = "pub const FACTS_VERSION: u32 = 29;\n#[cfg(feature = \"oracle\")]\npub use crate::function_probe::{probe_function, probe_function_with};\n";
+    let submodules = |_: &str| Ok(BTreeSet::new());
+    assert_eq!(parse_facade(source, &submodules).unwrap().paths.len(), 2);
+    assert!(
+        parse_facade(
+            &source.replace("probe_function_with", "ProbeInput"),
+            &submodules
+        )
+        .is_err()
+    );
+    assert!(
+        parse_facade(
+            &source.replace("#[cfg(feature = \"oracle\")]\n", ""),
+            &submodules
+        )
+        .is_err()
+    );
+    assert!(
+        parse_facade(
+            "pub const FACTS_VERSION: u32 = 29;\n#[cfg(feature = \"oracle\")]",
+            &submodules
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -187,6 +187,9 @@ pub enum NameSource {
     },
 }
 
+/// The probe's import-name witness, distinct from the function map's NameSource.
+pub use NameSource as ProbeNameSource;
+
 /// Why a dump slot has no name.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

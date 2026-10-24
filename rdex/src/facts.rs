@@ -464,6 +464,16 @@
 //!
 //! # The version, and the instrument behind it
 //!
+//! * **Since version 29 (R21):** one-function probing, its input, report,
+//!   provenance, import bindings, bounded handler trace and refusals; the
+//!   sentinel helpers, limits and diagnostic codes (78 additive items).
+//!   Only `probe_function` and `probe_function_with` require `oracle`;
+//!   the vocabulary is available without it. [`ProbeNameSource`] is the
+//!   probe's name witness; [`NameSource`] remains the function map's type.
+//!   RunError (+NoModel, non_exhaustive) and WinEnvState (non_exhaustive)
+//!   are declared breaks outside this facade, with construction/matching
+//!   guidance in `docs/VECTRE-HANDOFF.md`.
+//!
 //! `rdex/facts.recorded` is this module's history: one
 //! `version N additive <date>` or `version N breaking: <why>` block per
 //! version, each with the `rdex/semver-baseline.rev` it was written against
@@ -502,8 +512,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 28);`.
-pub const FACTS_VERSION: u32 = 28;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 29);`.
+pub const FACTS_VERSION: u32 = 29;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -821,3 +831,35 @@ pub use crate::crt_helpers::{
     RunEnding, RunInputs, RunLimit, ShapeEvidence, SpEffect, StackTouch, crt_helpers,
 };
 pub use crate::limits::{MAX_CRT_HELPER_CANDIDATES_PER_SHAPE, MAX_CRT_HELPER_STEPS_PER_IMAGE};
+
+// One function on explicit synthetic inputs (R21).
+pub use crate::diagnostics::{
+    PROBE_CALLS_TRUNCATED, PROBE_CONTINUE_REFUSED, PROBE_CONTINUED_UNCHECKED,
+    PROBE_CONTRACT_REFUSED, PROBE_CRT_CONTRACT_APPLIED, PROBE_ENGINE_STOPPED,
+    PROBE_ENVIRONMENT_REFUSED, PROBE_MODULE_UNREADABLE, PROBE_SHIM_REFUSED, PROBE_STEP_LIMIT,
+    PROBE_STOPPED_AT_UNBOUND_SLOT, PROBE_STOPPED_AT_UNMODELLED_IMPORT, PROBE_WORK_LIMIT,
+    PROBE_WRITES_TRUNCATED,
+};
+pub use crate::function_probe::{
+    ARG_SLOT_BASE, BoundAs, CallModel, EngineStopKind, EngineStopReason, EnvironmentCause,
+    EnvironmentRefusal, FileIdentity, FileKey, HOME_SLOT_BASE, ImportPops, NameAgreement,
+    PopSource, ProbeAbi, ProbeArg, ProbeCall, ProbeEnding, ProbeEnvironment, ProbeImportSlot,
+    ProbeInput, ProbeLimitName, ProbeLimits, ProbeNameSource, ProbeOptions, ProbeRefusal,
+    ProbeReport, ProbeSentinels, Provenance, RegisterFile, RegisterProvenance, SCRATCH_SLOTS,
+    STACK_SLOT_BASE, SentinelKind, SlotBinding, UnboundReason, UnmodelledPolicy, WorkBound,
+    WriteRange, WriteRegion, plain_sentinel, scratch_pointer, xmm_sentinel,
+};
+pub use crate::limits::{
+    PROBE_MAX_ACCESSES, PROBE_MAX_ACCESSES_CEILING, PROBE_MAX_ARG_SLOTS, PROBE_MAX_BYTES_WRITTEN,
+    PROBE_MAX_BYTES_WRITTEN_CEILING, PROBE_MAX_CALLS_RECORDED, PROBE_MAX_CALLS_RECORDED_CEILING,
+    PROBE_MAX_FORWARD_HOPS, PROBE_MAX_STACK_WORDS, PROBE_MAX_STEPS, PROBE_MAX_STEPS_CEILING,
+    PROBE_MAX_UNCHECKED_CALLS, PROBE_MAX_WRITES_RECORDED, PROBE_MAX_WRITES_RECORDED_CEILING,
+    PROBE_POP_DECODE_MAX_INSTRUCTIONS,
+};
+pub use crate::winapi::{
+    HandlerRegistration, HandlerRole, ProbeHandlerRun, ShimRefusalReason,
+    UnsupportedInstructionKind,
+};
+// Execution is opt-in; the vocabulary above is available in every shape.
+#[cfg(feature = "oracle")]
+pub use crate::function_probe::{probe_function, probe_function_with};
