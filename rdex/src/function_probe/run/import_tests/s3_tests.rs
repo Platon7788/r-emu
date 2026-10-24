@@ -848,28 +848,148 @@ fn far_transfer_refusal_is_an_unsupported_instruction_not_a_fourth_channel() {
 #[test]
 fn absent_get_module_handles_return_null_inside_probes() {
     for wide in [false, true] {
-        for (api, args) in [
-            ("GetModuleHandleW", vec![ProbeArg::Sentinel]),
-            (
-                "GetModuleHandleExW",
-                vec![ProbeArg::Int(0), ProbeArg::Sentinel, ProbeArg::Sentinel],
-            ),
-            (
-                "GetModuleHandleExW",
-                vec![ProbeArg::Int(4), ProbeArg::Int(0x12345), ProbeArg::Sentinel],
-            ),
+        for (api, mode) in [
+            ("GetModuleHandleW", 0),
+            ("GetModuleHandleExW", 1),
+            ("GetModuleHandleExW", 2),
         ] {
             let blob = imports(wide, &[api]);
             let mut code = vec![];
             call(&mut code, wide, blob.slot_of(api), true);
             let p = file(wide, &blob, code);
             let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+            let name = base(wide) + 0x2f00;
+            let out = env.state.arena_base + 82 * 0x2000 + 0x800;
+            let bytes: Vec<u8> = "absent.dll"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            env.state.engine().memory.write_code(name, &bytes).unwrap();
+            env.state
+                .engine()
+                .memory
+                .write_code(out, &[0xff; 8])
+                .unwrap();
+            let (teb, layout) = {
+                let state = env.state.win_state();
+                (state.teb, state.teb_layout)
+            };
+            crate::winapi::last_error::set(env.state.engine(), &layout, teb, 999).unwrap();
+            env.state.retake_snapshot();
+            let args = match mode {
+                0 => vec![ProbeArg::Int(name)],
+                1 => vec![ProbeArg::Int(0), ProbeArg::Int(name), ProbeArg::Int(out)],
+                _ => vec![ProbeArg::Int(4), ProbeArg::Int(0x12345), ProbeArg::Int(out)],
+            };
             let r = probe_function(&mut env, &input(&p).with_args(args)).unwrap();
-            assert_eq!(r.ending, ProbeEnding::Returned);
+            assert_eq!(
+                r.ending,
+                ProbeEnding::Returned,
+                "wide={wide}, api={api}, mode={mode}"
+            );
             assert_eq!(r.regs_after.gpr[0], 0);
+            assert_eq!(
+                crate::winapi::last_error::get(env.state.engine(), &layout, teb).unwrap(),
+                126
+            );
+            if mode != 0 {
+                let value = if wide {
+                    env.state.engine().memory.read_u64(out).unwrap()
+                } else {
+                    u64::from(env.state.engine().memory.read_u32(out).unwrap())
+                };
+                assert_eq!(
+                    value, 0,
+                    "GetModuleHandleEx must clear the nonzero output HMODULE"
+                );
+            }
         }
     }
 }
+
+#[test]
+fn an_always_faulting_x64_filter_stops_at_the_guest_call_depth_bound() {
+    let (p, table) = filter_environment_code(&[0x31, 0xc0, 0xf7, 0xf0]);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    install_filter(&mut env, &table);
+    let report = probe_function(&mut env, &input(&p)).unwrap();
+    match report.ending {
+        ProbeEnding::EngineStopped { reason, .. } => {
+            assert_eq!(reason.kind, EngineStopKind::Hook);
+            assert!(
+                reason.message.contains("guest calls are nested 16 deep"),
+                "{}",
+                reason.message
+            );
+        }
+        other => panic!("depth bound must refuse the recursion: {other:?}"),
+    }
+    assert!(
+        env.state
+            .win_state()
+            .run_records
+            .handler_registration
+            .is_none()
+    );
+    assert!(env.state.win_state().run_records.handler_role.is_none());
+}
+
+#[test]
+fn source_error_ids_survive_wrapping_and_do_not_match_equal_messages() {
+    use crate::winapi::probe_assist::{RunRecords, source_error_id, source_error_message};
+    let mut records = RunRecords::default();
+    let (first, id) = records.tag_error(remu64::EmulatorError::HookError("same message".into()));
+    let (second, other) =
+        records.tag_error(remu64::EmulatorError::HookError("same message".into()));
+    assert_ne!(id, other);
+    assert_eq!(source_error_message(&first), source_error_message(&second));
+    assert_ne!(source_error_id(&first), source_error_id(&second));
+    assert_eq!(source_error_id(&id.wrap("new diagnostic text")), Some(id));
+    assert_eq!(
+        source_error_id(&remu64::EmulatorError::HookError("same message".into())),
+        None
+    );
+}
+
+#[test]
+fn a_nonprobe_model_refusal_has_no_invented_zero_call_site() {
+    let blob = imports(true, &["GetModuleHandleW"]);
+    let name = base(true) + 0x2f00;
+    let mut code = vec![0x48, 0xb9];
+    code.extend_from_slice(&name.to_le_bytes());
+    call(&mut code, true, blob.slot_of("GetModuleHandleW"), true);
+    let process = file(true, &blob, code);
+    let mut executor = FunctionExecutor::new(&process).unwrap();
+    executor.install_windows_environment().unwrap();
+    executor.bind_pe_imports(process.image()).unwrap();
+    let bytes: Vec<u8> = "api-ms-win-unknown-contract-l1-1-0.dll"
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_code(name, &bytes)
+        .unwrap();
+    assert!(
+        executor
+            .execute_function(process.image().base() + 0x1000, vec![])
+            .is_err()
+    );
+    let refusal = executor
+        .windows_environment()
+        .unwrap()
+        .state()
+        .run_records
+        .shim_refusal
+        .as_ref()
+        .unwrap();
+    assert_eq!(refusal.at, None);
+}
+
 #[test]
 fn returned_wins_over_caught_refusal_and_success_clears_it() {
     for wide in [false, true] {
@@ -1077,7 +1197,8 @@ fn stale_source_records_cannot_replace_returned_or_an_unrelated_engine_error() {
                         "earlier instruction".into(),
                         crate::winapi::UnsupportedInstructionKind::NotImplemented,
                     ));
-                    records.unsupported_error = Some("earlier engine error".into());
+                    records.unsupported_error =
+                        crate::winapi::probe_assist::source_error_id(&_caught);
                     if unrelated {
                         Err(remu64::EmulatorError::HookError(
                             "later unrelated error".into(),

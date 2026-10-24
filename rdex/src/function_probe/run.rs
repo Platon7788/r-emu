@@ -1078,15 +1078,15 @@ impl<'p> EnvState<'p> {
             }
         } else if let Some(ending) = typed_stop {
             ending
-        } else if let Some(refusal) = records.shim_refusal.as_ref().filter(|r| matches!(&outcome, Err(RunError::Engine(error)) if error.to_string() == r.error)) {
+        } else if let Some(refusal) = records.shim_refusal.as_ref().filter(|r| matches!(&outcome, Err(RunError::Engine(error)) if crate::winapi::probe_assist::source_error_id(error) == Some(r.error))) {
             ProbeEnding::ShimRefused {
-                at: refusal.at,
+                at: refusal.at.unwrap_or(work.site.get()),
                 api: refusal.api.clone(),
                 reason: refusal.reason,
             }
-        } else if let Some(unhandled) = records.nested_unhandled.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.nested_error.as_deref() == Some(error.to_string().as_str()))) {
+        } else if let Some(unhandled) = records.nested_unhandled.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.nested_error.is_some() && records.nested_error == crate::winapi::probe_assist::source_error_id(error))) {
             ending_of_unhandled(unhandled, engine)
-        } else if let Some((at, mnemonic, kind)) = records.unsupported.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.unsupported_error.as_deref() == Some(error.to_string().as_str()))) {
+        } else if let Some((at, mnemonic, kind)) = records.unsupported.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.unsupported_error.is_some() && records.unsupported_error == crate::winapi::probe_assist::source_error_id(error))) {
             ProbeEnding::UnsupportedInstruction {
                 at: at.unwrap_or(work.site.get()),
                 mnemonic: mnemonic.clone(),
@@ -1157,7 +1157,10 @@ impl<'p> EnvState<'p> {
                             }
                             _ => EngineStopKind::Other,
                         },
-                        message: error.to_string(),
+                        message: match &error {
+                            RunError::Engine(error) => crate::winapi::probe_assist::source_error_message(error),
+                            other => other.to_string(),
+                        },
                     },
                 },
             }
@@ -1808,6 +1811,25 @@ pub fn probe_function(
     probe_function_with(env, input, &ProbeOptions::new())
 }
 
+struct ProbeCancelGuard<'a, 'p> {
+    state: &'a mut EnvState<'p>,
+}
+
+impl Drop for ProbeCancelGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(environment) = self.state.executor.environment.as_mut() {
+            environment.state_mut().run_records.work = None;
+            environment.state_mut().run_records.assist = None;
+        }
+        if let Some(catalog) = &self.state.pop_catalog {
+            catalog
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .cancel = None;
+        }
+    }
+}
+
 /// Run the function `input` names once, from the environment's snapshot,
 /// and report what the run did (§2.3). A cancel is a refusal, never a
 /// partial report: the probe is asked at the door, every 64 steps, and every
@@ -1823,18 +1845,14 @@ pub fn probe_function_with(
         return Err(ProbeRefusal::Cancelled);
     }
     let process = env.process;
-    let result = env
+    // The catalog is reusable; the callback belongs to this call, including
+    // when guest hooks or the callback panic.
+    let guard = ProbeCancelGuard {
+        state: &mut env.state,
+    };
+    guard
         .state
-        .probe(process, &env.slots, input, &checkpoint, options);
-    // The reusable pop catalog belongs to the environment, the callback to
-    // this call. Retaining it would retain a closed tab's captured state.
-    if let Some(catalog) = &env.state.pop_catalog {
-        catalog
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .cancel = None;
-    }
-    result
+        .probe(process, &env.slots, input, &checkpoint, options)
 }
 
 struct Hit {

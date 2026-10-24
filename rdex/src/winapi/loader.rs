@@ -346,15 +346,7 @@ fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
     }
 }
 
-/// Look up a module, reporting absence as `NULL` **with
-/// `ERROR_MOD_NOT_FOUND`** the way `GetModuleHandle` does.
-///
-/// The last-error half was missing. `GetModuleHandleW` is documented as
-/// returning `NULL` on failure and nothing else, so the shim returned nothing
-/// else — but the host sets `ERROR_MOD_NOT_FOUND`, measured, and code that
-/// probes for an optional module routinely reads it to tell "not loaded" from
-/// "you passed me something malformed". A stale last error there is a wrong
-/// answer arriving through the side door.
+/// Resolve a lookup name without assigning last error for an absent module.
 fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> Result<Option<u64>> {
     let found = call
         .state()
@@ -368,6 +360,15 @@ fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> Result<Option<u64>> {
     }
     Ok(found)
 }
+/// Look up a module, reporting absence as `NULL` **with
+/// `ERROR_MOD_NOT_FOUND`** the way `GetModuleHandle` does.
+///
+/// The last-error half was missing. `GetModuleHandleW` is documented as
+/// returning `NULL` on failure and nothing else, so the shim returned nothing
+/// else — but the host sets `ERROR_MOD_NOT_FOUND`, measured, and code that
+/// probes for an optional module routinely reads it to tell "not loaded" from
+/// "you passed me something malformed". A stale last error there is a wrong
+/// answer arriving through the side door.
 fn resolve_reporting_absence(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
     match resolve_optional(call, name)? {
         Some(base) => Ok(base),

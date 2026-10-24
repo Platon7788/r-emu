@@ -3277,6 +3277,325 @@ mod oracle {
         assert_eq!(guest_value.unwrap(), host_value, "nested filter outcome");
     }
 
+    /// A's filter faults while B owns the eventual landing. Measure before
+    /// comparing: ownership and the termination pass are host observations.
+    fn outer_function_after_faulting_filter(with_finally: bool, edit_record: bool) {
+        use remu64::memory::MemoryTrait as _;
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let arena = Arena::new(44 + u64::from(with_finally) + 2 * u64::from(edit_record));
+        let mut guest = Guest::bare(&arena);
+        let mut builder = ModuleBuilder::new(&arena, &mut guest);
+        let results = builder.results();
+        let (thunk, slots) = builder.code(|a| {
+            let mut slot = a.create_label();
+            let mut full = a.create_label();
+            a.mov(rax, results)?;
+            a.mov(r11, qword_ptr(rax + 0x400))?;
+            a.cmp(r11, 8)?;
+            a.jae(full)?;
+            a.inc(qword_ptr(rax + 0x400))?;
+            a.imul_3(r11, r11, 24)?;
+            a.mov(r10, qword_ptr(r8 + 0xf8))?;
+            a.mov(qword_ptr(rax + r11 + 0x408), r10)?;
+            a.mov(r10, qword_ptr(r9 + 0x28))?;
+            a.mov(r10, qword_ptr(r10 + 0xf8))?;
+            a.mov(qword_ptr(rax + r11 + 0x410), r10)?;
+            a.mov(r10d, dword_ptr(rcx + 4))?;
+            a.mov(qword_ptr(rax + r11 + 0x418), r10)?;
+            a.set_label(&mut full)?;
+            a.jmp(qword_ptr(slot))?;
+            a.set_label(&mut slot)?;
+            a.dq(&[0])?;
+            Ok(vec![slot])
+        });
+        let (thunk_rva, slot) = (builder.rva(thunk), slots[0]);
+        let a_frame = guarded(&mut builder, |a| {
+            a.xor(ecx, ecx)?;
+            a.mov(dword_ptr(rcx), 1)
+        });
+        let (faulting, _) = builder.code(|a| {
+            let mut search = a.create_label();
+            log(a, results, TAG_FILTER_INNER)?;
+            record_pointers(a, results)?;
+            a.mov(r11, qword_ptr(rax + HITS))?;
+            a.mov(r10, qword_ptr(rax + FLAGS))?;
+            a.mov(qword_ptr(rax + r11 * 8 + 0x1a0), r10)?;
+            a.inc(qword_ptr(rax + HITS))?;
+            a.cmp(qword_ptr(rax + HITS), 1)?;
+            a.jne(search)?;
+            a.xor(r10d, r10d)?;
+            a.mov(dword_ptr(r10), 1)?;
+            a.set_label(&mut search)?;
+            if edit_record {
+                // record_pointers leaves r8 pointing at EXCEPTION_RECORD.
+                a.mov(qword_ptr(r8 + 0x20), 0x1234_5678)?;
+            }
+            a.xor(eax, eax)?;
+            a.ret()?;
+            Ok(vec![])
+        });
+        let mut a_scopes = Vec::new();
+        if with_finally {
+            let termination = finally(&mut builder);
+            a_scopes.push(Scope {
+                begin: builder.rva(a_frame.try_begin),
+                end: builder.rva(a_frame.try_end),
+                handler: builder.rva(termination),
+                jump_target: 0,
+            });
+        }
+        a_scopes.push(Scope {
+            begin: builder.rva(a_frame.try_begin),
+            end: builder.rva(a_frame.try_end),
+            handler: builder.rva(faulting),
+            jump_target: builder.rva(a_frame.landing),
+        });
+        builder.function(
+            a_frame.function,
+            a_frame.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scope_table(&a_scopes)))),
+        );
+        let b_frame = guarded(&mut builder, |a| {
+            a.mov(rax, a_frame.function)?;
+            a.call(rax)
+        });
+        let outer = filter(&mut builder, TAG_FILTER_OUTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[Scope {
+            begin: builder.rva(b_frame.try_begin),
+            end: builder.rva(b_frame.try_end),
+            handler: builder.rva(outer),
+            jump_target: builder.rva(b_frame.landing),
+        }]);
+        builder.function(
+            b_frame.function,
+            b_frame.end,
+            guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
+        );
+        let module = builder.finish(thunk_rva, slot);
+        module.clear_results(&arena, &mut guest);
+        let host_value = run_host(&module, &arena, b_frame.function);
+        let theirs = module.host_results(&arena);
+        let host_flags = [
+            arena.host_u64(results + 0x1a0),
+            arena.host_u64(results + 0x1a8),
+        ];
+        eprintln!(
+            "S8fix x64 HOST finally={with_finally} edit={edit_record}: {theirs:?}; inner flags={host_flags:?}; returned={host_value}"
+        );
+        assert_eq!(host_value, 7);
+        let count = arena.host_u64(results + 0x400);
+        let contexts: Vec<_> = (0..count)
+            .map(|i| {
+                [
+                    arena.host_u64(results + 0x408 + i * 24),
+                    arena.host_u64(results + 0x410 + i * 24),
+                    arena.host_u64(results + 0x418 + i * 24),
+                ]
+            })
+            .collect();
+        eprintln!("S8fix x64 HOST [Context.Rip, Dispatcher.Context.Rip, flags]: {contexts:x?}");
+        module.clear_results(&arena, &mut guest);
+        let value = run_guest(&module, &mut guest, b_frame.function);
+        let ours = module.guest_results(&guest);
+        let count = guest
+            .executor
+            .vm_context
+            .engine
+            .memory
+            .read_u64(results + 0x400)
+            .unwrap();
+        let our_contexts: Vec<_> = (0..count)
+            .map(|i| {
+                [
+                    guest
+                        .executor
+                        .vm_context
+                        .engine
+                        .memory
+                        .read_u64(results + 0x408 + i * 24)
+                        .unwrap(),
+                    guest
+                        .executor
+                        .vm_context
+                        .engine
+                        .memory
+                        .read_u64(results + 0x410 + i * 24)
+                        .unwrap(),
+                    guest
+                        .executor
+                        .vm_context
+                        .engine
+                        .memory
+                        .read_u64(results + 0x418 + i * 24)
+                        .unwrap(),
+                ]
+            })
+            .collect();
+        eprintln!(
+            "S8fix x64 GUEST [Context.Rip, Dispatcher.Context.Rip, flags]: {our_contexts:x?}"
+        );
+        assert_eq!(
+            our_contexts.len(),
+            contexts.len(),
+            "language-handler invocation count"
+        );
+        for (ours, host) in our_contexts.iter().zip(&contexts) {
+            assert_eq!(
+                (ours[0], ours[2]),
+                (host[0], host[2]),
+                "handler fault/unwind context and flags"
+            );
+            if (module.base..module.base + 0x10000).contains(&host[1]) {
+                assert_eq!(
+                    ours[1], host[1],
+                    "Dispatcher.ContextRecord is the virtual-unwind caller, not always the fault"
+                );
+            } else {
+                assert_eq!(
+                    ours[1],
+                    guest.executor.vm_context.layout.return_sentinel(),
+                    "the outer caller is native test code or the guest executor sentinel"
+                );
+            }
+        }
+        eprintln!(
+            "S8fix x64 GUEST finally={with_finally} edit={edit_record}: {ours:?}; returned={value:?}"
+        );
+        assert_eq!(ours.log_names(), theirs.log_names(), "frame order/landing");
+        assert_eq!(ours.finally_count, theirs.finally_count, "termination pass");
+        assert_eq!(ours.information, theirs.information, "ContinueSearch edits");
+        assert_eq!(ours.flags, theirs.flags, "outer flags");
+        let memory = &guest.executor.vm_context.engine.memory;
+        assert_eq!(
+            [
+                memory.read_u64(results + 0x1a0).unwrap(),
+                memory.read_u64(results + 0x1a8).unwrap()
+            ],
+            host_flags
+        );
+        assert_eq!(value.unwrap(), host_value, "landing belongs to B");
+        assert!(
+            !guest
+                .executor
+                .windows_environment()
+                .unwrap()
+                .state()
+                .exceptions
+                .has_pending_landing()
+        );
+    }
+
+    #[test]
+    fn caller_except_lands_after_a_callees_filter_faults_native() {
+        outer_function_after_faulting_filter(false, false);
+    }
+
+    #[test]
+    fn callee_finally_runs_when_a_faulting_filter_lands_in_its_caller_native() {
+        outer_function_after_faulting_filter(true, false);
+    }
+
+    #[test]
+    fn continue_search_edits_survive_a_nested_frame_boundary_native() {
+        outer_function_after_faulting_filter(false, true);
+    }
+
+    #[test]
+    fn guest_written_context_bridge_cycles_are_refused_by_name() {
+        for two in [false, true] {
+            let arena = Arena::new(48 + u64::from(two));
+            let mut guest = Guest::bare(&arena);
+            let specific = guest.trampoline("__C_specific_handler");
+            let mut builder = ModuleBuilder::new(&arena, &mut guest);
+            let base = builder.base();
+            let (thunk, slot) = builder.handler_thunk();
+            let record = base + 0x8000;
+            let dc = base + 0x8100;
+            let ctx = base + 0x8200;
+            let dc2 = base + 0x8800;
+            let ctx2 = base + 0x8900;
+            let scopes = base + 0x9000;
+            let scopes2 = base + 0x9100;
+            let (fault, _) = builder.code(|a| {
+                a.xor(eax, eax)?;
+                a.mov(dword_ptr(rax), 1)?;
+                a.ret()?;
+                Ok(vec![])
+            });
+            let (second, _) = builder.code(|a| {
+                a.sub(rsp, 0x28)?;
+                a.mov(rax, ctx2)?;
+                a.mov(r10, 0xffff_8000_0001_0010u64)?;
+                a.mov(qword_ptr(rax + 0xf8), r10)?;
+                a.mov(qword_ptr(rax + 0x98), rsp)?;
+                a.mov(rcx, record)?;
+                a.mov(rdx, rsp)?;
+                a.mov(r8, ctx2)?;
+                a.mov(r9, dc2)?;
+                a.mov(rax, specific)?;
+                a.call(rax)?;
+                a.add(rsp, 0x28)?;
+                a.ret()?;
+                Ok(vec![])
+            });
+            let (entry, _) = builder.code(|a| {
+                a.sub(rsp, 0x28)?;
+                a.mov(rax, ctx)?;
+                a.mov(
+                    r10,
+                    if two {
+                        0xffff_8000_0001_0020u64
+                    } else {
+                        0xffff_8000_0001_0010u64
+                    },
+                )?;
+                a.mov(qword_ptr(rax + 0xf8), r10)?;
+                a.mov(qword_ptr(rax + 0x98), rsp)?;
+                a.mov(rcx, record)?;
+                a.mov(rdx, rsp)?;
+                a.mov(r8, ctx)?;
+                a.mov(r9, dc)?;
+                a.mov(rax, specific)?;
+                a.call(rax)?;
+                a.add(rsp, 0x28)?;
+                a.ret()?;
+                Ok(vec![])
+            });
+            let filter_rva = builder.rva(if two { second } else { fault });
+            let fault_rva = builder.rva(fault);
+            let module = builder.finish(thunk, slot);
+            guest.put(record, &0xc000_0005u32.to_le_bytes());
+            for (dispatcher, context, table, filter) in [
+                (dc, ctx, scopes, filter_rva),
+                (dc2, ctx2, scopes2, fault_rva),
+            ] {
+                guest.put(context + 0x30, &0x0010_000fu32.to_le_bytes());
+                guest.put(dispatcher, &(base + 0x1000).to_le_bytes());
+                guest.put(dispatcher + 8, &base.to_le_bytes());
+                guest.put(dispatcher + 0x28, &context.to_le_bytes());
+                guest.put(dispatcher + 0x38, &table.to_le_bytes());
+                guest.put(
+                    table,
+                    &scope_table(&[Scope {
+                        begin: 0,
+                        end: u32::MAX,
+                        handler: filter,
+                        jump_target: 0x1000,
+                    }]),
+                );
+            }
+            let error = run_guest(&module, &mut guest, entry)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("scope-bridge cycle or non-decreasing run depth"),
+                "two={two}: {error}"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // An exception caught inside a handler: the landing is the handler's
     // run's, not the outer run's (the fix-round-1 regression)

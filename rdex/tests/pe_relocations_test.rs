@@ -283,6 +283,7 @@ struct RecordedFile {
     note: Option<String>,
     /// `(mutant, reason)`.
     survivors: Vec<(String, String)>,
+    probes: Vec<(usize, bool, String)>,
 }
 
 fn parse_mutation_record(text: &str) -> Vec<RecordedFile> {
@@ -290,6 +291,26 @@ fn parse_mutation_record(text: &str) -> Vec<RecordedFile> {
     let mut pending: Option<String> = None;
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
+        if let Some(probe) = line.strip_prefix("# R21 M") {
+            let (id, evidence) = probe.split_once(':').expect("R21 mutation identity");
+            let caught = evidence.matches("; caught by ").count();
+            let closed = evidence.matches("; closed by ").count();
+            assert_eq!(caught + closed, 1, "one verdict per R21 mutation");
+            let (_, rest) = evidence
+                .split_once(if caught == 1 {
+                    "; caught by "
+                } else {
+                    "; closed by "
+                })
+                .unwrap();
+            let test = rest.split(';').next().unwrap().trim().to_string();
+            files.last_mut().expect("probe before file").probes.push((
+                id.parse().expect("mutation number"),
+                closed == 1,
+                test,
+            ));
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -405,14 +426,9 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
         ],
         "the record covers the established parser and data-map sweeps, then the R21 execution-door probes, in this order"
     );
-    let mut probe_ids: Vec<usize> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("# R21 M"))
-        .map(|line| {
-            let (id, evidence) = line.split_once(':').expect("R21 mutation identity");
-            assert!(evidence.contains("caught by ") && evidence.contains("log "));
-            id.parse().expect("R21 mutation number")
-        })
+    let mut probe_ids: Vec<usize> = files
+        .iter()
+        .flat_map(|f| f.probes.iter().map(|(id, _, _)| *id))
         .collect();
     probe_ids.sort_unstable();
     assert_eq!(
@@ -420,11 +436,47 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
         (1..=41).collect::<Vec<_>>(),
         "all R21 probes have exactly one recorded verdict"
     );
+    let functions = rust_function_names(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
     for file in &files {
         assert!(file.measured, "{}: no measured: line", file.path);
         let (generated, caught, missed, unviable, timeout, unmeasured) = file
             .counts
             .unwrap_or_else(|| panic!("{}: no counts: line", file.path));
+        if !file.probes.is_empty() {
+            assert_eq!(
+                file.probes.len(),
+                generated,
+                "{}: one probe line per generated case",
+                file.path
+            );
+            assert_eq!(
+                file.probes.iter().filter(|(_, closed, _)| !*closed).count(),
+                caught
+            );
+            assert_eq!(
+                file.probes.iter().filter(|(_, closed, _)| *closed).count(),
+                missed
+            );
+            assert_eq!((unviable, timeout, unmeasured), (0, 0, 0));
+            for (id, closed, test) in &file.probes {
+                assert_eq!(
+                    *closed,
+                    *id == 35,
+                    "M35 has one closed verdict; others have one caught verdict"
+                );
+                assert!(
+                    functions.contains(test),
+                    "R21 M{id}: no fn {test} under rdex/"
+                );
+            }
+            for (survivor, _) in &file.survivors {
+                let suffix = survivor.strip_prefix(&format!("{}:", file.path)).unwrap();
+                let mut fields = suffix.splitn(3, ':');
+                assert!(fields.next().unwrap().parse::<usize>().is_ok_and(|n| n > 0));
+                assert!(fields.next().unwrap().parse::<usize>().is_ok_and(|n| n > 0));
+                assert!(fields.next().is_some());
+            }
+        }
         assert_eq!(
             generated,
             caught + missed + unviable + timeout + unmeasured,
@@ -478,6 +530,39 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
             caught as f64 / (caught + missed) as f64
         );
     }
+}
+
+fn rust_function_names(root: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).expect("rdex sources") {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                if !matches!(entry.file_name().to_str(), Some("target" | ".git")) {
+                    directories.push(path);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(path).unwrap();
+                for line in text
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                {
+                    if let Some((_, tail)) = line.split_once("fn ") {
+                        let name: String = tail
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !name.is_empty() {
+                            names.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Fix round 1, L5: `VirtualAddress + Offset` above 4 GiB is refused by

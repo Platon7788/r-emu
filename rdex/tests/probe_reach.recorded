@@ -7111,5 +7111,8 @@
     "per_image": 400,
     "source": "FunctionMap; x64 primary pdata, x86 all starts; deterministic stride"
   },
-  "schema": 2
+  "schema": 2,
+  "registration_audit": {
+    "unaudited": 0
+  }
 }

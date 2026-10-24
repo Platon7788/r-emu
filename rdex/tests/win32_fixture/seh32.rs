@@ -989,6 +989,90 @@ pub extern "C" fn seh_case_rtl_unwind() -> u32 {
     landed ^ (fs0_mismatch << 16)
 }
 
+static mut SEH_UNWIND_TARGET: u32 = 0;
+unsafe extern "C" fn handler_unwinds_past_caller(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry=record_entry(TAG_INNER,record,frame,context);
+        if (*record).flags & EXCEPTION_UNWINDING != 0 {return answer(entry,EXCEPTION_CONTINUE_SEARCH);}
+        answer(entry,0xAAAA);
+        let target=read_volatile(&raw const SEH_UNWIND_TARGET) as *mut Registration;
+        unwind_and_land(record,core::ptr::null_mut(),target,context,0x77)
+    }
+}
+#[inline(never)]
+unsafe extern "C" fn handler_calls_unwinding_try(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry=record_entry(TAG_INNER,record,frame,context);
+        if (*record).flags & EXCEPTION_UNWINDING != 0 {return answer(entry,EXCEPTION_CONTINUE_SEARCH);}
+        write_volatile(&raw mut SEH_UNWIND_TARGET,(*frame).next as u32);
+        asm!(
+            "push {handler}","push dword ptr fs:[0]","mov dword ptr fs:[0],esp",
+            "xor eax,eax","mov dword ptr [eax],eax",
+            "pop dword ptr fs:[0]","add esp,4",
+            handler=in(reg) handler_unwinds_past_caller as *const () as usize as u32,
+            out("eax") _,out("ecx") _,out("edx") _,
+        );
+        answer(entry,EXCEPTION_CONTINUE_SEARCH)
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_unwind_past_executing_handler() -> u32 {
+    clear_results();
+    let landed: u32;
+    let fs0_mismatch: u32;
+    // SAFETY: two frames pushed inside the block; the outer handler unwinds
+    // the inner and jumps to label 2 with `esp` at the outer frame, where
+    // both are popped. Label 3 is the fall-through for a continue nothing
+    // should make.
+    unsafe {
+        asm!(
+            "push ebx",
+            "push esi",
+            "push edi",
+            "push ebp",
+            "lea eax, [2f]",
+            "push eax",
+            "push {outer}",
+            "push dword ptr fs:[0]",
+            "mov dword ptr fs:[0], esp",
+            "push {inner}",
+            "push dword ptr fs:[0]",
+            "mov dword ptr fs:[0], esp",
+            "xor eax, eax",
+            "mov dword ptr [eax], eax",
+            "mov eax, 0xBAD00005",
+            "pop dword ptr fs:[0]",
+            "add esp, 4",
+            "mov edx, 0xFFFFFFFF",
+            "jmp 3f",
+            "2:",
+            "mov edx, dword ptr fs:[0]",
+            "xor edx, esp",
+            "3:",
+            "pop dword ptr fs:[0]",
+            "add esp, 8",
+            "pop ebp",
+            "pop edi",
+            "pop esi",
+            "pop ebx",
+            outer = in(reg) handler_unwind_outer as *const () as usize as u32,
+            inner = in(reg) handler_calls_unwinding_try as *const () as usize as u32,
+            out("eax") landed,
+            out("ecx") _,
+            out("edx") fs0_mismatch,
+        );
+    }
+    // SAFETY: header slots.
+    unsafe {
+        set_word(R_EXTRA0, landed);
+        set_word(R_EXTRA2, fs0_mismatch);
+    }
+    unsafe { called_try(); }
+    0xD406
+}
+
 // ---------------------------------------------------------------------------
 // (g) RaiseException with EXCEPTION_NONCONTINUABLE, continued by the handler
 // ---------------------------------------------------------------------------
@@ -1221,7 +1305,7 @@ pub extern "C" fn seh_case_unhandled() -> u32 {
     0xF000_0001
 }
 
-// A fault in a chain handler: the native protector must skip that frame.
+// A fault in a chain handler: measure redispatch and the protector's flag.
 unsafe extern "C" fn handler_faults(
     record: *mut ExceptionRecord, frame: *mut Registration,
     context: *mut u32, _: *mut c_void,
@@ -1277,6 +1361,83 @@ pub extern "C" fn seh_case_nested_two() -> u32 {
     0xBEEF
 }
 
+unsafe extern "C" fn handler_edits_information(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry = record_entry(TAG_INNER, record, frame, context);
+        write_volatile(&raw mut (*record).information[0], 0x1234_5678);
+        answer(entry, EXCEPTION_CONTINUE_SEARCH)
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_record_edits() -> u32 {
+    clear_results();
+    unsafe {
+        asm!(
+            "push ebx", "push esi", "push edi",
+            "push {outer}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {inner}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop edi", "pop esi", "pop ebx",
+            outer = in(reg) handler_outer_continues as *const () as usize as u32,
+            inner = in(reg) handler_edits_information as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xD005
+}
+
+unsafe extern "C" fn handler_installed_by_handler(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry = record_entry(TAG_AV_HANDLER, record, frame, context);
+        set_at(context, off_eax(), (&raw mut SEH_SCRATCH) as u32);
+        answer(entry, EXCEPTION_CONTINUE_EXECUTION)
+    }
+}
+
+#[inline(never)]
+unsafe extern "C" fn handler_calls_try(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry = record_entry(TAG_INNER, record, frame, context);
+        // A called function installs a registration below the host protector.
+        called_try();
+        set_at(context, off_eax(), (&raw mut SEH_SCRATCH) as u32);
+        answer(entry, EXCEPTION_CONTINUE_EXECUTION)
+    }
+}
+
+#[inline(never)]
+unsafe extern "C" fn called_try() {
+    unsafe {
+        asm!(
+            "push {handler}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            handler = in(reg) handler_installed_by_handler as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_handler_calls_try() -> u32 {
+    clear_results();
+    unsafe {
+        asm!(
+            "push {handler}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            handler = in(reg) handler_calls_try as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xD004
+}
+
 // ---------------------------------------------------------------------------
 // The native run
 // ---------------------------------------------------------------------------
@@ -1311,6 +1472,9 @@ fn main() {
     report("case_h", seh_case_rtl_unwind_null as *const () as usize);
     report("case_j", seh_case_nested_one as *const () as usize);
     report("case_k", seh_case_nested_two as *const () as usize);
+    report("case_n", seh_case_unwind_past_executing_handler as *const () as usize);
+    report("case_l", seh_case_handler_calls_try as *const () as usize);
+    report("case_m", seh_case_record_edits as *const () as usize);
     report("case_i", seh_case_off_stack_record as *const () as usize);
     report("off_stack_record", (&raw const SEH_OFF_STACK_RECORD) as usize);
     // SAFETY: no dialog when case (i) ends the process.
@@ -1353,9 +1517,18 @@ fn main() {
         seh_case_nested_one();
         return;
     }
+    let n = seh_case_unwind_past_executing_handler();
+    print_results("n");
+    println!("n_answer {n:#x}");
     let k = seh_case_nested_two();
     print_results("k");
     println!("k_answer {k:#x}");
+    let l = seh_case_handler_calls_try();
+    print_results("l");
+    println!("l_answer {l:#x}");
+    let m = seh_case_record_edits();
+    print_results("m");
+    println!("m_answer {m:#x}");
 
     let a = seh_case_av_continue();
     print_results("a");

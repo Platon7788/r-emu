@@ -35,6 +35,7 @@ pub enum HandlerRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandlerRegistration {
     /// An exception pass through a runtime-function entry.
+    #[non_exhaustive]
     Pdata {
         /// Control PC used to select the frame.
         control_pc: u64,
@@ -48,6 +49,7 @@ pub enum HandlerRegistration {
         language_data: Option<u64>,
     },
     /// An unwind pass through a runtime-function entry.
+    #[non_exhaustive]
     PdataUnwind {
         /// Control PC used to select the frame.
         control_pc: u64,
@@ -61,6 +63,7 @@ pub enum HandlerRegistration {
         language_data: Option<u64>,
     },
     /// A file-declared exception scope.
+    #[non_exhaustive]
     ScopeFilter {
         /// Control PC used to select the frame.
         control_pc: u64,
@@ -74,12 +77,13 @@ pub enum HandlerRegistration {
         begin_rva: u32,
         /// Exclusive protected-range RVA.
         end_rva: u32,
-        /// Filter or termination handler RVA.
+        /// Exception filter RVA.
         handler_rva: u32,
-        /// Landing RVA (zero for termination scopes).
+        /// Nonzero exception landing RVA.
         jump_rva: u32,
     },
     /// A file-declared termination scope.
+    #[non_exhaustive]
     ScopeFinally {
         /// Control PC used to select the frame.
         control_pc: u64,
@@ -93,12 +97,13 @@ pub enum HandlerRegistration {
         begin_rva: u32,
         /// Exclusive protected-range RVA.
         end_rva: u32,
-        /// Filter or termination handler RVA.
+        /// Termination handler RVA.
         handler_rva: u32,
-        /// Landing RVA (zero for termination scopes).
+        /// Zero for a termination scope.
         jump_rva: u32,
     },
     /// A guest x86 stack registration (independent file validation may be unavailable).
+    #[non_exhaustive]
     SehChain {
         /// Registration record VA.
         frame: u64,
@@ -192,8 +197,9 @@ impl std::error::Error for NoModel {}
 pub(crate) struct RunRecords {
     pub shim_refusal: Option<ShimRefusal>,
     pub nested_unhandled: Option<super::exceptions::UnhandledException>,
-    pub nested_error: Option<String>,
-    pub unsupported_error: Option<String>,
+    pub nested_error: Option<SourceErrorId>,
+    pub unsupported_error: Option<SourceErrorId>,
+    next_error_id: u64,
     pub unsupported: Option<(Option<u64>, String, UnsupportedInstructionKind)>,
     pub handler_registration: Option<HandlerRegistration>,
     pub handler_role: Option<HandlerRole>,
@@ -204,6 +210,56 @@ pub(crate) struct RunRecords {
     pub unbound_syscall: Option<UnboundSyscall>,
     pub dispatch_site: Option<u64>,
     pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
+}
+
+/// Identity carried in the existing engine HookError envelope. Matching
+/// parses this explicit field, never the error's Display text. A sequence
+/// belongs to one run's records, keeping repeated probe reports deterministic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceErrorId(u64);
+
+const ERROR_ID_PREFIX: &str = "[rdex-source:";
+
+pub(crate) fn source_error_id(error: &remu64::EmulatorError) -> Option<SourceErrorId> {
+    let remu64::EmulatorError::HookError(raw) = error else {
+        return None;
+    };
+    let (id, _) = raw.strip_prefix(ERROR_ID_PREFIX)?.split_once("] ")?;
+    Some(SourceErrorId(id.parse().ok()?))
+}
+
+pub(crate) fn source_error_message(error: &remu64::EmulatorError) -> String {
+    match error {
+        remu64::EmulatorError::HookError(raw) if source_error_id(error).is_some() => format!(
+            "Hook error: {}",
+            raw.split_once("] ").expect("validated envelope").1
+        ),
+        _ => error.to_string(),
+    }
+}
+
+impl SourceErrorId {
+    pub(crate) fn wrap(self, message: impl fmt::Display) -> remu64::EmulatorError {
+        remu64::EmulatorError::HookError(format!("{ERROR_ID_PREFIX}{}] {message}", self.0))
+    }
+}
+
+impl RunRecords {
+    pub(crate) fn reset_error_ids(&mut self) {
+        self.next_error_id = 0;
+    }
+    pub(crate) fn tag_error(
+        &mut self,
+        error: remu64::EmulatorError,
+    ) -> (remu64::EmulatorError, SourceErrorId) {
+        self.next_error_id += 1;
+        let id = SourceErrorId(self.next_error_id);
+        let message = match error {
+            remu64::EmulatorError::HookError(raw) => raw,
+            other => other.to_string(),
+        };
+        (id.wrap(message), id)
+    }
 }
 
 /// Why a shim cannot model the input supplied by the guest.
@@ -243,8 +299,8 @@ impl fmt::Display for ShimRefusalReason {
 )]
 pub(crate) struct ShimRefusal {
     pub api: String,
-    pub at: u64,
-    pub error: String,
+    pub at: Option<u64>,
+    pub error: SourceErrorId,
     pub reason: ShimRefusalReason,
 }
 

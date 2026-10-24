@@ -1134,6 +1134,51 @@ fn get_module_handle_a_answers_with_the_base_and_reports_absence_as_null() {
 }
 
 #[test]
+fn unresolved_api_set_module_lookup_refuses_outside_a_probe() {
+    let mut executor = executor();
+    let lookup = trampoline(&mut executor, "GetModuleHandleW");
+    write_wide_string(
+        &mut executor,
+        DATA,
+        "api-ms-win-unknown-contract-l1-1-0.dll",
+    );
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(rcx, DATA)?;
+        a.mov(rax, lookup)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("API-set contract cannot be resolved"),
+        "{error}"
+    );
+}
+
+#[test]
+fn heap_size_refuses_a_foreign_heap_handle_outside_a_probe() {
+    let mut executor = executor();
+    let size = trampoline(&mut executor, "HeapSize");
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(ecx, 0x1234)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, DATA)?;
+        a.mov(rax, size)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("heap handle") && error.contains("0x1234"),
+        "{error}"
+    );
+}
+
+#[test]
 fn the_wide_apis_read_utf16_and_resolve_the_same_module_as_the_ansi_ones() {
     // Pins read_wide_string as well as the two W entry points: the same module
     // name, spelled in UTF-16, has to reach the same base address.

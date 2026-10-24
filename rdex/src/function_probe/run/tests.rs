@@ -632,29 +632,64 @@ fn cached_disk_digest_tracks_effective_nt_path_and_option_changes() {
 
 #[test]
 fn the_probe_door_releases_the_callers_cancel_callback_after_return_stop_or_cancel() {
-    for (code, cancel) in [
-        (&[0xc3][..], false),
-        (&[0xeb, 0xfe], false),
-        (&[0xeb, 0xfe], true),
-    ] {
-        let process = process(true, code);
+    for wide in [false, true] {
+        for (code, cancel) in [
+            (&[0xc3][..], false),
+            (&[0xeb, 0xfe], false),
+            (&[0xeb, 0xfe], true),
+        ] {
+            let process = process(wide, code);
+            let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+            let marker = Arc::new(());
+            let weak = Arc::downgrade(&marker);
+            let count = AtomicUsize::new(0);
+            let options = ProbeOptions::new().with_cancel(Arc::new(move || {
+                let _keep = &marker;
+                cancel && count.fetch_add(1, Ordering::Relaxed) >= 3
+            }));
+            let result = probe_function_with(&mut env, &input(&process), &options);
+            assert_eq!(matches!(result, Err(ProbeRefusal::Cancelled)), cancel);
+            if code == [0xc3] {
+                assert_eq!(result.unwrap().ending, ProbeEnding::Returned);
+            }
+            drop(options);
+            assert_eq!(
+                env.state.pop_catalog.is_some(),
+                !wide,
+                "the x86 path must exercise the reusable catalog"
+            );
+            assert!(
+                weak.upgrade().is_none(),
+                "the environment retained the caller's closure"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_panicking_cancel_callback_is_released_by_the_probe_guard() {
+    for wide in [false, true] {
+        let process = process(wide, &[0xeb, 0xfe]);
         let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
         let marker = Arc::new(());
         let weak = Arc::downgrade(&marker);
         let count = AtomicUsize::new(0);
         let options = ProbeOptions::new().with_cancel(Arc::new(move || {
             let _keep = &marker;
-            cancel && count.fetch_add(1, Ordering::Relaxed) >= 3
+            assert!(
+                count.fetch_add(1, Ordering::Relaxed) < 3,
+                "callback panic after installation"
+            );
+            false
         }));
-        let result = probe_function_with(&mut env, &input(&process), &options);
-        assert_eq!(matches!(result, Err(ProbeRefusal::Cancelled)), cancel);
-        if code == [0xc3] {
-            assert_eq!(result.unwrap().ending, ProbeEnding::Returned);
-        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe_function_with(&mut env, &input(&process), &options)
+        }));
+        assert!(result.is_err());
         drop(options);
         assert!(
             weak.upgrade().is_none(),
-            "the environment retained the caller's closure"
+            "wide={wide}: panic retained the caller's callback"
         );
     }
 }

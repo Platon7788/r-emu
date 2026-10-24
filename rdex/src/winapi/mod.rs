@@ -789,15 +789,11 @@ impl<'a> ApiCall<'a> {
         detail: impl std::fmt::Display,
     ) -> EmulatorError {
         let error = self.fail(detail);
+        let (error, id) = self.state.run_records.tag_error(error);
         self.state.run_records.shim_refusal = Some(probe_assist::ShimRefusal {
             api: self.name.to_owned(),
-            at: self
-                .state
-                .run_records
-                .work
-                .as_ref()
-                .map_or(0, |w| w.site.get()),
-            error: error.to_string(),
+            at: self.state.run_records.work.as_ref().map(|w| w.site.get()),
+            error: id,
             reason,
         });
         error

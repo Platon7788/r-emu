@@ -1229,6 +1229,100 @@ mod oracle {
         assert!(differences.is_empty(), "{}", differences.join("; "));
     }
 
+    #[test]
+    fn a_handlers_own_called_try_registration_has_native_flags() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let theirs = fixture.host_results("l");
+        eprintln!(
+            "S8fix x86 HOST handler-called try: {theirs:?}; returned={:#x}",
+            fixture.host_answer("l")
+        );
+        let ours = run_emulated(fixture, "case_l");
+        eprintln!(
+            "S8fix x86 GUEST handler-called try: {:?}; {:?}",
+            ours.recorded, ours.outcome
+        );
+        assert_eq!(ours.recorded.tags(), theirs.tags());
+        assert_eq!(
+            ours.recorded
+                .entries
+                .iter()
+                .map(|e| e.flags)
+                .collect::<Vec<_>>(),
+            theirs.entries.iter().map(|e| e.flags).collect::<Vec<_>>()
+        );
+        assert_eq!(ours.outcome.unwrap(), fixture.host_answer("l"));
+    }
+
+    #[test]
+    fn continue_search_preserves_the_previous_handlers_record_edits_native() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let theirs = fixture.host_results("m");
+        eprintln!(
+            "S8fix x86 HOST record edits: {theirs:?}; returned={:#x}",
+            fixture.host_answer("m")
+        );
+        let ours = run_emulated(fixture, "case_m");
+        eprintln!(
+            "S8fix x86 GUEST record edits: {:?}; {:?}",
+            ours.recorded, ours.outcome
+        );
+        assert_eq!(ours.recorded.tags(), theirs.tags());
+        assert_eq!(
+            ours.recorded
+                .entries
+                .iter()
+                .map(|e| e.information)
+                .collect::<Vec<_>>(),
+            theirs
+                .entries
+                .iter()
+                .map(|e| e.information)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(ours.outcome.unwrap(), fixture.host_answer("m"));
+    }
+
+    #[test]
+    fn unwind_past_executing_handlers_does_not_taint_the_next_fault_native() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let theirs = fixture.host_results("n");
+        eprintln!(
+            "S8fix x86 HOST unwind past active handlers: {theirs:?}; returned={:#x}",
+            fixture.host_answer("n")
+        );
+        let ours = run_emulated(fixture, "case_n");
+        eprintln!(
+            "S8fix x86 GUEST unwind past active handlers: {:?}; {:?}",
+            ours.recorded, ours.outcome
+        );
+        assert_eq!(ours.recorded.tags(), theirs.tags());
+        assert_eq!(
+            ours.recorded
+                .entries
+                .iter()
+                .map(|e| (e.code, e.flags))
+                .collect::<Vec<_>>(),
+            theirs
+                .entries
+                .iter()
+                .map(|e| (e.code, e.flags))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            theirs.entries.last().unwrap().flags,
+            0,
+            "a fresh registration after unwind is not nested"
+        );
+        assert_eq!(ours.outcome.unwrap(), fixture.host_answer("n"));
+    }
+
     fn ready() -> Option<&'static Fixture> {
         fixture()
     }
@@ -1521,7 +1615,8 @@ mod oracle {
         assert_eq!(
             printed,
             [
-                "a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh", "j", "k"
+                "a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh", "j", "k", "l", "m",
+                "n"
             ],
             "the results the fixture printed are not the ones this file compares (`i` itself is printed only if the host survives case (i), which it does not — see that case)"
         );

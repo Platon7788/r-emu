@@ -2287,80 +2287,79 @@ survivor: rdex/src/data_map/globals.rs:2297:55: replace == with != in arg_calls
 reason: CLOSED by data_map::tests::sweep_globals_c::only_a_wide_register_xored_with_itself_is_zero; red with the mutation injected by hand over the closing tests, green without it.
 
 # R21 S8: 41 selected specification mutations; final viable executions, not an exhaustive sweep.
-# Logs, exact edits and initial infrastructure failures are retained under
-# .superpowers/sdd/2026-09-18-vectre-requests-wave-6/r21-s8-mutations-final.json.
+# M09's release cancellation catcher was rechecked on the S8-fix candidate based on 25bdd143; reproduce with its command below.
 
 file: rdex/src/function_probe/run.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=18 caught=17 missed=1 unviable=0 timeout=0 unmeasured=0
-survivor: rdex/src/function_probe/run.rs: R21 M35: do not restore the arena between probes
-reason: CLOSED by t_r4_scratch_is_zeroed_restored_and_guarded; the strengthened test reads the scratch cell written by the previous run; red with the mutant (r21-s8-M35-rerun-1.log), green on restored source. Initial pass and closure are retained in r21-s8-mutations-final.json.
-# R21 M01: entry SP before the return-address push; caught by t_r1_returns_its_first_argument; log r21-s8-M01.log
-# R21 M03: merge a one-byte write gap; caught by t_w1_coalesces_adjacency_but_not_a_gap_for_scratch_and_image; log r21-s8-M03.log
-# R21 M04: entry SP classified as own frame; caught by t_w2_stack_boundary_and_a_crossing_store_are_classified_per_region; log r21-s8-M04.log
-# R21 M05: replace source stop metadata with guest-exception fallback; caught by t_i1_i1b_i2_named_stop_and_tail_site; log r21-s8-M05.log
-# R21 M06: omit unchecked phase on writes; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; log r21-s8-M06.log
-# R21 M08: step limit off by one; caught by t_s1_counts_exactly_the_instructions_before_the_stop; log r21-s8-M08.log
-# R21 M09: never ask cancel stride; caught by t_k_cancel_is_sticky_and_never_returns_a_partial_report; log r21-s8-M09.log
-# R21 M10: all AVs classified as unmapped; caught by t_u1_u2_e1_e2_faults_keep_their_kind_and_site; log r21-s8-M10-rerun-1.log
-# R21 M13: leave zero-fill enabled; caught by t_u1_u2_e1_e2_faults_keep_their_kind_and_site; log r21-s8-M13.log
-# R21 M14: promote successful engine stops without sentinel or own-stop checks; caught by t_s1_counts_exactly_the_instructions_before_the_stop; log r21-s8-M14.log
-# R21 M16: stop REP with emu_stop rather than an error; caught by t_s3_rep_stosb_obeys_the_byte_bound_inside_one_instruction; log r21-s8-M16.log
-# R21 M17: omit WinEnvState snapshot restore; caught by t_d2_heapalloc_and_rdtsc_repeat_after_an_intervening_allocation; log r21-s8-M17.log
-# R21 M18: do not count reads; caught by t_s4_s5_read_only_rep_forms_obey_the_access_bound; log r21-s8-M18-rerun-1.log
-# R21 M23: limit model matching to capped call rows; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; log r21-s8-M23.log
-# R21 M24: omit TSC from CPU restore; caught by t_d2_restores_tsc_and_cow_writes_between_distinct_probes; log r21-s8-M24.log
-# R21 M25: retain dynamically populated unwind entries; caught by t_d3_drops_unwind_entries_created_after_the_snapshot; log r21-s8-M25.log
-# R21 M35: do not restore the arena between probes; caught by t_r4_scratch_is_zeroed_restored_and_guarded; log r21-s8-M35-rerun-1.log
-# R21 M40: leave arena guard pages mapped; caught by t_r4_scratch_is_zeroed_restored_and_guarded; log r21-s8-M40.log
+survivor: rdex/src/function_probe/run.rs:496:9: R21 M35: do not restore the arena between probes
+reason: CLOSED by t_r4_scratch_is_zeroed_restored_and_guarded; the strengthened test reads the scratch cell written by the previous run. Reproduce over 25bdd143: cargo test -p rdex --features oracle --lib t_r4_scratch_is_zeroed_restored_and_guarded; retaining the arena is red, restored source is green.
+# R21 M01: entry SP before the return-address push; caught by t_r1_returns_its_first_argument; command cargo test -p rdex --features oracle --lib t_r1_returns_its_first_argument
+# R21 M03: merge a one-byte write gap; caught by t_w1_coalesces_adjacency_but_not_a_gap_for_scratch_and_image; command cargo test -p rdex --features oracle --lib t_w1_coalesces_adjacency_but_not_a_gap_for_scratch_and_image
+# R21 M04: entry SP classified as own frame; caught by t_w2_stack_boundary_and_a_crossing_store_are_classified_per_region; command cargo test -p rdex --features oracle --lib t_w2_stack_boundary_and_a_crossing_store_are_classified_per_region
+# R21 M05: replace source stop metadata with guest-exception fallback; caught by t_i1_i1b_i2_named_stop_and_tail_site; command cargo test -p rdex --features oracle --lib t_i1_i1b_i2_named_stop_and_tail_site
+# R21 M06: omit unchecked phase on writes; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; command cargo test -p rdex --features oracle --lib t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases
+# R21 M08: step limit off by one; caught by t_s1_counts_exactly_the_instructions_before_the_stop; command cargo test -p rdex --features oracle --lib t_s1_counts_exactly_the_instructions_before_the_stop
+# R21 M09: never ask cancel stride; caught by function_probe_with_stops_within_100_ms; command cargo test --release -p rdex --features oracle --test cancel_latency function_probe_with_stops_within_100_ms
+# R21 M10: all AVs classified as unmapped; caught by t_u1_u2_e1_e2_faults_keep_their_kind_and_site; command cargo test -p rdex --features oracle --lib t_u1_u2_e1_e2_faults_keep_their_kind_and_site
+# R21 M13: leave zero-fill enabled; caught by t_u1_u2_e1_e2_faults_keep_their_kind_and_site; command cargo test -p rdex --features oracle --lib t_u1_u2_e1_e2_faults_keep_their_kind_and_site
+# R21 M14: promote successful engine stops without sentinel or own-stop checks; caught by t_s1_counts_exactly_the_instructions_before_the_stop; command cargo test -p rdex --features oracle --lib t_s1_counts_exactly_the_instructions_before_the_stop
+# R21 M16: stop REP with emu_stop rather than an error; caught by t_s3_rep_stosb_obeys_the_byte_bound_inside_one_instruction; command cargo test -p rdex --features oracle --lib t_s3_rep_stosb_obeys_the_byte_bound_inside_one_instruction
+# R21 M17: omit WinEnvState snapshot restore; caught by t_d2_heapalloc_and_rdtsc_repeat_after_an_intervening_allocation; command cargo test -p rdex --features oracle --lib t_d2_heapalloc_and_rdtsc_repeat_after_an_intervening_allocation
+# R21 M18: do not count reads; caught by t_s4_s5_read_only_rep_forms_obey_the_access_bound; command cargo test -p rdex --features oracle --lib t_s4_s5_read_only_rep_forms_obey_the_access_bound
+# R21 M23: limit model matching to capped call rows; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; command cargo test -p rdex --features oracle --lib t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance
+# R21 M24: omit TSC from CPU restore; caught by t_d2_restores_tsc_and_cow_writes_between_distinct_probes; command cargo test -p rdex --features oracle --lib t_d2_restores_tsc_and_cow_writes_between_distinct_probes
+# R21 M25: retain dynamically populated unwind entries; caught by t_d3_drops_unwind_entries_created_after_the_snapshot; command cargo test -p rdex --features oracle --lib t_d3_drops_unwind_entries_created_after_the_snapshot
+# R21 M35: do not restore the arena between probes; closed by t_r4_scratch_is_zeroed_restored_and_guarded; command cargo test -p rdex --features oracle --lib t_r4_scratch_is_zeroed_restored_and_guarded
+# R21 M40: leave arena guard pages mapped; caught by t_r4_scratch_is_zeroed_restored_and_guarded; command cargo test -p rdex --features oracle --lib t_r4_scratch_is_zeroed_restored_and_guarded
 
 file: rdex/src/function_probe.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=2 caught=2 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M02: two GPR sentinels coincide; caught by t_r0_sentinel_literals_and_guarded_scratch_slots; log r21-s8-M02.log
-# R21 M31: label unchecked ending Observed; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; log r21-s8-M31.log
+# R21 M02: two GPR sentinels coincide; caught by t_r0_sentinel_literals_and_guarded_scratch_slots; command cargo test -p rdex --features oracle --lib t_r0_sentinel_literals_and_guarded_scratch_slots
+# R21 M31: label unchecked ending Observed; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; command cargo test -p rdex --features oracle --lib t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases
 
 file: rdex/src/winapi/probe_assist.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=7 caught=7 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M07: unknown x86 pop falls back to zero; caught by t_c2_c3_x86_requires_a_pop_and_honors_the_caller_table; log r21-s8-M07.log
-# R21 M11: deduplicate repeated import calls; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; log r21-s8-M11.log
-# R21 M15: skip poison after a shim return; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; log r21-s8-M15.log
-# R21 M26: leave x86 EDX unpoisoned; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; log r21-s8-M26.log
-# R21 M29: omit lazy pop fallback for newly declared slots; caught by t_c7_lazy_get_proc_address_uses_zero_or_the_bare_x86_pop; log r21-s8-M29.log
-# R21 M30: remove small model-value floor; caught by t_i11_small_answers_are_logged_without_attributing_the_functions_boolean; log r21-s8-M30.log
-# R21 M34: give unchecked RAX a separate placeholder outside poison set; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; log r21-s8-M34.log
+# R21 M07: unknown x86 pop falls back to zero; caught by t_c2_c3_x86_requires_a_pop_and_honors_the_caller_table; command cargo test -p rdex --features oracle --lib t_c2_c3_x86_requires_a_pop_and_honors_the_caller_table
+# R21 M11: deduplicate repeated import calls; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; command cargo test -p rdex --features oracle --lib t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance
+# R21 M15: skip poison after a shim return; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; command cargo test -p rdex --features oracle --lib t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance
+# R21 M26: leave x86 EDX unpoisoned; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; command cargo test -p rdex --features oracle --lib t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance
+# R21 M29: omit lazy pop fallback for newly declared slots; caught by t_c7_lazy_get_proc_address_uses_zero_or_the_bare_x86_pop; command cargo test -p rdex --features oracle --lib t_c7_lazy_get_proc_address_uses_zero_or_the_bare_x86_pop
+# R21 M30: remove small model-value floor; caught by t_i11_small_answers_are_logged_without_attributing_the_functions_boolean; command cargo test -p rdex --features oracle --lib t_i11_small_answers_are_logged_without_attributing_the_functions_boolean
+# R21 M34: give unchecked RAX a separate placeholder outside poison set; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; command cargo test -p rdex --features oracle --lib t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases
 
 file: rdex/src/winapi/probe_contract.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=2 caught=2 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M12: ignore alloca alignment; caught by t_h1_h1a_h2_import_alloca_moves_stack_and_poisons_only_may_clobber; log r21-s8-M12.log
-# R21 M36: wrapping alloca subtraction; caught by t_h6_alloca_underflow_or_below_stack_never_wraps; log r21-s8-M36.log
+# R21 M12: ignore alloca alignment; caught by t_h1_h1a_h2_import_alloca_moves_stack_and_poisons_only_may_clobber; command cargo test -p rdex --features oracle --lib t_h1_h1a_h2_import_alloca_moves_stack_and_poisons_only_may_clobber
+# R21 M36: wrapping alloca subtraction; caught by t_h6_alloca_underflow_or_below_stack_never_wraps; command cargo test -p rdex --features oracle --lib t_h6_alloca_underflow_or_below_stack_never_wraps
 
 file: rdex/src/winapi/mod.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=6 caught=6 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M19: unchecked resume at trampoline+1; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; log r21-s8-M19.log
-# R21 M21: defer shim poisoning until next on_code; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; log r21-s8-M21.log
-# R21 M22: poison resumed contexts; caught by t_i7_a_resuming_raise_exception_restores_guest_registers_without_poison; log r21-s8-M22.log
-# R21 M27: allow unchecked fallback inside dispatcher runs; caught by t_c6_c10_dispatcher_depth_and_call_site_are_separate_questions; log r21-s8-M27.log
-# R21 M28: treat top-level return sentinel as dispatcher; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; log r21-s8-M28.log
-# R21 M37: replace depth test by return-address dispatcher flag alone; caught by t_c6_c10_dispatcher_depth_and_call_site_are_separate_questions; log r21-s8-M37.log
+# R21 M19: unchecked resume at trampoline+1; caught by t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases; command cargo test -p rdex --features oracle --lib t_c1_c4_placeholder_continues_at_the_caller_and_splits_write_phases
+# R21 M21: defer shim poisoning until next on_code; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; command cargo test -p rdex --features oracle --lib t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance
+# R21 M22: poison resumed contexts; caught by t_i7_a_resuming_raise_exception_restores_guest_registers_without_poison; command cargo test -p rdex --features oracle --lib t_i7_a_resuming_raise_exception_restores_guest_registers_without_poison
+# R21 M27: allow unchecked fallback inside dispatcher runs; caught by t_c6_c10_dispatcher_depth_and_call_site_are_separate_questions; command cargo test -p rdex --features oracle --lib t_c6_c10_dispatcher_depth_and_call_site_are_separate_questions
+# R21 M28: treat top-level return sentinel as dispatcher; caught by t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance; command cargo test -p rdex --features oracle --lib t_i4_i5_i6_i8_i9_poison_tail_repetition_and_uncapped_provenance
+# R21 M37: replace depth test by return-address dispatcher flag alone; caught by t_c6_c10_dispatcher_depth_and_call_site_are_separate_questions; command cargo test -p rdex --features oracle --lib t_c6_c10_dispatcher_depth_and_call_site_are_separate_questions
 
 file: rdex/src/function_probe/run/contracts.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=1 caught=1 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M20: import inherits aligned helper instead of reduced contract; caught by t_h4_h5_local_rounding_executes_once_and_checks_its_precondition; log r21-s8-M20.log
+# R21 M20: import inherits aligned helper instead of reduced contract; caught by t_h4_h5_local_rounding_executes_once_and_checks_its_precondition; command cargo test -p rdex --features oracle --lib t_h4_h5_local_rounding_executes_once_and_checks_its_precondition
 
 file: rdex/src/winapi/probe_pop.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=2 caught=2 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M32: take first ret pop instead of agreeing on all returns; caught by t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode; log r21-s8-M32.log
-# R21 M39: walk beyond nonreturning trap instructions; caught by t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode; log r21-s8-M39.log
+# R21 M32: take first ret pop instead of agreeing on all returns; caught by t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode; command cargo test -p rdex --features oracle --lib t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode
+# R21 M39: walk beyond nonreturning trap instructions; caught by t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode; command cargo test -p rdex --features oracle --lib t_c8_c13_bounded_export_walk_agreement_noreturn_and_noncode
 
 file: rdex/src/function_probe/bindings.rs
 measured: 2026-10-24, manual R21 probes over 0a9500d121cb8d8fc9e8e7da243dc53184cd416b; individual oracle lib tests under host-lock
 counts: generated=3 caught=3 missed=0 unviable=0 timeout=0 unmeasured=0
-# R21 M33: bind unbound dump slot from import directory; caught by t_q1_captured_targets_and_unnamed_stops_ignore_unchecked_policy; log r21-s8-M33.log
-# R21 M38: do not follow own-IAT stubs; caught by t_q3_own_iat_stubs_follow_at_most_four_hops; log r21-s8-M38.log
-# R21 M41: take directory shim fallback on Disagree; caught by t_q2_q5_forwarders_loader_precedence_and_agreement_fallback; log r21-s8-M41-rerun-1.log
+# R21 M33: bind unbound dump slot from import directory; caught by t_q1_captured_targets_and_unnamed_stops_ignore_unchecked_policy; command cargo test -p rdex --features oracle --lib t_q1_captured_targets_and_unnamed_stops_ignore_unchecked_policy
+# R21 M38: do not follow own-IAT stubs; caught by t_q3_own_iat_stubs_follow_at_most_four_hops; command cargo test -p rdex --features oracle --lib t_q3_own_iat_stubs_follow_at_most_four_hops
+# R21 M41: take directory shim fallback on Disagree; caught by t_q2_q5_forwarders_loader_precedence_and_agreement_fallback; command cargo test -p rdex --features oracle --lib t_q2_q5_forwarders_loader_precedence_and_agreement_fallback

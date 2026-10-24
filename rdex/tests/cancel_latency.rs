@@ -1342,7 +1342,11 @@ fn function_probe_doors() -> Vec<Door> {
                     ProbeAbi::Cdecl
                 },
             );
-            input.limits.max_steps = 250_000;
+            input.limits.max_steps = if cfg!(debug_assertions) {
+                250_000
+            } else {
+                2_000_000
+            };
             let plain_environment = environment.clone();
             let plain_input = input.clone();
             Door::new(
@@ -1359,15 +1363,37 @@ fn function_probe_doors() -> Vec<Door> {
                     ))
                 },
                 move |probe| {
+                    let asks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let checked = probe.is_some();
                     let options = match probe {
-                        Some(probe) => ProbeOptions::new().with_cancel(probe),
+                        Some(probe) => {
+                            let asks = asks.clone();
+                            ProbeOptions::new().with_cancel(Arc::new(move || {
+                                asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                probe()
+                            }))
+                        }
                         None => ProbeOptions::new(),
                     };
-                    outcome(probe_function_with(
-                        &mut environment.borrow_mut(),
-                        &input,
-                        &options,
-                    ))
+                    let started = Instant::now();
+                    let result =
+                        probe_function_with(&mut environment.borrow_mut(), &input, &options);
+                    if let Ok(report) = &result
+                        && checked
+                    {
+                        assert!(
+                            asks.load(std::sync::atomic::Ordering::Relaxed)
+                                >= (report.steps / 64).saturating_sub(2),
+                            "the probe door skipped cancel checkpoints"
+                        );
+                        if !cfg!(debug_assertions) && report.steps == input.limits.max_steps {
+                            assert!(
+                                started.elapsed() >= BOUND * 3,
+                                "release loop must last several cancellation bounds"
+                            );
+                        }
+                    }
+                    outcome(result)
                 },
             )
         })
@@ -2385,11 +2411,25 @@ macro_rules! door_tests {
 }
 
 #[cfg(feature = "oracle")]
-door_tests!(
-    function_probe_doors,
-    function_probe_with_is_unchanged_and_never_partial,
-    function_probe_with_stops_within_100_ms
-);
+#[test]
+fn function_probe_with_is_unchanged_and_never_partial() {
+    for door in function_probe_doors() {
+        unchanged_and_never_partial(&door);
+    }
+}
+
+#[cfg(feature = "oracle")]
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release cancellation measurement: cargo xtask host-lock -- cargo test --release -p rdex --features oracle --test cancel_latency function_probe_with_stops_within_100_ms -- --nocapture --test-threads 1"
+)]
+fn function_probe_with_stops_within_100_ms() {
+    let _serial = serial();
+    for door in function_probe_doors() {
+        stops_within_the_bound(&door);
+    }
+}
 
 door_tests!(
     function_map_of,
