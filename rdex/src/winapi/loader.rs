@@ -69,7 +69,7 @@
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
-use super::{ApiCall, WinEnvState};
+use super::{ApiCall, ShimRefusalReason, WinEnvState};
 
 /// `ERROR_MOD_NOT_FOUND`, what the host reports for every module lookup that
 /// finds nothing — including `FreeLibrary` of a handle it never issued.
@@ -247,6 +247,10 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             call.engine().memory.write_u64(out, base)?;
             Ok(1)
         }
+        None if call.state().run_records.assist.is_some() => Err(call.refuse(
+            ShimRefusalReason::ModuleNotInProcess,
+            "module lookup did not match a process module",
+        )),
         None => fail(call, ERROR_MOD_NOT_FOUND),
     }
 }
@@ -332,17 +336,19 @@ fn main_module(call: &mut ApiCall<'_>) -> u64 {
 fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
     match call.state().find_module(name) {
         Some(module) => Ok(module.base_address),
-        None => Err(EmulatorError::HookError(format!(
-            "{}: the dump's module list has no `{}`. It holds: [{}]",
-            call.name,
-            name,
-            call.state()
-                .modules
-                .iter()
-                .map(|module| module.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
+        None => {
+            let detail = format!(
+                "the dump's module list has no `{}`. It holds: [{}]",
+                name,
+                call.state()
+                    .modules
+                    .iter()
+                    .map(|module| module.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Err(call.refuse(ShimRefusalReason::ModuleNotInProcess, detail))
+        }
     }
 }
 
@@ -359,6 +365,12 @@ fn resolve_reporting_absence(call: &mut ApiCall<'_>, name: &str) -> Result<u64> 
     match call.state().find_module(name) {
         Some(module) => Ok(module.base_address),
         None => {
+            if call.state().run_records.assist.is_some() {
+                return Err(call.refuse(
+                    ShimRefusalReason::ModuleNotInProcess,
+                    format!("module `{name}` is not in the process"),
+                ));
+            }
             call.set_last_error(ERROR_MOD_NOT_FOUND)?;
             Ok(0)
         }

@@ -235,7 +235,7 @@ fn free(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
     if call.state_mut().heap.free(handle) {
         Ok(0)
     } else {
-        Err(call.fail(format!(
+        Err(call.refuse(super::ShimRefusalReason::NotALiveBlock, format!(
             "{:#x} is not a live block of this heap, so {}Free has nothing to release — a double \
              free, an interior pointer, or a pointer from somewhere else",
             handle,
@@ -267,11 +267,14 @@ fn size(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
     }
     match call.state().heap.block_size(handle) {
         Some(size) => Ok(size),
-        None => Err(call.fail(format!(
-            "{:#x} is not a live block of this heap, so {}Size has nothing to measure",
-            handle,
-            family.prefix()
-        ))),
+        None => Err(call.refuse(
+            super::ShimRefusalReason::NotALiveBlock,
+            format!(
+                "{:#x} is not a live block of this heap, so {}Size has nothing to measure",
+                handle,
+                family.prefix()
+            ),
+        )),
     }
 }
 
@@ -326,11 +329,14 @@ fn reallocate(call: &mut ApiCall<'_>, family: Family) -> Result<u64> {
         return Ok(0);
     }
     if !call.state().heap.is_live(handle) {
-        return Err(call.fail(format!(
-            "{:#x} is not a live block of this heap, so {}ReAlloc has nothing to resize",
-            handle,
-            family.prefix()
-        )));
+        return Err(call.refuse(
+            super::ShimRefusalReason::NotALiveBlock,
+            format!(
+                "{:#x} is not a live block of this heap, so {}ReAlloc has nothing to resize",
+                handle,
+                family.prefix()
+            ),
+        ));
     }
 
     let zero = flags & LMEM_ZEROINIT != 0;

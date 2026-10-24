@@ -215,9 +215,29 @@ mod comparison {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+    fn prepare_child_directory(dir: &Path, strict: bool) -> bool {
+        match std::fs::create_dir_all(dir) {
+            Ok(()) => true,
+            Err(error) => {
+                super::unavailable_decision(
+                    &format!("cannot create {}: {error}", dir.display()),
+                    strict,
+                );
+                false
+            }
+        }
+    }
+    #[test]
+    fn child_directory_errors_skip_leniently_and_fail_strictly() {
+        let bad = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/child");
+        assert!(!prepare_child_directory(&bad, false));
+        assert!(std::panic::catch_unwind(|| prepare_child_directory(&bad, true)).is_err());
+    }
     fn child() -> Option<Child> {
         let dir = std::env::temp_dir().join(format!("rdex-probe-oracle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        if !prepare_child_directory(&dir, std::env::var(super::STRICT).as_deref() == Ok("1")) {
+            return None;
+        }
         let exe = dir.join("probe32.exe");
         let child = Child { dir, exe };
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/probe_fixture/native.rs");
@@ -350,6 +370,38 @@ mod comparison {
         (true, "probe_gs", "RCX", 1),
         (true, "probe_alloca", "RCX", 1),
     ];
+    fn excluded(
+        exclusions: &[(bool, &str, &str, usize)],
+        wide: bool,
+        name: &str,
+        reg: usize,
+    ) -> bool {
+        exclusions.iter().any(|&(w, n, register, index)| {
+            w == wide && n == name && index == reg && register == gpr_name(wide, reg)
+        })
+    }
+    fn gpr_name(wide: bool, reg: usize) -> &'static str {
+        const X64: [&str; 16] = [
+            "RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11",
+            "R12", "R13", "R14", "R15",
+        ];
+        const X86: [&str; 8] = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"];
+        if wide { X64[reg] } else { X86[reg] }
+    }
+    #[test]
+    fn named_exclusions_match_the_actual_register() {
+        for &(wide, _, register, n) in COOKIE_VOLATILE_EXCLUSIONS {
+            assert_eq!(register, gpr_name(wide, n));
+        }
+        assert_ne!("EDX", gpr_name(false, 1));
+        assert!(!excluded(
+            &[(false, "probe_gs", "EDX", 1)],
+            false,
+            "probe_gs",
+            1
+        ));
+        assert!(excluded(COOKIE_VOLATILE_EXCLUSIONS, false, "probe_gs", 1));
+    }
     fn compare(case: &Case, wide: bool, scratch: bool, r: &ProbeReport, n: &Native, buffer: u64) {
         assert_eq!(
             r.ending,
@@ -394,10 +446,7 @@ mod comparison {
                 );
                 continue;
             }
-            if COOKIE_VOLATILE_EXCLUSIONS
-                .iter()
-                .any(|&(w, name, _, n)| w == wide && name == case.name && n == reg)
-            {
+            if excluded(COOKIE_VOLATILE_EXCLUSIONS, wide, case.name, reg) {
                 continue;
             } // cookie/stack dependent RCX, explicitly excluded
             if matches!(case.check, Check::ShimBuffer | Check::ShimPointer) {

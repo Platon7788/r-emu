@@ -205,6 +205,11 @@ pub(super) fn build(
             {
                 preconditions
                     .entry(start)
+                    .and_modify(|(_, old): &mut (BTreeSet<u64>, u8)| {
+                        if *old != align {
+                            *old = 0;
+                        }
+                    })
                     .or_insert_with(|| (body_sites(start, memory, width, &boundaries), align));
             }
             put(&mut transferred, at, value);

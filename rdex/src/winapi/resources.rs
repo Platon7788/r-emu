@@ -279,28 +279,36 @@ impl MappedImage {
     /// context it added — so the run reports the fault rather than a parse
     /// failure; anything else the walk refuses is this call's failure naming
     /// the handle and the walk's reason.
-    fn at(call: &ApiCall<'_>, base: u64) -> Result<Self> {
-        let memory = &call.engine_ref().memory;
-        let refuse = |error: anyhow::Error| match error.downcast::<remu64::EmulatorError>() {
+    fn at(call: &mut ApiCall<'_>, base: u64) -> Result<Self> {
+        let result = (|| -> anyhow::Result<Self> {
+            let memory = &call.engine_ref().memory;
+            let headers = mapped_headers(memory, base)?;
+            let resource_directory =
+                directory_slot(memory, base, &headers, RESOURCE_DIRECTORY_INDEX)?
+                    .filter(|&(rva, size)| rva != 0 && size != 0);
+            Ok(Self {
+                resource_directory,
+                size_of_image: u64::from(headers.size_of_image),
+            })
+        })();
+        result.map_err(|error| match error.downcast::<remu64::EmulatorError>() {
             Ok(fault) => fault,
-            Err(error) => call.fail(format!(
-                "hModule {base:#x} does not point at a mapped PE image: {error:#}"
-            )),
-        };
-        let headers = mapped_headers(memory, base).map_err(refuse)?;
-        let resource_directory = directory_slot(memory, base, &headers, RESOURCE_DIRECTORY_INDEX)
-            .map_err(refuse)?
-            .filter(|&(rva, size)| rva != 0 && size != 0);
-        Ok(MappedImage {
-            resource_directory,
-            size_of_image: u64::from(headers.size_of_image),
+            Err(error) => {
+                let detail =
+                    format!("hModule {base:#x} does not point at a mapped PE image: {error:#}");
+                if call.state().modules.iter().any(|m| m.base_address == base) {
+                    call.fail(detail)
+                } else {
+                    call.refuse(super::ShimRefusalReason::ModuleNotInProcess, detail)
+                }
+            }
         })
     }
 }
 
 /// The resource tree of the module at `base`, walked in guest memory, or
 /// `None` when the image declares no resource directory.
-fn resources_of(call: &ApiCall<'_>, base: u64) -> Result<Option<Vec<PeResource>>> {
+fn resources_of(call: &mut ApiCall<'_>, base: u64) -> Result<Option<Vec<PeResource>>> {
     let image = MappedImage::at(call, base)?;
     let Some((rva, size)) = image.resource_directory else {
         return Ok(None);

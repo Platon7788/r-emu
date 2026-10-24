@@ -105,11 +105,14 @@ pub fn co_task_mem_free(call: &mut ApiCall<'_>) -> Result<u64> {
     if call.state_mut().heap.free(pointer) {
         Ok(0)
     } else {
-        Err(call.fail(format!(
-            "{pointer:#x} is not a live block of this heap, so CoTaskMemFree has nothing to \
+        Err(call.refuse(
+            super::ShimRefusalReason::NotALiveBlock,
+            format!(
+                "{pointer:#x} is not a live block of this heap, so CoTaskMemFree has nothing to \
              release — a double free, an interior pointer, or a pointer from somewhere else. On \
              Windows this corrupts the heap rather than failing, so there is no answer to copy"
-        )))
+            ),
+        ))
     }
 }
 
@@ -146,10 +149,13 @@ pub fn co_task_mem_realloc(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 
     if !call.state().heap.is_live(pointer) {
-        return Err(call.fail(format!(
-            "{pointer:#x} is not a live block of this heap, so CoTaskMemRealloc has nothing to \
+        return Err(call.refuse(
+            super::ShimRefusalReason::NotALiveBlock,
+            format!(
+                "{pointer:#x} is not a live block of this heap, so CoTaskMemRealloc has nothing to \
              resize"
-        )));
+            ),
+        ));
     }
 
     if bytes == 0 {

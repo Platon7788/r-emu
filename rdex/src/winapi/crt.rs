@@ -511,11 +511,14 @@ pub fn free(call: &mut ApiCall<'_>) -> Result<u64> {
     if call.state_mut().heap.free(block) {
         Ok(0)
     } else {
-        Err(call.fail(format!(
-            "{:#x} is not a live block of this heap — a double free, an interior pointer, or a \
+        Err(call.refuse(
+            super::ShimRefusalReason::NotALiveBlock,
+            format!(
+                "{:#x} is not a live block of this heap — a double free, an interior pointer, or a \
              pointer from somewhere else",
-            block
-        )))
+                block
+            ),
+        ))
     }
 }
 
@@ -533,11 +536,14 @@ pub fn realloc(call: &mut ApiCall<'_>) -> Result<u64> {
         return allocate(call, bytes.max(1), false);
     }
     if !call.state().heap.is_live(block) {
-        return Err(call.fail(format!(
-            "{:#x} is not a live block of this heap, so there is nothing to reallocate — an \
+        return Err(call.refuse(
+            super::ShimRefusalReason::NotALiveBlock,
+            format!(
+                "{:#x} is not a live block of this heap, so there is nothing to reallocate — an \
              interior pointer, one already freed, or one from somewhere else",
-            block
-        )));
+                block
+            ),
+        ));
     }
     if bytes == 0 {
         call.state_mut().heap.free(block);

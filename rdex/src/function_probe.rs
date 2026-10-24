@@ -542,6 +542,8 @@ pub struct ProbeReport {
     /// Number of dispatcher calls into guest handlers, including handlers
     /// that call no imports. Reset for each probe.
     pub guest_handler_dispatches: u64,
+    /// Dispatcher guest calls with their registration metadata and outcomes.
+    pub handler_runs: Vec<crate::winapi::ProbeHandlerRun>,
     /// Calls past the cap.
     pub calls_truncated: u64,
     /// Guest instruction writes, coalesced, capped, sorted by start address.
@@ -565,7 +567,7 @@ pub struct ProbeReport {
     pub poison_base: u64,
     /// The run's id.
     pub run_id: String,
-    /// What was found along the way (`PE0336`..`PE0348`).
+    /// What was found along the way (`PE0336`..`PE0349`).
     pub findings: Diagnostics,
 }
 
@@ -903,6 +905,8 @@ pub enum ProbeEnding {
         code: u32,
         /// Where it was raised.
         at: u64,
+        /// Guest-call depth (zero for the probed function).
+        depth: usize,
     },
     /// The environment was asked for what it does not model (`PE0345`).
     #[non_exhaustive]
@@ -911,6 +915,24 @@ pub enum ProbeEnding {
         at: u64,
         /// What was asked.
         what: EnvironmentRefusal,
+    },
+    /// A shim cannot model this input (`PE0349`).
+    #[non_exhaustive]
+    ShimRefused {
+        /// The transferring guest instruction.
+        at: u64,
+        /// The invoked API.
+        api: String,
+        /// The structured refusal from the shim.
+        reason: crate::winapi::ShimRefusalReason,
+    },
+    /// The engine does not implement the decoded instruction.
+    #[non_exhaustive]
+    UnsupportedInstruction {
+        /// The guest instruction.
+        at: u64,
+        /// The engine's instruction description.
+        mnemonic: String,
     },
     /// An engine error none of the endings above names (`PE0343`).
     #[non_exhaustive]
@@ -960,8 +982,26 @@ pub enum EnvironmentRefusal {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineStopReason {
+    /// Structured source of the remaining error (not a new ending).
+    pub kind: EngineStopKind,
     /// The engine's message.
     pub message: String,
+}
+
+/// Structured source of an error still counted in the engine-stop cap.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineStopKind {
+    /// A consumer hook failed.
+    Hook,
+    /// The engine rejected a memory-management argument.
+    InvalidArgument,
+    /// Hardware would fault, but this path did not deliver a guest exception.
+    FaultsInUserMode,
+    /// The engine stopped without reaching the return sentinel.
+    StoppedBeforeReturn,
+    /// An engine error outside the categories above.
+    Other,
 }
 
 /// Why no run was made. Never a partial report.

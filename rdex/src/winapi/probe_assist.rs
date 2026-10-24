@@ -8,6 +8,37 @@ use remu64::{Register, Result};
 
 use super::GuestEngine;
 
+/// One dispatcher-owned guest call, retained for nested-path review.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeHandlerRun {
+    /// Dispatched exception code.
+    pub code: u32,
+    /// Exception parameters (access operation and address for access violations).
+    pub information: Vec<u64>,
+    /// Faulting instruction in the dispatched record.
+    pub fault: u64,
+    /// Handler entry address.
+    pub handler: u64,
+    /// Guest-call depth of the handler.
+    pub depth: usize,
+    /// Description of the dispatcher role.
+    pub purpose: String,
+    /// Registration kind and original selection metadata, in guest VAs unless named RVA.
+    /// `pdata` / `pdata-unwind`: control PC, image base, function-entry VA,
+    /// handler VA, language-data VA. `scope-filter` / `scope-finally`: control
+    /// PC, image base, scope-table VA, scope index, begin/end/handler/jump RVAs.
+    /// `seh-chain`: registration VA, next VA, handler VA, recorded next/handler
+    /// words, stack-band low/high. Missing metadata is explicitly unaudited.
+    pub registration: Option<(String, Vec<u64>)>,
+    /// The handler's return value, if it returned.
+    pub returned: Option<u64>,
+    /// Instruction to which an explicit unwind landed, if any.
+    pub resumed: Option<u64>,
+    /// Whether the handler itself ended with an error.
+    pub failed: bool,
+}
+
 /// A declared import reached without a model, for every environment caller.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +67,10 @@ impl std::error::Error for NoModel {}
 
 #[derive(Clone, Default)]
 pub(crate) struct RunRecords {
+    pub shim_refusal: Option<ShimRefusal>,
+    pub nested_unhandled: Option<super::exceptions::UnhandledException>,
+    pub unsupported: Option<(Option<u64>, String)>,
+    pub handler_registration: Option<(String, Vec<u64>)>,
     pub no_model: Option<NoModel>,
     pub work: Option<std::sync::Arc<super::probe_work::Work>>,
     pub assist: Option<TrampolineAssist>,
@@ -43,6 +78,30 @@ pub(crate) struct RunRecords {
     pub unbound_syscall: Option<UnboundSyscall>,
     pub dispatch_site: Option<u64>,
     pub libraries: Arc<BTreeMap<u64, BTreeSet<String>>>,
+}
+
+/// Why a shim cannot model the input supplied by the guest.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShimRefusalReason {
+    /// The environment never issued this heap handle.
+    UnknownHeapHandle,
+    /// The environment never issued or captured this kernel-object handle.
+    UnknownObjectHandle,
+    /// The address is not a currently live allocation.
+    NotALiveBlock,
+    /// The requested module is absent from the process.
+    ModuleNotInProcess,
+}
+
+#[derive(Clone)]
+#[cfg_attr(
+    not(feature = "oracle"),
+    expect(dead_code, reason = "read by the probe (feature oracle)")
+)]
+pub(crate) struct ShimRefusal {
+    pub api: String,
+    pub reason: ShimRefusalReason,
 }
 
 #[derive(Clone)]
@@ -64,6 +123,22 @@ pub(crate) struct FatalInterrupt {
 pub(crate) struct UnboundSyscall {
     pub number: u64,
     pub site: u64,
+}
+
+pub(crate) fn unsupported_instruction(
+    error: &remu64::EmulatorError,
+) -> Option<(Option<u64>, String)> {
+    use remu64::EmulatorError;
+    match error {
+        EmulatorError::UnsupportedInstruction(mnemonic) => Some((None, mnemonic.clone())),
+        EmulatorError::FarTransferChangesCodeWidth(detail) => {
+            Some((Some(detail.address), detail.instruction.clone()))
+        }
+        EmulatorError::FarReturnToOuterPrivilege(detail) => {
+            Some((Some(detail.address), detail.instruction.clone()))
+        }
+        _ => None,
+    }
 }
 
 impl RunRecords {
@@ -149,10 +224,23 @@ pub(crate) struct TrampolineAssist {
     pub contracts: BTreeMap<u64, std::result::Result<super::probe_contract::Contract, ()>>,
     pub preconditions: BTreeMap<u64, (std::collections::BTreeSet<u64>, u8)>,
     pub guest_handler_dispatches: u64,
+    pub handler_runs: Vec<ProbeHandlerRun>,
     pub contract_stop: Option<(u64, super::probe_contract::ContractStop)>,
 }
 
 impl TrampolineAssist {
+    pub fn alignment_at(&self, site: Option<u64>) -> std::result::Result<Option<u8>, ()> {
+        let mut result = None;
+        for (body, align) in self.preconditions.values() {
+            if site.is_some_and(|site| body.contains(&site)) {
+                if *align == 0 || result.is_some_and(|old| old != *align) {
+                    return Err(());
+                }
+                result = Some(*align);
+            }
+        }
+        Ok(result)
+    }
     #[cfg_attr(
         not(feature = "oracle"),
         expect(dead_code, reason = "only the probe (feature oracle) builds an assist")
@@ -174,6 +262,7 @@ impl TrampolineAssist {
             contracts: BTreeMap::new(),
             preconditions: BTreeMap::new(),
             guest_handler_dispatches: 0,
+            handler_runs: vec![],
             contract_stop: None,
         }
     }

@@ -1018,6 +1018,13 @@ impl<'p> EnvState<'p> {
                 }
             }
         });
+        let records = &self
+            .executor
+            .environment
+            .as_ref()
+            .expect("installed")
+            .state()
+            .run_records;
         let ending = if let Some(stop) = record.stop {
             match stop {
                 ProbeStop::Cancelled => return Err(ProbeRefusal::Cancelled),
@@ -1070,9 +1077,37 @@ impl<'p> EnvState<'p> {
             }
         } else if let Some(ending) = typed_stop {
             ending
+        } else if let Some(refusal) = &records.shim_refusal {
+            ProbeEnding::ShimRefused {
+                at: record.last_hit_site,
+                api: refusal.api.clone(),
+                reason: refusal.reason,
+            }
+        } else if let Some(unhandled) = &records.nested_unhandled {
+            ProbeEnding::GuestException {
+                code: unhandled.record.code,
+                at: unhandled.record.address,
+                depth: unhandled.depth,
+            }
+        } else if let Some((at, mnemonic)) = &records.unsupported {
+            ProbeEnding::UnsupportedInstruction {
+                at: at.unwrap_or(work.site.get()),
+                mnemonic: mnemonic.clone(),
+            }
         } else {
             match outcome {
                 Err(RunError::Unhandled(unhandled)) => ending_of_unhandled(&unhandled, engine),
+                Err(RunError::Engine(error))
+                    if crate::winapi::probe_assist::unsupported_instruction(&error).is_some() =>
+                {
+                    let (at, mnemonic) =
+                        crate::winapi::probe_assist::unsupported_instruction(&error)
+                            .expect("matched typed variant");
+                    ProbeEnding::UnsupportedInstruction {
+                        at: at.unwrap_or(work.site.get()),
+                        mnemonic,
+                    }
+                }
                 Err(RunError::NoModel(no_model)) => ProbeEnding::StoppedAtUnmodelledImport {
                     libraries: no_model.libraries,
                     name: no_model.name,
@@ -1104,12 +1139,25 @@ impl<'p> EnvState<'p> {
                 Ok(_) => ProbeEnding::EngineStopped {
                     at: rip,
                     reason: EngineStopReason {
+                        kind: EngineStopKind::StoppedBeforeReturn,
                         message: "the run stopped before the function returned".into(),
                     },
                 },
                 Err(error) => ProbeEnding::EngineStopped {
                     at: rip,
                     reason: EngineStopReason {
+                        kind: match &error {
+                            RunError::Engine(remu64::EmulatorError::HookError(_)) => {
+                                EngineStopKind::Hook
+                            }
+                            RunError::Engine(remu64::EmulatorError::InvalidArgument(_)) => {
+                                EngineStopKind::InvalidArgument
+                            }
+                            RunError::Engine(remu64::EmulatorError::FaultsInUserMode(_)) => {
+                                EngineStopKind::FaultsInUserMode
+                            }
+                            _ => EngineStopKind::Other,
+                        },
                         message: error.to_string(),
                     },
                 },
@@ -1186,6 +1234,7 @@ impl<'p> EnvState<'p> {
                 subject, format!("the environment does not model {what:?}"),
                 crate::diagnostics::PROBE_ENVIRONMENT_REFUSED,
             )),
+            ProbeEnding::ShimRefused { api, reason, .. } => findings.push(Refusal::note(subject, format!("shim {api} refused: {reason:?}"), crate::diagnostics::PROBE_SHIM_REFUSED)),
             ProbeEnding::EngineStopped { reason, .. } => findings.push(Refusal::degraded(
                 subject,
                 format!(
@@ -1224,6 +1273,7 @@ impl<'p> EnvState<'p> {
             sp_after_minus_entry,
             calls,
             guest_handler_dispatches: assist.guest_handler_dispatches,
+            handler_runs: assist.handler_runs,
             calls_truncated: record.calls_truncated,
             writes: record.writes,
             writes_truncated: record.writes_truncated,
@@ -1334,6 +1384,7 @@ fn ending_of_unhandled(unhandled: &UnhandledException, engine: &GuestEngine) -> 
     ProbeEnding::GuestException {
         code: record.code,
         at: record.address,
+        depth: unhandled.depth,
     }
 }
 

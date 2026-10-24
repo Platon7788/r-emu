@@ -582,3 +582,27 @@ fn helper_cache_rebuilds_after_public_role_mutation() {
         probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap()
     );
 }
+
+#[test]
+fn overlapping_alignment_proofs_refuse_instead_of_first_wins() {
+    let (p, mut h) = alloca_body(true, true);
+    let mut other = h.helpers[0].clone();
+    let CrtHelperKind::AllocaProbeAligned { align } = other.kind else {
+        panic!("aligned fixture")
+    };
+    other.kind = CrtHelperKind::AllocaProbeAligned {
+        align: if align == 16 { 8 } else { 16 },
+    };
+    h.helpers.push(other);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    let r = probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap();
+    assert!(matches!(
+        r.ending,
+        ProbeEnding::StoppedAtUnmodelledImport { .. }
+    ));
+    assert!(has(&r, "PE0346"));
+    let mut assist = crate::winapi::probe_assist::TrampolineAssist::new(true, 0, BTreeMap::new());
+    assist.preconditions.insert(1, ([10].into(), 8));
+    assist.preconditions.insert(2, ([10].into(), 16));
+    assert!(assist.alignment_at(Some(10)).is_err());
+}

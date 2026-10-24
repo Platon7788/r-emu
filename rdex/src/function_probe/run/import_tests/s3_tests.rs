@@ -43,6 +43,7 @@ fn t_u1_u2_e1_e2_faults_keep_their_kind_and_site() {
                 ProbeEnding::GuestException {
                     code: STATUS_ACCESS_VIOLATION,
                     at: store_at,
+                    depth: 0,
                 },
             ),
             (
@@ -50,6 +51,7 @@ fn t_u1_u2_e1_e2_faults_keep_their_kind_and_site() {
                 ProbeEnding::GuestException {
                     code: 0xc0000094,
                     at: b + 0x1002,
+                    depth: 0,
                 },
             ),
             (
@@ -57,6 +59,7 @@ fn t_u1_u2_e1_e2_faults_keep_their_kind_and_site() {
                 ProbeEnding::GuestException {
                     code: 0x80000003,
                     at: b + 0x1000,
+                    depth: 0,
                 },
             ),
         ] {
@@ -681,4 +684,140 @@ fn high_syscall_identifier_is_refused_without_truncating_or_lookup() {
             }
         }
     );
+}
+
+#[test]
+fn shim_refusals_are_typed_at_source_and_reset_between_runs() {
+    use crate::winapi::ShimRefusalReason;
+    for wide in [false, true] {
+        for (api, args, reason) in [
+            (
+                "HeapAlloc",
+                vec![ProbeArg::Int(0x1234), ProbeArg::Int(0), ProbeArg::Int(16)],
+                ShimRefusalReason::UnknownHeapHandle,
+            ),
+            (
+                "HeapSize",
+                vec![ProbeArg::Int(0x1234), ProbeArg::Int(0), ProbeArg::Int(16)],
+                ShimRefusalReason::UnknownHeapHandle,
+            ),
+            (
+                "CloseHandle",
+                vec![ProbeArg::Int(0x1234)],
+                ShimRefusalReason::UnknownObjectHandle,
+            ),
+            (
+                "LocalFree",
+                vec![ProbeArg::Sentinel],
+                ShimRefusalReason::NotALiveBlock,
+            ),
+            (
+                "free",
+                vec![ProbeArg::Sentinel],
+                ShimRefusalReason::NotALiveBlock,
+            ),
+            (
+                "CoTaskMemRealloc",
+                vec![ProbeArg::Sentinel, ProbeArg::Int(16)],
+                ShimRefusalReason::NotALiveBlock,
+            ),
+            (
+                "LoadLibraryA",
+                vec![ProbeArg::Sentinel],
+                ShimRefusalReason::ModuleNotInProcess,
+            ),
+            (
+                "GetModuleHandleW",
+                vec![ProbeArg::Sentinel],
+                ShimRefusalReason::ModuleNotInProcess,
+            ),
+        ] {
+            let blob = imports(wide, &[api]);
+            let mut code = vec![];
+            let at = call(&mut code, wide, blob.slot_of(api), true);
+            let p = file(wide, &blob, code);
+            let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+            let i = input(&p).with_args(args);
+            let r = probe_function(&mut env, &i).unwrap();
+            assert_eq!(
+                r.ending,
+                ProbeEnding::ShimRefused {
+                    at,
+                    api: api.into(),
+                    reason
+                }
+            );
+            finding(&r, "PE0349", crate::diagnostics::Severity::Note);
+            assert_eq!(r, probe_function(&mut env, &i).unwrap());
+        }
+    }
+}
+
+#[test]
+fn nested_unhandled_and_unsupported_keep_their_typed_causes() {
+    let (p, table) = filter_environment_code(&[0x31, 0xc9, 0xf7, 0xf1, 0xc3]);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    install_filter(&mut env, &table);
+    let r = probe_function(&mut env, &input(&p)).unwrap();
+    assert!(
+        matches!(
+            r.ending,
+            ProbeEnding::GuestException {
+                code: 0xc0000094,
+                depth: 2,
+                ..
+            }
+        ),
+        "{:?}",
+        r.ending
+    );
+    assert!(!r.findings.entries.iter().any(|f| f.code == "PE0343"));
+    assert_eq!(r.handler_runs.len() as u64, r.guest_handler_dispatches);
+    assert!(r.handler_runs.iter().all(|h| h.registration.is_some()));
+    let (p, table) = filter_environment_code(&[0x62, 0xf1, 0x74, 0x09, 0x58, 0xc2, 0xc3]);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    install_filter(&mut env, &table);
+    let r = probe_function(&mut env, &input(&p)).unwrap();
+    assert!(
+        matches!(r.ending,ProbeEnding::UnsupportedInstruction {at,..} if at==base(true)+0x1200)
+    );
+    // Masked EVEX is a decoded encoding the engine explicitly does not model.
+    for wide in [false, true] {
+        let p = file(
+            wide,
+            &imports(wide, &[]),
+            vec![0x62, 0xf1, 0x74, 0x09, 0x58, 0xc2, 0xc3],
+        );
+        let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+        let r = probe_function(&mut env, &input(&p)).unwrap();
+        assert!(
+            matches!(r.ending, ProbeEnding::UnsupportedInstruction { at, .. } if at == base(wide) + 0x1000),
+            "{:?}",
+            r.ending
+        );
+    }
+}
+
+#[test]
+fn far_transfer_refusal_is_an_unsupported_instruction_not_a_fourth_channel() {
+    for wide in [false, true] {
+        let mut code = if wide { vec![0x48, 0xb8] } else { vec![0xb8] };
+        code.extend_from_slice(&(base(wide) + 0x2f00).to_le_bytes()[..if wide { 8 } else { 4 }]);
+        let at = base(wide) + 0x1000 + code.len() as u64;
+        code.extend_from_slice(&[0xff, 0x28]);
+        let p = file(wide, &imports(wide, &[]), code);
+        let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+        env.state
+            .engine()
+            .memory
+            .write_code(base(wide) + 0x2f00, &[0, 0x10, 0, 0, 0x77, 0x77])
+            .unwrap();
+        env.state.retake_snapshot();
+        let r = probe_function(&mut env, &input(&p)).unwrap();
+        assert!(
+            matches!(r.ending,ProbeEnding::UnsupportedInstruction {at:a,..} if a==at),
+            "{:?}",
+            r.ending
+        );
+    }
 }

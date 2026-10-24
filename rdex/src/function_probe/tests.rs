@@ -88,6 +88,7 @@ fn report(width: AddressWidth, sp_after_minus_entry: Option<i64>) -> ProbeReport
         sp_after_minus_entry,
         calls: Vec::new(),
         guest_handler_dispatches: 0,
+        handler_runs: vec![],
         calls_truncated: 0,
         writes: Vec::new(),
         writes_truncated: 0,

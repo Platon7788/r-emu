@@ -306,6 +306,7 @@
 //! | `PE0345` | `probe-environment-refused` | Note | `function_probe` — a probe run asked the environment for what it does not model (`EnvironmentRefused`): an unmodelled PEB field read or an unbound syscall, with what was asked (task R21) |
 //! | `PE0346` | `probe-contract-refused` | Note | `function_probe` — a CRT helper contract was not applied: its precondition failed, or two helpers put different contracts on one slot; the run ends as an unmodelled import naming the slot (task R21) |
 //! | `PE0347` | `probe-stopped-at-unbound-slot` | Note | `function_probe` — a dump IAT slot whose original target is outside every module, at no export, or an export that jumps out of its module (`StoppedAtUnboundSlot`): the slot, the target and the reason, no name (task R21) |
+//! | `PE0349` | `probe-shim-refused` | Note | a shim refused input outside its model; structured API and reason |
 //! | `PE0348` | `probe-module-unreadable` | Degraded | `function_probe` — module headers, exports or IAT could not be read; that module contributes no exports or own-IAT slots (task R21 S2 fix) |
 //!
 //! The table is in code order and the registry is asserted to be in the
@@ -1334,6 +1335,8 @@ pub const PROBE_CALLS_TRUNCATED: &str = "PE0341";
 pub const PROBE_CRT_CONTRACT_APPLIED: &str = "PE0342";
 /// `PE0343`. A probe run ended by an untyped engine error.
 pub const PROBE_ENGINE_STOPPED: &str = "PE0343";
+/// `PE0349`. A model shim refused an input outside the process model.
+pub const PROBE_SHIM_REFUSED: &str = "PE0349";
 /// `PE0344`. A probe run reached a work bound (bytes written or accesses).
 pub const PROBE_WORK_LIMIT: &str = "PE0344";
 /// `PE0345`. A probe run asked the environment for what it does not model.
@@ -2710,6 +2713,11 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: PROBE_MODULE_UNREADABLE,
         name: "probe-module-unreadable",
         severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: PROBE_SHIM_REFUSED,
+        name: "probe-shim-refused",
+        severities: &[Severity::Note],
     },
 ];
 

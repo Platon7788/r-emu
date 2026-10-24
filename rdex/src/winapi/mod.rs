@@ -287,7 +287,7 @@ pub use object::{
     MAXIMUM_WAIT_OBJECTS, OBJECT_HANDLE_STRIDE, ObjectKind, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
-pub use probe_assist::NoModel;
+pub use probe_assist::{NoModel, ProbeHandlerRun, ShimRefusalReason};
 pub use shim_abi::ShimAbi;
 pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
 pub use teb::TebLayout;
@@ -777,6 +777,19 @@ impl<'a> ApiCall<'a> {
         let teb = self.state.teb;
         let layout = self.state.teb_layout;
         last_error::set(self.engine, &layout, teb, code)
+    }
+
+    /// Record a structured model refusal while preserving the caller's error text.
+    pub(crate) fn refuse(
+        &mut self,
+        reason: ShimRefusalReason,
+        detail: impl std::fmt::Display,
+    ) -> EmulatorError {
+        self.state.run_records.shim_refusal = Some(probe_assist::ShimRefusal {
+            api: self.name.to_owned(),
+            reason,
+        });
+        self.fail(detail)
     }
 
     /// A failure that names this API, for a handler that cannot answer.
@@ -1651,11 +1664,13 @@ impl WindowsEnvironment {
                         .assist
                         .as_ref()
                         .expect("installed")
-                        .preconditions
-                        .values()
-                        .find_map(|(body, align)| {
-                            hit_site.filter(|site| body.contains(site)).map(|_| *align)
-                        });
+                        .alignment_at(hit_site);
+                    let contract = if alignment.is_err() {
+                        Err(())
+                    } else {
+                        contract
+                    };
+                    let alignment = alignment.ok().flatten();
                     let stopped = match contract {
                         Ok(contract) => self
                             .state
@@ -2783,7 +2798,7 @@ impl WindowsEnvironment {
 /// `GetProcessHeap`, `RtlAllocateHeap`/`HeapAlloc`, `RtlFreeHeap`/`HeapFree`,
 /// `HeapSize`.
 mod heap_api {
-    use super::{ApiCall, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY};
+    use super::{ApiCall, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY, ShimRefusalReason};
     use remu64::Result;
 
     /// `HANDLE GetProcessHeap(void)` — the base of the mapped heap region.
@@ -2792,15 +2807,18 @@ mod heap_api {
     }
 
     /// Reject an `hHeap` this environment did not hand out.
-    fn check_handle(call: &ApiCall<'_>, handle: u64) -> Result<()> {
+    fn check_handle(call: &mut ApiCall<'_>, handle: u64) -> Result<()> {
         if call.state().heap.owns_handle(handle) {
             Ok(())
         } else {
-            Err(call.fail(format!(
-                "heap handle {:#x} was not produced by GetProcessHeap (expected {:#x})",
-                handle,
-                call.state().heap.handle()
-            )))
+            Err(call.refuse(
+                ShimRefusalReason::UnknownHeapHandle,
+                format!(
+                    "heap handle {:#x} was not produced by GetProcessHeap (expected {:#x})",
+                    handle,
+                    call.state().heap.handle()
+                ),
+            ))
         }
     }
 
@@ -2845,11 +2863,14 @@ mod heap_api {
         if call.state_mut().heap.free(address) {
             Ok(1)
         } else {
-            Err(call.fail(format!(
-                "{:#x} is not a live block of this heap — a double free, or a pointer from \
+            Err(call.refuse(
+                ShimRefusalReason::NotALiveBlock,
+                format!(
+                    "{:#x} is not a live block of this heap — a double free, or a pointer from \
                  somewhere else",
-                address
-            )))
+                    address
+                ),
+            ))
         }
     }
 
@@ -2883,12 +2904,15 @@ mod heap_api {
             return Ok(0);
         }
         if !call.state().heap.is_live(address) {
-            return Err(call.fail(format!(
-                "{:#x} is not a live block of this heap, so there is nothing to reallocate — a \
+            return Err(call.refuse(
+                ShimRefusalReason::NotALiveBlock,
+                format!(
+                    "{:#x} is not a live block of this heap, so there is nothing to reallocate — a \
                  pointer from somewhere else, an interior pointer, or one that has already \
                  been freed",
-                address
-            )));
+                    address
+                ),
+            ));
         }
 
         let zero = flags & HEAP_ZERO_MEMORY != 0;
@@ -2915,10 +2939,17 @@ mod heap_api {
     /// produces. [`HeapAllocator`](super::heap::HeapAllocator) now records both
     /// numbers, exactly as `_HEAP_ENTRY.UnusedBytes` lets the real heap.
     pub fn size(call: &mut ApiCall<'_>) -> Result<u64> {
+        if call.state().run_records.assist.is_some() {
+            let handle = call.arg(0)?;
+            check_handle(call, handle)?;
+        }
         let address = call.arg(2)?;
         match call.state().heap.block_size(address) {
             Some(size) => Ok(size),
-            None => Err(call.fail(format!("{:#x} is not a live block of this heap", address))),
+            None => Err(call.refuse(
+                ShimRefusalReason::NotALiveBlock,
+                format!("{:#x} is not a live block of this heap", address),
+            )),
         }
     }
 }

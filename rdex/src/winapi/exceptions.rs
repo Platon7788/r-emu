@@ -1985,6 +1985,10 @@ impl WindowsEnvironment {
                                 scope_index: 0,
                             },
                         )?;
+                        self.state.run_records.handler_registration = Some((
+                            "pdata".into(),
+                            vec![pc, image_base, address, handler, language_data],
+                        ));
                         let outcome = self.call_guest(
                             engine,
                             rest,
@@ -2133,6 +2137,18 @@ impl WindowsEnvironment {
             engine
                 .memory
                 .write_u32(structures.dispatcher_at, frame as u32)?;
+            self.state.run_records.handler_registration = Some((
+                "seh-chain".into(),
+                vec![
+                    frame,
+                    next,
+                    handler,
+                    u64::from(engine.memory.read_u32(frame)?),
+                    u64::from(engine.memory.read_u32(frame + 4)?),
+                    walk.bounds.band.0,
+                    walk.bounds.band.1,
+                ],
+            ));
             let outcome = self.call_guest(
                 engine,
                 rest,
@@ -2594,7 +2610,51 @@ impl WindowsEnvironment {
                 assist.guest_handler_dispatches += 1;
             }
         }
+        let trace_index = while_dispatching.and_then(|record| {
+            let registration = self.state.run_records.handler_registration.take();
+            self.state.run_records.assist.as_mut().map(|assist| {
+                let index = assist.handler_runs.len();
+                assist.handler_runs.push(super::ProbeHandlerRun {
+                    code: record.code,
+                    information: record.information.clone(),
+                    fault: record.address,
+                    handler: function,
+                    depth: depth + 1,
+                    purpose: purpose.to_owned(),
+                    registration,
+                    returned: None,
+                    resumed: None,
+                    failed: false,
+                });
+                index
+            })
+        });
         let end = self.run_guest(engine, rest, function, sentinel, purpose);
+        if let Some(index) = trace_index {
+            let returned = matches!(&end, Ok(RunEnd::Reached)).then(|| {
+                engine.reg_read(if self.is_x86() {
+                    Register::EAX
+                } else {
+                    Register::RAX
+                })
+            });
+            let resumed = self
+                .state
+                .exceptions
+                .landing
+                .as_ref()
+                .map(|landing| landing.context.registers.rip);
+            let trace = &mut self
+                .state
+                .run_records
+                .assist
+                .as_mut()
+                .expect("installed")
+                .handler_runs[index];
+            trace.returned = returned;
+            trace.resumed = resumed;
+            trace.failed = end.is_err();
+        }
         self.state.run_records.dispatch_site = dispatch_site;
         self.state.exceptions.depth = depth;
 
@@ -2632,19 +2692,27 @@ impl WindowsEnvironment {
                 self.state.run_records.no_model = Some(record);
                 Err(EmulatorError::HookError(message))
             }
-            Err(RunError::Unhandled(unhandled)) => Err(EmulatorError::HookError(format!(
-                "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
-                depth + 1,
-                unhandled.record,
-                match while_dispatching {
-                    Some(record) => format!("dispatching {record}"),
-                    None => "being called".to_string(),
+            Err(RunError::Unhandled(unhandled)) => {
+                self.state.run_records.nested_unhandled = Some((*unhandled).clone());
+                Err(EmulatorError::HookError(format!(
+                    "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
+                    depth + 1,
+                    unhandled.record,
+                    match while_dispatching {
+                        Some(record) => format!("dispatching {record}"),
+                        None => "being called".to_string(),
+                    }
+                )))
+            }
+            Err(RunError::Engine(error)) => {
+                if let Some(instruction) = super::probe_assist::unsupported_instruction(&error) {
+                    self.state.run_records.unsupported = Some(instruction);
                 }
-            ))),
-            Err(RunError::Engine(error)) => Err(EmulatorError::HookError(format!(
-                "{purpose} (guest-call depth {}) failed: {error}",
-                depth + 1
-            ))),
+                Err(EmulatorError::HookError(format!(
+                    "{purpose} (guest-call depth {}) failed: {error}",
+                    depth + 1
+                )))
+            }
         }
     }
 
@@ -2678,6 +2746,10 @@ impl WindowsEnvironment {
         self.state.exceptions.last_unhandled = None;
         let top_level = self.state.exceptions.owned_runs == 0;
         if top_level {
+            self.state.run_records.handler_registration = None;
+            self.state.run_records.shim_refusal = None;
+            self.state.run_records.nested_unhandled = None;
+            self.state.run_records.unsupported = None;
             self.state.run_records.no_model = None;
             self.state.run_records.fatal = None;
             self.state.run_records.unbound_syscall = None;
@@ -2975,6 +3047,19 @@ impl WindowsEnvironment {
                             scope.handler, dc.image_base
                         ))
                     })?;
+                    self.state.run_records.handler_registration = Some((
+                        "scope-filter".into(),
+                        vec![
+                            dc.control_pc,
+                            dc.image_base,
+                            dc.handler_data,
+                            index as u64,
+                            u64::from(scope.begin),
+                            u64::from(scope.end),
+                            u64::from(scope.handler),
+                            u64::from(scope.jump_target),
+                        ],
+                    ));
                     match self.call_guest(
                         engine,
                         rest,
@@ -3054,6 +3139,19 @@ impl WindowsEnvironment {
                 engine
                     .memory
                     .write_u32(dc_field(dispatcher_at)(DC_SCOPE_INDEX)?, index as u32 + 1)?;
+                self.state.run_records.handler_registration = Some((
+                    "scope-finally".into(),
+                    vec![
+                        dc.control_pc,
+                        dc.image_base,
+                        dc.handler_data,
+                        index as u64,
+                        u64::from(scope.begin),
+                        u64::from(scope.end),
+                        u64::from(scope.handler),
+                        u64::from(scope.jump_target),
+                    ],
+                ));
                 match self.call_guest(
                     engine,
                     rest,
@@ -3274,6 +3372,16 @@ impl WindowsEnvironment {
                                 scope_index: 0,
                             },
                         )?;
+                        self.state.run_records.handler_registration = Some((
+                            "pdata-unwind".into(),
+                            vec![
+                                pc,
+                                image_base,
+                                address,
+                                handler,
+                                unwound.language_data.unwrap_or(0),
+                            ],
+                        ));
                         let outcome = self.call_guest(
                             engine,
                             rest,

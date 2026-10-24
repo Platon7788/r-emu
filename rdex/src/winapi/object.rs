@@ -1475,14 +1475,17 @@ fn numbering_exhausted(call: &ApiCall<'_>) -> remu64::EmulatorError {
 /// One function so that every operation refuses in the same words, and so the
 /// reason travels with it: the object it names has a state this environment
 /// cannot know, and any answer would be an invention the guest acts on.
-fn unknown_handle(call: &ApiCall<'_>, handle: u64) -> remu64::EmulatorError {
-    call.fail(format!(
-        "handle {:#x} was not produced by this environment: it names a kernel object that came \
+fn unknown_handle(call: &mut ApiCall<'_>, handle: u64) -> remu64::EmulatorError {
+    call.refuse(
+        super::ShimRefusalReason::UnknownObjectHandle,
+        format!(
+            "handle {:#x} was not produced by this environment: it names a kernel object that came \
          from an API this layer does not implement, or from the handle table of the process the \
          dump was taken of. Its state is not knowable here, so answering would invent one. \
          Handles this table hands out start at {:#x}.",
-        handle, FIRST_OBJECT_HANDLE
-    ))
+            handle, FIRST_OBJECT_HANDLE
+        ),
+    )
 }
 
 /// The failure for a wait on a handle seeded from the dump whose type this
@@ -2205,7 +2208,7 @@ pub fn set_handle_information(call: &mut ApiCall<'_>) -> Result<u64> {
 ///
 /// An **unknown** handle still stops the run, so the `None` here never stands
 /// in for "a handle from somewhere else".
-fn handle_flags(call: &ApiCall<'_>, handle: u64) -> Result<Option<u32>> {
+fn handle_flags(call: &mut ApiCall<'_>, handle: u64) -> Result<Option<u32>> {
     if HandleTable::is_pseudo_handle(handle) {
         return Ok(Some(0));
     }
