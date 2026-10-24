@@ -416,7 +416,7 @@ fn t_d3_drops_unwind_entries_created_after_the_snapshot() {
 fn t_d3_a_guest_write_to_pdata_cannot_change_the_next_probes_dispatch() {
     let base = 0x1_4000_0000u64;
     let mut code = vec![0xCC; 0x200];
-    // A: mov dword [rip+disp32],0 (the unwind RVA); jmp B.
+    // A: mov dword [rip+disp32], 0 (the unwind RVA); jmp B.
     code[..2].copy_from_slice(&[0xC7, 0x05]);
     code[2..6].copy_from_slice(&(0x2008i32 - 0x100A).to_le_bytes());
     code[6..10].fill(0);
@@ -535,7 +535,7 @@ fn failed_stores_do_not_claim_writes_or_overflow_the_recorder() {
 
 #[test]
 fn a_faulting_rep_keeps_only_its_completed_elements() {
-    // mov rdi,rcx; mov ecx,801h; rep stosb; ret. ScratchPointers starts
+    // mov rdi,rcx; mov ecx, 801h; rep stosb; ret. ScratchPointers starts
     // halfway through a page; the last element lands in its guard page.
     let process = process(
         true,

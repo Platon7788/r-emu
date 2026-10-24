@@ -450,20 +450,6 @@
 //!   the plain ones already (`function_map::NameSource`,
 //!   `data_map::PartialReason`): [`CrtHelperNameSource`] and
 //!   [`CrtHelpersPartialReason`]. Codes `PE0332`..`PE0335`.
-//! * **What is not in it:** the test hook `cancel::reaper_backlog`
-//!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
-//!   version guards it), deeper payloads (the class and vtable ids inside a
-//!   [`TableShape`] or a [`TypeInfo`], the jump-table sites), the managed metadata's own types
-//!   (`clr_metadata::ManagedImage` and the rows under it, behind
-//!   `FunctionMap::managed`), the emulator and the executor (VectRE does not run guest code
-//!   through rdex) and their surface, such as the synthetic PEB
-//!   (`ProcessTrait::synthetic_peb`, a default method VectRE does not call),
-//!   and every reader VectRE does not call. Each stays
-//!   reachable at its module path; if VectRE starts naming one, it comes in
-//!   here with a version bump.
-//!
-//! # The version, and the instrument behind it
-//!
 //! * **Since version 29 (R21):** one-function probing, its input, report,
 //!   provenance, import bindings, bounded handler trace and refusals; the
 //!   sentinel helpers, limits and diagnostic codes (78 additive items).
@@ -473,6 +459,20 @@
 //!   RunError (+NoModel, non_exhaustive) and WinEnvState (non_exhaustive)
 //!   are declared breaks outside this facade, with construction/matching
 //!   guidance in `docs/VECTRE-HANDOFF.md`.
+//!
+//! * **What is not in it:** the test hook `cancel::reaper_backlog`
+//!   (`#[doc(hidden)]`, task R8 fix round 3: not a supported item, no facts
+//!   version guards it), deeper payloads (the class and vtable ids inside a
+//!   [`TableShape`] or a [`TypeInfo`], the jump-table sites), the managed metadata's own types
+//!   (`clr_metadata::ManagedImage` and the rows under it, behind
+//!   `FunctionMap::managed`), the raw emulator and executor surface (one-function
+//!   execution is exported through the version-29 probe doors), such as the synthetic PEB
+//!   (`ProcessTrait::synthetic_peb`, a default method VectRE does not call),
+//!   and every reader VectRE does not call. Each stays
+//!   reachable at its module path; if VectRE starts naming one, it comes in
+//!   here with a version bump.
+//!
+//! # The version, and the instrument behind it
 //!
 //! `rdex/facts.recorded` is this module's history: one
 //! `version N additive <date>` or `version N breaking: <why>` block per
@@ -489,10 +489,11 @@
 //! item's signature, or anywhere else in rdex or remu64, needs one too. A
 //! new number without a change is red, and so is a removal, a `~` or a moved
 //! baseline in a block not marked `breaking:`. The parser accepts only what
-//! this file is made of — comments, `pub use` of named items, and the one
-//! constant — and is red on anything else (a glob, a name that is a
-//! submodule, a rename, a `#[cfg]`, a `pub fn`), because each of those would
-//! make the parsed set and the compiled set two different things.
+//! this file is made of — comments, `pub use` of named items, the one
+//! constant, and exactly one `#[cfg(feature = "oracle")]` on the two probe
+//! execution doors. The inventory counts both doors; without oracle the
+//! compiled facade omits exactly those two. Other conditional exports,
+//! globs, submodules, renames and function definitions are refused.
 //!
 //! What the files alone cannot show, a block edited in place rather than a
 //! new one appended, the gate's `api` step refuses: the record must extend,

@@ -88,13 +88,13 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: it reads ~100 files from\n\
          \x20           outside the repository that exist only on a Windows host,\n\
          \x20           so it is a command someone runs, not a cost every push pays.\n\
-         \x20 probe-reach report function reach: [--images list] [--per-image 1..400] [--vectre-corpus dir]\n\
+         \x20 probe-reach report function reach: [--images list] [--per-image 1..400] [--vectre-corpus dir [--starts population.tsv]]\n\
          \x20 funcpeval measure rdex's function-start precision and recall against a\n\
          \x20           corpus whose ground truth came from PDBs. Precision and recall\n\
          \x20           are separate numbers and coverage-per-mille is recall, not\n\
          \x20           precision. Arguments are forwarded:\n\
-         \x20             cargo xtask funcpeval --corpus D:/funcpeval\n\
-         \x20             cargo xtask funcpeval --corpus D:/funcpeval --only x86-64\n\
+         \x20             cargo xtask funcpeval --corpus <dir>\n\
+         \x20             cargo xtask funcpeval --corpus <dir> --only x86-64\n\
          \x20           Deliberately NOT part of `gate`: the corpus is gigabytes of\n\
          \x20           binaries that are not in this repository, one half of it is\n\
          \x20           malware, and the record it produces is dated rather than\n\

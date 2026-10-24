@@ -823,7 +823,7 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 # (CertificateOutcome, CertificateRefusal, NotRunCause), at their module path; codes
 # PE0332..PE0335
 
-version 29 breaking: RunError (+NoModel, non_exhaustive) and WinEnvState (non_exhaustive); R21 one-function probing, additive facade vocabulary (78 items, oracle execution doors; 2026-10-24, publication prep)
+version 29 breaking: rdex::winapi::RunError (+NoModel, non_exhaustive) and rdex::winapi::WinEnvState (non_exhaustive); R21 one-function probing, +78 facade items; VectRE grep 2026-10-24 at 0532259044c306427bfd01e96973e8c12a3c66cd: no uses of either type, no exhaustive match or struct literal
 baseline: 722ac9f42095f8398ec461c30b0ff068133ee442
 + function_probe::ProbeEnvironment
 + function_probe::ProbeImportSlot

@@ -849,7 +849,7 @@ pub struct ExceptionState {
     /// between runs. Held to
     /// [`MAX_DISPATCH_NESTING`] (task H1, G-S1).
     dispatch_nesting: usize,
-    /// x86 registrations whose exception handlers are executing.
+    /// Active x86 handlers: (registration frame, owning run depth, call ESP).
     chain_handlers: Vec<(u64, usize, u64)>,
     /// Logical frame links across scope-filter guest-call sentinels.
     scope_bridges: Vec<ScopeBridge>,
@@ -904,6 +904,14 @@ impl BridgeWalk {
 }
 
 impl ExceptionState {
+    fn reset_in_flight(&mut self) {
+        self.dispatch_frames.clear();
+        self.scope_bridges.clear();
+        self.chain_handlers.clear();
+        self.depth = 0;
+        self.dispatch_nesting = 0;
+    }
+
     fn bridge_context(
         &self,
         memory: &dyn MemoryTrait,
@@ -2982,11 +2990,13 @@ impl WindowsEnvironment {
         }
         self.state.exceptions.last_unhandled = None;
         let top_level = self.state.exceptions.owned_runs == 0;
-        if top_level {
-            self.state.exceptions.dispatch_frames.clear();
-            self.state.exceptions.scope_bridges.clear();
-            self.state.exceptions.chain_handlers.clear();
-            self.state.exceptions.dispatch_nesting = 0;
+        // A handler entered by plain hooks has no owned outer run, but its
+        // dispatch is already in flight. It must retain that walk's state.
+        let idle = top_level
+            && self.state.exceptions.depth == 0
+            && self.state.exceptions.dispatch_nesting == 0;
+        if idle {
+            self.state.exceptions.reset_in_flight();
             self.state.run_records.handler_registration = None;
             self.state.run_records.reset_error_ids();
             self.state.run_records.handler_role = None;
@@ -3008,7 +3018,10 @@ impl WindowsEnvironment {
             Ok(result) => result,
             Err(payload) => {
                 if top_level {
-                    self.state.exceptions.depth = 0;
+                    // The last owned loop is unwinding out of its caller;
+                    // there is no live dispatch to preserve after the panic.
+                    self.state.exceptions.reset_in_flight();
+                    self.state.exceptions.landing = None;
                 }
                 std::panic::resume_unwind(payload)
             }
@@ -4337,6 +4350,141 @@ mod tests {
     }
 
     #[test]
+    fn public_exception_doors_strip_a_tagged_error_to_the_exact_message() {
+        struct TaggedStop;
+        impl HookManager<CowMemory<VmMemory>> for TaggedStop {
+            fn on_code(
+                &mut self,
+                _: &mut GuestEngine,
+                _: u64,
+                _: usize,
+            ) -> Result<remu64::HookAction> {
+                let mut records = super::super::probe_assist::RunRecords::default();
+                Err(records
+                    .tag_error(EmulatorError::HookError("deliberate stop".into()))
+                    .0)
+            }
+        }
+        use crate::function_map::test_image::{CODE, build_file};
+        for door in ["dispatch_exception", "on_interrupt_with", "call_guest"] {
+            let file = build_file(true, &[(".text", 0x1000, CODE, vec![0xc3])], &[], 0x1000);
+            let process = crate::pe_process::PeProcess::from_bytes("errors.dll", &file).unwrap();
+            let mut executor = crate::FunctionExecutor::new(&process).unwrap();
+            executor.install_windows_environment().unwrap();
+            let handler = process.image().base() + 0x1000;
+            let env = executor.environment.as_mut().unwrap();
+            let engine = &mut executor.vm_context.engine;
+            let purpose = if door == "call_guest" {
+                "the direct call".to_owned()
+            } else {
+                format!("the vectored exception handler at {handler:#x}")
+            };
+            let error = match door {
+                "call_guest" => env
+                    .call_guest(engine, &mut TaggedStop, handler, &[], &purpose, None)
+                    .unwrap_err(),
+                "dispatch_exception" => {
+                    env.state.exceptions.add_vectored(true, handler);
+                    let context = context::capture(engine).unwrap();
+                    env.dispatch_exception(
+                        engine,
+                        &mut TaggedStop,
+                        ExceptionRecord::new(STATUS_BREAKPOINT, 0, handler),
+                        context,
+                    )
+                    .unwrap_err()
+                }
+                "on_interrupt_with" => {
+                    env.state.exceptions.add_vectored(true, handler);
+                    engine.reg_write(Register::RIP, handler + 1);
+                    env.on_interrupt_with(engine, 3, 1, &mut TaggedStop)
+                        .unwrap_err()
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Hook error: {purpose} (guest-call depth 1) failed: Hook error: deliberate stop"
+                ),
+                "{door}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_panic_inside_an_active_x86_handler_releases_dispatch_ownership() {
+        struct PanicHandler {
+            at: u64,
+        }
+        impl HookManager<CowMemory<VmMemory>> for PanicHandler {
+            fn on_code(
+                &mut self,
+                _: &mut GuestEngine,
+                at: u64,
+                _: usize,
+            ) -> Result<remu64::HookAction> {
+                assert_ne!(at, self.at, "panic inside the active handler");
+                Ok(remu64::HookAction::Continue)
+            }
+        }
+        use crate::function_map::test_image::{CODE, build_file};
+        let file = build_file(
+            false,
+            &[(".text", 0x1000, CODE, vec![0xcc, 0xc3, 0xc3])],
+            &[],
+            0x1000,
+        );
+        let process = crate::pe_process::PeProcess::from_bytes("panic.dll", &file).unwrap();
+        let mut executor = crate::FunctionExecutor::new(&process).unwrap();
+        executor.install_windows_environment().unwrap();
+        let start = process.image().base() + 0x1000;
+        let until = executor.vm_context.layout.return_sentinel();
+        let env = executor.environment.as_mut().unwrap();
+        let engine = &mut executor.vm_context.engine;
+        let frame = engine.reg_read(Register::RSP) + 0x80;
+        engine.memory.write_u32(frame, 0xffff_ffff).unwrap();
+        engine
+            .memory
+            .write_u32(frame + 4, (start + 2) as u32)
+            .unwrap();
+        engine
+            .memory
+            .write_u32(env.state.teb, frame as u32)
+            .unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.run_guest(
+                engine,
+                &mut PanicHandler { at: start + 2 },
+                start,
+                until,
+                "outer run",
+            )
+        }));
+        assert!(result.is_err(), "the panic must occur in the guest handler");
+        let state = &env.state.exceptions;
+        assert_eq!(
+            (state.owned_runs, state.depth, state.dispatch_nesting),
+            (0, 0, 0)
+        );
+        assert!(
+            state.chain_handlers.is_empty()
+                && state.dispatch_frames.is_empty()
+                && state.scope_bridges.is_empty()
+        );
+        engine.memory.write_u32(env.state.teb, 0xffff_ffff).unwrap();
+        executor.reset_call_stack();
+        executor
+            .execute_win32_function(
+                start + 1,
+                crate::Abi::Cdecl32,
+                vec![],
+                crate::ReturnKind::InRegister,
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn a_top_level_run_clears_handler_walk_state_after_a_caught_panic() {
         struct PanicHook;
         impl HookManager<CowMemory<VmMemory>> for PanicHook {
@@ -4378,7 +4526,8 @@ mod tests {
             frame: 0x1000,
         });
         state.chain_handlers.push((0x1000, 0, 0x800));
-        state.dispatch_nesting = 2;
+        // Stale collections with idle counters are reset on the next entry;
+        // a nonzero dispatch count instead means a walk is still active.
         env.run_guest(engine, &mut NoRest, start, start, "next run")
             .unwrap();
         let state = &env.state.exceptions;

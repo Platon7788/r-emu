@@ -287,6 +287,29 @@ mod ratchet_guard {
             Err(lowered.join("\n"))
         }
     }
+    fn merge_base_failure(code: Option<i32>, stderr: &str, shallow: bool) -> String {
+        if code == Some(1) && stderr.trim().is_empty() {
+            if shallow {
+                "git merge-base found no common ancestor in shallow history; fetch the missing history before checking reach ratchets".into()
+            } else {
+                "reference and HEAD have no common ancestor".into()
+            }
+        } else {
+            format!("git merge-base failed (exit {code:?}): {}", stderr.trim())
+        }
+    }
+    #[test]
+    fn merge_base_failures_distinguish_shallow_history_and_git_errors() {
+        assert_eq!(
+            merge_base_failure(Some(1), "", false),
+            "reference and HEAD have no common ancestor"
+        );
+        assert!(merge_base_failure(Some(1), "", true).contains("shallow history"));
+        let error = merge_base_failure(Some(128), "fatal: invalid object", false);
+        assert!(error.contains("128") && error.contains("invalid object"));
+        assert!(!error.contains("no common ancestor"));
+        assert!(merge_base_failure(None, "interrupted", false).contains("interrupted"));
+    }
     fn workspace_guard(workspace: &Path) -> Result<String, String> {
         let git = |args: &[&str]| {
             Command::new("git")
@@ -312,14 +335,27 @@ mod ratchet_guard {
             };
             let ancestor = run(&["rev-parse", reference])?;
             let head = run(&["rev-parse", "HEAD"])?;
-            let base = if git(&["merge-base", "--is-ancestor", reference, "HEAD"])?
-                .status
-                .success()
-            {
+            let ancestry = git(&["merge-base", "--is-ancestor", reference, "HEAD"])?;
+            let base = if ancestry.status.success() {
                 ancestor.clone()
             } else {
-                run(&["merge-base", reference, "HEAD"])
-                    .map_err(|_| "reference and HEAD have no common ancestor".to_string())?
+                if ancestry.status.code() != Some(1) {
+                    return Err(format!(
+                        "git merge-base --is-ancestor failed ({}): {}",
+                        ancestry.status,
+                        String::from_utf8_lossy(&ancestry.stderr).trim()
+                    ));
+                }
+                let output = git(&["merge-base", reference, "HEAD"])?;
+                if !output.status.success() {
+                    let shallow = run(&["rev-parse", "--is-shallow-repository"])? == "true";
+                    return Err(merge_base_failure(
+                        output.status.code(),
+                        &String::from_utf8_lossy(&output.stderr),
+                        shallow,
+                    ));
+                }
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
             };
             let record_at = |revision: &str| -> Result<String, String> {
                 let listing = run(&["ls-tree", "--name-only", revision, "--", RECORD])?;

@@ -109,7 +109,7 @@ fn t_h1_h1a_h2_import_alloca_moves_stack_and_poisons_only_may_clobber() {
         let r = probe_function(&mut env, &input(&p).with_crt_helpers(&h)).unwrap();
         assert_eq!(r.ending, ProbeEnding::Returned);
         let entry = r.regs_entry.gpr[4];
-        assert_eq!((entry - 8) % 16, 4, "helper entry ESP must be 4 mod16");
+        assert_eq!((entry - 8) % 16, 4, "helper entry ESP must be 4 mod 16");
         let expected = if aligned {
             (entry - 4 - 0x1001) & !15
         } else {

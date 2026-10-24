@@ -447,7 +447,7 @@ fn t_q1_captured_targets_and_unnamed_stops_ignore_unchecked_policy() {
         assert!(matches!(
             env.slots()[0].binding,
             SlotBinding::Named {
-                by: NameSource::LoaderExport { stub_hops: 0, .. },
+                by: ProbeNameSource::LoaderExport { stub_hops: 0, .. },
                 ..
             }
         ));
@@ -618,7 +618,7 @@ fn t_q3_own_iat_stubs_follow_at_most_four_hops() {
             let env = ProbeEnvironment::new(&dump, dump.primary.image()).unwrap();
             if hops <= 4 {
                 assert!(
-                    matches!(env.slots()[0].binding, SlotBinding::Named {by: NameSource::LoaderExport {stub_hops, ..}, ..} if stub_hops == hops as u8)
+                    matches!(env.slots()[0].binding, SlotBinding::Named {by: ProbeNameSource::LoaderExport {stub_hops, ..}, ..} if stub_hops == hops as u8)
                 );
                 assert_eq!(env.slots()[0].agreement, Some(NameAgreement::Agree));
             } else {
@@ -674,7 +674,7 @@ fn t_q4_unresolved_delay_thunk_uses_the_directory() {
         assert!(matches!(
             env.slots()[0].binding,
             SlotBinding::Named {
-                by: NameSource::ImportDirectory,
+                by: ProbeNameSource::ImportDirectory,
                 ..
             }
         ));
@@ -755,7 +755,7 @@ fn t_q6_witness_from_memory_appendix_or_file_and_no_lookup_table() {
             assert!(matches!(
                 env.slots()[0].binding,
                 SlotBinding::Named {
-                    by: NameSource::LoaderExport { .. },
+                    by: ProbeNameSource::LoaderExport { .. },
                     ..
                 }
             ));
@@ -1054,7 +1054,7 @@ fn an_own_iat_stub_can_cross_a_captured_page_boundary() {
         let env = ProbeEnvironment::new(&dump, dump.primary.image()).unwrap();
         let SlotBinding::Named {
             bound_as,
-            by: NameSource::LoaderExport { stub_hops, .. },
+            by: ProbeNameSource::LoaderExport { stub_hops, .. },
         } = &env.slots()[0].binding
         else {
             panic!("loader export")

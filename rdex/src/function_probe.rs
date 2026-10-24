@@ -17,7 +17,7 @@
 //! ([`ProbeEnding`]), and a cancel is never a report
 //! ([`ProbeRefusal::Cancelled`]).
 //!
-//! # Where this stands (task R21, slice S4)
+//! # One-function execution (task R21)
 //!
 //! The environment is built once per process and image: the executor, the
 //! Windows environment with its shims, the image's import slots bound to
@@ -31,7 +31,8 @@
 //! preserved. Dump slots use captured loader exports and import witnesses.
 //! Byte/access work limits include REP and bulk shim work. ContinueUnchecked
 //! is opt-in and labels later evidence Candidate; x86 imports require a known
-//! or bounded derived pop. Only `crt_helpers` (S5) remains inert.
+//! or bounded derived pop. CRT helpers execute by default; eligible usable
+//! contracts substitute only when the body cannot run.
 //!
 //! # Not `Send`
 //!
@@ -148,7 +149,7 @@ pub enum SlotBinding {
         /// The name, and the name a shim was found under.
         bound_as: BoundAs,
         /// Where the name comes from.
-        by: NameSource,
+        by: ProbeNameSource,
     },
     /// No name: a call through the slot ends `StoppedAtUnboundSlot`.
     #[non_exhaustive]
@@ -172,7 +173,7 @@ pub struct BoundAs {
 /// Where a slot's name comes from.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NameSource {
+pub enum ProbeNameSource {
     /// The import directory: a disk image, or an unresolved delay slot.
     ImportDirectory,
     /// The export of a snapshot module at the slot's address (a dump).
@@ -186,9 +187,6 @@ pub enum NameSource {
         stub_hops: u8,
     },
 }
-
-/// The probe's import-name witness, distinct from the function map's NameSource.
-pub use NameSource as ProbeNameSource;
 
 /// Why a dump slot has no name.
 #[non_exhaustive]

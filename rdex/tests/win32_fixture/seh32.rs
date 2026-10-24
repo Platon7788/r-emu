@@ -1008,7 +1008,7 @@ unsafe extern "C" fn handler_calls_unwinding_try(record: *mut ExceptionRecord, f
         asm!(
             "push {handler}","push dword ptr fs:[0]","mov dword ptr fs:[0],esp",
             "xor eax,eax","mov dword ptr [eax],eax",
-            "pop dword ptr fs:[0]","add esp,4",
+            "pop dword ptr fs:[0]","add esp, 4",
             handler=in(reg) handler_unwinds_past_caller as *const () as usize as u32,
             out("eax") _,out("ecx") _,out("edx") _,
         );
@@ -1438,6 +1438,39 @@ pub extern "C" fn seh_case_handler_calls_try() -> u32 {
     0xD004
 }
 
+unsafe extern "C" fn handler_outer_plain(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        if (*record).flags & EXCEPTION_UNWINDING != 0 { return EXCEPTION_CONTINUE_SEARCH; }
+        let entry = record_entry(TAG_OUTER, record, frame, context);
+        if (*record).code == STATUS_BREAKPOINT {
+            set_at(context, off_eip(), at(context, off_eip()) + 1);
+        } else {
+            set_at(context, off_eax(), (&raw mut SEH_SCRATCH) as u32);
+        }
+        answer(entry, EXCEPTION_CONTINUE_EXECUTION)
+    }
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_plain_nested() -> u32 {
+    clear_results();
+    unsafe {
+        asm!(
+            "push ebx", "push esi", "push edi",
+            "push {outer}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {inner}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "int3",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop edi", "pop esi", "pop ebx",
+            outer = in(reg) handler_outer_plain as *const () as usize as u32,
+            inner = in(reg) handler_faults as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xBEEF
+}
+
 // A searched registration can precede the executing handler while still
 // sitting above the host's protector. Measure both registration orders.
 unsafe extern "C" fn handler_searches_before_fault(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
@@ -1537,6 +1570,7 @@ fn main() {
     report("case_h", seh_case_rtl_unwind_null as *const () as usize);
     report("case_j", seh_case_nested_one as *const () as usize);
     report("case_k", seh_case_nested_two as *const () as usize);
+    report("case_p", seh_case_plain_nested as *const () as usize);
     report("case_o", seh_case_searched_below_active as *const () as usize);
     report("case_o_above", seh_case_searched_above_active as *const () as usize);
     report("case_n", seh_case_unwind_past_executing_handler as *const () as usize);
@@ -1584,6 +1618,9 @@ fn main() {
         seh_case_nested_one();
         return;
     }
+    let p = seh_case_plain_nested();
+    print_results("p");
+    println!("p_answer {p:#x}");
     let o = seh_case_searched_below_active();
     print_results("o");
     println!("o_answer {o:#x}");

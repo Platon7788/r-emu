@@ -965,6 +965,40 @@ mod oracle {
         guest.run(function, [0, 0, 0, 0])
     }
 
+    /// Exercise the public plain-hooks door; hardware faults in a handler
+    /// still enter the handler's nested owned run, not an owned outer run.
+    fn run_plain_hooks(
+        module: &SynthModule,
+        guest: &mut Guest,
+        function: u64,
+    ) -> anyhow::Result<u64> {
+        use rdex::{CallingConvention, ExecutionController, ExecutionHooks, ReturnKind};
+        module.guest_handler(guest);
+        let sentinel = guest.executor.vm_context.layout.return_sentinel();
+        CallingConvention::setup_fastcall(
+            &mut guest.executor.vm_context,
+            vec![],
+            sentinel,
+            ReturnKind::InRegister,
+        )
+        .unwrap();
+        let mut tracer = rdex::tracer::InstructionTracer::new(false);
+        let environment = guest.executor.environment.as_mut().unwrap();
+        let mut hooks =
+            ExecutionHooks::new(&fx::BARE, &mut tracer, None).with_environment(environment);
+        ExecutionController::execute_with_hooks(
+            &mut guest.executor.vm_context.engine,
+            function,
+            sentinel,
+            &mut hooks,
+        )?;
+        Ok(guest
+            .executor
+            .vm_context
+            .engine
+            .reg_read(remu64::Register::RAX))
+    }
+
     /// One host-side handler registration at a time across this binary's
     /// test threads. A vectored handler and the unhandled-exception filter
     /// are **process-wide**, and `cargo test` runs these cases on parallel
@@ -2649,6 +2683,49 @@ mod oracle {
         );
     }
 
+    #[test]
+    fn plain_hooks_reset_keeps_the_noncontinuable_dispatch_bound() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let (arena, mut guest, module, function, raise_slot, _) =
+            noncontinuable_fixture(50, |builder| {
+                let results = builder.results();
+                let (handler, _) = builder.code(|a| {
+                    let mut done = a.create_label();
+                    record_pointers(a, results)?;
+                    a.inc(qword_ptr(rax + HITS))?;
+                    // A test-only escape makes the old reset fail finitely.
+                    // Correct code refuses at MAX_DISPATCH_NESTING before this.
+                    a.cmp(
+                        qword_ptr(rax + HITS),
+                        (rdex::limits::MAX_DISPATCH_NESTING + 2) as i32,
+                    )?;
+                    a.jb(done)?;
+                    a.mov(ecx, 0xB101u32)?;
+                    a.int(0x29)?;
+                    a.set_label(&mut done)?;
+                    a.mov(eax, EXCEPTION_CONTINUE_EXECUTION as u32)?;
+                    a.ret()?;
+                    Ok(vec![])
+                });
+                (handler, 0)
+            });
+        module.clear_results(&arena, &mut guest);
+        let raise = guest.trampoline("RaiseException");
+        guest.put(raise_slot, &raise.to_le_bytes());
+        let error = run_plain_hooks(&module, &mut guest, function)
+            .expect_err("a plain run must refuse the recursive dispatch");
+        assert!(
+            error.to_string().contains("nested MAX_DISPATCH_NESTING"),
+            "{error:#}"
+        );
+        assert_eq!(
+            module.guest_results(&guest).hits,
+            rdex::limits::MAX_DISPATCH_NESTING as u64
+        );
+    }
+
     /// The same chain through the **unhandled-exception filter**: the frame
     /// filter passes (`EXCEPTION_CONTINUE_SEARCH`), the filter
     /// `SetUnhandledExceptionFilter` installed continues everything, and the
@@ -3187,8 +3264,7 @@ mod oracle {
 
     /// Bounded native measurement of a frame filter fault. A second entry
     /// declines so a host redispatch can be observed without infinite recursion.
-    #[test]
-    fn faulting_frame_filter_native_redispatch_measurement() {
+    fn faulting_frame_filter_measurement(plain: bool) {
         use remu64::memory::MemoryTrait as _;
         if !super::host_can_run_the_oracle() {
             return;
@@ -3199,8 +3275,12 @@ mod oracle {
         let (thunk_rva, slot) = builder.handler_thunk();
         let results = builder.results();
         let guarded = guarded(&mut builder, |a| {
-            a.xor(ecx, ecx)?;
-            a.mov(dword_ptr(rcx), 1)
+            if plain {
+                a.int3()
+            } else {
+                a.xor(ecx, ecx)?;
+                a.mov(dword_ptr(rcx), 1)
+            }
         });
         let (faulting, _) = builder.code(|a| {
             let mut done = a.create_label();
@@ -3254,10 +3334,21 @@ mod oracle {
         );
         eprintln!("nested x64 HOST: {theirs:?}; returned {host_value}");
         module.clear_results(&arena, &mut guest);
-        let guest_value = run_guest(&module, &mut guest, guarded.function);
+        let guest_value = if plain {
+            run_plain_hooks(&module, &mut guest, guarded.function)
+        } else {
+            run_guest(&module, &mut guest, guarded.function)
+        };
         let ours = module.guest_results(&guest);
         eprintln!("nested x64 GUEST: {ours:?}; outcome {guest_value:?}");
-        assert_eq!(ours.log_names(), theirs.log_names(), "nested filter order");
+        if plain {
+            assert_eq!(
+                ours.log_names(),
+                ["filter(inner)", "filter(inner)", "filter(outer)"]
+            );
+        } else {
+            assert_eq!(ours.log_names(), theirs.log_names(), "nested filter order");
+        }
         assert_eq!(ours.flags, theirs.flags, "nested filter flags");
         let memory = &guest.executor.vm_context.engine.memory;
         let guest_flags = [
@@ -3274,7 +3365,22 @@ mod oracle {
                 .exceptions
                 .has_pending_landing()
         );
-        assert_eq!(guest_value.unwrap(), host_value, "nested filter outcome");
+        if plain {
+            let message = guest_value.unwrap_err().to_string();
+            assert!(message.contains("in a run rdex does not own"), "{message}");
+        } else {
+            assert_eq!(guest_value.unwrap(), host_value, "nested filter outcome");
+        }
+    }
+
+    #[test]
+    fn faulting_frame_filter_native_redispatch_measurement() {
+        faulting_frame_filter_measurement(false);
+    }
+
+    #[test]
+    fn plain_hooks_reset_preserves_the_x64_filter_bridge() {
+        faulting_frame_filter_measurement(true);
     }
 
     /// A's filter faults while B owns the eventual landing. Measure before

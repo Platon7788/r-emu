@@ -380,7 +380,7 @@ pub(super) fn bind(
                         loader_name: token(&import.library, &import.name),
                         shim_found_under: implemented.then(|| token(&import.library, &import.name)),
                     },
-                    by: NameSource::ImportDirectory,
+                    by: ProbeNameSource::ImportDirectory,
                 },
                 None,
                 tramp,
@@ -445,7 +445,7 @@ pub(super) fn bind(
                                 loader_name,
                                 shim_found_under: under,
                             },
-                            by: NameSource::LoaderExport {
+                            by: ProbeNameSource::LoaderExport {
                                 module: m.info.name.clone(),
                                 export_rva: rva,
                                 stub_hops: target.hops,
@@ -465,7 +465,7 @@ pub(super) fn bind(
         let library = match &binding {
             SlotBinding::Named {
                 bound_as,
-                by: NameSource::LoaderExport { module, .. },
+                by: ProbeNameSource::LoaderExport { module, .. },
             } => {
                 if bound_as
                     .shim_found_under

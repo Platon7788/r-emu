@@ -946,6 +946,9 @@ mod oracle {
     }
 
     fn run_emulated(fixture: &Fixture, case: &str) -> Emulated {
+        run_emulated_with_path(fixture, case, false)
+    }
+    fn run_emulated_with_path(fixture: &Fixture, case: &str, plain: bool) -> Emulated {
         let process = PeProcess::from_bytes("seh32.exe", &fixture.file)
             .expect("PeProcess must load the 32-bit fixture");
         let mut executor = FunctionExecutor::new(&process).expect("a 32-bit executor");
@@ -977,9 +980,31 @@ mod oracle {
                 .expect("the offset table is inside the image");
         }
         let entry = process.base() + fixture.rva(case);
-        let outcome = executor
-            .execute_win32_function(entry, Abi::Cdecl32, vec![], ReturnKind::InRegister)
-            .map(|outcome| outcome.eax);
+        let outcome = if plain {
+            let sentinel = executor.vm_context.layout.return_sentinel();
+            rdex::setup_win32_call(
+                &mut executor.vm_context,
+                Abi::Cdecl32,
+                vec![],
+                sentinel,
+                ReturnKind::InRegister,
+            )
+            .unwrap();
+            let mut tracer = rdex::tracer::InstructionTracer::new(false);
+            let mut hooks = rdex::ExecutionHooks::new(&process, &mut tracer, None)
+                .with_environment(executor.environment.as_mut().unwrap());
+            rdex::ExecutionController::execute_with_hooks(
+                &mut executor.vm_context.engine,
+                entry,
+                sentinel,
+                &mut hooks,
+            )
+            .map(|()| executor.vm_context.engine.reg_read(remu64::Register::EAX) as u32)
+        } else {
+            executor
+                .execute_win32_function(entry, Abi::Cdecl32, vec![], ReturnKind::InRegister)
+                .map(|outcome| outcome.eax)
+        };
         let mut bytes = vec![0u8; RESULTS_WORDS * 4];
         executor
             .vm_context
@@ -1182,6 +1207,29 @@ mod oracle {
                 }
             }
         }
+    }
+
+    #[test]
+    fn plain_hooks_reset_keeps_the_x86_nested_protector_flags() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let theirs = fixture.host_results("p");
+        let ours = run_emulated_with_path(fixture, "case_p", true);
+        eprintln!(
+            "plain x86 HOST: {theirs:?}; GUEST: {:?}; {:?}",
+            ours.recorded, ours.outcome
+        );
+        assert_eq!(ours.recorded.tags(), theirs.tags());
+        assert_eq!(
+            ours.recorded
+                .entries
+                .iter()
+                .map(|e| e.flags)
+                .collect::<Vec<_>>(),
+            theirs.entries.iter().map(|e| e.flags).collect::<Vec<_>>()
+        );
+        assert_eq!(ours.outcome.unwrap(), fixture.host_answer("p"));
     }
 
     #[test]
@@ -1660,7 +1708,7 @@ mod oracle {
             printed,
             [
                 "a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh", "j", "k", "l", "m",
-                "n", "o", "o_above"
+                "n", "o", "o_above", "p"
             ],
             "the results the fixture printed are not the ones this file compares (`i` itself is printed only if the host survives case (i), which it does not — see that case)"
         );

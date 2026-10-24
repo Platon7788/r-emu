@@ -133,7 +133,7 @@ fn resumed_store(read_only: bool) {
     let blob = imports(true, &[]);
     let mut code = vec![0x90; 0x200];
     code[..2].copy_from_slice(&[0x48, 0xb8]);
-    // mov dword [rax],11223344h; mov byte [rdx],5Ah; ret.
+    // mov dword [rax], 11223344h; mov byte [rdx], 5Ah; ret.
     code[10..20].copy_from_slice(&[0xc7, 0, 0x44, 0x33, 0x22, 0x11, 0xc6, 2, 0x5a, 0xc3]);
     let mut handler = vec![0x48, 0xb8];
     handler.extend_from_slice(&(base(true) + 0x1010).to_le_bytes());

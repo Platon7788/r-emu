@@ -1890,7 +1890,7 @@ fn pop_requests(slots: &[ProbeImportSlot], state: &WinEnvState) -> BTreeMap<u64,
             })
             .unwrap_or_else(|| (library.to_string(), symbol.to_string()));
         let target = match by {
-            NameSource::LoaderExport {
+            ProbeNameSource::LoaderExport {
                 module,
                 export_rva,
                 stub_hops,

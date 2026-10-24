@@ -159,7 +159,7 @@ fn virtual_alloc_commit_spends_accesses_but_no_store_bytes() {
     let mut code = vec![];
     call(&mut code, true, blob.slot_of("VirtualAlloc"), true);
     code.resize(0x100, 0x90);
-    code.extend_from_slice(&[0xc6, 0x01, 0x5a, 0xc3]); // mov byte [rcx],5a; ret
+    code.extend_from_slice(&[0xc6, 0x01, 0x5a, 0xc3]); // mov byte [rcx], 5a; ret
     let p = file(true, &blob, code);
     let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
     let mut i = input(&p).with_args(vec![
