@@ -1,0 +1,195 @@
+//! S1-only output adapter. All start addresses stay in the caller's local
+//! JSONL; the checked-in report contains aggregates, never corpus bytes.
+use super::{Sample, Truth, x86_recall};
+use rdex::function_map::{Evidence, FunctionMap};
+use rdex::pe_image::PeImage;
+use rdex::pe_seeds::EntryKind;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+/// This separate, oracle-only scan answers M5's question about *any* direct
+/// call in GT code; counting just calls reached by descent would be circular.
+fn truth_direct_targets(
+    image: &PeImage,
+    truth: &Truth,
+    sample: &Sample,
+) -> anyhow::Result<(BTreeSet<u32>, usize, usize)> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+    let mut targets = BTreeSet::new();
+    // Preserve individual GT contributions. Merging adjacent functions would
+    // let an invalid byte in one hide every call in the following function.
+    let (pairs, _) = super::read_pairs(&sample.truth)?;
+    let ranges: BTreeSet<(u32, u32)> = pairs
+        .into_iter()
+        .filter_map(|(lo, hi)| {
+            let lo = u32::try_from(lo.checked_sub(truth.base)?).ok()?;
+            let hi = u32::try_from(hi.checked_sub(truth.base)?).ok()?;
+            (lo < hi && u64::from(hi) <= image.size_of_image()).then_some((lo, hi))
+        })
+        .collect();
+    let mut invalid = 0;
+    for &(lo, hi) in &ranges {
+        let Some(bytes) = image.image().get(lo as usize..hi as usize) else {
+            continue;
+        };
+        let mut d = Decoder::with_ip(
+            32,
+            &bytes,
+            image.base() + u64::from(lo),
+            DecoderOptions::NONE,
+        );
+        while d.can_decode() {
+            let i = d.decode();
+            if i.is_invalid() {
+                invalid += 1;
+                break;
+            }
+            if i.flow_control() == FlowControl::Call
+                && i.op0_kind() == OpKind::NearBranch32
+                && let Some(at) = i
+                    .near_branch_target()
+                    .checked_sub(image.base())
+                    .and_then(|v| u32::try_from(v).ok())
+            {
+                targets.insert(at);
+            }
+        }
+    }
+    Ok((targets, ranges.len(), invalid))
+}
+
+pub(super) fn measure(
+    path: &Path,
+    sample: &Sample,
+    image: &PeImage,
+    map: &FunctionMap,
+    truth: &Truth,
+) -> anyhow::Result<()> {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let gt: BTreeSet<u32> = truth.starts.iter().copied().collect();
+    let baseline: BTreeSet<u32> = map.functions().iter().map(|f| f.start).collect();
+    if image.is_64_bit() {
+        writeln!(
+            file,
+            "{}",
+            json!({"sample":sample.label(),"variant":"x64-unchanged",
+            "starts":baseline,"gt":gt.len(),"tp":baseline.intersection(&gt).count(),
+            "candidates":map.candidates().len(),"fingerprint":format!("{:?}", map.fingerprint())})
+        )?;
+        return Ok(());
+    }
+    for variant in x86_recall::variants() {
+        if variant.withhold_cf && sample.dataset != "chromium" {
+            continue;
+        }
+        let began = Instant::now();
+        let r = x86_recall::run(image, map, variant, &mut || false)?;
+        let mut starts = baseline.clone();
+        if variant.withhold_cf {
+            starts = map
+                .functions()
+                .iter()
+                .filter(|f| {
+                    !f.evidence
+                        .iter()
+                        .all(|e| matches!(e, Evidence::Seed(EntryKind::GuardCfFunction { .. })))
+                })
+                .map(|f| f.start)
+                .collect();
+        }
+        starts.extend(r.accepted.keys());
+        let tp = starts.intersection(&gt).count();
+        let mut reasons: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for (&at, reason) in &r.refused {
+            let e = reasons.entry(reason.name()).or_default();
+            e.0 += 1;
+            e.1 += usize::from(gt.contains(&at));
+        }
+        let mut sources: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
+        let mut inside = BTreeMap::<&str, usize>::new();
+        for (&at, kinds) in &r.accepted {
+            for kind in kinds {
+                let e = sources.entry(format!("{kind:?}")).or_default();
+                e.0 += 1;
+                e.1 += usize::from(gt.contains(&at));
+                if kinds.len() == 1 {
+                    e.2 += 1;
+                    e.3 += usize::from(gt.contains(&at));
+                }
+            }
+            if !gt.contains(&at) && truth.contains(at) {
+                *inside
+                    .entry(r.funclets.get(&at).copied().unwrap_or(
+                        if r.branch_targets.contains(&at) {
+                            "branch label (syntactic; EH anchor not proven)"
+                        } else {
+                            "other/unclassified inside"
+                        },
+                    ))
+                    .or_default() += 1;
+            }
+        }
+        let nr_tp = r.no_relocations_would_accept.intersection(&gt).count();
+        let jump_tp = r.jump_demotions.intersection(&gt).count();
+        let cf_without_call =
+            r.cf.intersection(&gt)
+                .filter(|rva| !r.direct_targets.contains(rva))
+                .count();
+        let (cf_without_any_call, gt_call_scan) = if variant.withhold_cf {
+            let (all_calls, ranges, invalid) = truth_direct_targets(image, truth, sample)?;
+            (
+                Some(
+                    r.cf.intersection(&gt)
+                        .filter(|rva| !all_calls.contains(rva))
+                        .count(),
+                ),
+                Some(
+                    json!({"individual_contributions":ranges,"invalid_ranges":invalid,
+                    "method":"linear decode of individual GT contributions; stop at invalid; independent of descent"}),
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        let row = json!({"sample":sample.label(),"variant":variant.name,"gt":gt.len(),"reported":starts.len(),"tp":tp,
+            "baseline_reported":baseline.len(),"baseline_tp":baseline.intersection(&gt).count(),
+            "starts":starts,"discovery":r.accepted.keys().collect::<Vec<_>>(),
+            "discovery_gt":r.accepted.keys().filter(|rva| gt.contains(rva)).collect::<Vec<_>>(),
+            "refused":r.refused.iter().map(|(&at, reason)| (at, format!("{reason:?}"))).collect::<BTreeMap<_,_>>(),
+            "reasons_count_gt":reasons,"sources_count_gt_sole_sole_gt":sources,
+            "inside_false_classes":inside,"no_relocations_count_gt":[r.no_relocations_would_accept.len(),nr_tp],
+            "jump_demotions_gt_non_gt":[jump_tp,r.jump_demotions.len()-jump_tp],
+            "cf_gt_not_a_walked_direct_call_target":cf_without_call,
+            "cf_gt_not_any_GT_direct_call_target":cf_without_any_call,
+            "GT_direct_call_scan":gt_call_scan,
+            "rounds":r.rounds,"decoded":r.decoded,"budget":r.budget,"cut_walks":r.cut_walks,
+            "capped":r.capped,"cancelled":r.cancelled,"checkpoint_asks":r.asks,"max_table":r.max_table,
+            "containment_cycle_choices":r.containment_cycles,"support_residue":r.support_residue,"seconds":began.elapsed().as_secs_f64()});
+        writeln!(file, "{row}")?;
+        file.flush()?;
+        eprintln!(
+            "S1 {} {}: {tp}/{} true/reported, rounds {}, decode {}/{}, cuts {}, {:.2}s",
+            sample.label(),
+            variant.name,
+            row["reported"],
+            r.rounds,
+            r.decoded,
+            r.budget,
+            r.cut_walks,
+            began.elapsed().as_secs_f64()
+        );
+        for (reason, (count, hits)) in &reasons {
+            eprintln!(
+                "  candidate reason {reason}: {count}, GT {hits}, non-GT {}",
+                count - hits
+            );
+        }
+        for (source, (count, hits, sole, sole_hits)) in &sources {
+            eprintln!("  source {source}: {hits}/{count} GT, sole {sole_hits}/{sole}");
+        }
+    }
+    Ok(())
+}

@@ -56,12 +56,15 @@
 //! # Usage
 //!
 //! ```text
-//! cargo xtask funcpeval -- --corpus <dir> [--corpus <dir>]... [--only <substring>] [--crt-helpers]
+//! cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--crt-helpers]
 //! ```
 //!
 //! `--crt-helpers` adds `rdex::crt_helpers`' leg L5 (task R22): each sample's
 //! helpers, named and blind, placed against the ground truth's starts.
 //! Its record is `rdex/tests/crt_helpers_funcpeval.recorded`.
+//! `--x86-recall-s1 <new.jsonl>` additionally measures the experimental x86
+//! descent and its alternatives. Promotion is off in the library. The output
+//! file must not exist: a failed run cannot be hidden by appending a rerun.
 //!
 //! This is an off-line measurement like `cargo xtask coverage`, **not** a gate
 //! step: it needs a corpus that is not in this repository and never will be.
@@ -71,6 +74,11 @@ use rdex::pe_image::PeImage;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[path = "funcpeval/lab.rs"]
+mod lab;
+#[path = "funcpeval/x86_recall.rs"]
+mod x86_recall;
 
 /// How much of the ground truth must land inside an executable section before
 /// the derived load address is believed. Below it the sample is reported as a
@@ -413,7 +421,7 @@ fn crt_helpers_leg(image: &PeImage, map: &FunctionMap, truth: &Truth) -> String 
     lines.join("\n   ")
 }
 
-fn measure(sample: &Sample, crt: bool) -> Result<(Measured, String), String> {
+fn measure(sample: &Sample, crt: bool, s1: Option<&Path>) -> Result<(Measured, String), String> {
     let bytes = std::fs::read(&sample.binary).map_err(|e| format!("{}: {e}", sample.label()))?;
     let image = PeImage::load(&bytes)
         .map_err(|e| format!("{}: the loader refused it: {e}", sample.label()))?;
@@ -553,6 +561,9 @@ fn measure(sample: &Sample, crt: bool) -> Result<(Measured, String), String> {
     } else {
         note
     };
+    if let Some(path) = s1 {
+        lab::measure(path, sample, &image, &map, &truth).map_err(|e| format!("S1: {e:#}"))?;
+    }
     Ok((m, note))
 }
 
@@ -708,7 +719,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval -- --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -726,6 +737,7 @@ fn main() {
     let mut only: Option<String> = None;
     let mut quiet = false;
     let mut crt = false;
+    let mut s1 = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -741,12 +753,28 @@ fn main() {
             }
             "--quiet" => quiet = true,
             "--crt-helpers" => crt = true,
+            "--x86-recall-s1" => {
+                i += 1;
+                let Some(value) = args.get(i) else { usage() };
+                s1 = Some(PathBuf::from(value));
+            }
             _ => usage(),
         }
         i += 1;
     }
     if roots.is_empty() {
         usage();
+    }
+    if let Some(path) = &s1 {
+        // Refuse accidental append to an earlier experiment.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap_or_else(|e| {
+                eprintln!("S1 output {}: {e}", path.display());
+                std::process::exit(2)
+            });
     }
 
     let mut found: Vec<PathBuf> = Vec::new();
@@ -776,7 +804,7 @@ fn main() {
     let mut by_group: BTreeMap<String, Measured> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
     for sample in &samples {
-        match measure(sample, crt) {
+        match measure(sample, crt, s1.as_deref()) {
             Ok((m, note)) => {
                 println!("== {}", sample.label());
                 println!("   {note}");
