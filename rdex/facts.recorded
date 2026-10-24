@@ -824,7 +824,7 @@ baseline: 428cf9cf990ac35a0b3d44b53bfc63da428dd854
 # PE0332..PE0335
 
 version 29 breaking: rdex::winapi::RunError (+NoModel, non_exhaustive) and rdex::winapi::WinEnvState (non_exhaustive); R21 one-function probing, +78 facade items; VectRE grep 2026-10-24 at 0532259044c306427bfd01e96973e8c12a3c66cd: no uses of either type, no exhaustive match or struct literal
-baseline: 722ac9f42095f8398ec461c30b0ff068133ee442
+baseline: 28b6c709e7c048886b385871f7d08f6d1872ca1e
 + function_probe::ProbeEnvironment
 + function_probe::ProbeImportSlot
 + function_probe::SlotBinding
