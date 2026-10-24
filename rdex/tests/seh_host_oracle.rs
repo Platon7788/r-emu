@@ -3185,65 +3185,96 @@ mod oracle {
         eprintln!("seh oracle (collided unwind): refused by name");
     }
 
-    /// A filter that itself faults: the fault is a nested exception,
-    /// dispatched in the filter's own run, whose frame walk ends at that
-    /// run's return sentinel — it does not continue into the dispatcher's
-    /// frames and back to the faulting function's, as Windows' does — and
-    /// is reported unhandled naming both records and the depth.
+    /// Bounded native measurement of a frame filter fault. A second entry
+    /// declines so a host redispatch can be observed without infinite recursion.
     #[test]
-    fn a_fault_inside_a_filter_is_a_nested_exception_that_ends_at_the_nested_sentinel() {
+    fn faulting_frame_filter_native_redispatch_measurement() {
+        use remu64::memory::MemoryTrait as _;
         if !super::host_can_run_the_oracle() {
             return;
         }
-        let arena = Arena::new(38);
+        let arena = Arena::new(43);
         let mut guest = Guest::bare(&arena);
         let mut builder = ModuleBuilder::new(&arena, &mut guest);
         let (thunk_rva, slot) = builder.handler_thunk();
+        let results = builder.results();
         let guarded = guarded(&mut builder, |a| {
             a.xor(ecx, ecx)?;
             a.mov(dword_ptr(rcx), 1)
         });
-        // The filter faults before it can answer.
-        let (filter_at, _) = builder.code(|a| {
+        let (faulting, _) = builder.code(|a| {
+            let mut done = a.create_label();
+            log(a, results, TAG_FILTER_INNER)?;
+            record_pointers(a, results)?;
+            a.mov(r11, qword_ptr(rax + HITS))?;
+            a.mov(r10, qword_ptr(rax + FLAGS))?;
+            a.mov(qword_ptr(rax + r11 * 8 + 0x1a0), r10)?;
+            a.inc(qword_ptr(rax + HITS))?;
+            a.cmp(qword_ptr(rax + HITS), 1)?;
+            a.jne(done)?;
             a.xor(r10d, r10d)?;
-            a.mov(dword_ptr(r10), eax)?;
-            a.mov(eax, 1)?;
+            a.mov(dword_ptr(r10), 1)?;
+            a.set_label(&mut done)?;
+            a.xor(eax, eax)?;
             a.ret()?;
             Ok(vec![])
         });
-        let scopes = scope_table(&[Scope {
-            begin: builder.rva(guarded.try_begin),
-            end: builder.rva(guarded.try_end),
-            handler: builder.rva(filter_at),
-            jump_target: builder.rva(guarded.landing),
-        }]);
+        let outer = filter(&mut builder, TAG_FILTER_OUTER, EXCEPTION_EXECUTE_HANDLER);
+        let scopes = scope_table(&[
+            Scope {
+                begin: builder.rva(guarded.try_begin),
+                end: builder.rva(guarded.try_end),
+                handler: builder.rva(faulting),
+                jump_target: builder.rva(guarded.landing),
+            },
+            Scope {
+                begin: builder.rva(guarded.try_begin),
+                end: builder.rva(guarded.try_end),
+                handler: builder.rva(outer),
+                jump_target: builder.rva(guarded.landing),
+            },
+        ]);
         builder.function(
             guarded.function,
             guarded.end,
             guarded_unwind_info(BOTH_HANDLERS, Some((thunk_rva, &scopes))),
         );
         let module = builder.finish(thunk_rva, slot);
-
         module.clear_results(&arena, &mut guest);
-        let error = run_guest(&module, &mut guest, guarded.function)
-            .expect_err("a fault inside a filter must fail the run")
-            .to_string();
-        for needle in [
-            "nested exception at guest-call depth 2",
-            &format!("the __except filter at {filter_at:#x}"),
-            "raised STATUS_ACCESS_VIOLATION",
-            "while dispatching STATUS_ACCESS_VIOLATION",
-            "nothing in that run handled it",
-            "the walk reached the run's return sentinel",
-        ] {
-            assert!(
-                error.contains(needle),
-                "the nested-exception report must say `{needle}`; it says: {error}"
-            );
-        }
-        eprintln!(
-            "seh oracle (fault inside a filter): reported as a nested exception at depth 2, ending at the nested sentinel"
+        let host_value = run_host(&module, &arena, guarded.function);
+        let theirs = module.host_results(&arena);
+        let host_flags = [
+            arena.host_u64(results + 0x1a0),
+            arena.host_u64(results + 0x1a8),
+        ];
+        assert_eq!(
+            host_flags,
+            [0, 0x10],
+            "native first and repeated inner flags"
         );
+        eprintln!("nested x64 HOST: {theirs:?}; returned {host_value}");
+        module.clear_results(&arena, &mut guest);
+        let guest_value = run_guest(&module, &mut guest, guarded.function);
+        let ours = module.guest_results(&guest);
+        eprintln!("nested x64 GUEST: {ours:?}; outcome {guest_value:?}");
+        assert_eq!(ours.log_names(), theirs.log_names(), "nested filter order");
+        assert_eq!(ours.flags, theirs.flags, "nested filter flags");
+        let memory = &guest.executor.vm_context.engine.memory;
+        let guest_flags = [
+            memory.read_u64(results + 0x1a0).unwrap(),
+            memory.read_u64(results + 0x1a8).unwrap(),
+        ];
+        assert_eq!(guest_flags, host_flags, "flags on each inner invocation");
+        assert!(
+            !guest
+                .executor
+                .windows_environment()
+                .unwrap()
+                .state()
+                .exceptions
+                .has_pending_landing()
+        );
+        assert_eq!(guest_value.unwrap(), host_value, "nested filter outcome");
     }
 
     // -----------------------------------------------------------------------

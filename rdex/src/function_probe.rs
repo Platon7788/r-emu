@@ -463,7 +463,7 @@ pub struct ProbeLimits {
     pub max_accesses: u64,
     /// Write ranges listed; `PROBE_MAX_WRITES_RECORDED` by default.
     pub max_writes_recorded: usize,
-    /// Calls listed; `PROBE_MAX_CALLS_RECORDED` by default.
+    /// Import calls and handler calls listed in their respective logs; `PROBE_MAX_CALLS_RECORDED` by default.
     pub max_calls_recorded: usize,
 }
 
@@ -544,6 +544,8 @@ pub struct ProbeReport {
     pub guest_handler_dispatches: u64,
     /// Dispatcher guest calls with their registration metadata and outcomes.
     pub handler_runs: Vec<crate::winapi::ProbeHandlerRun>,
+    /// Additional handler calls omitted from the bounded trace.
+    pub handler_runs_truncated: u64,
     /// Calls past the cap.
     pub calls_truncated: u64,
     /// Guest instruction writes, coalesced, capped, sorted by start address.
@@ -926,9 +928,11 @@ pub enum ProbeEnding {
         /// The structured refusal from the shim.
         reason: crate::winapi::ShimRefusalReason,
     },
-    /// The engine does not implement the decoded instruction.
+    /// A decoded instruction cannot execute: missing implementation or a refused far transfer.
     #[non_exhaustive]
     UnsupportedInstruction {
+        /// The typed engine limitation.
+        kind: crate::winapi::UnsupportedInstructionKind,
         /// The guest instruction.
         at: u64,
         /// The engine's instruction description.

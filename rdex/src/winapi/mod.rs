@@ -287,7 +287,10 @@ pub use object::{
     MAXIMUM_WAIT_OBJECTS, OBJECT_HANDLE_STRIDE, ObjectKind, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
-pub use probe_assist::{NoModel, ProbeHandlerRun, ShimRefusalReason};
+pub use probe_assist::{
+    HandlerRegistration, HandlerRole, NoModel, ProbeHandlerRun, ShimRefusalReason,
+    UnsupportedInstructionKind,
+};
 pub use shim_abi::ShimAbi;
 pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
 pub use teb::TebLayout;
@@ -785,11 +788,19 @@ impl<'a> ApiCall<'a> {
         reason: ShimRefusalReason,
         detail: impl std::fmt::Display,
     ) -> EmulatorError {
+        let error = self.fail(detail);
         self.state.run_records.shim_refusal = Some(probe_assist::ShimRefusal {
             api: self.name.to_owned(),
+            at: self
+                .state
+                .run_records
+                .work
+                .as_ref()
+                .map_or(0, |w| w.site.get()),
+            error: error.to_string(),
             reason,
         });
-        self.fail(detail)
+        error
     }
 
     /// A failure that names this API, for a handler that cannot answer.
@@ -1901,7 +1912,7 @@ impl WindowsEnvironment {
                 site,
                 callee_pop,
             };
-            return match key.as_str() {
+            let result = match key.as_str() {
                 "__C_SPECIFIC_HANDLER" => self.c_specific_handler(engine, rest, &call),
                 "RTLUNWINDEX" => self.rtl_unwind_ex(engine, rest, &call),
                 "RTLUNWIND" => self.rtl_unwind(engine, rest, &call),
@@ -1911,6 +1922,10 @@ impl WindowsEnvironment {
                     "`{other}` is listed as a reentrant shim but has no reentrant path"
                 ))),
             };
+            if result.is_ok() {
+                self.state.run_records.shim_refusal = None;
+            }
+            return result;
         }
 
         let WindowsEnvironment {
@@ -1930,6 +1945,7 @@ impl WindowsEnvironment {
             resumed: false,
         };
         let value = handler(&mut call)?;
+        call.state.run_records.shim_refusal = None;
         Ok(if call.resumed {
             Invoked::Resumed
         } else {
@@ -2939,10 +2955,8 @@ mod heap_api {
     /// produces. [`HeapAllocator`](super::heap::HeapAllocator) now records both
     /// numbers, exactly as `_HEAP_ENTRY.UnusedBytes` lets the real heap.
     pub fn size(call: &mut ApiCall<'_>) -> Result<u64> {
-        if call.state().run_records.assist.is_some() {
-            let handle = call.arg(0)?;
-            check_handle(call, handle)?;
-        }
+        let handle = call.arg(0)?;
+        check_handle(call, handle)?;
         let address = call.arg(2)?;
         match call.state().heap.block_size(address) {
             Some(size) => Ok(size),

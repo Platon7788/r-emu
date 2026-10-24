@@ -833,6 +833,7 @@ impl<'p> EnvState<'p> {
                 self.poison_base,
                 self.unbound.clone(),
             );
+            assist.max_handler_runs = input.limits.max_calls_recorded;
             assist.continue_unchecked = input.unmodelled == UnmodelledPolicy::ContinueUnchecked;
             assist.pops = input
                 .import_pops
@@ -1077,22 +1078,19 @@ impl<'p> EnvState<'p> {
             }
         } else if let Some(ending) = typed_stop {
             ending
-        } else if let Some(refusal) = &records.shim_refusal {
+        } else if let Some(refusal) = records.shim_refusal.as_ref().filter(|r| matches!(&outcome, Err(RunError::Engine(error)) if error.to_string() == r.error)) {
             ProbeEnding::ShimRefused {
-                at: record.last_hit_site,
+                at: refusal.at,
                 api: refusal.api.clone(),
                 reason: refusal.reason,
             }
-        } else if let Some(unhandled) = &records.nested_unhandled {
-            ProbeEnding::GuestException {
-                code: unhandled.record.code,
-                at: unhandled.record.address,
-                depth: unhandled.depth,
-            }
-        } else if let Some((at, mnemonic)) = &records.unsupported {
+        } else if let Some(unhandled) = records.nested_unhandled.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.nested_error.as_deref() == Some(error.to_string().as_str()))) {
+            ending_of_unhandled(unhandled, engine)
+        } else if let Some((at, mnemonic, kind)) = records.unsupported.as_ref().filter(|_| matches!(&outcome, Err(RunError::Engine(error)) if records.unsupported_error.as_deref() == Some(error.to_string().as_str()))) {
             ProbeEnding::UnsupportedInstruction {
                 at: at.unwrap_or(work.site.get()),
                 mnemonic: mnemonic.clone(),
+                kind: *kind,
             }
         } else {
             match outcome {
@@ -1100,12 +1098,13 @@ impl<'p> EnvState<'p> {
                 Err(RunError::Engine(error))
                     if crate::winapi::probe_assist::unsupported_instruction(&error).is_some() =>
                 {
-                    let (at, mnemonic) =
+                    let (at, mnemonic, kind) =
                         crate::winapi::probe_assist::unsupported_instruction(&error)
                             .expect("matched typed variant");
                     ProbeEnding::UnsupportedInstruction {
                         at: at.unwrap_or(work.site.get()),
                         mnemonic,
+                        kind,
                     }
                 }
                 Err(RunError::NoModel(no_model)) => ProbeEnding::StoppedAtUnmodelledImport {
@@ -1234,7 +1233,7 @@ impl<'p> EnvState<'p> {
                 subject, format!("the environment does not model {what:?}"),
                 crate::diagnostics::PROBE_ENVIRONMENT_REFUSED,
             )),
-            ProbeEnding::ShimRefused { api, reason, .. } => findings.push(Refusal::note(subject, format!("shim {api} refused: {reason:?}"), crate::diagnostics::PROBE_SHIM_REFUSED)),
+            ProbeEnding::ShimRefused { api, reason, .. } => findings.push(Refusal::note(subject, format!("shim {api} refused: {reason}"), crate::diagnostics::PROBE_SHIM_REFUSED)),
             ProbeEnding::EngineStopped { reason, .. } => findings.push(Refusal::degraded(
                 subject,
                 format!(
@@ -1274,6 +1273,7 @@ impl<'p> EnvState<'p> {
             calls,
             guest_handler_dispatches: assist.guest_handler_dispatches,
             handler_runs: assist.handler_runs,
+            handler_runs_truncated: assist.handler_runs_truncated,
             calls_truncated: record.calls_truncated,
             writes: record.writes,
             writes_truncated: record.writes_truncated,

@@ -600,26 +600,37 @@ fn zero_memory_budgets_and_zero_write_log_cap_remain_distinct() {
 
 #[test]
 fn unrelated_hook_error_is_engine_stopped_even_if_it_mentions_known_stops() {
-    let blob = imports(true, &["GetProcessHeap"]);
-    let mut code = vec![];
-    call(&mut code, true, blob.slot_of("GetProcessHeap"), true);
-    let p = file(true, &blob, code);
-    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
-    env.state
-        .executor
-        .environment
-        .as_mut()
-        .unwrap()
-        .register("GetProcessHeap", crate::winapi::ShimAbi::stdcall(0), |_| {
-            Err(remu64::EmulatorError::HookError(
-                "PEB.ProcessParameters; INT 0x29; unhandled Windows syscall 0xdead".into(),
-            ))
-        })
-        .unwrap();
-    env.state.retake_snapshot();
-    let r = probe_function(&mut env, &input(&p)).unwrap();
-    assert!(matches!(r.ending, ProbeEnding::EngineStopped { .. }));
-    finding(&r, "PE0343", crate::diagnostics::Severity::Degraded);
+    for wide in [false, true] {
+        let blob = imports(wide, &["GetProcessHeap"]);
+        let mut code = vec![];
+        call(&mut code, wide, blob.slot_of("GetProcessHeap"), true);
+        let p = file(wide, &blob, code);
+        let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+        env.state
+            .executor
+            .environment
+            .as_mut()
+            .unwrap()
+            .register("GetProcessHeap", crate::winapi::ShimAbi::stdcall(0), |_| {
+                Err(remu64::EmulatorError::HookError(
+                    "PEB.ProcessParameters; INT 0x29; unhandled Windows syscall 0xdead".into(),
+                ))
+            })
+            .unwrap();
+        env.state.retake_snapshot();
+        let r = probe_function(&mut env, &input(&p)).unwrap();
+        assert!(matches!(
+            r.ending,
+            ProbeEnding::EngineStopped {
+                reason: EngineStopReason {
+                    kind: EngineStopKind::Hook,
+                    ..
+                },
+                ..
+            }
+        ));
+        finding(&r, "PE0343", crate::diagnostics::Severity::Degraded);
+    }
 }
 
 #[test]
@@ -704,7 +715,7 @@ fn shim_refusals_are_typed_at_source_and_reset_between_runs() {
             (
                 "DuplicateHandle",
                 vec![ProbeArg::Int(0); 7],
-                ShimRefusalReason::UnknownObjectHandle,
+                ShimRefusalReason::ForeignProcess,
             ),
             (
                 "CloseHandle",
@@ -728,11 +739,6 @@ fn shim_refusals_are_typed_at_source_and_reset_between_runs() {
             ),
             (
                 "LoadLibraryA",
-                vec![ProbeArg::Sentinel],
-                ShimRefusalReason::ModuleNotInProcess,
-            ),
-            (
-                "GetModuleHandleW",
                 vec![ProbeArg::Sentinel],
                 ShimRefusalReason::ModuleNotInProcess,
             ),
@@ -760,16 +766,28 @@ fn shim_refusals_are_typed_at_source_and_reset_between_runs() {
 
 #[test]
 fn nested_unhandled_and_unsupported_keep_their_typed_causes() {
-    let (p, table) = filter_environment_code(&[0x31, 0xc9, 0xf7, 0xf1, 0xc3]);
+    let (p, table) = filter_environment_code(&[0x31, 0xc0, 0x89, 0x00, 0xc3]);
     let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
     install_filter(&mut env, &table);
+    // The image's frame is searchable again; this filter declines the nested
+    // AV so its ultimate unhandled ending retains the unmapped access kind.
+    let code = [
+        0x48, 0x8b, 0x01, 0x81, 0x38, 0x05, 0, 0, 0xc0, 0x74, 5, 0x31, 0xc0, 0x89, 0x00, 0xc3,
+        0x31, 0xc0, 0xc3,
+    ];
+    env.state
+        .engine()
+        .memory
+        .write_code(base(true) + 0x1200, &code)
+        .unwrap();
+    env.state.retake_snapshot();
     let r = probe_function(&mut env, &input(&p)).unwrap();
     assert!(
         matches!(
             r.ending,
-            ProbeEnding::GuestException {
-                code: 0xc0000094,
-                depth: 2,
+            ProbeEnding::UnmappedAccess {
+                address: 0,
+                kind: AccessKind::Write,
                 ..
             }
         ),
@@ -820,9 +838,275 @@ fn far_transfer_refusal_is_an_unsupported_instruction_not_a_fourth_channel() {
         env.state.retake_snapshot();
         let r = probe_function(&mut env, &input(&p)).unwrap();
         assert!(
-            matches!(r.ending,ProbeEnding::UnsupportedInstruction {at:a,..} if a==at),
+            matches!(r.ending,ProbeEnding::UnsupportedInstruction {at:a,kind:crate::winapi::UnsupportedInstructionKind::CodeWidthChange,..} if a==at),
             "{:?}",
             r.ending
         );
+    }
+}
+
+#[test]
+fn absent_get_module_handles_return_null_inside_probes() {
+    for wide in [false, true] {
+        for (api, args) in [
+            ("GetModuleHandleW", vec![ProbeArg::Sentinel]),
+            (
+                "GetModuleHandleExW",
+                vec![ProbeArg::Int(0), ProbeArg::Sentinel, ProbeArg::Sentinel],
+            ),
+            (
+                "GetModuleHandleExW",
+                vec![ProbeArg::Int(4), ProbeArg::Int(0x12345), ProbeArg::Sentinel],
+            ),
+        ] {
+            let blob = imports(wide, &[api]);
+            let mut code = vec![];
+            call(&mut code, wide, blob.slot_of(api), true);
+            let p = file(wide, &blob, code);
+            let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+            let r = probe_function(&mut env, &input(&p).with_args(args)).unwrap();
+            assert_eq!(r.ending, ProbeEnding::Returned);
+            assert_eq!(r.regs_after.gpr[0], 0);
+        }
+    }
+}
+#[test]
+fn returned_wins_over_caught_refusal_and_success_clears_it() {
+    for wide in [false, true] {
+        let blob = imports(wide, &["GetProcessHeap"]);
+        let mut code = vec![];
+        call(&mut code, wide, blob.slot_of("GetProcessHeap"), true);
+        let p = file(wide, &blob, code);
+        let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+        env.state
+            .executor
+            .environment
+            .as_mut()
+            .unwrap()
+            .register(
+                "GetProcessHeap",
+                crate::winapi::ShimAbi::stdcall(0),
+                |call| {
+                    let _caught = call.refuse(
+                        crate::winapi::ShimRefusalReason::UnknownHeapHandle,
+                        "caught",
+                    );
+                    Ok(7)
+                },
+            )
+            .unwrap();
+        env.state.retake_snapshot();
+        let r = probe_function(&mut env, &input(&p)).unwrap();
+        assert_eq!(r.ending, ProbeEnding::Returned);
+        assert!(
+            env.state
+                .executor
+                .environment
+                .as_ref()
+                .unwrap()
+                .state()
+                .run_records
+                .shim_refusal
+                .is_none()
+        );
+    }
+}
+#[test]
+fn handler_trace_cap_retains_dispatch_count() {
+    let (p, table) = filter_environment_code(&[0x31, 0xc0, 0xc3]);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    install_filter(&mut env, &table);
+    let mut i = input(&p);
+    i.limits.max_calls_recorded = 0;
+    let r = probe_function(&mut env, &i).unwrap();
+    assert!(r.handler_runs.is_empty());
+    assert!(r.handler_runs_truncated > 0);
+    assert_eq!(r.handler_runs_truncated, r.guest_handler_dispatches);
+}
+
+#[test]
+fn refusal_site_through_bound_syscall_and_operand_kind_are_typed() {
+    let p = file(
+        true,
+        &imports(true, &[]),
+        vec![0xb8, 0x55, 0, 0, 0, 0x0f, 0x05, 0xc3],
+    );
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    let environment = env.state.executor.environment.as_mut().unwrap();
+    environment.bind_syscall(0x55, "HeapAlloc").unwrap();
+    env.state.retake_snapshot();
+    let r = probe_function(&mut env, &input(&p)).unwrap();
+    assert!(
+        matches!(r.ending,ProbeEnding::ShimRefused{at,..} if at==base(true)+0x1005),
+        "{:?}",
+        r.ending
+    );
+    let blob = imports(true, &["GetProcessHeap"]);
+    let mut code = vec![];
+    call(&mut code, true, blob.slot_of("GetProcessHeap"), true);
+    let p = file(true, &blob, code);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    env.state
+        .executor
+        .environment
+        .as_mut()
+        .unwrap()
+        .register("GetProcessHeap", crate::winapi::ShimAbi::stdcall(0), |_| {
+            Err(remu64::EmulatorError::UnsupportedOperandType)
+        })
+        .unwrap();
+    env.state.retake_snapshot();
+    let r = probe_function(&mut env, &input(&p)).unwrap();
+    assert!(matches!(
+        r.ending,
+        ProbeEnding::UnsupportedInstruction {
+            kind: crate::winapi::UnsupportedInstructionKind::NotImplemented,
+            ..
+        }
+    ));
+}
+#[test]
+fn guest_handler_catches_fault_after_refusal_and_returns() {
+    let (p, mut table) = filter_environment_code(&[0xb8, 1, 0, 0, 0, 0xc3]);
+    let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+    env.state
+        .executor
+        .environment
+        .as_mut()
+        .unwrap()
+        .bind_syscall(0x55, "GetProcessHeap")
+        .unwrap();
+    let code = vec![0xb8, 0x55, 0, 0, 0, 0x0f, 0x05, 0xc3];
+    env.state
+        .engine()
+        .memory
+        .write_code(base(true) + 0x1000, &code)
+        .unwrap();
+    env.state
+        .engine()
+        .memory
+        .write_code(base(true) + 0x1040, &[0xb8, 7, 0, 0, 0, 0xc3])
+        .unwrap();
+    table[8..12].copy_from_slice(&0x1020u32.to_le_bytes());
+    install_filter(&mut env, &table);
+    env.state
+        .executor
+        .environment
+        .as_mut()
+        .unwrap()
+        .register(
+            "GetProcessHeap",
+            crate::winapi::ShimAbi::stdcall(0),
+            |call| {
+                let _refusal = call.refuse(
+                    crate::winapi::ShimRefusalReason::UnknownHeapHandle,
+                    "caught by guest filter",
+                );
+                Err(remu64::EmulatorError::UnmappedMemory {
+                    address: 0,
+                    size: 4,
+                    kind: AccessKind::Write,
+                })
+            },
+        )
+        .unwrap();
+    env.state.retake_snapshot();
+    let r = probe_function(&mut env, &input(&p)).unwrap();
+    assert_eq!(r.ending, ProbeEnding::Returned);
+    assert_eq!(r.regs_after.gpr[0], 7);
+}
+
+#[test]
+fn unresolved_api_set_name_is_not_reported_as_an_absent_literal_module() {
+    for wide in [false, true] {
+        let blob = imports(wide, &["GetModuleHandleW"]);
+        let mut code = vec![];
+        call(&mut code, wide, blob.slot_of("GetModuleHandleW"), true);
+        let p = file(wide, &blob, code);
+        let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+        let name: Vec<u8> = "api-ms-win-unknown-contract-l1-1-0.dll"
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        env.state
+            .engine()
+            .memory
+            .write_code(base(wide) + 0x2f00, &name)
+            .unwrap();
+        env.state.retake_snapshot();
+        let r = probe_function(
+            &mut env,
+            &input(&p).with_args(vec![ProbeArg::Int(base(wide) + 0x2f00)]),
+        )
+        .unwrap();
+        assert!(matches!(
+            r.ending,
+            ProbeEnding::ShimRefused {
+                reason: crate::winapi::ShimRefusalReason::UnresolvedModuleName,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn stale_source_records_cannot_replace_returned_or_an_unrelated_engine_error() {
+    for unrelated in [false, true] {
+        let blob = imports(true, &["GetProcessHeap"]);
+        let mut code = vec![];
+        call(&mut code, true, blob.slot_of("GetProcessHeap"), true);
+        let p = file(true, &blob, code);
+        let mut env = ProbeEnvironment::new(&p, p.image()).unwrap();
+        env.state
+            .executor
+            .environment
+            .as_mut()
+            .unwrap()
+            .register(
+                "GetProcessHeap",
+                crate::winapi::ShimAbi::stdcall(0),
+                move |call| {
+                    let _caught = call.refuse(
+                        crate::winapi::ShimRefusalReason::UnknownHeapHandle,
+                        "earlier caught refusal",
+                    );
+                    let records = &mut call.state_mut().run_records;
+                    records.unsupported = Some((
+                        None,
+                        "earlier instruction".into(),
+                        crate::winapi::UnsupportedInstructionKind::NotImplemented,
+                    ));
+                    records.unsupported_error = Some("earlier engine error".into());
+                    if unrelated {
+                        Err(remu64::EmulatorError::HookError(
+                            "later unrelated error".into(),
+                        ))
+                    } else {
+                        Ok(7)
+                    }
+                },
+            )
+            .unwrap();
+        env.state.retake_snapshot();
+        let r = probe_function(&mut env, &input(&p)).unwrap();
+        if unrelated {
+            assert!(
+                matches!(
+                    r.ending,
+                    ProbeEnding::EngineStopped {
+                        reason: EngineStopReason {
+                            kind: EngineStopKind::Hook,
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "{:?}",
+                r.ending
+            );
+        } else {
+            assert_eq!(r.ending, ProbeEnding::Returned);
+        }
     }
 }

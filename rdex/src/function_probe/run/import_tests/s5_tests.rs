@@ -602,7 +602,7 @@ fn overlapping_alignment_proofs_refuse_instead_of_first_wins() {
     ));
     assert!(has(&r, "PE0346"));
     let mut assist = crate::winapi::probe_assist::TrampolineAssist::new(true, 0, BTreeMap::new());
-    assist.preconditions.insert(1, ([10].into(), 8));
-    assist.preconditions.insert(2, ([10].into(), 16));
+    assist.preconditions.insert(1, ([10].into(), Some(8)));
+    assist.preconditions.insert(2, ([10].into(), Some(16)));
     assert!(assist.alignment_at(Some(10)).is_err());
 }

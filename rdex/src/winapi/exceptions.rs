@@ -209,12 +209,15 @@
 //! are **`0`** (no `EXCEPTION_SOFTWARE_ORIGINATE`), the context of a
 //! hardware exception and of a raised one both carry `ContextFlags`
 //! `0x1007f`, and `FS:[0]` inside a handler is a protector frame the
-//! host's `RtlpExecuteHandlerForException` pushed — this dispatcher pushes
-//! none, so a nested fault inside a handler is walked over the chain as it
-//! is, without the `EXCEPTION_NESTED_CALL` flag the host's protector would
-//! add; the fault is still a nested exception one depth deeper, reported
-//! with the depth when nothing handles it.
+//! host's `RtlpExecuteHandlerForException` pushed. Its measured effect is
+//! modelled without inserting a guest registration: nested dispatch repeats
+//! the handler, sets `EXCEPTION_NESTED_CALL` (0x10) on registrations at or
+//! below the executing registration, and clears it above that boundary.
+//! On x64 a scope filter's sentinel links back to the frame being searched;
+//! a nested fault searches that frame again with 0x10. An outer scope may
+//! land through abandoned handler runs via the pending-landing mechanism.
 
+use super::{HandlerRegistration, HandlerRole};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -342,6 +345,9 @@ pub const DISPOSITION_CONTINUE_EXECUTION: u32 = 0;
 pub const DISPOSITION_CONTINUE_SEARCH: u32 = 1;
 /// `ExceptionNestedException`.
 pub const DISPOSITION_NESTED_EXCEPTION: u32 = 2;
+
+/// A dispatch is within an executing exception handler frame.
+pub const EXCEPTION_NESTED_CALL: u32 = 0x10;
 /// `ExceptionCollidedUnwind`.
 pub const DISPOSITION_COLLIDED_UNWIND: u32 = 3;
 
@@ -840,6 +846,10 @@ pub struct ExceptionState {
     /// between runs. Held to
     /// [`MAX_DISPATCH_NESTING`] (task H1, G-S1).
     dispatch_nesting: usize,
+    /// x86 registrations whose exception handlers are executing.
+    chain_handlers: Vec<u64>,
+    /// Logical frame links across scope-filter guest-call sentinels.
+    scope_bridges: Vec<ScopeBridge>,
     /// How many runs owned by [`WindowsEnvironment::run_guest`] are on the
     /// stack: zero on the plain-hooks path, where no loop can restart the
     /// engine after a nested handler call stopped it.
@@ -861,6 +871,14 @@ pub struct ExceptionState {
     pub(crate) int3_is_no_op: bool,
     /// How the last unhandled walk ended, for the error that reports it.
     last_ending: String,
+}
+
+#[derive(Debug, Clone)]
+struct ScopeBridge {
+    sentinel: u64,
+    context: ThreadContext,
+    owner_depth: usize,
+    frame: u64,
 }
 
 impl ExceptionState {
@@ -1881,7 +1899,7 @@ impl WindowsEnvironment {
         &mut self,
         engine: &mut GuestEngine,
         rest: &mut GuestHooks<'_>,
-        record: ExceptionRecord,
+        mut record: ExceptionRecord,
         context: ThreadContext,
         context_flags: u32,
     ) -> Result<Dispatch> {
@@ -1905,9 +1923,24 @@ impl WindowsEnvironment {
         let mut frames = Vec::new();
         let mut current = context.clone();
         let ending;
+        let mut nested_boundary = None;
         loop {
             let pc = current.rip;
             if is_sentinel(pc) {
+                if let Some(bridge) = self
+                    .state
+                    .exceptions
+                    .scope_bridges
+                    .iter()
+                    .rev()
+                    .find(|b| b.sentinel == pc)
+                {
+                    current = bridge.context.clone();
+                    nested_boundary = Some(bridge.frame);
+                    record.flags |= EXCEPTION_NESTED_CALL;
+                    record.write(&mut engine.memory, structures.record_at)?;
+                    continue;
+                }
                 ending = format!(
                     "the walk reached the run's return sentinel {pc:#x}, where the thread's stack ends here"
                 );
@@ -1969,7 +2002,22 @@ impl WindowsEnvironment {
                         registration: None,
                     };
                     if let Some(handler) = unwound.handler {
+                        if nested_boundary
+                            .is_some_and(|boundary| unwound.establisher_frame > boundary)
+                        {
+                            record.flags &= !EXCEPTION_NESTED_CALL;
+                            record.write(&mut engine.memory, structures.record_at)?;
+                        }
                         let language_data = unwound.language_data.unwrap_or(0);
+                        let frame_context_at = if nested_boundary.is_some() {
+                            let mut stack = GuestStack::below(engine)?;
+                            let at = stack.push(CONTEXT_SIZE, "bridged frame CONTEXT")?;
+                            context::write_full(engine, at, &current, context_flags)?;
+                            stack.apply(engine)?;
+                            at
+                        } else {
+                            structures.context_at
+                        };
                         write_dispatcher_context(
                             &mut engine.memory,
                             structures.dispatcher_at,
@@ -1979,16 +2027,20 @@ impl WindowsEnvironment {
                                 function_entry: address,
                                 establisher_frame: unwound.establisher_frame,
                                 target_ip: 0,
-                                context_record: structures.context_at,
+                                context_record: frame_context_at,
                                 language_handler: handler,
                                 handler_data: language_data,
                                 scope_index: 0,
                             },
                         )?;
-                        self.state.run_records.handler_registration = Some((
-                            "pdata".into(),
-                            vec![pc, image_base, address, handler, language_data],
-                        ));
+                        self.state.run_records.handler_registration =
+                            Some(HandlerRegistration::Pdata {
+                                control_pc: pc,
+                                image_base,
+                                function_entry: address,
+                                handler,
+                                language_data: unwound.language_data,
+                            });
                         let outcome = self.call_guest(
                             engine,
                             rest,
@@ -2092,7 +2144,7 @@ impl WindowsEnvironment {
         &mut self,
         engine: &mut GuestEngine,
         rest: &mut GuestHooks<'_>,
-        record: ExceptionRecord,
+        mut record: ExceptionRecord,
         context: ThreadContext,
         context_flags: u32,
     ) -> Result<Dispatch> {
@@ -2125,6 +2177,13 @@ impl WindowsEnvironment {
                 );
                 break;
             };
+            let boundary = self.state.exceptions.chain_handlers.iter().copied().max();
+            if boundary.is_some_and(|boundary| frame <= boundary) {
+                record.flags |= EXCEPTION_NESTED_CALL;
+            } else {
+                record.flags &= !EXCEPTION_NESTED_CALL;
+            }
+            record.write_x86(&mut engine.memory, structures.record_at)?;
             let mut walked = Frame {
                 pc: context.rip,
                 rsp: next,
@@ -2137,18 +2196,13 @@ impl WindowsEnvironment {
             engine
                 .memory
                 .write_u32(structures.dispatcher_at, frame as u32)?;
-            self.state.run_records.handler_registration = Some((
-                "seh-chain".into(),
-                vec![
-                    frame,
-                    next,
-                    handler,
-                    u64::from(engine.memory.read_u32(frame)?),
-                    u64::from(engine.memory.read_u32(frame + 4)?),
-                    walk.bounds.band.0,
-                    walk.bounds.band.1,
-                ],
-            ));
+            self.state.run_records.handler_registration = Some(HandlerRegistration::SehChain {
+                frame,
+                next,
+                handler,
+                stack_band: walk.bounds.band,
+            });
+            self.state.exceptions.chain_handlers.push(frame);
             let outcome = self.call_guest(
                 engine,
                 rest,
@@ -2163,7 +2217,9 @@ impl WindowsEnvironment {
                     "the handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x}"
                 ),
                 Some(&record),
-            )?;
+            );
+            self.state.exceptions.chain_handlers.pop();
+            let outcome = outcome?;
             match outcome {
                 CallOutcome::Returned(value) => {
                     let disposition = value as u32;
@@ -2201,6 +2257,9 @@ impl WindowsEnvironment {
             frames.push(walked);
         }
 
+        // Above every chain registration the native nested flag is cleared.
+        record.flags &= !EXCEPTION_NESTED_CALL;
+        record.write_x86(&mut engine.memory, structures.record_at)?;
         // 4. The unhandled-exception filter.
         let mut ending = ending;
         if let Some(outcome) =
@@ -2338,6 +2397,7 @@ impl WindowsEnvironment {
             // In flight from here until it returns: a removal meanwhile
             // (its own, or a nested dispatch's) leaves it linked until then.
             self.state.exceptions.vectored.begin_call(at);
+            self.state.run_records.handler_role = Some(HandlerRole::VectoredHandler);
             let outcome = self.call_guest(
                 engine,
                 rest,
@@ -2394,6 +2454,7 @@ impl WindowsEnvironment {
         if filter == 0 {
             return Ok(None);
         }
+        self.state.run_records.handler_role = Some(HandlerRole::UnhandledFilter);
         let outcome = self.call_guest(
             engine,
             rest,
@@ -2497,7 +2558,9 @@ impl WindowsEnvironment {
 
     /// Continue in a context an unwind landed in.
     fn land(&mut self, engine: &mut GuestEngine, landing: &GuestContext) -> Result<Dispatch> {
-        self.apply_context(engine, landing)?;
+        if self.state.exceptions.landing.is_none() {
+            self.apply_context(engine, landing)?;
+        }
         Ok(Dispatch::Unwound {
             target_rip: landing.registers.rip,
             target_rsp: landing.registers.rsp(),
@@ -2610,23 +2673,38 @@ impl WindowsEnvironment {
                 assist.guest_handler_dispatches += 1;
             }
         }
+        let registration = self.state.run_records.handler_registration.take();
+        let role = self
+            .state
+            .run_records
+            .handler_role
+            .take()
+            .unwrap_or_else(|| {
+                registration
+                    .as_ref()
+                    .map_or(HandlerRole::GuestCall, HandlerRegistration::role)
+            });
         let trace_index = while_dispatching.and_then(|record| {
-            let registration = self.state.run_records.handler_registration.take();
-            self.state.run_records.assist.as_mut().map(|assist| {
+            self.state.run_records.assist.as_mut().and_then(|assist| {
+                if assist.handler_runs.len() >= assist.max_handler_runs {
+                    assist.handler_runs_truncated += 1;
+                    return None;
+                }
                 let index = assist.handler_runs.len();
                 assist.handler_runs.push(super::ProbeHandlerRun {
                     code: record.code,
+                    flags: record.flags,
                     information: record.information.clone(),
                     fault: record.address,
                     handler: function,
                     depth: depth + 1,
-                    purpose: purpose.to_owned(),
+                    role,
                     registration,
                     returned: None,
                     resumed: None,
                     failed: false,
                 });
-                index
+                Some(index)
             })
         });
         let end = self.run_guest(engine, rest, function, sentinel, purpose);
@@ -2670,13 +2748,17 @@ impl WindowsEnvironment {
             }
             Ok(RunEnd::Stopped) => {
                 if let Some(landing) = self.state.exceptions.landing.take() {
-                    if landing.depth != depth {
+                    if landing.depth > depth {
                         return Err(EmulatorError::HookError(format!(
                             "{purpose} stopped with a landing at {:#x} for guest-call depth {}, handed to the caller at depth {depth}; the environment's exception state is inconsistent",
                             landing.context.registers.rip, landing.depth
                         )));
                     }
-                    return Ok(CallOutcome::Landed(Box::new(landing.context)));
+                    let context = landing.context.clone();
+                    if landing.depth < depth {
+                        self.state.exceptions.landing = Some(landing);
+                    }
+                    return Ok(CallOutcome::Landed(Box::new(context)));
                 }
                 Err(EmulatorError::HookError(format!(
                     "{purpose} was stopped by a hook before it returned (a zero-page filler set to stop, or an emu_stop), which a handler call cannot continue past"
@@ -2693,25 +2775,39 @@ impl WindowsEnvironment {
                 Err(EmulatorError::HookError(message))
             }
             Err(RunError::Unhandled(unhandled)) => {
-                self.state.run_records.nested_unhandled = Some((*unhandled).clone());
-                Err(EmulatorError::HookError(format!(
+                let error = EmulatorError::HookError(format!(
                     "nested exception at guest-call depth {}: {purpose} raised {} while {}; nothing in that run handled it: {unhandled}",
                     depth + 1,
                     unhandled.record,
-                    match while_dispatching {
-                        Some(record) => format!("dispatching {record}"),
-                        None => "being called".to_string(),
-                    }
-                )))
+                    while_dispatching.map_or_else(
+                        || "being called".to_string(),
+                        |record| format!("dispatching {record}")
+                    )
+                ));
+                self.state.run_records.nested_unhandled = Some((*unhandled).clone());
+                self.state.run_records.nested_error = Some(error.to_string());
+                Err(error)
             }
             Err(RunError::Engine(error)) => {
-                if let Some(instruction) = super::probe_assist::unsupported_instruction(&error) {
-                    self.state.run_records.unsupported = Some(instruction);
-                }
-                Err(EmulatorError::HookError(format!(
+                let wrapped = EmulatorError::HookError(format!(
                     "{purpose} (guest-call depth {}) failed: {error}",
                     depth + 1
-                )))
+                ));
+                let cause = error.to_string();
+                let records = &mut self.state.run_records;
+                if let Some(instruction) = super::probe_assist::unsupported_instruction(&error) {
+                    records.unsupported = Some(instruction);
+                    records.unsupported_error = Some(wrapped.to_string());
+                } else if records.unsupported_error.as_deref() == Some(cause.as_str()) {
+                    records.unsupported_error = Some(wrapped.to_string());
+                }
+                if records.nested_error.as_deref() == Some(cause.as_str()) {
+                    records.nested_error = Some(wrapped.to_string());
+                }
+                if let Some(refusal) = records.shim_refusal.as_mut().filter(|r| r.error == cause) {
+                    refusal.error = wrapped.to_string();
+                }
+                Err(wrapped)
             }
         }
     }
@@ -2747,8 +2843,11 @@ impl WindowsEnvironment {
         let top_level = self.state.exceptions.owned_runs == 0;
         if top_level {
             self.state.run_records.handler_registration = None;
+            self.state.run_records.handler_role = None;
             self.state.run_records.shim_refusal = None;
             self.state.run_records.nested_unhandled = None;
+            self.state.run_records.nested_error = None;
+            self.state.run_records.unsupported_error = None;
             self.state.run_records.unsupported = None;
             self.state.run_records.no_model = None;
             self.state.run_records.fatal = None;
@@ -2867,6 +2966,13 @@ impl WindowsEnvironment {
             let outcome = self.dispatch(engine, rest, record, context, context_flags)?;
             match outcome {
                 Dispatch::Continued | Dispatch::Unwound { .. } => {
+                    if let Some(landing) = self.state.exceptions.landing.take() {
+                        if landing.depth < self.state.exceptions.depth {
+                            self.state.exceptions.landing = Some(landing);
+                            return Ok(RunEnd::Stopped);
+                        }
+                        self.apply_context(engine, &landing.context)?;
+                    }
                     start = engine.try_reg_read(Register::RIP)?;
                 }
                 Dispatch::Unhandled(record, frames) => {
@@ -2937,7 +3043,9 @@ impl WindowsEnvironment {
                         registers: self.capture(engine)?,
                     },
                 };
-                self.state.exceptions.landing = Some(landing);
+                if self.state.exceptions.landing.is_none() {
+                    self.state.exceptions.landing = Some(landing);
+                }
                 engine.emu_stop();
                 Ok(())
             }
@@ -3047,27 +3155,43 @@ impl WindowsEnvironment {
                             scope.handler, dc.image_base
                         ))
                     })?;
-                    self.state.run_records.handler_registration = Some((
-                        "scope-filter".into(),
-                        vec![
-                            dc.control_pc,
-                            dc.image_base,
-                            dc.handler_data,
-                            index as u64,
-                            u64::from(scope.begin),
-                            u64::from(scope.end),
-                            u64::from(scope.handler),
-                            u64::from(scope.jump_target),
-                        ],
-                    ));
-                    match self.call_guest(
+                    self.state.run_records.handler_registration =
+                        Some(HandlerRegistration::ScopeFilter {
+                            control_pc: dc.control_pc,
+                            image_base: dc.image_base,
+                            scope_table: dc.handler_data,
+                            index: index as u32,
+                            begin_rva: scope.begin,
+                            end_rva: scope.end,
+                            handler_rva: scope.handler,
+                            jump_rva: scope.jump_target,
+                        });
+                    let owner_depth = self
+                        .state
+                        .exceptions
+                        .scope_bridges
+                        .iter()
+                        .rev()
+                        .find(|b| b.frame == establisher_frame)
+                        .map_or(self.state.exceptions.depth.saturating_sub(1), |b| {
+                            b.owner_depth
+                        });
+                    self.state.exceptions.scope_bridges.push(ScopeBridge {
+                        sentinel: nested_sentinel(self.state.exceptions.depth + 1),
+                        context: context::read(&engine.memory, dc.context_record)?.registers,
+                        owner_depth,
+                        frame: establisher_frame,
+                    });
+                    let outcome = self.call_guest(
                         engine,
                         rest,
                         filter,
                         &[pointers_at, establisher_frame],
                         &format!("the __except filter at {filter:#x} (scope {index})"),
                         Some(&record),
-                    )? {
+                    );
+                    self.state.exceptions.scope_bridges.pop();
+                    match outcome? {
                         CallOutcome::Returned(value) => value as u32 as i32,
                         CallOutcome::Landed(landing) => return self.hand_up(engine, *landing),
                     }
@@ -3085,7 +3209,7 @@ impl WindowsEnvironment {
                     // `RtlUnwindEx(EstablisherFrame, JumpTarget, ExceptionRecord, ExceptionCode, DispatcherContext->ContextRecord, HistoryTable)`:
                     // the second pass, from the fault's context, which is the
                     // `ContextRecord` this handler was handed.
-                    let start = context::read(&engine.memory, context_at)?.registers;
+                    let start = context::read(&engine.memory, dc.context_record)?.registers;
                     // `ReturnValue` is `(PVOID)(LONG_PTR)(LONG)ExceptionCode`:
                     // the landing pad sees the code **sign-extended** —
                     // `0xffffffffc0000005` for an access violation. Measured
@@ -3104,7 +3228,17 @@ impl WindowsEnvironment {
                         return_value,
                         dc.context_record,
                     )?;
-                    return self.hand_up(engine, landing);
+                    let owner_depth = self
+                        .state
+                        .exceptions
+                        .scope_bridges
+                        .iter()
+                        .rev()
+                        .find(|b| b.frame == establisher_frame)
+                        .map_or(self.state.exceptions.depth.saturating_sub(1), |b| {
+                            b.owner_depth
+                        });
+                    return self.hand_up_at(engine, landing, owner_depth);
                 }
             }
             Ok(Invoked::Returned(u64::from(DISPOSITION_CONTINUE_SEARCH)))
@@ -3139,19 +3273,17 @@ impl WindowsEnvironment {
                 engine
                     .memory
                     .write_u32(dc_field(dispatcher_at)(DC_SCOPE_INDEX)?, index as u32 + 1)?;
-                self.state.run_records.handler_registration = Some((
-                    "scope-finally".into(),
-                    vec![
-                        dc.control_pc,
-                        dc.image_base,
-                        dc.handler_data,
-                        index as u64,
-                        u64::from(scope.begin),
-                        u64::from(scope.end),
-                        u64::from(scope.handler),
-                        u64::from(scope.jump_target),
-                    ],
-                ));
+                self.state.run_records.handler_registration =
+                    Some(HandlerRegistration::ScopeFinally {
+                        control_pc: dc.control_pc,
+                        image_base: dc.image_base,
+                        scope_table: dc.handler_data,
+                        index: index as u32,
+                        begin_rva: scope.begin,
+                        end_rva: scope.end,
+                        handler_rva: scope.handler,
+                        jump_rva: scope.jump_target,
+                    });
                 match self.call_guest(
                     engine,
                     rest,
@@ -3172,6 +3304,16 @@ impl WindowsEnvironment {
     /// run it belongs to (one depth up — the run that called the handler),
     /// stop the engine, and return without the trampoline's `ret`.
     fn hand_up(&mut self, engine: &mut GuestEngine, landing: GuestContext) -> Result<Invoked> {
+        let owner_depth = self.state.exceptions.depth.saturating_sub(1);
+        self.hand_up_at(engine, landing, owner_depth)
+    }
+
+    fn hand_up_at(
+        &mut self,
+        engine: &mut GuestEngine,
+        landing: GuestContext,
+        owner_depth: usize,
+    ) -> Result<Invoked> {
         let depth = self.state.exceptions.depth;
         if depth == 0 {
             // No run to abandon: continue here.
@@ -3180,10 +3322,12 @@ impl WindowsEnvironment {
         }
         // The shim runs inside a handler's run; the landing is in the frames
         // of the run that called the handler, one depth up.
-        self.state.exceptions.landing = Some(Landing {
-            depth: depth - 1,
-            context: landing,
-        });
+        if self.state.exceptions.landing.is_none() {
+            self.state.exceptions.landing = Some(Landing {
+                depth: owner_depth,
+                context: landing,
+            });
+        }
         engine.emu_stop();
         Ok(Invoked::Resumed)
     }
@@ -3372,16 +3516,14 @@ impl WindowsEnvironment {
                                 scope_index: 0,
                             },
                         )?;
-                        self.state.run_records.handler_registration = Some((
-                            "pdata-unwind".into(),
-                            vec![
-                                pc,
+                        self.state.run_records.handler_registration =
+                            Some(HandlerRegistration::PdataUnwind {
+                                control_pc: pc,
                                 image_base,
-                                address,
+                                function_entry: address,
                                 handler,
-                                unwound.language_data.unwrap_or(0),
-                            ],
-                        ));
+                                language_data: unwound.language_data,
+                            });
                         let outcome = self.call_guest(
                             engine,
                             rest,

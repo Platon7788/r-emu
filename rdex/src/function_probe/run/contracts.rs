@@ -51,7 +51,7 @@ fn put(map: &mut Contracts, site: u64, value: Contract) {
 #[derive(Clone, Default)]
 pub(super) struct Prepared {
     pub slots: Contracts,
-    pub preconditions: BTreeMap<u64, (BTreeSet<u64>, u8)>,
+    pub preconditions: BTreeMap<u64, (BTreeSet<u64>, Option<u8>)>,
 }
 
 // Decode the helper's own control-flow graph. CALLs do not claim the callee's
@@ -205,12 +205,14 @@ pub(super) fn build(
             {
                 preconditions
                     .entry(start)
-                    .and_modify(|(_, old): &mut (BTreeSet<u64>, u8)| {
-                        if *old != align {
-                            *old = 0;
+                    .and_modify(|(_, old): &mut (BTreeSet<u64>, Option<u8>)| {
+                        if *old != Some(align) {
+                            *old = None;
                         }
                     })
-                    .or_insert_with(|| (body_sites(start, memory, width, &boundaries), align));
+                    .or_insert_with(|| {
+                        (body_sites(start, memory, width, &boundaries), Some(align))
+                    });
             }
             put(&mut transferred, at, value);
         }

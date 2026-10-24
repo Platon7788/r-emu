@@ -8,13 +8,141 @@ use remu64::{Register, Result};
 
 use super::GuestEngine;
 
+/// Why the dispatcher called guest code.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerRole {
+    /// A table-based exception handler.
+    LanguageHandler,
+    /// An unwind pass handler.
+    UnwindHandler,
+    /// An exception scope filter.
+    ScopeFilter,
+    /// A termination scope handler.
+    ScopeFinally,
+    /// An x86 registration-chain handler.
+    SehHandler,
+    /// A vectored exception handler.
+    VectoredHandler,
+    /// The final exception filter.
+    UnhandledFilter,
+    /// Another dispatcher-owned call.
+    GuestCall,
+}
+
+/// Original selection metadata, using guest VAs except explicitly named RVAs.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandlerRegistration {
+    /// An exception pass through a runtime-function entry.
+    Pdata {
+        /// Control PC used to select the frame.
+        control_pc: u64,
+        /// Base of the image containing the table.
+        image_base: u64,
+        /// Runtime-function entry VA.
+        function_entry: u64,
+        /// Selected handler VA.
+        handler: u64,
+        /// Optional language-data VA.
+        language_data: Option<u64>,
+    },
+    /// An unwind pass through a runtime-function entry.
+    PdataUnwind {
+        /// Control PC used to select the frame.
+        control_pc: u64,
+        /// Base of the image containing the table.
+        image_base: u64,
+        /// Runtime-function entry VA.
+        function_entry: u64,
+        /// Selected handler VA.
+        handler: u64,
+        /// Optional language-data VA.
+        language_data: Option<u64>,
+    },
+    /// A file-declared exception scope.
+    ScopeFilter {
+        /// Control PC used to select the frame.
+        control_pc: u64,
+        /// Base of the image containing the table.
+        image_base: u64,
+        /// Original scope-table VA.
+        scope_table: u64,
+        /// Index in the file scope table.
+        index: u32,
+        /// Inclusive protected-range RVA.
+        begin_rva: u32,
+        /// Exclusive protected-range RVA.
+        end_rva: u32,
+        /// Filter or termination handler RVA.
+        handler_rva: u32,
+        /// Landing RVA (zero for termination scopes).
+        jump_rva: u32,
+    },
+    /// A file-declared termination scope.
+    ScopeFinally {
+        /// Control PC used to select the frame.
+        control_pc: u64,
+        /// Base of the image containing the table.
+        image_base: u64,
+        /// Original scope-table VA.
+        scope_table: u64,
+        /// Index in the file scope table.
+        index: u32,
+        /// Inclusive protected-range RVA.
+        begin_rva: u32,
+        /// Exclusive protected-range RVA.
+        end_rva: u32,
+        /// Filter or termination handler RVA.
+        handler_rva: u32,
+        /// Landing RVA (zero for termination scopes).
+        jump_rva: u32,
+    },
+    /// A guest x86 stack registration (independent file validation may be unavailable).
+    SehChain {
+        /// Registration record VA.
+        frame: u64,
+        /// Next registration VA.
+        next: u64,
+        /// Selected handler VA.
+        handler: u64,
+        /// Inclusive low and exclusive high stack-band bounds.
+        stack_band: (u64, u64),
+    },
+}
+impl HandlerRegistration {
+    pub(crate) fn role(&self) -> HandlerRole {
+        match self {
+            Self::Pdata { .. } => HandlerRole::LanguageHandler,
+            Self::PdataUnwind { .. } => HandlerRole::UnwindHandler,
+            Self::ScopeFilter { .. } => HandlerRole::ScopeFilter,
+            Self::ScopeFinally { .. } => HandlerRole::ScopeFinally,
+            Self::SehChain { .. } => HandlerRole::SehHandler,
+        }
+    }
+}
+
+/// A decoded instruction the engine cannot execute in this run.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedInstructionKind {
+    /// The encoding or operand form is not implemented.
+    NotImplemented,
+    /// A far transfer would change the engine's code width.
+    CodeWidthChange,
+    /// A far return would enter an outer privilege level.
+    OuterPrivilegeReturn,
+}
+
 /// One dispatcher-owned guest call, retained for nested-path review.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeHandlerRun {
     /// Dispatched exception code.
     pub code: u32,
-    /// Exception parameters (access operation and address for access violations).
+    /// Flags passed to this handler (including the nested-call flag).
+    pub flags: u32,
+    /// Exception parameters.
     pub information: Vec<u64>,
     /// Faulting instruction in the dispatched record.
     pub fault: u64,
@@ -22,15 +150,10 @@ pub struct ProbeHandlerRun {
     pub handler: u64,
     /// Guest-call depth of the handler.
     pub depth: usize,
-    /// Description of the dispatcher role.
-    pub purpose: String,
-    /// Registration kind and original selection metadata, in guest VAs unless named RVA.
-    /// `pdata` / `pdata-unwind`: control PC, image base, function-entry VA,
-    /// handler VA, language-data VA. `scope-filter` / `scope-finally`: control
-    /// PC, image base, scope-table VA, scope index, begin/end/handler/jump RVAs.
-    /// `seh-chain`: registration VA, next VA, handler VA, recorded next/handler
-    /// words, stack-band low/high. Missing metadata is explicitly unaudited.
-    pub registration: Option<(String, Vec<u64>)>,
+    /// Dispatcher role, independent of diagnostic wording.
+    pub role: HandlerRole,
+    /// Original selection metadata; absence means unaudited.
+    pub registration: Option<HandlerRegistration>,
     /// The handler's return value, if it returned.
     pub returned: Option<u64>,
     /// Instruction to which an explicit unwind landed, if any.
@@ -69,8 +192,11 @@ impl std::error::Error for NoModel {}
 pub(crate) struct RunRecords {
     pub shim_refusal: Option<ShimRefusal>,
     pub nested_unhandled: Option<super::exceptions::UnhandledException>,
-    pub unsupported: Option<(Option<u64>, String)>,
-    pub handler_registration: Option<(String, Vec<u64>)>,
+    pub nested_error: Option<String>,
+    pub unsupported_error: Option<String>,
+    pub unsupported: Option<(Option<u64>, String, UnsupportedInstructionKind)>,
+    pub handler_registration: Option<HandlerRegistration>,
+    pub handler_role: Option<HandlerRole>,
     pub no_model: Option<NoModel>,
     pub work: Option<std::sync::Arc<super::probe_work::Work>>,
     pub assist: Option<TrampolineAssist>,
@@ -88,12 +214,28 @@ pub enum ShimRefusalReason {
     UnknownHeapHandle,
     /// The environment never issued or captured this kernel-object handle.
     UnknownObjectHandle,
+    /// The operation requires a process other than this environment.
+    ForeignProcess,
     /// The address is not a currently live allocation.
     NotALiveBlock,
     /// The requested module is absent from the process.
     ModuleNotInProcess,
+    /// A contract module name requires an API-set mapping unavailable to this lookup.
+    UnresolvedModuleName,
 }
 
+impl fmt::Display for ShimRefusalReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UnknownHeapHandle => "unknown heap handle",
+            Self::UnknownObjectHandle => "unknown object handle",
+            Self::ForeignProcess => "foreign process",
+            Self::NotALiveBlock => "not a live allocation",
+            Self::ModuleNotInProcess => "module not in process",
+            Self::UnresolvedModuleName => "module name cannot be resolved",
+        })
+    }
+}
 #[derive(Clone)]
 #[cfg_attr(
     not(feature = "oracle"),
@@ -101,6 +243,8 @@ pub enum ShimRefusalReason {
 )]
 pub(crate) struct ShimRefusal {
     pub api: String,
+    pub at: u64,
+    pub error: String,
     pub reason: ShimRefusalReason,
 }
 
@@ -127,16 +271,29 @@ pub(crate) struct UnboundSyscall {
 
 pub(crate) fn unsupported_instruction(
     error: &remu64::EmulatorError,
-) -> Option<(Option<u64>, String)> {
+) -> Option<(Option<u64>, String, UnsupportedInstructionKind)> {
     use remu64::EmulatorError;
     match error {
-        EmulatorError::UnsupportedInstruction(mnemonic) => Some((None, mnemonic.clone())),
-        EmulatorError::FarTransferChangesCodeWidth(detail) => {
-            Some((Some(detail.address), detail.instruction.clone()))
-        }
-        EmulatorError::FarReturnToOuterPrivilege(detail) => {
-            Some((Some(detail.address), detail.instruction.clone()))
-        }
+        EmulatorError::UnsupportedInstruction(mnemonic) => Some((
+            None,
+            mnemonic.clone(),
+            UnsupportedInstructionKind::NotImplemented,
+        )),
+        EmulatorError::FarTransferChangesCodeWidth(detail) => Some((
+            Some(detail.address),
+            detail.instruction.clone(),
+            UnsupportedInstructionKind::CodeWidthChange,
+        )),
+        EmulatorError::FarReturnToOuterPrivilege(detail) => Some((
+            Some(detail.address),
+            detail.instruction.clone(),
+            UnsupportedInstructionKind::OuterPrivilegeReturn,
+        )),
+        EmulatorError::UnsupportedOperandType => Some((
+            None,
+            "unsupported operand type".into(),
+            UnsupportedInstructionKind::NotImplemented,
+        )),
         _ => None,
     }
 }
@@ -222,9 +379,11 @@ pub(crate) struct TrampolineAssist {
     pub fallbacks: BTreeMap<u64, std::result::Result<Pop, Refused>>,
     pub unchecked_used: u32,
     pub contracts: BTreeMap<u64, std::result::Result<super::probe_contract::Contract, ()>>,
-    pub preconditions: BTreeMap<u64, (std::collections::BTreeSet<u64>, u8)>,
+    pub preconditions: BTreeMap<u64, (std::collections::BTreeSet<u64>, Option<u8>)>,
     pub guest_handler_dispatches: u64,
     pub handler_runs: Vec<ProbeHandlerRun>,
+    pub max_handler_runs: usize,
+    pub handler_runs_truncated: u64,
     pub contract_stop: Option<(u64, super::probe_contract::ContractStop)>,
 }
 
@@ -233,10 +392,11 @@ impl TrampolineAssist {
         let mut result = None;
         for (body, align) in self.preconditions.values() {
             if site.is_some_and(|site| body.contains(&site)) {
-                if *align == 0 || result.is_some_and(|old| old != *align) {
+                let align = align.ok_or(())?;
+                if result.is_some_and(|old| old != align) {
                     return Err(());
                 }
-                result = Some(*align);
+                result = Some(align);
             }
         }
         Ok(result)
@@ -263,6 +423,8 @@ impl TrampolineAssist {
             preconditions: BTreeMap::new(),
             guest_handler_dispatches: 0,
             handler_runs: vec![],
+            max_handler_runs: 0,
+            handler_runs_truncated: 0,
             contract_stop: None,
         }
     }

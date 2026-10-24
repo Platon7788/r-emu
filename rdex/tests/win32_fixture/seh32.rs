@@ -1221,6 +1221,62 @@ pub extern "C" fn seh_case_unhandled() -> u32 {
     0xF000_0001
 }
 
+// A fault in a chain handler: the native protector must skip that frame.
+unsafe extern "C" fn handler_faults(
+    record: *mut ExceptionRecord, frame: *mut Registration,
+    context: *mut u32, _: *mut c_void,
+) -> u32 {
+    unsafe {
+        if (*record).flags & EXCEPTION_UNWINDING != 0 { return EXCEPTION_CONTINUE_SEARCH; }
+        let entry = record_entry(TAG_INNER, record, frame, context);
+        // Bound a divergent redispatch so the host can report its actual order.
+        if word(R_COUNT) > 1 { return answer(entry, EXCEPTION_CONTINUE_SEARCH); }
+        asm!("xor eax, eax", "mov dword ptr [eax], eax", out("eax") _);
+        answer(entry, EXCEPTION_CONTINUE_SEARCH)
+    }
+}
+unsafe extern "system" fn nested_last(p: *mut ExceptionPointers) -> i32 {
+    unsafe { record_entry(TAG_TOP_LEVEL, (*p).record, core::ptr::null_mut(), (*p).context); }
+    if native_run() { print_results("j"); }
+    FILTER_CONTINUE_SEARCH
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_nested_one() -> u32 {
+    clear_results();
+    unsafe {
+        SetUnhandledExceptionFilter(Some(nested_last));
+        asm!(
+            "push {handler}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            handler = in(reg) handler_faults as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xBAD
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_nested_two() -> u32 {
+    clear_results();
+    unsafe {
+        asm!(
+            "push ebx", "push esi", "push edi",
+            "push {outer}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {inner}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop edi", "pop esi", "pop ebx",
+            outer = in(reg) handler_outer_continues as *const () as usize as u32,
+            inner = in(reg) handler_faults as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xBEEF
+}
+
 // ---------------------------------------------------------------------------
 // The native run
 // ---------------------------------------------------------------------------
@@ -1253,6 +1309,8 @@ fn main() {
     report("case_f", seh_case_unhandled as *const () as usize);
     report("case_g", seh_case_noncontinuable as *const () as usize);
     report("case_h", seh_case_rtl_unwind_null as *const () as usize);
+    report("case_j", seh_case_nested_one as *const () as usize);
+    report("case_k", seh_case_nested_two as *const () as usize);
     report("case_i", seh_case_off_stack_record as *const () as usize);
     report("off_stack_record", (&raw const SEH_OFF_STACK_RECORD) as usize);
     // SAFETY: no dialog when case (i) ends the process.
@@ -1290,6 +1348,14 @@ fn main() {
     println!("ctx_captured_flags {:#x}", layout.captured_flags);
     println!("ctx_written_end {:#x}", layout.written_end);
     println!("fs0_before {:#x}", fs0());
+
+    if std::env::args().any(|arg| arg == "nested-one") {
+        seh_case_nested_one();
+        return;
+    }
+    let k = seh_case_nested_two();
+    print_results("k");
+    println!("k_answer {k:#x}");
 
     let a = seh_case_av_continue();
     print_results("a");

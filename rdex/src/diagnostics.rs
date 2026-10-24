@@ -306,8 +306,8 @@
 //! | `PE0345` | `probe-environment-refused` | Note | `function_probe` — a probe run asked the environment for what it does not model (`EnvironmentRefused`): an unmodelled PEB field read or an unbound syscall, with what was asked (task R21) |
 //! | `PE0346` | `probe-contract-refused` | Note | `function_probe` — a CRT helper contract was not applied: its precondition failed, or two helpers put different contracts on one slot; the run ends as an unmodelled import naming the slot (task R21) |
 //! | `PE0347` | `probe-stopped-at-unbound-slot` | Note | `function_probe` — a dump IAT slot whose original target is outside every module, at no export, or an export that jumps out of its module (`StoppedAtUnboundSlot`): the slot, the target and the reason, no name (task R21) |
-//! | `PE0349` | `probe-shim-refused` | Note | a shim refused input outside its model; structured API and reason |
 //! | `PE0348` | `probe-module-unreadable` | Degraded | `function_probe` — module headers, exports or IAT could not be read; that module contributes no exports or own-IAT slots (task R21 S2 fix) |
+//! | `PE0349` | `probe-shim-refused` | Note | `function_probe` — a shim refused input outside its model; structured API and reason (task R21 S7 fix) |
 //!
 //! The table is in code order and the registry is asserted to be in the
 //! same order, so each task's range is appended rather than interleaved:

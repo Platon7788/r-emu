@@ -2,6 +2,8 @@
 //! RDEX_REQUIRE_PROBE_REACH=1 forbids a capability skip. Offline corpus
 //! records are separate, never read by the gate, and never written in a corpus.
 mod host_files;
+#[cfg(all(windows, target_arch = "x86_64", feature = "oracle"))]
+mod pe_fixture;
 
 const STRICT: &str = "RDEX_REQUIRE_PROBE_REACH";
 const REACH_FUNCTIONS_PER_IMAGE: usize = 400;
@@ -38,6 +40,38 @@ mod measurement {
         time::Instant,
     };
 
+    const X86_UNJUDGED_CAP_PERCENT: u64 = 15;
+    const X64_UNJUDGED_CAP_PERCENT: u64 = 1;
+
+    fn measured_date() -> String {
+        if let Ok(date) = std::env::var("RDEX_PROBE_REACH_TEST_DATE") {
+            assert!(
+                date.len() == 10
+                    && date.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }),
+                "test date must be YYYY-MM-DD"
+            );
+            return date;
+        }
+        let days = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            / 86400) as i64;
+        let z = days + 719468;
+        let era = z.div_euclid(146097);
+        let doe = z.rem_euclid(146097);
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!("{year:04}-{month:02}-{day:02}")
+    }
     #[derive(Default, Clone)]
     struct Counts {
         endings: BTreeMap<String, u64>,
@@ -164,7 +198,15 @@ mod measurement {
         next: u32,
         table: &[rdex::pe_exception::PeRuntimeFunction],
     ) {
-        if r.ending != ProbeEnding::Returned || r.unchecked_from_step.is_some() {
+        if r.ending != ProbeEnding::Returned {
+            return;
+        }
+        if r.unchecked_from_step.is_some() {
+            if image.is_64_bit() {
+                c.saved_unjudged += 1;
+            } else {
+                c.pop_unjudged += 1;
+            }
             return;
         }
         if image.is_64_bit() {
@@ -345,6 +387,11 @@ mod measurement {
         let Some(old) = old else {
             return Ok(28.0);
         };
+        if old["schema"] == 2 && old[mode]["baseline_reach_percent"].as_f64().is_none() {
+            return Err(format!(
+                "{mode}.baseline_reach_percent missing from schema-2 record"
+            ));
+        }
         let n = old[mode]["floor_percent"]
             .as_f64()
             .ok_or_else(|| format!("{mode}.floor_percent missing from existing record"))?;
@@ -359,15 +406,17 @@ mod measurement {
             let Some(previous) = old["images"].as_array().and_then(|rows| {
                 rows.iter()
                     .find(|r| r["key"] == image["key"] && r["label"] == image["label"])
+                    .or_else(|| rows.iter().find(|r| r["label"] == image["label"]))
             }) else {
                 continue;
             };
             let c = &image["columns"]["L-scratch +R22"];
             let before = previous["baseline_reach_percent"]
                 .as_f64()
-                .or_else(|| previous["columns"]["L-scratch +R22"]["reach_percent"].as_f64());
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
             if c["runs"] != image["selected"]
                 || before.is_none()
+                || (before.is_some_and(|n| n > 0.0) && c["returned"].as_u64().unwrap_or(0) == 0)
                 || c["reach_percent"].as_f64().unwrap_or(0.0) + 1e-9 < before.unwrap_or(100.0) - 3.0
             {
                 errors.push(format!(
@@ -409,9 +458,9 @@ mod measurement {
                 errors.push(format!("no pop checks: {label}"));
             }
             let (unjudged, cap) = if label.contains(" x64 ") {
-                (c.saved_unjudged, 1)
+                (c.saved_unjudged, X64_UNJUDGED_CAP_PERCENT)
             } else {
-                (c.pop_unjudged, 15)
+                (c.pop_unjudged, X86_UNJUDGED_CAP_PERCENT)
             };
             if unjudged * 100 > c.returned() * cap {
                 errors.push(format!(
@@ -461,8 +510,36 @@ mod measurement {
             Ok(())
         }
     }
-    fn blessed_system(mut full: Value, previous: Option<&Value>) -> Value {
-        let prior_floor = record_floor(previous, "gate").expect("previous gate floor");
+    fn blessed_system(
+        mut full: Value,
+        previous: Option<&Value>,
+        create: bool,
+        reset_image: Option<&str>,
+    ) -> Result<Value, String> {
+        if previous.is_none() && !create {
+            return Err(
+                "tracked record absent: creation requires RDEX_PROBE_REACH_CREATE_RECORD=1".into(),
+            );
+        }
+        let images = full["images"].as_array().ok_or("missing images")?;
+        if !denominator_violations(images).is_empty()
+            || full["skipped"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            return Err("refusing bless: denominator or skipped-image violation".into());
+        }
+        if previous.is_some_and(|old| {
+            !image_ratchets(&old["gate"], images)
+                .iter()
+                .filter(|e| e.starts_with("missing recorded image"))
+                .collect::<Vec<_>>()
+                .is_empty()
+        }) {
+            return Err("refusing bless: previously recorded image absent".into());
+        }
+        let date = measured_date();
+        let prior_floor = record_floor(previous, "gate")?;
         let old = previous.unwrap_or(&Value::Null);
         full["floor_percent"] = json!(
             full["floor_percent"]
@@ -474,17 +551,36 @@ mod measurement {
             if image["bucket"] != "system" {
                 continue;
             }
-            let previous = old["gate"]["images"].as_array().and_then(|rows| {
+            let prior_row = old["gate"]["images"].as_array().and_then(|rows| {
                 rows.iter()
                     .find(|r| r["label"] == image["label"] && r["key"] == image["key"])
+                    .or_else(|| rows.iter().find(|r| r["label"] == image["label"]))
             });
-            let prior = previous
-                .and_then(|r| {
-                    r["baseline_reach_percent"]
-                        .as_f64()
-                        .or_else(|| r["columns"]["L-scratch +R22"]["reach_percent"].as_f64())
-                })
-                .unwrap_or(0.0);
+            let prior = if let Some(row) = prior_row {
+                let baseline = row["baseline_reach_percent"]
+                    .as_f64()
+                    .ok_or("missing per-image baseline_reach_percent")?;
+                if row["key"] != image["key"] {
+                    eprintln!(
+                        "new key for {}: old key {}, old baseline {}, new measured baseline {}",
+                        image["label"],
+                        row["key"],
+                        baseline,
+                        image["columns"]["L-scratch +R22"]["reach_percent"]
+                    );
+                }
+                if reset_image.is_some_and(|label| {
+                    image["label"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(label))
+                }) {
+                    0.0
+                } else {
+                    baseline
+                }
+            } else {
+                0.0
+            };
             image["baseline_reach_percent"] = json!(
                 image["columns"]["L-scratch +R22"]["reach_percent"]
                     .as_f64()
@@ -492,8 +588,19 @@ mod measurement {
                     .max(prior)
             );
         }
-        full["baseline_reach_percent"] =
-            json!(full["floor_percent"].as_f64().expect("ratchet floor") + 3.0);
+        full["baseline_reach_percent"] = json!(
+            (full["floor_percent"].as_f64().expect("ratchet floor") + 3.0)
+                .max(
+                    old["gate"]["baseline_reach_percent"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                )
+                .max(
+                    old["full"]["baseline_reach_percent"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                )
+        );
         let mut gate = full.clone();
         gate["images"] = json!(
             full["images"]
@@ -518,7 +625,9 @@ mod measurement {
         );
         gate["seconds"] = Value::Null;
         gate["cost_note"] = json!("derived from full; time gate binary separately");
-        json!({"schema":2,"full":full,"gate":gate,"gate_cost":{"dated":"2026-10-24","status":"remeasure after source change; per_image=400 retained"},"population":{"dated":"2026-10-24","source":"FunctionMap; x64 primary pdata, x86 all starts; deterministic stride","per_image":400},"cross_check_caps":{"dated":"2026-10-24","x86_unjudged_percent":15,"x64_unjudged_percent":1}})
+        Ok(
+            json!({"schema":2,"full":full,"gate":gate,"gate_cost":old.get("gate_cost").cloned().unwrap_or_else(||json!({"dated":date,"status":"not measured"})),"nested_review":old.get("nested_review").cloned().unwrap_or(Value::Null),"population":{"dated":date,"source":"FunctionMap; x64 primary pdata, x86 all starts; deterministic stride","per_image":400},"cross_check_caps":{"dated":date,"x86_unjudged_percent":X86_UNJUDGED_CAP_PERCENT,"x64_unjudged_percent":X64_UNJUDGED_CAP_PERCENT}}),
+        )
     }
     struct Starts {
         header: String,
@@ -545,20 +654,28 @@ mod measurement {
     fn parse_starts(text: &str) -> Result<Starts, String> {
         let mut lines = text.lines();
         let header = lines.next().ok_or("missing population header")?.to_owned();
-        let words: Vec<_> = header
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let commit = words
-            .iter()
-            .find(|w| (7..=40).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("header must name VectRE commit")?
-            .to_string();
-        let count: usize = words
-            .iter()
-            .rev()
-            .find_map(|w| w.parse().ok())
-            .ok_or("header must name population count")?;
+        let field = |key: &str| -> Result<&str, String> {
+            let mut values = header
+                .split_ascii_whitespace()
+                .filter_map(|word| word.strip_prefix(key));
+            let value = values
+                .next()
+                .ok_or_else(|| format!("header requires {key}"))?;
+            if values.next().is_some() {
+                return Err(format!("duplicate header key {key}"));
+            }
+            Ok(value)
+        };
+        let commit = field("commit=")?;
+        if !(7..=40).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid commit= hash".into());
+        }
+        let commit = commit.to_string();
+        let count = field("count=")?;
+        if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid count=".into());
+        }
+        let count: usize = count.parse().map_err(|_| "invalid count=")?;
         let names: Vec<_> = lines
             .next()
             .ok_or("missing column header")?
@@ -654,10 +771,13 @@ mod measurement {
         json!({"requested":requested,"matched":matched,"unmatched":requested-matched,"runs":c.runs(),"refusals":refused,"returned":c.returned(),"reach_percent_of_requested":100.0*c.returned() as f64/requested.max(1) as f64})
     }
     fn unmatched_reason(row: &Start, images: &[Value], skipped: &[Value]) -> String {
-        if skipped
-            .iter()
-            .any(|i| i["label"].as_str().is_some_and(|n| n.ends_with(&row.exe)))
-        {
+        if skipped.iter().any(|i| {
+            i["label"].as_str().is_some_and(|n| {
+                n.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|file| file.eq_ignore_ascii_case(&row.exe))
+            })
+        }) {
             return "image preparation failed; see skipped image reason".into();
         }
         if let Some(image) = images.iter().find(|i| {
@@ -673,40 +793,198 @@ mod measurement {
         "exe absent from corpus".into()
     }
 
+    fn registration_value(registration: &rdex::winapi::HandlerRegistration) -> Value {
+        use rdex::winapi::HandlerRegistration::*;
+        match registration {
+            Pdata {
+                control_pc,
+                image_base,
+                function_entry,
+                handler,
+                language_data,
+            }
+            | PdataUnwind {
+                control_pc,
+                image_base,
+                function_entry,
+                handler,
+                language_data,
+            } => {
+                json!({"kind":if matches!(registration,Pdata{..}) {"pdata"} else {"pdata-unwind"},"control_pc":control_pc,"image_base":image_base,"function_entry":function_entry,"handler":handler,"language_data":language_data})
+            }
+            ScopeFilter {
+                control_pc,
+                image_base,
+                scope_table,
+                index,
+                begin_rva,
+                end_rva,
+                handler_rva,
+                jump_rva,
+            }
+            | ScopeFinally {
+                control_pc,
+                image_base,
+                scope_table,
+                index,
+                begin_rva,
+                end_rva,
+                handler_rva,
+                jump_rva,
+            } => {
+                json!({"kind":if matches!(registration,ScopeFilter{..}) {"scope-filter"} else {"scope-finally"},"control_pc":control_pc,"image_base":image_base,"scope_table":scope_table,"index":index,"begin_rva":begin_rva,"end_rva":end_rva,"handler_rva":handler_rva,"jump_rva":jump_rva})
+            }
+            SehChain {
+                frame,
+                next,
+                handler,
+                stack_band,
+            } => {
+                json!({"kind":"seh-chain","frame":frame,"next":next,"handler":handler,"stack_band":stack_band})
+            }
+            _ => Value::Null,
+        }
+    }
+    fn seh_registration_matches(
+        image: &PeImage,
+        frame: u64,
+        handler: u64,
+        called: u64,
+        (low, high): (u64, u64),
+    ) -> Option<bool> {
+        if !frame.is_multiple_of(4)
+            || frame < low
+            || frame.checked_add(8).is_none_or(|end| end > high)
+            || handler != called
+        {
+            return Some(false);
+        }
+        if image.dll_characteristics() & rdex::pe_security::IMAGE_DLLCHARACTERISTICS_NO_SEH != 0 {
+            return Some(false);
+        }
+        let table = rdex::pe_load_config::read_se_handler_table(image).ok()?;
+        if table.is_empty() {
+            return None;
+        }
+        Some(
+            handler
+                .checked_sub(image.base())
+                .and_then(|r| u32::try_from(r).ok())
+                .is_some_and(|r| table.contains(&r)),
+        )
+    }
+    #[test]
+    fn seh_registration_file_check_rejects_wrong_handlers_no_seh_and_marks_absent_table_unaudited()
+    {
+        use super::pe_fixture::*;
+        for (has_table, no_seh, expected) in [
+            (true, false, Some(true)),
+            (true, true, Some(false)),
+            (false, false, None),
+        ] {
+            let mut data = vec![0; 16];
+            data[..4].copy_from_slice(&TEXT_RVA.to_le_bytes());
+            let mut fixture = Fixture::x86()
+                .section(Section::text(vec![0xc3]))
+                .section(Section::new(".data", DATA_RVA, 0xc0000040, data));
+            if no_seh {
+                fixture.dll_characteristics = 0x400;
+            }
+            if has_table {
+                fixture = fixture.load_config(&build_load_config_blob(
+                    false,
+                    &LoadConfig {
+                        size: 0x5c,
+                        security_cookie: 0,
+                        se_handler_table: (PREFERRED_BASE_32 + u64::from(DATA_RVA), 1),
+                        guard_cf_check_function_pointer: 0,
+                        guard_cf_function_table: (0, 0),
+                        guard_flags: 0,
+                    },
+                ));
+            }
+            let p = PeProcess::from_bytes("seh-audit.dll", &fixture.build()).unwrap();
+            let handler = p.image().base() + u64::from(TEXT_RVA);
+            assert_eq!(
+                seh_registration_matches(p.image(), 0x2008, handler, handler, (0x2000, 0x3000)),
+                expected
+            );
+            if has_table && !no_seh {
+                assert_eq!(
+                    seh_registration_matches(
+                        p.image(),
+                        0x2008,
+                        handler + 1,
+                        handler + 1,
+                        (0x2000, 0x3000)
+                    ),
+                    Some(false)
+                );
+            }
+        }
+    }
     fn registration_matches(h: &rdex::winapi::ProbeHandlerRun, image: &PeImage) -> Option<bool> {
-        let (kind, v) = h.registration.as_ref()?;
+        use rdex::winapi::HandlerRegistration::*;
+        let registration = h.registration.as_ref()?;
         let mem = image.as_memory();
-        Some(match kind.as_str() {
-            "scope-filter" | "scope-finally" if v.len() == 8 => {
-                let site = v[0].checked_sub(v[1]);
-                let at = v[2] + 4 + v[3] * 16;
-                site.is_some_and(|site| v[4] <= site && site < v[5])
-                    && h.handler == v[1] + v[6]
-                    && [v[4], v[5], v[6], v[7]].iter().enumerate().all(|(i, n)| {
-                        mem.read_u32(at + i as u64 * 4).ok().map(u64::from) == Some(*n)
-                    })
+        Some(match *registration {
+            ScopeFilter {
+                control_pc,
+                image_base,
+                scope_table,
+                index,
+                begin_rva,
+                end_rva,
+                handler_rva,
+                jump_rva,
             }
-            "seh-chain" if v.len() == 7 => {
-                let safeseh = rdex::pe_load_config::read_se_handler_table(image).ok()?;
-                let in_table = safeseh.is_empty()
-                    || h.handler
-                        .checked_sub(image.base())
-                        .and_then(|r| u32::try_from(r).ok())
-                        .is_some_and(|r| safeseh.contains(&r));
-                v[0] % 4 == 0
-                    && v[0] >= v[5]
-                    && v[0] + 8 <= v[6]
-                    && v[1] == v[3]
-                    && v[2] == v[4]
-                    && h.handler == v[2]
-                    && in_table
+            | ScopeFinally {
+                control_pc,
+                image_base,
+                scope_table,
+                index,
+                begin_rva,
+                end_rva,
+                handler_rva,
+                jump_rva,
+            } => {
+                // Read the original file table, not fields reconstructed from this trace.
+                let table = rdex::pe_exception::read_scope_table(&mem, scope_table).ok()?;
+                let scope = table.entries.get(index as usize)?;
+                let site = control_pc.checked_sub(image_base)?;
+                u64::from(scope.begin) <= site
+                    && site < u64::from(scope.end)
+                    && h.handler == image_base + u64::from(scope.handler)
+                    && (begin_rva, end_rva, handler_rva, jump_rva)
+                        == (scope.begin, scope.end, scope.handler, scope.jump_target)
             }
-            "pdata" | "pdata-unwind" if v.len() == 5 => {
-                let begin = mem.read_u32(v[2]).ok()?;
-                let end = mem.read_u32(v[2] + 4).ok()?;
-                let mut unwind = mem.read_u32(v[2] + 8).ok()?;
-                let pc = v[0].checked_sub(v[1])?;
-                if pc < u64::from(begin) || pc >= u64::from(end) || h.handler != v[3] {
+            SehChain {
+                frame,
+                next: _,
+                handler,
+                stack_band: (low, high),
+            } => {
+                return seh_registration_matches(image, frame, handler, h.handler, (low, high));
+            }
+            Pdata {
+                control_pc,
+                image_base,
+                function_entry,
+                handler,
+                language_data,
+            }
+            | PdataUnwind {
+                control_pc,
+                image_base,
+                function_entry,
+                handler,
+                language_data,
+            } => {
+                let begin = mem.read_u32(function_entry).ok()?;
+                let end = mem.read_u32(function_entry + 4).ok()?;
+                let mut unwind = mem.read_u32(function_entry + 8).ok()?;
+                let pc = control_pc.checked_sub(image_base)?;
+                if pc < u64::from(begin) || pc >= u64::from(end) || h.handler != handler {
                     return Some(false);
                 }
                 let table = rdex::pe_exception::read_pe_exception_directory(image).ok()?;
@@ -718,23 +996,25 @@ mod measurement {
                 }
                 for _ in 0..32 {
                     if unwind & 1 != 0 {
-                        unwind = mem.read_u32(v[1] + u64::from(unwind & !1) + 8).ok()?;
+                        unwind = mem.read_u32(image_base + u64::from(unwind & !1) + 8).ok()?;
                     }
-                    let info =
-                        rdex::pe_exception::read_unwind_info_typed(&mem, v[1], unwind).ok()?;
+                    let info = rdex::pe_exception::read_unwind_info_typed(&mem, image_base, unwind)
+                        .ok()?;
                     if let Some(chain) = info.chained {
                         unwind = chain.unwind_info;
                         continue;
                     }
-                    let required = if kind == "pdata" {
+                    let required = if matches!(registration, Pdata { .. }) {
                         rdex::pe_exception::UNW_FLAG_EHANDLER
                     } else {
                         rdex::pe_exception::UNW_FLAG_UHANDLER
                     };
                     return Some(
                         info.flags & required != 0
-                            && info.handler_rva.map(|r| v[1] + u64::from(r)) == Some(h.handler)
-                            && info.language_data_rva.map(|r| v[1] + u64::from(r)) == Some(v[4]),
+                            && info.handler_rva.map(|r| image_base + u64::from(r))
+                                == Some(h.handler)
+                            && info.language_data_rva.map(|r| image_base + u64::from(r))
+                                == language_data,
                     );
                 }
                 false
@@ -763,9 +1043,72 @@ mod measurement {
         image: &PeImage,
     ) -> Value {
         let handlers: Vec<_> = r.handler_runs.iter().map(|h| {
-            json!({"code":h.code,"information":h.information,"fault":h.fault,"instruction":fault_instruction(image,h.fault),"handler":h.handler,"depth":h.depth,"purpose":h.purpose,"registration":h.registration,"metadata_matches":registration_matches(h,image),"returned":h.returned,"resumed":h.resumed,"failed":h.failed})
+            json!({"code":h.code,"flags":h.flags,"information":h.information,"fault":h.fault,"instruction":fault_instruction(image,h.fault),"handler":h.handler,"depth":h.depth,"role":format!("{:?}",h.role),"registration":h.registration.as_ref().map(registration_value),"metadata_matches":registration_matches(h,image),"returned":h.returned,"resumed":h.resumed,"failed":h.failed})
         }).collect();
-        json!({"label":label,"key":key,"width":width,"rva":start,"ending":ending_name(&r.ending),"ending_detail":format!("{:?}",r.ending),"tier":format!("{:?}",r.ending_tier()),"handlers":handlers,"steps":r.steps,"unchecked":r.unchecked_from_step,"registers_entry":format!("{:?}",r.regs_entry),"registers_after":format!("{:?}",r.regs_after),"provenance":format!("{:?}",r.reg_provenance),"writes":format!("{:?}",r.writes),"findings":format!("{:?}",r.findings),"calls":format!("{:?}",r.calls)})
+        json!({"label":label,"key":key,"width":width,"rva":start,"ending":ending_name(&r.ending),"ending_detail":format!("{:?}",r.ending),"tier":format!("{:?}",r.ending_tier()),"handlers":handlers,"handler_runs_truncated":r.handler_runs_truncated,"steps":r.steps,"unchecked":r.unchecked_from_step,"registers_entry":format!("{:?}",r.regs_entry),"registers_after":format!("{:?}",r.regs_after),"provenance":format!("{:?}",r.reg_provenance),"writes":format!("{:?}",r.writes),"findings":format!("{:?}",r.findings),"calls":format!("{:?}",r.calls)})
+    }
+    fn nested_ratchet(review: &Value, nested: &[Value], runs: u64) -> Vec<String> {
+        let coherent = (|| {
+            let nested = review["nested_runs"].as_u64()?;
+            let total = review["total_runs"].as_u64()?;
+            let sampled = review["sampled"].as_u64()?;
+            let ok = review["ok"].as_u64()?;
+            let wrong = review["wrong"].as_u64()?;
+            let unclear = review["unclear"].as_u64()?;
+            let date = review["date"].as_str()?;
+            Some(
+                total > 0
+                    && nested <= total
+                    && sampled > 0
+                    && sampled <= nested
+                    && ok.checked_add(wrong)?.checked_add(unclear)? == sampled
+                    && wrong == 0
+                    && unclear == 0
+                    && date.len() == 10
+                    && date.bytes().enumerate().all(|(i, b)| {
+                        if i == 4 || i == 7 {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+                    && (review["percent"].as_f64()? - 100.0 * nested as f64 / total as f64).abs()
+                        < 1e-9,
+            )
+        })()
+        .unwrap_or(false);
+        if !coherent {
+            return vec![
+                "new nested review required: review counts, date or verdicts incomplete".into(),
+            ];
+        }
+        let Some(percent) = review["percent"]
+            .as_f64()
+            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+        else {
+            return vec!["new nested review required: recorded review missing or invalid".into()];
+        };
+        let Some(endings) = review["endings"].as_array() else {
+            return vec!["new nested review required: ending list missing".into()];
+        };
+        let mut errors = vec![];
+        if 100.0 * nested.len() as f64 / runs.max(1) as f64 > percent + 1.0 + 1e-9 {
+            errors.push(
+                "new nested review required: reviewed percentage exceeded by more than 1 point"
+                    .into(),
+            );
+        }
+        let unknown: BTreeSet<_> = nested
+            .iter()
+            .filter_map(|n| n["ending"].as_str())
+            .filter(|kind| !endings.iter().any(|e| e == kind))
+            .collect();
+        for ending in unknown {
+            errors.push(format!(
+                "new nested review required: previously unreviewed ending {ending}"
+            ));
+        }
+        errors
     }
     fn denominator_violations(images: &[Value]) -> Vec<String> {
         images
@@ -786,13 +1129,13 @@ mod measurement {
     }
     #[test]
     fn ratchets_denominators_activity_and_bless_are_falsifiable() {
-        let old = json!({"gate":{"floor_percent":33.8,"images":[{"label":"a","key":"old","bucket":"system","columns":{"L-scratch +R22":{"reach_percent":50.0}}}]}});
+        let old = json!({"schema":2,"gate_cost":{"median_seconds":7.5},"gate":{"floor_percent":33.8,"baseline_reach_percent":36.8,"images":[{"label":"a","key":"old","bucket":"system","baseline_reach_percent":50.0,"columns":{"L-scratch +R22":{"reach_percent":50.0}}}]}});
         assert_eq!(record_floor(Some(&old), "gate").unwrap(), 33.8); // unknown DLL keys do not participate
         assert!(record_floor(Some(&json!({"gate":{}})), "gate").is_err());
         assert!(record_floor(Some(&json!({})), "gate").is_err());
         assert!(record_floor(Some(&Value::Null), "gate").is_err());
         assert_eq!(record_floor(None, "gate").unwrap(), 28.0);
-        let image = json!({"label":"a","key":"old","bucket":"system","selected":100,"columns":{"L-scratch +R22":{"runs":100,"reach_percent":46.9}}});
+        let image = json!({"label":"a","key":"old","bucket":"system","selected":100,"columns":{"L-scratch +R22":{"runs":100,"returned":46,"reach_percent":46.9}}});
         assert_eq!(
             image_ratchets(&old["gate"], std::slice::from_ref(&image)).len(),
             1
@@ -817,7 +1160,7 @@ mod measurement {
         assert!(!bless_enabled(true, true));
         assert!(bless_enabled(false, true));
         let full = json!({"floor_percent":34.0,"images":[image],"totals":{},"seconds":123});
-        let blessed = blessed_system(full, Some(&old));
+        let blessed = blessed_system(full, Some(&old), false, None).unwrap();
         assert_eq!(blessed["gate"]["floor_percent"], 34.0);
         assert_eq!(blessed["full"]["floor_percent"], 34.0);
         assert!(blessed.get("selection").is_none());
@@ -834,6 +1177,70 @@ mod measurement {
         assert!(
             validate_record_destination(&std::env::temp_dir().join("outside.recorded"), dir)
                 .is_ok()
+        );
+    }
+    #[test]
+    fn missing_baselines_creation_rotation_skips_and_nested_review_fail_closed() {
+        let mut old = json!({"schema":2,"gate":{"floor_percent":33.8,"baseline_reach_percent":36.8,"images":[{"label":"a","key":"old","bucket":"system","baseline_reach_percent":50.0}]},"gate_cost":{"median_seconds":7.5}});
+        let image = json!({"label":"a","key":"new","bucket":"system","selected":100,"columns":{"L-scratch +R22":{"runs":100,"returned":48,"reach_percent":48.0}}});
+        let full = json!({"floor_percent":34.0,"images":[image.clone()],"totals":{},"skipped":[]});
+        assert!(blessed_system(full.clone(), None, false, None).is_err());
+        assert!(blessed_system(full.clone(), None, true, None).is_ok());
+        let blessed = blessed_system(full.clone(), Some(&old), false, None).unwrap();
+        assert_eq!(blessed["gate"]["images"][0]["baseline_reach_percent"], 50.0);
+        assert_eq!(blessed["gate_cost"], old["gate_cost"]);
+        let mut higher = old.clone();
+        higher["gate"]["baseline_reach_percent"] = json!(40.0);
+        let retained = blessed_system(full.clone(), Some(&higher), false, None).unwrap();
+        assert_eq!(retained["gate"]["baseline_reach_percent"], 40.0);
+        assert_eq!(retained["full"]["baseline_reach_percent"], 40.0);
+        let mut broken = full.clone();
+        broken["skipped"] = json!([{"label":"a"}]);
+        assert!(blessed_system(broken, Some(&old), false, None).is_err());
+        let mut broken = full.clone();
+        broken["images"][0]["columns"]["L-scratch +R22"]["runs"] = json!(99);
+        assert!(blessed_system(broken, Some(&old), false, None).is_err());
+        let mut zero = image.clone();
+        zero["columns"]["L-scratch +R22"]["returned"] = json!(0);
+        assert!(!image_ratchets(&old["gate"], &[zero]).is_empty());
+        old["gate"]["images"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("baseline_reach_percent");
+        assert!(!image_ratchets(&old["gate"], &[image]).is_empty());
+        old["gate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("baseline_reach_percent");
+        assert!(record_floor(Some(&old), "gate").is_err());
+        let review = json!({"date":"2000-01-01","nested_runs":6,"total_runs":100,"sampled":6,"ok":6,"wrong":0,"unclear":0,"percent":6.0,"endings":["Returned"]});
+        let rows = vec![json!({"ending":"Returned"}); 7];
+        assert!(nested_ratchet(&review, &rows, 100).is_empty());
+        assert!(!nested_ratchet(&review, &rows, 99).is_empty());
+        assert!(!nested_ratchet(&review, &[json!({"ending":"GuestException"})], 100).is_empty());
+        assert!(!nested_ratchet(&Value::Null, &[], 100).is_empty());
+        assert!(
+            parse_starts(
+                "# abcdef123 0\nexe\trsds_guid\tage\trva\tbits\tlocal_done\treached\toutcome\n"
+            )
+            .is_err()
+        );
+        let row = Start {
+            exe: "A.exe".into(),
+            guid: String::new(),
+            age: 1,
+            rva: 0,
+            bits: 32,
+            reached: String::new(),
+            outcome: String::new(),
+        };
+        assert!(
+            unmatched_reason(&row, &[], &[json!({"label":"C:/path/a.EXE"})])
+                .contains("preparation failed")
+        );
+        assert!(
+            !unmatched_reason(&row, &[], &[json!({"label":"C:/path/notA.exe"})])
+                .contains("preparation failed")
         );
     }
     #[test]
@@ -968,7 +1375,8 @@ mod measurement {
             strict,
             std::env::var("RDEX_PROBE_REACH_BLESS").as_deref() == Ok("1"),
         );
-        let optional_record = corpus.is_some() || bless;
+        let create_record = std::env::var("RDEX_PROBE_REACH_CREATE_RECORD").as_deref() == Ok("1");
+        let optional_record = corpus.is_some() || (bless && create_record);
         if let Some(dir) = &corpus {
             validate_record_destination(&record_file, dir).expect("record must be outside corpus");
         }
@@ -1308,14 +1716,11 @@ mod measurement {
                     100.0 * stopped as f64 / primary.runs() as f64
                 ));
             }
-            if primary.nested * 100 > primary.runs() * 5 {
-                violations.push(format!(
-                    "falsifier 10: nested guest-handler runs {}/{} = {:.3}% > 5%",
-                    primary.nested,
-                    primary.runs(),
-                    100.0 * primary.nested as f64 / primary.runs() as f64
-                ));
-            }
+            violations.extend(nested_ratchet(
+                &old["nested_review"],
+                &nested_records,
+                primary.runs(),
+            ));
         }
         for (label, c) in totals.iter().filter(|(name, _)| !name.contains("combined")) {
             violations.extend(check_coverage(label, c, corpus.is_none() && !filtered));
@@ -1332,7 +1737,7 @@ mod measurement {
                 ));
             }
         }
-        let mut value = json!({"per_image":limit,"violations":violations,"engine_stopped_cap_percent":1,"nested_review_threshold_percent":5,"seconds":seconds,"primary_reach_percent":primary.reach(),"floor_percent":if corpus.is_none() {Some(floor(primary.reach()))} else {None},"images":images,"skipped":if corpus.is_some(){skipped.clone()}else{skipped.iter().map(|row|json!({"label":row["label"],"stage":row["stage"]})).collect::<Vec<_>>()},"population_label":starts.as_ref().map(|s| format!("VectRE population @{}",s.commit)).unwrap_or_else(|| if corpus.is_some() { "rdex FunctionMap population, not comparable to VectRE's 27.3%".into() } else { "rdex FunctionMap system population".into() }),"population_header":starts.as_ref().map(|s| &s.header),"population_counts":starts.as_ref().map(|s|json!({"requested":s.rows.len(),"matched":matched_starts.len(),"unmatched":s.rows.len()-matched_starts.len()})),"per_start_verdicts":if starts.is_some(){Some(&start_results)}else{None},"unmatched_starts":starts.as_ref().map(|s| s.rows.iter().enumerate().filter(|(i,_)| !matched_starts.contains(i)).map(|(i,row)| json!({"row":i,"exe":row.exe,"rva":row.rva,"reason":unmatched_reason(row,&images,&skipped)})).collect::<Vec<_>>()),"totals":totals.iter().map(|(k,v)|(k.clone(),v.json())).collect::<BTreeMap<_,_>>()});
+        let mut value = json!({"per_image":limit,"violation_count":violations.len(),"engine_stopped_cap_percent":1,"seconds":seconds,"primary_reach_percent":primary.reach(),"floor_percent":if corpus.is_none() {Some(floor(primary.reach()))} else {None},"images":images,"skipped":if corpus.is_some(){skipped.clone()}else{skipped.iter().map(|row|json!({"label":row["label"],"stage":row["stage"]})).collect::<Vec<_>>()},"population_label":starts.as_ref().map(|s| format!("VectRE population @{}",s.commit)).unwrap_or_else(|| if corpus.is_some() { "rdex FunctionMap population, not comparable to VectRE's 27.3%".into() } else { "rdex FunctionMap system population".into() }),"population_header":starts.as_ref().map(|s| &s.header),"population_counts":starts.as_ref().map(|s|json!({"requested":s.rows.len(),"matched":matched_starts.len(),"unmatched":s.rows.len()-matched_starts.len()})),"per_start_verdicts":if starts.is_some(){Some(&start_results)}else{None},"unmatched_starts":starts.as_ref().map(|s| s.rows.iter().enumerate().filter(|(i,_)| !matched_starts.contains(i)).map(|(i,row)| json!({"row":i,"exe":row.exe,"rva":row.rva,"reason":unmatched_reason(row,&images,&skipped)})).collect::<Vec<_>>()),"totals":totals.iter().map(|(k,v)|(k.clone(),v.json())).collect::<BTreeMap<_,_>>()});
         if let Some(starts) = &starts {
             let mut coverage = BTreeMap::new();
             for (name, c) in totals
@@ -1347,7 +1752,7 @@ mod measurement {
         }
         if !nested_records.is_empty() {
             write_record(
-                &std::env::temp_dir().join("r21-s7fix-nested-runs.json"),
+                &std::env::temp_dir().join("r21-s7fix2-nested-runs.json"),
                 &json!(nested_records),
             );
         }
@@ -1372,7 +1777,15 @@ mod measurement {
                 );
                 write_record(
                     &record_file,
-                    &blessed_system(value, previous_record.as_ref()),
+                    &blessed_system(
+                        value,
+                        previous_record.as_ref(),
+                        create_record,
+                        std::env::var("RDEX_PROBE_REACH_RESET_IMAGE_BASELINE")
+                            .ok()
+                            .as_deref(),
+                    )
+                    .expect("safe tracked blessing"),
                 );
             }
         }

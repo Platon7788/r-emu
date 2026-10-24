@@ -2,7 +2,7 @@
 //!
 //! `xtask` takes no dependencies, so this is the smallest reader the truth
 //! file needs: objects, arrays, strings (with the escapes the witness
-//! writes, and `\uXXXX`), integers, `true`, `false`, `null`. Bounded: the
+//! writes, and `\uXXXX`), integers and finite decimals, `true`, `false`, `null`. Bounded: the
 //! input's length is the caller's, the nesting depth is [`MAX_DEPTH`], and
 //! every error names the byte offset it stopped at.
 
@@ -17,6 +17,8 @@ pub(crate) enum Json {
     Bool(bool),
     /// An integer; the truth file has no fractions.
     Int(i128),
+    /// A finite fractional or exponential number.
+    Float(f64),
     Str(String),
     Array(Vec<Json>),
     Object(BTreeMap<String, Json>),
@@ -169,18 +171,68 @@ impl Parser<'_> {
             Some(b'n') => self.word("null", Json::Null),
             Some(b'-' | b'0'..=b'9') => {
                 let start = self.at;
-                self.at += 1;
+                if self.bytes[self.at] == b'-' {
+                    self.at += 1;
+                }
+                let digits = self.at;
                 while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
                     self.at += 1;
                 }
-                if self.at - start > 39 {
-                    return self.fail("integer longer than the bound");
+                if self.at == digits || (self.at > digits + 1 && self.bytes[digits] == b'0') {
+                    return self.fail("invalid number");
+                }
+                let mut decimal = false;
+                if self.bytes.get(self.at) == Some(&b'.') {
+                    decimal = true;
+                    self.at += 1;
+                    let digits = self.at;
+                    while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
+                        self.at += 1;
+                    }
+                    if self.at == digits {
+                        return self.fail("fraction requires digits");
+                    }
+                }
+                if self
+                    .bytes
+                    .get(self.at)
+                    .is_some_and(|b| matches!(b, b'e' | b'E'))
+                {
+                    decimal = true;
+                    self.at += 1;
+                    if self
+                        .bytes
+                        .get(self.at)
+                        .is_some_and(|b| matches!(b, b'+' | b'-'))
+                    {
+                        self.at += 1;
+                    }
+                    let digits = self.at;
+                    while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
+                        self.at += 1;
+                    }
+                    if self.at == digits {
+                        return self.fail("exponent requires digits");
+                    }
+                }
+                if self.at - start > if decimal { 128 } else { 39 } {
+                    return self.fail("number longer than the bound");
                 }
                 let text = std::str::from_utf8(&self.bytes[start..self.at])
                     .map_err(|_| format!("number at offset {start}"))?;
-                text.parse::<i128>()
-                    .map(Json::Int)
-                    .map_err(|_| format!("not an integer at offset {start}"))
+                if decimal {
+                    let n = text
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid number at offset {start}"))?;
+                    if !n.is_finite() {
+                        return self.fail("nonfinite number");
+                    }
+                    Ok(Json::Float(n))
+                } else {
+                    text.parse::<i128>()
+                        .map(Json::Int)
+                        .map_err(|_| format!("not an integer at offset {start}"))
+                }
             }
             Some(_) => self.fail("unexpected byte"),
         }

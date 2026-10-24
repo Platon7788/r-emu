@@ -237,9 +237,7 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
         } else {
             call.read_c_string(name_or_address)?
         };
-        call.state()
-            .find_module(&name)
-            .map(|module| module.base_address)
+        resolve_optional(call, &name)?
     };
 
     match base {
@@ -247,10 +245,6 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
             call.engine().memory.write_u64(out, base)?;
             Ok(1)
         }
-        None if call.state().run_records.assist.is_some() => Err(call.refuse(
-            ShimRefusalReason::ModuleNotInProcess,
-            "module lookup did not match a process module",
-        )),
         None => fail(call, ERROR_MOD_NOT_FOUND),
     }
 }
@@ -361,16 +355,23 @@ fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
 /// probes for an optional module routinely reads it to tell "not loaded" from
 /// "you passed me something malformed". A stale last error there is a wrong
 /// answer arriving through the side door.
+fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> Result<Option<u64>> {
+    let found = call
+        .state()
+        .find_module(name)
+        .map(|module| module.base_address);
+    if found.is_none() && crate::apiset::ApiSetMap::is_contract_name(name) {
+        return Err(call.refuse(
+            ShimRefusalReason::UnresolvedModuleName,
+            "API-set contract cannot be resolved by the module-list lookup",
+        ));
+    }
+    Ok(found)
+}
 fn resolve_reporting_absence(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
-    match call.state().find_module(name) {
-        Some(module) => Ok(module.base_address),
+    match resolve_optional(call, name)? {
+        Some(base) => Ok(base),
         None => {
-            if call.state().run_records.assist.is_some() {
-                return Err(call.refuse(
-                    ShimRefusalReason::ModuleNotInProcess,
-                    format!("module `{name}` is not in the process"),
-                ));
-            }
             call.set_last_error(ERROR_MOD_NOT_FOUND)?;
             Ok(0)
         }

@@ -2098,7 +2098,7 @@ pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
     for (which, process) in [("source", source_process), ("target", target_process)] {
         if process != CURRENT_PROCESS_HANDLE {
             return Err(call.refuse(
-                super::ShimRefusalReason::UnknownObjectHandle,
+                super::ShimRefusalReason::ForeignProcess,
                 format!(
                     "the {} process handle is {:#x} rather than the current-process pseudo-handle \
                  {:#x}: this environment models one process, so a handle into another one names \

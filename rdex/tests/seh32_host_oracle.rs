@@ -905,6 +905,24 @@ mod oracle {
                 "the 32-bit fixture ended with {status} before case (i)'s vectored handler ran — a case faulted where Windows' own dispatcher did not deliver it as the fixture expected; it printed {measurements:?}"
             ));
         }
+        let nested = Command::new(&exe)
+            .arg("nested-one")
+            .output()
+            .map_err(|error| format!("nested fixture: {error}"))?;
+        for line in String::from_utf8_lossy(&nested.stdout).lines() {
+            if let Some((key, value)) = line.split_once(' ') {
+                if key == "image_base" {
+                    measurements.insert("j_base".into(), value.into());
+                }
+                if key == "j_results" {
+                    measurements.insert(key.into(), value.into());
+                }
+            }
+        }
+        measurements.insert(
+            "j_exit".into(),
+            format!("{:#x}", nested.status.code().unwrap_or(0) as u32),
+        );
         Ok(Fixture {
             measurements,
             file,
@@ -1164,6 +1182,51 @@ mod oracle {
                 }
             }
         }
+    }
+
+    #[test]
+    fn faults_inside_chain_handlers_match_the_native_protector() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let mut differences = Vec::new();
+        for (case, key) in [("case_k", "k"), ("case_j", "j")] {
+            let theirs = fixture.host_results(key);
+            eprintln!("nested {key} HOST: {theirs:?}");
+            let ours = run_emulated(fixture, case);
+            eprintln!("nested {key} GUEST: {:?} {:?}", ours.recorded, ours.outcome);
+            assert_eq!(ours.recorded.tags(), theirs.tags(), "handler order {key}");
+            let base = if key == "j" {
+                fixture.number("j_base") as u32
+            } else {
+                fixture.host_base()
+            };
+            for (m, t) in ours.recorded.entries.iter().zip(&theirs.entries) {
+                if (m.code, m.flags) != (t.code, t.flags) {
+                    differences.push(format!(
+                        "{key}: guest code/flags {:#x}/{:#x}, host {:#x}/{:#x}",
+                        m.code, m.flags, t.code, t.flags
+                    ));
+                }
+                assert_eq!(
+                    m.address.wrapping_sub(ours.base),
+                    t.address.wrapping_sub(base),
+                    "fault RVA {key}"
+                );
+            }
+            if key == "j" {
+                assert_eq!(fixture.number("j_exit") as u32, STATUS_ACCESS_VIOLATION);
+                assert!(
+                    ours.outcome
+                        .unwrap_err()
+                        .to_string()
+                        .contains("STATUS_ACCESS_VIOLATION")
+                );
+            } else {
+                assert_eq!(ours.outcome.unwrap(), fixture.host_answer(key));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("; "));
     }
 
     fn ready() -> Option<&'static Fixture> {
@@ -1457,7 +1520,9 @@ mod oracle {
         printed.sort_unstable();
         assert_eq!(
             printed,
-            ["a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh"],
+            [
+                "a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh", "j", "k"
+            ],
             "the results the fixture printed are not the ones this file compares (`i` itself is printed only if the host survives case (i), which it does not — see that case)"
         );
         assert_eq!(
