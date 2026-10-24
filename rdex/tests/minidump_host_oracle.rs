@@ -85,7 +85,7 @@
 //! - [`oracle::malformed::a_dump_truncated_into_its_streams_is_refused_rather_than_reported_empty`]
 //! - [`oracle::memory::a_range_the_writer_could_not_read_is_absent_not_zeroes`]
 //!
-//! See `.superpowers/sdd/production/task-51-report.md`.
+//! The permanent comparisons below retain the measured host behavior.
 //!
 //! # What is *not* compared, and why
 //!

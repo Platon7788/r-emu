@@ -1438,6 +1438,71 @@ pub extern "C" fn seh_case_handler_calls_try() -> u32 {
     0xD004
 }
 
+// A searched registration can precede the executing handler while still
+// sitting above the host's protector. Measure both registration orders.
+unsafe extern "C" fn handler_searches_before_fault(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry = record_entry(TAG_AV_HANDLER, record, frame, context);
+        answer(entry, EXCEPTION_CONTINUE_SEARCH)
+    }
+}
+unsafe extern "C" fn handler_faults_once(record: *mut ExceptionRecord, frame: *mut Registration, context: *mut u32, _: *mut c_void) -> u32 {
+    unsafe {
+        let entry = record_entry(TAG_INNER, record, frame, context);
+        if word(R_EXTRA2) == 0 {
+            set_word(R_EXTRA2, 1);
+            asm!("xor eax, eax", "mov dword ptr [eax], eax", out("eax") _);
+        }
+        answer(entry, EXCEPTION_CONTINUE_SEARCH)
+    }
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_searched_below_active() -> u32 {
+    clear_results();
+    unsafe {
+        asm!(
+            "push ebx", "push esi", "push edi",
+            "push {outer}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {middle}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {search}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop edi", "pop esi", "pop ebx",
+            outer = in(reg) handler_outer_continues as *const () as usize as u32,
+            middle = in(reg) handler_faults_once as *const () as usize as u32,
+            search = in(reg) handler_searches_before_fault as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xD407
+}
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn seh_case_searched_above_active() -> u32 {
+    clear_results();
+    unsafe {
+        asm!(
+            "push ebx", "push esi", "push edi",
+            "push {outer}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {search}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "push {middle}", "push dword ptr fs:[0]", "mov dword ptr fs:[0], esp",
+            "xor eax, eax", "mov dword ptr [eax], eax",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop dword ptr fs:[0]", "add esp, 4",
+            "pop edi", "pop esi", "pop ebx",
+            outer = in(reg) handler_outer_continues as *const () as usize as u32,
+            middle = in(reg) handler_faults_once as *const () as usize as u32,
+            search = in(reg) handler_searches_before_fault as *const () as usize as u32,
+            out("eax") _, out("ecx") _, out("edx") _,
+        );
+    }
+    0xD407
+}
+
 // ---------------------------------------------------------------------------
 // The native run
 // ---------------------------------------------------------------------------
@@ -1472,6 +1537,8 @@ fn main() {
     report("case_h", seh_case_rtl_unwind_null as *const () as usize);
     report("case_j", seh_case_nested_one as *const () as usize);
     report("case_k", seh_case_nested_two as *const () as usize);
+    report("case_o", seh_case_searched_below_active as *const () as usize);
+    report("case_o_above", seh_case_searched_above_active as *const () as usize);
     report("case_n", seh_case_unwind_past_executing_handler as *const () as usize);
     report("case_l", seh_case_handler_calls_try as *const () as usize);
     report("case_m", seh_case_record_edits as *const () as usize);
@@ -1517,6 +1584,12 @@ fn main() {
         seh_case_nested_one();
         return;
     }
+    let o = seh_case_searched_below_active();
+    print_results("o");
+    println!("o_answer {o:#x}");
+    let o_above = seh_case_searched_above_active();
+    print_results("o_above");
+    println!("o_above_answer {o_above:#x}");
     let n = seh_case_unwind_past_executing_handler();
     print_results("n");
     println!("n_answer {n:#x}");

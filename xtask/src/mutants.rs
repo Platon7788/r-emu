@@ -747,8 +747,8 @@ fn queued_slug(path: &str) -> &str {
 /// Three spellings, because all three are things a person types and none of
 /// them is ambiguous: the slug (`control_flow`), the workspace-relative path
 /// (`remu64/src/engine/instructions/control_flow.rs`), and the bare file name
-/// (`control_flow.rs`), which is how the record's own prose and every report
-/// under `.superpowers/` refers to these files.
+/// (`control_flow.rs`), which is how the record's prose and mutation reports
+/// refer to these files.
 /// `addressable_names_are_unambiguous` is what keeps the short two from
 /// colliding.
 fn names_file(name: &str, path: &str, slug: &str) -> bool {

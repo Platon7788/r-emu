@@ -211,10 +211,11 @@
 //! `0x1007f`, and `FS:[0]` inside a handler is a protector frame the
 //! host's `RtlpExecuteHandlerForException` pushed. Its measured effect is
 //! modelled without inserting a guest registration: nested dispatch repeats
-//! the handler and sets `EXCEPTION_NESTED_CALL` (0x10) from the first
-//! executing registration through the last one. Registrations newly installed
-//! below those executing handlers see zero (measured by the handler-called
-//! try case); it is also cleared above the last executing registration.
+//! the handler and sets `EXCEPTION_NESTED_CALL` (0x10) above the lowest
+//! executing handler call ESP through the highest executing registration.
+//! Previously searched registrations in that interval also see 0x10; new
+//! registrations below the handler call ESP see zero. It is cleared above
+//! the last executing registration (native cases l, o and o_above).
 //! On x64 a scope filter's sentinel links back to the frame being searched;
 //! a nested fault searches that frame again with 0x10. An outer scope may
 //! land through abandoned handler runs via the pending-landing mechanism.
@@ -849,7 +850,7 @@ pub struct ExceptionState {
     /// [`MAX_DISPATCH_NESTING`] (task H1, G-S1).
     dispatch_nesting: usize,
     /// x86 registrations whose exception handlers are executing.
-    chain_handlers: Vec<(u64, usize)>,
+    chain_handlers: Vec<(u64, usize, u64)>,
     /// Logical frame links across scope-filter guest-call sentinels.
     scope_bridges: Vec<ScopeBridge>,
     /// Logical frame ownership while a language handler is running.
@@ -893,31 +894,60 @@ struct DispatchFrame {
 }
 
 struct BridgeWalk {
-    seen: Vec<u64>,
     depth: usize,
 }
 
 impl BridgeWalk {
     fn new(depth: usize) -> Self {
-        Self {
-            seen: Vec::new(),
-            depth,
-        }
+        Self { depth }
     }
 }
 
 impl ExceptionState {
+    fn bridge_context(
+        &self,
+        memory: &dyn MemoryTrait,
+        frame: u64,
+        caller_context: u64,
+    ) -> Result<ThreadContext> {
+        match self
+            .dispatch_frames
+            .iter()
+            .rev()
+            .find(|entry| entry.frame == frame)
+        {
+            Some(entry) => Ok(entry.context.clone()),
+            // A direct C-specific-handler invocation has no logical dispatch
+            // frame: its explicit ContextRecord starts at the virtual-unwind
+            // caller, not the fault. Read it only on that fallback path.
+            None => Ok(context::read(memory, caller_context)?.registers),
+        }
+    }
+
+    fn chain_owner_depth(&self, target_frame: u64) -> usize {
+        // NULL denotes an exit unwind and crosses every executing frame.
+        // The public shim still refuses exit termination explicitly; this
+        // selector must not mistake its zero target for a lower stack frame.
+        self.chain_handlers
+            .iter()
+            .filter(|(frame, _, _)| target_frame == 0 || *frame < target_frame)
+            .map(|(_, owner, _)| *owner)
+            .min()
+            .unwrap_or(self.depth.saturating_sub(1))
+    }
+
     fn walk_bridge(&self, pc: u64, walk: &mut BridgeWalk) -> Result<Option<ScopeBridge>> {
         let Some(bridge) = self.scope_bridges.iter().rev().find(|b| b.sentinel == pc) else {
             return Ok(None);
         };
-        if walk.seen.contains(&pc) || bridge.owner_depth >= walk.depth {
+        // Strictly decreasing depth bounds the walk and prevents revisiting
+        // a bridge, including a guest-written self-cycle or two-bridge cycle.
+        if bridge.owner_depth >= walk.depth {
             return Err(EmulatorError::HookError(format!(
                 "scope-bridge cycle or non-decreasing run depth at {pc:#x}: depth {} -> {}; each scope bridge may be crossed only once per walk",
                 walk.depth, bridge.owner_depth
             )));
         }
-        walk.seen.push(pc);
         walk.depth = bridge.owner_depth;
         Ok(Some(bridge.clone()))
     }
@@ -1461,7 +1491,7 @@ impl HookManager<CowMemory<VmMemory>> for GuestRun<'_> {
 
     fn on_interrupt(&mut self, engine: &mut GuestEngine, intno: u64, size: usize) -> Result<()> {
         self.environment
-            .on_interrupt_with(engine, intno, size, self.rest)
+            .on_interrupt_inner(engine, intno, size, self.rest)
     }
 
     fn on_port_in(
@@ -1555,7 +1585,9 @@ impl fmt::Display for RunError {
         match self {
             RunError::NoModel(record) => record.fmt(f),
             RunError::Unhandled(unhandled) => unhandled.fmt(f),
-            RunError::Engine(error) => error.fmt(f),
+            RunError::Engine(error) => {
+                f.write_str(&super::probe_assist::source_error_message(error))
+            }
         }
     }
 }
@@ -1895,6 +1927,7 @@ impl WindowsEnvironment {
             context,
             HARDWARE_EXCEPTION_CONTEXT_FLAGS,
         )
+        .map_err(super::probe_assist::public_error)
     }
 
     /// [`dispatch_exception`](Self::dispatch_exception) with the
@@ -2090,7 +2123,7 @@ impl WindowsEnvironment {
                             owner_depth,
                             context: current.clone(),
                         });
-                        let outcome = self.call_guest(
+                        let outcome = self.call_guest_inner(
                             engine,
                             rest,
                             handler,
@@ -2239,18 +2272,18 @@ impl WindowsEnvironment {
                 .exceptions
                 .chain_handlers
                 .iter()
-                .map(|(frame, _)| *frame)
+                .map(|(_, _, call_esp)| *call_esp)
                 .min();
             let high = self
                 .state
                 .exceptions
                 .chain_handlers
                 .iter()
-                .map(|(frame, _)| *frame)
+                .map(|(frame, _, _)| *frame)
                 .max();
             if low
                 .zip(high)
-                .is_some_and(|(low, high)| low <= frame && frame <= high)
+                .is_some_and(|(low, high)| low < frame && frame <= high)
             {
                 record.flags |= EXCEPTION_NESTED_CALL;
             } else {
@@ -2277,9 +2310,7 @@ impl WindowsEnvironment {
                 handler,
                 stack_band: walk.bounds.band,
             });
-            let active = (frame, self.state.exceptions.depth);
-            self.state.exceptions.chain_handlers.push(active);
-            let outcome = self.call_guest(
+            let outcome = self.call_guest_inner(
                 engine,
                 rest,
                 handler,
@@ -2294,10 +2325,6 @@ impl WindowsEnvironment {
                 ),
                 Some(&record),
             );
-            self.state
-                .exceptions
-                .chain_handlers
-                .retain(|entry| *entry != active);
             let outcome = outcome?;
             match outcome {
                 CallOutcome::Returned(value) => {
@@ -2485,7 +2512,7 @@ impl WindowsEnvironment {
             // (its own, or a nested dispatch's) leaves it linked until then.
             self.state.exceptions.vectored.begin_call(at);
             self.state.run_records.handler_role = Some(HandlerRole::VectoredHandler);
-            let outcome = self.call_guest(
+            let outcome = self.call_guest_inner(
                 engine,
                 rest,
                 handler,
@@ -2542,7 +2569,7 @@ impl WindowsEnvironment {
             return Ok(None);
         }
         self.state.run_records.handler_role = Some(HandlerRole::UnhandledFilter);
-        let outcome = self.call_guest(
+        let outcome = self.call_guest_inner(
             engine,
             rest,
             filter,
@@ -2674,6 +2701,19 @@ impl WindowsEnvironment {
         purpose: &str,
         while_dispatching: Option<&ExceptionRecord>,
     ) -> Result<CallOutcome> {
+        self.call_guest_inner(engine, rest, function, args, purpose, while_dispatching)
+            .map_err(super::probe_assist::public_error)
+    }
+
+    fn call_guest_inner(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        function: u64,
+        args: &[u64],
+        purpose: &str,
+        while_dispatching: Option<&ExceptionRecord>,
+    ) -> Result<CallOutcome> {
         let depth = self.state.exceptions.depth;
         let registration = self.state.run_records.handler_registration.take();
         let role = self
@@ -2763,6 +2803,15 @@ impl WindowsEnvironment {
             sentinel
         };
 
+        let active = match registration.as_ref() {
+            Some(HandlerRegistration::SehChain { frame, .. }) => {
+                Some((*frame, depth, engine.try_reg_read(Register::RSP)?))
+            }
+            _ => None,
+        };
+        if let Some(active) = active {
+            self.state.exceptions.chain_handlers.push(active);
+        }
         self.state.exceptions.depth = depth + 1;
         let dispatch_site = self.state.run_records.dispatch_site;
         if let Some(record) = while_dispatching {
@@ -2795,6 +2844,12 @@ impl WindowsEnvironment {
             })
         });
         let end = self.run_guest(engine, rest, function, sentinel, purpose);
+        if let Some(active) = active {
+            self.state
+                .exceptions
+                .chain_handlers
+                .retain(|entry| *entry != active);
+        }
         if let Some(index) = trace_index {
             let returned = matches!(&end, Ok(RunEnd::Reached)).then(|| {
                 engine.reg_read(if self.is_x86() {
@@ -2928,6 +2983,10 @@ impl WindowsEnvironment {
         self.state.exceptions.last_unhandled = None;
         let top_level = self.state.exceptions.owned_runs == 0;
         if top_level {
+            self.state.exceptions.dispatch_frames.clear();
+            self.state.exceptions.scope_bridges.clear();
+            self.state.exceptions.chain_handlers.clear();
+            self.state.exceptions.dispatch_nesting = 0;
             self.state.run_records.handler_registration = None;
             self.state.run_records.reset_error_ids();
             self.state.run_records.handler_role = None;
@@ -2941,8 +3000,19 @@ impl WindowsEnvironment {
             self.state.run_records.unbound_syscall = None;
         }
         self.state.exceptions.owned_runs += 1;
-        let result = self.run_owned(engine, rest, start, until, purpose);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_owned(engine, rest, start, until, purpose)
+        }));
         self.state.exceptions.owned_runs -= 1;
+        let result = match result {
+            Ok(result) => result,
+            Err(payload) => {
+                if top_level {
+                    self.state.exceptions.depth = 0;
+                }
+                std::panic::resume_unwind(payload)
+            }
+        };
         if let Some(record) = if top_level {
             self.state.run_records.no_model.take()
         } else {
@@ -3265,19 +3335,15 @@ impl WindowsEnvironment {
                         });
                     self.state.exceptions.scope_bridges.push(ScopeBridge {
                         sentinel: nested_sentinel(self.state.exceptions.depth + 1),
-                        context: self
-                            .state
-                            .exceptions
-                            .dispatch_frames
-                            .iter()
-                            .rev()
-                            .find(|frame| frame.frame == establisher_frame)
-                            .map(|frame| frame.context.clone())
-                            .unwrap_or(context::read(&engine.memory, dc.context_record)?.registers),
+                        context: self.state.exceptions.bridge_context(
+                            &engine.memory,
+                            establisher_frame,
+                            dc.context_record,
+                        )?,
                         owner_depth,
                         frame: establisher_frame,
                     });
-                    let outcome = self.call_guest(
+                    let outcome = self.call_guest_inner(
                         engine,
                         rest,
                         filter,
@@ -3377,9 +3443,8 @@ impl WindowsEnvironment {
                         begin_rva: scope.begin,
                         end_rva: scope.end,
                         handler_rva: scope.handler,
-                        jump_rva: scope.jump_target,
                     });
-                match self.call_guest(
+                match self.call_guest_inner(
                     engine,
                     rest,
                     handler,
@@ -3624,7 +3689,7 @@ impl WindowsEnvironment {
                                 handler,
                                 language_data: unwound.language_data,
                             });
-                        let outcome = self.call_guest(
+                        let outcome = self.call_guest_inner(
                             engine,
                             rest,
                             handler,
@@ -3826,15 +3891,7 @@ impl WindowsEnvironment {
         // An unwind past an executing registration abandons that handler's
         // run too. The target belongs to the oldest crossed run, not merely
         // to the immediate caller of RtlUnwind (native nested-unwind case).
-        let owner_depth = self
-            .state
-            .exceptions
-            .chain_handlers
-            .iter()
-            .filter(|(frame, _)| *frame < target_frame)
-            .map(|(_, owner)| *owner)
-            .min()
-            .unwrap_or(self.state.exceptions.depth.saturating_sub(1));
+        let owner_depth = self.state.exceptions.chain_owner_depth(target_frame);
 
         // The record: the caller's, or a `STATUS_UNWIND` one at the caller's
         // return address, as the host builds when handed none.
@@ -3902,7 +3959,7 @@ impl WindowsEnvironment {
                 return Err(call.fail(format!("the FS:[0] chain walk reported its end at {frame:#x} after the end test above passed: a dispatcher invariant broke, not the guest")));
             };
             engine.memory.write_u32(dispatcher_at, frame as u32)?;
-            let outcome = self.call_guest(
+            let outcome = self.call_guest_inner(
                 engine,
                 rest,
                 handler,
@@ -3935,10 +3992,6 @@ impl WindowsEnvironment {
             // `RtlpUnlinkHandler`: the record is off the chain once its
             // handler has run.
             engine.memory.write_u32(teb, next as u32)?;
-            self.state
-                .exceptions
-                .chain_handlers
-                .retain(|(owner, _)| *owner != frame);
         }
 
         // The target reached: `FS:[0]` is it, and the caller continues with
@@ -3974,7 +4027,7 @@ impl WindowsEnvironment {
         if filter == 0 {
             return Ok(Invoked::Returned(EXCEPTION_EXECUTE_HANDLER as u32 as u64));
         }
-        match self.call_guest(
+        match self.call_guest_inner(
             engine,
             rest,
             filter,
@@ -4252,6 +4305,93 @@ fn read_dispatcher_context(memory: &dyn MemoryTrait, address: u64) -> Result<Dis
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_bridge_frame_never_reads_the_fallback_guest_context() {
+        let memory = remu64::OwnedMemory::new();
+        let mut state = ExceptionState::default();
+        let mut context = ThreadContext::new_x64(0, 0);
+        context.rip = 0x1234;
+        state.dispatch_frames.push(DispatchFrame {
+            frame: 0x1000,
+            owner_depth: 0,
+            context,
+        });
+        assert_eq!(
+            state.bridge_context(&memory, 0x1000, 0xdead).unwrap().rip,
+            0x1234
+        );
+        assert!(state.bridge_context(&memory, 0x2000, 0xdead).is_err());
+    }
+
+    #[test]
+    fn a_null_unwind_target_crosses_all_executing_handler_owners() {
+        let state = ExceptionState {
+            depth: 4,
+            chain_handlers: vec![(0x2000, 0, 0x1000), (0x1800, 2, 0x900)],
+            ..ExceptionState::default()
+        };
+        assert_eq!(state.chain_owner_depth(0), 0);
+        assert_eq!(state.chain_owner_depth(0x1900), 2);
+        assert_eq!(state.chain_owner_depth(0x1700), 3);
+    }
+
+    #[test]
+    fn a_top_level_run_clears_handler_walk_state_after_a_caught_panic() {
+        struct PanicHook;
+        impl HookManager<CowMemory<VmMemory>> for PanicHook {
+            fn on_code(
+                &mut self,
+                _: &mut GuestEngine,
+                _: u64,
+                _: usize,
+            ) -> Result<remu64::HookAction> {
+                panic!("caught hook panic");
+            }
+        }
+        use crate::function_map::test_image::{CODE, build_file};
+        let file = build_file(true, &[(".text", 0x1000, CODE, vec![0xc3])], &[], 0x1000);
+        let process = crate::pe_process::PeProcess::from_bytes("state.dll", &file).unwrap();
+        let mut executor = crate::FunctionExecutor::new(&process).unwrap();
+        executor.install_windows_environment().unwrap();
+        let env = executor.environment.as_mut().unwrap();
+        let engine = &mut executor.vm_context.engine;
+        let start = process.image().base() + 0x1000;
+        let until = executor.vm_context.layout.return_sentinel();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.run_guest(engine, &mut PanicHook, start, until, "panic test")
+        }));
+        assert!(panic.is_err());
+        assert_eq!(env.state.exceptions.owned_runs, 0);
+        let context = ThreadContext::new_x64(0, 0);
+        // The abandoned handler walk may have left any of these entries.
+        let state = &mut env.state.exceptions;
+        state.dispatch_frames.push(DispatchFrame {
+            frame: 0x1000,
+            owner_depth: 0,
+            context: context.clone(),
+        });
+        state.scope_bridges.push(ScopeBridge {
+            sentinel: nested_sentinel(1),
+            context,
+            owner_depth: 0,
+            frame: 0x1000,
+        });
+        state.chain_handlers.push((0x1000, 0, 0x800));
+        state.dispatch_nesting = 2;
+        env.run_guest(engine, &mut NoRest, start, start, "next run")
+            .unwrap();
+        let state = &env.state.exceptions;
+        assert!(
+            state.dispatch_frames.is_empty()
+                && state.scope_bridges.is_empty()
+                && state.chain_handlers.is_empty()
+        );
+        assert_eq!(
+            (state.owned_runs, state.depth, state.dispatch_nesting),
+            (0, 0, 0)
+        );
+    }
 
     #[test]
     fn a_bridge_walk_refuses_repeated_or_increasing_depth_hops() {

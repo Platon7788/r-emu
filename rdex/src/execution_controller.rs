@@ -342,7 +342,7 @@ impl ExecutionController {
     /// always given an engine error: an `UnmappedMemory` names the size, the
     /// kind and the address together, everything else its own `Display`.
     fn describe(error: EmulatorError) -> anyhow::Error {
-        match error {
+        match crate::winapi::probe_assist::public_error(error) {
             EmulatorError::UnmappedMemory {
                 address,
                 size,
@@ -646,5 +646,27 @@ mod tests {
         assert!(engine.stop_requested());
         assert_eq!(filler.declined_pages(), &[REFUSED_PAGE]);
         assert!(filler.synthesized_pages().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod source_error_tests {
+    use super::*;
+    #[test]
+    fn executor_errors_and_run_errors_export_only_the_exact_human_message() {
+        let mut records = crate::winapi::probe_assist::RunRecords::default();
+        let (error, id) = records.tag_error(EmulatorError::HookError("a handler failed".into()));
+        assert_eq!(
+            RunError::Engine(id.wrap("a handler failed")).to_string(),
+            "Hook error: a handler failed"
+        );
+        assert_eq!(
+            ExecutionController::describe(id.wrap("a handler failed")).to_string(),
+            "Emulation error: Hook error: a handler failed"
+        );
+        assert_eq!(
+            crate::winapi::probe_assist::public_error(error).to_string(),
+            "Hook error: a handler failed"
+        );
     }
 }

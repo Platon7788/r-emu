@@ -1473,6 +1473,17 @@ impl WindowsEnvironment {
         size: usize,
         rest: &mut GuestHooks<'_>,
     ) -> Result<()> {
+        self.on_interrupt_inner(engine, interrupt, size, rest)
+            .map_err(probe_assist::public_error)
+    }
+
+    pub(crate) fn on_interrupt_inner(
+        &mut self,
+        engine: &mut GuestEngine,
+        interrupt: u64,
+        size: usize,
+        rest: &mut GuestHooks<'_>,
+    ) -> Result<()> {
         let rip = engine.try_reg_read(Register::RIP)?;
         let site = rip.wrapping_sub(size as u64);
 

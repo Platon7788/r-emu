@@ -532,6 +532,57 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
     }
 }
 
+// Start at the declaration, not an unanchored "fn " in a string or comment.
+fn declared_rust_function(line: &str) -> Option<&str> {
+    let mut tail = line.trim_start();
+    if let Some(rest) = tail.strip_prefix("pub") {
+        tail = if let Some(rest) = rest.strip_prefix('(') {
+            rest.split_once(')')?.1.trim_start()
+        } else {
+            rest.strip_prefix(char::is_whitespace)?.trim_start()
+        };
+    }
+    loop {
+        if let Some(rest) = ["async ", "unsafe ", "const "]
+            .iter()
+            .find_map(|p| tail.strip_prefix(p))
+        {
+            tail = rest.trim_start();
+        } else if let Some(rest) = tail.strip_prefix("extern ") {
+            tail = rest.trim_start();
+            if let Some(rest) = tail.strip_prefix('"') {
+                tail = rest.split_once('"')?.1.trim_start();
+            }
+        } else {
+            break;
+        }
+    }
+    let rest = tail.strip_prefix("fn ")?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end != 0).then_some(&rest[..end])
+}
+
+#[test]
+fn mutation_catcher_names_must_be_function_declarations() {
+    for line in [
+        "fn real() {}",
+        "  pub(crate) fn real() {}",
+        r#"pub unsafe extern "C" fn real() {}"#,
+    ] {
+        assert_eq!(declared_rust_function(line), Some("real"));
+    }
+    for line in [
+        "// fn fake()",
+        "let text = \"fn fake()\";",
+        "notfn fake()",
+        "let text = \"prefix fn fake()\";",
+    ] {
+        assert_eq!(declared_rust_function(line), None);
+    }
+}
+
 fn rust_function_names(root: &std::path::Path) -> std::collections::BTreeSet<String> {
     let mut names = std::collections::BTreeSet::new();
     let mut directories = vec![root.to_path_buf()];
@@ -545,18 +596,9 @@ fn rust_function_names(root: &std::path::Path) -> std::collections::BTreeSet<Str
                 }
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let text = std::fs::read_to_string(path).unwrap();
-                for line in text
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                {
-                    if let Some((_, tail)) = line.split_once("fn ") {
-                        let name: String = tail
-                            .chars()
-                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                            .collect();
-                        if !name.is_empty() {
-                            names.insert(name);
-                        }
+                for line in text.lines() {
+                    if let Some(name) = declared_rust_function(line) {
+                        names.insert(name.to_owned());
                     }
                 }
             }

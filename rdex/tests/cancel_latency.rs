@@ -1386,7 +1386,11 @@ fn function_probe_doors() -> Vec<Door> {
                                 >= (report.steps / 64).saturating_sub(2),
                             "the probe door skipped cancel checkpoints"
                         );
-                        if !cfg!(debug_assertions) && report.steps == input.limits.max_steps {
+                        assert_eq!(
+                            report.steps, input.limits.max_steps,
+                            "the bounded fixture must complete its full step limit"
+                        );
+                        if !cfg!(debug_assertions) {
                             assert!(
                                 started.elapsed() >= BOUND * 3,
                                 "release loop must last several cancellation bounds"

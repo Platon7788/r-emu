@@ -99,8 +99,6 @@ pub enum HandlerRegistration {
         end_rva: u32,
         /// Termination handler RVA.
         handler_rva: u32,
-        /// Zero for a termination scope.
-        jump_rva: u32,
     },
     /// A guest x86 stack registration (independent file validation may be unavailable).
     #[non_exhaustive]
@@ -235,6 +233,23 @@ pub(crate) fn source_error_message(error: &remu64::EmulatorError) -> String {
             raw.split_once("] ").expect("validated envelope").1
         ),
         _ => error.to_string(),
+    }
+}
+
+/// Strip internal identity before an error crosses a public rdex door.
+pub(crate) fn public_error(error: remu64::EmulatorError) -> remu64::EmulatorError {
+    if source_error_id(&error).is_some() {
+        let remu64::EmulatorError::HookError(raw) = error else {
+            unreachable!()
+        };
+        remu64::EmulatorError::HookError(
+            raw.split_once("] ")
+                .expect("validated envelope")
+                .1
+                .to_owned(),
+        )
+    } else {
+        error
     }
 }
 

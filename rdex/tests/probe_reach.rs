@@ -819,8 +819,42 @@ mod measurement {
         "exe absent from corpus".into()
     }
 
+    // This is the real blessing door: no branch is allowed to write until
+    // the measurement's complete violations vector has passed.
+    fn bless_if_clean(violations: &[String], write: impl FnOnce()) {
+        assert!(
+            violations.is_empty(),
+            "refusing bless: all measurement violations must be resolved: {violations:?}"
+        );
+        write();
+    }
+
+    #[test]
+    fn every_measurement_violation_refuses_the_real_bless_write_path() {
+        for kind in [
+            "cross-check mismatch",
+            "engine cap",
+            "nested review",
+            "denominator",
+        ] {
+            let wrote = std::cell::Cell::new(false);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bless_if_clean(&[kind.to_owned()], || wrote.set(true));
+            }));
+            assert!(result.is_err(), "{kind}");
+            assert!(!wrote.get(), "{kind} wrote before refusing");
+        }
+        let wrote = std::cell::Cell::new(false);
+        bless_if_clean(&[], || wrote.set(true));
+        assert!(wrote.get());
+    }
+
     fn registration_value(registration: &rdex::winapi::HandlerRegistration) -> Value {
         use rdex::winapi::HandlerRegistration::*;
+        let jump_rva = match registration {
+            ScopeFilter { jump_rva, .. } => *jump_rva,
+            _ => 0,
+        };
         match registration {
             Pdata {
                 control_pc,
@@ -848,7 +882,6 @@ mod measurement {
                 begin_rva,
                 end_rva,
                 handler_rva,
-                jump_rva,
                 ..
             }
             | ScopeFinally {
@@ -859,7 +892,6 @@ mod measurement {
                 begin_rva,
                 end_rva,
                 handler_rva,
-                jump_rva,
                 ..
             } => {
                 json!({"kind":if matches!(registration,ScopeFilter{..}) {"scope-filter"} else {"scope-finally"},"control_pc":control_pc,"image_base":image_base,"scope_table":scope_table,"index":index,"begin_rva":begin_rva,"end_rva":end_rva,"handler_rva":handler_rva,"jump_rva":jump_rva})
@@ -1016,6 +1048,10 @@ mod measurement {
     fn registration_matches(h: &rdex::winapi::ProbeHandlerRun, image: &PeImage) -> Option<bool> {
         use rdex::winapi::HandlerRegistration::*;
         let registration = h.registration.as_ref()?;
+        let jump_rva = match registration {
+            ScopeFilter { jump_rva, .. } => *jump_rva,
+            _ => 0,
+        };
         let declared_base = match registration {
             ScopeFilter { image_base, .. }
             | ScopeFinally { image_base, .. }
@@ -1036,7 +1072,6 @@ mod measurement {
                 begin_rva,
                 end_rva,
                 handler_rva,
-                jump_rva,
                 ..
             }
             | ScopeFinally {
@@ -1047,7 +1082,6 @@ mod measurement {
                 begin_rva,
                 end_rva,
                 handler_rva,
-                jump_rva,
                 ..
             } => {
                 return scope_matches_file(
@@ -1982,7 +2016,7 @@ mod measurement {
                 ));
             }
         }
-        let mut value = json!({"per_image":limit,"violation_count":violations.len(),"engine_stopped_cap_percent":1,"seconds":seconds,"primary_reach_percent":primary.reach(),"floor_percent":if corpus.is_none() {Some(floor(primary.reach()))} else {None},"images":images,"skipped":if corpus.is_some(){skipped.clone()}else{skipped.iter().map(|row|json!({"label":row["label"],"stage":row["stage"]})).collect::<Vec<_>>()},"population_label":starts.as_ref().map(|s| format!("VectRE population @{}",s.commit)).unwrap_or_else(|| if corpus.is_some() { "rdex FunctionMap population, not comparable to VectRE's 27.3%".into() } else { "rdex FunctionMap system population".into() }),"population_header":starts.as_ref().map(|s| &s.header),"population_counts":starts.as_ref().map(|s|json!({"requested":s.rows.len(),"matched":matched_starts.len(),"unmatched":s.rows.len()-matched_starts.len()})),"per_start_verdicts":if starts.is_some(){Some(&start_results)}else{None},"unmatched_starts":starts.as_ref().map(|s| s.rows.iter().enumerate().filter(|(i,_)| !matched_starts.contains(i)).map(|(i,row)| json!({"row":i,"exe":row.exe,"rva":row.rva,"reason":unmatched_reason(row,&images,&skipped)})).collect::<Vec<_>>()),"totals":totals.iter().map(|(k,v)|(k.clone(),v.json())).collect::<BTreeMap<_,_>>()});
+        let mut value = json!({"per_image":limit,"violation_count":violations.len(),"engine_stopped_cap_percent":1,"seconds":seconds,"primary_reach_percent":primary.reach(),"floor_percent":if corpus.is_none() {Some(floor(primary.reach()))} else {None},"images":images,"skipped":if corpus.is_some(){skipped.clone()}else{skipped.iter().map(|row|json!({"label":row["label"],"stage":row["stage"]})).collect::<Vec<_>>()},"population_label":starts.as_ref().map(|s| format!("VectRE population @{}",s.commit)).unwrap_or_else(|| if corpus.is_some() { "rdex FunctionMap population, not comparable to the consumer's own population".into() } else { "rdex FunctionMap system population".into() }),"population_header":starts.as_ref().map(|s| &s.header),"population_counts":starts.as_ref().map(|s|json!({"requested":s.rows.len(),"matched":matched_starts.len(),"unmatched":s.rows.len()-matched_starts.len()})),"per_start_verdicts":if starts.is_some(){Some(&start_results)}else{None},"unmatched_starts":starts.as_ref().map(|s| s.rows.iter().enumerate().filter(|(i,_)| !matched_starts.contains(i)).map(|(i,row)| json!({"row":i,"exe":row.exe,"rva":row.rva,"reason":unmatched_reason(row,&images,&skipped)})).collect::<Vec<_>>()),"totals":totals.iter().map(|(k,v)|(k.clone(),v.json())).collect::<BTreeMap<_,_>>()});
         if let Some(starts) = &starts {
             let mut coverage = BTreeMap::new();
             for (name, c) in totals
@@ -2003,46 +2037,44 @@ mod measurement {
         }
         if !nested_records.is_empty() {
             write_record(
-                &std::env::temp_dir().join("r21-s7fix2-nested-runs.json"),
+                &std::env::temp_dir().join("rdex-probe-nested-runs.json"),
                 &json!(nested_records),
             );
         }
         if starts.is_some() {
             write_record(
-                &std::env::temp_dir().join("r21-s7fix-start-verdicts.json"),
+                &std::env::temp_dir().join("rdex-probe-start-verdicts.json"),
                 &json!({"header":starts.as_ref().map(|s| &s.header),"results":start_results}),
             );
         }
         if bless {
-            assert!(
-                violations.is_empty(),
-                "refusing bless: all measurement violations must be resolved: {violations:?}"
-            );
-            if corpus.is_some() {
-                write_record(&record_file, &json!({"schema":2,"full":value}));
-            } else if filtered || limit != REACH_GATE_FUNCTIONS_PER_IMAGE {
-                write_record(
-                    &std::env::temp_dir().join("rdex-probe-reach-selection.recorded"),
-                    &value,
-                );
-            } else {
-                assert!(
-                    offline,
-                    "tracked blessing must be an offline full measurement"
-                );
-                write_record(
-                    &record_file,
-                    &blessed_system(
-                        value,
-                        previous_record.as_ref(),
-                        create_record,
-                        std::env::var("RDEX_PROBE_REACH_RESET_IMAGE_BASELINE")
-                            .ok()
-                            .as_deref(),
-                    )
-                    .expect("safe tracked blessing"),
-                );
-            }
+            bless_if_clean(&violations, || {
+                if corpus.is_some() {
+                    write_record(&record_file, &json!({"schema":2,"full":value}));
+                } else if filtered || limit != REACH_GATE_FUNCTIONS_PER_IMAGE {
+                    write_record(
+                        &std::env::temp_dir().join("rdex-probe-reach-selection.recorded"),
+                        &value,
+                    );
+                } else {
+                    assert!(
+                        offline,
+                        "tracked blessing must be an offline full measurement"
+                    );
+                    write_record(
+                        &record_file,
+                        &blessed_system(
+                            value,
+                            previous_record.as_ref(),
+                            create_record,
+                            std::env::var("RDEX_PROBE_REACH_RESET_IMAGE_BASELINE")
+                                .ok()
+                                .as_deref(),
+                        )
+                        .expect("safe tracked blessing"),
+                    );
+                }
+            });
         }
         for violation in &violations {
             eprintln!("REVIEW REQUIRED: {violation}");

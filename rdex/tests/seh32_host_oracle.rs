@@ -1230,6 +1230,50 @@ mod oracle {
     }
 
     #[test]
+    fn searched_registrations_follow_the_native_protector_boundary() {
+        let Some(fixture) = ready() else {
+            return;
+        };
+        let mut flag_differences = Vec::new();
+        for key in ["o", "o_above"] {
+            let theirs = fixture.host_results(key);
+            eprintln!(
+                "FINAL x86 HOST {key}: {theirs:?}; returned={:#x}",
+                fixture.host_answer(key)
+            );
+            let ours = run_emulated(fixture, &format!("case_{key}"));
+            eprintln!(
+                "FINAL x86 GUEST {key}: {:?}; {:?}",
+                ours.recorded, ours.outcome
+            );
+            assert_eq!(ours.recorded.tags(), theirs.tags(), "{key} order");
+            if ours
+                .recorded
+                .entries
+                .iter()
+                .map(|e| (e.code, e.flags))
+                .collect::<Vec<_>>()
+                != theirs
+                    .entries
+                    .iter()
+                    .map(|e| (e.code, e.flags))
+                    .collect::<Vec<_>>()
+            {
+                flag_differences.push(key);
+            }
+            assert_eq!(
+                ours.outcome.unwrap(),
+                fixture.host_answer(key),
+                "{key} landing"
+            );
+        }
+        assert!(
+            flag_differences.is_empty(),
+            "native flag differences: {flag_differences:?}"
+        );
+    }
+
+    #[test]
     fn a_handlers_own_called_try_registration_has_native_flags() {
         let Some(fixture) = ready() else {
             return;
@@ -1616,7 +1660,7 @@ mod oracle {
             printed,
             [
                 "a", "b", "c", "d", "e", "f", "f_filter", "g", "h", "i_veh", "j", "k", "l", "m",
-                "n"
+                "n", "o", "o_above"
             ],
             "the results the fixture printed are not the ones this file compares (`i` itself is printed only if the host survives case (i), which it does not — see that case)"
         );

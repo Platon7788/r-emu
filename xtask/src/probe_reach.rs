@@ -222,6 +222,19 @@ mod ratchet_guard {
                 ));
             }
         }
+        if let Some(old) = before_value
+            .get("registration_audit")
+            .and_then(|a| a.get("unaudited"))
+            .and_then(number)
+        {
+            let now = after_value
+                .get("registration_audit")
+                .and_then(|a| a.get("unaudited"))
+                .and_then(number);
+            if now.is_none_or(|n| n > old) && !declared(messages, "registration_audit") {
+                lowered.push(format!("registration_audit.unaudited {old} -> {now:?}; requires ratchet-lowered: registration_audit <reason>"));
+            }
+        }
         if let Some(review) = before_value
             .get("nested_review")
             .filter(|r| matches!(r, Json::Object(_)))
@@ -299,13 +312,15 @@ mod ratchet_guard {
             };
             let ancestor = run(&["rev-parse", reference])?;
             let head = run(&["rev-parse", "HEAD"])?;
-            if ancestor == head
-                || !git(&["merge-base", "--is-ancestor", reference, "HEAD"])?
-                    .status
-                    .success()
+            let base = if git(&["merge-base", "--is-ancestor", reference, "HEAD"])?
+                .status
+                .success()
             {
-                return Err("reference must be a strict ancestor of HEAD".into());
-            }
+                ancestor.clone()
+            } else {
+                run(&["merge-base", reference, "HEAD"])
+                    .map_err(|_| "reference and HEAD have no common ancestor".to_string())?
+            };
             let record_at = |revision: &str| -> Result<String, String> {
                 let listing = run(&["ls-tree", "--name-only", revision, "--", RECORD])?;
                 if listing.is_empty() {
@@ -318,27 +333,28 @@ mod ratchet_guard {
                 "rev-list",
                 "--reverse",
                 "--topo-order",
-                &format!("{reference}..HEAD"),
+                &format!("{base}..HEAD"),
             ])?;
             let mut count = 0;
             for commit in commits.lines() {
-                let parent = format!("{commit}^");
-                if run(&["diff", "--name-only", &parent, commit, "--", RECORD])?.is_empty() {
-                    continue;
-                }
-                let before = record_at(&parent)?;
                 let after = record_at(commit)?;
                 let message = run(&["show", "-s", "--format=%B", commit])?;
-                compare(&before, &after, &message)
-                    .map_err(|error| format!("commit {commit}: {error}"))?;
-                count += 1;
+                for parent in run(&["show", "-s", "--format=%P", commit])?.split_whitespace() {
+                    if run(&["diff", "--name-only", parent, commit, "--", RECORD])?.is_empty() {
+                        continue;
+                    }
+                    let before = record_at(parent)?;
+                    compare(&before, &after, &message)
+                        .map_err(|error| format!("commit {commit}, parent {parent}: {error}"))?;
+                    count += 1;
+                }
             }
             let current =
                 std::fs::read_to_string(workspace.join(RECORD)).map_err(|e| e.to_string())?;
             compare(&record_at("HEAD")?, &current, "")
                 .map_err(|error| format!("uncommitted record: {error}"))?;
             Ok(format!(
-                "{count} record-changing commits and working tree checked"
+                "merge-base {base} (reference {ancestor}, HEAD {head}): {count} record-changing parent comparisons and working tree checked"
             ))
         };
         checked()
@@ -470,13 +486,86 @@ mod ratchet_guard {
     }
 
     #[test]
+    fn registration_audit_cannot_silently_allow_more_unaudited_calls() {
+        let old = r#"{"registration_audit":{"unaudited":0}}"#;
+        for now in [r#"{"registration_audit":{"unaudited":1}}"#, "{}"] {
+            assert!(compare(old, now, "").is_err());
+            assert!(compare(old, now, "ratchet-lowered: total wrong target").is_err());
+            assert!(
+                compare(
+                    old,
+                    now,
+                    "ratchet-lowered: registration_audit reviewed evidence"
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_behind_the_marker_uses_the_common_ancestor() {
+        let repo = GuardRepo::new();
+        let record = r#"{"gate":{"floor_percent":34}}"#;
+        let base = repo.commit(record, "fork");
+        repo.git(&["checkout", "-b", "published"]);
+        let marker = repo.commit(record, "published elsewhere");
+        repo.git(&["update-ref", "refs/facts/published", &marker]);
+        repo.git(&["checkout", "-b", "topic", &base]);
+        repo.commit(record, "topic work");
+        let pass = workspace_guard(&repo.0).unwrap();
+        assert!(pass.contains(&format!("merge-base {base}")), "{pass}");
+        repo.commit(&record.replace("34", "33"), "unauthorized topic lowering");
+        assert!(
+            workspace_guard(&repo.0)
+                .unwrap_err()
+                .contains("ratchet-lowered")
+        );
+    }
+
+    #[test]
+    fn a_merge_is_compared_with_each_record_bearing_parent() {
+        let repo = GuardRepo::new();
+        let record = r#"{"gate":{"floor_percent":34}}"#;
+        let base = repo.commit(record, "fork");
+        repo.git(&["update-ref", "refs/facts/published", &base]);
+        repo.git(&["checkout", "-b", "higher"]);
+        repo.commit(&record.replace("34", "35"), "higher parent");
+        repo.git(&["checkout", "-b", "lower", &base]);
+        repo.commit(record, "first parent");
+        // 'ours' preserves the first parent's lower record: comparing only
+        // commit^ would miss the lowering relative to the second parent.
+        repo.git(&[
+            "merge",
+            "--no-ff",
+            "-s",
+            "ours",
+            "higher",
+            "-m",
+            "merge without declaration",
+        ]);
+        let error = workspace_guard(&repo.0).unwrap_err();
+        assert!(error.contains("parent") && error.contains("35"), "{error}");
+    }
+
+    #[test]
     fn reference_is_named_and_ancestor_and_declarations_cannot_authorize_later_commits() {
         let repo = GuardRepo::new();
         let record = r#"{"gate":{"floor_percent":34,"baseline_reach_percent":37}}"#;
         let base = repo.commit(record, "published");
         repo.git(&["update-ref", "refs/facts/published", &base]);
-        let error = workspace_guard(&repo.0).unwrap_err();
-        assert!(error.contains("refs/facts/published") && error.contains("strict ancestor"));
+        let pass = workspace_guard(&repo.0).unwrap();
+        assert!(pass.contains("refs/facts/published") && pass.contains("0 record-changing"));
+        repo.git(&["update-ref", "refs/remotes/origin/main", &base]);
+        repo.git(&["update-ref", "-d", "refs/facts/published"]);
+        assert!(workspace_guard(&repo.0).unwrap().contains("origin/main"));
+        std::fs::write(repo.0.join(RECORD), record.replace("34", "33")).unwrap();
+        assert!(
+            workspace_guard(&repo.0)
+                .unwrap_err()
+                .contains("uncommitted record")
+        );
+        std::fs::write(repo.0.join(RECORD), record).unwrap();
+        repo.git(&["update-ref", "refs/facts/published", &base]);
         repo.commit(record, "unrelated descendant");
         assert!(
             workspace_guard(&repo.0)
@@ -505,7 +594,7 @@ mod ratchet_guard {
         repo.git(&["update-ref", "refs/facts/published", &base]);
         let error = workspace_guard(&repo.0).unwrap_err();
         assert!(
-            error.contains("refs/facts/published") && error.contains("strict ancestor"),
+            error.contains("refs/facts/published") && error.contains("no common ancestor"),
             "{unrelated}: {error}"
         );
     }
