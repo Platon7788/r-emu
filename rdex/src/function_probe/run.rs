@@ -1823,8 +1823,18 @@ pub fn probe_function_with(
         return Err(ProbeRefusal::Cancelled);
     }
     let process = env.process;
-    env.state
-        .probe(process, &env.slots, input, &checkpoint, options)
+    let result = env
+        .state
+        .probe(process, &env.slots, input, &checkpoint, options);
+    // The reusable pop catalog belongs to the environment, the callback to
+    // this call. Retaining it would retain a closed tab's captured state.
+    if let Some(catalog) = &env.state.pop_catalog {
+        catalog
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .cancel = None;
+    }
+    result
 }
 
 struct Hit {

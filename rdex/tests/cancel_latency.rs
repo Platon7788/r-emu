@@ -60,6 +60,8 @@
 //! missing.
 
 mod host_files;
+#[cfg(feature = "oracle")]
+mod pe_fixture;
 
 #[allow(dead_code)]
 mod dump_fixture;
@@ -1299,6 +1301,79 @@ fn is_table_cancel(error: &PointerTablesError) -> bool {
     matches!(error, PointerTablesError::Cancelled)
 }
 
+/// The execution door over bounded loop fixtures, with environment construction
+/// outside the measured call. Both widths exercise mid-run cancellation.
+#[cfg(feature = "oracle")]
+fn function_probe_doors() -> Vec<Door> {
+    use rdex::function_probe::{
+        ProbeAbi, ProbeEnvironment, ProbeInput, ProbeOptions, ProbeRefusal, ProbeReport,
+        probe_function, probe_function_with,
+    };
+    use std::{cell::RefCell, rc::Rc};
+    fn outcome(result: Result<ProbeReport, ProbeRefusal>) -> Outcome {
+        match result {
+            Ok(report) => Outcome::Done(Digest::later(report, digest)),
+            Err(ProbeRefusal::Cancelled) => Outcome::Cancelled,
+            Err(error) => Outcome::Refused(format!("{error:?}")),
+        }
+    }
+    [false, true]
+        .into_iter()
+        .map(|wide| {
+            let fixture = if wide {
+                pe_fixture::Fixture::x64()
+            } else {
+                pe_fixture::Fixture::x86()
+            };
+            let bytes = fixture
+                .section(pe_fixture::Section::text(vec![0xeb, 0xfe]))
+                .build();
+            let process = Box::leak(Box::new(
+                rdex::PeProcess::from_bytes("probe-cancel.dll", &bytes).unwrap(),
+            ));
+            let environment = Rc::new(RefCell::new(
+                ProbeEnvironment::new(process, process.image()).unwrap(),
+            ));
+            let mut input = ProbeInput::new(
+                process.image().base() + u64::from(pe_fixture::TEXT_RVA),
+                if wide {
+                    ProbeAbi::Win64
+                } else {
+                    ProbeAbi::Cdecl
+                },
+            );
+            input.limits.max_steps = 250_000;
+            let plain_environment = environment.clone();
+            let plain_input = input.clone();
+            Door::new(
+                "probe_function_with",
+                if wide {
+                    "x64 bounded loop"
+                } else {
+                    "x86 bounded loop"
+                },
+                move || {
+                    outcome(probe_function(
+                        &mut plain_environment.borrow_mut(),
+                        &plain_input,
+                    ))
+                },
+                move |probe| {
+                    let options = match probe {
+                        Some(probe) => ProbeOptions::new().with_cancel(probe),
+                        None => ProbeOptions::new(),
+                    };
+                    outcome(probe_function_with(
+                        &mut environment.borrow_mut(),
+                        &input,
+                        &options,
+                    ))
+                },
+            )
+        })
+        .collect()
+}
+
 /// Every image input, as a door built by `make`.
 fn over_kinds(kinds: &[Kind], make: impl Fn(&'static Input) -> Door) -> Vec<Door> {
     inputs()
@@ -2309,6 +2384,13 @@ macro_rules! door_tests {
     };
 }
 
+#[cfg(feature = "oracle")]
+door_tests!(
+    function_probe_doors,
+    function_probe_with_is_unchanged_and_never_partial,
+    function_probe_with_stops_within_100_ms
+);
+
 door_tests!(
     function_map_of,
     function_map_of_is_unchanged_and_never_partial,
@@ -2970,6 +3052,8 @@ fn where_the_largest_gaps_are() {
 fn every_door() -> Vec<Door> {
     [
         function_map_of as fn() -> Vec<Door>,
+        #[cfg(feature = "oracle")]
+        function_probe_doors,
         function_map_of_parsed,
         function_map_of_with_type_recovery,
         function_map_of_file,

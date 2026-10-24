@@ -142,13 +142,15 @@ fn t_r3_push_pop_preserves_register_and_records_own_frame() {
 #[test]
 fn t_r4_scratch_is_zeroed_restored_and_guarded() {
     for wide in [false, true] {
-        // mov ecx,[esp+4] (x86); mov eax,[ecx]; inc eax; mov [ecx+8],eax; ret
+        // mov ecx,[esp+4] (x86); mov eax,[ecx+8]; inc eax; mov [ecx+8],eax; ret.
+        // Read the cell changed by the previous run, so retaining the arena
+        // across snapshot restore changes the next answer from one to two.
         let mut code = if wide {
             Vec::new()
         } else {
             vec![0x8B, 0x4C, 0x24, 4]
         };
-        code.extend_from_slice(&[0x8B, 0x01, 0xFF, 0xC0, 0x89, 0x41, 8, 0xC3]);
+        code.extend_from_slice(&[0x8B, 0x41, 8, 0xFF, 0xC0, 0x89, 0x41, 8, 0xC3]);
         let guard_offset = code.len() as u64;
         if !wide {
             code.extend_from_slice(&[0x8B, 0x4C, 0x24, 4]);
@@ -626,4 +628,33 @@ fn cached_disk_digest_tracks_effective_nt_path_and_option_changes() {
         DiskCache::get(&mut cache, Some(&off), Some("one".into())),
         DiskCache::get(&mut cache, Some(&off), Some("two".into()))
     );
+}
+
+#[test]
+fn the_probe_door_releases_the_callers_cancel_callback_after_return_stop_or_cancel() {
+    for (code, cancel) in [
+        (&[0xc3][..], false),
+        (&[0xeb, 0xfe], false),
+        (&[0xeb, 0xfe], true),
+    ] {
+        let process = process(true, code);
+        let mut env = ProbeEnvironment::new(&process, process.image()).unwrap();
+        let marker = Arc::new(());
+        let weak = Arc::downgrade(&marker);
+        let count = AtomicUsize::new(0);
+        let options = ProbeOptions::new().with_cancel(Arc::new(move || {
+            let _keep = &marker;
+            cancel && count.fetch_add(1, Ordering::Relaxed) >= 3
+        }));
+        let result = probe_function_with(&mut env, &input(&process), &options);
+        assert_eq!(matches!(result, Err(ProbeRefusal::Cancelled)), cancel);
+        if code == [0xc3] {
+            assert_eq!(result.unwrap().ending, ProbeEnding::Returned);
+        }
+        drop(options);
+        assert!(
+            weak.upgrade().is_none(),
+            "the environment retained the caller's closure"
+        );
+    }
 }

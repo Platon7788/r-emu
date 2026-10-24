@@ -394,8 +394,31 @@ fn the_mutation_record_names_every_survivor_and_holds_the_floor() {
             "rdex/src/data_map/crt.rs",
             "rdex/src/data_map/arbiter.rs",
             "rdex/src/data_map/globals.rs",
+            "rdex/src/function_probe/run.rs",
+            "rdex/src/function_probe.rs",
+            "rdex/src/winapi/probe_assist.rs",
+            "rdex/src/winapi/probe_contract.rs",
+            "rdex/src/winapi/mod.rs",
+            "rdex/src/function_probe/run/contracts.rs",
+            "rdex/src/winapi/probe_pop.rs",
+            "rdex/src/function_probe/bindings.rs",
         ],
-        "the record covers the two loader-parity parsers, task MODSRC's module set and hidden-module door, then the object census, its dump wiring, and the WOW64 context (task K2 mutation sweep), then the loader's contexts at a width (the K2 review round), then the typed debug-directory readers (task FACTS20), then the data map and the code scan it runs (task K3h-d), in this order"
+        "the record covers the established parser and data-map sweeps, then the R21 execution-door probes, in this order"
+    );
+    let mut probe_ids: Vec<usize> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("# R21 M"))
+        .map(|line| {
+            let (id, evidence) = line.split_once(':').expect("R21 mutation identity");
+            assert!(evidence.contains("caught by ") && evidence.contains("log "));
+            id.parse().expect("R21 mutation number")
+        })
+        .collect();
+    probe_ids.sort_unstable();
+    assert_eq!(
+        probe_ids,
+        (1..=41).collect::<Vec<_>>(),
+        "all R21 probes have exactly one recorded verdict"
     );
     for file in &files {
         assert!(file.measured, "{}: no measured: line", file.path);

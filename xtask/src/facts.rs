@@ -404,6 +404,16 @@ fn api_verdict(
     }
 }
 
+/// Compare rdex's feature-gated execution API as well as its default API.
+fn semver_args<'a>(step_args: &[&'a str], package: &'a str, baseline: &'a str) -> Vec<&'a str> {
+    let mut args = step_args.to_vec();
+    args.extend(["-p", package, "--baseline-rev", baseline]);
+    if package == "rdex" {
+        args.extend(["--features", "oracle"]);
+    }
+    args
+}
+
 /// One `cargo semver-checks check-release -p <package> --baseline-rev
 /// <baseline>` in `workspace`, teed, read by its `Summary` line.
 fn semver_check(
@@ -413,8 +423,7 @@ fn semver_check(
     package: &str,
     baseline: &str,
 ) -> Result<(SemverOutcome, String), String> {
-    let mut args: Vec<&str> = step_args.to_vec();
-    args.extend(["-p", package, "--baseline-rev", baseline]);
+    let args = semver_args(step_args, package, baseline);
     eprintln!("$ cargo {}", args.join(" "));
     let mut command = Command::new(cargo);
     command.args(&args).current_dir(workspace);
@@ -1485,6 +1494,30 @@ mod tests {
     fn the_api_step_is_semver_checks_against_the_baseline_file() {
         let api = step("api");
         assert_eq!(api.args, &["semver-checks", "check-release"]);
+        assert_eq!(
+            semver_args(api.args, "rdex", "base"),
+            [
+                "semver-checks",
+                "check-release",
+                "-p",
+                "rdex",
+                "--baseline-rev",
+                "base",
+                "--features",
+                "oracle"
+            ]
+        );
+        assert_eq!(
+            semver_args(api.args, "remu64", "base"),
+            [
+                "semver-checks",
+                "check-release",
+                "-p",
+                "remu64",
+                "--baseline-rev",
+                "base"
+            ]
+        );
         assert_eq!(API_PACKAGES, &["rdex", "remu64"]);
         assert!(api.env.is_empty());
         assert_eq!(
