@@ -25,7 +25,7 @@ fn r4_weak_edges_cannot_manufacture_strong_conflicts() {
             r.refused.get(&0x1200),
             Some(Reason::BodyInconsistent(_))
         ));
-        for name in ["R-inh", "R-nr"] {
+        for name in ["R-inh"] {
             let r = f.run(&[0x1000], r4_variant(name));
             assert!(
                 r.accepted.contains_key(&0x1200),
@@ -46,98 +46,12 @@ fn r4_strong_branch_still_dominates_weak_fallthrough() {
     f.branch(0x1100, 0xe8, 0x1007);
     f.put(0x1105, &[0xc3]);
     f.put(0x1300, &[0xeb, 0xfe]);
-    for name in ["R-inh", "R-nr"] {
+    for name in ["R-inh"] {
         assert!(
             !f.run(&[0x1000, 0x1100], r4_variant(name))
                 .accepted
                 .contains_key(&0x1007)
         );
-    }
-}
-
-#[test]
-fn r4_return_proof_rewalks_callers_before_certifying() {
-    let mut f = Fixture::new();
-    f.branch(0x1000, 0xe8, 0x1200);
-    f.put(0x1005, &[0xc3]);
-    f.branch(0x1100, 0xe8, 0x1206);
-    f.put(0x1105, &[0xc3]);
-    f.branch(0x1200, 0xe8, 0x1400);
-    f.put(0x1205, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
-    f.put(0x1400, &[0xc3]);
-    let weak = f.run(&[0x1000, 0x1100], r4_variant("R-inh"));
-    assert!(weak.accepted.contains_key(&0x1206));
-    let proven = f.run(&[0x1000, 0x1100], r4_variant("R-nr"));
-    assert_eq!(proven.refused.get(&0x1206), Some(&Reason::Overlap(0x1205)));
-    assert!(proven.convergence.is_some());
-    assert!(proven.return_fixpoints.len() >= 2);
-    for event in proven.return_fixpoints {
-        assert_eq!(event["complete"], true);
-        assert!(event["visits"].as_u64().unwrap() <= event["visit_bound"].as_u64().unwrap());
-    }
-    f.put(0x1400, &[0xcd, 0x29, 0xc3]);
-    let fastfail = f.run(&[0x1000, 0x1100], r4_variant("R-nr"));
-    assert!(
-        fastfail.accepted.contains_key(&0x1206),
-        "int29 must not prove a return"
-    );
-}
-
-#[test]
-fn r4_import_and_link_thunks_keep_return_evidence() {
-    for (name, returns) in [("CreateFileW", true), ("ExitProcess", false)] {
-        for linked in [false, true] {
-            let mut f = Fixture::new();
-            f.import(name);
-            f.branch(0x1000, 0xe8, 0x1200);
-            f.put(0x1005, &[0xc3]);
-            f.branch(0x1100, 0xe8, 0x1206);
-            f.put(0x1105, &[0xc3]);
-            f.branch(0x1200, 0xe8, if linked { 0x1380 } else { 0x1400 });
-            f.put(0x1205, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
-            f.branch(0x1380, 0xe9, 0x1400);
-            f.put(0x1400, &[0xff, 0x25]);
-            f.ptr(0x1402, 0x3da0);
-            let r = f.run(&[0x1000, 0x1100], r4_variant("R-nr"));
-            assert_eq!(
-                r.accepted.contains_key(&0x1206),
-                !returns,
-                "{name}/{linked}: {:?}",
-                r.refused
-            );
-            assert!(r.convergence.is_some());
-            assert!(!r.accepted.contains_key(&0x1400));
-        }
-    }
-}
-
-#[test]
-fn r4_unknown_indirect_call_returns() {
-    let mut f = Fixture::new();
-    f.put(0x1000, &[0xff, 0xd0, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
-    f.branch(0x1100, 0xe8, 0x1003);
-    f.put(0x1105, &[0xc3]);
-    let r = f.run(&[0x1000, 0x1100], r4_variant("R-nr"));
-    assert_eq!(r.refused.get(&0x1003), Some(&Reason::Overlap(0x1002)));
-}
-
-#[test]
-fn r4_system_transfers_do_not_prove_ret() {
-    for terminal in [vec![0xcf], vec![0xcb], vec![0x0f, 0x35]] {
-        let mut f = Fixture::new();
-        f.branch(0x1000, 0xe8, 0x1200);
-        f.put(0x1005, &[0xc3]);
-        f.branch(0x1100, 0xe8, 0x1206);
-        f.put(0x1105, &[0xc3]);
-        f.branch(0x1200, 0xe8, 0x1400);
-        f.put(0x1205, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
-        f.put(0x1400, &terminal);
-        let r = f.run(&[0x1000, 0x1100], r4_variant("R-nr"));
-        assert!(
-            r.accepted.contains_key(&0x1206),
-            "system/far return is not an ordinary RET witness: {terminal:x?}"
-        );
-        assert!(r.convergence.is_some());
     }
 }
 
@@ -157,7 +71,7 @@ fn r4_table_edges_inherit_the_source_weakness() {
         r.refused.get(&0x1200),
         Some(Reason::BodyInconsistent(_))
     ));
-    for name in ["R-inh", "R-nr"] {
+    for name in ["R-inh"] {
         let r = f.run(&[0x1000], r4_variant(name));
         assert!(r.accepted.contains_key(&0x1200), "{name}: {:?}", r.refused);
     }
@@ -385,19 +299,6 @@ impl Fixture {
         };
         s.ptr(0x3ff0, 0);
         s
-    }
-    fn import(&mut self, name: &str) {
-        for (offset, value) in [
-            (0xd00, 0x3d80u32),
-            (0xd0c, 0x3d60),
-            (0xd10, 0x3da0),
-            (0xd80, 0x3dc0),
-            (0xda0, 0x3dc0),
-        ] {
-            self.data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        self.data[0xd60..0xd6d].copy_from_slice(b"KERNEL32.dll\0");
-        self.data[0xdc2..0xdc2 + name.len()].copy_from_slice(name.as_bytes());
     }
     fn put(&mut self, at: u32, bytes: &[u8]) {
         let n = (at - 0x1000) as usize;

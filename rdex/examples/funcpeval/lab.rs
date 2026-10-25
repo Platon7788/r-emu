@@ -212,7 +212,6 @@ pub(super) fn measure(
             r.cxx_eh.len(),
             r.cxx_eh.keys().filter(|at| gt.contains(at)).count()
         ]);
-        row["return_fixpoints"] = json!(r.return_fixpoints);
         row["discovery_sources"] = json!(
             r.accepted
                 .iter()
