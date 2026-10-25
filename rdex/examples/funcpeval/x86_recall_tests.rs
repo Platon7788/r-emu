@@ -1835,13 +1835,13 @@ fn s2a_cxx_slot_refusal_precedes_thunk_forwarding() {
     f.put(0x1705, &[0xc3]);
     f.branch(0x1400, 0xe9, 0x1600);
     f.put(0x1600, &[0xc3]);
-    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehs"));
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehu"));
     assert_eq!(r.refused.get(&0x1400), Some(&Reason::ScopeFunclet(0x3000)));
     assert!(!r.accepted.contains_key(&0x1600));
     // A separate call still forwards through the thunk by R3.
     f.branch(0x1000, 0xe8, 0x1400);
     f.put(0x1005, &[0xc3]);
-    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehs"));
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehu"));
     assert_eq!(
         r.accepted.get(&0x1600),
         Some(&BTreeSet::from([Source::JumpThunkTarget]))
@@ -1865,7 +1865,7 @@ fn s2a_cxx_registration_preserves_walked_calls_and_r1_ownership() {
         f.put(0x1600, &[0xc3]);
         let v = Variant {
             relations,
-            ..r4_variant("R-inh-sb-ehs")
+            ..r4_variant("R-inh-sb-ehu")
         };
         f.put(0x1000, &[0xc3]);
         let registered_only = f.run(&[0x1000, 0x1100], v);
@@ -1912,7 +1912,7 @@ fn s2a_an_independent_data_slot_is_judged_separately_from_all_handler_slots() {
     f.put(0x1705, &[0xc3]);
     f.ptr(0x306c, 0x1400);
     f.ptr(0x3100, 0x1400);
-    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehs"));
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehu"));
     assert_eq!(
         r.accepted.get(&0x1400),
         Some(&BTreeSet::from([Source::RelocatedPointer]))
@@ -1920,4 +1920,119 @@ fn s2a_an_independent_data_slot_is_judged_separately_from_all_handler_slots() {
     for site in [0x3034, 0x306c] {
         assert!(r.cxx_slot_refusals.contains(&(0x3000, site, 0x1400)));
     }
+}
+
+fn anchored_only_cxx_fixture() -> Fixture {
+    let mut f = cxx_fixture(0x1993_0522);
+    f.immediate(0x1100, 0x1700);
+    f.put(0x1105, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.put(0x1700, &[0xb8]);
+    f.ptr(0x1701, 0x3000);
+    f.reloc.remove(&0x1701); // The relocated-immediate scan cannot find FuncInfo.
+    f.branch(0x1705, 0xe9, 0x1800);
+    f.put(0x1800, &[0xc3]);
+    f
+}
+
+#[test]
+fn s2a_r2_invalid_anchored_funcinfo_gives_no_evidence() {
+    let mut f = anchored_only_cxx_fixture();
+    f.reloc.remove(&0x3034);
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    let v = r4_variant("R-inh-sb-ehu");
+    let r = f.run(&[0x1000, 0x1100], v);
+    assert!(!r.funclets.contains_key(&0x1400));
+    assert!(
+        !r.first_proposers.contains_key(&0x1600),
+        "invalid metadata must not walk the unproposed handler"
+    );
+    assert!(r.cxx_slot_refusals.is_empty());
+    // An independent call can still reach the same body normally.
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    let r = f.run(&[0x1000, 0x1100], v);
+    assert!(r.accepted.contains_key(&0x1400), "{:?}", r.refused);
+    assert!(r.accepted.contains_key(&0x1600));
+}
+
+#[test]
+fn s2a_r2_valid_anchored_only_funcinfo_refuses_its_slot() {
+    let f = anchored_only_cxx_fixture();
+    let r = f.run(&[0x1000, 0x1100], r4_variant("R-inh-sb-ehu"));
+    assert!(r.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)));
+    assert!(r.cxx_slot_refusals.contains(&(0x3000, 0x306c, 0x1500)));
+}
+
+#[test]
+fn s2a_r2_walked_registration_respects_scope_gate() {
+    let mut f = anchored_only_cxx_fixture();
+    // A second walked root registers EH4 through a handler touching FS:[0].
+    f.immediate(0x1200, 0x3200);
+    f.branch(0x1205, 0xe8, 0x1800);
+    f.put(0x120a, &[0xc3]);
+    f.put(0x1800, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.data[0x210..0x214].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+    f.ptr(0x3218, 0x1900);
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    f.branch(0x1900, 0xe8, 0x1a00);
+    f.put(0x1905, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    f.put(0x1a00, &[0xc3]);
+    let r = f.run(&[0x1000, 0x1100, 0x1200], r4_variant("S2-scope"));
+    assert!(r.funclets.is_empty());
+    assert!(!r.first_proposers.contains_key(&0x1600));
+    assert!(!r.first_proposers.contains_key(&0x1a00));
+}
+
+#[test]
+fn s2a_r2_eh_reads_scopes_and_walks_without_reference_proposals() {
+    let mut f = anchored_only_cxx_fixture();
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    let r = f.run(&[0x1000, 0x1100], r4_variant("S2-eh"));
+    assert!(r.accepted.contains_key(&0x1600), "{:?}", r.refused);
+    assert!(r.cxx_slot_refusals.is_empty());
+    assert!(r.first_proposers.values().all(|p| p.2 == "DirectCall"));
+    // The fact scan remains even for an unreachable scope anchor.
+    f.immediate(0x1b00, 0x3200);
+    f.data[0x210..0x214].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+    f.ptr(0x3218, 0x1900);
+    f.branch(0x1000, 0xe8, 0x1900);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1900, &[0xc3]);
+    let r = f.run(&[0x1000, 0x1100], r4_variant("S2-eh"));
+    assert_eq!(r.refused.get(&0x1900), Some(&Reason::ScopeFunclet(0x3200)));
+    assert!(r.cxx_slot_refusals.is_empty());
+}
+
+#[test]
+fn s2a_r2_shared_slot_selects_the_same_lowest_table_in_both_maps() {
+    let mut f = cxx_fixture(0x1993_0522);
+    let header = f.data[..36].to_vec();
+    f.data[0x100..0x124].copy_from_slice(&header);
+    f.ptr(0x3108, 0x3030);
+    f.ptr(0x3110, 0x3040);
+    f.immediate(0x1700, 0x3000);
+    f.immediate(0x1710, 0x3100);
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehu"));
+    assert!(r.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)));
+    assert!(!r.cxx_slot_refusals.iter().any(|p| p.0 == 0x3100));
+    assert_eq!(r.cxx_eh.get(&0x1400), Some(&(0x3000, 0x3034)));
+}
+
+#[test]
+fn s2a_r2_late_anchored_slot_refuses_forwarded_relocation() {
+    let mut f = anchored_only_cxx_fixture();
+    f.branch(0x1400, 0xe9, 0x1600);
+    f.put(0x1600, &[0xc3]);
+    let r = f.run(&[0x1000, 0x1100], r4_variant("R-inh-sb-ehu"));
+    assert!(
+        r.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)),
+        "registration found after RP forwarding must retain the original slot"
+    );
+    assert!(!r.accepted.contains_key(&0x1600));
 }

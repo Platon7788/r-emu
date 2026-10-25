@@ -113,7 +113,12 @@ pub(super) fn measure(
     } else {
         x86_recall::variants()
             .into_iter()
-            .filter(|v| matches!(v.name, "R-inh-sb" | "S2-scope" | "R-inh-sb-ehs"))
+            .filter(|v| {
+                matches!(
+                    v.name,
+                    "R" | "R-inh-sb" | "R-inh-sb-ehu" | "S2-scope" | "S2-eh"
+                )
+            })
             .collect()
     };
     for variant in variants {
@@ -254,6 +259,11 @@ pub(super) fn measure(
                 .collect::<Vec<_>>()
         );
         row["ceilings"] = json!(r.ceilings);
+        if variant.cxx_unified {
+            row["cxx_routes"] = json!(r.cxx_routes.iter().map(|(&(route, table), (accepted, targets))|
+                json!({"route":route,"table":table,"strict_accepted":accepted,"diagnostic_targets":targets}))
+                .collect::<Vec<_>>());
+        }
         if variant.cxx_site {
             row["cxx_slot_refusals"] = json!(r.cxx_slot_refusals.iter().map(|&(table, site, target)| json!({"table":table,"site":site,"target":target,"gt":gt.contains(&target)})).collect::<Vec<_>>());
         }

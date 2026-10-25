@@ -34,6 +34,8 @@ pub(super) struct Variant {
     pub cxx_eh: bool,
     pub cxx_site: bool,
     pub s2_scope: bool,
+    pub s2_eh: bool,
+    pub cxx_unified: bool,
     pub weak_evidence: bool,
     pub memo: bool,
     pub relations: bool,
@@ -64,6 +66,8 @@ impl Default for Variant {
             cxx_eh: true,
             cxx_site: false,
             s2_scope: false,
+            s2_eh: false,
+            cxx_unified: false,
             weak_evidence: true,
             memo: true,
             relations: true,
@@ -122,16 +126,7 @@ pub(super) fn variants() -> Vec<Variant> {
             path_strength: true,
             ..Default::default()
         },
-        Variant {
-            name: "R-inh-sb",
-            stop_any: true,
-            weak_after_call: true,
-            weak_evidence: false,
-            inherit_weak: true,
-            path_strength: true,
-            weak_boundaries: true,
-            ..Default::default()
-        },
+        frozen(),
         Variant {
             name: "S2-scope",
             s2_scope: true,
@@ -139,8 +134,17 @@ pub(super) fn variants() -> Vec<Variant> {
             ..frozen()
         },
         Variant {
-            name: "R-inh-sb-ehs",
+            name: "R-inh-sb-ehu",
             cxx_site: true,
+            cxx_unified: true,
+            ..frozen()
+        },
+        Variant {
+            name: "S2-eh",
+            s2_scope: true,
+            s2_eh: true,
+            cxx_site: true,
+            cxx_unified: true,
             ..frozen()
         },
     ]
@@ -613,6 +617,7 @@ pub(super) struct ResultSet {
     pub eh4: BTreeSet<u32>,
     pub cxx_eh: BTreeMap<u32, (u32, u32)>,
     pub cxx_slot_refusals: Vec<(u32, u32, u32)>,
+    pub cxx_routes: BTreeMap<(&'static str, u32), (bool, Vec<u32>)>,
     pub rule: BTreeMap<u32, &'static str>,
 }
 
@@ -703,6 +708,8 @@ struct Engine<'a, 'p> {
     eh4: BTreeMap<u32, u32>,
     cxx_eh: BTreeMap<u32, (u32, u32)>,
     cxx_slots: BTreeMap<u32, (u32, u32)>,
+    cxx_validated: BTreeMap<u32, Option<Vec<(u32, u32)>>>,
+    cxx_routes: BTreeMap<(&'static str, u32), (bool, Vec<u32>)>,
     inside_edges: BTreeMap<u32, &'static str>,
     relations: Relations,
     relation_instruction_scans: u64,
@@ -724,6 +731,70 @@ impl Engine<'_, '_> {
             self.scopes_read += 1;
             false
         })
+    }
+
+    // Both routes share whole-record validation and publish exactly the same
+    // slot evidence. Route diagnostics never feed promotion or refusals.
+    fn unified_cxx(&mut self, table: u32, route: &'static str) -> Option<Vec<(u32, u32)>> {
+        let records = if let Some(records) = self.cxx_validated.get(&table) {
+            records.clone()
+        } else {
+            let records = self.cxx_records(table);
+            self.cxx_validated.insert(table, records.clone());
+            records
+        };
+        let magic = self
+            .image
+            .image()
+            .read_array::<4>(table as usize)
+            .map(u32::from_le_bytes)
+            .map(|n| n & 0x1fff_ffff);
+        if magic.is_some_and(|n| (0x1993_0520..=0x1993_0522).contains(&n)) {
+            // The legacy reader supplies diagnostic targets ONLY. In particular,
+            // a strict-refused record never labels or walks these bodies.
+            let targets = records
+                .as_ref()
+                .map(|rs| rs.iter().map(|r| r.1).collect())
+                .unwrap_or_else(|| {
+                    let memory = self.image.as_memory();
+                    rdex::pe_cxx_eh::read_func_info3(
+                        &memory,
+                        self.image.base(),
+                        table,
+                        rdex::pe_cxx_eh::Layout::X86Absolute,
+                    )
+                    .map(|info| {
+                        info.unwind_map
+                            .iter()
+                            .filter_map(|u| u.action.action_rva())
+                            .chain(
+                                info.try_blocks
+                                    .iter()
+                                    .flat_map(|t| t.handlers.iter().map(|h| h.handler_rva)),
+                            )
+                            .collect()
+                    })
+                    .unwrap_or_default()
+                });
+            self.cxx_routes
+                .insert((route, table), (records.is_some(), targets));
+        }
+        if let Some(records) = &records {
+            self.record_cxx_slots(table, records);
+        }
+        records
+    }
+
+    fn record_cxx_slots(&mut self, table: u32, records: &[(u32, u32)]) {
+        for &(site, target) in records {
+            let selected = self.cxx_slots.entry(site).or_insert((table, target));
+            *selected = (*selected).min((table, target));
+            // Derive the target summary from the same selected slot. Updating
+            // only this target avoids rebuilding the whole map per FuncInfo.
+            let (table, target) = *selected;
+            let chosen = self.cxx_eh.entry(target).or_insert((table, site));
+            *chosen = (*chosen).min((table, site));
+        }
     }
 
     // All instruction readers, including proposal/anchor checks, share this
@@ -798,9 +869,11 @@ impl Engine<'_, '_> {
         }
         for table in referenced {
             if self.variant.cxx_eh {
-                for (site, target) in self.cxx_records(table).unwrap_or_default() {
-                    self.cxx_eh.entry(target).or_insert((table, site));
-                    self.cxx_slots.insert(site, (table, target));
+                if self.variant.cxx_unified {
+                    self.unified_cxx(table, "code-immediate");
+                } else {
+                    let records = self.cxx_records(table).unwrap_or_default();
+                    self.record_cxx_slots(table, &records);
                 }
             }
             for (at, _) in self.eh4_records(table) {
@@ -973,7 +1046,9 @@ impl Engine<'_, '_> {
         i: &Instruction,
         offsets: &iced_x86::ConstantOffsets,
     ) -> Vec<(u32, &'static str)> {
-        if self.variant.s2_scope || i.mnemonic() != Mnemonic::Push || offsets.immediate_size() != 4
+        if (self.variant.s2_scope && !self.variant.s2_eh)
+            || i.mnemonic() != Mnemonic::Push
+            || offsets.immediate_size() != 4
         {
             return Vec::new();
         }
@@ -994,6 +1069,16 @@ impl Engine<'_, '_> {
             let mut result = Vec::new();
             let memory = self.image.as_memory();
             if let Some(t) = rdex::pe_cxx_eh::x86_eh_thunk(&memory, self.image.base(), target)
+                && self.variant.cxx_unified
+            {
+                result = self
+                    .unified_cxx(t.func_info_rva, "anchored")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, rva)| (rva, "C++ funclet"))
+                    .collect();
+            } else if !self.variant.cxx_unified
+                && let Some(t) = rdex::pe_cxx_eh::x86_eh_thunk(&memory, self.image.base(), target)
                 && let Ok(info) = rdex::pe_cxx_eh::read_func_info3(
                     &memory,
                     self.image.base(),
@@ -1184,7 +1269,7 @@ impl Engine<'_, '_> {
                     // Site-keyed C++ refusal does not label every proposal of
                     // the handler as a funclet. Keep its charged body walk and
                     // normal ownership: calls inside it still need discovery.
-                    if !self.variant.cxx_site || !matches!(kind, "C++ unwind" | "C++ catch") {
+                    if !self.variant.cxx_site || !kind.starts_with("C++ ") {
                         self.funclets
                             .entry(rva)
                             .and_modify(|v| {
@@ -1525,12 +1610,20 @@ impl Engine<'_, '_> {
     // acceptance. The first support pass filters intrinsically refused nodes;
     // containment and the final support pass then make this round's decision.
     fn cxx_slot_refusal(&self, p: &Proposal) -> Option<u32> {
-        if !self.variant.cxx_site || p.source != Source::RelocatedPointer {
+        let slot_source = p.source == Source::RelocatedPointer
+            || (self.variant.cxx_unified
+                && p.source == Source::JumpThunkTarget
+                && p.owner.is_none());
+        if !self.variant.cxx_site || !slot_source {
             return None;
         }
-        self.cxx_slots
-            .get(&p.site)
-            .and_then(|&(table, target)| (target == p.target).then_some(table))
+        self.cxx_slots.get(&p.site).and_then(|&(table, target)| {
+            // An anchored-only record may be found after relocation proposals
+            // were forwarded through R3. Its original slot still owns that edge.
+            (target == p.target
+                || (self.variant.cxx_unified && pointer(self.image, p.site) == Some(target)))
+            .then_some(table)
+        })
     }
 
     fn admissible(&self, p: &Proposal) -> bool {
@@ -2424,14 +2517,18 @@ fn run_seeded(
         eh4: BTreeMap::new(),
         cxx_eh: BTreeMap::new(),
         cxx_slots: BTreeMap::new(),
+        cxx_validated: BTreeMap::new(),
+        cxx_routes: BTreeMap::new(),
         inside_edges: BTreeMap::new(),
         relations: Relations::default(),
         relation_instruction_scans: 0,
         cycle_choices: 0,
         support_residue: 0,
     };
-    if !variant.s2_scope {
+    if !variant.s2_scope || variant.s2_eh {
         e.eh4_tables();
+    }
+    if !variant.s2_scope {
         e.relocated(map)?;
     }
     let mut pending: Vec<u32> = e
@@ -2649,10 +2746,11 @@ fn run_seeded(
         }
     }
     Ok(ResultSet {
+        cxx_routes: e.cxx_routes.clone(),
         cxx_slot_refusals: e
             .proposals
             .iter()
-            .filter_map(|p| e.cxx_slot_refusal(p).map(|table| (table, p.site, p.target)))
+            .filter_map(|p| e.cxx_slot_refusal(p).map(|table| (table, p.site, e.cxx_slots[&p.site].1)))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
