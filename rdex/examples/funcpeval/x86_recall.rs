@@ -4,6 +4,8 @@
 
 #[path = "x86_cxx.rs"]
 mod cxx;
+#[path = "x86_trace.rs"]
+mod trace;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use rdex::function_map::{Evidence, FunctionMap};
@@ -27,6 +29,7 @@ pub(super) struct Variant {
     pub tail_all: bool,
     pub weak_after_call: bool,
     pub inherit_weak: bool,
+    pub ignore_weak_ownership: bool,
     pub cxx_eh: bool,
     pub weak_evidence: bool,
     pub memo: bool,
@@ -53,6 +56,7 @@ impl Default for Variant {
             tail_all: false,
             weak_after_call: false,
             inherit_weak: false,
+            ignore_weak_ownership: false,
             cxx_eh: true,
             weak_evidence: true,
             memo: true,
@@ -88,6 +92,15 @@ pub(super) fn variants() -> Vec<Variant> {
             weak_after_call: true,
             weak_evidence: false,
             inherit_weak: true,
+            ..Default::default()
+        },
+        Variant {
+            name: "R-inh-wo",
+            stop_any: true,
+            weak_after_call: true,
+            weak_evidence: false,
+            inherit_weak: true,
+            ignore_weak_ownership: true,
             ..Default::default()
         },
     ]
@@ -165,6 +178,7 @@ struct Run {
     tail: bool,
     weak: bool,
     edge: &'static str,
+    origin: Option<u32>,
     first_call: Option<u32>,
 }
 
@@ -190,14 +204,16 @@ impl Walk {
         hi: u32,
         tail: bool,
         weak: bool,
-        edge: &'static str,
+        path: (&'static str, Option<u32>),
         first_call: Option<u32>,
     ) {
+        let (edge, origin) = path;
         if let Some(last) = self.runs.last_mut()
             && last.hi == lo
             && last.tail == tail
             && last.weak == weak
             && last.edge == edge
+            && last.origin == origin
             && last.first_call == first_call
         {
             last.hi = hi;
@@ -208,6 +224,7 @@ impl Walk {
                 tail,
                 weak,
                 edge,
+                origin,
                 first_call,
             });
         }
@@ -501,6 +518,7 @@ pub(super) struct ResultSet {
     pub first_proposers: BTreeMap<u32, (Option<u32>, u32, String)>,
     pub walked: BTreeSet<u32>,
     pub body_failures: BTreeMap<u32, serde_json::Value>,
+    pub refusal_instructions: BTreeMap<u32, serde_json::Value>,
     pub invalid_paths: BTreeMap<u32, Vec<InvalidPath>>,
     pub rounds: usize,
     pub decoded: u64,
@@ -943,7 +961,7 @@ impl Engine<'_, '_> {
     fn walk(&mut self, start: u32, known: &BTreeMap<u32, bool>) -> Walk {
         let mut walk = Walk::default();
         let begin_proposals = self.proposals.len();
-        let mut pending = vec![(start, false, false, false, true, "fall-through", None)];
+        let mut pending = vec![(start, false, false, false, true, "fall-through", None, None)];
         // Per-walk visited keeps tail, M-8 weakness, R9 call-fall history and
         // R6 strong-path state separate. A stronger state must propagate.
         let mut visited: HashMap<u32, u16> = HashMap::new();
@@ -958,6 +976,7 @@ impl Engine<'_, '_> {
             mut after_call,
             mut strong,
             mut edge,
+            mut origin,
             mut first_call,
         )) = pending.pop()
         {
@@ -1064,7 +1083,7 @@ impl Engine<'_, '_> {
                 }
                 // Publish only R9-consistent instructions in this walk. Global
                 // overlap evidence is reconstructed from live owners at judgement.
-                walk.cover(at, next, tail, weak, edge, first_call);
+                walk.cover(at, next, tail, weak, (edge, origin), first_call);
                 if local_targets.contains(&at) {
                     segment.clear();
                 }
@@ -1080,16 +1099,7 @@ impl Engine<'_, '_> {
                             }
                         })
                         .or_insert((start, kind));
-                    let inherited = self.variant.inherit_weak && weak;
-                    pending.push((
-                        rva,
-                        false,
-                        inherited,
-                        inherited && after_call,
-                        false,
-                        "funclet",
-                        first_call.filter(|_| inherited),
-                    ));
+                    pending.push((rva, false, false, false, false, "funclet", Some(at), None));
                 }
                 let first = self.proposals.len();
                 if offsets.immediate_size() == 4
@@ -1136,6 +1146,7 @@ impl Engine<'_, '_> {
                         after_call = true;
                         strong = false;
                         edge = "weak";
+                        origin = Some(at);
                         at = next;
                     }
                     FlowControl::IndirectCall => {
@@ -1145,6 +1156,7 @@ impl Engine<'_, '_> {
                         after_call = true;
                         strong = false;
                         edge = "weak";
+                        origin = Some(at);
                         at = next;
                     }
                     FlowControl::ConditionalBranch => {
@@ -1159,6 +1171,7 @@ impl Engine<'_, '_> {
                                     after_call,
                                     false,
                                     "jcc",
+                                    Some(at),
                                     first_call,
                                 ));
                             }
@@ -1194,6 +1207,7 @@ impl Engine<'_, '_> {
                             } else {
                                 "jmp rel8"
                             },
+                            Some(at),
                             first_call,
                         ));
                         break;
@@ -1243,6 +1257,7 @@ impl Engine<'_, '_> {
                                     after_call,
                                     false,
                                     "table",
+                                    Some(at),
                                     first_call,
                                 ));
                             }
@@ -1512,7 +1527,10 @@ impl Engine<'_, '_> {
             if tail && !self.variant.tail_as_owned && (node.call_like || self.variant.tail_all) {
                 continue;
             }
-            if weak && self.variant.weak_after_call && node.call_like {
+            if weak
+                && (self.variant.ignore_weak_ownership
+                    || (self.variant.weak_after_call && node.call_like))
+            {
                 continue;
             }
             edges.push((owner, target, tail));
@@ -2444,7 +2462,9 @@ fn run_seeded(
         .filter(|p| !p.valid)
         .map(|p| p.target)
         .collect();
+    let refusal_instructions = trace::refusals(image, &e.nodes, &e.walks, &e.relations);
     Ok(ResultSet {
+        refusal_instructions,
         accepted,
         refused,
         no_relocations_would_accept,

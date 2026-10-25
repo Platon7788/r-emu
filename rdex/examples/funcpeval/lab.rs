@@ -222,6 +222,7 @@ pub(super) fn measure(
         row["first_proposers"] = json!(r.first_proposers);
         row["walked"] = json!(r.walked);
         row["body_failures"] = json!(r.body_failures);
+        row["refusal_instructions"] = json!(r.refusal_instructions);
         row["invalid_paths"] = json!(r.invalid_paths);
         row["refused_gt"] = json!(
             r.refused

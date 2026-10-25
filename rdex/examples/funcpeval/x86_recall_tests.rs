@@ -106,7 +106,7 @@ fn cxx_fixture(magic: u32) -> Fixture {
 }
 
 #[test]
-fn r5_eh4_weak_anchor_keeps_funclet_weak() {
+fn r6_eh4_weak_anchor_keeps_funclet_strong() {
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1200);
     f.put(0x1005, &[0xc3]);
@@ -118,7 +118,7 @@ fn r5_eh4_weak_anchor_keeps_funclet_weak() {
     f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
     f.data[16..20].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
     f.ptr(0x3018, 0x1400);
-    // An incompatible pair inside the funclet must not refute its weak parent.
+    // The relocated structural anchor supplies strong conflict evidence.
     f.put(0x1400, &[0x75, 1, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
     let r = f.run(&[0x1000], r4_variant("R"));
     assert!(matches!(
@@ -127,12 +127,138 @@ fn r5_eh4_weak_anchor_keeps_funclet_weak() {
     ));
     let inherited = f.run(&[0x1000], r4_variant("R-inh"));
     assert_eq!(inherited.funclets.get(&0x1400), Some(&"SEH finally"));
-    assert!(
-        inherited.accepted.contains_key(&0x1200),
-        "{:?}",
-        inherited.refused
-    );
+    assert!(matches!(
+        inherited.refused.get(&0x1200),
+        Some(Reason::BodyInconsistent(_))
+    ));
     assert!(inherited.convergence.is_some());
+}
+
+#[test]
+fn r6_cryptor_weak_jcc_cannot_swallow_a_relocated_start() {
+    for relations in [false, true] {
+        for random in [false, true] {
+            let mut f = Fixture::new();
+            f.branch(0x1000, 0xe8, 0x1200);
+            f.put(0x1005, &[0xc3]);
+            f.put(0x1200, &[0x6a, 7]);
+            f.branch(0x1202, 0xe8, 0x1500);
+            f.put(0x1500, &[0xeb, 0xfe]); // non-returning callee
+            // 79 E8 = jns 0x11f1, swallowing the next function's E8.
+            f.put(0x1207, &[if random { 0x79 } else { 0xcc }]);
+            f.branch(0x1208, 0xe8, 0x1400);
+            f.put(0x120d, &[0xc3]);
+            f.put(0x1400, &[0xc3]);
+            f.ptr(0x3000, 0x1208);
+            let old = f.run(
+                &[0x1000],
+                Variant {
+                    relations,
+                    ..r4_variant("R-inh")
+                },
+            );
+            assert_eq!(old.accepted.contains_key(&0x1208), !random);
+            if random {
+                assert_eq!(old.refused.get(&0x1208), Some(&Reason::InsideBody(0x1200)));
+                assert!(
+                    old.refusal_instructions[&0x1208]["covering"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| {
+                            v["address"] == 0x1207 && v["bytes"] == "79e8" && v["weak"] == true
+                        }),
+                    "the diagnostic must name the charged swallowing instruction"
+                );
+            }
+            let fixed = f.run(
+                &[0x1000],
+                Variant {
+                    relations,
+                    ..r4_variant("R-inh-wo")
+                },
+            );
+            assert!(
+                fixed.accepted.contains_key(&0x1208),
+                "relocated entry lost: {:?}",
+                fixed.refused
+            );
+            assert!(
+                fixed.accepted.contains_key(&0x1400),
+                "callee must retain support"
+            );
+            assert!(fixed.convergence.is_some());
+            // Strong ownership still refuses this same relocated proposal.
+            f.put(0x1200, &[0x90; 8]);
+            let strong = f.run(
+                &[0x1000],
+                Variant {
+                    relations,
+                    ..r4_variant("R-inh-wo")
+                },
+            );
+            assert_eq!(
+                strong.refused.get(&0x1208),
+                Some(&Reason::InsideBody(0x1200))
+            );
+        }
+    }
+}
+
+#[test]
+fn r6_instruction_trace_keeps_decode_paths_separate() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0x89, 0x45, 0xe4, 0x83]);
+    let image = f.image(true);
+    let walk = Walk {
+        instructions: vec![(0x1000, 3), (0x1002, 2)],
+        runs: vec![
+            Run {
+                lo: 0x1000,
+                hi: 0x1003,
+                tail: false,
+                weak: false,
+                edge: "jcc",
+                origin: None,
+                first_call: None,
+            },
+            Run {
+                lo: 0x1002,
+                hi: 0x1004,
+                tail: false,
+                weak: true,
+                edge: "weak",
+                origin: None,
+                first_call: Some(0xff0),
+            },
+        ],
+        ..Default::default()
+    };
+    let nodes = BTreeMap::from([(
+        0x1000,
+        Node {
+            reason: Some(Reason::BodyInconsistent(0x1002)),
+            ..Default::default()
+        },
+    )]);
+    let proof = trace::refusals(
+        &image,
+        &nodes,
+        &BTreeMap::from([(0x1000, walk)]),
+        &Relations::default(),
+    );
+    let covering = proof[&0x1000]["covering"].as_array().unwrap();
+    assert_eq!(
+        covering.len(),
+        2,
+        "the weak E4 83 start must not borrow the strong MOV's byte interval"
+    );
+    assert!(
+        covering
+            .iter()
+            .filter(|w| w["weak"] == false)
+            .all(|w| w["address"] == 0x1000)
+    );
 }
 
 fn cxx_defect(field: usize, value: u32) {
