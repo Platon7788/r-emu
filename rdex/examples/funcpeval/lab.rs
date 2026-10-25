@@ -10,6 +10,24 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
+// Owner's S1 R5 amendment: the S0 denominator must resolve 1% (rule of three).
+fn g3_individual(gt: usize, s0_reported: usize) -> bool {
+    gt >= 1_000 && s0_reported >= 300
+}
+
+#[cfg(test)]
+mod tests {
+    use super::g3_individual;
+
+    #[test]
+    fn r5_g3_uses_both_gt_and_s0_denominators() {
+        assert!(!g3_individual(1_000, 4), "4-of-4 S0 belongs to the pool");
+        assert!(g3_individual(1_000, 300), "300 is judged alone");
+        assert!(!g3_individual(1_000, 299), "299 belongs to the pool");
+        assert!(!g3_individual(999, 300), "GT still needs 1000 starts");
+    }
+}
+
 /// This separate, oracle-only scan answers M5's question about *any* direct
 /// call in GT code; counting just calls reached by descent would be circular.
 fn truth_direct_targets(
@@ -195,6 +213,11 @@ pub(super) fn measure(
             "capped":r.capped,"cancelled":r.cancelled,"checkpoint_asks":r.asks,"max_table":r.max_table,
             "containment_cycle_choices":r.containment_cycles,"support_residue":r.support_residue,"seconds":began.elapsed().as_secs_f64()});
         row["convergence"] = json!(r.convergence);
+        row["g3_scope"] = json!(if g3_individual(gt.len(), baseline.len()) {
+            "image"
+        } else {
+            "small-image-pool"
+        });
         row["round_state"] = json!(r.round_state);
         row["first_proposers"] = json!(r.first_proposers);
         row["walked"] = json!(r.walked);

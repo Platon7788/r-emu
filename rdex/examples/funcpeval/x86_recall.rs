@@ -1080,7 +1080,16 @@ impl Engine<'_, '_> {
                             }
                         })
                         .or_insert((start, kind));
-                    pending.push((rva, false, false, false, false, "funclet", None));
+                    let inherited = self.variant.inherit_weak && weak;
+                    pending.push((
+                        rva,
+                        false,
+                        inherited,
+                        inherited && after_call,
+                        false,
+                        "funclet",
+                        first_call.filter(|_| inherited),
+                    ));
                 }
                 let first = self.proposals.len();
                 if offsets.immediate_size() == 4

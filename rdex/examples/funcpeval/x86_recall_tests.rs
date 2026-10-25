@@ -106,6 +106,98 @@ fn cxx_fixture(magic: u32) -> Fixture {
 }
 
 #[test]
+fn r5_eh4_weak_anchor_keeps_funclet_weak() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1200, 0xe8, 0x1500);
+    f.immediate(0x1205, 0x3000);
+    f.branch(0x120a, 0xe8, 0x1700);
+    f.put(0x120f, &[0xc3]);
+    f.put(0x1500, &[0xeb, 0xfe]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.data[16..20].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+    f.ptr(0x3018, 0x1400);
+    // An incompatible pair inside the funclet must not refute its weak parent.
+    f.put(0x1400, &[0x75, 1, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let r = f.run(&[0x1000], r4_variant("R"));
+    assert!(matches!(
+        r.refused.get(&0x1200),
+        Some(Reason::BodyInconsistent(_))
+    ));
+    let inherited = f.run(&[0x1000], r4_variant("R-inh"));
+    assert_eq!(inherited.funclets.get(&0x1400), Some(&"SEH finally"));
+    assert!(
+        inherited.accepted.contains_key(&0x1200),
+        "{:?}",
+        inherited.refused
+    );
+    assert!(inherited.convergence.is_some());
+}
+
+fn cxx_defect(field: usize, value: u32) {
+    let mut f = cxx_fixture(0x1993_0522);
+    // Keep an independent proposal when the malformed handler pointer is zero.
+    f.ptr(0x3084, 0x1500);
+    f.immediate(0x1200, 0x3000);
+    f.put(0x1205, &[0xc3]);
+    let valid = f.run(&[0x1000], r4_variant("R-inh"));
+    assert_eq!(
+        valid.cxx_eh.len(),
+        2,
+        "valid table must refuse both funclets"
+    );
+    f.data[field..field + 4].copy_from_slice(&value.to_le_bytes());
+    let invalid = f.run(&[0x1000], r4_variant("R-inh"));
+    assert!(
+        invalid.cxx_eh.is_empty(),
+        "malformed table must publish no partial refusals"
+    );
+    for target in [0x1400, 0x1500] {
+        assert!(
+            invalid.accepted.contains_key(&target),
+            "{target:x}: {:?}",
+            invalid.refused
+        );
+    }
+}
+
+#[test]
+fn r5_cxx_try_low_must_not_exceed_high() {
+    cxx_defect(0x40, 1);
+}
+
+#[test]
+fn r5_cxx_try_high_must_be_below_catch_high() {
+    cxx_defect(0x48, 0);
+}
+
+#[test]
+fn r5_cxx_catch_high_can_equal_max_state() {
+    let mut f = cxx_fixture(0x1993_0522);
+    f.immediate(0x1200, 0x3000);
+    f.put(0x1205, &[0xc3]);
+    f.data[0x48..0x4c].copy_from_slice(&2u32.to_le_bytes());
+    let valid = f.run(&[0x1000], r4_variant("R-inh"));
+    assert_eq!(valid.cxx_eh.len(), 2);
+}
+
+#[test]
+fn r5_cxx_catch_high_must_not_exceed_max_state() {
+    cxx_defect(0x48, 3);
+}
+
+#[test]
+fn r5_cxx_unwind_to_state_must_not_be_below_minus_one() {
+    cxx_defect(0x38, (-2i32) as u32);
+}
+
+#[test]
+fn r5_cxx_null_handler_invalidates_the_whole_funcinfo() {
+    cxx_defect(0x6c, 0);
+}
+
+#[test]
 fn r4_cxx_eh_requires_a_code_reference_even_for_unreached_parent() {
     for magic in 0x1993_0520..=0x1993_0522 {
         let mut f = cxx_fixture(magic);

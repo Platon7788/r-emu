@@ -88,8 +88,8 @@ pub(super) fn records(
         let count = word(image, site + 12)?;
         handlers += u64::from(count);
         if low > high
-            || high > catch
-            || catch >= states
+            || high >= catch
+            || catch > states
             || count > MAX_CXX_EH_HANDLERS
             || handlers > MAX_CXX_EH_HANDLERS_TOTAL
         {
