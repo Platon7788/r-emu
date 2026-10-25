@@ -284,7 +284,7 @@ fn budget_and_round_cut_remain_not_judged() {
     f.put(0x1200, &[0xc3]);
     for v in [
         Variant {
-            bytes: Some(5),
+            bytes: Some(20),
             ..Variant::default()
         },
         Variant {
@@ -465,7 +465,8 @@ fn known_direct_call_tail_stop_bounds_repeated_work_and_m10() {
     assert_eq!(a.accepted, b.accepted);
     assert!(a.decoded < 700);
     assert!(
-        b.decoded > a.decoded + 1000,
+        b.top_walks.iter().map(|w| w.1).sum::<u64>()
+            > a.top_walks.iter().map(|w| w.1).sum::<u64>() + 1000,
         "M10 should decode the large destination twice more"
     );
 }
@@ -508,12 +509,12 @@ fn stronger_path_reuses_the_same_walk_decode_and_budget() {
     let r = f.run(
         &[0x1000],
         Variant {
-            bytes: Some(14),
+            bytes: Some(29),
             ..Variant::default()
         },
     );
     assert!(r.accepted.contains_key(&0x1300));
-    assert_eq!(r.decoded, 14);
+    assert_eq!(r.decoded, 15);
     assert_eq!(r.cut_walks, 0);
 }
 
@@ -643,7 +644,14 @@ fn real_recursive_pair_lives_with_a_table_proposer_and_dies_with_garbage() {
     let supported = f.run(&[0x1000], Variant::default());
     assert!(supported.accepted.contains_key(&0x1400));
     assert!(supported.accepted.contains_key(&0x1500));
-    f.put(0x1205, &[0x66; 15]); // invalid decode makes 1200 a garbage proposer
+    // A later enclosing owner demotes 1200 after the recursive pair has
+    // actually been proposed/walked. Invalid-after-call is not R6(a).
+    f.branch(0x1005, 0xe8, 0x1100);
+    f.put(0x100a, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x11ff);
+    f.put(0x1105, &[0xc3]);
+    f.put(0x11ff, &[0xb8]); // 1200's call is inside mov imm32
+
     let garbage = f.run(&[0x1000], Variant::default());
     assert!(!garbage.accepted.contains_key(&0x1200));
     assert!(matches!(
@@ -666,4 +674,354 @@ fn cooperative_cancellation_is_visible() {
     assert!(r.cancelled);
     assert!(r.asks > 0);
     assert!(r.accepted.is_empty());
+}
+
+#[test]
+fn r2_fix1_round_zero_never_walks_a_refused_proposal() {
+    let mut f = Fixture::new();
+    f.ptr(0x3000, 0x1040);
+    f.put(0x1000, &[0x75, 0x3e, 0xc3]);
+    f.put(0x1040, &[0xc3]);
+    let r = f.run(&[0x1000], Variant::default());
+    assert_eq!(r.refused.get(&0x1040), Some(&Reason::InsideBody(0x1000)));
+    assert!(!r.top_walks.iter().any(|w| w.0 == 0x1040));
+}
+
+#[test]
+fn r2_fix2_round_memo_preserves_union_under_permutation() {
+    let mut f = Fixture::new();
+    for at in [0x1000u32, 0x1100] {
+        f.put(at, &[0x0f, 0x85]);
+        f.put(at + 2, &(0x1400i32 - (at + 6) as i32).to_le_bytes());
+        f.put(at + 6, &[0xc3]);
+    }
+    f.put(0x1400, &[0x90; 200]);
+    f.put(0x14c8, &[0xc3]);
+    let a = f.run(&[0x1000, 0x1100], Variant::default());
+    for reverse in [false, true] {
+        let b = f.run(
+            &[0x1000, 0x1100],
+            Variant {
+                memo: false,
+                reverse,
+                ..Default::default()
+            },
+        );
+        let c = f.run(
+            &[0x1000, 0x1100],
+            Variant {
+                reverse,
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.accepted, b.accepted);
+        assert_eq!(a.refused, b.refused);
+        assert_eq!(a.accepted, c.accepted);
+        assert_eq!(a.refused, c.refused);
+        assert_eq!(a.decoded, c.decoded);
+        assert!(a.decoded + 150 < b.decoded);
+    }
+}
+
+#[test]
+fn r2_fix3_dead_owner_releases_an_unwalked_start() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.branch(0x1005, 0xe8, 0x1100);
+    f.put(0x100a, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1150);
+    f.put(0x1105, &[0xc3]);
+    // The proposal arrives after 1200 has already claimed the target, but
+    // before 11ff's later walk refutes 1200. Thus 1240 is still unwalked.
+    f.immediate(0x1150, 0x1240);
+    f.branch(0x1155, 0xe8, 0x11ff);
+    f.put(0x115a, &[0xc3]);
+    f.put(0x11ff, &[0xb8, 0x75, 0x3e, 0xc3, 0x90, 0xc3]);
+    f.branch(0x1240, 0xe8, 0x1500);
+    f.put(0x1245, &[0xc3]);
+    f.put(0x1500, &[0xc3]);
+    let a = f.run(&[0x1000], Variant::default());
+    assert!(!a.accepted.contains_key(&0x1200));
+    assert!(
+        a.accepted.contains_key(&0x1240),
+        "unwalked candidate must be judged again"
+    );
+    assert!(
+        a.accepted.contains_key(&0x1500),
+        "revived owner must actually be walked"
+    );
+}
+
+#[test]
+fn r2_fix4_invalid_on_an_arm_is_local_but_strong_entry_is_bad() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0x75, 0x3e]);
+    f.branch(0x1202, 0xe8, 0x1500);
+    f.put(0x1207, &[0xc3]);
+    f.put(0x1240, &[0x66; 15]);
+    f.put(0x1500, &[0xc3]);
+    let a = f.run(&[0x1000], Variant::default());
+    assert!(a.accepted.contains_key(&0x1200));
+    assert!(a.accepted.contains_key(&0x1500));
+    f.put(0x1200, &[0x66; 15]);
+    let invalid = f.run(&[0x1000], Variant::default());
+    assert_eq!(invalid.rule.get(&0x1200), Some(&"R6(a)"));
+    assert!(matches!(
+        invalid.refused.get(&0x1200),
+        Some(Reason::BodyInconsistent(0x1200))
+    ));
+}
+
+#[test]
+fn r2_fix5_overlap_blames_the_misaligned_decode_only() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.branch(0x1005, 0xe8, 0x1201);
+    f.put(0x100a, &[0xc3]);
+    f.put(0x1200, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let a = f.run(&[0x1000], Variant::default());
+    assert!(a.accepted.contains_key(&0x1200));
+    assert_eq!(a.refused.get(&0x1201), Some(&Reason::Overlap(0x1200)));
+    let b = f.run(
+        &[0x1000],
+        Variant {
+            reverse: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(a.accepted, b.accepted);
+    assert_eq!(a.refused, b.refused);
+}
+
+#[test]
+fn r2_fix6_r9_resets_at_a_branch_target_discovered_later() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0x75, 0x2e]);
+    f.branch(0x1002, 0xe8, 0x1300);
+    f.immediate(0x1007, 0x1400);
+    f.immediate(0x100c, 0x1500);
+    f.ptr(0x1011, 0x1600);
+    f.put(0x1030, &[0xeb, 0xda]); // backwards edge to 100c
+    for at in [0x1300, 0x1400, 0x1500, 0x1600] {
+        f.put(at, &[0xc3]);
+    }
+    let a = f.run(&[0x1000], Variant::default());
+    assert!(a.accepted.contains_key(&0x1400));
+    assert!(!a.accepted.contains_key(&0x1500));
+}
+
+#[test]
+fn r2_fix7_auxiliary_decodes_are_charged_and_reason_is_specific() {
+    let mut f = Fixture::new();
+    f.ptr(0x3000, 0x1200);
+    f.branch(0x1200, 0xe9, 0x1300);
+    f.put(0x1300, &[0xc3]);
+    f.put(0x1000, &[0xc3]);
+    let a = f.run(&[0x1000], Variant::default());
+    assert_eq!(
+        a.refused.get(&0x1200),
+        Some(&Reason::JumpThunkTarget(0x1300))
+    );
+    assert!(
+        a.round_bytes
+            .iter()
+            .map(|r| r.get("auxiliary").copied().unwrap_or(0))
+            .sum::<u64>()
+            >= 6
+    );
+    assert_eq!(
+        a.decoded,
+        a.round_bytes.iter().flat_map(|r| r.values()).sum::<u64>()
+    );
+    let b = f.run(
+        &[0x1000],
+        Variant {
+            bytes: Some(14),
+            ..Default::default()
+        },
+    );
+    assert_eq!(b.rounds, 0);
+}
+
+#[test]
+fn r2_fix8_eh4_unreached_parent_and_unreferenced_lookalike() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    f.data[16..20].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+    f.ptr(0x3018, 0x1400);
+    let no_ref = f.run(&[0x1000], Variant::default());
+    assert!(no_ref.accepted.contains_key(&0x1400));
+    f.immediate(0x1200, 0x3000);
+    f.put(0x1205, &[0xc3]);
+    let anchored = f.run(&[0x1000], Variant::default());
+    assert_eq!(
+        anchored.refused.get(&0x1400),
+        Some(&Reason::ScopeFunclet(0x3000))
+    );
+    assert!(
+        !anchored
+            .top_walks
+            .iter()
+            .any(|w| w.0 == 0x1200 || w.0 == 0x1400)
+    );
+    assert_eq!(anchored.rule.get(&0x1400), Some(&"R2"));
+}
+
+#[test]
+fn m8_branch_entry_into_after_call_code_is_strong() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0x75, 5]);
+    f.branch(0x1002, 0xe8, 0x1300);
+    f.put(0x1007, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1007);
+    f.put(0x1105, &[0xc3]);
+    f.put(0x1300, &[0xc3]);
+    for weak_evidence in [true, false] {
+        let a = f.run(
+            &[0x1000, 0x1100],
+            Variant {
+                weak_after_call: true,
+                weak_evidence,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !a.accepted.contains_key(&0x1007),
+            "a branch entry defeats after-call-only ownership"
+        );
+    }
+}
+
+#[test]
+fn w_excludes_weak_instructions_from_overlap_evidence() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1300);
+    f.put(0x1005, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    f.branch(0x1100, 0xe8, 0x1006);
+    f.put(0x1105, &[0xc3]);
+    f.put(0x1300, &[0xc3]);
+    let m = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            weak_after_call: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(m.refused.get(&0x1006), Some(&Reason::Overlap(0x1005)));
+    let w = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            weak_after_call: true,
+            weak_evidence: false,
+            ..Default::default()
+        },
+    );
+    assert!(w.accepted.contains_key(&0x1006));
+}
+
+#[test]
+fn r2_fix7_invalid_last_decode_keeps_its_rule_instead_of_budget_reason() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0x90]);
+    f.put(0x1201, &[0x66; 15]);
+    let r = f.run(
+        &[0x1000],
+        Variant {
+            bytes: Some(23),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.decoded, 23);
+    assert_eq!(
+        r.refused.get(&0x1200),
+        Some(&Reason::BodyInconsistent(0x1201))
+    );
+    assert_eq!(r.rule.get(&0x1200), Some(&"R6(a)"));
+}
+
+#[test]
+fn r2_fix5_overlap_beats_insidebody_from_another_live_owner() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0x0f, 0x85]);
+    f.put(0x1002, &(0x1201i32 - 0x1006).to_le_bytes());
+    f.branch(0x1006, 0xe8, 0x1200);
+    f.branch(0x100b, 0xe8, 0x1201);
+    f.put(0x1010, &[0xc3]);
+    f.put(0x1200, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let r = f.run(&[0x1000], Variant::default());
+    assert!(r.accepted.contains_key(&0x1200));
+    assert_eq!(r.refused.get(&0x1201), Some(&Reason::Overlap(0x1200)));
+}
+
+#[test]
+fn relation_memo_matches_uncached_live_geometry_and_avoids_rescans() {
+    for in_code in [false, true] {
+        let mut f = table_fixture(in_code);
+        f.put(0x1100, &[0x75, 5]);
+        f.branch(0x1102, 0xe8, 0x1600);
+        f.put(0x1107, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+        f.branch(0x1600, 0xe8, 0x1108);
+        f.put(0x1605, &[0xc3]);
+        for variant in variants().into_iter().filter(|v| !v.withhold_cf) {
+            for reverse in [false, true] {
+                let cached = f.run(&[0x1000, 0x1100], Variant { reverse, ..variant });
+                let old = f.run(
+                    &[0x1000, 0x1100],
+                    Variant {
+                        relations: false,
+                        reverse,
+                        ..variant
+                    },
+                );
+                assert_eq!(cached.accepted, old.accepted);
+                assert_eq!(cached.refused, old.refused);
+                assert_eq!(cached.decoded, old.decoded);
+                assert_eq!(cached.unique_bytes, old.unique_bytes);
+                assert_eq!(cached.round_bytes, old.round_bytes);
+                assert_eq!(cached.jump_demotions, old.jump_demotions);
+                assert_eq!(cached.rule, old.rule);
+                assert!(cached.relation_instruction_scans < old.relation_instruction_scans);
+            }
+        }
+    }
+}
+
+#[test]
+fn w_weak_decode_cannot_refute_its_own_start_through_a_conflict() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1206);
+    f.put(0x1105, &[0xc3]);
+    f.branch(0x1200, 0xe8, 0x1300);
+    f.put(0x1205, &[0x66, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    f.put(0x1300, &[0xc3]);
+    let m = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            weak_after_call: true,
+            ..Default::default()
+        },
+    );
+    assert!(m.accepted.contains_key(&0x1200));
+    assert!(!m.accepted.contains_key(&0x1206));
+    let w = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            weak_after_call: true,
+            weak_evidence: false,
+            ..Default::default()
+        },
+    );
+    assert!(w.accepted.contains_key(&0x1206));
+    assert!(
+        w.accepted.contains_key(&0x1200),
+        "weak decode at 1209 is not evidence against its owner"
+    );
+    assert!(w.accepted.contains_key(&0x1300));
 }

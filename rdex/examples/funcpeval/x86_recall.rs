@@ -10,7 +10,7 @@ use rdex::limits::{
 };
 use rdex::pe_image::PeImage;
 use rdex::pe_seeds::EntryKind;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 // S1 experimental ceilings, not promotion thresholds. The report records cuts
 // and measured maxima; S2 must settle registry values before connecting this.
@@ -23,6 +23,9 @@ pub(super) struct Variant {
     pub name: &'static str,
     pub tail_all: bool,
     pub weak_after_call: bool,
+    pub weak_evidence: bool,
+    pub memo: bool,
+    pub relations: bool,
     pub stop_any: bool,
     pub withhold_cf: bool,
     // Mutation seams: each has a named negative-control test.
@@ -44,6 +47,9 @@ impl Default for Variant {
             name: "C",
             tail_all: false,
             weak_after_call: false,
+            weak_evidence: true,
+            memo: true,
+            relations: true,
             stop_any: false,
             withhold_cf: false,
             follow_jcc: true,
@@ -69,13 +75,19 @@ pub(super) fn variants() -> Vec<Variant> {
             ..Variant::default()
         },
         Variant {
-            name: "after-call-weak",
+            name: "M-8",
             weak_after_call: true,
             ..Variant::default()
         },
         Variant {
             name: "tail-stop-any",
             stop_any: true,
+            ..Variant::default()
+        },
+        Variant {
+            name: "W",
+            weak_after_call: true,
+            weak_evidence: false,
             ..Variant::default()
         },
         Variant {
@@ -135,11 +147,13 @@ struct Node {
     sources: BTreeSet<Source>,
     call_like: bool,
     accepted: bool,
+    viable: bool,
     reason: Option<Reason>,
 }
 
 #[derive(Clone, Debug)]
 struct Proposal {
+    owner: Option<u32>,
     target: u32,
     site: u32,
     source: Source,
@@ -155,31 +169,245 @@ struct Run {
     hi: u32,
     tail: bool,
     weak: bool,
+    edge: &'static str,
 }
 
 #[derive(Default)]
 struct Walk {
     runs: Vec<Run>,
     bad: Option<u32>,
+    bad_rule: Option<&'static str>,
+    self_bad: Option<u32>,
     cut: bool,
+    instructions: Vec<(u32, u8)>,
+    bytes: u64,
 }
 
 impl Walk {
-    fn cover(&mut self, lo: u32, hi: u32, tail: bool, weak: bool) {
+    fn cover(&mut self, lo: u32, hi: u32, tail: bool, weak: bool, edge: &'static str) {
         if let Some(last) = self.runs.last_mut()
             && last.hi == lo
             && last.tail == tail
             && last.weak == weak
+            && last.edge == edge
         {
             last.hi = hi;
         } else {
-            self.runs.push(Run { lo, hi, tail, weak });
+            self.runs.push(Run {
+                lo,
+                hi,
+                tail,
+                weak,
+                edge,
+            });
         }
     }
 }
 
-/// Four independent bits per *present executable byte*: instruction starts,
-/// instruction interiors, earlier-round data and HIGHLOW sites. No allocation
+#[derive(Default)]
+struct RelationSpan {
+    len: u8,
+    // Per-walk ownership is retained. Weakness is unioned within that walk,
+    // never across owners; live-owner filtering happens at judgement.
+    owners: Vec<(u32, bool)>,
+}
+
+/// Geometry is immutable once a walk has finished. Index new walks/targets
+/// once, then filter the cached potential edges by this judgement's live
+/// owners. This caches no acceptance, support or source-eligibility decision.
+#[derive(Default)]
+struct Relations {
+    nodes: HashSet<u32>,
+    walks: HashSet<u32>,
+    spans: BTreeMap<u32, RelationSpan>,
+    ownership: BTreeMap<(u32, u32), (bool, bool)>,
+    alignment: BTreeMap<(u32, u32), Reason>,
+    scans: u64,
+}
+impl Relations {
+    fn own(&mut self, owner: u32, target: u32, tail: bool, weak: bool) {
+        self.ownership
+            .entry((owner, target))
+            .and_modify(|v| {
+                v.0 &= tail;
+                v.1 &= weak;
+            })
+            .or_insert((tail, weak));
+    }
+    fn align(&mut self, owner: u32, target: u32, reason: Reason) {
+        self.alignment
+            .entry((owner, target))
+            .and_modify(|old| match (&*old, &reason) {
+                (Reason::Overlap(a), Reason::Overlap(b)) if b > a => *old = reason.clone(),
+                (Reason::BodyInconsistent(_), Reason::Overlap(_)) => *old = reason.clone(),
+                (Reason::BodyInconsistent(a), Reason::BodyInconsistent(b)) if b < a => {
+                    *old = reason.clone()
+                }
+                _ => {}
+            })
+            .or_insert(reason);
+    }
+    fn sync(
+        &mut self,
+        nodes: &BTreeMap<u32, Node>,
+        walks: &BTreeMap<u32, Walk>,
+        weak_evidence: bool,
+        cp: &mut Checkpoint<'_>,
+    ) {
+        if self.nodes.len() == nodes.len() && self.walks.len() == walks.len() {
+            return;
+        }
+        let new_nodes: BTreeSet<_> = nodes
+            .keys()
+            .copied()
+            .filter(|at| !self.nodes.contains(at))
+            .collect();
+        let new_targets: BTreeSet<_> = new_nodes
+            .iter()
+            .copied()
+            .filter(|at| !nodes[at].table)
+            .collect();
+        for (&owner, walk) in walks
+            .iter()
+            .filter(|(at, _)| !self.walks.contains(at))
+            .collect::<Vec<_>>()
+        {
+            for run in &walk.runs {
+                if cp.tick() {
+                    return;
+                }
+                for (&target, node) in nodes.range(run.lo..run.hi) {
+                    if cp.tick() {
+                        return;
+                    }
+                    if target != owner && !node.table {
+                        self.own(owner, target, run.tail, run.weak);
+                    }
+                }
+            }
+            let strong = if weak_evidence {
+                Vec::new()
+            } else {
+                merge_ranges(
+                    walk.runs
+                        .iter()
+                        .filter(|r| !r.weak)
+                        .map(|r| (r.lo, r.hi))
+                        .collect(),
+                )
+            };
+            for &(at, len) in &walk.instructions {
+                if cp.tick() {
+                    return;
+                }
+                self.scans += 1;
+                let evidence = weak_evidence || in_data(&strong, at);
+                if evidence {
+                    for (&target, node) in nodes.range(at + 1..at + u32::from(len)) {
+                        if target != owner && !node.table {
+                            self.align(owner, target, Reason::Overlap(at));
+                        }
+                    }
+                }
+                let mut edges = Vec::new();
+                if evidence {
+                    for (&bad, span) in self.spans.range(at + 1..at + u32::from(len)) {
+                        for &(other, usable) in &span.owners {
+                            if cp.tick() {
+                                return;
+                            }
+                            // W excludes weak participants on both sides.
+                            if !usable {
+                                continue;
+                            }
+                            if !nodes[&other].table {
+                                edges.push((owner, other, Reason::BodyInconsistent(bad)));
+                            }
+                        }
+                    }
+                }
+                if evidence {
+                    for (&before, span) in self.spans.range(at.saturating_sub(14)..at) {
+                        if before + u32::from(span.len) <= at {
+                            continue;
+                        }
+                        for &(other, usable) in &span.owners {
+                            if cp.tick() {
+                                return;
+                            }
+                            if usable && !nodes[&owner].table {
+                                edges.push((other, owner, Reason::BodyInconsistent(at)));
+                            }
+                        }
+                    }
+                }
+                for (q, p, reason) in edges {
+                    if cp.tick() {
+                        return;
+                    }
+                    self.align(q, p, reason);
+                }
+                self.spans
+                    .entry(at)
+                    .or_insert_with(|| RelationSpan {
+                        len,
+                        owners: Vec::new(),
+                    })
+                    .owners
+                    .push((owner, evidence));
+            }
+            self.walks.insert(owner);
+        }
+        if !new_targets.is_empty() {
+            // New starts can lie inside old walks; backfill them in one range
+            // join over the old runs, not one whole-body scan per target.
+            for (&owner, walk) in walks {
+                for run in &walk.runs {
+                    if cp.tick() {
+                        return;
+                    }
+                    for &target in new_targets.range(run.lo..run.hi) {
+                        if cp.tick() {
+                            return;
+                        }
+                        if target != owner {
+                            self.own(owner, target, run.tail, run.weak);
+                        }
+                    }
+                }
+            }
+            for &target in &new_targets {
+                if cp.tick() {
+                    return;
+                }
+                let mut edges = Vec::new();
+                for (&at, span) in self.spans.range(target.saturating_sub(14)..target) {
+                    if at + u32::from(span.len) <= target {
+                        continue;
+                    }
+                    for &(owner, usable) in &span.owners {
+                        if cp.tick() {
+                            return;
+                        }
+                        if usable && owner != target {
+                            edges.push((owner, target, Reason::Overlap(at)));
+                        }
+                    }
+                }
+                for (q, p, reason) in edges {
+                    if cp.tick() {
+                        return;
+                    }
+                    self.align(q, p, reason);
+                }
+            }
+        }
+        self.nodes.extend(new_nodes);
+    }
+}
+
+/// Byte flags over *present executable bytes*: unique decode-window bytes,
+/// a reserved slot, earlier-round data and HIGHLOW sites. No allocation
 /// proportional to a hostile SizeOfImage; holes/zero fill are not allocated.
 struct Bits {
     runs: Vec<(u32, u32, Vec<[u64; 4]>)>,
@@ -211,29 +439,19 @@ impl Bits {
             }
         })
     }
-    fn set(&mut self, at: u32, bit: usize) {
+    fn set(&mut self, at: u32, bit: usize) -> bool {
         let i = self.runs.partition_point(|r| r.1 <= at);
         if let Some((lo, hi, words)) = self.runs.get_mut(i)
             && at >= *lo
             && at < *hi
         {
             let n = (at - *lo) as usize;
-            words[n / 64][bit] |= 1 << (n % 64);
+            let mask = 1 << (n % 64);
+            let fresh = words[n / 64][bit] & mask == 0;
+            words[n / 64][bit] |= mask;
+            return fresh;
         }
-    }
-    fn conflicts(&self) -> Vec<u32> {
-        let mut out = Vec::new();
-        for (lo, _, words) in &self.runs {
-            for (i, word) in words.iter().enumerate() {
-                let mut v = word[0] & word[1];
-                while v != 0 {
-                    let b = v.trailing_zeros();
-                    out.push(lo + (i * 64) as u32 + b);
-                    v &= v - 1;
-                }
-            }
-        }
-        out
+        false
     }
 }
 
@@ -277,6 +495,13 @@ pub(super) struct ResultSet {
     pub max_table: usize,
     pub containment_cycles: usize,
     pub support_residue: usize,
+    pub unique_bytes: u64,
+    pub relation_instruction_scans: u64,
+    pub round_bytes: Vec<BTreeMap<&'static str, u64>>,
+    pub top_walks: Vec<(u32, u64)>,
+    pub inside_edges: BTreeMap<u32, &'static str>,
+    pub eh4: BTreeSet<u32>,
+    pub rule: BTreeMap<u32, &'static str>,
 }
 
 fn decode(image: &PeImage, at: u32) -> Option<(Instruction, iced_x86::ConstantOffsets)> {
@@ -357,9 +582,169 @@ struct Engine<'a, 'p> {
     direct_targets: BTreeSet<u32>,
     jump_refusals: BTreeSet<u32>,
     branch_targets: BTreeSet<u32>,
+    memo: HashMap<u32, Option<(Instruction, iced_x86::ConstantOffsets)>>,
+    tables: HashMap<u32, Vec<u32>>,
+    unique_bytes: u64,
+    round_bytes: Vec<BTreeMap<&'static str, u64>>,
+    eh4: BTreeMap<u32, u32>,
+    inside_edges: BTreeMap<u32, &'static str>,
+    relations: Relations,
+    relation_instruction_scans: u64,
+    cycle_choices: usize,
+    support_residue: usize,
 }
 
 impl Engine<'_, '_> {
+    // All instruction readers, including proposal/anchor checks, share this
+    // round's memo and accounting. Per-walk visited is deliberately separate.
+    fn instruction(&mut self, at: u32) -> Option<(Instruction, iced_x86::ConstantOffsets)> {
+        if self.variant.memo
+            && let Some(value) = self.memo.get(&at)
+        {
+            return *value;
+        }
+        if self.left < 15 {
+            return None;
+        }
+        let value = decode(self.image, at);
+        let bytes = value.map_or(15, |(i, _)| i.len() as u64);
+        {
+            self.left -= bytes;
+            self.decoded += bytes;
+            *self
+                .round_bytes
+                .last_mut()
+                .unwrap()
+                .entry("auxiliary")
+                .or_default() += bytes;
+            for byte in at..at.saturating_add(bytes as u32) {
+                if self.bits.set(byte, 0) {
+                    self.unique_bytes += 1;
+                }
+            }
+        }
+        if self.variant.memo {
+            self.memo.insert(at, value);
+        }
+        value
+    }
+
+    // R2 refusal-only scan: relocation operands, never GT or a prologue scan.
+    // Trying the four possible operand offsets also admits mov reg,imm32 and
+    // prefixed immediates, while checking iced's exact operand offset/width.
+    fn eh4_tables(&mut self) {
+        let sites: Vec<_> = self
+            .reloc
+            .iter()
+            .copied()
+            .filter(|&site| self.image.is_code_rva(site))
+            .collect();
+        let mut referenced = BTreeSet::new();
+        for site in sites {
+            if self.checkpoint.tick() || self.left < 15 {
+                break;
+            }
+            let Some(table) = pointer(self.image, site) else {
+                continue;
+            };
+            if !self.image.sections().iter().any(|s| {
+                s.rva <= table && table < s.end_rva() && s.characteristics & 0xA000_0000 == 0
+            }) {
+                continue;
+            }
+            for delta in 1..=11 {
+                let Some(at) = site.checked_sub(delta) else {
+                    continue;
+                };
+                if let Some((_, offsets)) = self.instruction(at)
+                    && offsets.immediate_size() == 4
+                    && offsets.immediate_offset() as u32 == delta
+                {
+                    referenced.insert(table);
+                    break;
+                }
+            }
+        }
+        for table in referenced {
+            for (at, _) in self.eh4_records(table) {
+                self.eh4.entry(at).or_insert(table);
+            }
+        }
+    }
+
+    fn eh4_records(&mut self, table: u32) -> Vec<(u32, &'static str)> {
+        if let Some(cached) = self.scope_cache.get(&table) {
+            return cached.clone();
+        }
+        let mut result = Vec::new();
+        let Some(section) = self.image.sections().iter().find(|s| {
+            s.rva <= table && table < s.end_rva() && s.characteristics & 0xA000_0000 == 0
+        }) else {
+            return result;
+        };
+        // The header occupies all sixteen bytes even when the GS cookie is
+        // absent (-2). Offsets are signed stack-frame offsets, not pointers.
+        if table
+            .checked_add(16)
+            .is_none_or(|end| end > section.end_rva())
+            || self
+                .image
+                .image()
+                .get(table as usize..table as usize + 16)
+                .is_none()
+        {
+            return result;
+        }
+        for n in 0..MAX_SCOPE {
+            if self.checkpoint.tick() || self.scopes_read >= MAX_SCOPE_RECORDS_PER_IMAGE {
+                break;
+            }
+            self.scopes_read += 1;
+            let Some(at) = table.checked_add(16 + n as u32 * 12) else {
+                break;
+            };
+            if at.checked_add(12).is_none_or(|end| end > section.end_rva()) {
+                break;
+            }
+            let Some(bytes) = self.image.image().read_array::<12>(at as usize) else {
+                break;
+            };
+            let level = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            if level != 0xffff_fffe && level >= n as u32 {
+                break;
+            }
+            let Some(handler) = pointer(self.image, at + 8).filter(|&r| self.image.is_code_rva(r))
+            else {
+                break;
+            };
+            if !self.reloc.contains(&(at + 8)) {
+                break;
+            }
+            let filter = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            if filter != 0 {
+                let Some(filter) =
+                    pointer(self.image, at + 4).filter(|&r| self.image.is_code_rva(r))
+                else {
+                    break;
+                };
+                if !self.reloc.contains(&(at + 4)) {
+                    break;
+                }
+                result.push((filter, "SEH filter"));
+            }
+            result.push((
+                handler,
+                if filter == 0 {
+                    "SEH finally"
+                } else {
+                    "SEH handler"
+                },
+            ));
+        }
+        self.scope_cache.insert(table, result.clone());
+        result
+    }
+
     fn propose(&mut self, mut p: Proposal) {
         let mut seen = BTreeSet::new();
         loop {
@@ -370,15 +755,21 @@ impl Engine<'_, '_> {
                 self.capped = true;
                 break;
             }
-            let node = self.nodes.entry(p.target).or_default();
-            if node.table {
+            if self.nodes.entry(p.target).or_default().table {
                 break;
             }
-            if let Some((i, _)) = decode(self.image, p.target)
+            if let Some(&table) = self.eh4.get(&p.target) {
+                let node = self.nodes.get_mut(&p.target).unwrap();
+                node.reason = Some(Reason::ScopeFunclet(table));
+                node.sources.insert(p.source);
+                break;
+            }
+            if let Some((i, _)) = self.instruction(p.target)
                 && i.mnemonic() == Mnemonic::Jmp
                 && i.len() == 5
                 && let Some(target) = near(self.image, &i)
             {
+                let node = self.nodes.get_mut(&p.target).unwrap();
                 node.reason = Some(Reason::JumpThunkTarget(target));
                 node.sources.insert(p.source);
                 p.target = target;
@@ -405,7 +796,7 @@ impl Engine<'_, '_> {
             if self.checkpoint.tick() {
                 break;
             }
-            let Some((i, _)) = decode(self.image, cursor) else {
+            let Some((i, _)) = self.instruction(cursor) else {
                 break;
             };
             if i.segment_prefix() == Register::FS && i.memory_displacement64() == 0 {
@@ -482,7 +873,7 @@ impl Engine<'_, '_> {
         if s.characteristics & 0xA000_0000 != 0 {
             return Vec::new();
         }
-        let Some((following, off)) = decode(self.image, next) else {
+        let Some((following, off)) = self.instruction(next) else {
             return Vec::new();
         };
         let callee = if following.flow_control() == FlowControl::Call {
@@ -501,67 +892,23 @@ impl Engine<'_, '_> {
         if let Some(cached) = self.scope_cache.get(&target) {
             return cached.clone();
         }
-        let mut result = Vec::new();
-        for n in 0..MAX_SCOPE {
-            if self.checkpoint.tick() || self.scopes_read >= MAX_SCOPE_RECORDS_PER_IMAGE {
-                break;
-            }
-            self.scopes_read += 1;
-            let Some(at) = target.checked_add(16 + 12 * n as u32) else {
-                break;
-            };
-            if at.checked_add(12).is_none_or(|end| end > s.end_rva()) {
-                break;
-            }
-            let Some(bytes) = self.image.image().read_array::<12>(at as usize) else {
-                break;
-            };
-            let level = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-            if level < 0xffff_fffe && level >= n as u32 {
-                break;
-            }
-            let Some(handler) = pointer(self.image, at + 8).filter(|r| self.image.is_code_rva(*r))
-            else {
-                break;
-            };
-            if !self.reloc.contains(&(at + 8)) {
-                break;
-            }
-            let filter = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-            if filter != 0 {
-                let Some(filter) =
-                    pointer(self.image, at + 4).filter(|r| self.image.is_code_rva(*r))
-                else {
-                    break;
-                };
-                if !self.reloc.contains(&(at + 4)) {
-                    break;
-                }
-                result.push((filter, "SEH filter"));
-            }
-            result.push((
-                handler,
-                if filter == 0 {
-                    "SEH finally"
-                } else {
-                    "SEH handler"
-                },
-            ));
-        }
-        self.scope_cache.insert(target, result.clone());
-        result
+        self.eh4_records(target)
     }
 
     fn walk(&mut self, start: u32, known: &BTreeMap<u32, bool>) -> Walk {
         let mut walk = Walk::default();
         let begin_proposals = self.proposals.len();
-        let mut pending = vec![(start, false, false)];
-        // A per-walk visited lattice: revisiting with stronger ownership or
-        // a call-free path must still propagate that stronger fact.
-        let mut visited: HashMap<u32, u8> = HashMap::new();
-        let mut decoded: HashMap<u32, (Instruction, iced_x86::ConstantOffsets)> = HashMap::new();
+        let mut pending = vec![(start, false, false, false, true, "fall-through")];
+        // Per-walk visited keeps tail, M-8 weakness, R9 call-fall history and
+        // R6 strong-path state separate. A stronger state must propagate.
+        let mut visited: HashMap<u32, u16> = HashMap::new();
+        let mut decoded = BTreeSet::new();
         let mut local = 0u64;
-        while let Some((mut at, mut tail, mut weak)) = pending.pop() {
+        let mut local_targets = BTreeSet::new();
+        let mut violations = Vec::new();
+        while let Some((mut at, mut tail, mut weak, mut after_call, mut strong, mut edge)) =
+            pending.pop()
+        {
             let mut segment: Vec<usize> = Vec::new();
             loop {
                 if self.checkpoint.tick() {
@@ -574,36 +921,60 @@ impl Engine<'_, '_> {
                 if in_data(&self.data, at) || !self.image.is_code_rva(at) {
                     break;
                 }
-                let state_index = (tail as usize) * 2 + weak as usize;
+                let state_index = (tail as usize) * 8
+                    + (weak as usize) * 4
+                    + (after_call as usize) * 2
+                    + usize::from(!strong);
                 let state = 1 << state_index;
                 let seen = visited.entry(at).or_default();
                 // owned/call-free dominates tail/after-call. Propagate a
                 // stronger state when necessary, never a weaker duplicate.
-                if *seen & [1, 3, 5, 15][state_index] != 0 {
+                if *seen
+                    & [
+                        1, 3, 5, 15, 17, 51, 85, 255, 257, 771, 1285, 3855, 4369, 13107, 21845,
+                        65535,
+                    ][state_index]
+                    != 0
+                {
                     break;
                 }
                 *seen |= state;
-                let (i, offsets, fresh) = if let Some(&(i, offsets)) = decoded.get(&at) {
-                    (i, offsets, false)
-                } else if let Some((i, offsets)) = decode(self.image, at) {
-                    (i, offsets, true)
-                } else {
-                    walk.bad.get_or_insert(at);
-                    break;
-                };
-                let len = i.len() as u32;
-                if fresh
-                    && (local + u64::from(len) > u64::from(MAX_FUNCTION_DECODE_BYTES)
-                        || self.left < u64::from(len))
-                {
+                let fresh = decoded.insert(at);
+                if fresh && (local + 15 > u64::from(MAX_FUNCTION_DECODE_BYTES) || self.left < 15) {
                     walk.cut = true;
                     break;
                 }
+                let before = self.decoded;
+                let Some((i, offsets)) = self.instruction(at) else {
+                    // Exhaustion must not overwrite an invalid decode that
+                    // actually ran and spent the last available bytes.
+                    let ran = self.decoded != before || self.memo.contains_key(&at);
+                    if !ran {
+                        walk.cut = true;
+                    } else if strong {
+                        walk.bad.get_or_insert(at);
+                        walk.bad_rule.get_or_insert("R6(a)");
+                    }
+                    break;
+                };
+                let len = i.len() as u32;
                 if fresh {
-                    decoded.insert(at, (i, offsets));
                     local += u64::from(len);
-                    self.left -= u64::from(len);
-                    self.decoded += u64::from(len);
+                    walk.instructions.push((at, len as u8));
+                }
+                let charge = self.decoded - before;
+                if charge != 0 {
+                    let stats = self.round_bytes.last_mut().unwrap();
+                    *stats.entry("auxiliary").or_default() -= charge;
+                    *stats
+                        .entry(if weak {
+                            "weak"
+                        } else if tail {
+                            "tail"
+                        } else {
+                            "owned"
+                        })
+                        .or_default() += charge;
                 }
                 let next = at + len;
                 let mut inconsistent = false;
@@ -621,20 +992,22 @@ impl Engine<'_, '_> {
                     }
                 }
                 if self.variant.r9 && inconsistent {
-                    for &p in &segment {
-                        self.proposals[p].valid = false;
+                    if fresh {
+                        walk.instructions.pop();
                     }
-                    if !weak {
+                    violations.push((at, segment.clone()));
+                    if !after_call {
                         walk.bad.get_or_insert(at);
+                        walk.bad_rule.get_or_insert("R9");
                     }
                     break;
                 }
-                // A rejected decode cannot refute another start's alignment.
-                self.bits.set(at, 0);
-                for b in at + 1..next {
-                    self.bits.set(b, 1);
+                // Publish only R9-consistent instructions in this walk. Global
+                // overlap evidence is reconstructed from live owners at judgement.
+                walk.cover(at, next, tail, weak, edge);
+                if local_targets.contains(&at) {
+                    segment.clear();
                 }
-                walk.cover(at, next, tail, weak);
                 if i.mnemonic() == Mnemonic::Hlt {
                     break;
                 }
@@ -647,7 +1020,7 @@ impl Engine<'_, '_> {
                             }
                         })
                         .or_insert((start, kind));
-                    pending.push((rva, false, false));
+                    pending.push((rva, false, false, false, false, "funclet"));
                 }
                 let first = self.proposals.len();
                 if offsets.immediate_size() == 4
@@ -658,6 +1031,7 @@ impl Engine<'_, '_> {
                         && let Some(target) = pointer(self.image, site)
                     {
                         self.propose(Proposal {
+                            owner: Some(start),
                             target,
                             site,
                             source: Source::CodeImmediate,
@@ -675,6 +1049,7 @@ impl Engine<'_, '_> {
                         {
                             self.direct_targets.insert(target);
                             self.propose(Proposal {
+                                owner: Some(start),
                                 target,
                                 site: at,
                                 source: Source::DirectCall,
@@ -688,21 +1063,29 @@ impl Engine<'_, '_> {
                         // Call fall-through starts a local R9 refusal region.
                         segment.clear();
                         weak = true;
+                        after_call = true;
+                        strong = false;
+                        edge = "weak";
                         at = next;
                     }
                     FlowControl::IndirectCall => {
                         segment.clear();
                         weak = true;
+                        after_call = true;
+                        strong = false;
+                        edge = "weak";
                         at = next;
                     }
                     FlowControl::ConditionalBranch => {
                         if let Some(target) = near(self.image, &i) {
                             self.branch_targets.insert(target);
+                            local_targets.insert(target);
                             if self.variant.follow_jcc {
-                                pending.push((target, tail, weak));
+                                pending.push((target, tail, false, after_call, false, "jcc"));
                             }
                         }
                         segment.extend(first..self.proposals.len());
+                        strong = false;
                         at = next;
                     }
                     FlowControl::UnconditionalBranch => {
@@ -710,6 +1093,7 @@ impl Engine<'_, '_> {
                             break;
                         };
                         self.branch_targets.insert(target);
+                        local_targets.insert(target);
                         if i.len() == 5 {
                             if self.variant.stop_tail
                                 && known
@@ -720,7 +1104,18 @@ impl Engine<'_, '_> {
                             }
                             tail = true;
                         }
-                        pending.push((target, tail, weak));
+                        pending.push((
+                            target,
+                            tail,
+                            false,
+                            after_call,
+                            false,
+                            if i.len() == 5 {
+                                "jmp rel32"
+                            } else {
+                                "jmp rel8"
+                            },
+                        ));
                         break;
                     }
                     FlowControl::IndirectBranch => {
@@ -732,26 +1127,36 @@ impl Engine<'_, '_> {
                             && self.reloc.contains(&site)
                             && let Some(table) = pointer(self.image, site)
                         {
-                            let mut entries = 0;
-                            for n in 0..MAX_TABLE {
-                                if self.checkpoint.tick() {
-                                    walk.cut = true;
-                                    break;
+                            let targets = if let Some(targets) = self.tables.get(&table) {
+                                targets.clone()
+                            } else {
+                                let mut targets = Vec::new();
+                                for n in 0..MAX_TABLE {
+                                    if self.checkpoint.tick() {
+                                        walk.cut = true;
+                                        break;
+                                    }
+                                    let Some(slot) = table.checked_add(4 * n as u32) else {
+                                        break;
+                                    };
+                                    if !self.reloc.contains(&slot) {
+                                        break;
+                                    }
+                                    let Some(target) = pointer(self.image, slot)
+                                        .filter(|&t| self.image.is_code_rva(t))
+                                    else {
+                                        break;
+                                    };
+                                    targets.push(target);
                                 }
-                                let Some(slot) = table.checked_add(4 * n as u32) else {
-                                    break;
-                                };
-                                if !self.reloc.contains(&slot) {
-                                    break;
-                                }
-                                let Some(target) = pointer(self.image, slot)
-                                    .filter(|t| self.image.is_code_rva(*t))
-                                else {
-                                    break;
-                                };
-                                self.consumed.insert(slot);
-                                entries += 1;
-                                pending.push((target, false, weak));
+                                self.tables.insert(table, targets.clone());
+                                targets
+                            };
+                            let entries = targets.len();
+                            for (n, target) in targets.into_iter().enumerate() {
+                                self.consumed.insert(table + 4 * n as u32);
+                                local_targets.insert(target);
+                                pending.push((target, false, false, after_call, false, "table"));
                             }
                             self.max_table = self.max_table.max(entries);
                             if entries == MAX_TABLE
@@ -779,6 +1184,46 @@ impl Engine<'_, '_> {
             if walk.cut {
                 break;
             }
+        }
+        // A backwards or not-yet-visited branch may reveal the boundary after
+        // the violation was seen. Apply local R9 refusals after all arms have
+        // been visited; another walk's targets never affect this region.
+        for (at, proposals) in violations {
+            let boundary = local_targets.range(..=at).next_back().copied().unwrap_or(0);
+            for index in proposals {
+                if self.proposals[index].site >= boundary {
+                    self.proposals[index].valid = false;
+                }
+            }
+        }
+        walk.bytes = local;
+        walk.instructions.sort_unstable();
+        walk.instructions.dedup();
+        let strong = if self.variant.weak_evidence {
+            Vec::new()
+        } else {
+            merge_ranges(
+                walk.runs
+                    .iter()
+                    .filter(|r| !r.weak)
+                    .map(|r| (r.lo, r.hi))
+                    .collect(),
+            )
+        };
+        let mut previous: Option<(u32, u8)> = None;
+        for &(at, len) in &walk.instructions {
+            if self.checkpoint.tick() {
+                walk.cut = true;
+                break;
+            }
+            if !self.variant.weak_evidence && !in_data(&strong, at) {
+                continue;
+            }
+            if previous.is_some_and(|(lo, size)| lo + u32::from(size) > at) {
+                walk.self_bad = Some(at);
+                break;
+            }
+            previous = Some((at, len));
         }
         if walk.cut {
             for p in &mut self.proposals[begin_proposals..] {
@@ -852,6 +1297,7 @@ impl Engine<'_, '_> {
                 continue;
             }
             self.propose(Proposal {
+                owner: None,
                 target,
                 site,
                 source: Source::RelocatedPointer,
@@ -869,6 +1315,7 @@ impl Engine<'_, '_> {
             && !p.cut
             && !(p.source == Source::RelocatedPointer && self.consumed.contains(&p.site))
             && (p.call_like || !self.has_cf || self.cf.contains(&p.target))
+            && (p.root || p.owner.is_some_and(|at| self.nodes[&at].accepted))
     }
 
     /// Edges are materialised by interval/range joins, not all pairs of starts.
@@ -876,22 +1323,40 @@ impl Engine<'_, '_> {
     /// can produce more edges than runs. Sorting/dedup is O(E log E).
     fn containment(&mut self) -> Vec<(u32, u32, bool)> {
         let mut ownership: BTreeMap<(u32, u32), (bool, bool)> = BTreeMap::new();
-        for (&owner, walk) in &self.walks {
-            for run in &walk.runs {
-                for (&target, node) in self.nodes.range(run.lo..run.hi) {
-                    if self.checkpoint.tick() {
-                        return Vec::new();
+        if self.variant.relations {
+            self.relations.sync(
+                &self.nodes,
+                &self.walks,
+                self.variant.weak_evidence,
+                &mut self.checkpoint,
+            );
+            ownership.extend(self.relations.ownership.iter().filter_map(
+                |(&(owner, target), &value)| {
+                    (self.nodes[&owner].accepted && self.nodes[&target].accepted)
+                        .then_some(((owner, target), value))
+                },
+            ));
+        } else {
+            for (&owner, walk) in &self.walks {
+                if !self.nodes[&owner].accepted {
+                    continue;
+                }
+                for run in &walk.runs {
+                    for (&target, node) in self.nodes.range(run.lo..run.hi) {
+                        if self.checkpoint.tick() {
+                            return Vec::new();
+                        }
+                        if target == owner || node.table || !node.accepted {
+                            continue;
+                        }
+                        ownership
+                            .entry((owner, target))
+                            .and_modify(|(tail, weak)| {
+                                *tail &= run.tail;
+                                *weak &= run.weak;
+                            })
+                            .or_insert((run.tail, run.weak));
                     }
-                    if target == owner || node.table || !node.accepted {
-                        continue;
-                    }
-                    ownership
-                        .entry((owner, target))
-                        .and_modify(|(tail, weak)| {
-                            *tail &= run.tail;
-                            *weak &= run.weak;
-                        })
-                        .or_insert((run.tail, run.weak));
                 }
             }
         }
@@ -917,7 +1382,7 @@ impl Engine<'_, '_> {
 
     fn judge(&mut self) -> Vec<u32> {
         let mut evidence: BTreeMap<u32, (BTreeSet<Source>, bool)> = BTreeMap::new();
-        let mut rejected: BTreeMap<u32, Reason> = BTreeMap::new();
+        let mut rejected = BTreeMap::new();
         for p in &self.proposals {
             if self.checkpoint.tick() {
                 break;
@@ -929,6 +1394,8 @@ impl Engine<'_, '_> {
                     Reason::NotJudged
                 } else if self.consumed.contains(&p.site) {
                     Reason::Data
+                } else if !p.root && p.owner.is_none_or(|at| !self.nodes[&at].accepted) {
+                    Reason::ProposerDemoted(p.owner.unwrap_or(p.site))
                 } else {
                     Reason::NotInGuardTable
                 });
@@ -938,97 +1405,101 @@ impl Engine<'_, '_> {
             e.0.insert(p.source);
             e.1 |= p.call_like;
         }
-        for (target, (sources, call_like)) in evidence {
-            let node = self.nodes.get_mut(&target).unwrap();
-            if node.table {
-                continue;
-            }
-            node.sources = sources;
-            node.call_like = call_like;
-            node.accepted = true;
-            node.reason = None;
-        }
-        for (target, reason) in rejected {
-            let node = self.nodes.get_mut(&target).unwrap();
-            if !node.table && !node.accepted {
-                node.reason = Some(reason);
-            }
-        }
-        let edges = self.containment();
-        for (owner, target, tail) in edges {
-            if tail {
-                self.jump_refusals.insert(target);
-            }
-            let n = self.nodes.get_mut(&target).unwrap();
-            n.accepted = false;
-            n.reason = Some(match n.reason {
-                Some(Reason::InsideBody(old)) => Reason::InsideBody(old.min(owner)),
-                _ => Reason::InsideBody(owner),
-            });
-        }
-        let conflicts = self.bits.conflicts();
-        for (&owner, walk) in &mut self.walks {
+        let addresses: Vec<_> = self.nodes.keys().copied().collect();
+        for at in addresses {
             if self.checkpoint.tick() {
                 break;
             }
-            for run in &walk.runs {
-                let at = conflicts.partition_point(|&at| at < run.lo);
-                if let Some(&bad) = conflicts.get(at).filter(|&&at| at < run.hi) {
-                    walk.bad.get_or_insert(bad);
-                }
-            }
-            if let Some(bad) = walk.bad
-                && !self.nodes[&owner].table
-            {
-                let n = self.nodes.get_mut(&owner).unwrap();
-                n.accepted = false;
-                n.reason = Some(Reason::BodyInconsistent(bad));
-            }
-        }
-        let mut pending = Vec::new();
-        for (&at, n) in &mut self.nodes {
-            if self.checkpoint.tick() {
-                break;
-            }
-            if n.table {
+            if self.nodes[&at].table {
                 continue;
             }
-            let reason = if in_data(&self.data, at) {
+            // R3 belongs to the thunk itself, not its forwarded proposal.
+            if matches!(self.nodes[&at].reason, Some(Reason::JumpThunkTarget(_))) {
+                continue;
+            }
+            let self_conflict = self.walks.get(&at).and_then(|w| w.self_bad);
+            let reason = if let Some(bad) = self_conflict {
+                Some(Reason::BodyInconsistent(bad))
+            } else if let Some(&table) = self.eh4.get(&at) {
+                Some(Reason::ScopeFunclet(table))
+            } else if in_data(&self.data, at) {
                 Some(Reason::Data)
             } else if let Some(&(owner, _)) = self.funclets.get(&at) {
                 Some(Reason::ScopeFunclet(owner))
-            } else if self.bits.get(at, 1) {
-                Some(Reason::Overlap(at))
-            } else if let Some((i, _)) = decode(self.image, at) {
+            } else if let Some(w) = self.walks.get(&at) {
+                if let Some(bad) = w.bad {
+                    Some(Reason::BodyInconsistent(bad))
+                } else if w.cut {
+                    Some(Reason::NotJudged)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let reason = reason.or_else(|| {
+                if evidence.contains_key(&at) {
+                    None
+                } else {
+                    rejected.get(&at).cloned()
+                }
+            });
+            let n = self.nodes.get_mut(&at).unwrap();
+            n.reason = reason;
+            n.accepted = n.reason.is_none() && evidence.contains_key(&at);
+            if let Some((sources, call_like)) = evidence.remove(&at) {
+                n.sources = sources;
+                n.call_like = call_like;
+            }
+        }
+        // R4's first-instruction check uses the same charged memo. It must not
+        // overwrite a specific refusal already produced by another rule.
+        let candidates: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(&at, n)| (!n.table && n.accepted).then_some(at))
+            .collect();
+        for at in candidates {
+            let decoded_before = self.decoded;
+            let reason = if let Some((i, _)) = self.instruction(at) {
                 if i.mnemonic() == Mnemonic::Jmp
                     && i.op0_kind() == OpKind::Memory
                     && i.memory_base() == Register::None
                     && i.memory_index() == Register::None
                 {
-                    let slot = i
-                        .memory_displacement64()
+                    i.memory_displacement64()
                         .checked_sub(self.image.base())
-                        .and_then(|v| u32::try_from(v).ok());
-                    if slot.is_some_and(|r| map_iat(self.image, r)) {
-                        slot.map(Reason::ImportThunk)
-                    } else {
-                        None
-                    }
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&slot| map_iat(self.image, slot))
+                        .map(Reason::ImportThunk)
                 } else {
                     None
                 }
-            } else {
+            } else if self.decoded != decoded_before
+                || self.memo.get(&at).is_some_and(Option::is_none)
+            {
                 Some(Reason::BodyInconsistent(at))
+            } else {
+                Some(Reason::NotJudged)
             };
             if let Some(reason) = reason {
+                let n = self.nodes.get_mut(&at).unwrap();
                 n.accepted = false;
                 n.reason = Some(reason);
             }
-            if n.accepted && !self.walks.contains_key(&at) {
-                pending.push(at);
-            }
         }
-        pending
+        for n in self.nodes.values_mut() {
+            n.viable = n.accepted;
+        }
+        if self.variant.demote {
+            let (_, cycles, residue) = self.final_demotion();
+            self.cycle_choices = cycles;
+            self.support_residue += residue;
+        }
+        self.nodes
+            .iter()
+            .filter_map(|(&at, n)| (n.accepted && !self.walks.contains_key(&at)).then_some(at))
+            .collect()
     }
 
     fn support(&mut self, edges: &BTreeMap<u32, Vec<u32>>, roots: &BTreeSet<u32>) {
@@ -1066,7 +1537,6 @@ impl Engine<'_, '_> {
             .iter()
             .filter_map(|(&at, n)| n.table.then_some(at))
             .collect();
-        let mut sites: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for p in &self.proposals {
             if self.checkpoint.tick() {
                 break;
@@ -1076,18 +1546,8 @@ impl Engine<'_, '_> {
             }
             if p.root {
                 roots.insert(p.target);
-            } else {
-                sites.entry(p.site).or_default().push(p.target);
-            }
-        }
-        for (&owner, walk) in &self.walks {
-            for run in &walk.runs {
-                for (_, targets) in sites.range(run.lo..run.hi) {
-                    if self.checkpoint.tick() {
-                        break;
-                    }
-                    proposal_edges.entry(owner).or_default().extend(targets);
-                }
+            } else if let Some(owner) = p.owner {
+                proposal_edges.entry(owner).or_default().push(p.target);
             }
         }
         for edges in proposal_edges.values_mut() {
@@ -1102,9 +1562,106 @@ impl Engine<'_, '_> {
             .iter()
             .filter_map(|(&at, n)| n.accepted.then_some(at))
             .collect();
-        for &(q, p, _) in &edges {
-            if live.contains(&q) && live.contains(&p) {
-                graph.entry(q).or_default().insert(p);
+        let mut causes = BTreeMap::new();
+        for &(q, p, tail) in &edges {
+            graph.entry(q).or_default().insert(p);
+            causes.insert((q, p), Reason::InsideBody(q));
+            if tail {
+                self.jump_refusals.insert(p);
+            }
+        }
+        if self.variant.relations {
+            for (&(owner, target), reason) in &self.relations.alignment {
+                if self.checkpoint.tick() {
+                    break;
+                }
+                if !live.contains(&owner) || !live.contains(&target) {
+                    continue;
+                }
+                graph.entry(owner).or_default().insert(target);
+                if matches!(reason, Reason::Overlap(_)) {
+                    causes.insert((owner, target), reason.clone());
+                } else {
+                    causes
+                        .entry((owner, target))
+                        .or_insert_with(|| reason.clone());
+                }
+            }
+        } else {
+            // Intervals carry their actual live owner. R5 blames the candidate in
+            // an instruction interior; R6(b) blames only a walk whose instruction
+            // starts there, never the aligned walk that supplied the interior.
+            let mut instruction_owners: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            for (&owner, walk) in &self.walks {
+                if !live.contains(&owner) {
+                    continue;
+                }
+                let usable = if self.variant.weak_evidence {
+                    Vec::new()
+                } else {
+                    merge_ranges(
+                        walk.runs
+                            .iter()
+                            .filter(|r| !r.weak)
+                            .map(|r| (r.lo, r.hi))
+                            .collect(),
+                    )
+                };
+                for &(at, _) in &walk.instructions {
+                    self.relation_instruction_scans += 1;
+                    if self.variant.weak_evidence || in_data(&usable, at) {
+                        instruction_owners.entry(at).or_default().push(owner);
+                    }
+                }
+            }
+            for (&owner, walk) in &self.walks {
+                if !live.contains(&owner) {
+                    continue;
+                }
+                let strong_ranges = if self.variant.weak_evidence {
+                    Vec::new()
+                } else {
+                    merge_ranges(
+                        walk.runs
+                            .iter()
+                            .filter(|r| !r.weak)
+                            .map(|r| (r.lo, r.hi))
+                            .collect(),
+                    )
+                };
+                for &(at, len) in &walk.instructions {
+                    self.relation_instruction_scans += 1;
+                    if self.checkpoint.tick() {
+                        break;
+                    }
+                    if !self.variant.weak_evidence && !in_data(&strong_ranges, at) {
+                        continue;
+                    }
+                    for (&target, n) in self.nodes.range(at + 1..at + u32::from(len)) {
+                        if n.accepted && !n.table && target != owner {
+                            graph.entry(owner).or_default().insert(target);
+                            causes.insert((owner, target), Reason::Overlap(at));
+                        }
+                    }
+                    for (&bad, owners) in instruction_owners.range(at + 1..at + u32::from(len)) {
+                        for &other in owners {
+                            if self.nodes[&other].table {
+                                continue;
+                            }
+                            if other == owner {
+                                // Self-conflict cannot be solved by dropping a
+                                // different aligned owner from the graph.
+                                causes.insert((owner, other), Reason::BodyInconsistent(bad));
+                                graph.entry(owner).or_default().insert(other);
+                            } else {
+                                graph.entry(owner).or_default().insert(other);
+                                causes
+                                    .entry((owner, other))
+                                    .or_insert(Reason::BodyInconsistent(bad));
+                            }
+                        }
+                    }
+                }
             }
         }
         let tables = self
@@ -1128,13 +1685,44 @@ impl Engine<'_, '_> {
             .iter()
             .filter_map(|&(q, p, tail)| tail.then_some((q, p)))
             .collect();
+        // The graph chooses surviving owners, not reason priority. A lower
+        // RVA R1 owner must not hide R5 proved by another surviving owner.
+        let kept: BTreeSet<_> = live
+            .iter()
+            .copied()
+            .filter(|at| self.nodes[at].accepted && !demoted.contains_key(at))
+            .collect();
+        let mut best: BTreeMap<u32, (u8, u32, Reason)> = BTreeMap::new();
+        for ((owner, target), reason) in &causes {
+            if self.checkpoint.tick() {
+                break;
+            }
+            if !kept.contains(owner) || !demoted.contains_key(target) {
+                continue;
+            }
+            let rank = match reason {
+                Reason::Overlap(_) => 0,
+                Reason::BodyInconsistent(_) => 1,
+                _ => 2,
+            };
+            best.entry(*target)
+                .and_modify(|value| {
+                    if (rank, *owner) < (value.0, value.1) {
+                        *value = (rank, *owner, reason.clone());
+                    }
+                })
+                .or_insert((rank, *owner, reason.clone()));
+        }
         for (at, owner) in demoted {
-            if jump_edges.contains(&(owner, at)) {
+            let (_, owner, reason) =
+                best.remove(&at)
+                    .unwrap_or((2, owner, Reason::InsideBody(owner)));
+            if jump_edges.contains(&(owner, at)) && matches!(reason, Reason::InsideBody(_)) {
                 jump.insert(at);
             }
             let n = self.nodes.get_mut(&at).unwrap();
             n.accepted = false;
-            n.reason = Some(Reason::InsideBody(owner));
+            n.reason = Some(reason);
         }
         let before: BTreeSet<u32> = self
             .nodes
@@ -1526,25 +2114,56 @@ fn run_seeded(
         direct_targets: BTreeSet::new(),
         jump_refusals: BTreeSet::new(),
         branch_targets: BTreeSet::new(),
+        memo: HashMap::new(),
+        tables: HashMap::new(),
+        unique_bytes: 0,
+        round_bytes: vec![BTreeMap::new()],
+        eh4: BTreeMap::new(),
+        inside_edges: BTreeMap::new(),
+        relations: Relations::default(),
+        relation_instruction_scans: 0,
+        cycle_choices: 0,
+        support_residue: 0,
     };
+    e.eh4_tables();
     e.relocated(map)?;
-    let mut pending: Vec<u32> = e.nodes.keys().copied().collect();
+    let mut pending: Vec<u32> = e
+        .nodes
+        .iter()
+        .filter_map(|(&at, n)| n.table.then_some(at))
+        .collect();
     let mut rounds = 0;
     for round in 0..variant.rounds.min(MAX_ROUNDS) {
-        if pending.is_empty() || e.checkpoint.cancelled {
+        if e.checkpoint.cancelled || e.left < 15 {
             break;
         }
         rounds = round + 1;
+        if round != 0 {
+            e.memo.clear();
+            e.tables.clear();
+            e.round_bytes.push(BTreeMap::new());
+        }
+        let before: Vec<_> = e
+            .nodes
+            .iter()
+            .map(|(&at, n)| (at, n.accepted, n.reason.clone()))
+            .collect();
         // Immutable snapshots: no in-round start/data publication.
         let known: BTreeMap<u32, bool> = e
             .nodes
             .iter()
-            .filter_map(|(&at, n)| n.accepted.then_some((at, n.table || n.call_like)))
+            .filter_map(|(&at, n)| {
+                (n.accepted
+                    || (n.viable
+                        && e.walks.contains_key(&at)
+                        && matches!(n.reason, Some(Reason::InsideBody(_) | Reason::Overlap(_)))))
+                .then_some((at, n.table || n.call_like))
+            })
             .collect();
         if variant.reverse {
             pending.reverse();
         }
-        for at in pending {
+        for at in std::mem::take(&mut pending) {
             if e.checkpoint.tick() {
                 break;
             }
@@ -1572,13 +2191,21 @@ fn run_seeded(
             e.data = merged;
         }
         pending = e.judge();
-        if e.left == 0 || e.capped {
+        let after: Vec<_> = e
+            .nodes
+            .iter()
+            .map(|(&at, n)| (at, n.accepted, n.reason.clone()))
+            .collect();
+        if (pending.is_empty() && before == after) || e.left < 15 || e.capped {
             break;
         }
     }
+    if rounds == variant.rounds.min(MAX_ROUNDS) && !pending.is_empty() {
+        e.capped = true;
+    }
     // A candidate whose own walk could not finish was not fully judged.
     for (&at, walk) in &e.walks {
-        if walk.cut && !e.nodes[&at].table {
+        if walk.cut && !e.nodes[&at].table && e.nodes[&at].reason.is_none() {
             let node = e.nodes.get_mut(&at).unwrap();
             node.accepted = false;
             node.reason = Some(Reason::NotJudged);
@@ -1590,24 +2217,35 @@ fn run_seeded(
             node.reason = Some(Reason::NotJudged);
         }
     }
-    // Provisional R1 decisions must not let a demoted owner keep owning in
-    // the final graph. Reconsider walked, otherwise structurally valid nodes
-    // together, then perform support -> containment -> support. An unwalked
-    // candidate is never silently upgraded without its R6 check.
-    for (&at, n) in &mut e.nodes {
-        if matches!(n.reason, Some(Reason::InsideBody(_)))
-            && e.walks.get(&at).is_some_and(|w| !w.cut && w.bad.is_none())
+    let containment_cycles = e.cycle_choices;
+    let support_residue = e.support_residue;
+    let jump_demotions = e
+        .jump_refusals
+        .iter()
+        .copied()
+        .filter(|at| matches!(e.nodes[at].reason, Some(Reason::InsideBody(_))))
+        .collect();
+    for (&target, n) in &e.nodes {
+        if let Some(Reason::InsideBody(owner)) = n.reason
+            && let Some(walk) = e.walks.get(&owner)
         {
-            n.accepted = true;
-            n.reason = None;
+            let kinds: Vec<_> = walk
+                .runs
+                .iter()
+                .filter(|r| r.lo <= target && target < r.hi)
+                .collect();
+            let edge = if kinds.iter().all(|r| r.weak) {
+                "weak"
+            } else {
+                kinds
+                    .iter()
+                    .find(|r| !r.tail && !r.weak)
+                    .or_else(|| kinds.first())
+                    .map_or("unknown", |r| r.edge)
+            };
+            e.inside_edges.insert(target, edge);
         }
     }
-    let (mut jump_demotions, containment_cycles, support_residue) = if variant.demote {
-        e.final_demotion()
-    } else {
-        (BTreeSet::new(), 0, 0)
-    };
-    jump_demotions.extend(e.jump_refusals.iter().filter(|at| !e.nodes[at].accepted));
     let mut accepted = BTreeMap::new();
     let mut refused = BTreeMap::new();
     let mut no_relocations_would_accept = BTreeSet::new();
@@ -1628,6 +2266,12 @@ fn run_seeded(
             refused.insert(at, n.reason.clone().unwrap_or(Reason::NotJudged));
         }
     }
+    let r9_targets: BTreeSet<_> = e
+        .proposals
+        .iter()
+        .filter(|p| !p.valid)
+        .map(|p| p.target)
+        .collect();
     Ok(ResultSet {
         accepted,
         refused,
@@ -1651,6 +2295,62 @@ fn run_seeded(
         max_table: e.max_table,
         containment_cycles,
         support_residue,
+        unique_bytes: e.unique_bytes,
+        relation_instruction_scans: e.relation_instruction_scans + e.relations.scans,
+        round_bytes: e.round_bytes,
+        top_walks: {
+            let mut v: Vec<_> = e.walks.iter().map(|(&at, w)| (at, w.bytes)).collect();
+            v.sort_unstable_by_key(|&(at, bytes)| (std::cmp::Reverse(bytes), at));
+            v.truncate(20);
+            v
+        },
+        inside_edges: e.inside_edges,
+        eh4: e
+            .eh4
+            .iter()
+            .filter_map(|(&at, &table)| {
+                e.nodes
+                    .get(&at)
+                    .is_some_and(|n| !n.table && n.reason == Some(Reason::ScopeFunclet(table)))
+                    .then_some(at)
+            })
+            .collect(),
+        rule: e
+            .nodes
+            .iter()
+            .filter_map(|(&at, n)| {
+                n.reason.as_ref().map(|r| {
+                    (
+                        at,
+                        match r {
+                            Reason::InsideBody(_) | Reason::Data => "R1",
+                            Reason::ScopeFunclet(_) => "R2",
+                            Reason::JumpThunkTarget(_) => "R3",
+                            Reason::ImportThunk(_) => "R4",
+                            Reason::Overlap(_) => "R5",
+                            Reason::BodyInconsistent(bad) => {
+                                if let Some(walk) = e.walks.get(&at) {
+                                    if walk.bad == Some(*bad) {
+                                        walk.bad_rule.unwrap_or("R6(b)")
+                                    } else if r9_targets.contains(&at) {
+                                        "R9"
+                                    } else {
+                                        "R6(b)"
+                                    }
+                                } else if r9_targets.contains(&at) {
+                                    "R9"
+                                } else {
+                                    "R6(a)"
+                                }
+                            }
+                            Reason::NotJudged => "R7",
+                            Reason::NotInGuardTable => "R8",
+                            _ => "support/domain",
+                        },
+                    )
+                })
+            })
+            .collect(),
     })
 }
 

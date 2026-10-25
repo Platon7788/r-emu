@@ -421,7 +421,12 @@ fn crt_helpers_leg(image: &PeImage, map: &FunctionMap, truth: &Truth) -> String 
     lines.join("\n   ")
 }
 
-fn measure(sample: &Sample, crt: bool, s1: Option<&Path>) -> Result<(Measured, String), String> {
+fn measure(
+    sample: &Sample,
+    crt: bool,
+    s1: Option<&Path>,
+    diagnostic: bool,
+) -> Result<(Measured, String), String> {
     let bytes = std::fs::read(&sample.binary).map_err(|e| format!("{}: {e}", sample.label()))?;
     let image = PeImage::load(&bytes)
         .map_err(|e| format!("{}: the loader refused it: {e}", sample.label()))?;
@@ -562,7 +567,8 @@ fn measure(sample: &Sample, crt: bool, s1: Option<&Path>) -> Result<(Measured, S
         note
     };
     if let Some(path) = s1 {
-        lab::measure(path, sample, &image, &map, &truth).map_err(|e| format!("S1: {e:#}"))?;
+        lab::measure(path, sample, &image, &map, &truth, diagnostic)
+            .map_err(|e| format!("S1: {e:#}"))?;
     }
     Ok((m, note))
 }
@@ -719,7 +725,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -738,6 +744,7 @@ fn main() {
     let mut quiet = false;
     let mut crt = false;
     let mut s1 = None;
+    let mut diagnostic = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -753,6 +760,7 @@ fn main() {
             }
             "--quiet" => quiet = true,
             "--crt-helpers" => crt = true,
+            "--x86-recall-diagnostic" => diagnostic = true,
             "--x86-recall-s1" => {
                 i += 1;
                 let Some(value) = args.get(i) else { usage() };
@@ -764,6 +772,10 @@ fn main() {
     }
     if roots.is_empty() {
         usage();
+    }
+    if diagnostic && (s1.is_none() || only.as_deref() != Some("chrome.dll")) {
+        eprintln!("diagnostic requires --x86-recall-s1 and --only chrome.dll");
+        std::process::exit(2);
     }
     if let Some(path) = &s1 {
         // Refuse accidental append to an earlier experiment.
@@ -785,6 +797,9 @@ fn main() {
     if let Some(filter) = &only {
         samples.retain(|s| s.label().contains(filter.as_str()));
     }
+    if diagnostic {
+        samples.retain(|s| s.dataset == "chromium" && s.arch == "x86" && s.name == "chrome.dll");
+    }
     if samples.is_empty() {
         eprintln!(
             "no sample found under {roots:?} — nothing was measured, which is not the same as a green result"
@@ -804,7 +819,7 @@ fn main() {
     let mut by_group: BTreeMap<String, Measured> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
     for sample in &samples {
-        match measure(sample, crt, s1.as_deref()) {
+        match measure(sample, crt, s1.as_deref(), diagnostic) {
             Ok((m, note)) => {
                 println!("== {}", sample.label());
                 println!("   {note}");

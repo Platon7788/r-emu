@@ -67,6 +67,7 @@ pub(super) fn measure(
     image: &PeImage,
     map: &FunctionMap,
     truth: &Truth,
+    diagnostic: bool,
 ) -> anyhow::Result<()> {
     let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
     let gt: BTreeSet<u32> = truth.starts.iter().copied().collect();
@@ -81,7 +82,15 @@ pub(super) fn measure(
         )?;
         return Ok(());
     }
-    for variant in x86_recall::variants() {
+    let variants = if diagnostic {
+        vec![x86_recall::Variant {
+            bytes: Some(u64::MAX),
+            ..Default::default()
+        }]
+    } else {
+        x86_recall::variants()
+    };
+    for variant in variants {
         if variant.withhold_cf && sample.dataset != "chromium" {
             continue;
         }
@@ -154,6 +163,12 @@ pub(super) fn measure(
         } else {
             (None, None)
         };
+        let mut inside_edges = BTreeMap::<&str, (usize, usize)>::new();
+        for (&at, &kind) in &r.inside_edges {
+            let count = inside_edges.entry(kind).or_default();
+            count.0 += 1;
+            count.1 += usize::from(gt.contains(&at));
+        }
         let row = json!({"sample":sample.label(),"variant":variant.name,"gt":gt.len(),"reported":starts.len(),"tp":tp,
             "baseline_reported":baseline.len(),"baseline_tp":baseline.intersection(&gt).count(),
             "starts":starts,"discovery":r.accepted.keys().collect::<Vec<_>>(),
@@ -165,6 +180,12 @@ pub(super) fn measure(
             "cf_gt_not_a_walked_direct_call_target":cf_without_call,
             "cf_gt_not_any_GT_direct_call_target":cf_without_any_call,
             "GT_direct_call_scan":gt_call_scan,
+            "diagnostic_unlimited":diagnostic,
+            "decode_accounting":"per-round address memo; owned/tail/weak split by first charged walk use; auxiliary includes proposal, anchor and judge checks; unique byte union across rounds, including invalid decode windows",
+            "relation_instruction_scans":r.relation_instruction_scans,
+            "charged_bytes":r.decoded,"unique_bytes":r.unique_bytes,"round_bytes":r.round_bytes,
+            "top_walks":r.top_walks,"inside_edges_count_gt":inside_edges,
+            "eh4_count_gt":[r.eh4.len(),r.eh4.intersection(&gt).count()],"rule":r.rule,
             "rounds":r.rounds,"decoded":r.decoded,"budget":r.budget,"cut_walks":r.cut_walks,
             "capped":r.capped,"cancelled":r.cancelled,"checkpoint_asks":r.asks,"max_table":r.max_table,
             "containment_cycle_choices":r.containment_cycles,"support_residue":r.support_residue,"seconds":began.elapsed().as_secs_f64()});
