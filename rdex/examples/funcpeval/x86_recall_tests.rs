@@ -1,5 +1,129 @@
 use super::*;
 
+#[test]
+fn r3_support_dependent_container_reaches_a_witness() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.immediate(0x1200, 0x1240);
+    f.put(0x1205, &[0xc3]);
+    f.put(0x1240, &[0xeb, 0xbe]);
+    let r = f.run(&[0x1000], Variant::default());
+    assert!(
+        r.convergence.is_some(),
+        "support/containment cycle: {:?}",
+        r.round_state
+    );
+}
+
+#[test]
+fn r3_round_ceiling_without_a_witness_is_a_failure() {
+    let mut f = Fixture::new();
+    f.put(0x1000, &[0xc3]);
+    f.ptr(0x3000, 0x1200);
+    f.put(0x1200, &[0x66; 15]);
+    let r = f.run(
+        &[0x1000],
+        Variant {
+            rounds: 1,
+            ..Default::default()
+        },
+    );
+    assert!(r.convergence.is_none());
+    assert!(r.capped, "an empty walk queue is not a fixed-point witness");
+    assert!(
+        r.ceilings
+            .contains("round ceiling without convergence witness")
+    );
+}
+
+#[test]
+fn r3_witness_requires_a_round_without_new_walks() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let r = f.run(&[0x1000], Variant::default());
+    let round = r.convergence.expect("must converge");
+    assert!(
+        r.round_state[round - 1]["new_walks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn r3_invalid_decode_after_call_is_local_but_branch_conflict_is_separate() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1200, 0xe8, 0x1400);
+    f.put(0x1205, &[0x66; 15]);
+    f.put(0x1400, &[0xc3]);
+    let w = Variant {
+        weak_after_call: true,
+        weak_evidence: false,
+        ..Default::default()
+    };
+    let r = f.run(&[0x1000], w);
+    assert!(r.accepted.contains_key(&0x1200));
+    assert_eq!(
+        r.invalid_paths[&0x1200],
+        vec![(0x1205, false, true, Some(0x1200))]
+    );
+    // A branch target is explicitly not the M-8 fall-through-only region.
+    // R9's crossed-call state remains true, independently of that distinction.
+    f.put(0x1205, &[0x75, 1, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let r = f.run(&[0x1000], w);
+    assert!(r.accepted.contains_key(&0x1200));
+}
+
+#[test]
+fn r3_post_call_branch_is_not_fall_through_only_ownership() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.branch(0x1005, 0xe8, 0x1240);
+    f.put(0x100a, &[0xc3]);
+    f.branch(0x1200, 0xe8, 0x1500);
+    f.put(0x1205, &[0x75, 0x39, 0xc3]);
+    f.put(0x1240, &[0xc3]);
+    f.put(0x1500, &[0xc3]);
+    let r = f.run(
+        &[0x1000],
+        Variant {
+            weak_after_call: true,
+            weak_evidence: false,
+            ..Default::default()
+        },
+    );
+    assert!(r.accepted.contains_key(&0x1200));
+    assert_eq!(
+        r.refused.get(&0x1240),
+        Some(&Reason::InsideBody(0x1200)),
+        "M-8 and R9 have distinct path scopes"
+    );
+}
+
+#[test]
+fn r3_dead_proposer_does_not_lend_call_like_evidence_to_a_root() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1100, &[0x90]);
+    f.branch(0x1101, 0xe9, 0x1300);
+    f.ptr(0x3000, 0x1300);
+    f.put(0x1300, &[0xc3]);
+    f.branch(0x1200, 0xe8, 0x1300);
+    f.put(0x1205, &[0x75, 1, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let r = f.run(&[0x1000, 0x1100], Variant::default());
+    assert!(matches!(
+        r.refused.get(&0x1200),
+        Some(Reason::BodyInconsistent(_))
+    ));
+    assert_eq!(r.refused.get(&0x1300), Some(&Reason::InsideBody(0x1100)));
+}
+
 // Synthetic PE32 only. No byte or seed comes from a development/held-out image.
 struct Fixture {
     code: Vec<u8>,

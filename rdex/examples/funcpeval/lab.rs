@@ -69,7 +69,7 @@ pub(super) fn measure(
     truth: &Truth,
     diagnostic: bool,
 ) -> anyhow::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let mut file = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(path)?);
     let gt: BTreeSet<u32> = truth.starts.iter().copied().collect();
     let baseline: BTreeSet<u32> = map.functions().iter().map(|f| f.start).collect();
     if image.is_64_bit() {
@@ -80,10 +80,15 @@ pub(super) fn measure(
             "starts":baseline,"gt":gt.len(),"tp":baseline.intersection(&gt).count(),
             "candidates":map.candidates().len(),"fingerprint":format!("{:?}", map.fingerprint())})
         )?;
+        file.flush()?;
         return Ok(());
     }
     let variants = if diagnostic {
         vec![x86_recall::Variant {
+            name: "R",
+            stop_any: true,
+            weak_after_call: true,
+            weak_evidence: false,
             bytes: Some(u64::MAX),
             ..Default::default()
         }]
@@ -169,7 +174,7 @@ pub(super) fn measure(
             count.0 += 1;
             count.1 += usize::from(gt.contains(&at));
         }
-        let row = json!({"sample":sample.label(),"variant":variant.name,"gt":gt.len(),"reported":starts.len(),"tp":tp,
+        let mut row = json!({"sample":sample.label(),"variant":variant.name,"gt":gt.len(),"reported":starts.len(),"tp":tp,
             "baseline_reported":baseline.len(),"baseline_tp":baseline.intersection(&gt).count(),
             "starts":starts,"discovery":r.accepted.keys().collect::<Vec<_>>(),
             "discovery_gt":r.accepted.keys().filter(|rva| gt.contains(rva)).collect::<Vec<_>>(),
@@ -189,6 +194,28 @@ pub(super) fn measure(
             "rounds":r.rounds,"decoded":r.decoded,"budget":r.budget,"cut_walks":r.cut_walks,
             "capped":r.capped,"cancelled":r.cancelled,"checkpoint_asks":r.asks,"max_table":r.max_table,
             "containment_cycle_choices":r.containment_cycles,"support_residue":r.support_residue,"seconds":began.elapsed().as_secs_f64()});
+        row["convergence"] = json!(r.convergence);
+        row["round_state"] = json!(r.round_state);
+        row["first_proposers"] = json!(r.first_proposers);
+        row["walked"] = json!(r.walked);
+        row["body_failures"] = json!(r.body_failures);
+        row["invalid_paths"] = json!(r.invalid_paths);
+        row["refused_gt"] = json!(
+            r.refused
+                .keys()
+                .filter(|at| gt.contains(at))
+                .collect::<Vec<_>>()
+        );
+        row["ceilings"] = json!(r.ceilings);
+        row["discovery_sources"] = json!(
+            r.accepted
+                .iter()
+                .map(|(&at, sources)| (
+                    at,
+                    sources.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>()
+                ))
+                .collect::<BTreeMap<_, _>>()
+        );
         writeln!(file, "{row}")?;
         file.flush()?;
         eprintln!(

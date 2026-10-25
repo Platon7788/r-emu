@@ -119,6 +119,98 @@ fn set(row: &Value, name: &str) -> anyhow::Result<BTreeSet<u32>> {
         .collect()
 }
 
+fn outside_category(
+    first: Option<iced_x86::Instruction>,
+    final_flow: Option<FlowControl>,
+    has_instruction: bool,
+) -> &'static str {
+    let adjustor = first.is_some_and(|i| {
+        i.op0_register() == Register::ECX
+            && (matches!(i.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+                || (i.mnemonic() == Mnemonic::Lea && i.memory_base() == Register::ECX))
+    }) && final_flow == Some(FlowControl::UnconditionalBranch);
+    let frame_object = first.is_some_and(|i| {
+        i.mnemonic() == Mnemonic::Lea
+            && i.op0_register() == Register::ECX
+            && matches!(i.memory_base(), Register::EBP | Register::ESP)
+    }) && final_flow == Some(FlowControl::UnconditionalBranch);
+    if adjustor {
+        "adjustor-thunk-like; GT omission unproven"
+    } else if frame_object {
+        "frame-object thunk-like; GT omission unproven"
+    } else if first.is_some_and(|i| i.mnemonic() == Mnemonic::Jmp) {
+        "jump-thunk-like; GT omission unproven"
+    } else if !has_instruction {
+        "invalid at target"
+    } else if first.is_some_and(|i| matches!(i.mnemonic(), Mnemonic::Int3 | Mnemonic::Hlt)) {
+        "trap/filler-like; code unproven"
+    } else if matches!(
+        final_flow,
+        Some(FlowControl::Return | FlowControl::UnconditionalBranch)
+    ) {
+        "bounded code-like sequence; GT omission unproven"
+    } else {
+        "undetermined code/data"
+    }
+}
+
+// Diagnostic only: decoding and proximity cannot prove that the producer
+// omitted a function. Keep the raw witnesses beside the syntactic category.
+fn outside_case(
+    image: &PeImage,
+    at: u32,
+    row: &Value,
+    ranges: &[(u32, u32)],
+    reloc: &BTreeSet<u32>,
+) -> Value {
+    let section = |at| {
+        image.sections().iter().find(|s| s.rva <= at && at < s.end_rva()).map(|s| json!({"name":s.name,"rva":s.rva,"end":s.end_rva(),"characteristics":s.characteristics}))
+    };
+    let bytes = |at: u32, len: usize| {
+        image
+            .image()
+            .get(at as usize..(at as usize + len).min(image.image().len()))
+            .unwrap_or_default()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let mut instructions = Vec::new();
+    let mut cursor = at;
+    let mut final_flow = None;
+    for _ in 0..8 {
+        let Some(i) = decode(image, cursor) else {
+            break;
+        };
+        instructions.push(format!("{cursor:08x}: {i}"));
+        cursor += i.len() as u32;
+        if !matches!(
+            i.flow_control(),
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            final_flow = Some(i.flow_control());
+            break;
+        }
+    }
+    let first = decode(image, at);
+    let category = outside_category(first, final_flow, !instructions.is_empty());
+    let nearest = ranges.iter().min_by_key(|&&(lo, hi)| if at < lo {lo-at} else {at.saturating_sub(hi)}).map(|&(lo,hi)| json!({"start":lo,"end":hi,"offset_from_start":i64::from(at)-i64::from(lo)}));
+    let sites: Vec<_> = reloc.iter().filter_map(|&site| {
+        let raw = image.image().read_array::<4>(site as usize)?;
+        (rva(image, u64::from(u32::from_le_bytes(raw))) == Some(at)).then(|| {
+            let neighborhood: Vec<_> = (-4i64..=4).filter_map(|delta| {
+                let p = u32::try_from(i64::from(site)+4*delta).ok()?;
+                let raw = image.image().read_array::<4>(p as usize)?;
+                let value = u32::from_le_bytes(raw);
+                Some(json!({"site":p,"value":value,"relocated":reloc.contains(&p),"code_target":rva(image,u64::from(value))}))
+            }).collect();
+            let code_slots = neighborhood.iter().filter(|v| v["relocated"] == true && !v["code_target"].is_null()).count();
+            json!({"site":site,"section":section(site),"surrounding_bytes":bytes(site.saturating_sub(16),36),"neighborhood":neighborhood,"context":if code_slots>=3 {"vtable-like/table run (syntactic)"} else {"isolated pointer/data"}})
+        })
+    }).collect();
+    json!({"rva":at,"section":section(at),"first_bytes":bytes(at,32),"instructions":instructions,"category":category,"nearest_gt":nearest,"sources":row["discovery_sources"][at.to_string()],"relocation_sites":sites})
+}
+
 fn classify(row: &Value, root: &Path) -> anyhow::Result<Value> {
     let sample = row["sample"]
         .as_str()
@@ -438,10 +530,23 @@ fn classify(row: &Value, root: &Path) -> anyhow::Result<Value> {
         *counts.entry(category).or_default() += 1;
         cases.push(json!({"rva":at,"category":category,"witness":witness}));
     }
+    let outside: Vec<_> = discovery
+        .difference(&true_discovery)
+        .copied()
+        .filter(|&at| !contains(&merged, at))
+        .map(|at| {
+            let mut case = outside_case(&image, at, row, &ranges, &reloc);
+            if let Some(&(kind, parent, thunk)) = handlers.get(&at) {
+                case["GT_metadata_role"] = json!({"kind":kind,"parent":parent,"anchor_target":thunk,"parent_is_measured_start":measured_starts.contains(&parent)});
+                case["category"] = json!(format!("{kind}; GT-parent metadata anchor"));
+            }
+            case
+        })
+        .collect();
     Ok(
-        json!({"sample":sample,"variant":"C","counts":counts,"cases":cases,
+        json!({"sample":sample,"variant":row["variant"],"counts":counts,"cases":cases,"outside_cases":outside,
         "registered_cpp_funclets":cpp_count,"anchored_seh4_funclets":seh4_count,"refused_funcinfo":refused_thunks,"funclet_walk_cuts":funclet_cuts,
-        "invalid_GT_linear_ranges":invalid_ranges,"method":"GT-wide registration/scope anchors; existing rdex FuncInfo reader; EH4 cookie header and relocated records; bounded funclet descent; GT linear branch scan; attribution only"}),
+        "invalid_GT_linear_ranges":invalid_ranges,"method":"GT-wide registration/scope anchors; existing rdex FuncInfo reader; EH4 cookie header and relocated records; bounded funclet descent; GT linear branch scan; outside-GT section/byte/relocation-neighborhood witnesses; thunk-like syntax does not prove GT omission; attribution only"}),
     )
 }
 
@@ -458,7 +563,7 @@ fn main() -> anyhow::Result<()> {
         .open(&args[2])?;
     for line in input.lines() {
         let row: Value = serde_json::from_str(line)?;
-        if row["variant"] != "C"
+        if !matches!(row["variant"].as_str(), Some("R" | "W"))
             || !row["sample"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("byteweight/") && s.contains("/x86/"))
@@ -469,4 +574,35 @@ fn main() -> anyhow::Result<()> {
         writeln!(out, "{r}")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn first(bytes: &[u8]) -> Option<iced_x86::Instruction> {
+        Some(Decoder::new(32, bytes, DecoderOptions::NONE).decode())
+    }
+    #[test]
+    fn frame_object_address_is_not_a_this_adjustor() {
+        let flow = Some(FlowControl::UnconditionalBranch);
+        assert_eq!(
+            outside_category(first(&[0x8d, 0x49, 0x04]), flow, true),
+            "adjustor-thunk-like; GT omission unproven"
+        );
+        assert_eq!(
+            outside_category(first(&[0x8d, 0x4d, 0xfc]), flow, true),
+            "frame-object thunk-like; GT omission unproven"
+        );
+    }
+    #[test]
+    fn an_unrelated_address_is_not_a_this_adjustor() {
+        assert_eq!(
+            outside_category(
+                first(&[0x8d, 0x48, 0x04]),
+                Some(FlowControl::UnconditionalBranch),
+                true
+            ),
+            "bounded code-like sequence; GT omission unproven"
+        );
+    }
 }
