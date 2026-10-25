@@ -30,6 +30,8 @@ pub(super) struct Variant {
     pub weak_after_call: bool,
     pub inherit_weak: bool,
     pub ignore_weak_ownership: bool,
+    pub path_strength: bool,
+    pub weak_boundaries: bool,
     pub cxx_eh: bool,
     pub weak_evidence: bool,
     pub memo: bool,
@@ -57,6 +59,8 @@ impl Default for Variant {
             weak_after_call: false,
             inherit_weak: false,
             ignore_weak_ownership: false,
+            path_strength: false,
+            weak_boundaries: false,
             cxx_eh: true,
             weak_evidence: true,
             memo: true,
@@ -95,12 +99,22 @@ pub(super) fn variants() -> Vec<Variant> {
             ..Default::default()
         },
         Variant {
-            name: "R-inh-wo",
+            name: "R-inh-s",
             stop_any: true,
             weak_after_call: true,
             weak_evidence: false,
             inherit_weak: true,
-            ignore_weak_ownership: true,
+            path_strength: true,
+            ..Default::default()
+        },
+        Variant {
+            name: "R-inh-sb",
+            stop_any: true,
+            weak_after_call: true,
+            weak_evidence: false,
+            inherit_weak: true,
+            path_strength: true,
+            weak_boundaries: true,
             ..Default::default()
         },
     ]
@@ -188,6 +202,9 @@ type InvalidPath = (u32, bool, bool, Option<u32>);
 #[derive(Default)]
 struct Walk {
     runs: Vec<Run>,
+    provenance: Vec<Run>,
+    strong_starts: BTreeSet<u32>,
+    weak_starts: BTreeSet<u32>,
     bad: Option<u32>,
     bad_rule: Option<&'static str>,
     invalid_paths: Vec<InvalidPath>,
@@ -208,12 +225,37 @@ impl Walk {
         first_call: Option<u32>,
     ) {
         let (edge, origin) = path;
-        if let Some(last) = self.runs.last_mut()
+        if weak {
+            self.weak_starts.insert(lo);
+        } else {
+            self.strong_starts.insert(lo);
+        }
+        let item = Run {
+            lo,
+            hi,
+            tail,
+            weak,
+            edge,
+            origin,
+            first_call,
+        };
+        if let Some(last) = self.provenance.last_mut()
             && last.hi == lo
             && last.tail == tail
             && last.weak == weak
             && last.edge == edge
             && last.origin == origin
+            && last.first_call == first_call
+        {
+            last.hi = hi;
+        } else {
+            self.provenance.push(item);
+        }
+        if let Some(last) = self.runs.last_mut()
+            && last.hi == lo
+            && last.tail == tail
+            && last.weak == weak
+            && last.edge == edge
             && last.first_call == first_call
         {
             last.hi = hi;
@@ -224,7 +266,7 @@ impl Walk {
                 tail,
                 weak,
                 edge,
-                origin,
+                origin: None,
                 first_call,
             });
         }
@@ -279,6 +321,7 @@ impl Relations {
         nodes: &BTreeMap<u32, Node>,
         walks: &BTreeMap<u32, Walk>,
         weak_evidence: bool,
+        path_strength: bool,
         cp: &mut Checkpoint<'_>,
     ) {
         if self.nodes.len() == nodes.len() && self.walks.len() == walks.len() {
@@ -328,7 +371,12 @@ impl Relations {
                     return;
                 }
                 self.scans += 1;
-                let evidence = weak_evidence || in_data(&strong, at);
+                let evidence = weak_evidence
+                    || if path_strength {
+                        walk.strong_starts.contains(&at)
+                    } else {
+                        in_data(&strong, at)
+                    };
                 if evidence {
                     for (&target, node) in nodes.range(at + 1..at + u32::from(len)) {
                         if target != owner && !node.table {
@@ -519,6 +567,7 @@ pub(super) struct ResultSet {
     pub walked: BTreeSet<u32>,
     pub body_failures: BTreeMap<u32, serde_json::Value>,
     pub refusal_instructions: BTreeMap<u32, serde_json::Value>,
+    pub weak_data_proposals: Vec<serde_json::Value>,
     pub invalid_paths: BTreeMap<u32, Vec<InvalidPath>>,
     pub rounds: usize,
     pub decoded: u64,
@@ -604,6 +653,7 @@ struct Engine<'a, 'p> {
     bits: Bits,
     data: Vec<(u32, u32)>,
     consumed: BTreeSet<u32>,
+    table_marks: BTreeMap<u32, bool>,
     cf: BTreeSet<u32>,
     has_cf: bool,
     has_reloc: bool,
@@ -1248,7 +1298,12 @@ impl Engine<'_, '_> {
                             };
                             let entries = targets.len();
                             for (n, target) in targets.into_iter().enumerate() {
-                                self.consumed.insert(table + 4 * n as u32);
+                                let slot = table + 4 * n as u32;
+                                self.consumed.insert(slot);
+                                self.table_marks
+                                    .entry(slot)
+                                    .and_modify(|strong| *strong |= !weak)
+                                    .or_insert(!weak);
                                 local_targets.insert(target);
                                 pending.push((
                                     target,
@@ -1320,7 +1375,13 @@ impl Engine<'_, '_> {
                 walk.cut = true;
                 break;
             }
-            if !self.variant.weak_evidence && !in_data(&strong, at) {
+            if !self.variant.weak_evidence
+                && !(if self.variant.path_strength {
+                    walk.strong_starts.contains(&at)
+                } else {
+                    in_data(&strong, at)
+                })
+            {
                 continue;
             }
             if previous.is_some_and(|(lo, size)| lo + u32::from(size) > at) {
@@ -1483,6 +1544,7 @@ impl Engine<'_, '_> {
                 &self.nodes,
                 &self.walks,
                 self.variant.weak_evidence,
+                self.variant.path_strength,
                 &mut self.checkpoint,
             );
             ownership.extend(self.relations.ownership.iter().filter_map(
@@ -1529,6 +1591,8 @@ impl Engine<'_, '_> {
             }
             if weak
                 && (self.variant.ignore_weak_ownership
+                    || (self.variant.weak_boundaries
+                        && !self.walks[&owner].weak_starts.contains(&target))
                     || (self.variant.weak_after_call && node.call_like))
             {
                 continue;
@@ -1772,7 +1836,13 @@ impl Engine<'_, '_> {
                 };
                 for &(at, _) in &walk.instructions {
                     self.relation_instruction_scans += 1;
-                    if self.variant.weak_evidence || in_data(&usable, at) {
+                    if self.variant.weak_evidence
+                        || if self.variant.path_strength {
+                            walk.strong_starts.contains(&at)
+                        } else {
+                            in_data(&usable, at)
+                        }
+                    {
                         instruction_owners.entry(at).or_default().push(owner);
                     }
                 }
@@ -1797,7 +1867,13 @@ impl Engine<'_, '_> {
                     if self.checkpoint.tick() {
                         break;
                     }
-                    if !self.variant.weak_evidence && !in_data(&strong_ranges, at) {
+                    if !self.variant.weak_evidence
+                        && !(if self.variant.path_strength {
+                            walk.strong_starts.contains(&at)
+                        } else {
+                            in_data(&strong_ranges, at)
+                        })
+                    {
                         continue;
                     }
                     for (&target, n) in self.nodes.range(at + 1..at + u32::from(len)) {
@@ -2265,6 +2341,7 @@ fn run_seeded(
         bits,
         data: Vec::new(),
         consumed: BTreeSet::new(),
+        table_marks: BTreeMap::new(),
         has_cf: !cf.is_empty(),
         cf,
         has_reloc,
@@ -2463,7 +2540,44 @@ fn run_seeded(
         .map(|p| p.target)
         .collect();
     let refusal_instructions = trace::refusals(image, &e.nodes, &e.walks, &e.relations);
+    // Diagnostics only: one record per distinct refused proposal identity at
+    // final judgement. A strong read at any overlapping slot dominates weak.
+    let weak_only = |at: u32| {
+        let mut marked = false;
+        for (&slot, &strong) in e.table_marks.range(at.saturating_sub(3)..=at) {
+            if at < slot.saturating_add(4) {
+                if strong {
+                    return false;
+                }
+                marked = true;
+            }
+        }
+        marked
+    };
+    let mut weak_data_proposals = BTreeMap::new();
+    for p in &e.proposals {
+        let stage = if p.valid
+            && !p.cut
+            && p.source == Source::RelocatedPointer
+            && e.consumed.contains(&p.site)
+            && (p.site..p.site.saturating_add(4)).all(&weak_only)
+        {
+            Some("admissible")
+        } else if p.valid
+            && !p.cut
+            && e.nodes[&p.target].reason == Some(Reason::Data)
+            && weak_only(p.target)
+        {
+            Some("Reason::Data")
+        } else {
+            None
+        };
+        if let Some(stage) = stage {
+            weak_data_proposals.insert((p.owner,p.target,p.site,p.source), serde_json::json!({"owner":p.owner,"target":p.target,"site":p.site,"source":format!("{:?}",p.source),"stage":stage}));
+        }
+    }
     Ok(ResultSet {
+        weak_data_proposals: weak_data_proposals.into_values().collect(),
         refusal_instructions,
         accepted,
         refused,

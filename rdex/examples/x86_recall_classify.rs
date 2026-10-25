@@ -563,10 +563,12 @@ fn main() -> anyhow::Result<()> {
         .open(&args[2])?;
     for line in input.lines() {
         let row: Value = serde_json::from_str(line)?;
-        if !matches!(row["variant"].as_str(), Some("R" | "R-inh" | "R-inh-wo"))
-            || !row["sample"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("byteweight/") && s.contains("/x86/"))
+        if !matches!(
+            row["variant"].as_str(),
+            Some("R" | "R-inh" | "R-inh-s" | "R-inh-sb")
+        ) || !row["sample"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("byteweight/") && s.contains("/x86/"))
         {
             continue;
         }

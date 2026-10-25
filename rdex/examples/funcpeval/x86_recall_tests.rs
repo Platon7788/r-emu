@@ -175,7 +175,7 @@ fn r6_cryptor_weak_jcc_cannot_swallow_a_relocated_start() {
                 &[0x1000],
                 Variant {
                     relations,
-                    ..r4_variant("R-inh-wo")
+                    ..r4_variant("R-inh-sb")
                 },
             );
             assert!(
@@ -194,7 +194,7 @@ fn r6_cryptor_weak_jcc_cannot_swallow_a_relocated_start() {
                 &[0x1000],
                 Variant {
                     relations,
-                    ..r4_variant("R-inh-wo")
+                    ..r4_variant("R-inh-sb")
                 },
             );
             assert_eq!(
@@ -1533,4 +1533,142 @@ fn w_weak_decode_cannot_refute_its_own_start_through_a_conflict() {
         "weak decode at 1209 is not evidence against its owner"
     );
     assert!(w.accepted.contains_key(&0x1300));
+}
+
+#[test]
+fn r7_strength_is_a_decoded_start_not_a_covered_byte() {
+    for relations in [false, true] {
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1200);
+        f.put(0x1005, &[0xc3]);
+        f.put(0x1200, &[0x75, 0x0e]); // strong branch to MOV
+        f.branch(0x1202, 0xe8, 0x1500);
+        f.put(0x1500, &[0xeb, 0xfe]);
+        f.put(0x1207, &[0xe3, 9, 0xc3]); // weak JECXZ into MOV
+        f.put(0x1210, &[0x89, 0x45, 0xe4, 0x83, 0xc0, 1, 0xc3]);
+        let old = f.run(
+            &[0x1000],
+            Variant {
+                relations,
+                ..r4_variant("R-inh")
+            },
+        );
+        assert!(matches!(
+            old.refused.get(&0x1200),
+            Some(Reason::BodyInconsistent(0x1212))
+        ));
+        let fixed = f.run(
+            &[0x1000],
+            Variant {
+                relations,
+                ..r4_variant("R-inh-s")
+            },
+        );
+        assert!(fixed.accepted.contains_key(&0x1200), "{:?}", fixed.refused);
+        // Two genuinely strong overlapping decodes must still conflict.
+        f.put(0x1202, &[0xe3, 0x0e, 0xc3]);
+        let strong = f.run(
+            &[0x1000],
+            Variant {
+                relations,
+                ..r4_variant("R-inh-s")
+            },
+        );
+        assert!(matches!(
+            strong.refused.get(&0x1200),
+            Some(Reason::BodyInconsistent(_))
+        ));
+    }
+}
+
+#[test]
+fn r7_weak_instruction_boundaries_keep_interior_labels_refused() {
+    for relations in [false, true] {
+        for own in [false, true] {
+            let mut f = Fixture::new();
+            f.branch(0x1000, 0xe8, 0x1200);
+            f.put(0x1005, &[0xc3]);
+            f.branch(0x1200, 0xe8, 0x1500);
+            f.put(0x1500, &[0xeb, 0xfe]);
+            f.put(0x1210, &[0xc3]);
+            if own {
+                f.immediate(0x1205, 0x1210);
+                f.put(0x120a, &[0x90; 6]);
+            } else {
+                f.put(0x1205, &[0x90; 11]);
+                f.ptr(0x3000, 0x1210);
+            }
+            let r = f.run(
+                &[0x1000],
+                Variant {
+                    relations,
+                    ..r4_variant("R-inh-sb")
+                },
+            );
+            assert_eq!(
+                r.refused.get(&0x1210),
+                Some(&Reason::InsideBody(0x1200)),
+                "own={own}: {:?}",
+                r.refused
+            );
+        }
+    }
+}
+
+#[test]
+fn r7_provenance_does_not_split_measured_runs() {
+    let mut walk = Walk::default();
+    walk.cover(
+        0x1000,
+        0x1002,
+        false,
+        true,
+        ("jcc", Some(0x900)),
+        Some(0x800),
+    );
+    walk.cover(
+        0x1002,
+        0x1004,
+        false,
+        true,
+        ("jcc", Some(0x902)),
+        Some(0x800),
+    );
+    assert_eq!(
+        walk.runs.len(),
+        1,
+        "diagnostic origin must not change geometry or ticks"
+    );
+    assert_eq!((walk.runs[0].lo, walk.runs[0].hi), (0x1000, 0x1004));
+}
+
+#[test]
+fn r7_weak_table_marks_are_measured_without_changing_refusals() {
+    for name in ["R-inh", "R-inh-sb"] {
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1200);
+        f.put(0x1005, &[0xc3]);
+        f.branch(0x1200, 0xe8, 0x1500);
+        f.put(0x1500, &[0xeb, 0xfe]);
+        f.put(0x1205, &[0xff, 0x24, 0x85]);
+        f.ptr(0x1208, 0x3000);
+        f.ptr(0x3000, 0x1400);
+        f.put(0x1400, &[0xc3]);
+        let weak = f.run(&[0x1000], r4_variant(name));
+        assert_eq!(weak.refused.get(&0x1400), Some(&Reason::Data));
+        assert!(
+            weak.weak_data_proposals.iter().any(|p| p["site"] == 0x3000
+                && p["target"] == 0x1400
+                && p["stage"] == "admissible")
+        );
+        let strong = f.run(&[0x1000, 0x1205], r4_variant(name));
+        assert_eq!(strong.refused.get(&0x1400), Some(&Reason::Data));
+        assert!(
+            strong
+                .weak_data_proposals
+                .iter()
+                .all(|p| p["site"] != 0x3000),
+            "a strong table read must dominate weak marks"
+        );
+    }
 }

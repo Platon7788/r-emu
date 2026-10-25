@@ -77,7 +77,11 @@ pub(super) fn refusals(
         // Replay each run's own charged boundaries, advancing once over its
         // prefix for sorted queries. Byte coverage alone cannot assign an
         // instruction from a different decode path to this run.
-        for run in &walk.runs {
+        for run in if walk.provenance.is_empty() {
+            &walk.runs
+        } else {
+            &walk.provenance
+        } {
             let mut cursor = run.lo;
             for (&at, targets) in points.range(run.lo..run.hi) {
                 while cursor < run.hi {

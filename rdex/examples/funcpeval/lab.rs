@@ -223,6 +223,26 @@ pub(super) fn measure(
         row["walked"] = json!(r.walked);
         row["body_failures"] = json!(r.body_failures);
         row["refusal_instructions"] = json!(r.refusal_instructions);
+        row["weak_data_proposals_gt_non_gt"] = json!([
+            r.weak_data_proposals
+                .iter()
+                .filter(|p| gt.contains(&(p["target"].as_u64().unwrap() as u32)))
+                .count(),
+            r.weak_data_proposals
+                .iter()
+                .filter(|p| !gt.contains(&(p["target"].as_u64().unwrap() as u32)))
+                .count()
+        ]);
+        row["weak_data_proposals"] = json!(
+            r.weak_data_proposals
+                .iter()
+                .map(|p| {
+                    let mut p = p.clone();
+                    p["gt"] = json!(gt.contains(&(p["target"].as_u64().unwrap() as u32)));
+                    p
+                })
+                .collect::<Vec<_>>()
+        );
         row["invalid_paths"] = json!(r.invalid_paths);
         row["refused_gt"] = json!(
             r.refused
