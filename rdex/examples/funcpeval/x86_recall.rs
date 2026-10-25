@@ -2,6 +2,11 @@
 //! Promotion, the serialized Candidate and the x64 path remain untouched.
 //! This is Rust descent over rdex's readers, not the design's Python prototype.
 
+#[path = "x86_cxx.rs"]
+mod cxx;
+#[path = "x86_returns.rs"]
+mod returns;
+
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use rdex::function_map::{Evidence, FunctionMap};
 use rdex::limits::{
@@ -23,6 +28,9 @@ pub(super) struct Variant {
     pub name: &'static str,
     pub tail_all: bool,
     pub weak_after_call: bool,
+    pub inherit_weak: bool,
+    pub return_aware: bool,
+    pub cxx_eh: bool,
     pub weak_evidence: bool,
     pub memo: bool,
     pub relations: bool,
@@ -47,6 +55,9 @@ impl Default for Variant {
             name: "C",
             tail_all: false,
             weak_after_call: false,
+            inherit_weak: false,
+            return_aware: false,
+            cxx_eh: true,
             weak_evidence: true,
             memo: true,
             relations: true,
@@ -81,10 +92,21 @@ pub(super) fn variants() -> Vec<Variant> {
             weak_evidence: false,
             ..Default::default()
         },
-        Variant::default(),
         Variant {
-            name: "M-8",
+            name: "R-inh",
+            stop_any: true,
             weak_after_call: true,
+            weak_evidence: false,
+            inherit_weak: true,
+            ..Default::default()
+        },
+        Variant {
+            name: "R-nr",
+            stop_any: true,
+            weak_after_call: true,
+            weak_evidence: false,
+            inherit_weak: true,
+            return_aware: true,
             ..Default::default()
         },
     ]
@@ -178,6 +200,7 @@ struct Walk {
     cut: bool,
     instructions: Vec<(u32, u8)>,
     bytes: u64,
+    returns: returns::Graph,
 }
 
 impl Walk {
@@ -515,6 +538,8 @@ pub(super) struct ResultSet {
     pub top_walks: Vec<(u32, u64)>,
     pub inside_edges: BTreeMap<u32, &'static str>,
     pub eh4: BTreeSet<u32>,
+    pub cxx_eh: BTreeMap<u32, (u32, u32)>,
+    pub return_fixpoints: Vec<serde_json::Value>,
     pub rule: BTreeMap<u32, &'static str>,
 }
 
@@ -602,6 +627,10 @@ struct Engine<'a, 'p> {
     unique_bytes: u64,
     round_bytes: Vec<BTreeMap<&'static str, u64>>,
     eh4: BTreeMap<u32, u32>,
+    cxx_eh: BTreeMap<u32, (u32, u32)>,
+    returning: BTreeSet<u32>,
+    imports: BTreeMap<u32, bool>,
+    return_fixpoints: Vec<serde_json::Value>,
     inside_edges: BTreeMap<u32, &'static str>,
     relations: Relations,
     relation_instruction_scans: u64,
@@ -610,6 +639,150 @@ struct Engine<'a, 'p> {
 }
 
 impl Engine<'_, '_> {
+    fn cxx_records(&mut self, table: u32) -> Option<Vec<(u32, u32)>> {
+        cxx::records(self.image, &self.reloc, table, &mut || {
+            if self.checkpoint.tick() {
+                return true;
+            }
+            if self.scopes_read >= MAX_SCOPE_RECORDS_PER_IMAGE {
+                self.capped = true;
+                self.ceilings.insert("MAX_SCOPE_RECORDS_PER_IMAGE");
+                return true;
+            }
+            self.scopes_read += 1;
+            false
+        })
+    }
+
+    fn imported_call(&self, i: &Instruction) -> Option<bool> {
+        (i.op0_kind() == OpKind::Memory
+            && i.memory_base() == Register::None
+            && i.memory_index() == Register::None)
+            .then(|| {
+                i.memory_displacement64()
+                    .checked_sub(self.image.base())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .and_then(|slot| self.imports.get(&slot).copied())
+            })
+            .flatten()
+    }
+
+    fn call_returns(&self, i: &Instruction) -> bool {
+        if i.flow_control() == FlowControl::IndirectCall {
+            self.imported_call(i).unwrap_or(true)
+        } else {
+            near(self.image, i).is_some_and(|t| self.returning.contains(&t))
+        }
+    }
+
+    fn return_step(&self, i: &Instruction, known: &BTreeMap<u32, bool>) -> returns::Step {
+        let mut s = returns::Step::default();
+        let next = (i.next_ip() - self.image.base()) as u32;
+        match i.flow_control() {
+            // iced's Return category also contains IRET/SYSRET/SYSEXIT,
+            // RET FAR and other system transfers. They do not return from
+            // the ordinary near call whose fall-through we are judging.
+            FlowControl::Return => s.terminal = i.mnemonic() == Mnemonic::Ret,
+            FlowControl::Call => {
+                s.callee = near(self.image, i);
+                s.blocked = s.callee.is_none();
+                s.successors.push(next);
+            }
+            FlowControl::IndirectCall => {
+                s.blocked = !self.imported_call(i).unwrap_or(true);
+                s.successors.push(next);
+            }
+            FlowControl::UnconditionalBranch => {
+                if let Some(target) = near(self.image, i) {
+                    if i.len() == 5
+                        && self.variant.stop_tail
+                        && known
+                            .get(&target)
+                            .is_some_and(|call| self.variant.stop_any || *call)
+                    {
+                        s.tail = Some(target);
+                    } else {
+                        s.successors.push(target);
+                    }
+                }
+            }
+            FlowControl::ConditionalBranch => {
+                s.successors.push(next);
+                if self.variant.follow_jcc
+                    && let Some(target) = near(self.image, i)
+                {
+                    s.successors.push(target);
+                }
+            }
+            FlowControl::IndirectBranch => s.terminal = self.imported_call(i).unwrap_or(false),
+            FlowControl::Next | FlowControl::XbeginXabortXend => {
+                if i.mnemonic() != Mnemonic::Hlt {
+                    s.successors.push(next);
+                }
+            }
+            FlowControl::Interrupt | FlowControl::Exception => {}
+        }
+        s
+    }
+
+    fn update_returns(&mut self, round: usize) -> Vec<u32> {
+        // Thunks are refused as *function candidates*, but remain valid
+        // return evidence. Reuse the already charged entry decode; do not
+        // scan a thunk's padding or require it to survive promotion.
+        let aliases: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .filter_map(|(&at, node)| {
+                let step = match node.reason {
+                    Some(Reason::JumpThunkTarget(target)) => returns::Step {
+                        tail: Some(target),
+                        ..Default::default()
+                    },
+                    Some(Reason::ImportThunk(slot)) => returns::Step {
+                        terminal: self.imports.get(&slot).copied().unwrap_or(false),
+                        ..Default::default()
+                    },
+                    _ => {
+                        let (i, _) = self.memo.get(&at).copied().flatten()?;
+                        if i.flow_control() != FlowControl::IndirectBranch {
+                            return None;
+                        }
+                        returns::Step {
+                            terminal: self.imported_call(&i)?,
+                            ..Default::default()
+                        }
+                    }
+                };
+                Some((at, returns::Graph::new(at, BTreeMap::from([(at, step)]))))
+            })
+            .collect();
+        let mut graphs: BTreeMap<_, _> = self
+            .walks
+            .iter()
+            .filter(|(_, w)| !w.cut)
+            .map(|(&at, w)| (at, &w.returns))
+            .collect();
+        graphs.extend(aliases.iter().map(|(&at, graph)| (at, graph)));
+        let r = returns::solve(&graphs, &mut || self.checkpoint.tick());
+        self.return_fixpoints.push(serde_json::json!({"round":round,"iterations":r.iterations,
+            "visits":r.visits,"visit_bound":r.bound,"complete":r.complete,"returning":r.returning.len(),"thunk_graphs":aliases.len()}));
+        if !r.complete || r.visits > r.bound {
+            self.capped = true;
+            self.ceilings.insert("return fixpoint incomplete");
+            return Vec::new();
+        }
+        let changed: BTreeSet<_> = self
+            .returning
+            .symmetric_difference(&r.returning)
+            .copied()
+            .collect();
+        self.returning = r.returning;
+        self.walks
+            .iter()
+            .filter_map(|(&at, w)| (!w.returns.callees.is_disjoint(&changed)).then_some(at))
+            .collect()
+    }
+
     // All instruction readers, including proposal/anchor checks, share this
     // round's memo and accounting. Per-walk visited is deliberately separate.
     fn instruction(&mut self, at: u32) -> Option<(Instruction, iced_x86::ConstantOffsets)> {
@@ -681,6 +854,11 @@ impl Engine<'_, '_> {
             }
         }
         for table in referenced {
+            if self.variant.cxx_eh {
+                for (site, target) in self.cxx_records(table).unwrap_or_default() {
+                    self.cxx_eh.entry(target).or_insert((table, site));
+                }
+            }
             for (at, _) in self.eh4_records(table) {
                 self.eh4.entry(at).or_insert(table);
             }
@@ -774,7 +952,11 @@ impl Engine<'_, '_> {
             if self.nodes.entry(p.target).or_default().table {
                 break;
             }
-            if let Some(&table) = self.eh4.get(&p.target) {
+            if let Some(&table) = self
+                .eh4
+                .get(&p.target)
+                .or_else(|| self.cxx_eh.get(&p.target).map(|v| &v.0))
+            {
                 let node = self.nodes.get_mut(&p.target).unwrap();
                 node.reason = Some(Reason::ScopeFunclet(table));
                 node.sources.insert(p.source);
@@ -913,6 +1095,7 @@ impl Engine<'_, '_> {
 
     fn walk(&mut self, start: u32, known: &BTreeMap<u32, bool>) -> Walk {
         let mut walk = Walk::default();
+        let mut return_steps = BTreeMap::new();
         let begin_proposals = self.proposals.len();
         let mut pending = vec![(start, false, false, false, true, "fall-through", None)];
         // Per-walk visited keeps tail, M-8 weakness, R9 call-fall history and
@@ -1053,6 +1236,9 @@ impl Engine<'_, '_> {
                         .or_insert((start, kind));
                     pending.push((rva, false, false, false, false, "funclet", None));
                 }
+                if self.variant.return_aware {
+                    return_steps.insert(at, self.return_step(&i, known));
+                }
                 let first = self.proposals.len();
                 if offsets.immediate_size() == 4
                     && matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Mov)
@@ -1094,7 +1280,7 @@ impl Engine<'_, '_> {
                         // Call fall-through starts a local R9 refusal region.
                         segment.clear();
                         first_call.get_or_insert(at);
-                        weak = true;
+                        weak |= !self.variant.return_aware || !self.call_returns(&i);
                         after_call = true;
                         strong = false;
                         edge = "weak";
@@ -1103,7 +1289,7 @@ impl Engine<'_, '_> {
                     FlowControl::IndirectCall => {
                         segment.clear();
                         first_call.get_or_insert(at);
-                        weak = true;
+                        weak |= !self.variant.return_aware || !self.call_returns(&i);
                         after_call = true;
                         strong = false;
                         edge = "weak";
@@ -1115,7 +1301,13 @@ impl Engine<'_, '_> {
                             local_targets.insert(target);
                             if self.variant.follow_jcc {
                                 pending.push((
-                                    target, tail, false, after_call, false, "jcc", first_call,
+                                    target,
+                                    tail,
+                                    self.variant.inherit_weak && weak,
+                                    after_call,
+                                    false,
+                                    "jcc",
+                                    first_call,
                                 ));
                             }
                         }
@@ -1142,7 +1334,7 @@ impl Engine<'_, '_> {
                         pending.push((
                             target,
                             tail,
-                            false,
+                            self.variant.inherit_weak && weak,
                             after_call,
                             false,
                             if i.len() == 5 {
@@ -1189,11 +1381,26 @@ impl Engine<'_, '_> {
                                 targets
                             };
                             let entries = targets.len();
+                            if self.variant.return_aware {
+                                return_steps.insert(
+                                    at,
+                                    returns::Step {
+                                        successors: targets.clone(),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
                             for (n, target) in targets.into_iter().enumerate() {
                                 self.consumed.insert(table + 4 * n as u32);
                                 local_targets.insert(target);
                                 pending.push((
-                                    target, false, false, after_call, false, "table", first_call,
+                                    target,
+                                    false,
+                                    self.variant.inherit_weak && weak,
+                                    after_call,
+                                    false,
+                                    "table",
+                                    first_call,
                                 ));
                             }
                             self.max_table = self.max_table.max(entries);
@@ -1234,6 +1441,9 @@ impl Engine<'_, '_> {
                     self.proposals[index].valid = false;
                 }
             }
+        }
+        if self.variant.return_aware && !walk.cut {
+            walk.returns = returns::Graph::new(start, return_steps);
         }
         walk.bytes = local;
         walk.instructions.sort_unstable();
@@ -1510,7 +1720,11 @@ impl Engine<'_, '_> {
             let self_conflict = self.walks.get(&at).and_then(|w| w.self_bad);
             let reason = if let Some(bad) = self_conflict {
                 Some(Reason::BodyInconsistent(bad))
-            } else if let Some(&table) = self.eh4.get(&at) {
+            } else if let Some(&table) = self
+                .eh4
+                .get(&at)
+                .or_else(|| self.cxx_eh.get(&at).map(|v| &v.0))
+            {
                 Some(Reason::ScopeFunclet(table))
             } else if in_data(&self.data, at) {
                 Some(Reason::Data)
@@ -2213,6 +2427,18 @@ fn run_seeded(
         unique_bytes: 0,
         round_bytes: vec![BTreeMap::new()],
         eh4: BTreeMap::new(),
+        cxx_eh: BTreeMap::new(),
+        returning: BTreeSet::new(),
+        imports: if variant.return_aware {
+            rdex::pe_imports::read_pe_imports(image)?
+                .into_iter()
+                .chain(rdex::pe_imports::read_pe_delay_imports(image)?)
+                .map(|i| (i.iat_rva, returns::import_returns(&i.trampoline_name())))
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
+        return_fixpoints: Vec::new(),
         inside_edges: BTreeMap::new(),
         relations: Relations::default(),
         relation_instruction_scans: 0,
@@ -2256,6 +2482,13 @@ fn run_seeded(
             pending.reverse();
         }
         let new_walks = pending.clone();
+        if variant.return_aware && pending.iter().any(|at| e.walks.contains_key(at)) {
+            let replaced: BTreeSet<_> = pending.iter().copied().collect();
+            e.proposals
+                .retain(|p| p.owner.is_none_or(|at| !replaced.contains(&at)));
+            e.relation_instruction_scans += e.relations.scans;
+            e.relations = Relations::default();
+        }
         for at in std::mem::take(&mut pending) {
             if e.checkpoint.tick() {
                 break;
@@ -2283,7 +2516,15 @@ fn run_seeded(
             }
             e.data = merged;
         }
+        let rewalk = if variant.return_aware && !new_walks.is_empty() {
+            e.update_returns(rounds)
+        } else {
+            Vec::new()
+        };
         pending = e.judge();
+        pending.extend(rewalk);
+        pending.sort_unstable();
+        pending.dedup();
         let after = e.state();
         let previous: HashMap<_, _> = before.iter().map(|state| (state.0, state)).collect();
         let flips: Vec<_> = after.iter().filter_map(|state| {
@@ -2445,6 +2686,10 @@ fn run_seeded(
                     .then_some(at)
             })
             .collect(),
+        cxx_eh: e.cxx_eh.iter().filter_map(|(&at, &(table, site))| {
+            e.nodes.get(&at).is_some_and(|n| !n.table && n.reason == Some(Reason::ScopeFunclet(table))).then_some((at, (table, site)))
+        }).collect(),
+        return_fixpoints: e.return_fixpoints,
         rule: e
             .nodes
             .iter()

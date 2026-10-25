@@ -207,6 +207,12 @@ pub(super) fn measure(
                 .collect::<Vec<_>>()
         );
         row["ceilings"] = json!(r.ceilings);
+        row["cxx_eh_refusals"] = json!(r.cxx_eh);
+        row["cxx_eh_count_gt"] = json!([
+            r.cxx_eh.len(),
+            r.cxx_eh.keys().filter(|at| gt.contains(at)).count()
+        ]);
+        row["return_fixpoints"] = json!(r.return_fixpoints);
         row["discovery_sources"] = json!(
             r.accepted
                 .iter()
