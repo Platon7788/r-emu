@@ -112,6 +112,9 @@ pub(super) fn measure(
         }]
     } else {
         x86_recall::variants()
+            .into_iter()
+            .filter(|v| matches!(v.name, "R-inh-sb" | "S2-scope" | "R-inh-sb-ehs"))
+            .collect()
     };
     for variant in variants {
         if variant.withhold_cf && sample.dataset != "chromium" {
@@ -251,6 +254,9 @@ pub(super) fn measure(
                 .collect::<Vec<_>>()
         );
         row["ceilings"] = json!(r.ceilings);
+        if variant.cxx_site {
+            row["cxx_slot_refusals"] = json!(r.cxx_slot_refusals.iter().map(|&(table, site, target)| json!({"table":table,"site":site,"target":target,"gt":gt.contains(&target)})).collect::<Vec<_>>());
+        }
         row["cxx_eh_refusals"] = json!(r.cxx_eh);
         row["cxx_eh_count_gt"] = json!([
             r.cxx_eh.len(),

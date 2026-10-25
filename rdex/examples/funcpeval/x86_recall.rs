@@ -29,10 +29,11 @@ pub(super) struct Variant {
     pub tail_all: bool,
     pub weak_after_call: bool,
     pub inherit_weak: bool,
-    pub ignore_weak_ownership: bool,
     pub path_strength: bool,
     pub weak_boundaries: bool,
     pub cxx_eh: bool,
+    pub cxx_site: bool,
+    pub s2_scope: bool,
     pub weak_evidence: bool,
     pub memo: bool,
     pub relations: bool,
@@ -58,10 +59,11 @@ impl Default for Variant {
             tail_all: false,
             weak_after_call: false,
             inherit_weak: false,
-            ignore_weak_ownership: false,
             path_strength: false,
             weak_boundaries: false,
             cxx_eh: true,
+            cxx_site: false,
+            s2_scope: false,
             weak_evidence: true,
             memo: true,
             relations: true,
@@ -78,6 +80,19 @@ impl Default for Variant {
             bytes: None,
             rounds: MAX_ROUNDS,
         }
+    }
+}
+
+fn frozen() -> Variant {
+    Variant {
+        name: "R-inh-sb",
+        stop_any: true,
+        weak_after_call: true,
+        weak_evidence: false,
+        inherit_weak: true,
+        path_strength: true,
+        weak_boundaries: true,
+        ..Default::default()
     }
 }
 
@@ -116,6 +131,17 @@ pub(super) fn variants() -> Vec<Variant> {
             path_strength: true,
             weak_boundaries: true,
             ..Default::default()
+        },
+        Variant {
+            name: "S2-scope",
+            s2_scope: true,
+            cxx_eh: false,
+            ..frozen()
+        },
+        Variant {
+            name: "R-inh-sb-ehs",
+            cxx_site: true,
+            ..frozen()
         },
     ]
 }
@@ -586,6 +612,7 @@ pub(super) struct ResultSet {
     pub inside_edges: BTreeMap<u32, &'static str>,
     pub eh4: BTreeSet<u32>,
     pub cxx_eh: BTreeMap<u32, (u32, u32)>,
+    pub cxx_slot_refusals: Vec<(u32, u32, u32)>,
     pub rule: BTreeMap<u32, &'static str>,
 }
 
@@ -675,6 +702,7 @@ struct Engine<'a, 'p> {
     round_bytes: Vec<BTreeMap<&'static str, u64>>,
     eh4: BTreeMap<u32, u32>,
     cxx_eh: BTreeMap<u32, (u32, u32)>,
+    cxx_slots: BTreeMap<u32, (u32, u32)>,
     inside_edges: BTreeMap<u32, &'static str>,
     relations: Relations,
     relation_instruction_scans: u64,
@@ -772,6 +800,7 @@ impl Engine<'_, '_> {
             if self.variant.cxx_eh {
                 for (site, target) in self.cxx_records(table).unwrap_or_default() {
                     self.cxx_eh.entry(target).or_insert((table, site));
+                    self.cxx_slots.insert(site, (table, target));
                 }
             }
             for (at, _) in self.eh4_records(table) {
@@ -867,14 +896,21 @@ impl Engine<'_, '_> {
             if self.nodes.entry(p.target).or_default().table {
                 break;
             }
-            if let Some(&table) = self
-                .eh4
-                .get(&p.target)
-                .or_else(|| self.cxx_eh.get(&p.target).map(|v| &v.0))
-            {
+            if let Some(&table) = self.eh4.get(&p.target).or_else(|| {
+                (!self.variant.cxx_site)
+                    .then(|| self.cxx_eh.get(&p.target))
+                    .flatten()
+                    .map(|v| &v.0)
+            }) {
                 let node = self.nodes.get_mut(&p.target).unwrap();
                 node.reason = Some(Reason::ScopeFunclet(table));
                 node.sources.insert(p.source);
+                break;
+            }
+            // Preserve the refused slot proposal before thunk forwarding can
+            // change its target/source. Independent proposals are unaffected.
+            if self.cxx_slot_refusal(&p).is_some() {
+                self.proposals.push(p);
                 break;
             }
             if let Some((i, _)) = self.instruction(p.target)
@@ -885,6 +921,9 @@ impl Engine<'_, '_> {
                 let node = self.nodes.get_mut(&p.target).unwrap();
                 node.reason = Some(Reason::JumpThunkTarget(target));
                 node.sources.insert(p.source);
+                if self.variant.s2_scope {
+                    break;
+                }
                 p.target = target;
                 p.source = Source::JumpThunkTarget;
                 if !self.variant.thunk_inheritance {
@@ -934,7 +973,8 @@ impl Engine<'_, '_> {
         i: &Instruction,
         offsets: &iced_x86::ConstantOffsets,
     ) -> Vec<(u32, &'static str)> {
-        if i.mnemonic() != Mnemonic::Push || offsets.immediate_size() != 4 {
+        if self.variant.s2_scope || i.mnemonic() != Mnemonic::Push || offsets.immediate_size() != 4
+        {
             return Vec::new();
         }
         let site = at + offsets.immediate_offset() as u32;
@@ -1141,18 +1181,24 @@ impl Engine<'_, '_> {
                     break;
                 }
                 for (rva, kind) in self.anchored(at, &i, &offsets) {
-                    self.funclets
-                        .entry(rva)
-                        .and_modify(|v| {
-                            if start < v.0 {
-                                *v = (start, kind);
-                            }
-                        })
-                        .or_insert((start, kind));
+                    // Site-keyed C++ refusal does not label every proposal of
+                    // the handler as a funclet. Keep its charged body walk and
+                    // normal ownership: calls inside it still need discovery.
+                    if !self.variant.cxx_site || !matches!(kind, "C++ unwind" | "C++ catch") {
+                        self.funclets
+                            .entry(rva)
+                            .and_modify(|v| {
+                                if start < v.0 {
+                                    *v = (start, kind);
+                                }
+                            })
+                            .or_insert((start, kind));
+                    }
                     pending.push((rva, false, false, false, false, "funclet", Some(at), None));
                 }
                 let first = self.proposals.len();
-                if offsets.immediate_size() == 4
+                if !self.variant.s2_scope
+                    && offsets.immediate_size() == 4
                     && matches!(i.mnemonic(), Mnemonic::Push | Mnemonic::Mov)
                 {
                     let site = at + offsets.immediate_offset() as u32;
@@ -1478,8 +1524,18 @@ impl Engine<'_, '_> {
     // Prospective graph: never filter an edge using last round's final
     // acceptance. The first support pass filters intrinsically refused nodes;
     // containment and the final support pass then make this round's decision.
+    fn cxx_slot_refusal(&self, p: &Proposal) -> Option<u32> {
+        if !self.variant.cxx_site || p.source != Source::RelocatedPointer {
+            return None;
+        }
+        self.cxx_slots
+            .get(&p.site)
+            .and_then(|&(table, target)| (target == p.target).then_some(table))
+    }
+
     fn admissible(&self, p: &Proposal) -> bool {
-        p.valid
+        self.cxx_slot_refusal(p).is_none()
+            && p.valid
             && !p.cut
             && !(p.source == Source::RelocatedPointer && self.consumed.contains(&p.site))
             && (p.call_like || !self.has_cf || self.cf.contains(&p.target))
@@ -1590,9 +1646,8 @@ impl Engine<'_, '_> {
                 continue;
             }
             if weak
-                && (self.variant.ignore_weak_ownership
-                    || (self.variant.weak_boundaries
-                        && !self.walks[&owner].weak_starts.contains(&target))
+                && ((self.variant.weak_boundaries
+                    && !self.walks[&owner].weak_starts.contains(&target))
                     || (self.variant.weak_after_call && node.call_like))
             {
                 continue;
@@ -1610,17 +1665,21 @@ impl Engine<'_, '_> {
                 break;
             }
             if !self.admissible(p) {
-                rejected.entry(p.target).or_insert(if !p.valid {
-                    Reason::BodyInconsistent(p.site)
-                } else if p.cut {
-                    Reason::NotJudged
-                } else if self.consumed.contains(&p.site) {
-                    Reason::Data
-                } else if !p.root && p.owner.is_none_or(|at| !self.nodes[&at].accepted) {
-                    Reason::ProposerDemoted(p.owner.unwrap_or(p.site))
-                } else {
-                    Reason::NotInGuardTable
-                });
+                rejected
+                    .entry(p.target)
+                    .or_insert(if let Some(table) = self.cxx_slot_refusal(p) {
+                        Reason::ScopeFunclet(table)
+                    } else if !p.valid {
+                        Reason::BodyInconsistent(p.site)
+                    } else if p.cut {
+                        Reason::NotJudged
+                    } else if self.consumed.contains(&p.site) {
+                        Reason::Data
+                    } else if !p.root && p.owner.is_none_or(|at| !self.nodes[&at].accepted) {
+                        Reason::ProposerDemoted(p.owner.unwrap_or(p.site))
+                    } else {
+                        Reason::NotInGuardTable
+                    });
                 continue;
             }
             let e = evidence.entry(p.target).or_default();
@@ -1642,11 +1701,12 @@ impl Engine<'_, '_> {
             let self_conflict = self.walks.get(&at).and_then(|w| w.self_bad);
             let reason = if let Some(bad) = self_conflict {
                 Some(Reason::BodyInconsistent(bad))
-            } else if let Some(&table) = self
-                .eh4
-                .get(&at)
-                .or_else(|| self.cxx_eh.get(&at).map(|v| &v.0))
-            {
+            } else if let Some(&table) = self.eh4.get(&at).or_else(|| {
+                (!self.variant.cxx_site)
+                    .then(|| self.cxx_eh.get(&at))
+                    .flatten()
+                    .map(|v| &v.0)
+            }) {
                 Some(Reason::ScopeFunclet(table))
             } else if in_data(&self.data, at) {
                 Some(Reason::Data)
@@ -2363,14 +2423,17 @@ fn run_seeded(
         round_bytes: vec![BTreeMap::new()],
         eh4: BTreeMap::new(),
         cxx_eh: BTreeMap::new(),
+        cxx_slots: BTreeMap::new(),
         inside_edges: BTreeMap::new(),
         relations: Relations::default(),
         relation_instruction_scans: 0,
         cycle_choices: 0,
         support_residue: 0,
     };
-    e.eh4_tables();
-    e.relocated(map)?;
+    if !variant.s2_scope {
+        e.eh4_tables();
+        e.relocated(map)?;
+    }
     let mut pending: Vec<u32> = e
         .nodes
         .iter()
@@ -2562,7 +2625,7 @@ fn run_seeded(
             && e.consumed.contains(&p.site)
             && (p.site..p.site.saturating_add(4)).all(&weak_only)
         {
-            Some("admissible")
+            Some("consumed check")
         } else if p.valid
             && !p.cut
             && e.nodes[&p.target].reason == Some(Reason::Data)
@@ -2573,10 +2636,26 @@ fn run_seeded(
             None
         };
         if let Some(stage) = stage {
-            weak_data_proposals.insert((p.owner,p.target,p.site,p.source), serde_json::json!({"owner":p.owner,"target":p.target,"site":p.site,"source":format!("{:?}",p.source),"stage":stage}));
+            weak_data_proposals.insert(
+                (p.owner, p.target, p.site, p.source),
+                serde_json::json!({
+                    "owner": p.owner,
+                    "target": p.target,
+                    "site": p.site,
+                    "source": format!("{:?}", p.source),
+                    "stage": stage
+                }),
+            );
         }
     }
     Ok(ResultSet {
+        cxx_slot_refusals: e
+            .proposals
+            .iter()
+            .filter_map(|p| e.cxx_slot_refusal(p).map(|table| (table, p.site, p.target)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
         weak_data_proposals: weak_data_proposals.into_values().collect(),
         refusal_instructions,
         accepted,

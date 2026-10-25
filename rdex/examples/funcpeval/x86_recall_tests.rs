@@ -1582,7 +1582,7 @@ fn r7_strength_is_a_decoded_start_not_a_covered_byte() {
 }
 
 #[test]
-fn r7_weak_instruction_boundaries_keep_interior_labels_refused() {
+fn r7_a_weak_instruction_start_stays_refused() {
     for relations in [false, true] {
         for own in [false, true] {
             let mut f = Fixture::new();
@@ -1656,11 +1656,9 @@ fn r7_weak_table_marks_are_measured_without_changing_refusals() {
         f.put(0x1400, &[0xc3]);
         let weak = f.run(&[0x1000], r4_variant(name));
         assert_eq!(weak.refused.get(&0x1400), Some(&Reason::Data));
-        assert!(
-            weak.weak_data_proposals.iter().any(|p| p["site"] == 0x3000
-                && p["target"] == 0x1400
-                && p["stage"] == "admissible")
-        );
+        assert!(weak.weak_data_proposals.iter().any(|p| p["site"] == 0x3000
+            && p["target"] == 0x1400
+            && p["stage"] == "consumed check"));
         let strong = f.run(&[0x1000, 0x1205], r4_variant(name));
         assert_eq!(strong.refused.get(&0x1400), Some(&Reason::Data));
         assert!(
@@ -1670,5 +1668,256 @@ fn r7_weak_table_marks_are_measured_without_changing_refusals() {
                 .all(|p| p["site"] != 0x3000),
             "a strong table read must dominate weak marks"
         );
+    }
+}
+
+#[test]
+fn s2a_cross_owner_weak_start_is_not_strong_conflict_evidence() {
+    // B also covers the byte through an aligned strong decode. That must not
+    // turn B's separate, weak-only decode at 1212 into evidence against A.
+    let mut a = Walk::default();
+    a.cover(0x1210, 0x1213, false, false, ("jcc", None), None);
+    a.instructions.push((0x1210, 3));
+    let mut b = Walk::default();
+    b.cover(0x1210, 0x1213, false, false, ("jcc", None), None);
+    b.cover(
+        0x1212,
+        0x1214,
+        false,
+        true,
+        ("jcc", Some(0x1405)),
+        Some(0x1400),
+    );
+    b.instructions.extend([(0x1210, 3), (0x1212, 2)]);
+    let walks = BTreeMap::from([(0x1200, a), (0x1400, b)]);
+    let nodes = BTreeMap::from([(0x1200, Node::default()), (0x1400, Node::default())]);
+    let mut relations = Relations::default();
+    let mut poll = || false;
+    let mut cp = Checkpoint {
+        asks: 0,
+        ticks: 0,
+        cancelled: false,
+        poll: &mut poll,
+    };
+    relations.sync(
+        &nodes,
+        &walks,
+        false,
+        r4_variant("R-inh-s").path_strength,
+        &mut cp,
+    );
+    assert!(
+        !relations.alignment.contains_key(&(0x1200, 0x1400)),
+        "weak B must not be demoted by A: {:?}",
+        relations.alignment
+    );
+    for cached in [false, true] {
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1200);
+        f.branch(0x1100, 0xe8, 0x1400);
+        f.put(0x1005, &[0xc3]);
+        f.put(0x1105, &[0xc3]);
+        f.put(0x1200, &[0x90; 16]);
+        f.put(0x1210, &[0x89, 0x45, 0xe4, 0x83, 0xc0, 1, 0xc3]);
+        f.put(0x1400, &[0x75, 0x0e]);
+        f.branch(0x1402, 0xe8, 0x1500);
+        // Use near Jcc for the weak cross-owner edge, without overlapping
+        // branch encodings in B's own entry block.
+        f.put(0x1407, &[0x0f, 0x84]);
+        f.put(0x1409, &(0x1212i32 - 0x140d).to_le_bytes());
+        f.put(0x140d, &[0xc3]);
+        f.branch(0x1410, 0xe9, 0x1210);
+        f.put(0x1500, &[0xeb, 0xfe]);
+        let r = f.run(
+            &[0x1000, 0x1100],
+            Variant {
+                relations: cached,
+                ..r4_variant("R-inh-s")
+            },
+        );
+        assert!(r.accepted.contains_key(&0x1200), "{:?}", r.refused);
+        assert!(r.accepted.contains_key(&0x1400), "{:?}", r.refused);
+    }
+}
+
+#[test]
+fn s2a_cxx_handler_slot_does_not_refuse_an_independent_strong_call() {
+    for relations in [false, true] {
+        let mut f = cxx_fixture(0x1993_0522);
+        f.immediate(0x1700, 0x3000);
+        f.put(0x1705, &[0xc3]);
+        f.branch(0x1000, 0xe8, 0x1400);
+        f.put(0x1005, &[0xc3]);
+        let r = f.run(
+            &[0x1000],
+            Variant {
+                cxx_site: true,
+                relations,
+                ..r4_variant("R-inh-sb")
+            },
+        );
+        assert_eq!(
+            r.accepted.get(&0x1400),
+            Some(&BTreeSet::from([Source::DirectCall])),
+            "{:?}",
+            r.refused
+        );
+        assert_eq!(r.refused.get(&0x1500), Some(&Reason::ScopeFunclet(0x3000)));
+    }
+}
+
+#[test]
+fn s2a_scope_proposes_only_direct_calls_and_does_not_read_scope_tables() {
+    for relations in [false, true] {
+        let mut f = Fixture::new();
+        f.immediate(0x1000, 0x1600);
+        f.branch(0x1005, 0xe8, 0x1200);
+        f.branch(0x100a, 0xe8, 0x1800);
+        f.put(0x100f, &[0xc3]);
+        f.ptr(0x3000, 0x1700);
+        f.branch(0x1800, 0xe9, 0x1900);
+        for at in [0x1200, 0x1600, 0x1700, 0x1900] {
+            f.put(at, &[0xc3]);
+        }
+        let full = f.run(
+            &[0x1000],
+            Variant {
+                relations,
+                ..frozen()
+            },
+        );
+        for at in [0x1200, 0x1600, 0x1700, 0x1900] {
+            assert!(full.accepted.contains_key(&at));
+        }
+        let scope = f.run(
+            &[0x1000],
+            Variant {
+                relations,
+                ..r4_variant("S2-scope")
+            },
+        );
+        assert_eq!(
+            scope.accepted,
+            BTreeMap::from([(0x1200, BTreeSet::from([Source::DirectCall]))])
+        );
+        assert_eq!(
+            scope.refused.get(&0x1800),
+            Some(&Reason::JumpThunkTarget(0x1900))
+        );
+        assert!(!scope.first_proposers.contains_key(&0x1600));
+        assert!(!scope.first_proposers.contains_key(&0x1700));
+        assert!(!scope.first_proposers.contains_key(&0x1900));
+        // Unreached, structurally valid EH4 table must not hide a called target.
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1400);
+        f.put(0x1005, &[0xc3]);
+        f.immediate(0x1200, 0x3000);
+        f.put(0x1205, &[0xc3]);
+        f.put(0x1400, &[0xc3]);
+        f.data[16..20].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+        f.ptr(0x3018, 0x1400);
+        let scope = f.run(
+            &[0x1000],
+            Variant {
+                relations,
+                ..r4_variant("S2-scope")
+            },
+        );
+        assert!(scope.accepted.contains_key(&0x1400));
+        assert!(scope.eh4.is_empty() && scope.cxx_eh.is_empty() && scope.funclets.is_empty());
+    }
+}
+
+#[test]
+fn s2a_cxx_slot_refusal_precedes_thunk_forwarding() {
+    let mut f = cxx_fixture(0x1993_0522);
+    f.immediate(0x1700, 0x3000);
+    f.put(0x1705, &[0xc3]);
+    f.branch(0x1400, 0xe9, 0x1600);
+    f.put(0x1600, &[0xc3]);
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehs"));
+    assert_eq!(r.refused.get(&0x1400), Some(&Reason::ScopeFunclet(0x3000)));
+    assert!(!r.accepted.contains_key(&0x1600));
+    // A separate call still forwards through the thunk by R3.
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehs"));
+    assert_eq!(
+        r.accepted.get(&0x1600),
+        Some(&BTreeSet::from([Source::JumpThunkTarget]))
+    );
+}
+
+#[test]
+fn s2a_cxx_registration_preserves_walked_calls_and_r1_ownership() {
+    for relations in [false, true] {
+        let mut f = cxx_fixture(0x1993_0522);
+        f.immediate(0x1100, 0x1700);
+        f.put(0x1105, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+        f.put(0x1700, &[0xb8]);
+        f.ptr(0x1701, 0x3000);
+        f.branch(0x1705, 0xe9, 0x1800);
+        f.put(0x1800, &[0xc3]);
+        f.branch(0x1000, 0xe8, 0x1400);
+        f.put(0x1005, &[0xc3]);
+        f.branch(0x1400, 0xe8, 0x1600);
+        f.put(0x1405, &[0xc3]);
+        f.put(0x1600, &[0xc3]);
+        let v = Variant {
+            relations,
+            ..r4_variant("R-inh-sb-ehs")
+        };
+        f.put(0x1000, &[0xc3]);
+        let registered_only = f.run(&[0x1000, 0x1100], v);
+        assert!(
+            registered_only.accepted.contains_key(&0x1600),
+            "a call found only by the registered handler walk must survive: {:?}",
+            registered_only.refused
+        );
+        f.branch(0x1000, 0xe8, 0x1400);
+        let called = f.run(&[0x1000, 0x1100], v);
+        assert!(
+            called.accepted.contains_key(&0x1600),
+            "FuncInfo body calls must still be traversed: {:?}",
+            called.refused
+        );
+        assert_eq!(
+            called.refused.get(&0x1400),
+            Some(&Reason::InsideBody(0x1100)),
+            "the independent proposal is judged by R1, not a target-global EH refusal"
+        );
+        assert!(!called.funclets.contains_key(&0x1400));
+        assert!(called.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)));
+        // All handler slots remain separately refused. An independent data
+        // reference is still subject to the same ordinary body-ownership rule.
+        f.put(0x1000, &[0xc3]);
+        f.ptr(0x306c, 0x1400);
+        f.ptr(0x3100, 0x1400);
+        let pointed = f.run(&[0x1000, 0x1100], v);
+        assert_eq!(
+            pointed.refused.get(&0x1400),
+            Some(&Reason::InsideBody(0x1100))
+        );
+        assert!(pointed.accepted.contains_key(&0x1600));
+        for site in [0x3034, 0x306c] {
+            assert!(pointed.cxx_slot_refusals.contains(&(0x3000, site, 0x1400)));
+        }
+    }
+}
+
+#[test]
+fn s2a_an_independent_data_slot_is_judged_separately_from_all_handler_slots() {
+    let mut f = cxx_fixture(0x1993_0522);
+    f.immediate(0x1700, 0x3000);
+    f.put(0x1705, &[0xc3]);
+    f.ptr(0x306c, 0x1400);
+    f.ptr(0x3100, 0x1400);
+    let r = f.run(&[0x1000], r4_variant("R-inh-sb-ehs"));
+    assert_eq!(
+        r.accepted.get(&0x1400),
+        Some(&BTreeSet::from([Source::RelocatedPointer]))
+    );
+    for site in [0x3034, 0x306c] {
+        assert!(r.cxx_slot_refusals.contains(&(0x3000, site, 0x1400)));
     }
 }
