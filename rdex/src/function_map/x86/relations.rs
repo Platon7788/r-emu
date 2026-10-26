@@ -20,6 +20,11 @@ pub(super) trait Graph {
             .filter(|at| live.contains(at))
             .collect()
     }
+    /// False once a local work bound or cancellation may have shortened an
+    /// answer. A cache built from an incomplete answer must not be kept.
+    fn complete(&self) -> bool {
+        true
+    }
 }
 #[cfg(test)]
 impl Graph for BTreeMap<u32, BTreeSet<u32>> {
@@ -94,11 +99,6 @@ fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u
     out
 }
 impl<'c, 'p> Relations<'c, 'p> {
-    #[cfg(any(test, rdex_x86_validation))]
-    pub(super) fn complete(&self) -> bool {
-        !self.work.cut.get() && !self.checkpoint.was_cancelled()
-    }
-
     #[cfg(any(test, rdex_x86_validation))]
     pub(super) fn component_diagnostic(&mut self, live: &BTreeSet<u32>) -> serde_json::Value {
         let original = std::mem::replace(&mut self.work, Rc::new(Work::new()));
@@ -547,6 +547,9 @@ impl<'c, 'p> Relations<'c, 'p> {
     }
 }
 impl Graph for Relations<'_, '_> {
+    fn complete(&self) -> bool {
+        !self.work.cut.get() && !self.checkpoint.was_cancelled()
+    }
     fn keys(&self) -> Vec<u32> {
         let mut result = Vec::new();
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
@@ -858,6 +861,18 @@ pub(super) fn select<G: Graph>(
     tables: &BTreeSet<u32>,
     checkpoint: &Checkpoint<'_>,
 ) -> Selection {
+    let counts = graph.counts(live);
+    select_counted(live, graph, tables, checkpoint, counts)
+}
+/// The full pass over counts already taken by its caller; `counts` must be
+/// `graph.counts(live)` for this same graph and live set.
+pub(super) fn select_counted<G: Graph>(
+    live: &BTreeSet<u32>,
+    graph: &G,
+    tables: &BTreeSet<u32>,
+    checkpoint: &Checkpoint<'_>,
+    (mut incoming, edges): (BTreeMap<u32, usize>, u64),
+) -> Selection {
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut remaining = BTreeSet::new();
     for &at in live {
@@ -866,7 +881,6 @@ pub(super) fn select<G: Graph>(
         }
         remaining.insert(at);
     }
-    let (mut incoming, edges) = graph.counts(live);
     let mut ready = BTreeSet::new();
     for (&at, &n) in &incoming {
         if stride.tick() {

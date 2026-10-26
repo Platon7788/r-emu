@@ -37,6 +37,8 @@ pub(super) struct RoundTrace {
     pub scc_cut: bool,
     pub decode_cut: bool,
     pub scope_cut: bool,
+    /// Every body's first bad instruction, cut flag and highest covered end.
+    pub bodies: BTreeMap<u32, (Option<u32>, bool, u32)>,
 }
 #[cfg(test)]
 std::thread_local! {
@@ -86,6 +88,14 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 scc_cut: e.scc_cut,
                 decode_cut: e.decode_cut || e.budget.walks_not_made > 0 || e.budget.left < 15,
                 scope_cut: e.scope_cut,
+                bodies: e
+                    .bodies
+                    .iter()
+                    .map(|(&at, b)| {
+                        let end = b.owners.iter().map(|r| r.hi).max().unwrap_or(at);
+                        (at, (b.bad, b.cut, end))
+                    })
+                    .collect(),
             });
         }
     });
@@ -899,6 +909,9 @@ macro_rules! checked_query {
     };
 }
 impl Graph for CheckedGraph<'_, '_> {
+    fn complete(&self) -> bool {
+        self.actual.complete()
+    }
     checked_query!(keys() -> Vec<u32>);
     checked_query!(targets(owner: u32) -> Vec<u32>);
     checked_query!(incoming(target: u32) -> Vec<u32>);

@@ -1723,6 +1723,12 @@ fn independent_relation_cut_preserves_an_earlier_complete_decision() {
         if work.cut.get() && accepted(&out).contains(&0x1100) {
             assert!(out.candidates.iter().any(|c| c.reason == Reason::NotJudged));
             assert_eq!(work.relations.get(), limit);
+            // Ruling r6-1: the library-only bound is local and named.
+            assert!(work.relation_cut.get() && !work.instruction_cut.get());
+            assert!(out.usage.bounds["relation_visits"].bound);
+            let summary = &out.diagnostics.by_code("PE0370")[0].message;
+            assert!(summary.contains(&format!("MAX_X86_RELATION_VISITS={limit}: used {limit}")));
+            assert!(summary.contains("local cut=true"));
             found = true;
             break;
         }
@@ -2231,6 +2237,124 @@ fn incremental_unchanged_walk_geometry_is_not_rebuilt_in_later_rounds() {
         work.relations.get() - before <= 88,
         "unchanged instruction geometry was rebuilt"
     );
+}
+
+/// Ruling r6-2: a work refusal at an address another walk (or R3) memoised
+/// in the same round is a local cut, in the walk and in R4, never R6(a).
+#[test]
+fn work_cut_is_checked_before_the_round_memo() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.branch(0x1005, 0xe8, 0x1200);
+    f.put(0x100a, &[0xc3]);
+    // 0x1100 is walked first and memoises 0x1210.. on its tail path.
+    f.branch(0x1100, 0xe9, 0x1210);
+    f.put(0x1200, &[0x90; 0x20]);
+    f.put(0x1220, &[0xc3]);
+    let complete = compare_lab(&f, &[0x1000], None, 0);
+    assert!(accepted(&complete).contains(&0x1200));
+    let image = f.image(true);
+    let (mut walk_cuts, mut r4_cuts) = (0, 0);
+    for limit in 1..160 {
+        let work = Rc::new(Work {
+            instruction_limit: limit,
+            ..Work::new()
+        });
+        let (_, trace) = validation::capture(|| {
+            discover_with_work(
+                &image,
+                &BTreeSet::from([0x1000]),
+                &mut Budget::for_image(&image),
+                &Checkpoint::never(),
+                false,
+                work.clone(),
+                0,
+            )
+        });
+        if !work.instruction_cut.get() {
+            continue;
+        }
+        let last = trace.last().expect("a cut round is recorded");
+        for (&at, &(bad, cut, end)) in &last.bodies {
+            assert_eq!(
+                bad, None,
+                "limit {limit}: work cut labelled R6(a) in {at:#x}"
+            );
+            walk_cuts += usize::from(at == 0x1200 && cut && end >= 0x1210);
+        }
+        for (&at, n) in &last.nodes {
+            assert!(
+                !matches!(n.reason, Some(Reason::BodyInconsistent { .. })),
+                "limit {limit}: R4 work cut labelled BodyInconsistent at {at:#x}"
+            );
+            r4_cuts += usize::from(
+                n.reason == Some(Reason::NotJudged)
+                    && n.rule == Some("R7")
+                    && last.bodies.get(&at).is_none_or(|b| !b.1),
+            );
+        }
+    }
+    assert!(
+        walk_cuts > 0 && r4_cuts > 0,
+        "walk cuts at a memoised address {walk_cuts}, R4 cuts {r4_cuts}"
+    );
+}
+
+/// Ruling r6-3: a selection computed under a local relation cut publishes
+/// neither SCC accounting nor cycles; the last complete round's survive.
+#[test]
+fn a_cut_selection_publishes_no_scc_accounting_or_cycles() {
+    let mut f = Fixture::new();
+    for n in 0..2 {
+        let at = 0x1400 + 16 * n;
+        f.branch(0x1000 + 10 * n, 0xe8, at);
+        f.branch(0x1005 + 10 * n, 0xe8, at + 8);
+        f.put(at, &[0x75, 6, 0xc3]);
+        f.put(at + 8, &[0x75, 0xf6, 0xc3]);
+    }
+    f.put(0x1014, &[0xc3]);
+    let complete = compare_lab(&f, &[0x1000], None, 0);
+    assert!(complete.usage.bounds["scc_work"].used > 0);
+    let image = f.image(true);
+    let mut cuts = 0;
+    for limit in 1..4000 {
+        let work = Rc::new(Work {
+            relation_limit: limit,
+            ..Work::new()
+        });
+        let (out, trace) = validation::capture(|| {
+            discover_with_work(
+                &image,
+                &BTreeSet::from([0x1000]),
+                &mut Budget::for_image(&image),
+                &Checkpoint::never(),
+                false,
+                work.clone(),
+                0,
+            )
+        });
+        if !work.relation_cut.get() {
+            break;
+        }
+        cuts += 1;
+        let expected = trace.len().checked_sub(2).map_or((0, 0, false, 0), |i| {
+            let r = &trace[i];
+            (r.scc_used, r.scc_limit, r.scc_cut, r.cycles)
+        });
+        let last = trace.last().expect("a cut round is recorded");
+        assert_eq!(
+            (last.scc_used, last.scc_limit, last.scc_cut, last.cycles),
+            expected,
+            "limit {limit}"
+        );
+        let bound = &out.usage.bounds["scc_work"];
+        assert_eq!(
+            (bound.used, bound.limit, bound.bound),
+            (expected.0, expected.1, expected.2),
+            "limit {limit}"
+        );
+    }
+    assert!(cuts > 0);
 }
 
 mod synthetic;

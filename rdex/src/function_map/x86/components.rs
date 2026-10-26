@@ -16,6 +16,11 @@ pub(super) struct Components {
     edges: usize,
     valid: bool,
     plans: BTreeMap<Signature, Plan>,
+    /// The last complete selection had E > live. A dense round runs the full
+    /// pass, whose own `counts` already yields E: no key scan or partial
+    /// adjacency is paid to learn that it is still dense. Only the transition
+    /// back to E <= live rebuilds the sparse index from the keys.
+    dense: bool,
 }
 #[derive(Clone)]
 struct Step {
@@ -179,7 +184,10 @@ impl Components {
             }
         }
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
-        for owner in affected {
+        // Retire every affected owner's old edges first. E only grows while
+        // the current edges are added, so whether it crosses the sparse bound
+        // does not depend on the order of the affected owners.
+        for &owner in &affected {
             if stride.tick() {
                 self.clear();
                 return false;
@@ -195,6 +203,12 @@ impl Components {
                     }
                 }
             }
+        }
+        for owner in affected {
+            if stride.tick() {
+                self.clear();
+                return false;
+            }
             let to: BTreeSet<_> = if live.contains(&owner) {
                 g.targets(owner).into_iter().collect()
             } else {
@@ -202,7 +216,9 @@ impl Components {
             };
             self.edges += to.len();
             if self.edges > live.len() {
+                let complete = g.complete();
                 self.clear();
+                self.dense = complete;
                 return false;
             }
             for &target in &to {
@@ -211,6 +227,11 @@ impl Components {
             if !to.is_empty() {
                 self.forward.insert(owner, to);
             }
+        }
+        // A relation cut or cancel may have shortened any answer above.
+        if !g.complete() || checkpoint.was_cancelled() {
+            self.clear();
+            return false;
         }
         self.valid = true;
         true
@@ -223,6 +244,19 @@ impl Components {
         changes: &[u32],
         checkpoint: &Checkpoint<'_>,
     ) -> relations::Selection {
+        if self.dense {
+            let counts = g.counts(live);
+            if !g.complete() || checkpoint.was_cancelled() {
+                self.dense = false;
+                return relations::select_counted(live, g, tables, checkpoint, counts);
+            }
+            if counts.1 > live.len() as u64 {
+                return relations::select_counted(live, g, tables, checkpoint, counts);
+            }
+            // Sparse again: the index is empty and invalid, so the update
+            // below rebuilds it from the keys once.
+            self.dense = false;
+        }
         if !self.update(live, g, changes, checkpoint) {
             return relations::select(live, g, tables, checkpoint);
         }
@@ -272,11 +306,16 @@ impl Components {
             });
             current.insert(signature, p);
         }
+        // A plan built under cancellation may be a prefix: never store it.
+        if checkpoint.was_cancelled() || !g.complete() {
+            self.clear();
+            return relations::select(live, g, tables, checkpoint);
+        }
         self.plans = current;
         let cycles: usize = self.plans.values().map(|p| p.cycles).sum();
         // One full SCC call costs at most 6(V+E); at most five cannot exhaust
         // 32(V+E+1). Any possibly binding case runs the original ordered pass.
-        if cycles > 5 || checkpoint.was_cancelled() {
+        if cycles > 5 {
             return relations::select(live, g, tables, checkpoint);
         }
         let plans: Vec<_> = self.plans.values().collect();
@@ -298,6 +337,7 @@ impl Components {
         // Merge one head per component. No O(components) rescan per pick.
         while !ready.is_empty() || !cyclic.is_empty() {
             if stride.tick() {
+                self.clear();
                 return relations::select(live, g, tables, checkpoint);
             }
             let id = if let Some((_, id)) = ready.pop_first() {
@@ -444,6 +484,174 @@ mod tests {
         assert_eq!(out.cycles, 1);
         // Both key scans still include every already finished DAG component.
         assert!(out.scc_used > 2 * 512);
+    }
+    /// A graph whose answers stop after `left` queries, as under a relation
+    /// cut. `keys` calls are counted to see a full key scan.
+    struct Shortened<'a> {
+        g: &'a BTreeMap<u32, BTreeSet<u32>>,
+        left: Cell<usize>,
+        cut: Cell<bool>,
+        keys: Cell<usize>,
+    }
+    impl<'a> Shortened<'a> {
+        fn new(g: &'a BTreeMap<u32, BTreeSet<u32>>, left: usize) -> Self {
+            Self {
+                g,
+                left: Cell::new(left),
+                cut: Cell::new(false),
+                keys: Cell::new(0),
+            }
+        }
+        fn take(&self) -> bool {
+            if self.left.get() == 0 {
+                self.cut.set(true);
+                return false;
+            }
+            self.left.set(self.left.get() - 1);
+            true
+        }
+    }
+    impl Graph for Shortened<'_> {
+        fn keys(&self) -> Vec<u32> {
+            self.keys.set(self.keys.get() + 1);
+            if self.take() {
+                Graph::keys(self.g)
+            } else {
+                Vec::new()
+            }
+        }
+        fn targets(&self, owner: u32) -> Vec<u32> {
+            if self.take() {
+                Graph::targets(self.g, owner)
+            } else {
+                Vec::new()
+            }
+        }
+        fn incoming(&self, target: u32) -> Vec<u32> {
+            if self.take() {
+                Graph::incoming(self.g, target)
+            } else {
+                Vec::new()
+            }
+        }
+        fn counts(&self, live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64) {
+            if self.take() {
+                Graph::counts(self.g, live)
+            } else {
+                (BTreeMap::new(), 0)
+            }
+        }
+        fn complete(&self) -> bool {
+            !self.cut.get()
+        }
+    }
+    fn pairs() -> (BTreeMap<u32, BTreeSet<u32>>, BTreeSet<u32>) {
+        let g: BTreeMap<u32, BTreeSet<u32>> = [
+            (10, [11].into()),
+            (11, [10].into()),
+            (20, [21].into()),
+            (30, [31].into()),
+            (31, [30].into()),
+        ]
+        .into();
+        (g, (5..40).collect())
+    }
+    /// Ruling r6-3: a relation cut anywhere inside `update` leaves the cache
+    /// invalid and empty, whether it started empty or valid.
+    #[test]
+    fn a_relation_cut_inside_update_never_validates_the_cache() {
+        let (g, live) = pairs();
+        let tables = BTreeSet::new();
+        let checkpoint = Checkpoint::never();
+        let mut cuts = 0;
+        for left in 0..64 {
+            let mut cache = Components::default();
+            let graph = Shortened::new(&g, left);
+            cache.select(&live, &graph, &tables, &[], &checkpoint);
+            if !graph.complete() {
+                cuts += 1;
+                assert!(!cache.valid && cache.plans.is_empty() && cache.forward.is_empty());
+            }
+            let mut cache = Components::default();
+            same(&live, &g, &tables, &mut cache, &[]);
+            assert!(cache.valid);
+            let graph = Shortened::new(&g, left);
+            cache.select(&live, &graph, &tables, &[10, 20], &checkpoint);
+            if !graph.complete() {
+                cuts += 1;
+                assert!(!cache.valid && cache.plans.is_empty() && cache.forward.is_empty());
+            }
+        }
+        assert!(cuts > 2, "the sweep must cut inside update");
+    }
+    /// Ruling r6-3: no component plan is stored by a cancelled selection.
+    #[test]
+    fn a_cancelled_selection_stores_no_component_plan() {
+        let (g, live) = pairs();
+        let probe: crate::cancel::CancelProbe = std::sync::Arc::new(|| true);
+        let checkpoint = Checkpoint::new(Some(&probe));
+        assert!(checkpoint.poll());
+        let mut cache = Components::default();
+        cache.select(&live, &g, &BTreeSet::new(), &[], &checkpoint);
+        assert!(!cache.valid && cache.plans.is_empty() && cache.forward.is_empty());
+    }
+    /// Ruling r6-1: a dense graph is detected from the full pass's own edge
+    /// count after the first round, without another key scan.
+    #[test]
+    fn a_dense_graph_pays_no_key_scan_after_its_first_round() {
+        let mut g = BTreeMap::<u32, BTreeSet<u32>>::new();
+        g.insert(0, (1..=10).collect());
+        g.insert(1, (2..=10).collect());
+        let live: BTreeSet<_> = (0..=10).collect();
+        let tables = BTreeSet::new();
+        let checkpoint = Checkpoint::never();
+        let mut cache = Components::default();
+        let graph = Shortened::new(&g, usize::MAX);
+        for round in 0..4 {
+            let actual = cache.select(&live, &graph, &tables, &[1], &checkpoint);
+            let expected = validation::frozen_selection(&live, &g, &tables, &checkpoint);
+            assert_eq!(
+                (
+                    &actual.demoted,
+                    actual.cycles,
+                    actual.scc_used,
+                    actual.scc_limit
+                ),
+                (
+                    &expected.demoted,
+                    expected.cycles,
+                    expected.scc_used,
+                    expected.scc_limit
+                ),
+                "round {round}"
+            );
+            assert!(cache.dense && !cache.valid);
+        }
+        assert_eq!(graph.keys.get(), 1, "only the first round scans the keys");
+        // Becoming sparse rebuilds the index once and is exact again.
+        g.remove(&1);
+        g.insert(0, [1].into());
+        same(&live, &g, &tables, &mut cache, &[0, 1]);
+        assert!(!cache.dense && cache.valid);
+    }
+    /// Ruling r6-1: the density test sees the final edge count, not a
+    /// transient sum that depends on which affected owner comes first.
+    #[test]
+    fn the_density_test_does_not_depend_on_owner_order() {
+        let mut g = BTreeMap::<u32, BTreeSet<u32>>::new();
+        g.insert(2, (3..=10).collect());
+        let live: BTreeSet<_> = (0..=10).collect();
+        let tables = BTreeSet::new();
+        let mut cache = Components::default();
+        same(&live, &g, &tables, &mut cache, &[]);
+        assert!(cache.valid);
+        g.remove(&2);
+        g.insert(1, (3..=10).collect());
+        same(&live, &g, &tables, &mut cache, &[1, 2]);
+        assert!(
+            cache.valid && !cache.dense,
+            "eight edges never exceed eleven nodes"
+        );
     }
     #[test]
     fn possibly_binding_allowance_falls_back_and_cuts_in_second_component() {

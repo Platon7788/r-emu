@@ -913,7 +913,11 @@ impl Engine<'_, '_, '_> {
                     break;
                 }
                 let Some((i, offsets)) = self.instruction(at) else {
-                    if self.bits.get(at, 1) {
+                    // A work refusal is a local cut even where another walk
+                    // memoised this address in the same round.
+                    if self.work.cut.get() {
+                        body.cut = true;
+                    } else if self.bits.get(at, 1) {
                         if strong {
                             body.bad(at, "R6(a)");
                         }
@@ -1268,6 +1272,9 @@ impl Engine<'_, '_, '_> {
                 } else {
                     None
                 }
+            } else if self.work.cut.get() {
+                // Checked before the memo bit: a work cut is never R6(a).
+                Some(Reason::NotJudged)
             } else if self.budget.decoded != before || self.bits.get(at, 1) {
                 Some(Reason::BodyInconsistent { at })
             } else {
@@ -1309,7 +1316,8 @@ impl Engine<'_, '_, '_> {
         self.demotions = [0; 3];
         self.demoted_examples.clear();
         self.residue = 0;
-        self.cycles = 0;
+        // `cycles` is assigned only from a complete selection below; a cut
+        // round keeps the last complete value.
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
@@ -1391,18 +1399,19 @@ impl Engine<'_, '_, '_> {
         }
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        if u128::from(selection.scc_used) * u128::from(self.scc_limit.max(1))
-            >= u128::from(self.scc_used) * u128::from(selection.scc_limit.max(1))
-        {
-            self.scc_used = selection.scc_used;
-            self.scc_limit = selection.scc_limit;
-        }
-        self.scc_cut |= !selection.pending.is_empty() && selection.scc_used == selection.scc_limit;
-        self.cycles = selection.cycles;
-        if self.work.cut.get() {
+        // A locally cut or cancelled selection publishes nothing: not its
+        // decisions, not its SCC accounting, not its cycle count. The
+        // accounting is published only once the whole pass finished uncut.
+        if self.work.cut.get() || self.checkpoint.was_cancelled() {
             self.relations = Some(retained_graph(graph));
             return;
         }
+        let accounting = (
+            selection.scc_used,
+            selection.scc_limit,
+            !selection.pending.is_empty() && selection.scc_used == selection.scc_limit,
+            selection.cycles,
+        );
         let demoted = selection.demoted;
         if !selection.pending.is_empty() {
             self.capped = true;
@@ -1495,6 +1504,17 @@ impl Engine<'_, '_, '_> {
         }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Residue, phase_clock);
+        if !self.work.cut.get() && !self.checkpoint.was_cancelled() {
+            let (used, limit, cut, cycles) = accounting;
+            if u128::from(used) * u128::from(self.scc_limit.max(1))
+                >= u128::from(self.scc_used) * u128::from(limit.max(1))
+            {
+                self.scc_used = used;
+                self.scc_limit = limit;
+            }
+            self.scc_cut |= cut;
+            self.cycles = cycles;
+        }
         self.relations = Some(retained_graph(graph));
     }
 }
