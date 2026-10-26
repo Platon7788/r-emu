@@ -118,7 +118,14 @@
 //! | `PE0111` | `scope-table-by-structure` | Note | a language handler no name and no measured code shape identifies had handler data that is a `SCOPE_TABLE_AMD64` by structure in every function naming it (count within `MAX_SCOPE_RECORDS`, every `BeginAddress`/`EndAddress` inside the owning function, `HandlerAddress` 1 or code, `JumpTarget` 0 or inside the same function): read as one, counted once per handler (wave 6 task 11b) |
 //! | `PE0112` | `scope-table-not-recognised` | Note | a language handler no name and no measured code shape identifies, whose handler data fails the structural test in some function naming it: no table of that handler is read, and the entry names the function and the check that failed — never a guess (wave 6 task 11b) |
 //! | `PE0113` | `scope-table-refused` | Degraded | a scope table the handler's kind says is there could not be read (the reader's refusal quoted), or the image's `MAX_SCOPE_RECORDS_PER_IMAGE` was spent and the tables after it were not read (wave 6 task 11b) |
-//! | `PE0114` | `function-discovery-summary` | Note | what function discovery added to the map: `call rel32` targets found by the walk of `.pdata`'s extents, code pointers found through base relocations, the pointers each structural rule rejected, and on x86 the unproven call-target candidates (wave 6 task 11b) |
+//! | `PE0370` | `x86-discovery-summary` | Note | rounds, DirectCall proposals and promotions, candidate reasons, decode and table counts, and cuts |
+//! | `PE0371` | `x86-scope-table-read` | Note | anchored EH4 tables and records read |
+//! | `PE0372` | `x86-scope-table-refused` | Degraded | an anchored table failed its header/record test or the image scope allowance was spent |
+//! | `PE0373` | `x86-jump-table-ceiling` | Degraded | a resolved x86 jump table exceeded MAX_X86_JUMP_TABLE_ENTRIES |
+//! | `PE0374` | `x86-promotion-demoted` | Note | support, containment and re-check demotions, mutual containment cycles and residue |
+//! | `PE0375` | `x86-promotion-rounds-ceiling` | Degraded | MAX_X86_PROMOTION_ROUNDS reached without a convergence witness |
+//! | `PE0376` | `x86-discovery-no-relocations` | Degraded | no usable HIGHLOW directory; discovered x86 entries remain candidates |
+//! | `PE0114` | `function-discovery-summary` | Note | what function discovery added to the map: `call rel32` targets found by the walk of `.pdata`'s extents, code pointers found through base relocations, the pointers each structural rule rejected (wave 6 task 11b) |
 //! | `PE0115` | `function-discovery-ceiling` | Degraded | a function-discovery ceiling was reached: a walked range longer than `MAX_FUNCTION_DECODE_BYTES` (decoded up to the cap), the image's `MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE` spent (the walks after it not made), or `MAX_FUNCTION_CANDIDATES` candidates held (wave 6 task 11b) |
 //! | `PE0116` | `pdata-begin-in-filler` | Note | a primary `RUNTIME_FUNCTION` whose `BeginAddress` is inside the `int3` filler between functions: the run of `int3` there ends on a 16-byte boundary more aligned than `BeginAddress`, so it is alignment filler: the start is the first byte after it, the extent stays the one the table holds, and the entry is named with both addresses — or, when the entry is filler (`int3`, and any `nop`s) end to end, with the fact that it holds no instruction, and so belongs to no function here although the host's `RtlLookupFunctionEntry` still answers it; or a table naming a moved entry's own `BeginAddress`, joined to that function with any name it gives, and the name the function then has (wave 6 task PAD) |
 //! | `PE0120` | `import-descriptor-unnamed` | Degraded | an import descriptor with no lookup table (`OriginalFirstThunk == 0`) in an image read back out of memory: the loader overwrote its `FirstThunk`, the only table its names were in, so its slots are not listed; the entry names the library and the slot range `rebuild_imports_from_memory` resolves by address (`pe_imports::read_pe_imports_with_diagnostics`, and the function map and type recovery, which read imports through it; task R2 fix round 1) |
@@ -875,6 +882,20 @@ pub const SCOPE_TABLE_BY_STRUCTURE: &str = "PE0111";
 pub const SCOPE_TABLE_NOT_RECOGNISED: &str = "PE0112";
 /// `PE0113`.
 pub const SCOPE_TABLE_REFUSED: &str = "PE0113";
+/// `PE0370`.
+pub const X86_DISCOVERY_SUMMARY: &str = "PE0370";
+/// `PE0371`.
+pub const X86_SCOPE_TABLE_READ: &str = "PE0371";
+/// `PE0372`.
+pub const X86_SCOPE_TABLE_REFUSED: &str = "PE0372";
+/// `PE0373`.
+pub const X86_JUMP_TABLE_CEILING: &str = "PE0373";
+/// `PE0374`.
+pub const X86_PROMOTION_DEMOTED: &str = "PE0374";
+/// `PE0375`.
+pub const X86_PROMOTION_ROUNDS_CEILING: &str = "PE0375";
+/// `PE0376`.
+pub const X86_DISCOVERY_NO_RELOCATIONS: &str = "PE0376";
 /// `PE0114`.
 pub const FUNCTION_DISCOVERY_SUMMARY: &str = "PE0114";
 /// `PE0115`.
@@ -2718,6 +2739,41 @@ pub const REGISTRY: &[CodeEntry] = &[
         code: PROBE_SHIM_REFUSED,
         name: "probe-shim-refused",
         severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: X86_DISCOVERY_SUMMARY,
+        name: "x86-discovery-summary",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: X86_SCOPE_TABLE_READ,
+        name: "x86-scope-table-read",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: X86_SCOPE_TABLE_REFUSED,
+        name: "x86-scope-table-refused",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: X86_JUMP_TABLE_CEILING,
+        name: "x86-jump-table-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: X86_PROMOTION_DEMOTED,
+        name: "x86-promotion-demoted",
+        severities: &[Severity::Note],
+    },
+    CodeEntry {
+        code: X86_PROMOTION_ROUNDS_CEILING,
+        name: "x86-promotion-rounds-ceiling",
+        severities: &[Severity::Degraded],
+    },
+    CodeEntry {
+        code: X86_DISCOVERY_NO_RELOCATIONS,
+        name: "x86-discovery-no-relocations",
+        severities: &[Severity::Degraded],
     },
 ];
 

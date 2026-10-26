@@ -1460,6 +1460,16 @@ pub const MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// Enforced by `function_map/discovery.rs`.
 pub const MAX_FUNCTION_CANDIDATES: usize = 1 << 20;
 
+/// Per x86 dispatch table. The frozen discovery experiment reads 1,024
+/// entries; longer tables are explicitly cut, never silently widened.
+pub const MAX_X86_JUMP_TABLE_ENTRIES: usize = 1024;
+/// EH4 has no count: stop after 64 validated records, also charging the
+/// image-wide scope budget. This is the frozen x86 reader's bound.
+pub const MAX_X86_SCOPE_RECORDS: u32 = 64;
+/// Discovery requires an unchanged round as its convergence witness.
+/// Sixty-four rounds preserve the measured experiment's work bound.
+pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
+
 // -- The virtual-call query (task P4) ----------------------------------------
 
 /// The most incremental-link jump stubs followed from one vtable slot: 2.
@@ -2616,6 +2626,9 @@ mod tests {
             "MAX_SCOPE_RECORDS_PER_IMAGE",
             "MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE",
             "MAX_FUNCTION_CANDIDATES",
+            "MAX_X86_JUMP_TABLE_ENTRIES",
+            "MAX_X86_SCOPE_RECORDS",
+            "MAX_X86_PROMOTION_ROUNDS",
             // Task P4 (the virtual-call query).
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",

@@ -50,8 +50,8 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Candidate, DataKind, DataSymbol, Evidence, Function, FunctionCode, FunctionMap,
-    FunctionMapFingerprint, HeaderName, Name, NameSource,
+    Candidate, CandidateReason, DataKind, DataSymbol, Evidence, Function, FunctionCode,
+    FunctionMap, FunctionMapFingerprint, HeaderName, Name, NameSource,
 };
 use crate::cancel::{Cancelled, Checkpoint};
 use crate::clr_metadata::{
@@ -64,7 +64,7 @@ use crate::pe_imports::ImportName;
 use crate::pe_seeds::{CxxFuncletKind, EntryKind};
 
 /// The first bytes of every encoding: what it is, and its version.
-pub(super) const DOMAIN: &[u8] = b"rdex::function_map::FunctionMap facts v1\0";
+pub(super) const DOMAIN: &[u8] = b"rdex::function_map::FunctionMap facts v2\0";
 
 /// How many encoded bytes are gathered before they are handed to SHA-256:
 /// one `update` per field would spend more on calls than on hashing.
@@ -232,9 +232,53 @@ impl<'c, 'p> Encoder<'c, 'p> {
     }
 
     fn candidate(&mut self, c: &Candidate) {
-        let Candidate { start, evidence } = c;
+        let Candidate {
+            start,
+            evidence,
+            reason,
+        } = c;
         self.u32(*start);
         self.seq(evidence, Self::evidence);
+        self.candidate_reason(*reason);
+    }
+
+    fn candidate_reason(&mut self, reason: CandidateReason) {
+        match reason {
+            CandidateReason::Unproven => self.u8(0),
+            CandidateReason::InsideBody { owner } => {
+                self.u8(1);
+                self.u32(owner);
+            }
+            CandidateReason::ProposerDemoted { proposer } => {
+                self.u8(2);
+                self.u32(proposer);
+            }
+            CandidateReason::ScopeFunclet { owner } => {
+                self.u8(3);
+                self.u32(owner);
+            }
+            CandidateReason::JumpThunkTarget { target } => {
+                self.u8(4);
+                self.u32(target);
+            }
+            CandidateReason::ImportThunk { iat_rva } => {
+                self.u8(5);
+                self.u32(iat_rva);
+            }
+            CandidateReason::Overlap { instruction } => {
+                self.u8(6);
+                self.u32(instruction);
+            }
+            CandidateReason::BodyInconsistent { at } => {
+                self.u8(7);
+                self.u32(at);
+            }
+            CandidateReason::NotJudged => self.u8(8),
+            CandidateReason::NotInGuardTable => self.u8(9),
+            CandidateReason::NoRelocations => self.u8(10),
+            CandidateReason::MachineNotI386 => self.u8(11),
+            CandidateReason::Data => self.u8(12),
+        }
     }
 
     fn data_symbol(&mut self, d: &DataSymbol) {
@@ -855,6 +899,24 @@ pub(super) mod samples {
         )
     }
 
+    pub(crate) fn candidate_reasons() -> Vec<CandidateReason> {
+        every_variant_of!(CandidateReason;
+            CandidateReason::Unproven => CandidateReason::Unproven,
+            CandidateReason::InsideBody { .. } => CandidateReason::InsideBody { owner: 1 },
+            CandidateReason::ProposerDemoted { .. } => CandidateReason::ProposerDemoted { proposer: 1 },
+            CandidateReason::ScopeFunclet { .. } => CandidateReason::ScopeFunclet { owner: 1 },
+            CandidateReason::JumpThunkTarget { .. } => CandidateReason::JumpThunkTarget { target: 1 },
+            CandidateReason::ImportThunk { .. } => CandidateReason::ImportThunk { iat_rva: 1 },
+            CandidateReason::Overlap { .. } => CandidateReason::Overlap { instruction: 1 },
+            CandidateReason::BodyInconsistent { .. } => CandidateReason::BodyInconsistent { at: 1 },
+            CandidateReason::NotJudged => CandidateReason::NotJudged,
+            CandidateReason::NotInGuardTable => CandidateReason::NotInGuardTable,
+            CandidateReason::NoRelocations => CandidateReason::NoRelocations,
+            CandidateReason::MachineNotI386 => CandidateReason::MachineNotI386,
+            CandidateReason::Data => CandidateReason::Data,
+        )
+    }
+
     pub(crate) fn evidence() -> Vec<Evidence> {
         every_variant_of!(Evidence;
             Evidence::Pdata { .. } => Evidence::Pdata { begin: 1, end: 2 },
@@ -997,6 +1059,9 @@ mod tests {
         });
         tags_are_distinct("NameSource", &samples::name_sources(), |e, v| {
             e.name_source(*v)
+        });
+        tags_are_distinct("CandidateReason", &samples::candidate_reasons(), |e, v| {
+            e.candidate_reason(*v)
         });
         tags_are_distinct("Evidence", &samples::evidence(), |e, v| e.evidence(v));
         tags_are_distinct("EntryKind", &samples::entry_kinds(), |e, v| e.entry_kind(v));

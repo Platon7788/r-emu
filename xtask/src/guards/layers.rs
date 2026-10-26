@@ -41,6 +41,7 @@ const RDEX_LAYERS: &[(&str, usize)] = &[
     ("pe_imports", 1),
     ("pe_exception", 1),
     ("pe_cxx_eh", 1),
+    ("pe_seh_x86", 1),
     ("pe_debug", 1),
     ("pe_load_config", 1),
     ("pe_rich", 1),

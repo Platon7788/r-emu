@@ -529,10 +529,16 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "the relocation entries already read, each two bytes of .reloc",
     ),
     (
-        "function_map/discovery.rs",
+        "function_map/x86.rs",
         "len.div_ceil(64)",
         1,
-        "Coverage::of: one bit per byte of a stretch of executable-section bytes the image holds (bytes present, an eighth of them); the walks' zero-fill ranges are a map grown as they decode (task FUZZ-F1 round 1: this was one bit per byte of SizeOfImage)",
+        "Bits::new: five bits per byte already present in an executable stretch, filled in chunks of at most 64 KiB with a checkpoint between chunks; declared virtual holes allocate nothing",
+    ),
+    (
+        "function_map/x86.rs",
+        "minima.len()",
+        1,
+        "one incoming-edge flag per SCC already built from the materialized graph; nodes and edges are bounded by the existing discovery node and relation-work budgets",
     ),
     (
         "pe_cxx_eh.rs",

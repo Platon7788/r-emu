@@ -864,3 +864,14 @@ pub use crate::winapi::{
 // Execution is opt-in; the vocabulary above is available in every shape.
 #[cfg(feature = "oracle")]
 pub use crate::function_probe::{probe_function, probe_function_with};
+
+// X86 discovery reason vocabulary and diagnostics (version bumps at integration).
+pub use crate::diagnostics::{
+    X86_DISCOVERY_NO_RELOCATIONS, X86_DISCOVERY_SUMMARY, X86_JUMP_TABLE_CEILING,
+    X86_PROMOTION_DEMOTED, X86_PROMOTION_ROUNDS_CEILING, X86_SCOPE_TABLE_READ,
+    X86_SCOPE_TABLE_REFUSED,
+};
+pub use crate::function_map::CandidateReason;
+pub use crate::limits::{
+    MAX_X86_JUMP_TABLE_ENTRIES, MAX_X86_PROMOTION_ROUNDS, MAX_X86_SCOPE_RECORDS,
+};

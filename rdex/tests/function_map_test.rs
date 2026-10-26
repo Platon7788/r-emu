@@ -1290,6 +1290,14 @@ fn on_a_cfg_image_a_relocated_pointer_is_a_start_only_when_the_guard_table_lists
         "it is a candidate, with its evidence: {:?}",
         map.candidates()
     );
+    assert_eq!(
+        map.candidates()
+            .iter()
+            .find(|c| c.start == UNLISTED)
+            .unwrap()
+            .reason,
+        rdex::function_map::CandidateReason::NotInGuardTable
+    );
     rejected_pointers_are_neither(&map, true);
 }
 
@@ -1303,6 +1311,14 @@ fn on_an_image_without_cfg_a_relocated_pointer_is_a_candidate_never_a_start() {
             "{rva:#x}: no rule proves a relocated pointer a function on an image without a Guard CF table (review C2)"
         );
         assert!(candidate_starts(&map).contains(&rva), "{rva:#x}");
+        assert_eq!(
+            map.candidates()
+                .iter()
+                .find(|c| c.start == rva)
+                .unwrap()
+                .reason,
+            rdex::function_map::CandidateReason::Unproven
+        );
     }
     rejected_pointers_are_neither(&map, false);
 }
@@ -1371,7 +1387,7 @@ fn rejected_pointers_are_neither(map: &FunctionMap, cfg: bool) {
 }
 
 #[test]
-fn x86_call_targets_are_candidates_never_starts() {
+fn x86_without_relocations_keeps_proposals_with_reasons() {
     let mut code = vec![0xCCu8; 0x300];
     branch(&mut code, 0xE8, 0x1000, 0x1100);
     branch(&mut code, 0xE9, 0x1005, 0x1180); // tail: walked, never offered
@@ -1395,11 +1411,21 @@ fn x86_call_targets_are_candidates_never_starts() {
     assert_eq!(
         candidates,
         vec![
+            (0x1001, vec![Evidence::DirectCall { site: 0x1100 }]),
             (0x1100, vec![Evidence::DirectCall { site: 0x1000 }]),
             (0x1200, vec![Evidence::DirectCall { site: 0x1180 }]),
-        ],
-        "the tail target is walked but not offered; a call into a walked body is dropped"
+        ]
     );
+    use rdex::function_map::CandidateReason;
+    assert_eq!(
+        map.candidates()[0].reason,
+        CandidateReason::Overlap {
+            instruction: 0x1000
+        }
+    );
+    assert_eq!(map.candidates()[1].reason, CandidateReason::NoRelocations);
+    assert_eq!(map.candidates()[2].reason, CandidateReason::NoRelocations);
+    assert_eq!(map.diagnostics().by_code("PE0376").len(), 1);
 }
 
 // ===========================================================================
@@ -1606,9 +1632,9 @@ fn the_note_on_a_table_at_the_old_begin_says_what_the_function_is_named() {
 /// Re-take them only with a new `DOMAIN` in `function_map/fingerprint.rs`:
 /// consumers store fingerprints.
 const X64_FIXTURE_FINGERPRINT: &str =
-    "c500ceb985fa7059175cec4a7be0ef6d8362cba5689a58a8b89fbb3eb91271d2";
+    "aa2e5b879b74c41a68d35857b4f3421a331cc153176381a123dddf7a3954ce1b";
 const DISCOVERY_FIXTURE_FINGERPRINT: &str =
-    "16857995cd1406694ed449ca1fcce01d5865f5853b921b8fc02061d656793372";
+    "cfe5a98d11dee027466f6482a1c1ec51c40b029219626a0278e6a8631ddf80ef";
 
 #[test]
 fn the_fingerprints_of_the_fixture_maps_are_recorded() {

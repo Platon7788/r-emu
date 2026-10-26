@@ -1,5 +1,9 @@
 //! What does nothing check, for the surface where `rdex` has a choke point?
 //!
+//! The x86 discovery diagnostic vocabulary is counted separately by
+//! `x86_discovery_diagnostic_population`: registry rows are metadata, not
+//! guest API calls, and never inflate the Win32 call population below.
+//!
 //! # The asymmetry this file exists to close
 //!
 //! `remu64` can answer "what does nothing check?" — `remu64/tests/differential/census.rs`
@@ -2645,4 +2649,36 @@ static NAMES: &[&str] = &[\"RDEX_REQUIRE_WINAPI_ORACLE\"];
             strict_names_read(text)
         );
     }
+}
+
+/// Registry population for the x86 discovery facade, independent of the
+/// Win32 invocation census. Every exported code must have exactly one row.
+#[test]
+fn x86_discovery_diagnostic_population() {
+    use rdex::facts::*;
+    let codes = [
+        X86_DISCOVERY_SUMMARY,
+        X86_SCOPE_TABLE_READ,
+        X86_SCOPE_TABLE_REFUSED,
+        X86_JUMP_TABLE_CEILING,
+        X86_PROMOTION_DEMOTED,
+        X86_PROMOTION_ROUNDS_CEILING,
+        X86_DISCOVERY_NO_RELOCATIONS,
+    ];
+    let distinct: std::collections::BTreeSet<_> = codes.iter().copied().collect();
+    assert_eq!(distinct.len(), codes.len());
+    for code in codes {
+        assert_eq!(
+            rdex::diagnostics::REGISTRY
+                .iter()
+                .filter(|row| row.code == code)
+                .count(),
+            1,
+            "{code}"
+        );
+    }
+    println!(
+        "x86 discovery diagnostics: {} registered codes",
+        distinct.len()
+    );
 }

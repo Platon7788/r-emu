@@ -217,16 +217,14 @@
 //!   `.pdata` places it inside a function. Measured: **743 PDB functions
 //!   only this names, 0 false** — the outside seat's "745
 //!   relocation-derived" misses were these, all but two.
-//! * **x86, candidates only** ([`FunctionMap::candidates`]). No `.pdata`,
-//!   so no extent to walk: a straight-line descent from every known start
-//!   (fall-through and `jmp rel8` followed; a `jmp rel32` target walked as a
-//!   tail so its bytes are owned, never offered) offers every `call rel32`
-//!   target no earlier walk has already decoded. **Never a start**: on the
-//!   SysWOW64 `ntdll.dll` the store has a PDB for it offers 846, of which
-//!   774 are functions and 72 are not (91.5%), and no filter tried keeps a
-//!   rule at zero on the image it was fitted to (`grok-dtor-and-x86.md`).
-//!   The tier is published with its evidence and its measured precision,
-//!   and a consumer decides.
+//! * **x86, structural direct-call discovery**. Both conditional arms,
+//!   direct jumps and relocated jump tables are followed in immutable rounds.
+//!   Union ownership, instruction and relocation consistency, anchored EH4/
+//!   C++ funclets and proposer support decide which calls become starts.
+//!   Refused or incomplete proposals remain [`Candidate`]s with a reason.
+//!   Images without usable HIGHLOW relocations promote nothing (PE0376).
+//!   Discovery and code-shape starts are Inferred; [`Function::tier`] lets a
+//!   consumer keep only the Proven table starts. Padding is never a rule.
 //!
 //! **Tail jumps are not a source**: a `jmp` out of a function to a place no
 //! table names measured 64 true starts against 137 false on the reference
@@ -332,6 +330,7 @@ use crate::pe_seh::primaries;
 use crate::rtti::{ClassId, SlotKind, TypeInfo, VTable};
 
 pub(crate) mod discovery;
+mod x86;
 // Where a `.pdata` primary's code begins, the rule this map applies to
 // every x64 `.pdata` primary (public since task FACADE3, VectRE request R15).
 pub use discovery::{PdataStart, pdata_start};
@@ -541,7 +540,8 @@ pub enum Evidence {
     Seed(EntryKind),
     /// A `call rel32` whose target is this start (wave 6 task 11b): on
     /// x64, found by walking a `.pdata` extent's control flow; on x86, by
-    /// the descent that only ever produces a [`Candidate`]. `site` is the
+    /// the control-flow descent: a start when its structural refusals pass,
+    /// and a [`Candidate`] otherwise. `site` is the
     /// lowest call site the walk met.
     DirectCall {
         /// The RVA of the `call` instruction.
@@ -555,7 +555,7 @@ pub enum Evidence {
         /// The delay-load IAT slot's RVA.
         iat_rva: u32,
     },
-    /// A base-relocated pointer (`IMAGE_REL_BASED_DIR64`) in a
+    /// A base-relocated pointer (`DIR64` on x64, `HIGHLOW` on x86) in a
     /// non-executable section whose value is this start (wave 6 task 11b),
     /// held to the structural rules of the module doc. `site` is the lowest
     /// such slot.
@@ -599,7 +599,7 @@ pub enum FunctionCode {
     Il,
 }
 
-/// One function the image's tables know.
+/// One function identified by the image's tables or structural discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -644,6 +644,44 @@ pub struct Function {
 }
 
 impl Function {
+    /// Confidence by evidence kind. Exception-directory extents, table seeds,
+    /// RTTI vtable slots and CLR methods are Proven; code-shape import thunks,
+    /// delay-load stubs and discovery are Inferred. Table-named thunks remain
+    /// Proven. Guard EH/long-jump continuations and address-taken IAT slots
+    /// never supply start evidence (interior addresses or data).
+    pub fn tier(&self) -> crate::evidence::Tier {
+        use crate::evidence::Tier;
+        if self.evidence.iter().any(|e| match e {
+            Evidence::Pdata { .. }
+            | Evidence::Fragment { .. }
+            | Evidence::VtableSlot { .. }
+            | Evidence::MethodDef { .. } => true,
+            Evidence::Seed(kind) => match kind {
+                EntryKind::EntryPoint
+                | EntryKind::DllMain
+                | EntryKind::TlsCallback
+                | EntryKind::GuardCfFunction { .. }
+                | EntryKind::SeHandler
+                | EntryKind::Export { .. }
+                | EntryKind::ScopeFilter
+                | EntryKind::ScopeHandler
+                | EntryKind::CxxFunclet { .. }
+                | EntryKind::ExceptionHandler => true,
+                EntryKind::GuardEhContinuation
+                | EntryKind::GuardLongJumpTarget
+                | EntryKind::GuardAddressTakenIatEntry => false,
+            },
+            Evidence::DirectCall { .. }
+            | Evidence::RelocatedPointer { .. }
+            | Evidence::ImportThunk { .. }
+            | Evidence::DelayLoadStub { .. } => false,
+        }) {
+            Tier::Proven
+        } else {
+            Tier::Inferred
+        }
+    }
+
     /// Every name, the primary first, as a listing prints them.
     pub fn names_at(&self, base: u64) -> Vec<String> {
         let va = base.saturating_add(u64::from(self.start));
@@ -664,15 +702,75 @@ impl Function {
     }
 }
 
-/// An **unproven** function start — see [`FunctionMap::candidates`].
+/// A refused or unjudged proposal — see [`FunctionMap::candidates`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub struct Candidate {
     /// The address the evidence names, as an RVA.
     pub start: u32,
-    /// Why it is offered: [`Evidence::DirectCall`], the lowest call site.
+    /// The evidence that offered it: a direct call or relocated pointer,
+    /// with the lowest site naming the address.
     pub evidence: Vec<Evidence>,
+    /// Why the structural discovery rules did not publish this start.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reason: CandidateReason,
+}
+
+/// A discovery refusal. Addresses are image RVAs; no padding or alignment
+/// heuristic participates. Old serialized candidates default to Unproven.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CandidateReason {
+    /// An x64 pointer on an image with no Guard CF table; also the serde default.
+    #[default]
+    Unproven,
+    /// Another surviving body's ownership refutes this entry.
+    InsideBody {
+        /// The witness address, as an RVA.
+        owner: u32,
+    },
+    /// No surviving path of proposers supports this entry.
+    ProposerDemoted {
+        /// The witness address, as an RVA.
+        proposer: u32,
+    },
+    /// An anchored scope record names a funclet, rather than a function.
+    ScopeFunclet {
+        /// The witness address, as an RVA.
+        owner: u32,
+    },
+    /// The proposed entry is a lone five-byte jump thunk.
+    JumpThunkTarget {
+        /// The witness address, as an RVA.
+        target: u32,
+    },
+    /// The proposed entry jumps through this IAT slot.
+    ImportThunk {
+        /// The witness address, as an RVA.
+        iat_rva: u32,
+    },
+    /// The entry is inside this decoded instruction.
+    Overlap {
+        /// The witness address, as an RVA.
+        instruction: u32,
+    },
+    /// Decode, overlap or relocation consistency failed at this address.
+    BodyInconsistent {
+        /// The witness address, as an RVA.
+        at: u32,
+    },
+    /// A work ceiling prevented a complete judgement.
+    NotJudged,
+    /// A relocated x64 pointer is absent from the image's Guard CF table.
+    NotInGuardTable,
+    /// No usable relocations: x86 discovery cannot establish its data defences.
+    NoRelocations,
+    /// Promotion is defined only for IMAGE_FILE_MACHINE_I386.
+    MachineNotI386,
+    /// The entry is in a resolved jump table.
+    Data,
 }
 
 /// What a data symbol names.
@@ -1714,8 +1812,8 @@ impl FunctionMap {
         checkpoint.check()?;
 
         // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
-        // extents and relocated code pointers on x64, starts; the x86
-        // descent's call targets, candidates only. See the module doc.
+        // extents and relocated code pointers on x64; structural direct-call
+        // discovery and explicit candidate refusals on x86. See the module doc.
         let mut discovered = discover(
             &mut b,
             &extents,
@@ -2542,22 +2640,12 @@ impl FunctionMap {
         &self.data
     }
 
-    /// The **unproven** function starts, sorted by start — addresses a
-    /// source offers and no rule proves: on x86 the `call rel32` targets of
-    /// the straight-line descent, on x64 the relocated code pointers the
-    /// image's Guard CF table does not list (module doc, "Discovery").
-    ///
-    /// **Not functions, and not already known**: none is in
-    /// [`functions`](Self::functions) — a candidate the map can prove is a
-    /// start, not a candidate — none is answered by
-    /// [`lookup`](Self::lookup), and none counts as a start anywhere this
-    /// crate counts starts. Each carries the evidence that named it. So the
-    /// tier is exactly what the map does **not** have, and its measured
-    /// precision (printed by `tests/function_map_host_oracle.rs`, asserted
-    /// there on every image) is about offers a consumer would act on. No
-    /// rule keeps these sources free of false starts on the images they were
-    /// fitted to, which is why they are published beside the map and never
-    /// merged into it.
+    /// Refused and unjudged discovery proposals, sorted by start. Each has
+    /// its evidence and a [`CandidateReason`]. No candidate is in
+    /// [`functions`](Self::functions) or answered as a start by lookup.
+    /// On x86 the structural direct-call refusals apply; x64 relocated
+    /// pointers remain Unproven without a Guard CF table and NotInGuardTable
+    /// when that table exists and omits them.
     pub fn candidates(&self) -> &[Candidate] {
         &self.candidates
     }
@@ -2713,9 +2801,9 @@ fn image_base_of(file: &[u8]) -> std::result::Result<(u64, bool), ClrMetadataErr
 }
 
 /// Function discovery (wave 6 task 11b) — module doc, "Discovery": the
-/// x64 starts go into `b`, the x86 candidates are returned. `parsed` is the
-/// context; its delay-load directory is asked for inside the x64 branch only,
-/// for the stubs, so a PE32 image never reads it (task FACADE2, fix round 1 M5).
+/// Accepted starts go into `b`, refused candidates are returned. `parsed`'s
+/// delay-load directory is used only for x64 stubs; x86's IAT refusal uses
+/// the lower-layer loader-written reader, including delay IAT slots.
 fn discover(
     b: &mut Builder<'_, '_, '_>,
     extents: &BTreeMap<u32, Range<u32>>,
@@ -2996,28 +3084,35 @@ fn discover(
                 candidates.extend(unproven.into_iter().map(|(start, site)| Candidate {
                     start,
                     evidence: vec![Evidence::RelocatedPointer { site }],
+                    reason: if listed.is_some() {
+                        CandidateReason::NotInGuardTable
+                    } else {
+                        CandidateReason::Unproven
+                    },
                 }));
             }
             Err(error) => b.refused("base relocation directory", &error),
         }
     } else {
         let known: BTreeSet<u32> = b.starts.keys().copied().collect();
-        let found = discovery::x86_candidates(image, &known, &mut budget, checkpoint);
+        let found = x86::discover(image, &known, &mut budget, checkpoint);
         if checkpoint.was_cancelled() {
-            return candidates;
+            return found.candidates;
         }
-        summary.push(format!(
-            "{} unproven x86 call-target candidate(s) from the straight-line descent over {} start(s) — published beside the map, never starts",
-            found.len(),
-            known.len()
-        ));
-        candidates = found
-            .into_iter()
-            .map(|(start, site)| Candidate {
-                start,
-                evidence: vec![Evidence::DirectCall { site }],
-            })
-            .collect();
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (target, site) in found.accepted {
+            if stride.tick() {
+                return found.candidates;
+            }
+            b.start(
+                Some(target),
+                va(target),
+                Evidence::DirectCall { site },
+                "direct call target",
+            );
+        }
+        b.diagnostics.entries.extend(found.diagnostics.entries);
+        return found.candidates;
     }
     if budget.long_walks > 0
         || budget.walks_not_made > 0
@@ -3798,7 +3893,11 @@ mod tests {
             discovery::Budget::with_limits(1 << 20, 3),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
         );
-        assert_eq!(capped.candidates().len(), 3);
+        assert_eq!(
+            capped.candidates().len(),
+            2,
+            "the node ceiling includes the table root"
+        );
         let ceiling = capped.diagnostics().by_code("PE0115");
         assert!(
             ceiling.len() == 1 && ceiling[0].message.contains("MAX_FUNCTION_CANDIDATES (3)"),
@@ -4260,7 +4359,7 @@ mod facts_tests {
     /// constant is the last line of defence, not the first: the tag and
     /// per-field tests below hold the encoding whatever the constant says.
     const EVERY_VARIANT_FINGERPRINT: &str =
-        "423548ca57fa9216185678389f7db8493d25f615dc1aaa0667f4aaec9f273404";
+        "8af66bdf06796771920564654ea4edde2f95ac7a21bb1b1b15073c7ae25d77ce";
 
     fn every_entry_kind() -> Vec<Evidence> {
         [
@@ -4616,10 +4715,15 @@ mod facts_tests {
             base: 0x1_8000_0000,
             is_64_bit: true,
             functions,
-            candidates: vec![Candidate {
-                start: 0x2800,
-                evidence: vec![Evidence::DirectCall { site: 0x1010 }],
-            }],
+            candidates: fingerprint::samples::candidate_reasons()
+                .into_iter()
+                .enumerate()
+                .map(|(i, reason)| Candidate {
+                    start: 0x2800 + i as u32 * 4,
+                    reason,
+                    evidence: vec![Evidence::DirectCall { site: 0x1010 }],
+                })
+                .collect(),
             data,
             ranges: Vec::new(),
             data_segments: Vec::new(),
@@ -4973,6 +5077,7 @@ mod facts_tests {
             ("FunctionMap.candidates", |m| {
                 m.candidates.push(Candidate {
                     start: 0x2900,
+                    reason: CandidateReason::Unproven,
                     evidence: Vec::new(),
                 })
             }),
@@ -5006,6 +5111,44 @@ mod facts_tests {
             }),
             ("Function.code", |m| m.functions[0].code = FunctionCode::Il),
             // Candidate
+            ("CandidateReason::InsideBody.owner", |m| {
+                if let CandidateReason::InsideBody { owner } = &mut m.candidates[1].reason {
+                    *owner ^= 1;
+                }
+            }),
+            ("CandidateReason::ProposerDemoted.proposer", |m| {
+                if let CandidateReason::ProposerDemoted { proposer } = &mut m.candidates[2].reason {
+                    *proposer ^= 1;
+                }
+            }),
+            ("CandidateReason::ScopeFunclet.owner", |m| {
+                if let CandidateReason::ScopeFunclet { owner } = &mut m.candidates[3].reason {
+                    *owner ^= 1;
+                }
+            }),
+            ("CandidateReason::JumpThunkTarget.target", |m| {
+                if let CandidateReason::JumpThunkTarget { target } = &mut m.candidates[4].reason {
+                    *target ^= 1;
+                }
+            }),
+            ("CandidateReason::ImportThunk.iat_rva", |m| {
+                if let CandidateReason::ImportThunk { iat_rva } = &mut m.candidates[5].reason {
+                    *iat_rva ^= 1;
+                }
+            }),
+            ("CandidateReason::Overlap.instruction", |m| {
+                if let CandidateReason::Overlap { instruction } = &mut m.candidates[6].reason {
+                    *instruction ^= 1;
+                }
+            }),
+            ("CandidateReason::BodyInconsistent.at", |m| {
+                if let CandidateReason::BodyInconsistent { at } = &mut m.candidates[7].reason {
+                    *at ^= 1;
+                }
+            }),
+            ("Candidate.reason", |m| {
+                m.candidates[0].reason = CandidateReason::NotJudged
+            }),
             ("Candidate.start", |m| m.candidates[0].start ^= 1),
             ("Candidate.evidence", |m| m.candidates[0].evidence.clear()),
             // DataSymbol
@@ -5908,6 +6051,11 @@ mod facts_tests {
             );
         }
         let mut map = every_variant();
+        check(
+            "CandidateReason",
+            &map.candidates.iter().map(|c| &c.reason).collect::<Vec<_>>(),
+            &fingerprint::samples::candidate_reasons(),
+        );
         let names: Vec<Name> = names_mut(&mut map).into_iter().map(|n| n.clone()).collect();
         check(
             "Name",

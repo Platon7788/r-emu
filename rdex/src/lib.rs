@@ -140,6 +140,7 @@ pub mod function_map;
 // Wave 6 task 11b: exception handlers and scope tables (VectRE's
 // `read_pe_seh_targets`).
 pub mod pe_seh;
+mod pe_seh_x86;
 // VectRE request R11: the versioned facade VectRE imports, re-exports only.
 pub mod facts;
 // VectRE request R1: one image's directories, read once and shared by the

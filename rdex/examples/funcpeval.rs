@@ -77,6 +77,8 @@ use std::time::Instant;
 
 #[path = "funcpeval/lab.rs"]
 mod lab;
+#[path = "funcpeval/library_compare.rs"]
+mod library_compare;
 #[path = "funcpeval/x86_recall.rs"]
 mod x86_recall;
 
@@ -168,6 +170,10 @@ struct Measured {
     /// Missed starts no source named at all.
     missed_unseen: u64,
     candidates: u64,
+    reasons: BTreeMap<String, u64>,
+    proven: u64,
+    inferred: u64,
+    discovery: BTreeSet<(String, u32)>,
     candidate_hits: u64,
     candidate_inside: u64,
     promoted_tp: u64,
@@ -187,6 +193,12 @@ impl Measured {
         self.missed_offered += other.missed_offered;
         self.missed_unseen += other.missed_unseen;
         self.candidates += other.candidates;
+        self.proven += other.proven;
+        self.inferred += other.inferred;
+        for (reason, count) in &other.reasons {
+            *self.reasons.entry(reason.clone()).or_default() += count;
+        }
+        self.discovery.extend(other.discovery.iter().cloned());
         self.candidate_hits += other.candidate_hits;
         self.candidate_inside += other.candidate_inside;
         self.promoted_tp += other.promoted_tp;
@@ -426,6 +438,7 @@ fn measure(
     crt: bool,
     s1: Option<&Path>,
     diagnostic: bool,
+    library: Option<(&Path, bool)>,
 ) -> Result<(Measured, String), String> {
     let bytes = std::fs::read(&sample.binary).map_err(|e| format!("{}: {e}", sample.label()))?;
     let image = PeImage::load(&bytes)
@@ -469,6 +482,22 @@ fn measure(
     let mut reported: BTreeSet<u32> = BTreeSet::new();
     for function in map.functions() {
         reported.insert(function.start);
+        if function.tier() == rdex::evidence::Tier::Proven {
+            m.proven += 1;
+        } else {
+            m.inferred += 1;
+        }
+        if function.evidence.iter().all(|e| {
+            matches!(
+                e,
+                Evidence::DirectCall { .. } | Evidence::RelocatedPointer { .. }
+            )
+        }) {
+            m.discovery.insert((
+                format!("{}/{}/{}", sample.dataset, sample.arch, sample.name),
+                function.start,
+            ));
+        }
         m.reported += 1;
         let hit = truth_set.contains(&function.start);
         let inside = !hit && truth.contains(function.start);
@@ -509,6 +538,10 @@ fn measure(
     let mut offered: BTreeSet<u32> = BTreeSet::new();
     for candidate in map.candidates() {
         m.candidates += 1;
+        let name = format!("{:?}", candidate.reason);
+        *m.reasons
+            .entry(name.split([' ', '{']).next().unwrap_or(&name).to_owned())
+            .or_default() += 1;
         if truth_set.contains(&candidate.start) {
             m.candidate_hits += 1;
         } else if truth.contains(candidate.start) {
@@ -567,13 +600,25 @@ fn measure(
         note
     };
     if let Some(path) = s1 {
-        lab::measure(path, sample, &image, &map, &truth, diagnostic)
+        let seeds = library_compare::seed_map(&map).map_err(|e| format!("seed map: {e:#}"))?;
+        lab::measure(path, sample, &image, &seeds, &truth, diagnostic)
             .map_err(|e| format!("S1: {e:#}"))?;
+    }
+    if let Some((path, compare)) = library {
+        library_compare::measure(path, compare, sample, &image, &map, &truth)
+            .map_err(|e| format!("library: {e:#}"))?;
     }
     Ok((m, note))
 }
 
 fn print_measured(m: &Measured, indent: &str) {
+    println!(
+        "{indent}tiers: {} proven, {} inferred",
+        m.proven, m.inferred
+    );
+    for (reason, count) in &m.reasons {
+        println!("{indent}candidates {reason}: {count}");
+    }
     println!(
         "{indent}ground truth starts {gt}, reported starts {rep}",
         gt = m.gt,
@@ -725,7 +770,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> | --library-jsonl <new.jsonl>]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -745,6 +790,7 @@ fn main() {
     let mut crt = false;
     let mut s1 = None;
     let mut diagnostic = false;
+    let mut library: Option<(PathBuf, bool)> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -761,6 +807,12 @@ fn main() {
             "--quiet" => quiet = true,
             "--crt-helpers" => crt = true,
             "--x86-recall-diagnostic" => diagnostic = true,
+            "--x86-library-equality" | "--library-jsonl" => {
+                let compare = args[i] == "--x86-library-equality";
+                i += 1;
+                let Some(value) = args.get(i) else { usage() };
+                library = Some((PathBuf::from(value), compare));
+            }
             "--x86-recall-s1" => {
                 i += 1;
                 let Some(value) = args.get(i) else { usage() };
@@ -776,6 +828,16 @@ fn main() {
     if diagnostic && (s1.is_none() || only.as_deref() != Some("chrome.dll")) {
         eprintln!("diagnostic requires --x86-recall-s1 and --only chrome.dll");
         std::process::exit(2);
+    }
+    if let Some((path, _)) = &library {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap_or_else(|e| {
+                eprintln!("library output {}: {e}", path.display());
+                std::process::exit(2)
+            });
     }
     if let Some(path) = &s1 {
         // Refuse accidental append to an earlier experiment.
@@ -819,7 +881,15 @@ fn main() {
     let mut by_group: BTreeMap<String, Measured> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
     for sample in &samples {
-        match measure(sample, crt, s1.as_deref(), diagnostic) {
+        match measure(
+            sample,
+            crt,
+            s1.as_deref(),
+            diagnostic,
+            library
+                .as_ref()
+                .map(|(path, compare)| (path.as_path(), *compare)),
+        ) {
             Ok((m, note)) => {
                 println!("== {}", sample.label());
                 println!("   {note}");
@@ -876,8 +946,15 @@ fn main() {
     println!("# 32.99 on x86); a reader of the image's own structures should not move.");
     println!();
     println!(
-        "{:<34} {:>10} {:>10} {:>10} {:>10} {:>9} {:>9}",
-        "dataset / arch", "P normal", "P random", "R normal", "R random", "cand N", "cand R"
+        "{:<34} {:>10} {:>10} {:>10} {:>10} {:>9} {:>9} {:>10}",
+        "dataset / arch",
+        "P normal",
+        "P random",
+        "R normal",
+        "R random",
+        "cand N",
+        "cand R",
+        "disc diff"
     );
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for group in by_group.keys() {
@@ -897,14 +974,18 @@ fn main() {
             continue;
         };
         println!(
-            "{:<34} {:>10.5} {:>10.5} {:>10.5} {:>10.5} {:>9} {:>9}",
+            "{:<34} {:>10.5} {:>10.5} {:>10.5} {:>10.5} {:>9} {:>9} {:>10}",
             format!("{dataset} {arch}"),
             normal.precision(),
             random.precision(),
             normal.recall(),
             random.recall(),
             normal.candidates,
-            random.candidates
+            random.candidates,
+            normal
+                .discovery
+                .symmetric_difference(&random.discovery)
+                .count()
         );
         let moved =
             normal.tp != random.tp || normal.reported != random.reported || normal.gt != random.gt;

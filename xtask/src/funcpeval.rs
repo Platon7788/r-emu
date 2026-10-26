@@ -14,6 +14,8 @@ const FUNCPEVAL: &[&str] = &[
     "--release",
     "-p",
     "rdex",
+    "--features",
+    "serde",
     "--example",
     "funcpeval",
     "--",
