@@ -36,6 +36,9 @@ pub(super) struct Variant {
     pub s2_scope: bool,
     pub s2_eh: bool,
     pub cxx_unified: bool,
+    // Fixture seams: measured variants leave the scan on and start at zero.
+    pub cxx_scan_skip: Option<u32>,
+    pub cxx_scope_start: u64,
     pub weak_evidence: bool,
     pub memo: bool,
     pub relations: bool,
@@ -68,6 +71,8 @@ impl Default for Variant {
             s2_scope: false,
             s2_eh: false,
             cxx_unified: false,
+            cxx_scan_skip: None,
+            cxx_scope_start: 0,
             weak_evidence: true,
             memo: true,
             relations: true,
@@ -231,6 +236,7 @@ type InvalidPath = (u32, bool, bool, Option<u32>);
 
 #[derive(Default)]
 struct Walk {
+    known_stops: BTreeSet<u32>,
     runs: Vec<Run>,
     provenance: Vec<Run>,
     strong_starts: BTreeSet<u32>,
@@ -618,6 +624,10 @@ pub(super) struct ResultSet {
     pub cxx_eh: BTreeMap<u32, (u32, u32)>,
     pub cxx_slot_refusals: Vec<(u32, u32, u32)>,
     pub cxx_routes: BTreeMap<(&'static str, u32), (bool, Vec<u32>)>,
+    pub cxx_route_status: BTreeMap<(&'static str, u32), &'static str>,
+    pub cxx_anchors: BTreeMap<u32, (u32, u32, &'static str, Vec<u32>)>,
+    pub scope_records_read: u64,
+    pub cxx_forwarded_refusals: Vec<(u32, u32, u32, u32)>,
     pub rule: BTreeMap<u32, &'static str>,
 }
 
@@ -710,6 +720,11 @@ struct Engine<'a, 'p> {
     cxx_slots: BTreeMap<u32, (u32, u32)>,
     cxx_validated: BTreeMap<u32, Option<Vec<(u32, u32)>>>,
     cxx_routes: BTreeMap<(&'static str, u32), (bool, Vec<u32>)>,
+    cxx_route_status: BTreeMap<(&'static str, u32), &'static str>,
+    cxx_cut_tables: BTreeSet<u32>,
+    cxx_anchors: BTreeMap<u32, (u32, u32, &'static str, Vec<u32>)>,
+    unified_thunks: BTreeMap<u32, u32>,
+    unified_proposals: BTreeMap<u32, Vec<usize>>,
     inside_edges: BTreeMap<u32, &'static str>,
     relations: Relations,
     relation_instruction_scans: u64,
@@ -733,51 +748,85 @@ impl Engine<'_, '_> {
         })
     }
 
-    // Both routes share whole-record validation and publish exactly the same
-    // slot evidence. Route diagnostics never feed promotion or refusals.
+    fn cxx_diagnostic_targets(&self, table: u32) -> Vec<u32> {
+        let memory = self.image.as_memory();
+        rdex::pe_cxx_eh::read_func_info3(
+            &memory,
+            self.image.base(),
+            table,
+            rdex::pe_cxx_eh::Layout::X86Absolute,
+        )
+        .map(|info| {
+            info.unwind_map
+                .iter()
+                .filter_map(|u| u.action.action_rva())
+                .chain(
+                    info.try_blocks
+                        .iter()
+                        .flat_map(|t| t.handlers.iter().map(|h| h.handler_rva)),
+                )
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    // Only unified variants use this accounting. Keep the frozen reader above
+    // literally unchanged, including its checkpoint and scope-limit behavior.
     fn unified_cxx(&mut self, table: u32, route: &'static str) -> Option<Vec<(u32, u32)>> {
-        let records = if let Some(records) = self.cxx_validated.get(&table) {
-            records.clone()
-        } else {
-            let records = self.cxx_records(table);
-            self.cxx_validated.insert(table, records.clone());
-            records
-        };
         let magic = self
             .image
             .image()
             .read_array::<4>(table as usize)
             .map(u32::from_le_bytes)
             .map(|n| n & 0x1fff_ffff);
-        if magic.is_some_and(|n| (0x1993_0520..=0x1993_0522).contains(&n)) {
-            // The legacy reader supplies diagnostic targets ONLY. In particular,
-            // a strict-refused record never labels or walks these bodies.
+        let magic_ok = magic.is_some_and(|n| (0x1993_0520..=0x1993_0522).contains(&n));
+        let records = if let Some(records) = self.cxx_validated.get(&table) {
+            records.clone()
+        } else {
+            let mut cut = false;
+            let records = cxx::records(self.image, &self.reloc, table, &mut || {
+                if self.checkpoint.tick() {
+                    cut = true;
+                    return true;
+                }
+                if self.scopes_read >= MAX_SCOPE_RECORDS_PER_IMAGE {
+                    cut = true;
+                    self.capped = true;
+                    self.ceilings.insert("MAX_SCOPE_RECORDS_PER_IMAGE");
+                    return true;
+                }
+                self.scopes_read += 1;
+                false
+            });
+            if cut {
+                self.cxx_cut_tables.insert(table);
+            }
+            self.cxx_validated.insert(table, records.clone());
+            records
+        };
+        let status = if !magic_ok {
+            "magic_failed"
+        } else if self.cxx_cut_tables.contains(&table) {
+            "cut"
+        } else if records.is_some() {
+            "accepted"
+        } else {
+            "refused"
+        };
+        if route == "anchored" || magic_ok {
             let targets = records
                 .as_ref()
                 .map(|rs| rs.iter().map(|r| r.1).collect())
                 .unwrap_or_else(|| {
-                    let memory = self.image.as_memory();
-                    rdex::pe_cxx_eh::read_func_info3(
-                        &memory,
-                        self.image.base(),
-                        table,
-                        rdex::pe_cxx_eh::Layout::X86Absolute,
-                    )
-                    .map(|info| {
-                        info.unwind_map
-                            .iter()
-                            .filter_map(|u| u.action.action_rva())
-                            .chain(
-                                info.try_blocks
-                                    .iter()
-                                    .flat_map(|t| t.handlers.iter().map(|h| h.handler_rva)),
-                            )
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                    if status == "refused" {
+                        self.cxx_diagnostic_targets(table)
+                    } else {
+                        Vec::new()
+                    }
                 });
             self.cxx_routes
                 .insert((route, table), (records.is_some(), targets));
+            self.cxx_route_status.insert((route, table), status);
         }
         if let Some(records) = &records {
             self.record_cxx_slots(table, records);
@@ -786,6 +835,13 @@ impl Engine<'_, '_> {
     }
 
     fn record_cxx_slots(&mut self, table: u32, records: &[(u32, u32)]) {
+        if !self.variant.cxx_unified {
+            for &(site, target) in records {
+                self.cxx_eh.entry(target).or_insert((table, site));
+                self.cxx_slots.insert(site, (table, target));
+            }
+            return;
+        }
         for &(site, target) in records {
             let selected = self.cxx_slots.entry(site).or_insert((table, target));
             *selected = (*selected).min((table, target));
@@ -870,7 +926,9 @@ impl Engine<'_, '_> {
         for table in referenced {
             if self.variant.cxx_eh {
                 if self.variant.cxx_unified {
-                    self.unified_cxx(table, "code-immediate");
+                    if self.variant.cxx_scan_skip != Some(table) {
+                        self.unified_cxx(table, "code-immediate");
+                    }
                 } else {
                     let records = self.cxx_records(table).unwrap_or_default();
                     self.record_cxx_slots(table, &records);
@@ -982,7 +1040,7 @@ impl Engine<'_, '_> {
             }
             // Preserve the refused slot proposal before thunk forwarding can
             // change its target/source. Independent proposals are unaffected.
-            if self.cxx_slot_refusal(&p).is_some() {
+            if !self.variant.cxx_unified && self.cxx_slot_refusal(&p).is_some() {
                 self.proposals.push(p);
                 break;
             }
@@ -997,6 +1055,14 @@ impl Engine<'_, '_> {
                 if self.variant.s2_scope {
                     break;
                 }
+                if self.variant.cxx_unified {
+                    self.unified_thunks.insert(p.target, target);
+                    self.unified_proposals
+                        .entry(p.target)
+                        .or_default()
+                        .push(self.proposals.len());
+                    self.proposals.push(p.clone());
+                }
                 p.target = target;
                 p.source = Source::JumpThunkTarget;
                 if !self.variant.thunk_inheritance {
@@ -1005,6 +1071,12 @@ impl Engine<'_, '_> {
                     p.root = false;
                 }
                 continue;
+            }
+            if self.variant.cxx_unified {
+                self.unified_proposals
+                    .entry(p.target)
+                    .or_default()
+                    .push(self.proposals.len());
             }
             self.proposals.push(p);
             break;
@@ -1068,17 +1140,50 @@ impl Engine<'_, '_> {
             }
             let mut result = Vec::new();
             let memory = self.image.as_memory();
-            if let Some(t) = rdex::pe_cxx_eh::x86_eh_thunk(&memory, self.image.base(), target)
-                && self.variant.cxx_unified
-            {
-                result = self
-                    .unified_cxx(t.func_info_rva, "anchored")
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(_, rva)| (rva, "C++ funclet"))
-                    .collect();
-            } else if !self.variant.cxx_unified
-                && let Some(t) = rdex::pe_cxx_eh::x86_eh_thunk(&memory, self.image.base(), target)
+            if self.variant.cxx_unified {
+                if let Some(t) = rdex::pe_cxx_eh::x86_eh_thunk(&memory, self.image.base(), target) {
+                    let mov = target + t.mov_offset as u32;
+                    let site = mov + 1;
+                    let status = if !self.reloc.contains(&site) {
+                        "unrelocated"
+                    } else if let Some((i, off)) = self.instruction(mov) {
+                        if i.mnemonic() == Mnemonic::Mov
+                            && i.op0_register() == Register::EAX
+                            && off.immediate_size() == 4
+                            && off.immediate_offset() == 1
+                        {
+                            result = self
+                                .unified_cxx(t.func_info_rva, "anchored")
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(_, rva)| (rva, "C++ funclet"))
+                                .collect();
+                            self.cxx_route_status[&("anchored", t.func_info_rva)]
+                        } else {
+                            "unrelocated"
+                        }
+                    } else {
+                        "cut"
+                    };
+                    let targets = if status == "unrelocated" {
+                        self.cxx_diagnostic_targets(t.func_info_rva)
+                    } else {
+                        self.cxx_routes
+                            .get(&("anchored", t.func_info_rva))
+                            .map(|r| r.1.clone())
+                            .unwrap_or_default()
+                    };
+                    if matches!(status, "unrelocated" | "cut") {
+                        self.cxx_routes
+                            .insert(("anchored", t.func_info_rva), (false, targets.clone()));
+                        self.cxx_route_status
+                            .insert(("anchored", t.func_info_rva), status);
+                    }
+                    self.cxx_anchors
+                        .insert(target, (t.func_info_rva, site, status, targets));
+                }
+            } else if let Some(t) =
+                rdex::pe_cxx_eh::x86_eh_thunk(&memory, self.image.base(), target)
                 && let Ok(info) = rdex::pe_cxx_eh::read_func_info3(
                     &memory,
                     self.image.base(),
@@ -1372,7 +1477,11 @@ impl Engine<'_, '_> {
                                 && known
                                     .get(&target)
                                     .is_some_and(|call| self.variant.stop_any || *call)
+                                && (!self.variant.cxx_unified || self.unified_tail_boundary(target))
                             {
+                                if self.variant.cxx_unified {
+                                    walk.known_stops.insert(target);
+                                }
                                 break;
                             }
                             tail = true;
@@ -1610,24 +1719,39 @@ impl Engine<'_, '_> {
     // acceptance. The first support pass filters intrinsically refused nodes;
     // containment and the final support pass then make this round's decision.
     fn cxx_slot_refusal(&self, p: &Proposal) -> Option<u32> {
-        let slot_source = p.source == Source::RelocatedPointer
-            || (self.variant.cxx_unified
-                && p.source == Source::JumpThunkTarget
-                && p.owner.is_none());
-        if !self.variant.cxx_site || !slot_source {
+        if !self.variant.cxx_site || p.source != Source::RelocatedPointer {
             return None;
         }
-        self.cxx_slots.get(&p.site).and_then(|&(table, target)| {
-            // An anchored-only record may be found after relocation proposals
-            // were forwarded through R3. Its original slot still owns that edge.
-            (target == p.target
-                || (self.variant.cxx_unified && pointer(self.image, p.site) == Some(target)))
-            .then_some(table)
-        })
+        self.cxx_slots
+            .get(&p.site)
+            .and_then(|&(table, target)| (target == p.target).then_some(table))
+    }
+
+    fn cxx_forwarded_refusal(&self, p: &Proposal) -> Option<u32> {
+        if self.variant.cxx_unified && p.source == Source::JumpThunkTarget && p.owner.is_none() {
+            self.cxx_slots.get(&p.site).and_then(|&(_, target)| {
+                (pointer(self.image, p.site) == Some(target)).then_some(target)
+            })
+        } else {
+            None
+        }
+    }
+
+    // A snapshot's known start stops being a boundary when its only support
+    // was forwarded from a now-refused slot. Independent proposals still count.
+    fn unified_tail_boundary(&self, target: u32) -> bool {
+        let Some(indices) = self.unified_proposals.get(&target) else {
+            return true;
+        };
+        !indices.iter().any(|&i| {
+            self.cxx_slot_refusal(&self.proposals[i]).is_some()
+                || self.cxx_forwarded_refusal(&self.proposals[i]).is_some()
+        }) || indices.iter().any(|&i| self.admissible(&self.proposals[i]))
     }
 
     fn admissible(&self, p: &Proposal) -> bool {
         self.cxx_slot_refusal(p).is_none()
+            && self.cxx_forwarded_refusal(p).is_none()
             && p.valid
             && !p.cut
             && !(p.source == Source::RelocatedPointer && self.consumed.contains(&p.site))
@@ -1753,15 +1877,29 @@ impl Engine<'_, '_> {
     fn judge(&mut self) -> Vec<u32> {
         let mut evidence: BTreeMap<u32, (BTreeSet<Source>, bool)> = BTreeMap::new();
         let mut rejected = BTreeMap::new();
+        let mut origin_refusals = BTreeMap::new();
         for p in &self.proposals {
             if self.checkpoint.tick() {
                 break;
             }
             if !self.admissible(p) {
+                if self.variant.cxx_unified {
+                    if let Some(table) = self.cxx_slot_refusal(p) {
+                        origin_refusals
+                            .entry(p.target)
+                            .or_insert(Reason::ScopeFunclet(table));
+                    } else if let Some(origin) = self.cxx_forwarded_refusal(p) {
+                        origin_refusals
+                            .entry(p.target)
+                            .or_insert(Reason::ProposerDemoted(origin));
+                    }
+                }
                 rejected
                     .entry(p.target)
                     .or_insert(if let Some(table) = self.cxx_slot_refusal(p) {
                         Reason::ScopeFunclet(table)
+                    } else if let Some(origin) = self.cxx_forwarded_refusal(p) {
+                        Reason::ProposerDemoted(origin)
                     } else if !p.valid {
                         Reason::BodyInconsistent(p.site)
                     } else if p.cut {
@@ -1786,6 +1924,26 @@ impl Engine<'_, '_> {
             }
             if self.nodes[&at].table {
                 continue;
+            }
+            // Re-judge original slots and every forwarded edge from current
+            // facts. Never attach the slot's ScopeFunclet to the destination.
+            if self.variant.cxx_unified {
+                if !evidence.contains_key(&at)
+                    && let Some(reason) = origin_refusals.get(&at)
+                {
+                    let n = self.nodes.get_mut(&at).unwrap();
+                    n.reason = Some(reason.clone());
+                    n.accepted = false;
+                    n.viable = false;
+                    n.sources.clear();
+                    continue;
+                }
+                if let Some(&target) = self.unified_thunks.get(&at) {
+                    let n = self.nodes.get_mut(&at).unwrap();
+                    n.reason = Some(Reason::JumpThunkTarget(target));
+                    n.accepted = false;
+                    continue;
+                }
             }
             // R3 belongs to the thunk itself, not its forwarded proposal.
             if matches!(self.nodes[&at].reason, Some(Reason::JumpThunkTarget(_))) {
@@ -2519,12 +2677,20 @@ fn run_seeded(
         cxx_slots: BTreeMap::new(),
         cxx_validated: BTreeMap::new(),
         cxx_routes: BTreeMap::new(),
+        cxx_route_status: BTreeMap::new(),
+        cxx_cut_tables: BTreeSet::new(),
+        cxx_anchors: BTreeMap::new(),
+        unified_thunks: BTreeMap::new(),
+        unified_proposals: BTreeMap::new(),
         inside_edges: BTreeMap::new(),
         relations: Relations::default(),
         relation_instruction_scans: 0,
         cycle_choices: 0,
         support_residue: 0,
     };
+    if variant.cxx_unified {
+        e.scopes_read = variant.cxx_scope_start;
+    }
     if !variant.s2_scope || variant.s2_eh {
         e.eh4_tables();
     }
@@ -2594,6 +2760,21 @@ fn run_seeded(
             e.data = merged;
         }
         pending = e.judge();
+        if variant.cxx_unified {
+            for (&owner, walk) in &e.walks {
+                if e.checkpoint.tick() {
+                    break;
+                }
+                if e.nodes[&owner].accepted
+                    && walk
+                        .known_stops
+                        .iter()
+                        .any(|&at| !e.unified_tail_boundary(at))
+                {
+                    pending.push(owner);
+                }
+            }
+        }
         pending.sort_unstable();
         pending.dedup();
         let after = e.state();
@@ -2746,7 +2927,13 @@ fn run_seeded(
         }
     }
     Ok(ResultSet {
+        cxx_forwarded_refusals: e.proposals.iter().filter_map(|p| {
+            e.cxx_forwarded_refusal(p).map(|origin| (e.cxx_slots[&p.site].0, p.site, origin, p.target))
+        }).collect::<BTreeSet<_>>().into_iter().collect(),
+        scope_records_read: e.scopes_read,
         cxx_routes: e.cxx_routes.clone(),
+        cxx_route_status: e.cxx_route_status.clone(),
+        cxx_anchors: e.cxx_anchors.clone(),
         cxx_slot_refusals: e
             .proposals
             .iter()

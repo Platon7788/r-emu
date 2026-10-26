@@ -121,12 +121,17 @@ pub(super) fn measure(
             })
             .collect()
     };
+    let mut frozen_scope_cap = None;
     for variant in variants {
         if variant.withhold_cf && sample.dataset != "chromium" {
             continue;
         }
         let began = Instant::now();
         let r = x86_recall::run(image, map, variant, &mut || false)?;
+        let scope_cap = r.scope_records_read >= rdex::limits::MAX_SCOPE_RECORDS_PER_IMAGE;
+        if variant.name == "R-inh-sb" {
+            frozen_scope_cap = Some(scope_cap);
+        }
         let mut starts = baseline.clone();
         if variant.withhold_cf {
             starts = map
@@ -260,12 +265,29 @@ pub(super) fn measure(
         );
         row["ceilings"] = json!(r.ceilings);
         if variant.cxx_unified {
-            row["cxx_routes"] = json!(r.cxx_routes.iter().map(|(&(route, table), (accepted, targets))|
-                json!({"route":route,"table":table,"strict_accepted":accepted,"diagnostic_targets":targets}))
-                .collect::<Vec<_>>());
+            row["scope_records_read"] = json!(r.scope_records_read);
+            row["scope_cap_reached"] = json!(scope_cap);
+            row["frozen_scope_cap_reached"] = json!(frozen_scope_cap);
+            row["scope_cap_only_unified"] = json!(scope_cap && frozen_scope_cap == Some(false));
+            row["cxx_routes"] = json!(r.cxx_routes.iter().map(|(&(route, table), (_, targets))| {
+                let status = r.cxx_route_status[&(route, table)];
+                let strict = match status { "accepted" => Some(true), "refused" => Some(false), _ => None };
+                json!({"route":route,"table":table,"status":status,"strict_accepted":strict,"diagnostic_targets":targets})
+            }).collect::<Vec<_>>());
+            row["cxx_anchors"] = json!(r.cxx_anchors.iter().map(|(&thunk, &(table, site, status, ref targets))|
+                json!({"thunk":thunk,"table":table,"site":site,"status":status,"thunk_gt":gt.contains(&thunk),
+                    "targets":targets.iter().map(|target| json!({"target":target,"gt":gt.contains(target)})).collect::<Vec<_>>()})
+                ).collect::<Vec<_>>());
+            row["cxx_forwarded_refusals"] = json!(r.cxx_forwarded_refusals.iter().map(|&(table, site, slot_target, node)|
+                json!({"table":table,"site":site,"slot_target":slot_target,"node":node,"proposal_reason":format!("ProposerDemoted({slot_target})"),"node_gt":gt.contains(&node),
+                    "node_refused":r.refused.contains_key(&node),"node_reason":r.refused.get(&node).map(|r|format!("{r:?}"))})
+                ).collect::<Vec<_>>());
         }
         if variant.cxx_site {
-            row["cxx_slot_refusals"] = json!(r.cxx_slot_refusals.iter().map(|&(table, site, target)| json!({"table":table,"site":site,"target":target,"gt":gt.contains(&target)})).collect::<Vec<_>>());
+            row["cxx_slot_refusals"] = json!(r.cxx_slot_refusals.iter().map(|&(table, site, target)|
+                json!({"table":table,"site":site,"target":target,"slot_target":target,"node":target,"proposal_reason":format!("ScopeFunclet({table})"),"gt":gt.contains(&target),
+                    "node_refused":r.refused.contains_key(&target),"node_reason":r.refused.get(&target).map(|r|format!("{r:?}"))})
+                ).collect::<Vec<_>>());
         }
         row["cxx_eh_refusals"] = json!(r.cxx_eh);
         row["cxx_eh_count_gt"] = json!([

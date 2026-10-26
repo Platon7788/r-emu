@@ -1928,7 +1928,7 @@ fn anchored_only_cxx_fixture() -> Fixture {
     f.put(0x1105, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
     f.put(0x1700, &[0xb8]);
     f.ptr(0x1701, 0x3000);
-    f.reloc.remove(&0x1701); // The relocated-immediate scan cannot find FuncInfo.
+    // Tests may suppress the scan route while keeping the same valid image.
     f.branch(0x1705, 0xe9, 0x1800);
     f.put(0x1800, &[0xc3]);
     f
@@ -1943,7 +1943,10 @@ fn s2a_r2_invalid_anchored_funcinfo_gives_no_evidence() {
     f.put(0x1600, &[0xc3]);
     let v = r4_variant("R-inh-sb-ehu");
     let r = f.run(&[0x1000, 0x1100], v);
-    assert!(!r.funclets.contains_key(&0x1400));
+    assert_eq!(
+        r.cxx_route_status.get(&("anchored", 0x3000)).copied(),
+        Some("refused")
+    );
     assert!(
         !r.first_proposers.contains_key(&0x1600),
         "invalid metadata must not walk the unproposed handler"
@@ -1960,7 +1963,13 @@ fn s2a_r2_invalid_anchored_funcinfo_gives_no_evidence() {
 #[test]
 fn s2a_r2_valid_anchored_only_funcinfo_refuses_its_slot() {
     let f = anchored_only_cxx_fixture();
-    let r = f.run(&[0x1000, 0x1100], r4_variant("R-inh-sb-ehu"));
+    let r = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            cxx_scan_skip: Some(0x3000),
+            ..r4_variant("R-inh-sb-ehu")
+        },
+    );
     assert!(r.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)));
     assert!(r.cxx_slot_refusals.contains(&(0x3000, 0x306c, 0x1500)));
 }
@@ -2029,10 +2038,204 @@ fn s2a_r2_late_anchored_slot_refuses_forwarded_relocation() {
     let mut f = anchored_only_cxx_fixture();
     f.branch(0x1400, 0xe9, 0x1600);
     f.put(0x1600, &[0xc3]);
-    let r = f.run(&[0x1000, 0x1100], r4_variant("R-inh-sb-ehu"));
+    let r = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            cxx_scan_skip: Some(0x3000),
+            ..r4_variant("R-inh-sb-ehu")
+        },
+    );
     assert!(
         r.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)),
         "registration found after RP forwarding must retain the original slot"
     );
     assert!(!r.accepted.contains_key(&0x1600));
+}
+
+#[test]
+fn s2a_r3_frozen_keeps_first_read_site_not_lowest_site() {
+    let mut f = cxx_fixture(0x1993_0522);
+    f.ptr(0x3008, 0x3080);
+    f.data[0x80..0x84].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    f.data[0x88..0x8c].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    f.ptr(0x3084, 0x1400);
+    f.ptr(0x306c, 0x1400);
+    f.immediate(0x1700, 0x3000);
+    for name in ["R", "R-inh-sb"] {
+        let r = f.run(&[0x1000], r4_variant(name));
+        assert_eq!(r.cxx_eh.get(&0x1400), Some(&(0x3000, 0x3084)));
+    }
+}
+
+fn s2a_r3_route_decisions(thunk: bool) {
+    for delayed in [false, true] {
+        for reverse in [false, true] {
+            let mut f = anchored_only_cxx_fixture();
+            f.ptr(0x1701, 0x3000);
+            if thunk {
+                f.branch(0x1400, 0xe9, 0x1600);
+            } else {
+                f.branch(0x1400, 0xe8, 0x1600);
+                f.put(0x1405, &[0xc3]);
+            }
+            f.branch(0x1600, 0xe8, 0x1900);
+            f.put(0x1605, &[0xc3]);
+            f.put(0x1900, &[0xc3]);
+            f.ptr(0x3300, 0x1c00);
+            f.put(0x1c00, &[0xc3]);
+            if delayed {
+                f.branch(0x1000, 0xe8, 0x1100);
+                f.put(0x1005, &[0xc3]);
+            }
+            let roots: &[u32] = if delayed {
+                &[0x1000]
+            } else {
+                &[0x1000, 0x1100]
+            };
+            let v = Variant {
+                reverse,
+                ..r4_variant("R-inh-sb-ehu")
+            };
+            let scan = f.run(roots, v);
+            let anchor = f.run(
+                roots,
+                Variant {
+                    cxx_scan_skip: Some(0x3000),
+                    ..v
+                },
+            );
+            assert_eq!(
+                anchor.accepted, scan.accepted,
+                "accepted thunk={thunk} delayed={delayed} reverse={reverse}"
+            );
+            assert_eq!(
+                anchor.refused, scan.refused,
+                "refused thunk={thunk} delayed={delayed} reverse={reverse}"
+            );
+            assert_eq!(
+                anchor.rule, scan.rule,
+                "rules thunk={thunk} delayed={delayed} reverse={reverse}"
+            );
+            if thunk {
+                assert_eq!(
+                    anchor.refused.get(&0x1400),
+                    Some(&Reason::ScopeFunclet(0x3000))
+                );
+                assert_eq!(
+                    anchor.refused.get(&0x1600),
+                    Some(&Reason::ProposerDemoted(0x1400))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn s2a_r3_thunk_routes_have_identical_decisions() {
+    s2a_r3_route_decisions(true);
+}
+#[test]
+fn s2a_r3_plain_slot_routes_have_identical_decisions() {
+    s2a_r3_route_decisions(false);
+}
+
+#[test]
+fn s2a_r3_unrelocated_funcinfo_immediate_is_not_a_record() {
+    let mut f = anchored_only_cxx_fixture();
+    f.reloc.remove(&0x1701);
+    let r = f.run(&[0x1000, 0x1100], r4_variant("R-inh-sb-ehu"));
+    assert!(!r.cxx_routes.values().any(|(accepted, _)| *accepted));
+    assert_eq!(r.cxx_anchors[&0x1700].2, "unrelocated");
+}
+
+#[test]
+fn s2a_r3_lower_table_arrives_after_higher_shared_slot() {
+    let mut f = anchored_only_cxx_fixture();
+    let header = f.data[..36].to_vec();
+    f.data[0x100..0x124].copy_from_slice(&header);
+    f.ptr(0x3108, 0x3030);
+    f.ptr(0x3110, 0x3040);
+    f.immediate(0x1b00, 0x3100);
+    let r = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            cxx_scan_skip: Some(0x3000),
+            ..r4_variant("R-inh-sb-ehu")
+        },
+    );
+    assert!(!r.cxx_routes.contains_key(&("code-immediate", 0x3000)));
+    assert!(r.cxx_routes[&("code-immediate", 0x3100)].0);
+    assert!(r.cxx_routes[&("anchored", 0x3000)].0);
+    assert!(r.cxx_slot_refusals.contains(&(0x3000, 0x3034, 0x1400)));
+    assert!(!r.cxx_slot_refusals.iter().any(|p| p.0 == 0x3100));
+    assert_eq!(r.cxx_eh.get(&0x1400), Some(&(0x3000, 0x3034)));
+    assert_eq!(r.refused.get(&0x1400), Some(&Reason::ScopeFunclet(0x3000)));
+}
+
+#[test]
+fn s2a_r3_scope_cut_and_bad_magic_are_distinct_from_strict_refusal() {
+    let mut f = anchored_only_cxx_fixture();
+    let r = f.run(
+        &[0x1000, 0x1100],
+        Variant {
+            cxx_scope_start: MAX_SCOPE_RECORDS_PER_IMAGE - 1,
+            cxx_scan_skip: Some(0x3000),
+            ..r4_variant("R-inh-sb-ehu")
+        },
+    );
+    assert_eq!(
+        r.cxx_route_status.get(&("anchored", 0x3000)).copied(),
+        Some("cut")
+    );
+    assert!(r.cxx_slot_refusals.is_empty());
+    f.data[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let r = f.run(&[0x1000, 0x1100], r4_variant("R-inh-sb-ehu"));
+    assert_eq!(
+        r.cxx_route_status.get(&("anchored", 0x3000)).copied(),
+        Some("magic_failed")
+    );
+    assert!(!r.cxx_routes[&("anchored", 0x3000)].0);
+}
+
+#[test]
+fn s2a_r3_later_fact_rewalks_an_old_tail_stop() {
+    for reverse in [false, true] {
+        let mut f = anchored_only_cxx_fixture();
+        f.branch(0x1000, 0xe8, 0x1200);
+        f.branch(0x1005, 0xe8, 0x1d00);
+        f.put(0x100a, &[0xc3]);
+        f.put(0x1200, &[0x90]);
+        f.branch(0x1201, 0xe9, 0x1600);
+        f.branch(0x1d00, 0xe8, 0x1100);
+        f.put(0x1d05, &[0xc3]);
+        f.branch(0x1400, 0xe9, 0x1600);
+        f.branch(0x1600, 0xe8, 0x1900);
+        f.put(0x1605, &[0xc3]);
+        f.put(0x1900, &[0xc3]);
+        let v = Variant {
+            reverse,
+            ..r4_variant("R-inh-sb-ehu")
+        };
+        let scan = f.run(&[0x1000], v);
+        let anchor = f.run(
+            &[0x1000],
+            Variant {
+                cxx_scan_skip: Some(0x3000),
+                ..v
+            },
+        );
+        assert_eq!(anchor.accepted, scan.accepted);
+        assert_eq!(anchor.refused, scan.refused);
+        assert_eq!(anchor.rule, scan.rule);
+        let walks = anchor
+            .round_state
+            .iter()
+            .flat_map(|r| r["new_walks"].as_array().unwrap())
+            .filter(|at| at.as_u64() == Some(0x1200))
+            .count();
+        assert!(
+            walks >= 2,
+            "a known stop whose sole origin was refused must be rewalked"
+        );
+    }
 }
