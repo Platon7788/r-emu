@@ -22,15 +22,26 @@ fn random(state: &mut u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn compare(image: &PeImage, roots: &[u32], seed: u64) -> Output {
-    let out = discover(
-        image,
-        &roots.iter().copied().collect(),
-        &mut Budget::for_image(image),
-        &Checkpoint::never(),
-    );
+fn compare(
+    image: &PeImage,
+    roots: &[u32],
+    seed: u64,
+    differences: &mut Vec<serde_json::Value>,
+) -> Output {
+    let (out, trace) = validation::capture(|| {
+        discover(
+            image,
+            &roots.iter().copied().collect(),
+            &mut Budget::for_image(image),
+            &Checkpoint::never(),
+        )
+    });
     let expected = lab(image, roots, None, 0);
     assert_eq!(decisions(&out), lab_decisions(&expected), "seed {seed:#x}");
+    for mut diff in round_observable_differences(&trace, &expected) {
+        diff["seed"] = seed.into();
+        differences.push(diff);
+    }
     assert!(
         expected
             .accepted
@@ -69,6 +80,7 @@ fn seeded_small_images_match_frozen_lab() {
     if let Some(mut state) = extra_seed {
         seeds.extend((0..extra_iters).map(|_| random(&mut state)));
     }
+    let mut differences = Vec::new();
     let mut reached = [0usize; 10];
     let mut reloc_present = 0;
     for (iteration, seed) in seeds.iter().copied().enumerate() {
@@ -157,7 +169,7 @@ fn seeded_small_images_match_frozen_lab() {
             }
             _ => unreachable!(),
         }
-        let out = compare(&f.image(class != 8), &roots, seed);
+        let out = compare(&f.image(class != 8), &roots, seed, &mut differences);
         let starts = accepted(&out);
         let hit = match class {
             0 | 1 => starts.contains(&target),
@@ -200,5 +212,270 @@ fn seeded_small_images_match_frozen_lab() {
         "synthetic seeds={} reach={:?} reloc_present={reloc_present}",
         seeds.len(),
         CLASSES.into_iter().zip(reached).collect::<BTreeMap<_, _>>()
+    );
+    eprintln!(
+        "x86 synthetic report: {}",
+        serde_json::json!({"suite":"original","seeds":seeds.len(),"reach":CLASSES.into_iter().zip(reached).collect::<BTreeMap<_,_>>(),"differences":differences})
+    );
+    assert!(
+        differences.is_empty(),
+        "strict library/lab original synthetic mismatch count={}",
+        differences.len()
+    );
+}
+
+/// Relocate all code together, including absolute code pointers and reloc sites.
+/// All 51 variants change reachable addresses, not unreachable padding bytes.
+fn translated(mut f: Fixture, delta: u32) -> Fixture {
+    let original = f.code.clone();
+    let mut code = vec![0xcc; original.len() + delta as usize];
+    code[delta as usize..].copy_from_slice(&original);
+    f.code = code;
+    let reloc = std::mem::take(&mut f.reloc);
+    for site in reloc {
+        let site = if site < 0x3000 { site + delta } else { site };
+        let bytes = if site < 0x3000 {
+            &mut f.code[(site - 0x1000) as usize..][..4]
+        } else {
+            &mut f.data[(site - 0x3000) as usize..][..4]
+        };
+        let value = u32::from_le_bytes(bytes.try_into().unwrap());
+        if (0x1000_1000..0x1000_2000).contains(&value) {
+            bytes.copy_from_slice(&(value + delta).to_le_bytes());
+        }
+        f.reloc.insert(site);
+    }
+    f
+}
+
+const TRANSITIONS: [&str; 11] = [
+    "proposer_removed",
+    "recursion_supported",
+    "recursion_unsupported",
+    "scc_tie",
+    "funclet_owner_decreases",
+    "cut_proposal",
+    "r3",
+    "r4",
+    "scc_bound",
+    "decode_bound",
+    "scope_bound",
+];
+
+#[test]
+fn seeded_delta_transitions_match_frozen_lab() {
+    let mut differences = Vec::new();
+    let mut tallies = BTreeMap::new();
+    let mut distinct = BTreeMap::new();
+    for (class, name) in TRANSITIONS.into_iter().enumerate() {
+        let mut images = BTreeSet::new();
+        let mut reached = 0;
+        for seed in 0..51u32 {
+            let mut f = Fixture::new();
+            let roots = vec![0x1000];
+            let mut bytes = None;
+            let mut scope = 0;
+            match class {
+                0..=2 => {
+                    f.branch(0x1000, 0xe8, 0x1200);
+                    f.put(0x1005, &[0xc3]);
+                    f.branch(0x1200, 0xe8, 0x1400);
+                    f.put(0x1205, &[0xc3]);
+                    f.branch(0x1400, 0xe8, 0x1500);
+                    f.put(0x1405, &[0xc3]);
+                    f.branch(0x1500, 0xe8, 0x1400);
+                    f.put(0x1505, &[0xc3]);
+                    if class != 1 {
+                        f.branch(0x1005, 0xe8, 0x1100);
+                        f.put(0x100a, &[0xc3]);
+                        f.branch(0x1100, 0xe8, 0x1150);
+                        f.put(0x1105, &[0xc3]);
+                        f.branch(0x1150, 0xe8, 0x11ff);
+                        f.put(0x1155, &[0xc3]);
+                        f.put(0x11ff, &[0xb8]);
+                    }
+                }
+                3 | 8 => {
+                    let pairs = if class == 8 { 25 } else { 1 };
+                    for n in 0..pairs {
+                        let at = 0x1400 + 16 * n;
+                        f.branch(0x1000 + 10 * n, 0xe8, at);
+                        f.branch(0x1005 + 10 * n, 0xe8, at + 8);
+                        f.put(at, &[0x75, 6, 0xc3]);
+                        f.put(at + 8, &[0x75, 0xf6, 0xc3]);
+                    }
+                    f.put(0x1000 + 10 * pairs, &[0xc3]);
+                }
+                4 => {
+                    // Higher owner is discovered first. A delayed smaller owner
+                    // then replaces its funclet witness in a later round.
+                    f.branch(0x1000, 0xe8, 0x1300);
+                    f.branch(0x1005, 0xe8, 0x1100);
+                    f.put(0x100a, &[0xc3]);
+                    f.branch(0x1100, 0xe8, 0x1200);
+                    f.put(0x1105, &[0xc3]);
+                    for owner in [0x1200, 0x1300] {
+                        f.push(owner, 0x3000);
+                        f.branch(owner + 5, 0xe8, 0x1700);
+                        f.put(owner + 10, &[0xc3]);
+                    }
+                    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+                    f.word(0x3010, u32::MAX - 1);
+                    f.ptr(0x3018, 0x1400);
+                    f.put(0x1400, &[0xc3]);
+                }
+                5 | 9 => {
+                    f.branch(0x1000, 0xe8, 0x1200);
+                    f.put(0x1005, &[0x90, 0xc3]);
+                    f.put(0x1200, &[0xc3]);
+                    bytes = Some(20);
+                }
+                6 => {
+                    f.branch(0x1000, 0xe8, 0x1200);
+                    f.put(0x1005, &[0xc3]);
+                    f.branch(0x1200, 0xe9, 0x1400);
+                    f.put(0x1400, &[0xc3]);
+                }
+                7 => {
+                    f.branch(0x1000, 0xe8, 0x1200);
+                    f.put(0x1005, &[0xc3]);
+                    f.put(0x1200, &[0xff, 0x25]);
+                    f.ptr(0x1202, 0x3da0);
+                    for (at, value) in [
+                        (0x3d00, 0x3d80),
+                        (0x3d0c, 0x3d50),
+                        (0x3d10, 0x3da0),
+                        (0x3d80, 0x8000_0001),
+                        (0x3da0, 0x8000_0001),
+                    ] {
+                        f.word(at, value);
+                    }
+                    f.data[0xd50..0xd5d].copy_from_slice(b"kernel32.dll\0");
+                }
+                10 => {
+                    f.push(0x1000, 0x3000);
+                    f.branch(0x1005, 0xe8, 0x1700);
+                    f.branch(0x100a, 0xe8, 0x1200);
+                    f.put(0x100f, &[0xc3]);
+                    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+                    f.put(0x1200, &[0xc3]);
+                    f.word(0x3010, u32::MAX - 1);
+                    f.ptr(0x3018, 0x1400);
+                    f.put(0x1400, &[0xc3]);
+                    scope = MAX_SCOPE_RECORDS_PER_IMAGE;
+                }
+                _ => unreachable!(),
+            }
+            let delta = seed * 16;
+            let f = translated(f, delta);
+            let roots: Vec<_> = roots.into_iter().map(|at| at + delta).collect();
+            assert!(
+                images.insert(f.file(true)),
+                "distinct reachable image {name}/{seed}"
+            );
+            let image = f.image(true);
+            let (out, trace) = validation::capture(|| {
+                let mut budget = bytes.map_or_else(
+                    || Budget::for_image(&image),
+                    |b| Budget::with_limits(b, crate::limits::MAX_FUNCTION_CANDIDATES),
+                );
+                discover_with_work(
+                    &image,
+                    &roots.iter().copied().collect(),
+                    &mut budget,
+                    &Checkpoint::never(),
+                    false,
+                    Rc::new(Work::new()),
+                    scope,
+                )
+            });
+            let expected = lab(&image, &roots, bytes, scope);
+            assert_eq!(decisions(&out), lab_decisions(&expected), "{name}/{seed}");
+            assert_eq!(
+                out.usage.bounds["decode_bytes"].used, expected.decoded,
+                "decode {name}/{seed}"
+            );
+            assert_eq!(
+                out.usage.scope_visits, expected.scope_records_read,
+                "scope {name}/{seed}"
+            );
+            assert_eq!(
+                out.usage.bounds["promotion_rounds"].used, expected.rounds as u64,
+                "rounds {name}/{seed}"
+            );
+            for mut diff in round_observable_differences(&trace, &expected) {
+                diff["class"] = name.into();
+                diff["seed"] = seed.into();
+                differences.push(diff);
+            }
+            let at = |n: u32| n + delta;
+            let hit = match class {
+                0 | 2 => trace.windows(2).any(|r| {
+                    r[0].nodes.get(&at(0x1400)).is_some_and(|n| n.accepted)
+                        && r[1].nodes.get(&at(0x1400)).is_some_and(|n| {
+                            matches!(n.reason, Some(Reason::ProposerDemoted { .. }))
+                        })
+                }),
+                1 => trace.iter().any(|r| {
+                    r.proposals
+                        .iter()
+                        .any(|&(a, b, c)| a == at(0x1400) && b == at(0x1500) && !c)
+                        && r.proposals
+                            .iter()
+                            .any(|&(a, b, c)| a == at(0x1500) && b == at(0x1400) && !c)
+                        && r.nodes.get(&at(0x1400)).is_some_and(|n| n.accepted)
+                }),
+                3 => trace.iter().any(|r| {
+                    r.cycles > 0
+                        && r.nodes.get(&at(0x1400)).is_some_and(|n| n.accepted)
+                        && r.nodes.get(&at(0x1408)).is_some_and(|n| {
+                            n.reason == Some(Reason::InsideBody { owner: at(0x1400) })
+                        })
+                }),
+                4 => trace.windows(2).any(|r| {
+                    r[0].funclets.get(&at(0x1400)) == Some(&at(0x1300))
+                        && r[1].funclets.get(&at(0x1400)) == Some(&at(0x1200))
+                }),
+                5 => trace.iter().any(|r| r.proposals.iter().any(|p| p.2)),
+                6 => trace.iter().any(|r| {
+                    r.nodes
+                        .get(&at(0x1200))
+                        .is_some_and(|n| matches!(n.reason, Some(Reason::JumpThunkTarget { .. })))
+                }),
+                7 => trace.iter().any(|r| {
+                    r.nodes
+                        .get(&at(0x1200))
+                        .is_some_and(|n| matches!(n.reason, Some(Reason::ImportThunk { .. })))
+                }),
+                8 => trace
+                    .iter()
+                    .any(|r| r.scc_cut && r.scc_used == r.scc_limit && r.cycles > 0),
+                9 => trace.iter().any(|r| r.decode_cut),
+                10 => trace.iter().any(|r| r.scope_cut),
+                _ => false,
+            };
+            assert!(
+                hit,
+                "transition {name}/{seed} was not observed in {} rounds",
+                trace.len()
+            );
+            reached += 1;
+        }
+        assert!(images.len() >= 30);
+        tallies.insert(name, reached);
+        distinct.insert(name, images.len());
+    }
+    eprintln!(
+        "delta synthetic seeds={} transition_reach={tallies:?} distinct_images={distinct:?}",
+        TRANSITIONS.len() * 51
+    );
+    eprintln!(
+        "x86 synthetic report: {}",
+        serde_json::json!({"suite":"transitions","seeds":TRANSITIONS.len()*51,"reach":tallies,"distinct_images":distinct,"differences":differences})
+    );
+    assert!(
+        differences.is_empty(),
+        "strict library/lab transition mismatch count={}",
+        differences.len()
     );
 }

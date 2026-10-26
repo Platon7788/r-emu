@@ -59,6 +59,10 @@ struct Owner {
 /// `back[at]` contains owners whose strong span contains that instruction start.
 /// Neither index contains owner/target pairs.
 pub(super) struct Relations<'c, 'p> {
+    #[cfg(any(test, rdex_x86_validation))]
+    pub(super) linear_calls: Cell<usize>,
+    #[cfg(any(test, rdex_x86_validation))]
+    pub(super) index_calls: Cell<usize>,
     owners: BTreeMap<u32, Owner>,
     groups: BTreeMap<u32, Vec<(u32, u8)>>,
     back: BTreeMap<u32, BTreeSet<u32>>,
@@ -91,11 +95,59 @@ fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u
 }
 impl<'c, 'p> Relations<'c, 'p> {
     #[cfg(any(test, rdex_x86_validation))]
+    pub(super) fn complete(&self) -> bool {
+        !self.work.cut.get() && !self.checkpoint.was_cancelled()
+    }
+
+    #[cfg(any(test, rdex_x86_validation))]
+    pub(super) fn component_diagnostic(&mut self, live: &BTreeSet<u32>) -> serde_json::Value {
+        let original = std::mem::replace(&mut self.work, Rc::new(Work::new()));
+        let mut parents: BTreeMap<u32, u32> = live.iter().map(|&at| (at, at)).collect();
+        fn root(parents: &mut BTreeMap<u32, u32>, mut at: u32) -> u32 {
+            let mut top = at;
+            while parents[&top] != top {
+                top = parents[&top];
+            }
+            while parents[&at] != at {
+                let next = parents[&at];
+                parents.insert(at, top);
+                at = next;
+            }
+            top
+        }
+        let mut edges = 0u64;
+        for owner in self.keys() {
+            for target in self.targets(owner) {
+                if live.contains(&owner) && live.contains(&target) {
+                    edges += 1;
+                    let a = root(&mut parents, owner);
+                    let b = root(&mut parents, target);
+                    if a != b {
+                        parents.insert(b, a);
+                    }
+                }
+            }
+        }
+        let mut sizes = BTreeMap::<u32, usize>::new();
+        for &at in live {
+            let r = root(&mut parents, at);
+            *sizes.entry(r).or_default() += 1;
+        }
+        let complete = !self.work.cut.get() && !self.checkpoint.was_cancelled();
+        self.work = original;
+        serde_json::json!({"live":live.len(),"edges":edges,"components":sizes.len(),
+            "largest_component":sizes.values().copied().max().unwrap_or(0),"complete":complete})
+    }
+    #[cfg(any(test, rdex_x86_validation))]
     pub(super) fn checkpoint(&self) -> &'c Checkpoint<'p> {
         self.checkpoint
     }
     pub(super) fn empty(work: Rc<Work>, checkpoint: &'c Checkpoint<'p>) -> Self {
         Self {
+            #[cfg(any(test, rdex_x86_validation))]
+            linear_calls: Cell::new(0),
+            #[cfg(any(test, rdex_x86_validation))]
+            index_calls: Cell::new(0),
             owners: BTreeMap::new(),
             groups: BTreeMap::new(),
             back: BTreeMap::new(),
@@ -126,6 +178,11 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// This permits reactivation without re-copying instruction spans.
     pub(super) fn sync(&mut self, nodes: &impl NodeRows, bodies: &BTreeMap<u32, Body>) {
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+        #[cfg(any(test, rdex_x86_validation))]
+        {
+            self.linear_calls.set(0);
+            self.index_calls.set(0);
+        }
         self.active.clear();
         self.nodes.clear();
         let mut non_calls = BTreeSet::new();
@@ -532,6 +589,8 @@ impl Graph for Relations<'_, '_> {
             return Vec::new();
         }
         if live.len().saturating_mul(2) < self.owners.len() {
+            #[cfg(any(test, rdex_x86_validation))]
+            self.linear_calls.set(self.linear_calls.get() + 1);
             let mut out = Vec::new();
             let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
             for &owner in live {
@@ -544,6 +603,8 @@ impl Graph for Relations<'_, '_> {
             }
             out
         } else {
+            #[cfg(any(test, rdex_x86_validation))]
+            self.index_calls.set(self.index_calls.get() + 1);
             self.incoming(target)
                 .into_iter()
                 .filter(|at| live.contains(at))

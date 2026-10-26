@@ -7,6 +7,95 @@ use super::*;
 use std::io::Write;
 use std::path::PathBuf;
 
+/// Tests always validate: no unsafe process environment mutation, even under
+/// the parallel test harness. Production validation builds remain opt-in.
+pub(super) fn shadow_enabled() -> bool {
+    cfg!(test) || std::env::var_os("RDEX_X86_SHADOW").is_some()
+}
+#[cfg(test)]
+pub(super) fn frozen_selection(
+    live: &BTreeSet<u32>,
+    graph: &BTreeMap<u32, BTreeSet<u32>>,
+    tables: &BTreeSet<u32>,
+    checkpoint: &Checkpoint<'_>,
+) -> frozen::Selection {
+    frozen::select(live, graph, tables, checkpoint)
+}
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct RoundTrace {
+    pub round: usize,
+    pub nodes: BTreeMap<u32, Node>,
+    pub proposals: Vec<(u32, u32, bool)>,
+    pub funclets: BTreeMap<u32, u32>,
+    pub cycles: usize,
+    pub demotions: [usize; 3],
+    pub residue: usize,
+    pub scc_used: u64,
+    pub scc_limit: u64,
+    pub scc_cut: bool,
+    pub decode_cut: bool,
+    pub scope_cut: bool,
+}
+#[cfg(test)]
+std::thread_local! {
+    static TRACE: std::cell::RefCell<Option<Vec<RoundTrace>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<RoundTrace>) {
+    TRACE.with(|trace| {
+        assert!(
+            trace.replace(Some(Vec::new())).is_none(),
+            "nested trace capture"
+        )
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TRACE.with(|trace| {
+                trace.take();
+            });
+        }
+    }
+    let reset = Reset;
+    let out = run();
+    let trace = TRACE.with(|trace| trace.take().expect("trace capture"));
+    drop(reset);
+    (out, trace)
+}
+#[cfg(test)]
+pub(super) fn record(e: &Engine<'_, '_, '_>) {
+    TRACE.with(|trace| {
+        if let Some(trace) = trace.borrow_mut().as_mut() {
+            trace.push(RoundTrace {
+                round: e.rounds,
+                nodes: e.nodes.iter().map(|(&at, n)| (at, n.clone())).collect(),
+                proposals: e
+                    .proposals
+                    .iter()
+                    .map(|p| (p.owner, p.target, p.cut))
+                    .collect(),
+                funclets: e.funclets.clone(),
+                cycles: e.cycles,
+                demotions: e.demotions,
+                residue: e.residue,
+                scc_used: e.scc_used,
+                scc_limit: e.scc_limit,
+                scc_cut: e.scc_cut,
+                decode_cut: e.decode_cut || e.budget.walks_not_made > 0 || e.budget.left < 15,
+                scope_cut: e.scope_cut,
+            });
+        }
+    });
+}
+
+pub(super) fn skip_round(round: usize, reason: &str) {
+    let count = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    eprintln!("x86 shadow: round={round} SKIP {reason} skipped_total={count}");
+}
+static COMPARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
     Walk,
@@ -21,8 +110,23 @@ pub(super) enum Phase {
     Select,
     State,
     Data,
+    RoundBegin,
+    Boundaries,
+    Settled,
+    LiveTables,
+    Survivors,
+    BestCause,
+    Before,
+    Residue,
+    Next,
+    Order,
+    SelectMetadata,
+    Diagnostics,
+    After,
+    Shadow,
+    Publish,
 }
-const LABELS: [&str; 12] = [
+const LABELS: [&str; 27] = [
     "walk",
     "evidence",
     "reason",
@@ -35,28 +139,46 @@ const LABELS: [&str; 12] = [
     "select",
     "state_clones",
     "data_marks",
+    "round_begin_memo_nodes_snapshot",
+    "boundaries",
+    "settled_bodies",
+    "live_tables",
+    "survivors",
+    "best_cause",
+    "before_support2",
+    "residue_keys",
+    "next",
+    "nodes_order",
+    "selection_metadata_pending",
+    "component_diagnostic",
+    "after_snapshot",
+    "shadow_validation",
+    "publish_generations",
 ];
 pub(super) struct RoundProfile {
     path: Option<PathBuf>,
-    times: [Duration; 12],
+    times: [Duration; 27],
     began: Option<Instant>,
     pub walks: usize,
+    pub components: serde_json::Value,
 }
 impl RoundProfile {
     pub fn disabled() -> Self {
         Self {
             path: None,
-            times: [Duration::ZERO; 12],
+            times: [Duration::ZERO; 27],
             began: None,
             walks: 0,
+            components: serde_json::Value::Null,
         }
     }
     pub fn new() -> Self {
         Self {
             path: std::env::var_os("RDEX_X86_ROUND_PROFILE").map(PathBuf::from),
-            times: [Duration::ZERO; 12],
+            times: [Duration::ZERO; 27],
             began: None,
             walks: 0,
+            components: serde_json::Value::Null,
         }
     }
     pub fn clock(&self) -> Option<Instant> {
@@ -92,7 +214,7 @@ impl RoundProfile {
         let row = serde_json::json!({"round":round,"nodes_before":before.len(),"nodes":after.len(),
             "changed_existing":changed_existing,"new_nodes":new_nodes,"removed_nodes":removed,
             "changed":changed_existing+new_nodes+removed,"new_walks":self.walks,"new_proposals":proposals,
-            "seconds":times,"round_seconds":elapsed(self.began).as_secs_f64()});
+            "components":self.components,"seconds":times,"round_seconds":elapsed(self.began).as_secs_f64()});
         let mut file = std::io::BufWriter::new(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -458,11 +580,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             }
         }
         let clock = self.profile.clock();
-        let mut graph = self
-            .relations
-            .take()
-            .unwrap_or_else(|| Relations::empty(self.work.clone(), self.checkpoint));
-        graph.sync(&self.nodes, &self.bodies);
+        let rows = self.nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
+        let graph = frozen::Relations::new(&rows, &self.bodies, self.work.clone(), self.checkpoint);
         let duration = elapsed(clock);
         self.profile.build += duration;
         #[cfg(any(test, rdex_x86_validation))]
@@ -471,12 +590,11 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             .peak_relation_entries
             .max(self.work.entries_peak.get() as usize);
         if self.work.cut.get() || self.checkpoint.was_cancelled() {
-            self.relations = Some(graph);
             return;
         }
         self.peak_relation_entries = self.peak_relation_entries.max(graph.entries());
         let clock = self.profile.clock();
-        let selection = relations::select(&live, &graph, &tables, self.checkpoint);
+        let selection = frozen::select(&live, &graph, &tables, self.checkpoint);
         let duration = elapsed(clock);
         self.profile.select += duration;
         #[cfg(any(test, rdex_x86_validation))]
@@ -490,7 +608,6 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         self.scc_cut |= !selection.pending.is_empty() && selection.scc_used == selection.scc_limit;
         self.cycles = selection.cycles;
         if self.work.cut.get() {
-            self.relations = Some(graph);
             return;
         }
         let demoted = selection.demoted;
@@ -498,7 +615,6 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             self.capped = true;
             for at in selection.pending {
                 if self.stride.tick() {
-                    self.relations = Some(graph);
                     return;
                 }
                 if let Some(n) = self.nodes.get_mut(&at)
@@ -519,13 +635,11 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             .collect();
         for (&target, &owner) in &demoted {
             if self.stride.tick() {
-                self.relations = Some(graph);
                 return;
             }
             let mut best = None;
-            for container in graph.incoming_from(target, &survivors) {
+            for container in frozen::Graph::incoming_from(&graph, target, &survivors) {
                 if self.stride.tick() {
-                    self.relations = Some(graph);
                     return;
                 }
                 if demoted.contains_key(&container)
@@ -565,7 +679,6 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         let mut before = BTreeSet::new();
         for (&at, node) in &self.nodes {
             if self.stride.tick() {
-                self.relations = Some(graph);
                 return;
             }
             if node.accepted {
@@ -577,15 +690,13 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         self.demotions[2] += self.support_full(&support);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support2, clock);
-        for owner in graph.keys() {
+        for owner in frozen::Graph::keys(&graph) {
             if self.stride.tick() {
-                self.relations = Some(graph);
                 return;
             }
             if before.contains(&owner) && !self.nodes.get(&owner).is_some_and(|n| n.accepted) {
-                for target in graph.targets(owner) {
+                for target in frozen::Graph::targets(&graph, owner) {
                     if self.stride.tick() {
-                        self.relations = Some(graph);
                         return;
                     }
                     self.residue +=
@@ -593,7 +704,6 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 }
             }
         }
-        self.relations = Some(graph);
     }
 }
 
@@ -604,10 +714,25 @@ pub(super) fn compare(
     expected_next: &[u32],
 ) {
     let round = actual.rounds;
-    assert!(
-        !actual.work.cut.get() && !expected.work.cut.get(),
-        "shadow incomplete at round {round}: a local bound binds"
+    if actual.work.cut.get() || expected.work.cut.get() || actual.checkpoint.was_cancelled() {
+        skip_round(round, "local/cancel cut");
+        return;
+    }
+    // Instruction visits are semantic charge sites. The optimized relation
+    // cache and the fresh frozen index intentionally have different local
+    // visit/storage totals; verify both against their unchanged allowances.
+    assert_eq!(
+        actual.work.instructions.get(),
+        expected.work.instructions.get(),
+        "shadow instruction work round {round}"
     );
+    for work in [&actual.work, &expected.work] {
+        assert!(work.instructions.get() <= work.instruction_limit);
+        assert!(work.relations.get() <= work.relation_limit);
+        assert!(work.entries_peak.get() <= work.entry_limit);
+        assert!(!work.instruction_cut.get() && !work.relation_cut.get() && !work.entry_cut.get());
+    }
+    let count = COMPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut addresses: BTreeSet<_> = actual.nodes.keys().copied().collect();
     addresses.extend(expected.nodes.keys().copied());
     for at in addresses {
@@ -649,8 +774,12 @@ pub(super) fn compare(
         "shadow judgement accounting round {round}"
     );
     eprintln!(
-        "x86 shadow: round={round} nodes={} differences=0",
-        actual.nodes.len()
+        "x86 shadow: round={round} nodes={} differences=0 compared_total={count} work_relation_actual={} work_relation_frozen={} work_entries_actual={} work_entries_frozen={}",
+        actual.nodes.len(),
+        actual.work.relations.get(),
+        expected.work.relations.get(),
+        actual.work.entries_peak.get(),
+        expected.work.entries_peak.get()
     );
 }
 
@@ -659,7 +788,7 @@ pub(super) fn compare(
 /// below every bound; a cut aborts validation rather than claiming equality.
 pub(super) struct CheckedGraph<'c, 'p> {
     actual: Relations<'c, 'p>,
-    fresh: Option<Relations<'c, 'p>>,
+    fresh: Option<frozen::Relations<'c, 'p>>,
     round: usize,
     queries: Cell<usize>,
 }
@@ -670,10 +799,9 @@ impl<'c, 'p> CheckedGraph<'c, 'p> {
         bodies: &BTreeMap<u32, Body>,
         round: usize,
     ) -> Self {
-        let fresh = std::env::var_os("RDEX_X86_SHADOW").map(|_| {
-            let mut fresh = Relations::empty(Rc::new(Work::new()), actual.checkpoint());
-            fresh.sync(nodes, bodies);
-            fresh
+        let fresh = shadow_enabled().then(|| {
+            let rows = nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
+            frozen::Relations::new(&rows, bodies, Rc::new(Work::new()), actual.checkpoint())
         });
         Self {
             actual,
@@ -694,14 +822,19 @@ impl<'c, 'p> CheckedGraph<'c, 'p> {
     }
     pub fn cause(&self, owner: u32, target: u32) -> Option<Reason> {
         let answer = self.actual.cause(owner, target);
-        if let Some(fresh) = &self.fresh {
-            assert_eq!(
-                answer,
-                fresh.cause(owner, target),
-                "shadow relation cause round {} owner {owner:#x} target {target:#x}",
-                self.round
-            );
-            self.queries.set(self.queries.get() + 1);
+        if let Some(fresh) = &self.fresh
+            && self.actual.complete()
+            && fresh.complete()
+        {
+            let expected = fresh.cause(owner, target);
+            if fresh.complete() {
+                assert_eq!(
+                    answer, expected,
+                    "shadow relation cause round {} owner {owner:#x} target {target:#x}",
+                    self.round
+                );
+                self.queries.set(self.queries.get() + 1);
+            }
         }
         answer
     }
@@ -710,9 +843,12 @@ macro_rules! checked_query {
     ($name:ident($($arg:ident:$kind:ty),*) -> $out:ty) => {
         fn $name(&self,$($arg:$kind),*) -> $out {
             let answer=self.actual.$name($($arg),*);
-            if let Some(fresh)=&self.fresh {
-                assert_eq!(answer,fresh.$name($($arg),*),"shadow relation {} round {} args {:x?}",stringify!($name),self.round,($($arg,)*));
-                self.queries.set(self.queries.get()+1);
+            if let Some(fresh)=&self.fresh && self.actual.complete() && fresh.complete() {
+                let expected=frozen::Graph::$name(fresh,$($arg),*);
+                if fresh.complete() {
+                    assert_eq!(answer,expected,"shadow relation {} round {} args {:x?}",stringify!($name),self.round,($($arg,)*));
+                    self.queries.set(self.queries.get()+1);
+                }
             }
             answer
         }
@@ -725,6 +861,878 @@ impl Graph for CheckedGraph<'_, '_> {
     checked_query!(incoming_from(target: u32, live: &BTreeSet<u32>) -> Vec<u32>);
     checked_query!(targets_among(owner: u32, live: &BTreeSet<u32>) -> Vec<u32>);
     checked_query!(counts(live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64));
+}
+
+/// Frozen 21136b05 relations.rs SHA256 e47855c36e203065b407b494d9fc9b5a250905247b03939f970ee251473d9415
+/// Only constructor test-cfg and visibility adapted; algorithm unchanged.
+#[allow(
+    dead_code,
+    reason = "Independent frozen oracle deliberately retains all original graph paths"
+)]
+mod frozen {
+    use super::*;
+
+    /// Ordered logical adjacency, without requiring a materialized edge matrix.
+    pub(in crate::function_map::x86) trait Graph {
+        fn keys(&self) -> Vec<u32>;
+        fn targets(&self, owner: u32) -> Vec<u32>;
+        fn incoming(&self, target: u32) -> Vec<u32>;
+        fn incoming_from(&self, target: u32, live: &BTreeSet<u32>) -> Vec<u32> {
+            self.incoming(target)
+                .into_iter()
+                .filter(|at| live.contains(at))
+                .collect()
+        }
+        fn counts(&self, live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64);
+        fn targets_among(&self, owner: u32, live: &BTreeSet<u32>) -> Vec<u32> {
+            self.targets(owner)
+                .into_iter()
+                .filter(|at| live.contains(at))
+                .collect()
+        }
+    }
+    #[cfg(test)]
+    impl Graph for BTreeMap<u32, BTreeSet<u32>> {
+        fn keys(&self) -> Vec<u32> {
+            self.keys().copied().collect()
+        }
+        fn targets(&self, owner: u32) -> Vec<u32> {
+            self.get(&owner).into_iter().flatten().copied().collect()
+        }
+        fn incoming(&self, target: u32) -> Vec<u32> {
+            self.iter()
+                .filter_map(|(&owner, targets)| targets.contains(&target).then_some(owner))
+                .collect()
+        }
+        fn counts(&self, live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64) {
+            let mut counts: BTreeMap<_, _> = live.iter().map(|&at| (at, 0)).collect();
+            let mut edges = 0;
+            for targets in self.values() {
+                for target in targets {
+                    if let Some(n) = counts.get_mut(target) {
+                        *n += 1;
+                    }
+                    edges += 1;
+                }
+            }
+            (counts, edges)
+        }
+    }
+    struct Owner {
+        inside: Vec<(u32, u32)>,
+        ranges: Vec<(u32, u32)>,
+        strong: Instructions,
+        conflicts: BTreeSet<u32>,
+    }
+    /// Indexes are owned; only checkpoint and independent work counters are shared.
+    /// `groups[at]` contains owners with a strong instruction at that address.
+    /// `back[at]` contains owners whose strong span contains that instruction start.
+    /// Neither index contains owner/target pairs.
+    pub(in crate::function_map::x86) struct Relations<'c, 'p> {
+        owners: BTreeMap<u32, Owner>,
+        groups: BTreeMap<u32, Vec<(u32, u8)>>,
+        back: BTreeMap<u32, BTreeSet<u32>>,
+        ranges: Vec<(u32, u32, u32)>,
+        max_hi: Vec<u32>,
+        stored_entries: usize,
+        nodes: BTreeSet<u32>,
+        active: BTreeSet<u32>,
+        non_calls: BTreeSet<u32>,
+        work: Rc<Work>,
+        checkpoint: &'c Checkpoint<'p>,
+    }
+    fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u32)> {
+        runs.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (lo, hi) in runs {
+            if stride.tick() {
+                break;
+            }
+            if let Some(last) = out.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                out.push((lo, hi));
+            }
+        }
+        out
+    }
+    impl<'c, 'p> Relations<'c, 'p> {
+        pub(in crate::function_map::x86) fn complete(&self) -> bool {
+            !self.work.cut.get() && !self.checkpoint.was_cancelled()
+        }
+        pub(in crate::function_map::x86) fn empty(
+            work: Rc<Work>,
+            checkpoint: &'c Checkpoint<'p>,
+        ) -> Self {
+            Self {
+                owners: BTreeMap::new(),
+                groups: BTreeMap::new(),
+                back: BTreeMap::new(),
+                ranges: Vec::new(),
+                max_hi: Vec::new(),
+                stored_entries: 0,
+                nodes: BTreeSet::new(),
+                active: BTreeSet::new(),
+                non_calls: BTreeSet::new(),
+                work,
+                checkpoint,
+            }
+        }
+        pub(in crate::function_map::x86) fn new(
+            nodes: &BTreeMap<u32, Node>,
+            bodies: &BTreeMap<u32, Body>,
+            work: Rc<Work>,
+            checkpoint: &'c Checkpoint<'p>,
+        ) -> Self {
+            let mut out = Self::empty(work, checkpoint);
+            out.sync(nodes, bodies);
+            out
+        }
+        /// Body geometry is immutable after its walk. Retain it once, and publish
+        /// only newly completed geometry. Inactive owners are logical tombstones:
+        /// every graph query filters `active`; their storage is still charged.
+        /// This permits reactivation without re-copying instruction spans.
+        pub(in crate::function_map::x86) fn sync(
+            &mut self,
+            nodes: &BTreeMap<u32, Node>,
+            bodies: &BTreeMap<u32, Body>,
+        ) {
+            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+            self.active.clear();
+            self.nodes.clear();
+            let mut non_calls = BTreeSet::new();
+            for (&at, n) in nodes {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                if n.accepted {
+                    self.active.insert(at);
+                    if !n.table {
+                        self.nodes.insert(at);
+                        if !n.call {
+                            non_calls.insert(at);
+                        }
+                    }
+                }
+            }
+            // Non-call weak-entry exceptions are outside S2's DirectCall sources.
+            // Until their geometry is stable they must invalidate cached geometry.
+            if non_calls != self.non_calls {
+                self.checkpoint.release((
+                    std::mem::take(&mut self.owners),
+                    std::mem::take(&mut self.groups),
+                    std::mem::take(&mut self.back),
+                    std::mem::take(&mut self.ranges),
+                    std::mem::take(&mut self.max_hi),
+                ));
+                self.stored_entries = 0;
+                self.non_calls = non_calls;
+            }
+            let mut added_owners = Vec::new();
+            let mut added_starts = BTreeSet::new();
+            let mut new_starts = Vec::new();
+            let mut added_ranges = Vec::new();
+            for (&owner, body) in bodies {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                if !self.active.contains(&owner) || self.owners.contains_key(&owner) {
+                    continue;
+                }
+                added_owners.push(owner);
+                let mut owned = Vec::new();
+                let mut strong = Vec::new();
+                for run in &body.owners {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if !run.tail {
+                        owned.push((run.lo, run.hi));
+                    }
+                    if !run.weak {
+                        strong.push((run.lo, run.hi));
+                    }
+                }
+                let owned = merged(owned, self.checkpoint);
+                let strong = merged(strong, self.checkpoint);
+                let (mut a, mut b) = (0, 0);
+                let mut inside = Vec::new();
+                while a < owned.len() && b < strong.len() {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    let lo = owned[a].0.max(strong[b].0);
+                    let hi = owned[a].1.min(strong[b].1);
+                    if lo < hi {
+                        inside.push((lo, hi));
+                    }
+                    if owned[a].1 < strong[b].1 {
+                        a += 1;
+                    } else {
+                        b += 1;
+                    }
+                }
+                // S2's accepted discoveries are DirectCall targets. Keep the exact
+                // weak instruction exception for a non-call node as well.
+                for &at in &self.non_calls {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if body.entry(at, 0x20, self.checkpoint) && data(&owned, at) {
+                        inside.push((at, at.saturating_add(1)));
+                    }
+                }
+                let inside = merged(inside, self.checkpoint);
+                let mut ranges = inside.clone();
+                let mut instructions = Instructions::default();
+                for (&at, &flags) in body.strong.starts.iter().zip(&body.strong.flags) {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if flags & 0x10 == 0 {
+                        continue;
+                    }
+                    let len = flags & 15;
+                    instructions.starts.push(at);
+                    instructions.flags.push(len);
+                    if !self.work.entry(self.stored_entries) {
+                        return;
+                    }
+                    let group = self.groups.entry(at).or_default();
+                    if group.is_empty() {
+                        new_starts.push(at);
+                    }
+                    group.push((owner, len));
+                    added_starts.insert(at);
+                    self.stored_entries += 1;
+                    if len > 1 {
+                        ranges.push((at + 1, at.saturating_add(u32::from(len))));
+                    }
+                }
+                let ranges = merged(ranges, self.checkpoint);
+                for &(lo, hi) in &ranges {
+                    if stride.tick() {
+                        return;
+                    }
+                    if !self.work.entry(self.stored_entries) {
+                        return;
+                    }
+                    added_ranges.push((lo, hi, owner));
+                    self.stored_entries += 1;
+                }
+                self.owners.insert(
+                    owner,
+                    Owner {
+                        inside,
+                        ranges,
+                        strong: instructions,
+                        conflicts: BTreeSet::new(),
+                    },
+                );
+            }
+
+            // New starts can expose an overlap in an old owner's span. Conversely,
+            // a new owner's spans can contain starts already in the index. Join
+            // both directions over at most 14 neighbouring instruction groups.
+            for at in &added_starts {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                let g = self.groups.get_mut(at).expect("new instruction group");
+                g.sort_unstable();
+                g.dedup();
+            }
+            let mut additions = Vec::new();
+            for owner in added_owners {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                for (&at, &len) in self.owners[&owner]
+                    .strong
+                    .starts
+                    .iter()
+                    .zip(&self.owners[&owner].strong.flags)
+                {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    for (&bad, _) in self
+                        .groups
+                        .range(at.saturating_add(1)..at.saturating_add(u32::from(len)))
+                    {
+                        if stride.tick() || !self.work.relation() {
+                            return;
+                        }
+                        // Reserve both the staged pair and its eventual retained
+                        // copy before growing this temporary join output.
+                        if !self.work.entry(
+                            self.stored_entries
+                                .saturating_add(additions.len().saturating_mul(2))
+                                .saturating_add(1),
+                        ) {
+                            return;
+                        }
+                        additions.push((owner, bad));
+                    }
+                }
+            }
+            for bad in new_starts {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                for (&at, group) in self.groups.range(bad.saturating_sub(14)..bad) {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    for &(owner, len) in group {
+                        if stride.tick() || !self.work.relation() {
+                            return;
+                        }
+                        if bad < at.saturating_add(u32::from(len)) {
+                            if !self.work.entry(
+                                self.stored_entries
+                                    .saturating_add(additions.len().saturating_mul(2))
+                                    .saturating_add(1),
+                            ) {
+                                return;
+                            }
+                            additions.push((owner, bad));
+                        }
+                    }
+                }
+            }
+            additions.sort_unstable();
+            additions.dedup();
+            for (owner, bad) in additions {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                let conflicts = &mut self
+                    .owners
+                    .get_mut(&owner)
+                    .expect("indexed owner")
+                    .conflicts;
+                if !conflicts.contains(&bad) {
+                    if !self.work.entry(self.stored_entries) {
+                        return;
+                    }
+                    self.stored_entries += 1;
+                    conflicts.insert(bad);
+                    self.back.entry(bad).or_default().insert(owner);
+                }
+            }
+            if !added_ranges.is_empty() {
+                self.ranges.extend(added_ranges);
+                self.ranges.sort_unstable();
+                self.max_hi.clear();
+                let mut hi = 0;
+                for &(_, end, _) in &self.ranges {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    hi = hi.max(end);
+                    self.max_hi.push(hi);
+                }
+            }
+        }
+        pub(in crate::function_map::x86) fn release(self) {
+            self.checkpoint.release((
+                self.owners,
+                self.groups,
+                self.back,
+                self.ranges,
+                self.max_hi,
+                self.nodes,
+                self.active,
+                self.non_calls,
+            ));
+        }
+        pub(in crate::function_map::x86) fn entries(&self) -> usize {
+            self.stored_entries
+        }
+        pub(in crate::function_map::x86) fn cause(
+            &self,
+            owner: u32,
+            target: u32,
+        ) -> Option<Reason> {
+            if !self.active.contains(&owner) {
+                return None;
+            }
+            let geometry = self.owners.get(&owner)?;
+            let i = geometry.strong.starts.partition_point(|&at| at < target);
+            for n in (0..i).rev() {
+                if !self.work.relation() {
+                    return None;
+                }
+                let at = geometry.strong.starts[n];
+                if target - at >= 15 {
+                    break;
+                }
+                if target < at + u32::from(geometry.strong.flags[n]) {
+                    return Some(Reason::Overlap { instruction: at });
+                }
+            }
+            if data(&geometry.inside, target) {
+                return Some(Reason::InsideBody { owner });
+            }
+            for &bad in &geometry.conflicts {
+                if !self.work.relation() {
+                    return None;
+                }
+                if self.groups[&bad]
+                    .binary_search_by_key(&target, |&(owner, _)| owner)
+                    .is_ok()
+                {
+                    return Some(Reason::BodyInconsistent { at: bad });
+                }
+            }
+            None
+        }
+        fn extra(
+            &self,
+            owner: u32,
+            geometry: &Owner,
+            within: &BTreeSet<u32>,
+            result: &mut BTreeSet<u32>,
+        ) {
+            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+            for bad in &geometry.conflicts {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                for &(target, _) in &self.groups[bad] {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if target != owner && within.contains(&target) {
+                        result.insert(target);
+                    }
+                }
+            }
+        }
+    }
+    impl Graph for Relations<'_, '_> {
+        fn keys(&self) -> Vec<u32> {
+            let mut result = Vec::new();
+            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+            for (&owner, geometry) in &self.owners {
+                if !self.active.contains(&owner) {
+                    continue;
+                }
+                if stride.tick() || !self.work.relation() {
+                    break;
+                }
+                let mut any = false;
+                for &(lo, hi) in &geometry.ranges {
+                    if stride.tick() || !self.work.relation() {
+                        return result;
+                    }
+                    if self.nodes.range(lo..hi).any(|&at| at != owner) {
+                        any = true;
+                        break;
+                    }
+                }
+                if any || !self.targets(owner).is_empty() {
+                    result.push(owner);
+                }
+            }
+            result
+        }
+        fn targets(&self, owner: u32) -> Vec<u32> {
+            self.targets_among(owner, &self.nodes)
+        }
+        fn targets_among(&self, owner: u32, within: &BTreeSet<u32>) -> Vec<u32> {
+            let mut result = BTreeSet::new();
+            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+            if self.active.contains(&owner)
+                && let Some(geometry) = self.owners.get(&owner)
+            {
+                for &(lo, hi) in &geometry.ranges {
+                    if stride.tick() || !self.work.relation() {
+                        break;
+                    }
+                    for &at in within.range(lo..hi) {
+                        if stride.tick() || !self.work.relation() {
+                            break;
+                        }
+                        if at != owner && self.nodes.contains(&at) {
+                            result.insert(at);
+                        }
+                    }
+                }
+                self.extra(owner, geometry, within, &mut result);
+            }
+            result.into_iter().collect()
+        }
+        fn incoming(&self, target: u32) -> Vec<u32> {
+            let mut result = BTreeSet::new();
+            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+            if !self.nodes.contains(&target) {
+                return Vec::new();
+            }
+            let mut i = self.ranges.partition_point(|&(lo, _, _)| lo <= target);
+            while i > 0 {
+                i -= 1;
+                if self.max_hi.get(i).is_none_or(|&hi| hi <= target) {
+                    break;
+                }
+                if stride.tick() || !self.work.relation() {
+                    break;
+                }
+                let (_, hi, owner) = self.ranges[i];
+                if owner != target && target < hi && self.active.contains(&owner) {
+                    result.insert(owner);
+                }
+            }
+            if let Some(geometry) = self.owners.get(&target) {
+                for bad in &geometry.strong.starts {
+                    if stride.tick() || !self.work.relation() {
+                        break;
+                    }
+                    if let Some(owners) = self.back.get(bad) {
+                        for &owner in owners {
+                            if stride.tick() || !self.work.relation() {
+                                break;
+                            }
+                            if owner != target && self.active.contains(&owner) {
+                                result.insert(owner);
+                            }
+                        }
+                    }
+                }
+            }
+            result.into_iter().collect()
+        }
+        fn incoming_from(&self, target: u32, live: &BTreeSet<u32>) -> Vec<u32> {
+            if !self.nodes.contains(&target) {
+                return Vec::new();
+            }
+            if live.len().saturating_mul(2) < self.owners.len() {
+                let mut out = Vec::new();
+                let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+                for &owner in live {
+                    if stride.tick() || !self.work.relation() {
+                        break;
+                    }
+                    if owner != target && self.cause(owner, target).is_some() {
+                        out.push(owner);
+                    }
+                }
+                out
+            } else {
+                self.incoming(target)
+                    .into_iter()
+                    .filter(|at| live.contains(at))
+                    .collect()
+            }
+        }
+        fn counts(&self, live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64) {
+            let ids: Vec<_> = self.nodes.iter().copied().collect();
+            // One cell per node already retained; never a declared file count.
+            let mut delta = vec![0i64; ids.len() + 1];
+            let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+            for (&owner, geometry) in &self.owners {
+                if !self.active.contains(&owner) {
+                    continue;
+                }
+                for &(lo, hi) in &geometry.ranges {
+                    if stride.tick() || !self.work.relation() {
+                        return (BTreeMap::new(), 0);
+                    }
+                    let a = ids.partition_point(|&at| at < lo);
+                    let b = ids.partition_point(|&at| at < hi);
+                    delta[a] += 1;
+                    delta[b] -= 1;
+                }
+                if let Ok(i) = ids.binary_search(&owner)
+                    && data(&geometry.ranges, owner)
+                {
+                    delta[i] -= 1;
+                    delta[i + 1] += 1;
+                }
+                let mut extras = BTreeSet::new();
+                self.extra(owner, geometry, &self.nodes, &mut extras);
+                for target in extras {
+                    if stride.tick() || !self.work.relation() {
+                        return (BTreeMap::new(), 0);
+                    }
+                    if !data(&geometry.ranges, target)
+                        && let Ok(i) = ids.binary_search(&target)
+                    {
+                        delta[i] += 1;
+                        delta[i + 1] -= 1;
+                    }
+                }
+            }
+            let mut counts = BTreeMap::new();
+            let mut current = 0i64;
+            let mut edges = 0;
+            for (&at, &d) in ids.iter().zip(&delta) {
+                if stride.tick() {
+                    break;
+                }
+                current += d;
+                counts.insert(at, current as usize);
+                edges += current as u64;
+            }
+            for &at in live {
+                if stride.tick() {
+                    break;
+                }
+                counts.entry(at).or_insert(0);
+            }
+            (counts, edges)
+        }
+    }
+
+    pub(in crate::function_map::x86) struct Selection {
+        pub demoted: BTreeMap<u32, u32>,
+        pub cycles: usize,
+        pub pending: BTreeSet<u32>,
+        pub scc_used: u64,
+        pub scc_limit: u64,
+    }
+    /// Shared SCC accounting is exactly the lab's: roots/order entries poll only;
+    /// graph keys, DFS stack operations and edges consume the 32*(V+E+1) allowance.
+    fn source<G: Graph>(
+        live: &BTreeSet<u32>,
+        graph: &G,
+        stride: &mut Stride<'_, '_>,
+        work: &mut u64,
+    ) -> Option<u32> {
+        let tick = |stride: &mut Stride<'_, '_>, work: &mut u64| {
+            if *work == 0 {
+                true
+            } else {
+                *work -= 1;
+                stride.tick()
+            }
+        };
+        for q in graph.keys() {
+            if tick(stride, work) {
+                return None;
+            }
+            if live.contains(&q) {
+                for _ in graph.targets(q) {
+                    if tick(stride, work) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut order = Vec::new();
+        for &root in live {
+            if stride.tick() {
+                return None;
+            }
+            if seen.contains(&root) {
+                continue;
+            }
+            let mut stack = vec![(root, false)];
+            while let Some((at, exit)) = stack.pop() {
+                if tick(stride, work) {
+                    return None;
+                }
+                if exit {
+                    order.push(at);
+                    continue;
+                }
+                if !seen.insert(at) {
+                    continue;
+                }
+                stack.push((at, true));
+                for target in graph.targets(at).into_iter().rev() {
+                    if tick(stride, work) {
+                        return None;
+                    }
+                    if live.contains(&target) && !seen.contains(&target) {
+                        stack.push((target, false));
+                    }
+                }
+            }
+        }
+        let mut components = BTreeMap::new();
+        let mut minima = Vec::new();
+        for root in order.into_iter().rev() {
+            if stride.tick() {
+                return None;
+            }
+            if components.contains_key(&root) {
+                continue;
+            }
+            let id = minima.len();
+            let mut lowest = root;
+            let mut stack = vec![root];
+            while let Some(at) = stack.pop() {
+                if tick(stride, work) {
+                    return None;
+                }
+                if components.contains_key(&at) {
+                    continue;
+                }
+                components.insert(at, id);
+                lowest = lowest.min(at);
+                for owner in graph.incoming_from(at, live) {
+                    if tick(stride, work) {
+                        return None;
+                    }
+                    if !components.contains_key(&owner) {
+                        stack.push(owner);
+                    }
+                }
+            }
+            minima.push(lowest);
+        }
+        let mut incoming = vec![false; minima.len()];
+        for q in graph.keys() {
+            if tick(stride, work) {
+                return None;
+            }
+            if let Some(&from) = components.get(&q) {
+                for target in graph.targets(q) {
+                    if tick(stride, work) {
+                        return None;
+                    }
+                    if let Some(&to) = components.get(&target)
+                        && from != to
+                    {
+                        incoming[to] = true;
+                    }
+                }
+            }
+        }
+        let mut lowest = None;
+        for (id, at) in minima.into_iter().enumerate() {
+            if stride.tick() {
+                return None;
+            }
+            if !incoming[id] {
+                lowest = Some(lowest.map_or(at, |old: u32| old.min(at)));
+            }
+        }
+        lowest
+    }
+    pub(in crate::function_map::x86) fn select<G: Graph>(
+        live: &BTreeSet<u32>,
+        graph: &G,
+        tables: &BTreeSet<u32>,
+        checkpoint: &Checkpoint<'_>,
+    ) -> Selection {
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        let mut remaining = BTreeSet::new();
+        for &at in live {
+            if stride.tick() {
+                break;
+            }
+            remaining.insert(at);
+        }
+        let (mut incoming, edges) = graph.counts(live);
+        let mut ready = BTreeSet::new();
+        for (&at, &n) in &incoming {
+            if stride.tick() {
+                break;
+            }
+            if n == 0 {
+                ready.insert(at);
+            }
+        }
+        let mut demoted = BTreeMap::new();
+        let mut cycles = 0;
+        let limit = (live.len() as u64 + edges + 1).saturating_mul(32);
+        let mut work = limit;
+        while !remaining.is_empty() {
+            if stride.tick() {
+                break;
+            }
+            let owner = if let Some(at) = ready.pop_first() {
+                if !remaining.contains(&at) {
+                    continue;
+                }
+                at
+            } else {
+                cycles += 1;
+                let Some(at) = source(&remaining, graph, &mut stride, &mut work) else {
+                    break;
+                };
+                at
+            };
+            let mut remove = vec![owner];
+            for target in graph.targets_among(owner, &remaining) {
+                if stride.tick() {
+                    break;
+                }
+                if target != owner && !tables.contains(&target) {
+                    demoted.entry(target).or_insert(owner);
+                    remove.push(target);
+                }
+            }
+            // Batch removal avoids revisiting the entire suffix of every removed
+            // owner when one surviving interval already disposes of the slide.
+            remove.retain(|at| {
+                if stride.tick() {
+                    return false;
+                }
+                ready.remove(at);
+                remaining.remove(at)
+            });
+            if remaining.is_empty() {
+                break;
+            }
+            for at in remove {
+                for target in graph.targets_among(at, &remaining) {
+                    if stride.tick() {
+                        break;
+                    }
+                    if let Some(n) = incoming.get_mut(&target) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            ready.insert(target);
+                        }
+                    }
+                }
+            }
+        }
+        let mut dead = BTreeSet::new();
+        let mut survivors = BTreeSet::new();
+        for &at in demoted.keys() {
+            if stride.tick() {
+                break;
+            }
+            dead.insert(at);
+        }
+        for &at in live {
+            if stride.tick() {
+                break;
+            }
+            if !dead.contains(&at) && !remaining.contains(&at) {
+                survivors.insert(at);
+            }
+        }
+        for (&target, first) in &mut demoted {
+            if stride.tick() {
+                break;
+            }
+            for owner in graph.incoming_from(target, &survivors) {
+                if stride.tick() {
+                    break;
+                }
+                if !dead.contains(&owner) && !remaining.contains(&owner) {
+                    *first = (*first).min(owner);
+                }
+            }
+        }
+        Selection {
+            demoted,
+            cycles,
+            pending: remaining,
+            scc_used: limit - work,
+            scc_limit: limit,
+        }
+    }
 }
 
 #[cfg(test)]

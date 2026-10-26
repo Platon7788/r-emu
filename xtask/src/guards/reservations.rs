@@ -216,6 +216,18 @@ fn is_compile_time_size(size: &str) -> bool {
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
+        "function_map/x86/validation.rs",
+        "ids.len() + 1",
+        1,
+        "private validation-only frozen 21136b05 graph: one difference cell per already admitted active candidate plus sentinel, bounded by candidate allowance; no PE-declared count (S2b r5)",
+    ),
+    (
+        "function_map/x86/validation.rs",
+        "minima.len()",
+        1,
+        "private validation-only frozen 21136b05 SCC oracle: one flag per component discovered from the already bounded live-node set; no PE-declared count (S2b r5)",
+    ),
+    (
         "function_map/x86/judgement.rs",
         "nodes.len()",
         1,

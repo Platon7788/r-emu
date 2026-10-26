@@ -1236,6 +1236,104 @@ fn compare_lab(f: &Fixture, roots: &[u32], bytes: Option<u64>, scope: u64) -> Ou
     out
 }
 
+fn round_observable_differences(
+    trace: &[validation::RoundTrace],
+    expected: &oracle::ResultSet,
+) -> Vec<serde_json::Value> {
+    let mut states = BTreeMap::new();
+    for round in &expected.round_state {
+        for flip in round["flips"].as_array().expect("lab flips") {
+            let at = flip["rva"].as_u64().unwrap() as u32;
+            states.insert(
+                at,
+                (
+                    flip["new"]["call_like"].as_bool().unwrap(),
+                    flip["new"]["viable"].as_bool().unwrap(),
+                ),
+            );
+        }
+    }
+    let mut differences = Vec::new();
+    for (index, round) in trace.iter().enumerate() {
+        assert_eq!(round.round, index + 1);
+    }
+    if let Some(last) = trace.last() {
+        let actual: BTreeMap<_, _> = last
+            .nodes
+            .iter()
+            .map(|(&at, n)| (at, (n.call, n.viable)))
+            .collect();
+        for at in actual
+            .keys()
+            .chain(states.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            if actual.get(&at) != states.get(&at) {
+                differences.push(serde_json::json!({"kind":"call/viable","rva":at,"actual":actual.get(&at),"expected":states.get(&at)}));
+            }
+        }
+        eprintln!(
+            "x86 trace: rounds={} final_demotions={:?}",
+            trace.len(),
+            last.demotions
+        );
+    }
+    // Lab cycle_choices is replaced on every round; support_residue is cumulative.
+    for (kind, actual, expected) in [
+        (
+            "cycles",
+            trace.last().map_or(0, |r| r.cycles),
+            expected.containment_cycles,
+        ),
+        (
+            "residue",
+            trace.iter().map(|r| r.residue).sum::<usize>(),
+            expected.support_residue,
+        ),
+    ] {
+        if actual != expected {
+            differences.push(serde_json::json!({"kind":kind,"actual":actual,"expected":expected}));
+        }
+    }
+    differences
+}
+
+/// This assertion intentionally stays RED on d937af0f. The strict oracle-first
+/// prerequisite must expose the original R2/R3 call-flag mismatch, not bless it.
+#[test]
+fn strict_r2_and_r3_call_flags_match_frozen_lab() {
+    let mut mismatches = Vec::new();
+    for r3 in [false, true] {
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1200);
+        f.put(0x1005, &[0xc3]);
+        if r3 {
+            f.branch(0x1200, 0xe9, 0x1400);
+            f.put(0x1400, &[0xc3]);
+        } else {
+            f.put(0x1200, &[0xc3]);
+            f.push(0x1600, 0x3000);
+            f.word(0x3010, u32::MAX - 1);
+            f.ptr(0x3018, 0x1200);
+        }
+        let image = f.image(true);
+        let (actual, trace) = validation::capture(|| f.run(&[0x1000]));
+        let expected = lab(&image, &[0x1000], None, 0);
+        assert_eq!(decisions(&actual), lab_decisions(&expected));
+        let differences = round_observable_differences(&trace, &expected);
+        eprintln!(
+            "strict baseline case={} differences={differences:?}",
+            if r3 { "R3" } else { "R2" }
+        );
+        mismatches.extend(differences);
+    }
+    assert!(
+        mismatches.is_empty(),
+        "strict baseline R2/R3 differences: {mismatches:?}"
+    );
+}
+
 /// Ruling 1: repeated free decodes still consume the independent visit budget.
 #[test]
 fn slide_work_cut_is_local_and_preserves_the_settled_start() {
