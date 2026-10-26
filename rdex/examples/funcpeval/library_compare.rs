@@ -150,7 +150,14 @@ pub(super) fn measure(
             .into_iter()
             .find(|v| v.name == "S2-eh")
             .ok_or_else(|| anyhow::anyhow!("frozen S2-eh variant is missing"))?;
+        let clock = std::time::Instant::now();
         let oracle = x86_recall::run(image, &seeds, variant, &mut || false)?;
+        result["oracle_seconds"] = json!(clock.elapsed().as_secs_f64());
+        eprintln!(
+            "S2-eh laboratory {}: {:.6}s",
+            sample.label(),
+            clock.elapsed().as_secs_f64()
+        );
         anyhow::ensure!(!oracle.cancelled, "laboratory cancelled");
         let mut expected = seeds
             .functions()

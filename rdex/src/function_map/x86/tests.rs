@@ -1969,3 +1969,143 @@ fn demoted_lower_owner_cannot_name_another_targets_refusal() {
     );
     assert!(!accepted(&out).contains(&0x1200));
 }
+
+/// An old instruction span must see a newly walked conflicting instruction;
+/// retiring/reactivating an owner must remove/restore every logical edge.
+#[test]
+fn incremental_relations_add_conflicts_and_retire_stale_intervals() {
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work::new());
+    let mut nodes = BTreeMap::from([
+        (
+            0x1000,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        ),
+        (
+            0x1002,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        ),
+        (
+            0x1200,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        ),
+    ]);
+    let mut bodies = BTreeMap::from([(
+        0x1000,
+        Body {
+            owners: vec![Run {
+                lo: 0x1000,
+                hi: 0x1004,
+                tail: false,
+                weak: false,
+            }],
+            strong: Instructions {
+                starts: vec![0x1000],
+                flags: vec![0x14],
+            },
+            ..Body::default()
+        },
+    )]);
+    let mut graph = Relations::new(&nodes, &bodies, work, &checkpoint);
+    assert_eq!(graph.targets(0x1000), vec![0x1002]);
+    bodies.insert(
+        0x1200,
+        Body {
+            owners: vec![Run {
+                lo: 0x1002,
+                hi: 0x1004,
+                tail: false,
+                weak: false,
+            }],
+            strong: Instructions {
+                starts: vec![0x1002],
+                flags: vec![0x12],
+            },
+            ..Body::default()
+        },
+    );
+    graph.sync(&nodes, &bodies);
+    assert_eq!(graph.targets(0x1000), vec![0x1002, 0x1200]);
+    assert_eq!(graph.incoming(0x1200), vec![0x1000]);
+    assert_eq!(
+        graph.cause(0x1000, 0x1200),
+        Some(Reason::BodyInconsistent { at: 0x1002 })
+    );
+    let stored = graph.entries();
+    for accepted in [false, true, false, true] {
+        nodes.get_mut(&0x1000).unwrap().accepted = accepted;
+        graph.sync(&nodes, &bodies);
+        let fresh = Relations::new(&nodes, &bodies, Rc::new(Work::new()), &checkpoint);
+        for at in [0x1000, 0x1002, 0x1200] {
+            assert_eq!(graph.targets(at), fresh.targets(at), "targets {at:x}");
+            assert_eq!(graph.incoming(at), fresh.incoming(at), "incoming {at:x}");
+        }
+        if !accepted {
+            assert!(
+                graph.incoming(0x1200).is_empty(),
+                "stale owner interval survived retirement"
+            );
+            assert_eq!(graph.cause(0x1000, 0x1200), None);
+            assert_eq!(
+                graph.incoming(0x1002),
+                vec![0x1200],
+                "retired ordinary interval must not survive"
+            );
+            assert_eq!(graph.cause(0x1000, 0x1002), None);
+        }
+        assert_eq!(graph.entries(), stored, "reactivation must reuse geometry");
+    }
+}
+
+#[test]
+fn incremental_unchanged_walk_geometry_is_not_rebuilt_in_later_rounds() {
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work::new());
+    let nodes = BTreeMap::from([(
+        0x1000,
+        Node {
+            accepted: true,
+            table: true,
+            ..Node::default()
+        },
+    )]);
+    let bodies = BTreeMap::from([(
+        0x1000,
+        Body {
+            owners: vec![Run {
+                lo: 0x1000,
+                hi: 0x6000,
+                tail: false,
+                weak: false,
+            }],
+            strong: Instructions {
+                starts: (0x1000..0x6000).collect(),
+                flags: vec![0x11; 0x5000],
+            },
+            ..Body::default()
+        },
+    )]);
+    let mut graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+    let before = work.relations.get();
+    let entries = graph.entries();
+    for _ in 0..44 {
+        graph.sync(&nodes, &bodies);
+    }
+    assert_eq!(graph.entries(), entries);
+    assert!(
+        work.relations.get() - before <= 88,
+        "unchanged instruction geometry was rebuilt"
+    );
+}

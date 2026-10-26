@@ -52,7 +52,7 @@ struct Owner {
     inside: Vec<(u32, u32)>,
     ranges: Vec<(u32, u32)>,
     strong: Instructions,
-    conflicts: Vec<u32>,
+    conflicts: BTreeSet<u32>,
 }
 /// Indexes are owned; only checkpoint and independent work counters are shared.
 /// `groups[at]` contains owners with a strong instruction at that address.
@@ -61,11 +61,13 @@ struct Owner {
 pub(super) struct Relations<'c, 'p> {
     owners: BTreeMap<u32, Owner>,
     groups: BTreeMap<u32, Vec<(u32, u8)>>,
-    back: BTreeMap<u32, Vec<u32>>,
+    back: BTreeMap<u32, BTreeSet<u32>>,
     ranges: Vec<(u32, u32, u32)>,
     max_hi: Vec<u32>,
     stored_entries: usize,
     nodes: BTreeSet<u32>,
+    active: BTreeSet<u32>,
+    non_calls: BTreeSet<u32>,
     work: Rc<Work>,
     checkpoint: &'c Checkpoint<'p>,
 }
@@ -88,13 +90,8 @@ fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u
     out
 }
 impl<'c, 'p> Relations<'c, 'p> {
-    pub(super) fn new(
-        nodes: &BTreeMap<u32, Node>,
-        bodies: &BTreeMap<u32, Body>,
-        work: Rc<Work>,
-        checkpoint: &'c Checkpoint<'p>,
-    ) -> Self {
-        let mut out = Self {
+    pub(super) fn empty(work: Rc<Work>, checkpoint: &'c Checkpoint<'p>) -> Self {
+        Self {
             owners: BTreeMap::new(),
             groups: BTreeMap::new(),
             back: BTreeMap::new(),
@@ -102,39 +99,76 @@ impl<'c, 'p> Relations<'c, 'p> {
             max_hi: Vec::new(),
             stored_entries: 0,
             nodes: BTreeSet::new(),
+            active: BTreeSet::new(),
+            non_calls: BTreeSet::new(),
             work,
             checkpoint,
-        };
-        let mut stride = checkpoint.stride(cancel::PER_ITEM);
-        for (&at, n) in nodes {
-            if stride.tick() {
-                return out;
-            }
-            if n.accepted && !n.table {
-                out.nodes.insert(at);
-            }
         }
+    }
+    #[cfg(test)]
+    pub(super) fn new(
+        nodes: &BTreeMap<u32, Node>,
+        bodies: &BTreeMap<u32, Body>,
+        work: Rc<Work>,
+        checkpoint: &'c Checkpoint<'p>,
+    ) -> Self {
+        let mut out = Self::empty(work, checkpoint);
+        out.sync(nodes, bodies);
+        out
+    }
+    /// Body geometry is immutable after its walk. Retain it once, and publish
+    /// only newly completed geometry. Inactive owners are logical tombstones:
+    /// every graph query filters `active`; their storage is still charged.
+    /// This permits reactivation without re-copying instruction spans.
+    pub(super) fn sync(&mut self, nodes: &BTreeMap<u32, Node>, bodies: &BTreeMap<u32, Body>) {
+        let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
+        self.active.clear();
+        self.nodes.clear();
         let mut non_calls = BTreeSet::new();
         for (&at, n) in nodes {
-            if stride.tick() {
-                return out;
+            if stride.tick() || !self.work.relation() {
+                return;
             }
-            if n.accepted && !n.table && !n.call {
-                non_calls.insert(at);
+            if n.accepted {
+                self.active.insert(at);
+                if !n.table {
+                    self.nodes.insert(at);
+                    if !n.call {
+                        non_calls.insert(at);
+                    }
+                }
             }
         }
+        // Non-call weak-entry exceptions are outside S2's DirectCall sources.
+        // Until their geometry is stable they must invalidate cached geometry.
+        if non_calls != self.non_calls {
+            self.checkpoint.release((
+                std::mem::take(&mut self.owners),
+                std::mem::take(&mut self.groups),
+                std::mem::take(&mut self.back),
+                std::mem::take(&mut self.ranges),
+                std::mem::take(&mut self.max_hi),
+            ));
+            self.stored_entries = 0;
+            self.non_calls = non_calls;
+        }
+        let mut added_owners = Vec::new();
+        let mut added_starts = BTreeSet::new();
+        let mut new_starts = Vec::new();
+        let mut added_ranges = Vec::new();
         for (&owner, body) in bodies {
-            if stride.tick() || !out.work.relation() {
-                return out;
+            if stride.tick() || !self.work.relation() {
+                return;
             }
-            if !nodes.get(&owner).is_some_and(|n| n.accepted) {
+            if !self.active.contains(&owner) || self.owners.contains_key(&owner) {
                 continue;
             }
+            added_owners.push(owner);
             let mut owned = Vec::new();
             let mut strong = Vec::new();
             for run in &body.owners {
-                if stride.tick() || !out.work.relation() {
-                    return out;
+                if stride.tick() || !self.work.relation() {
+                    return;
                 }
                 if !run.tail {
                     owned.push((run.lo, run.hi));
@@ -143,13 +177,13 @@ impl<'c, 'p> Relations<'c, 'p> {
                     strong.push((run.lo, run.hi));
                 }
             }
-            let owned = merged(owned, checkpoint);
-            let strong = merged(strong, checkpoint);
+            let owned = merged(owned, self.checkpoint);
+            let strong = merged(strong, self.checkpoint);
             let (mut a, mut b) = (0, 0);
             let mut inside = Vec::new();
             while a < owned.len() && b < strong.len() {
-                if stride.tick() || !out.work.relation() {
-                    return out;
+                if stride.tick() || !self.work.relation() {
+                    return;
                 }
                 let lo = owned[a].0.max(strong[b].0);
                 let hi = owned[a].1.min(strong[b].1);
@@ -164,20 +198,20 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
             // S2's accepted discoveries are DirectCall targets. Keep the exact
             // weak instruction exception for a non-call node as well.
-            for &at in &non_calls {
-                if stride.tick() || !out.work.relation() {
-                    return out;
+            for &at in &self.non_calls {
+                if stride.tick() || !self.work.relation() {
+                    return;
                 }
-                if body.entry(at, 0x20, checkpoint) && data(&owned, at) {
+                if body.entry(at, 0x20, self.checkpoint) && data(&owned, at) {
                     inside.push((at, at.saturating_add(1)));
                 }
             }
-            let inside = merged(inside, checkpoint);
+            let inside = merged(inside, self.checkpoint);
             let mut ranges = inside.clone();
             let mut instructions = Instructions::default();
             for (&at, &flags) in body.strong.starts.iter().zip(&body.strong.flags) {
-                if stride.tick() || !out.work.relation() {
-                    return out;
+                if stride.tick() || !self.work.relation() {
+                    return;
                 }
                 if flags & 0x10 == 0 {
                     continue;
@@ -185,74 +219,145 @@ impl<'c, 'p> Relations<'c, 'p> {
                 let len = flags & 15;
                 instructions.starts.push(at);
                 instructions.flags.push(len);
-                if !out.work.entry(out.stored_entries) {
-                    return out;
+                if !self.work.entry(self.stored_entries) {
+                    return;
                 }
-                out.groups.entry(at).or_default().push((owner, len));
-                out.stored_entries += 1;
+                let group = self.groups.entry(at).or_default();
+                if group.is_empty() {
+                    new_starts.push(at);
+                }
+                group.push((owner, len));
+                added_starts.insert(at);
+                self.stored_entries += 1;
                 if len > 1 {
                     ranges.push((at + 1, at.saturating_add(u32::from(len))));
                 }
             }
-            let ranges = merged(ranges, checkpoint);
+            let ranges = merged(ranges, self.checkpoint);
             for &(lo, hi) in &ranges {
                 if stride.tick() {
-                    return out;
+                    return;
                 }
-                if !out.work.entry(out.stored_entries) {
-                    return out;
+                if !self.work.entry(self.stored_entries) {
+                    return;
                 }
-                out.ranges.push((lo, hi, owner));
-                out.stored_entries += 1;
+                added_ranges.push((lo, hi, owner));
+                self.stored_entries += 1;
             }
-            out.owners.insert(
+            self.owners.insert(
                 owner,
                 Owner {
                     inside,
                     ranges,
                     strong: instructions,
-                    conflicts: Vec::new(),
+                    conflicts: BTreeSet::new(),
                 },
             );
         }
-        for (&owner, geometry) in &mut out.owners {
-            for (&at, &len) in geometry.strong.starts.iter().zip(&geometry.strong.flags) {
-                if stride.tick() || !out.work.relation() {
-                    return out;
+
+        // New starts can expose an overlap in an old owner's span. Conversely,
+        // a new owner's spans can contain starts already in the index. Join
+        // both directions over at most 14 neighbouring instruction groups.
+        for at in &added_starts {
+            if stride.tick() || !self.work.relation() {
+                return;
+            }
+            let g = self.groups.get_mut(at).expect("new instruction group");
+            g.sort_unstable();
+            g.dedup();
+        }
+        let mut additions = Vec::new();
+        for owner in added_owners {
+            if stride.tick() || !self.work.relation() {
+                return;
+            }
+            for (&at, &len) in self.owners[&owner]
+                .strong
+                .starts
+                .iter()
+                .zip(&self.owners[&owner].strong.flags)
+            {
+                if stride.tick() || !self.work.relation() {
+                    return;
                 }
-                for (&bad, _) in out
+                for (&bad, _) in self
                     .groups
                     .range(at.saturating_add(1)..at.saturating_add(u32::from(len)))
                 {
-                    if stride.tick() || !out.work.relation() {
-                        return out;
+                    if stride.tick() || !self.work.relation() {
+                        return;
                     }
-                    geometry.conflicts.push(bad);
+                    // Reserve both the staged pair and its eventual retained
+                    // copy before growing this temporary join output.
+                    if !self.work.entry(
+                        self.stored_entries
+                            .saturating_add(additions.len().saturating_mul(2))
+                            .saturating_add(1),
+                    ) {
+                        return;
+                    }
+                    additions.push((owner, bad));
                 }
-            }
-            geometry.conflicts.sort_unstable();
-            geometry.conflicts.dedup();
-            for &bad in &geometry.conflicts {
-                if stride.tick() {
-                    return out;
-                }
-                if !out.work.entry(out.stored_entries) {
-                    return out;
-                }
-                out.back.entry(bad).or_default().push(owner);
-                out.stored_entries += 1;
             }
         }
-        out.ranges.sort_unstable();
-        let mut hi = 0;
-        for &(_, end, _) in &out.ranges {
-            if stride.tick() {
-                break;
+        for bad in new_starts {
+            if stride.tick() || !self.work.relation() {
+                return;
             }
-            hi = hi.max(end);
-            out.max_hi.push(hi);
+            for (&at, group) in self.groups.range(bad.saturating_sub(14)..bad) {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                for &(owner, len) in group {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if bad < at.saturating_add(u32::from(len)) {
+                        if !self.work.entry(
+                            self.stored_entries
+                                .saturating_add(additions.len().saturating_mul(2))
+                                .saturating_add(1),
+                        ) {
+                            return;
+                        }
+                        additions.push((owner, bad));
+                    }
+                }
+            }
         }
-        out
+        additions.sort_unstable();
+        additions.dedup();
+        for (owner, bad) in additions {
+            if stride.tick() || !self.work.relation() {
+                return;
+            }
+            let conflicts = &mut self
+                .owners
+                .get_mut(&owner)
+                .expect("indexed owner")
+                .conflicts;
+            if !conflicts.contains(&bad) {
+                if !self.work.entry(self.stored_entries) {
+                    return;
+                }
+                self.stored_entries += 1;
+                conflicts.insert(bad);
+                self.back.entry(bad).or_default().insert(owner);
+            }
+        }
+        if !added_ranges.is_empty() {
+            self.ranges.extend(added_ranges);
+            self.ranges.sort_unstable();
+            self.max_hi.clear();
+            let mut hi = 0;
+            for &(_, end, _) in &self.ranges {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                hi = hi.max(end);
+                self.max_hi.push(hi);
+            }
+        }
     }
     pub(super) fn release(self) {
         self.checkpoint.release((
@@ -262,12 +367,17 @@ impl<'c, 'p> Relations<'c, 'p> {
             self.ranges,
             self.max_hi,
             self.nodes,
+            self.active,
+            self.non_calls,
         ));
     }
     pub(super) fn entries(&self) -> usize {
         self.stored_entries
     }
     pub(super) fn cause(&self, owner: u32, target: u32) -> Option<Reason> {
+        if !self.active.contains(&owner) {
+            return None;
+        }
         let geometry = self.owners.get(&owner)?;
         let i = geometry.strong.starts.partition_point(|&at| at < target);
         for n in (0..i).rev() {
@@ -326,6 +436,9 @@ impl Graph for Relations<'_, '_> {
         let mut result = Vec::new();
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         for (&owner, geometry) in &self.owners {
+            if !self.active.contains(&owner) {
+                continue;
+            }
             if stride.tick() || !self.work.relation() {
                 break;
             }
@@ -351,7 +464,9 @@ impl Graph for Relations<'_, '_> {
     fn targets_among(&self, owner: u32, within: &BTreeSet<u32>) -> Vec<u32> {
         let mut result = BTreeSet::new();
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
-        if let Some(geometry) = self.owners.get(&owner) {
+        if self.active.contains(&owner)
+            && let Some(geometry) = self.owners.get(&owner)
+        {
             for &(lo, hi) in &geometry.ranges {
                 if stride.tick() || !self.work.relation() {
                     break;
@@ -385,7 +500,7 @@ impl Graph for Relations<'_, '_> {
                 break;
             }
             let (_, hi, owner) = self.ranges[i];
-            if owner != target && target < hi {
+            if owner != target && target < hi && self.active.contains(&owner) {
                 result.insert(owner);
             }
         }
@@ -399,7 +514,7 @@ impl Graph for Relations<'_, '_> {
                         if stride.tick() || !self.work.relation() {
                             break;
                         }
-                        if owner != target {
+                        if owner != target && self.active.contains(&owner) {
                             result.insert(owner);
                         }
                     }
@@ -437,6 +552,9 @@ impl Graph for Relations<'_, '_> {
         let mut delta = vec![0i64; ids.len() + 1];
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         for (&owner, geometry) in &self.owners {
+            if !self.active.contains(&owner) {
+                continue;
+            }
             for &(lo, hi) in &geometry.ranges {
                 if stride.tick() || !self.work.relation() {
                     return (BTreeMap::new(), 0);

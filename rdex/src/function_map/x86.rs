@@ -7,6 +7,26 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Opt-in diagnostic clock; no instruction-level clock reads.
+#[derive(Default)]
+struct Profile {
+    enabled: bool,
+    walk: Duration,
+    judge: Duration,
+    build: Duration,
+    select: Duration,
+}
+impl Profile {
+    fn clock(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+}
+
+fn elapsed(clock: Option<Instant>) -> Duration {
+    clock.map_or(Duration::ZERO, |clock| clock.elapsed())
+}
 
 mod relations;
 use relations::{Graph, Relations};
@@ -248,6 +268,8 @@ pub(super) struct Output {
 }
 
 struct Engine<'a, 'c, 'p> {
+    relations: Option<Relations<'c, 'p>>,
+    profile: Profile,
     /// The immutable PE and its readers-layer facts.
     image: &'a PeImage,
     /// Cancellation and deferred destruction shared by the entire map build.
@@ -1191,17 +1213,24 @@ impl Engine<'_, '_, '_> {
                 tables.insert(at);
             }
         }
-        let work = self.work.clone();
-        let graph = Relations::new(&self.nodes, &self.bodies, work, self.checkpoint);
+        let clock = self.profile.clock();
+        let mut graph = self
+            .relations
+            .take()
+            .unwrap_or_else(|| Relations::empty(self.work.clone(), self.checkpoint));
+        graph.sync(&self.nodes, &self.bodies);
+        self.profile.build += elapsed(clock);
         self.peak_relation_entries = self
             .peak_relation_entries
             .max(self.work.entries_peak.get() as usize);
         if self.work.cut.get() || self.checkpoint.was_cancelled() {
-            graph.release();
+            self.relations = Some(graph);
             return;
         }
         self.peak_relation_entries = self.peak_relation_entries.max(graph.entries());
+        let clock = self.profile.clock();
         let selection = relations::select(&live, &graph, &tables, self.checkpoint);
+        self.profile.select += elapsed(clock);
         if u128::from(selection.scc_used) * u128::from(self.scc_limit.max(1))
             >= u128::from(self.scc_used) * u128::from(selection.scc_limit.max(1))
         {
@@ -1211,7 +1240,7 @@ impl Engine<'_, '_, '_> {
         self.scc_cut |= !selection.pending.is_empty() && selection.scc_used == selection.scc_limit;
         self.cycles = selection.cycles;
         if self.work.cut.get() {
-            graph.release();
+            self.relations = Some(graph);
             return;
         }
         let demoted = selection.demoted;
@@ -1219,7 +1248,7 @@ impl Engine<'_, '_, '_> {
             self.capped = true;
             for at in selection.pending {
                 if self.stride.tick() {
-                    graph.release();
+                    self.relations = Some(graph);
                     return;
                 }
                 if let Some(n) = self.nodes.get_mut(&at)
@@ -1240,13 +1269,13 @@ impl Engine<'_, '_, '_> {
             .collect();
         for (&target, &owner) in &demoted {
             if self.stride.tick() {
-                graph.release();
+                self.relations = Some(graph);
                 return;
             }
             let mut best = None;
             for container in graph.incoming_from(target, &survivors) {
                 if self.stride.tick() {
-                    graph.release();
+                    self.relations = Some(graph);
                     return;
                 }
                 if demoted.contains_key(&container)
@@ -1286,7 +1315,7 @@ impl Engine<'_, '_, '_> {
         let mut before = BTreeSet::new();
         for (&at, node) in &self.nodes {
             if self.stride.tick() {
-                graph.release();
+                self.relations = Some(graph);
                 return;
             }
             if node.accepted {
@@ -1296,12 +1325,13 @@ impl Engine<'_, '_, '_> {
         self.demotions[2] += self.support(&support);
         for owner in graph.keys() {
             if self.stride.tick() {
-                graph.release();
+                self.relations = Some(graph);
                 return;
             }
             if before.contains(&owner) && !self.nodes.get(&owner).is_some_and(|n| n.accepted) {
                 for target in graph.targets(owner) {
                     if self.stride.tick() {
+                        self.relations = Some(graph);
                         return;
                     }
                     self.residue +=
@@ -1309,7 +1339,7 @@ impl Engine<'_, '_, '_> {
                 }
             }
         }
-        graph.release();
+        self.relations = Some(graph);
     }
 }
 
@@ -1375,6 +1405,7 @@ fn discover_with_work(
     work: Rc<Work>,
     initial_scope: u64,
 ) -> Output {
+    let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut nodes = BTreeMap::new();
     for &at in known {
@@ -1422,6 +1453,11 @@ fn discover_with_work(
         bits.set(site, 0);
     }
     let mut e = Engine {
+        relations: None,
+        profile: Profile {
+            enabled: total_clock.is_some(),
+            ..Profile::default()
+        },
         image,
         checkpoint,
         stride,
@@ -1522,6 +1558,7 @@ fn discover_with_work(
         if reverse {
             pending.reverse();
         }
+        let clock = e.profile.clock();
         for at in std::mem::take(&mut pending) {
             if e.stride.tick() {
                 break;
@@ -1532,6 +1569,7 @@ fn discover_with_work(
                 break;
             }
         }
+        e.profile.walk += elapsed(clock);
         let mut marks = Vec::new();
         for &slot in &e.table_slots {
             if e.stride.tick() {
@@ -1541,7 +1579,9 @@ fn discover_with_work(
         }
         e.data = super::discovery::merged_under(marks, checkpoint);
         if !e.work.cut.get() {
+            let clock = e.profile.clock();
             pending = e.judge();
+            e.profile.judge += elapsed(clock);
         }
         if e.work.cut.get() {
             // Freeze the last complete judgement. Only unsettled work is refused.
@@ -1711,7 +1751,23 @@ fn discover_with_work(
     usage.scan_spending = e.scan_spending.clone();
     usage.table_slot_reads = e.table_slot_reads;
     e.notes(&out, reasons, converged);
+    if let Some(total_clock) = total_clock {
+        let p = &e.profile;
+        let total = total_clock.elapsed();
+        eprintln!(
+            "x86 phases: walk={:.6} judge={:.6} relations_build={:.6} select={:.6} other={:.6} total={:.6}",
+            p.walk.as_secs_f64(),
+            (p.judge - p.build - p.select).as_secs_f64(),
+            p.build.as_secs_f64(),
+            p.select.as_secs_f64(),
+            (total - p.walk - p.judge).as_secs_f64(),
+            total.as_secs_f64()
+        );
+    }
     out.diagnostics = std::mem::take(&mut e.diagnostics);
+    if let Some(graph) = e.relations.take() {
+        graph.release();
+    }
     // Engine borrows image and budget; release its owned, large collections
     // through the checkpoint rather than retaining borrowed state there.
     checkpoint.release((
