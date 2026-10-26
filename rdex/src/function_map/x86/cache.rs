@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn compact_size_and_consumed_fields() {
         assert_eq!(std::mem::size_of::<Facts>(), 24);
-        assert_eq!(std::mem::size_of::<Entry>(), 40);
+        assert_eq!(std::mem::size_of::<Entry>(), 48);
         for bytes in [
             vec![0xe8, 1, 0, 0, 0],
             vec![0xff, 0x24, 0x85, 0, 0x20, 0x40, 0],
@@ -199,7 +199,7 @@ mod tests {
 /// stamps. The hint is an index, never a pointer into a growing Vec. All pages
 /// and entries come from observed RVAs, never declared image/section counts.
 ///
-/// An entry is 40 bytes (asserted). Its count is bounded by the distinct
+/// An entry is 48 bytes (asserted). Its count is bounded by the distinct
 /// addresses decoded or visited, which the shared decode allowance and the
 /// instruction-work bound already bound; a page is 1 KiB per 256 RVAs touched.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
@@ -211,6 +211,9 @@ pub(super) struct Decoded {
     /// The current decode-memo round. An entry is memoised in this round iff
     /// its stamp equals it: advancing the round expires every memo at once.
     round: u32,
+    /// Linked node ids whose start entry was memoised in this round, each
+    /// once (a stamp is set once per round). At most the linked nodes.
+    node_memo: Vec<u32>,
 }
 impl Default for Decoded {
     fn default() -> Self {
@@ -220,6 +223,7 @@ impl Default for Decoded {
             hint: 0,
             entries: Vec::new(),
             round: 1,
+            node_memo: Vec::new(),
         }
     }
 }
@@ -229,18 +233,34 @@ struct Entry {
     generation: u32,
     geometry: u32,
     memo: u32,
+    /// The node starting here once R4 linked it, else `u32::MAX`.
+    node: u32,
     mask: u16,
 }
 impl Decoded {
     /// Expire every round memo; facts and walk stamps are kept.
     pub fn next_round(&mut self) {
         self.round += 1;
+        self.node_memo.clear();
     }
     pub fn memo(&self, id: usize) -> bool {
         self.entries[id].memo == self.round
     }
     pub fn set_memo(&mut self, id: usize) {
-        self.entries[id].memo = self.round;
+        let entry = &mut self.entries[id];
+        entry.memo = self.round;
+        if entry.node != u32::MAX {
+            self.node_memo.push(entry.node);
+        }
+    }
+    /// Link a node to its start entry; true when that entry is already
+    /// memoised in this round (that earlier memo was not logged for it).
+    pub fn link(&mut self, id: usize, node: usize) -> bool {
+        self.entries[id].node = u32::try_from(node).expect("candidate-bounded node id");
+        self.memo(id)
+    }
+    pub fn take_node_memo(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.node_memo)
     }
     pub fn id(&mut self, at: u32) -> usize {
         self.slot(at)
@@ -270,6 +290,7 @@ impl Decoded {
             generation: 0,
             geometry: u32::MAX,
             memo: 0,
+            node: u32::MAX,
             mask: 0,
         });
         self.pages[self.hint].1[slot] =

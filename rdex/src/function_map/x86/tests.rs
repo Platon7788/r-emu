@@ -2276,6 +2276,10 @@ fn work_cut_is_checked_before_the_round_memo() {
                 0,
             )
         });
+        assert!(
+            work.instructions.get() <= limit,
+            "limit {limit}: work beyond the bound"
+        );
         if !work.instruction_cut.get() {
             continue;
         }
@@ -2303,6 +2307,26 @@ fn work_cut_is_checked_before_the_round_memo() {
         walk_cuts > 0 && r4_cuts > 0,
         "walk cuts at a memoised address {walk_cuts}, R4 cuts {r4_cuts}"
     );
+}
+
+/// R4's closed-form charge must equal the RVA-ordered pass at every decode
+/// allowance, including each one where the last entries are refused.
+#[test]
+fn r4_closed_form_matches_the_ordered_pass_at_every_budget() {
+    let mut f = Fixture::new();
+    for (n, target) in [0x1100, 0x1200, 0x1300, 0x1400].into_iter().enumerate() {
+        f.branch(0x1000 + 5 * n as u32, 0xe8, target);
+    }
+    f.put(0x1014, &[0xc3]);
+    f.put(0x1100, &[0x90, 0xc3]);
+    f.put(0x1200, &[0xb8, 1, 2, 3, 4, 0xc3]);
+    f.put(0x1300, &[0xc3]);
+    f.put(0x1400, &[0x8d, 0x44, 0x24, 0x04, 0xc3]);
+    let full = compare_lab(&f, &[0x1000], None, 0);
+    let used = full.usage.bounds["decode_bytes"].used;
+    for bytes in 1..used + 40 {
+        compare_lab(&f, &[0x1000], Some(bytes), 0);
+    }
 }
 
 /// Ruling r6-3: a selection computed under a local relation cut publishes

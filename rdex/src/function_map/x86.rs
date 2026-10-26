@@ -49,6 +49,8 @@ use judgement::Judgement;
 mod support;
 use support::Support;
 
+mod r4;
+
 mod nodes;
 #[cfg(test)]
 use nodes::NodeRows;
@@ -374,6 +376,8 @@ struct Engine<'a, 'c, 'p> {
     components: Components,
     support: Support,
     judgement: Judgement,
+    /// R4 entry membership, charges and immutable verdicts.
+    entries: r4::Entries,
     /// Reused dense instruction geometry; duplicate path flags merge at publication.
     walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
@@ -539,9 +543,13 @@ impl Engine<'_, '_, '_> {
     fn auxiliary(&mut self, at: u32, stage: &'static str) -> Option<(Facts, Offsets)> {
         let before = self.budget.decoded;
         let result = self.instruction(at);
-        *self.auxiliary_bytes.entry(stage).or_default() += self.budget.decoded - before;
-        *self.auxiliary_visits.entry(stage).or_default() += 1;
+        let bytes = self.budget.decoded - before;
+        self.auxiliary_counts(stage, 1, bytes);
         result
+    }
+    fn auxiliary_counts(&mut self, stage: &'static str, visits: u64, bytes: u64) {
+        *self.auxiliary_bytes.entry(stage).or_default() += bytes;
+        *self.auxiliary_visits.entry(stage).or_default() += visits;
     }
     fn cxx_records(&mut self, table: u32) -> Vec<u32> {
         if !self.cxx.contains_key(&table) {
@@ -1249,57 +1257,7 @@ impl Engine<'_, '_, '_> {
         self.round_profile.finish(Phase::Reason, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        let mut entries = Vec::new();
-        for (&at, node) in &self.nodes {
-            if self.stride.tick() {
-                break;
-            }
-            if node.accepted && !node.table {
-                entries.push(at);
-            }
-        }
-        for at in entries {
-            if self.stride.tick() {
-                break;
-            }
-            let before = self.budget.decoded;
-            let reason = if let Some((i, _)) = self.auxiliary(at, "R4") {
-                if i.mnemonic() == Mnemonic::Jmp
-                    && i.op0_kind() == OpKind::Memory
-                    && i.memory_base() == Register::None
-                    && i.memory_index() == Register::None
-                {
-                    i.memory_displacement64()
-                        .checked_sub(self.image.base())
-                        .and_then(|n| u32::try_from(n).ok())
-                        .filter(|&slot| self.is_iat(slot))
-                        .map(|iat_rva| Reason::ImportThunk { iat_rva })
-                } else {
-                    None
-                }
-            } else if self.work.cut.get() {
-                // Checked before the memo bit: a work cut is never R6(a).
-                Some(Reason::NotJudged)
-            } else if self.budget.decoded != before || {
-                let id = self.decoded.id(at);
-                self.decoded.memo(id)
-            } {
-                Some(Reason::BodyInconsistent { at })
-            } else {
-                Some(Reason::NotJudged)
-            };
-            if let Some(reason) = reason
-                && let Some(node) = self.nodes.get_mut(&at)
-            {
-                node.accepted = false;
-                node.reason = Some(reason);
-                node.rule = if matches!(reason, Reason::BodyInconsistent { .. }) {
-                    Some("R6(a)")
-                } else {
-                    reason_rule(reason)
-                };
-            }
-        }
+        self.r4();
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::R4, clock);
         #[cfg(any(test, rdex_x86_validation))]
@@ -1676,6 +1634,7 @@ fn discover_with_work(
         components: Components::default(),
         support: Support::default(),
         judgement: Judgement::default(),
+        entries: r4::Entries::default(),
         walk_geometry: Vec::new(),
         root_count: known.len(),
         #[cfg(rdex_x86_validation)]

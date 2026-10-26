@@ -16,8 +16,10 @@ pub(super) const VIABLE: usize = 3;
 pub(super) const REACH: [usize; 2] = [4, 5];
 /// Edited since the last call-evidence refresh of either support pass.
 pub(super) const CALL: usize = 6;
-const JOURNALS: usize = 7;
-const ALL: u8 = (1 << JOURNALS) - 1;
+/// Edited since R4 last read its entry membership.
+pub(super) const R4: usize = 7;
+const JOURNALS: usize = 8;
+const ALL: u8 = ((1u16 << JOURNALS) - 1) as u8;
 
 pub(super) struct Slot {
     at: u32,

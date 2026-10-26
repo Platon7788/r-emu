@@ -287,6 +287,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             components: Components::default(),
             support: self.support.clone(),
             judgement: self.judgement.clone(),
+            entries: self.entries.clone(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,
             #[cfg(rdex_x86_validation)]
