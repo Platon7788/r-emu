@@ -29,6 +29,9 @@ fn cargo_set(name: &str) -> String {
 }
 
 fn main() {
+    // Internal test/runner instrumentation, enabled explicitly through
+    // RUSTFLAGS (which the producer digest already hashes).
+    println!("cargo:rustc-check-cfg=cfg(rdex_x86_validation)");
     let manifest = PathBuf::from(cargo_set("CARGO_MANIFEST_DIR"));
     for (label, relative) in
         producer_digest::missing_roots(&manifest, producer_digest::PRODUCER_ROOTS)

@@ -2109,3 +2109,5 @@ fn incremental_unchanged_walk_geometry_is_not_rebuilt_in_later_rounds() {
         "unchanged instruction geometry was rebuilt"
     );
 }
+
+mod synthetic;

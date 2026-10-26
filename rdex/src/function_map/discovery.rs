@@ -17,6 +17,7 @@ use crate::pe_image::PeImage;
 use crate::pe_relocations::{IMAGE_REL_BASED_DIR64, relocation_blocks};
 
 /// The image's decode budget and what spending it cost.
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct Budget {
     pub(super) left: u64,
     /// The byte ceiling this budget started with, for the message.

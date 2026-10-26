@@ -90,6 +90,10 @@ fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u
     out
 }
 impl<'c, 'p> Relations<'c, 'p> {
+    #[cfg(any(test, rdex_x86_validation))]
+    pub(super) fn checkpoint(&self) -> &'c Checkpoint<'p> {
+        self.checkpoint
+    }
     pub(super) fn empty(work: Rc<Work>, checkpoint: &'c Checkpoint<'p>) -> Self {
         Self {
             owners: BTreeMap::new(),
