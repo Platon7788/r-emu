@@ -1241,38 +1241,64 @@ fn round_observable_differences(
     expected: &oracle::ResultSet,
 ) -> Vec<serde_json::Value> {
     let mut states = BTreeMap::new();
-    for round in &expected.round_state {
-        for flip in round["flips"].as_array().expect("lab flips") {
-            let at = flip["rva"].as_u64().unwrap() as u32;
-            states.insert(
-                at,
-                (
-                    flip["new"]["call_like"].as_bool().unwrap(),
-                    flip["new"]["viable"].as_bool().unwrap(),
-                ),
-            );
-        }
-    }
+    let mut walked = BTreeSet::new();
     let mut differences = Vec::new();
-    for (index, round) in trace.iter().enumerate() {
-        assert_eq!(round.round, index + 1);
-    }
-    if let Some(last) = trace.last() {
-        let actual: BTreeMap<_, _> = last
-            .nodes
-            .iter()
-            .map(|(&at, n)| (at, (n.call, n.viable)))
-            .collect();
+    assert_eq!(
+        trace.len(),
+        expected.round_state.len(),
+        "all round boundaries"
+    );
+    for (actual, round) in trace.iter().zip(&expected.round_state) {
+        assert_eq!(actual.round, round["round"].as_u64().unwrap() as usize);
+        for at in round["new_walks"].as_array().unwrap() {
+            walked.insert(at.as_u64().unwrap() as u32);
+        }
+        for flip in round["flips"].as_array().expect("lab flips") {
+            states.insert(flip["rva"].as_u64().unwrap() as u32, flip["new"].clone());
+        }
+        let tuple = |n: &Node| {
+            serde_json::json!({"accepted":n.accepted,"viable":n.viable,"call_like":n.call,
+            "reason":n.reason.map(|r|format!("{r:?}").replace(" { owner: ","(").replace(" { proposer: ","(").replace(" { instruction: ","(").replace(" { target: ","(").replace(" { iat_rva: ","(").replace(" { at: ","(").replace(" }",")"))})
+        };
         for at in actual
+            .nodes
             .keys()
             .chain(states.keys())
             .copied()
             .collect::<BTreeSet<_>>()
         {
-            if actual.get(&at) != states.get(&at) {
-                differences.push(serde_json::json!({"kind":"call/viable","rva":at,"actual":actual.get(&at),"expected":states.get(&at)}));
+            let got = actual.nodes.get(&at).map(tuple);
+            let want=states.get(&at).map(|n|serde_json::json!({"accepted":n["accepted"],"viable":n["viable"],"call_like":n["call_like"],"reason":n["reason"]}));
+            if got != want {
+                differences.push(serde_json::json!({"kind":"round_decision","round":actual.round,"rva":at,"actual":got,"expected":want}));
             }
         }
+        let want_pending: BTreeSet<_> = states
+            .iter()
+            .filter_map(|(&at, n)| (n["accepted"] == true && !walked.contains(&at)).then_some(at))
+            .collect();
+        assert_eq!(
+            actual.pending.iter().copied().collect::<BTreeSet<_>>(),
+            want_pending,
+            "round {} pending/cut consequence",
+            actual.round
+        );
+        let want_cut: BTreeSet<_> = states
+            .iter()
+            .filter_map(|(&at, n)| (n["reason"] == "NotJudged").then_some(at))
+            .collect();
+        let got_cut: BTreeSet<_> = actual
+            .nodes
+            .iter()
+            .filter_map(|(&at, n)| (n.reason == Some(Reason::NotJudged)).then_some(at))
+            .collect();
+        assert_eq!(
+            got_cut, want_cut,
+            "round {} NotJudged cut point",
+            actual.round
+        );
+    }
+    if let Some(last) = trace.last() {
         eprintln!(
             "x86 trace: rounds={} final_demotions={:?}",
             trace.len(),
@@ -1299,8 +1325,7 @@ fn round_observable_differences(
     differences
 }
 
-/// This assertion intentionally stays RED on d937af0f. The strict oracle-first
-/// prerequisite must expose the original R2/R3 call-flag mismatch, not bless it.
+/// Ruling r5b-1: pin the R2/R3 evidence-only call update without normalisation.
 #[test]
 fn strict_r2_and_r3_call_flags_match_frozen_lab() {
     let mut mismatches = Vec::new();

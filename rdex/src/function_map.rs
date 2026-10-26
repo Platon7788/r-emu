@@ -1281,6 +1281,16 @@ pub struct X86DiscoveryTrace {
     pub scan_spending: BTreeMap<&'static str, u64>,
     /// Actual dispatch-slot reads; overlapping starts and rounds share them.
     pub table_slot_reads: u64,
+    /// Private validation build only; excluded from ordinary builds and facts.
+    #[cfg(rdex_x86_validation)]
+    #[doc(hidden)]
+    pub validation_call_viable: BTreeMap<u32, (bool, bool)>,
+    #[cfg(rdex_x86_validation)]
+    #[doc(hidden)]
+    pub validation_cycles: usize,
+    #[cfg(rdex_x86_validation)]
+    #[doc(hidden)]
+    pub validation_residue: usize,
 }
 
 /// How a [`FunctionMap`] is built — the options of the `_with` builders

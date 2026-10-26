@@ -25,6 +25,7 @@ pub(super) fn frozen_selection(
 #[derive(Clone)]
 pub(super) struct RoundTrace {
     pub round: usize,
+    pub pending: Vec<u32>,
     pub nodes: BTreeMap<u32, Node>,
     pub proposals: Vec<(u32, u32, bool)>,
     pub funclets: BTreeMap<u32, u32>,
@@ -64,11 +65,12 @@ pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<RoundTrace>) {
     (out, trace)
 }
 #[cfg(test)]
-pub(super) fn record(e: &Engine<'_, '_, '_>) {
+pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     TRACE.with(|trace| {
         if let Some(trace) = trace.borrow_mut().as_mut() {
             trace.push(RoundTrace {
                 round: e.rounds,
+                pending: pending.to_vec(),
                 nodes: e.nodes.iter().map(|(&at, n)| (at, n.clone())).collect(),
                 proposals: e
                     .proposals
@@ -272,6 +274,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             judgement: self.judgement.clone(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,
+            #[cfg(rdex_x86_validation)]
+            validation_residue: self.validation_residue,
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
             first_sites: self.first_sites.clone(),

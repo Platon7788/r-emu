@@ -212,6 +212,56 @@ pub(super) fn measure(
             seeds: actual_seeds,
         };
         differences = compare_views(&wanted, &got);
+        #[cfg(rdex_x86_validation)]
+        {
+            let mut flags = BTreeMap::new();
+            for round in &oracle.round_state {
+                for flip in round["flips"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("lab flips missing"))?
+                {
+                    let at = flip["rva"]
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("lab rva missing"))?
+                        as u32;
+                    flags.insert(
+                        at,
+                        (
+                            flip["new"]["call_like"]
+                                .as_bool()
+                                .ok_or_else(|| anyhow::anyhow!("lab call missing"))?,
+                            flip["new"]["viable"]
+                                .as_bool()
+                                .ok_or_else(|| anyhow::anyhow!("lab viable missing"))?,
+                        ),
+                    );
+                }
+            }
+            for at in flags
+                .keys()
+                .chain(trace.validation_call_viable.keys())
+                .copied()
+                .collect::<BTreeSet<_>>()
+            {
+                if flags.get(&at) != trace.validation_call_viable.get(&at) {
+                    differences.push(json!({"kind":"call/viable","rva":at,"expected":flags.get(&at),"actual":trace.validation_call_viable.get(&at)}));
+                }
+            }
+            for (name, expected, actual) in [
+                ("cycles", oracle.containment_cycles, trace.validation_cycles),
+                ("residue", oracle.support_residue, trace.validation_residue),
+            ] {
+                if expected != actual {
+                    differences.push(json!({"kind":name,"expected":expected,"actual":actual}));
+                }
+            }
+            result["validation_fields_compared"] = json!(true);
+        }
+        #[cfg(not(rdex_x86_validation))]
+        {
+            result["validation_fields_compared"] = json!(false);
+        }
+
         result["bounds"] = json!(
             trace
                 .bounds

@@ -248,7 +248,7 @@ fn translated(mut f: Fixture, delta: u32) -> Fixture {
     f
 }
 
-const TRANSITIONS: [&str; 11] = [
+const TRANSITIONS: [&str; 12] = [
     "proposer_removed",
     "recursion_supported",
     "recursion_unsupported",
@@ -260,6 +260,7 @@ const TRANSITIONS: [&str; 11] = [
     "scc_bound",
     "decode_bound",
     "scope_bound",
+    "sticky_call_after_support_loss",
 ];
 
 #[test]
@@ -276,7 +277,7 @@ fn seeded_delta_transitions_match_frozen_lab() {
             let mut bytes = None;
             let mut scope = 0;
             match class {
-                0..=2 => {
+                0..=2 | 11 => {
                     f.branch(0x1000, 0xe8, 0x1200);
                     f.put(0x1005, &[0xc3]);
                     f.branch(0x1200, 0xe8, 0x1400);
@@ -410,10 +411,12 @@ fn seeded_delta_transitions_match_frozen_lab() {
             }
             let at = |n: u32| n + delta;
             let hit = match class {
-                0 | 2 => trace.windows(2).any(|r| {
-                    r[0].nodes.get(&at(0x1400)).is_some_and(|n| n.accepted)
+                0 | 2 | 11 => trace.windows(2).any(|r| {
+                    r[0].nodes
+                        .get(&at(0x1400))
+                        .is_some_and(|n| n.accepted && n.call)
                         && r[1].nodes.get(&at(0x1400)).is_some_and(|n| {
-                            matches!(n.reason, Some(Reason::ProposerDemoted { .. }))
+                            n.call && matches!(n.reason, Some(Reason::ProposerDemoted { .. }))
                         })
                 }),
                 1 => trace.iter().any(|r| {

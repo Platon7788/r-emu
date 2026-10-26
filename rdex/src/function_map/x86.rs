@@ -76,6 +76,11 @@ struct Node {
     table: bool,
     accepted: bool,
     viable: bool,
+    /// Lab x86_recall.rs:1768-1789 refreshes accepted non-table nodes from
+    /// eligible evidence; :1987-1990 assigns the admissible proposal OR only
+    /// when evidence exists. Otherwise retain the previous value (sticky).
+    /// S2 stores only DirectCall proposals (call_like=true); cut proposals are
+    /// inadmissible, and R2/R3 never publish one. A raw call is not evidence.
     call: bool,
     reason: Option<Reason>,
     rule: Option<&'static str>,
@@ -355,6 +360,8 @@ struct Engine<'a, 'c, 'p> {
     walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
     root_count: usize,
+    #[cfg(rdex_x86_validation)]
+    validation_residue: usize,
     /// Completed or locally cut walks, indexed by their root.
     bodies: BTreeMap<u32, Body>,
     /// DirectCall proposing sites; storage is bounded by instruction visits.
@@ -774,7 +781,6 @@ impl Engine<'_, '_, '_> {
             .and_modify(|old| *old = (*old).min(site))
             .or_insert(site);
         if let Some(&owner) = self.eh4.get(&target) {
-            node.call = true;
             node.reason = Some(Reason::ScopeFunclet { owner });
             node.rule = Some("R2");
             return;
@@ -785,7 +791,6 @@ impl Engine<'_, '_, '_> {
             && let Some(destination) = near(self.image, &i)
         {
             if let Some(node) = self.nodes.get_mut(&target) {
-                node.call = true;
                 node.reason = Some(Reason::JumpThunkTarget {
                     target: destination,
                 });
@@ -1102,10 +1107,14 @@ impl Engine<'_, '_, '_> {
                 continue;
             }
             if !self.support.dirty[id] {
+                let previous_call = node.call;
                 *node = self.judgement.local[id]
                     .as_ref()
                     .expect("unchanged local judgement")
                     .clone();
+                if !self.support.evidence[id] {
+                    node.call = previous_call;
+                }
                 continue;
             }
             node.reason = self
@@ -1595,6 +1604,8 @@ fn discover_with_work(
         judgement: Judgement::default(),
         walk_geometry: Vec::new(),
         root_count: known.len(),
+        #[cfg(rdex_x86_validation)]
+        validation_residue: 0,
         bodies: BTreeMap::new(),
         proposals: Vec::new(),
         first_sites: BTreeMap::new(),
@@ -1756,6 +1767,10 @@ fn discover_with_work(
             let mut shadow = validation::shadow_enabled().then(|| e.fork(&mut shadow_budget));
             let clock = e.profile.clock();
             pending = e.judge();
+            #[cfg(rdex_x86_validation)]
+            {
+                e.validation_residue += e.residue;
+            }
             #[cfg(any(test, rdex_x86_validation))]
             if let Some(reference) = shadow.as_mut() {
                 #[cfg(any(test, rdex_x86_validation))]
@@ -1773,7 +1788,7 @@ fn discover_with_work(
             }
         }
         #[cfg(test)]
-        validation::record(&e);
+        validation::record(&e, &pending);
         if e.work.cut.get() {
             // Freeze the last complete judgement. Only unsettled work is refused.
             e.nodes.rollback(&settled_bodies, &e.eh4, &mut e.stride);
@@ -1877,6 +1892,16 @@ fn discover_with_work(
         }
     }
     let usage = &mut out.usage;
+    #[cfg(rdex_x86_validation)]
+    {
+        usage.validation_call_viable = e
+            .nodes
+            .iter()
+            .map(|(&at, n)| (at, (n.call, n.viable)))
+            .collect();
+        usage.validation_cycles = e.cycles;
+        usage.validation_residue = e.validation_residue;
+    }
     usage.rules = out.rules.clone();
     usage.scan_scope = e.scan_scope;
     usage.scope_visits = e.scope_visits;
