@@ -371,6 +371,8 @@ pub(super) struct Output {
 struct Engine<'a, 'c, 'p> {
     #[cfg(any(test, rdex_x86_validation))]
     round_profile: validation::RoundProfile,
+    #[cfg(any(test, rdex_x86_validation))]
+    validation_enabled: bool,
     relations: Option<Relations<'c, 'p>>,
     profile: Profile,
     /// The immutable PE and its readers-layer facts.
@@ -525,7 +527,7 @@ impl Engine<'_, '_, '_> {
         }
         let facts = self.decoded.instruction(at, || decode(self.image, at));
         #[cfg(any(test, rdex_x86_validation))]
-        if validation::shadow_enabled() {
+        if self.validation_enabled {
             let raw = decode(self.image, at);
             assert_eq!(
                 facts.len(),
@@ -883,7 +885,7 @@ impl Engine<'_, '_, '_> {
                     .decoded
                     .visit(at, generation, DOMINATES[index], 1 << index);
                 #[cfg(any(test, rdex_x86_validation))]
-                if validation::shadow_enabled() {
+                if self.validation_enabled {
                     let seen = expected_visited.entry(at).or_default();
                     let expected = *seen & DOMINATES[index] == 0;
                     assert_eq!(
@@ -1628,6 +1630,8 @@ fn discover_with_work(
     let mut e = Engine {
         #[cfg(any(test, rdex_x86_validation))]
         round_profile: validation::RoundProfile::new(),
+        #[cfg(any(test, rdex_x86_validation))]
+        validation_enabled: validation::shadow_enabled(),
         relations: None,
         profile: Profile {
             enabled: total_clock.is_some(),
@@ -1786,7 +1790,7 @@ fn discover_with_work(
             #[cfg(any(test, rdex_x86_validation))]
             let mut shadow_budget = e.budget.clone();
             #[cfg(any(test, rdex_x86_validation))]
-            let mut shadow = validation::shadow_enabled().then(|| e.fork(&mut shadow_budget));
+            let mut shadow = e.validation_enabled.then(|| e.fork(&mut shadow_budget));
             let clock = e.profile.clock();
             pending = e.judge();
             #[cfg(rdex_x86_validation)]
@@ -1805,7 +1809,7 @@ fn discover_with_work(
             e.profile.judge += elapsed(clock);
         } else {
             #[cfg(any(test, rdex_x86_validation))]
-            if validation::shadow_enabled() {
+            if e.validation_enabled {
                 validation::skip_round(e.rounds, "walk local cut");
             }
         }

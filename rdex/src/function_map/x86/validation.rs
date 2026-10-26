@@ -263,6 +263,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
     {
         Engine {
             round_profile: RoundProfile::disabled(),
+            validation_enabled: self.validation_enabled,
             relations: None,
             profile: Profile::default(),
             image: self.image,
