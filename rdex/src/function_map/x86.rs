@@ -1382,6 +1382,12 @@ impl Engine<'_, '_, '_> {
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.add(Phase::Select, duration);
         #[cfg(any(test, rdex_x86_validation))]
+        {
+            let proof_clock = self.round_profile.clock();
+            graph.compare_selection(&selection, &live, &self.views.tables);
+            self.round_profile.finish(Phase::Shadow, proof_clock);
+        }
+        #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         if u128::from(selection.scc_used) * u128::from(self.scc_limit.max(1))
             >= u128::from(self.scc_used) * u128::from(selection.scc_limit.max(1))

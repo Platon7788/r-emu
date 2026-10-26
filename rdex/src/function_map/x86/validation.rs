@@ -818,6 +818,41 @@ impl<'c, 'p> CheckedGraph<'c, 'p> {
             queries: Cell::new(0),
         }
     }
+    /// Compare the current selection itself, before the image-level maximum.
+    /// A smaller wrong charge must not be hidden by an earlier larger peak.
+    pub fn compare_selection(
+        &self,
+        actual: &relations::Selection,
+        live: &BTreeSet<u32>,
+        tables: &BTreeSet<u32>,
+    ) {
+        let Some(fresh) = self.fresh.as_ref() else {
+            return;
+        };
+        if !self.actual.complete() || !fresh.complete() {
+            return;
+        }
+        let expected = frozen::select(live, fresh, tables, self.actual.checkpoint());
+        if !self.actual.complete() || !fresh.complete() {
+            return;
+        }
+        assert_eq!(
+            (&actual.demoted, actual.cycles, &actual.pending),
+            (&expected.demoted, expected.cycles, &expected.pending),
+            "shadow selection decisions round {}",
+            self.round
+        );
+        assert_eq!(
+            (actual.scc_used, actual.scc_limit),
+            (expected.scc_used, expected.scc_limit),
+            "shadow selection SCC current round {}",
+            self.round
+        );
+        eprintln!(
+            "x86 selection shadow: round={} used={} limit={} differences=0",
+            self.round, actual.scc_used, actual.scc_limit
+        );
+    }
     pub fn into_inner(self) -> Relations<'c, 'p> {
         if self.fresh.is_some() {
             eprintln!(
@@ -1746,6 +1781,33 @@ mod frozen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[should_panic(expected = "shadow selection SCC current round")]
+    fn wrong_current_scc_charge_is_not_hidden_by_an_image_peak() {
+        let checkpoint = Checkpoint::never();
+        let mut nodes = Nodes::default();
+        nodes.insert(
+            10,
+            Node {
+                accepted: true,
+                table: true,
+                ..Node::default()
+            },
+        );
+        nodes.order();
+        let bodies = BTreeMap::new();
+        let work = Rc::new(Work::new());
+        let mut actual = Relations::empty(work, &checkpoint);
+        actual.sync_changed(&nodes, &bodies, &[10]);
+        let checked = CheckedGraph::new(actual, &nodes, &bodies, 1);
+        let live = [10].into();
+        let tables = [10].into();
+        let mut selection = relations::select(&live, &checked, &tables, &checkpoint);
+        // This runtime mutation is below any nonzero previous image peak.
+        selection.scc_used += 1;
+        checked.compare_selection(&selection, &live, &tables);
+    }
+
     #[test]
     fn change_count_separates_admission_removal_and_tuple_change() {
         let before = vec![
