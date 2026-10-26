@@ -56,11 +56,12 @@ pub(crate) fn eh4(
     checkpoint: &Checkpoint<'_>,
 ) -> ScopeRead {
     let mut out = ScopeRead::default();
-    let Some(section) = image
-        .sections()
-        .iter()
-        .find(|s| s.rva <= table && table < s.end_rva() && s.characteristics & 0xa000_0000 == 0)
-    else {
+    let Some(section) = image.sections().iter().find(|s| {
+        s.rva <= table
+            && table < s.end_rva()
+            && s.characteristics & 0xa000_0000 == 0
+            && s.characteristics & 0x4000_0000 != 0
+    }) else {
         out.refused = true;
         out.failure = Some("table is outside a read-only section");
         return out;

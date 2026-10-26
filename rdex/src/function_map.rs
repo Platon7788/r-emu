@@ -912,6 +912,9 @@ pub struct FunctionMap {
     /// refuses, in this crate's tests and in a consumer's code alike.
     #[cfg_attr(feature = "serde", serde(skip_serializing))]
     fingerprint: FunctionMapFingerprint,
+    /// Fresh-build accounting only; a serialized facts map cannot forge it.
+    #[cfg_attr(feature = "serde", serde(skip_serializing))]
+    x86_discovery: Option<X86DiscoveryTrace>,
 }
 
 /// What `serde` reads a [`FunctionMap`] from: the facts, the build's
@@ -959,6 +962,7 @@ impl From<FunctionMapWire> for FunctionMap {
             diagnostics,
             managed,
             fingerprint: FunctionMapFingerprint::UNSET,
+            x86_discovery: None,
         }
         .sealed()
     }
@@ -1232,6 +1236,51 @@ fn pdata_filler_notes(
             diagnostics::PDATA_BEGIN_IN_FILLER,
         ));
     }
+}
+
+/// One measured discovery bound. `used` is its per-image peak (or total for
+/// cumulative budgets); `bound` distinguishes exact exhaustion from a cut.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct DiscoveryBound {
+    /// Peak consumption in the named bound's units.
+    pub used: u64,
+    /// The applied allowance, zero when no such operation was needed.
+    pub limit: u64,
+    /// Work was refused at this bound.
+    pub bound: bool,
+}
+/// Build accounting for independent discovery validation. This is not a fact:
+/// it is excluded from map equality, serialization and fingerprints. A map
+/// deserialized from facts has no build trace. Seed evidence is captured before
+/// discovery; rules come from the engine's decisions, never a second decoder.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct X86DiscoveryTrace {
+    /// Pre-discovery table roots and their independently read evidence.
+    pub seeds: BTreeMap<u32, Vec<Evidence>>,
+    /// Actual final refusal rules. Domain refusals have no rule entry.
+    pub rules: BTreeMap<u32, &'static str>,
+    /// Per-row peak use, applied allowance and binding status.
+    pub bounds: BTreeMap<&'static str, DiscoveryBound>,
+    /// Scope visits spent by the initial C++ and EH4 immediate scans.
+    pub scan_scope: [u64; 2],
+    /// All scope visits, including anchors met in walks.
+    pub scope_visits: u64,
+    /// Distinct RVAs which collided in the frozen lab's mixed cache.
+    pub l1_collisions: usize,
+    /// Peak stored interval/group entries, never materialized owner pairs.
+    pub relation_entries: usize,
+    /// Shared decode charges by actual auxiliary decoder stage.
+    pub auxiliary_bytes: BTreeMap<&'static str, u64>,
+    /// Auxiliary decoder visits, including cached results.
+    pub auxiliary_visits: BTreeMap<&'static str, u64>,
+    /// Scope visits spent by the initial scan, including failed EH4 reads.
+    pub scan_spending: BTreeMap<&'static str, u64>,
+    /// Actual dispatch-slot reads; overlapping starts and rounds share them.
+    pub table_slot_reads: u64,
 }
 
 /// How a [`FunctionMap`] is built — the options of the `_with` builders
@@ -1814,6 +1863,22 @@ impl FunctionMap {
         // --- Discovery (wave 6 task 11b): direct calls inside `.pdata`'s
         // extents and relocated code pointers on x64; structural direct-call
         // discovery and explicit candidate refusals on x86. See the module doc.
+        let mut x86_trace = X86DiscoveryTrace::default();
+        if !image.is_64_bit() {
+            let mut stride = checkpoint.stride(cancel::PER_ITEM);
+            for (&start, evidence) in &b.starts {
+                if stride.tick() {
+                    break;
+                }
+                let mut seed = evidence.clone();
+                if let Some(slot) = thunk_slot(image, start)
+                    && imports_by_slot.contains_key(&slot)
+                {
+                    seed.push(Evidence::ImportThunk { iat_rva: slot });
+                }
+                x86_trace.seeds.insert(start, seed);
+            }
+        }
         let mut discovered = discover(
             &mut b,
             &extents,
@@ -1821,6 +1886,7 @@ impl FunctionMap {
             parsed,
             discovery_budget,
             checkpoint,
+            &mut x86_trace,
         );
         checkpoint.check()?;
 
@@ -2179,6 +2245,7 @@ impl FunctionMap {
             diagnostics: std::mem::take(&mut b.diagnostics),
             managed: None,
             fingerprint: FunctionMapFingerprint::UNSET,
+            x86_discovery: (!image.is_64_bit()).then_some(x86_trace),
         }
         .sealed_with(checkpoint)
     }
@@ -2207,6 +2274,12 @@ impl FunctionMap {
         }
     }
 
+    /// Independent x86 discovery accounting from this fresh build. `None`
+    /// on x64 and on facts deserialized without executing discovery.
+    pub fn x86_discovery_trace(&self) -> Option<&X86DiscoveryTrace> {
+        self.x86_discovery.as_ref()
+    }
+
     /// The content fingerprint of this map's facts — see
     /// [`FunctionMapFingerprint`] and `==` on [`FunctionMap`]. Taken at the
     /// end of the build, so this is a copy of 32 bytes.
@@ -2231,6 +2304,7 @@ impl FunctionMap {
             diagnostics: _,
             managed,
             fingerprint: _,
+            x86_discovery: _,
         } = self;
         *base == other.base
             && *is_64_bit == other.is_64_bit
@@ -2605,6 +2679,7 @@ impl FunctionMap {
             diagnostics,
             managed: Some(Box::new(image)),
             fingerprint: FunctionMapFingerprint::UNSET,
+            x86_discovery: None,
         };
         if checkpoint.was_cancelled() {
             checkpoint.bury(map);
@@ -2811,6 +2886,7 @@ fn discover(
     parsed: &ParsedImage<'_>,
     mut budget: discovery::Budget,
     checkpoint: &Checkpoint<'_>,
+    trace: &mut X86DiscoveryTrace,
 ) -> Vec<Candidate> {
     // Cancelled (task R8), each phase stops and returns what it has; the
     // build that called refuses its call on the same checkpoint.
@@ -3096,6 +3172,9 @@ fn discover(
     } else {
         let known: BTreeSet<u32> = b.starts.keys().copied().collect();
         let found = x86::discover(image, &known, &mut budget, checkpoint);
+        let seeds = std::mem::take(&mut trace.seeds);
+        *trace = found.usage;
+        trace.seeds = seeds;
         if checkpoint.was_cancelled() {
             return found.candidates;
         }
@@ -4731,6 +4810,7 @@ mod facts_tests {
             diagnostics: Diagnostics::new(),
             managed: Some(Box::new(managed_image())),
             fingerprint: FunctionMapFingerprint::UNSET,
+            x86_discovery: None,
         }
         .sealed()
     }
@@ -4927,6 +5007,10 @@ mod facts_tests {
             diagnostics::FUNCTION_MAP_SUMMARY,
         ));
         other.work += 1000;
+        other.x86_discovery = Some(X86DiscoveryTrace {
+            rules: BTreeMap::from([(0x1000, "R7")]),
+            ..X86DiscoveryTrace::default()
+        });
         other.ranges.push((1, 2, 0));
         other.data_segments.push((1, 2, 0));
         other
@@ -4958,6 +5042,7 @@ mod facts_tests {
         assert_ne!(map.fingerprint(), FunctionMapFingerprint::UNSET);
         let unsealed = FunctionMap {
             fingerprint: FunctionMapFingerprint::UNSET,
+            x86_discovery: None,
             ..map.clone()
         };
         assert_eq!(unsealed.sealed(), map);
@@ -5776,7 +5861,9 @@ mod facts_tests {
     /// `fingerprint.rs` — and, by the same list, the fields `==` does not
     /// compare (bound `_` in `facts_eq` and `managed_facts_eq`): the lookup
     /// indexes (built from the facts), the build's step count, the
-    /// diagnostics (carried beside the facts), and the fingerprint itself.
+    /// diagnostics and discovery build trace (carried beside the facts), and
+    /// the fingerprint itself. The trace is seed provenance and accounting for
+    /// independent validation, not serialized function-map facts.
     /// Fix round 2 (re-review (a)): a field bound `_` anywhere else in the
     /// encoder is a field the fingerprint silently skips while `==` still
     /// compares it, and is refused by name.
@@ -5786,6 +5873,7 @@ mod facts_tests {
         "FunctionMap.fingerprint",
         "FunctionMap.ranges",
         "FunctionMap.work",
+        "FunctionMap.x86_discovery",
         "ManagedImage.diagnostics",
     ];
 
@@ -6195,6 +6283,7 @@ mod facts_tests {
             other.functions[0].start ^= 1;
             let other = FunctionMap {
                 fingerprint: FunctionMapFingerprint::UNSET,
+                x86_discovery: None,
                 ..other
             }
             .sealed();

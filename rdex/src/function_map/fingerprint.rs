@@ -97,6 +97,7 @@ pub(super) fn fingerprint_with(
         diagnostics: _,
         managed,
         fingerprint: _,
+        x86_discovery: _,
     } = map;
     let mut e = Encoder::new(checkpoint);
     e.bytes_raw(DOMAIN);

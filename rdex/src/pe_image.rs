@@ -2272,6 +2272,14 @@ impl PeImage {
         &self.sections
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_code_page_for_test(&mut self, rva: u32) {
+        let page = u64::from(rva) / CODE_PAGE;
+        if let Some(word) = self.code_pages.get_mut((page / 64) as usize) {
+            *word |= 1 << (page % 64);
+        }
+    }
+
     /// Whether `rva` lies in an **executable** section — one bit test on the
     /// page bitmap built at load, so a sweep over thousands of pointer slots
     /// or table entries asks this without a section search per slot (wave 6,

@@ -532,13 +532,19 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86.rs",
         "len.div_ceil(64)",
         1,
-        "Bits::new: five bits per byte already present in an executable stretch, filled in chunks of at most 64 KiB with a checkpoint between chunks; declared virtual holes allocate nothing",
+        "Bits::new: two live bits per byte already present in a borrowed executable run, filled in chunks of at most 64 KiB with a checkpoint between chunks; no stretch copy or allocation for declared virtual holes",
     ),
     (
-        "function_map/x86.rs",
+        "function_map/x86/relations.rs",
         "minima.len()",
         1,
-        "one incoming-edge flag per SCC already built from the materialized graph; nodes and edges are bounded by the existing discovery node and relation-work budgets",
+        "one incoming-edge flag per SCC already built from retained nodes and implicit adjacency; the vector does not expand owner pairs",
+    ),
+    (
+        "function_map/x86/relations.rs",
+        "ids.len() + 1",
+        1,
+        "one range-difference counter per already retained discovery node plus its sentinel; a sweep counts logical interval edges without materializing them",
     ),
     (
         "pe_cxx_eh.rs",

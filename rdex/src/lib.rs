@@ -33,6 +33,10 @@
 // is not supposed to use.
 #![cfg_attr(not(test), deny(unused_crate_dependencies))]
 
+// The immutable laboratory is compiled only by the library's oracle tests.
+#[cfg(test)]
+extern crate self as rdex;
+
 // `clap` belongs to the `rdex` binary (`src/main.rs`), not to this library. A
 // cargo feature enables a dependency for every target of the package, so
 // with `cli` on (the default) the library sees it too. This anchor is the

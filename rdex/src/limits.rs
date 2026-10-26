@@ -1457,7 +1457,11 @@ pub const MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE: u64 = 256 << 20;
 /// corpus, yields a few thousand. Once reached, no further candidate is
 /// recorded and `PE0115` names the ceiling.
 ///
-/// Enforced by `function_map/discovery.rs`.
+/// New proposals count table roots too: admission requires fewer than this
+/// many retained nodes in total. Independently proved roots remain retained
+/// even when their tables alone exceed this allowance; no new candidate is
+/// admitted then. PE0115 and PE0370 name a refused admission and root count.
+/// Enforced by `function_map/discovery.rs` and `function_map/x86.rs`.
 pub const MAX_FUNCTION_CANDIDATES: usize = 1 << 20;
 
 /// Per x86 dispatch table. The frozen discovery experiment reads 1,024
@@ -1469,6 +1473,24 @@ pub const MAX_X86_SCOPE_RECORDS: u32 = 64;
 /// Discovery requires an unchanged round as its convergence witness.
 /// Sixty-four rounds preserve the measured experiment's work bound.
 pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
+
+/// Per-image decoder visits, including auxiliary calls and round memo hits.
+/// The measured I386 development peak was 83,217,474 visits;
+/// four times that peak leaves a measured margin without changing shared
+/// decode charges. A cut preserves completed decisions and names unfinished
+/// work NotJudged. Enforced by `function_map/x86.rs`.
+pub const MAX_X86_DISCOVERY_VISITS: u64 = 332_869_896;
+/// Per-image relation-entry visits through implicit adjacency and dispatch
+/// slots. Four times the measured development peak (2,504,027,706)
+/// bounds repeated queries independently of decoded bytes. A cut is local.
+/// Enforced by `function_map/x86.rs` and its `relations` module.
+pub const MAX_X86_RELATION_VISITS: u64 = 10_016_110_824;
+/// Peak stored owner intervals, strong instruction group members and reverse
+/// group links. Four times the measured development peak (17,417,993
+/// entries); units are retained entries, never decode bytes or expanded pairs.
+/// Admission is checked before allocation; a cut preserves prior judgements.
+/// Enforced by `function_map/x86/relations.rs`.
+pub const MAX_X86_RELATION_ENTRIES: u64 = 69_671_972;
 
 // -- The virtual-call query (task P4) ----------------------------------------
 
@@ -2629,6 +2651,9 @@ mod tests {
             "MAX_X86_JUMP_TABLE_ENTRIES",
             "MAX_X86_SCOPE_RECORDS",
             "MAX_X86_PROMOTION_ROUNDS",
+            "MAX_X86_DISCOVERY_VISITS",
+            "MAX_X86_RELATION_VISITS",
+            "MAX_X86_RELATION_ENTRIES",
             // Task P4 (the virtual-call query).
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",

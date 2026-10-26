@@ -44,6 +44,9 @@ impl Fixture {
         self.ptr(at + 1, target);
     }
     fn image(&self, relocations: bool) -> PeImage {
+        PeImage::load(&self.file(relocations)).expect("synthetic PE loads")
+    }
+    fn file(&self, relocations: bool) -> Vec<u8> {
         let mut rel = Vec::new();
         if relocations {
             let mut pages: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
@@ -73,7 +76,7 @@ impl Fixture {
         if self.data[0xd00..0xd04] != [0; 4] {
             directories.extend([(1, 0x3d00, 40), (12, 0x3da0, 8)]);
         }
-        test_image::build(
+        test_image::build_file(
             false,
             &[
                 (".text", 0x1000, test_image::CODE, self.code.clone()),
@@ -778,19 +781,15 @@ fn a_call_chain_reaching_the_round_limit_is_named() {
 }
 
 #[test]
-fn packed_ownership_union_has_four_distinct_states() {
+fn both_bitmap_bits_are_live_and_round_clear_preserves_relocations() {
     let image = Fixture::new().image(true);
-    let mut bits = Bits::new(&image, &Checkpoint::never());
-    assert!(!bits.get(0x1000, 0) && !bits.get(0x1000, 1));
-    bits.owner(0x1000, true);
-    assert!(bits.get(0x1000, 0) && !bits.get(0x1000, 1));
-    bits.owner(0x1000, false);
-    assert!(!bits.get(0x1000, 0) && bits.get(0x1000, 1));
-    bits.owner(0x1000, true);
-    assert!(!bits.get(0x1000, 0) && bits.get(0x1000, 1));
+    let checkpoint = Checkpoint::never();
+    let mut bits = Bits::new(&image, &checkpoint);
     bits.set(0x1000, 0);
-    bits.owner(0x1000, false);
-    assert!(bits.get(0x1000, 0) && bits.get(0x1000, 1));
+    bits.set(0x1000, 1);
+    bits.round(&checkpoint);
+    assert!(bits.get(0x1000, 0));
+    assert!(!bits.get(0x1000, 1));
 }
 
 /// Lab: jump_table_consumption_late_owner_and_permutation_m7.
@@ -953,7 +952,7 @@ fn sparse_code_bitmaps_do_not_allocate_declared_virtual_size() {
 }
 
 #[test]
-fn dense_owner_relations_stop_without_promoting_an_unjudged_map() {
+fn dense_owner_intervals_keep_the_lowest_sled_start_at_budget_800() {
     let mut f = Fixture::new();
     for n in 0..100 {
         f.branch(0x1000 + n * 5, 0xe8, 0x1300 + n);
@@ -968,19 +967,18 @@ fn dense_owner_relations_stop_without_promoting_an_unjudged_map() {
         &mut Budget::with_limits(800, 1000),
         &Checkpoint::never(),
     );
-    assert!(out.accepted.is_empty());
-    assert_eq!(out.candidates.len(), 100);
-    assert!(out.candidates.iter().all(|c| c.reason == Reason::NotJudged));
-    assert!(
-        out.diagnostics.by_code("PE0370")[0]
-            .message
-            .contains("relation storage=true")
+    assert_eq!(accepted(&out), BTreeSet::from([0x1300]));
+    assert_eq!(out.candidates.len(), 99);
+    assert_eq!(
+        decisions(&out),
+        lab_decisions(&lab(&image, &[0x1000], Some(800), 0))
     );
     assert!(
-        out.diagnostics.by_code("PE0115")[0]
-            .message
-            .contains("relation storage bound reached=true")
+        out.candidates
+            .iter()
+            .any(|c| c.reason == Reason::InsideBody { owner: 0x1300 })
     );
+    assert!(!out.usage.bounds["relation_visits"].bound);
 }
 
 /// Lab: hlt_terminates_the_walk.
@@ -1120,4 +1118,854 @@ fn overlap_beats_containment_from_a_different_surviving_owner() {
             instruction: 0x1200
         })
     );
+}
+
+fn seeds(image: &PeImage, roots: &[u32]) -> FunctionMap {
+    use crate::function_map::{Function, FunctionCode, FunctionMapFingerprint, Name, NameSource};
+    let functions = roots
+        .iter()
+        .map(|&start| Function {
+            start,
+            extent: None,
+            fragments: Vec::new(),
+            name: Name::Synthetic,
+            source: NameSource::Address,
+            aliases: Vec::new(),
+            evidence: vec![Evidence::Seed(crate::pe_seeds::EntryKind::DllMain)],
+            code: FunctionCode::Native,
+        })
+        .collect();
+    FunctionMap {
+        base: image.base(),
+        is_64_bit: false,
+        functions,
+        candidates: Vec::new(),
+        data: Vec::new(),
+        ranges: Vec::new(),
+        data_segments: Vec::new(),
+        work: 0,
+        diagnostics: Diagnostics::new(),
+        managed: None,
+        fingerprint: FunctionMapFingerprint::UNSET,
+        x86_discovery: None,
+    }
+    .sealed()
+}
+fn lab(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: u64) -> oracle::ResultSet {
+    let mut variant = oracle::variants()
+        .into_iter()
+        .find(|v| v.name == "S2-eh")
+        .unwrap();
+    variant.bytes = bytes;
+    variant.cxx_scope_start = scope;
+    oracle::run(image, &seeds(image, roots), variant, &mut || false).unwrap()
+}
+fn decisions(
+    out: &Output,
+) -> (
+    BTreeSet<u32>,
+    BTreeMap<u32, String>,
+    BTreeMap<u32, &'static str>,
+) {
+    (
+        accepted(out),
+        out.candidates
+            .iter()
+            .map(|c| {
+                (
+                    c.start,
+                    format!("{:?}", c.reason)
+                        .replace(" { owner: ", "(")
+                        .replace(" { proposer: ", "(")
+                        .replace(" { instruction: ", "(")
+                        .replace(" { target: ", "(")
+                        .replace(" { iat_rva: ", "(")
+                        .replace(" { at: ", "(")
+                        .replace(" }", ")"),
+                )
+            })
+            .collect(),
+        out.rules.clone(),
+    )
+}
+fn lab_decisions(
+    out: &oracle::ResultSet,
+) -> (
+    BTreeSet<u32>,
+    BTreeMap<u32, String>,
+    BTreeMap<u32, &'static str>,
+) {
+    (
+        out.accepted.keys().copied().collect(),
+        out.refused
+            .iter()
+            .map(|(&at, r)| (at, format!("{r:?}")))
+            .collect(),
+        out.rule.clone(),
+    )
+}
+fn compare_lab(f: &Fixture, roots: &[u32], bytes: Option<u64>, scope: u64) -> Output {
+    let image = f.image(true);
+    let mut budget = bytes.map_or_else(
+        || Budget::for_image(&image),
+        |b| Budget::with_limits(b, crate::limits::MAX_FUNCTION_CANDIDATES),
+    );
+    let out = discover_with_work(
+        &image,
+        &roots.iter().copied().collect(),
+        &mut budget,
+        &Checkpoint::never(),
+        false,
+        Rc::new(Work::new()),
+        scope,
+    );
+    let oracle = lab(&image, roots, bytes, scope);
+    assert_eq!(decisions(&out), lab_decisions(&oracle));
+    assert_eq!(
+        out.usage.bounds["decode_bytes"].used, oracle.decoded,
+        "shared decode cut point"
+    );
+    assert_eq!(
+        out.usage.scope_visits, oracle.scope_records_read,
+        "shared scope cut point"
+    );
+    assert_eq!(
+        out.usage.bounds["promotion_rounds"].used, oracle.rounds as u64,
+        "shared round point"
+    );
+    out
+}
+
+/// Ruling 1: repeated free decodes still consume the independent visit budget.
+#[test]
+fn slide_work_cut_is_local_and_preserves_the_settled_start() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1200);
+    f.branch(0x1105, 0xe8, 0x1201);
+    f.put(0x110a, &[0xc3]);
+    f.put(0x1200, &[0x90; 200]);
+    f.put(0x12c8, &[0xc3]);
+    let image = f.image(true);
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work {
+        instruction_limit: 80,
+        ..Work::new()
+    });
+    let out = discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &checkpoint,
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.cut.get());
+    assert_eq!(work.instructions.get(), 80);
+    assert!(accepted(&out).contains(&0x1100));
+    assert!(out.candidates.iter().any(|c| c.reason == Reason::NotJudged));
+    assert!(
+        out.diagnostics.by_code("PE0370")[0]
+            .message
+            .contains("MAX_X86_DISCOVERY_VISITS=80: used 80")
+    );
+}
+
+/// Ruling 2: the controller's recorded nop-slide result is InsideBody(lowest).
+/// Geometry-only scale checks avoid materialising the lab's quadratic graph.
+#[test]
+fn nop_slide_1500_and_20000_owners_has_linear_stored_geometry() {
+    for n in [1500u32, 20000] {
+        let checkpoint = Checkpoint::never();
+        let work = Rc::new(Work::new());
+        let mut nodes = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        for i in 0..n {
+            let at = 0x1000 + i;
+            nodes.insert(
+                at,
+                Node {
+                    accepted: true,
+                    call: true,
+                    ..Node::default()
+                },
+            );
+            bodies.insert(
+                at,
+                Body {
+                    owners: vec![Run {
+                        lo: at,
+                        hi: 0x1000 + n,
+                        tail: false,
+                        weak: false,
+                    }],
+                    ..Body::default()
+                },
+            );
+        }
+        let graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+        assert!(graph.entries() <= n as usize);
+        let result = relations::select(
+            &nodes.keys().copied().collect(),
+            &graph,
+            &BTreeSet::new(),
+            &checkpoint,
+        );
+        assert!(result.pending.is_empty());
+        assert_eq!(result.demoted.len(), n as usize - 1);
+        assert!(result.demoted.values().all(|&owner| owner == 0x1000));
+        assert!(!work.cut.get());
+        assert!(work.relations.get() < u64::from(n) * 12);
+    }
+}
+#[test]
+fn nop_slide_1500_calls_byte_fixture_equals_the_frozen_engine() {
+    let mut f = Fixture::new();
+    // 1500 proposing sites to the same 100-entry slide, all below .rdata.
+    f.code.resize(0x2000, 0xcc);
+    for n in 0..1500 {
+        f.branch(0x1000 + 5 * n, 0xe8, 0x2e00 + n % 100);
+    }
+    f.put(0x1000 + 7500, &[0xc3]);
+    f.put(0x2e00, &[0x90; 100]);
+    f.put(0x2e64, &[0xc3]);
+    compare_lab(&f, &[0x1000], None, 0);
+}
+
+/// L2: overlapping spans do not order their high endpoints. Lookup is by
+/// the independently sorted instruction-start vector, including weak starts.
+#[test]
+fn body_entry_finds_weak_start_inside_overlapping_runs() {
+    let body = Body {
+        code: Instructions {
+            starts: vec![0x1000, 0x1002, 0x1003],
+            flags: vec![0x1f, 0x21, 0x11],
+        },
+        ..Body::default()
+    };
+    assert!(body.entry(0x1002, 0x20, &Checkpoint::never()));
+    assert!(!body.entry(0x1001, 0x20, &Checkpoint::never()));
+}
+#[test]
+fn scope_allowance_cut_keeps_rounds_running_as_in_lab() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.branch(0x100a, 0xe8, 0x1200);
+    f.put(0x100f, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    f.put(0x1400, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, MAX_SCOPE_RECORDS_PER_IMAGE);
+    assert!(accepted(&out).contains(&0x1200));
+    assert!(out.usage.bounds["scope_records"].bound);
+}
+#[test]
+fn anchored_mov_and_auxiliary_decodes_share_the_exact_lab_byte_cut() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1400, 0xe8, 0x1600);
+    f.put(0x1405, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    for bytes in [15, 32, 64, 96, 128, 256, 512] {
+        compare_lab(&f, &[0x1000], Some(bytes), 0);
+    }
+}
+#[test]
+fn independent_mutual_pairs_have_the_lab_scc_cut_point() {
+    for pairs in [10, 25] {
+        let mut f = Fixture::new();
+        for n in 0..pairs {
+            let at = 0x1400 + 16 * n;
+            f.branch(0x1000 + 10 * n, 0xe8, at);
+            f.branch(0x1005 + 10 * n, 0xe8, at + 8);
+            f.put(at, &[0x75, 6, 0xc3]);
+            f.put(at + 8, &[0x75, 0xf6, 0xc3]);
+        }
+        f.put(0x1000 + 10 * pairs, &[0xc3]);
+        let out = compare_lab(&f, &[0x1000], None, 0);
+        if pairs == 25 {
+            assert!(out.usage.bounds["scc_work"].bound);
+        }
+    }
+}
+#[test]
+fn convergence_requires_a_round_without_new_walks() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert_eq!(out.usage.bounds["promotion_rounds"].used, 3);
+    assert!(
+        out.diagnostics.by_code("PE0370")[0]
+            .message
+            .contains("witness=true")
+    );
+}
+#[test]
+fn cxx_funclet_with_an_independent_direct_call_is_not_refused() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(accepted(&out).contains(&0x1400));
+}
+#[test]
+fn scope_and_demotion_diagnostics_are_asserted_with_anchor_and_table() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.put(0x100a, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    f.put(0x1400, &[0xc3]);
+    let good = f.run(&[0x1000]);
+    assert!(!good.diagnostics.by_code("PE0371").is_empty());
+    f.word(0x3010, 0);
+    let bad = f.run(&[0x1000]);
+    let message = &bad.diagnostics.by_code("PE0372")[0].message;
+    assert!(message.contains("0x3000") && message.contains("anchor"));
+    assert!(
+        message.contains("4096"),
+        "anchor instruction RVA is present: {message}"
+    );
+    let mut d = Fixture::new();
+    d.branch(0x1000, 0xe8, 0x1200);
+    d.branch(0x1005, 0xe8, 0x1240);
+    d.put(0x100a, &[0xc3]);
+    d.put(0x1200, &[0x75, 0x3e, 0xc3]);
+    d.put(0x1240, &[0xc3]);
+    assert!(!d.run(&[0x1000]).diagnostics.by_code("PE0374").is_empty());
+}
+
+/// Lab r6_eh4_weak_anchor_keeps_funclet_strong, in the selected S2-eh shape.
+#[test]
+fn weak_eh4_anchor_still_walks_its_funclet_strong() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1200, 0xe8, 0x1500);
+    f.push(0x1205, 0x3000);
+    f.branch(0x120a, 0xe8, 0x1700);
+    f.put(0x120f, &[0xc3]);
+    f.put(0x1500, &[0xeb, 0xfe]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    f.put(0x1400, &[0x75, 1, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(matches!(
+        reason(&out, 0x1200),
+        Some(Reason::BodyInconsistent { .. })
+    ));
+}
+#[test]
+fn shared_last_text_page_keeps_cxx_and_eh4_cache_keys_separate() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.push(0x1100, 0x2000);
+    f.push(0x1800, 0x2000);
+    f.put(0x1805, &[0xc3]);
+    f.branch(0x1500, 0xe8, 0x1600);
+    f.put(0x1505, &[0xc3]);
+    f.put(0x1600, &[0xc3]);
+    let mut shared = vec![0u8; 0x2000];
+    shared[0x1000..].copy_from_slice(&f.data);
+    shared[0] = 0xb8;
+    shared[1..5].copy_from_slice(&(0x1000_0000u32 + 0x3000).to_le_bytes());
+    shared[5] = 0xe9;
+    shared[6..10].copy_from_slice(&(0x1700u32.wrapping_sub(0x200a)).to_le_bytes());
+    shared[0x10..0x14].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+    shared[0x18..0x1c].copy_from_slice(&(0x1000_0000u32 + 0x1400).to_le_bytes());
+    f.reloc.extend([0x2001, 0x2018]);
+    let mut rel = Vec::new();
+    let mut pages: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
+    for at in f.reloc {
+        pages
+            .entry(at & !0xfff)
+            .or_default()
+            .push(0x3000 | (at & 0xfff) as u16);
+    }
+    for (page, mut entries) in pages {
+        if entries.len() % 2 != 0 {
+            entries.push(0);
+        }
+        rel.extend(page.to_le_bytes());
+        rel.extend((8 + 2 * entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            rel.extend(entry.to_le_bytes());
+        }
+    }
+    let mut image = test_image::build(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, f.code),
+            (".rdata", 0x2000, test_image::RDATA, shared),
+            (".reloc", 0x4000, test_image::RDATA, rel.clone()),
+        ],
+        &[(5, 0x4000, rel.len() as u32)],
+        0x1000,
+    );
+    // The production loader rejects shared-page section geometry. Force only
+    // its code-page predicate to test the controller's cache-collision case;
+    // this does not claim a publicly loadable image has overlapping rights.
+    image.mark_code_page_for_test(0x2000);
+    let out = discover(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+    );
+    let frozen = lab(&image, &[0x1000], None, 0);
+    assert_eq!(out.usage.l1_collisions, 1);
+    assert!(accepted(&out).contains(&0x1600));
+    assert!(
+        !frozen.accepted.contains_key(&0x1600),
+        "the frozen mixed cache returned EH4 records as C++ targets"
+    );
+}
+#[test]
+fn eh4_requires_a_readable_metadata_section() {
+    let mut f = Fixture::new();
+    f.word(0x3010, 0xffff_fffe);
+    f.ptr(0x3018, 0x1400);
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, f.code),
+            (".rdata", 0x3000, 0, f.data),
+        ],
+        &[],
+        0x1000,
+    );
+    // No permissions are inferred from the fact that the bytes are present.
+    let image = PeImage::load(&file).unwrap();
+    let read = seh::eh4(&image, &f.reloc, 0x3000, &mut 0, &Checkpoint::never());
+    assert!(read.refused);
+    assert!(read.targets.is_empty());
+    file.clear();
+}
+#[test]
+fn overlapping_table_starts_share_slot_cache_reads() {
+    let mut f = table_fixture();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.branch(0x1005, 0xe8, 0x1300);
+    f.put(0x100a, &[0xc3]);
+    for (at, table) in [(0x1200, 0x3000), (0x1300, 0x3004)] {
+        f.put(at, &[0xff, 0x24, 0x85]);
+        f.ptr(at + 3, table);
+    }
+    f.ptr(0x3004, 0x1250);
+    f.put(0x1250, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(!out.usage.bounds["relation_visits"].bound);
+    assert_eq!(
+        out.usage.table_slot_reads, 3,
+        "two shared entries and their one shared terminator are read once over all starts/rounds"
+    );
+}
+
+#[test]
+fn independent_relation_cut_preserves_an_earlier_complete_decision() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1200);
+    f.put(0x1105, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let mut found = false;
+    for limit in 1..200 {
+        let work = Rc::new(Work {
+            relation_limit: limit,
+            ..Work::new()
+        });
+        let out = discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        if work.cut.get() && accepted(&out).contains(&0x1100) {
+            assert!(out.candidates.iter().any(|c| c.reason == Reason::NotJudged));
+            assert_eq!(work.relations.get(), limit);
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "a local relation cut must not wipe a completed prior judgement"
+    );
+}
+#[test]
+fn shared_64_scope_records_and_1024_table_entries_match_lab() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.branch(0x100a, 0xe8, 0x1400);
+    f.put(0x100f, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.put(0x1400, &[0xc3]);
+    for n in 0..64 {
+        f.word(0x3010 + 12 * n, 0xffff_fffe);
+        f.ptr(0x3018 + 12 * n, 0x1400);
+    }
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(out.usage.bounds["eh4_records_per_table"].bound);
+    let mut f = Fixture::new();
+    f.data.resize(0x2000, 0);
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1203, 0x3000);
+    f.put(0x1400, &[0xc3]);
+    for n in 0..1025 {
+        f.ptr(0x3000 + 4 * n, 0x1400);
+    }
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(out.usage.bounds["jump_entries_per_table"].bound);
+}
+#[test]
+fn shared_round_64_cut_has_the_same_candidates_as_lab() {
+    let mut f = Fixture::new();
+    for n in 0..70 {
+        let at = 0x1000 + 8 * n;
+        f.branch(at, 0xe8, at + 8);
+        f.put(at + 5, &[0xc3]);
+    }
+    f.put(0x1000 + 8 * 70, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(out.usage.bounds["promotion_rounds"].bound);
+}
+#[test]
+fn strict_funcinfo_scope_exhaustion_has_the_same_cut_point_as_lab() {
+    let f = Fixture::cxx();
+    let out = compare_lab(&f, &[0x1000], None, MAX_SCOPE_RECORDS_PER_IMAGE - 1);
+    assert!(out.usage.bounds["scope_records"].bound);
+}
+#[test]
+fn auxiliary_charge_stages_are_observed_not_redecoded_by_the_runner() {
+    let mut f = Fixture::cxx();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    for stage in ["scan", "R3", "R4", "touches_fs", "anchored_mov"] {
+        assert!(
+            out.usage.auxiliary_visits.get(stage).copied().unwrap_or(0) > 0,
+            "missing {stage}"
+        );
+    }
+    assert!(out.usage.auxiliary_bytes["anchored_mov"] >= 5);
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.put(0x100a, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert!(out.usage.auxiliary_bytes["following"] >= 5);
+}
+#[test]
+fn shared_per_walk_byte_ceiling_has_the_lab_cut_point() {
+    let len = MAX_FUNCTION_DECODE_BYTES as usize + 64;
+    let mut code = vec![0x90; len];
+    let target = 0x1000 + len as u32 - 1;
+    code[0] = 0xe8;
+    code[1..5].copy_from_slice(&(target - 0x1005).to_le_bytes());
+    code[len - 1] = 0xc3;
+    let data_rva = (0x1000 + len as u32).next_multiple_of(0x1000);
+    let reloc_rva = data_rva + 0x1000;
+    let mut rel = Vec::new();
+    rel.extend(data_rva.to_le_bytes());
+    rel.extend(12u32.to_le_bytes());
+    rel.extend([0, 0x30, 0, 0]);
+    let image = test_image::build(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code),
+            (".rdata", data_rva, test_image::RDATA, vec![0; 4]),
+            (".reloc", reloc_rva, test_image::RDATA, rel.clone()),
+        ],
+        &[(5, reloc_rva, rel.len() as u32)],
+        0x1000,
+    );
+    let mut budget = Budget::for_image(&image);
+    let out = discover(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut budget,
+        &Checkpoint::never(),
+    );
+    let expected = lab(&image, &[0x1000], None, 0);
+    assert_eq!(decisions(&out), lab_decisions(&expected));
+    assert_eq!(budget.decoded, expected.decoded);
+    assert!(out.usage.bounds["walk_bytes"].bound);
+}
+#[test]
+fn malformed_iat_read_is_named_instead_of_silently_disabling_r4() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x25]);
+    f.ptr(0x1202, 0x3da0);
+    f.word(0x3d00, 0xffff_f000);
+    f.word(0x3d0c, 0xffff_e000);
+    f.word(0x3d10, 0x3da0);
+    let out = f.run(&[0x1000]);
+    assert!(
+        out.diagnostics
+            .entries
+            .iter()
+            .any(|d| d.message.contains("loader_written failed") && d.message.contains("R4"))
+    );
+}
+
+/// Full byte-level calls: the same 1500 distinct slide entries, reached from
+/// either 1500 or20000 sites. The separate geometry case scales to20000
+/// distinct owners without constructing the lab's quadratic pair matrix.
+#[test]
+fn nop_slide_1500_and_20000_call_sites_equal_lab_without_a_cut() {
+    for calls in [1500u32, 20000] {
+        let sled = 0x20000u32;
+        let mut code = vec![0xcc; 0x22000];
+        for n in 0..calls {
+            let at = 0x1000 + 5 * n;
+            let index = (at - 0x1000) as usize;
+            code[index] = 0xe8;
+            code[index + 1..index + 5].copy_from_slice(&(sled + n % 1500 - at - 5).to_le_bytes());
+        }
+        code[(5 * calls) as usize] = 0xc3;
+        code[(sled - 0x1000) as usize..(sled - 0x1000 + 1500) as usize].fill(0x90);
+        code[(sled - 0x1000 + 1500) as usize] = 0xc3;
+        let rel = [0, 0, 3, 0, 12, 0, 0, 0, 0, 0x30, 0, 0];
+        let image = test_image::build(
+            false,
+            &[
+                (".text", 0x1000, test_image::CODE, code),
+                (".rdata", 0x30000, test_image::RDATA, vec![0; 4]),
+                (".reloc", 0x31000, test_image::RDATA, rel.to_vec()),
+            ],
+            &[(5, 0x31000, 12)],
+            0x1000,
+        );
+        let out = discover(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+        );
+        let frozen = lab(&image, &[0x1000], None, 0);
+        assert_eq!(decisions(&out), lab_decisions(&frozen));
+        assert_eq!(accepted(&out), BTreeSet::from([sled]));
+        assert!(
+            out.candidates
+                .iter()
+                .all(|c| c.reason == Reason::InsideBody { owner: sled })
+        );
+        assert!(
+            !out.usage.bounds["instruction_visits"].bound
+                && !out.usage.bounds["relation_visits"].bound
+        );
+    }
+}
+
+#[test]
+fn exact_independent_budget_use_is_not_reported_as_a_cut() {
+    let work = Work {
+        instruction_limit: 1,
+        relation_limit: 1,
+        ..Work::new()
+    };
+    assert!(work.instruction());
+    assert!(work.relation());
+    assert!(!work.cut.get());
+    assert!(!work.instruction_cut.get() && !work.relation_cut.get());
+    assert!(!work.instruction());
+    assert!(work.instruction_cut.get());
+    assert!(!work.relation_cut.get());
+}
+#[cfg(feature = "serde")]
+#[test]
+fn build_trace_is_not_a_serialized_or_fingerprinted_fact() {
+    let image = Fixture::new().image(true);
+    let map = FunctionMap::of(&image, None);
+    assert!(map.x86_discovery_trace().is_some());
+    let restored: FunctionMap =
+        serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
+    assert!(restored.x86_discovery_trace().is_none());
+    assert_eq!(map, restored);
+    assert_eq!(map.fingerprint(), restored.fingerprint());
+}
+
+#[test]
+fn a_finished_walk_in_an_unfinished_round_is_not_a_settled_decision() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.branch(0x1005, 0xe8, 0x1300);
+    f.put(0x100a, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    f.put(0x1300, &[0x90; 200]);
+    f.put(0x13c8, &[0xc3]);
+    let image = f.image(true);
+    let work = Rc::new(Work {
+        instruction_limit: 60,
+        ..Work::new()
+    });
+    let out = discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.cut.get());
+    assert!(accepted(&out).is_empty());
+    assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
+    assert_eq!(reason(&out, 0x1300), Some(Reason::NotJudged));
+}
+#[test]
+fn relation_storage_cut_is_local_in_entry_units() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1100);
+    f.put(0x1005, &[0xc3]);
+    f.branch(0x1100, 0xe8, 0x1200);
+    f.put(0x1105, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let image = f.image(true);
+    let mut found = false;
+    for limit in 1..80 {
+        let work = Rc::new(Work {
+            entry_limit: limit,
+            ..Work::new()
+        });
+        let out = discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        assert!(work.entries_peak.get() <= limit);
+        if work.entry_cut.get() && accepted(&out).contains(&0x1100) {
+            assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
+            assert!(out.usage.bounds["relation_entries"].bound);
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "storage exhaustion must preserve an earlier complete decision"
+    );
+}
+
+#[test]
+fn discovered_import_evidence_does_not_turn_into_an_oracle_seed() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xff, 0x25]);
+    f.ptr(0x1202, 0x3da0);
+    for (at, value) in [
+        (0x3d00, 0x3d80),
+        (0x3d0c, 0x3d50),
+        (0x3d10, 0x3da0),
+        (0x3d80, 0x8000_0001),
+        (0x3da0, 0x8000_0001),
+    ] {
+        f.word(at, value);
+    }
+    f.data[0xd50..0xd5d].copy_from_slice(b"kernel32.dll\0");
+    f.word(0x3c08, 0xffff_f000);
+    let mut file = f.file(true);
+    // A separate malformed TLS directory makes loader_written fail, while
+    // the independent import reader can still enrich a discovered thunk.
+    let slot = 0x58 + 0x60 + 9 * 8;
+    file[slot..slot + 4].copy_from_slice(&0x3c00u32.to_le_bytes());
+    file[slot + 4..slot + 8].copy_from_slice(&24u32.to_le_bytes());
+    let image = PeImage::load(&file).unwrap();
+    let map = FunctionMap::of(&image, None);
+    let thunk = map
+        .functions()
+        .iter()
+        .find(|f| f.start == 0x1200)
+        .expect("R4 failure is diagnostic, not a fabricated IAT judgement");
+    assert!(
+        thunk
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::DirectCall { .. }))
+    );
+    assert!(
+        thunk
+            .evidence
+            .iter()
+            .any(|e| matches!(e, Evidence::ImportThunk { .. }))
+    );
+    let trace = map.x86_discovery_trace().unwrap();
+    assert!(!trace.seeds.contains_key(&0x1200));
+    assert!(trace.seeds.contains_key(&0x1000));
+}
+
+#[test]
+fn exact_scope_quota_end_does_not_fabricate_a_global_cut() {
+    let mut f = Fixture::new();
+    f.push(0x1000, 0x3000);
+    f.branch(0x1005, 0xe8, 0x1700);
+    f.put(0x100a, &[0xc3]);
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    f.put(0x1400, &[0xc3]);
+    for n in 0..64 {
+        f.word(0x3010 + 12 * n, 0xffff_fffe);
+        f.ptr(0x3018 + 12 * n, 0x1400);
+    }
+    let out = compare_lab(&f, &[0x1000], None, MAX_SCOPE_RECORDS_PER_IMAGE - 64);
+    assert_eq!(out.usage.scope_visits, MAX_SCOPE_RECORDS_PER_IMAGE);
+    assert!(!out.usage.bounds["scope_records"].bound);
+    assert!(out.diagnostics.by_code("PE0372").is_empty());
+}
+
+#[test]
+fn demoted_lower_owner_cannot_name_another_targets_refusal() {
+    let mut f = Fixture::new();
+    for (site, target) in [
+        (0x1000, 0x1100),
+        (0x1005, 0x1200),
+        (0x100a, 0x1300),
+        (0x100f, 0x1400),
+    ] {
+        f.branch(site, 0xe8, target);
+    }
+    f.put(0x1014, &[0xc3]);
+    f.put(0x1100, &[0x90]);
+    f.branch(0x1101, 0xe9, 0x11ff);
+    f.put(0x11ff, &[0xb8]);
+    f.put(0x1200, &[0x0f, 0x85]);
+    f.put(0x1202, &(0x1400u32 - 0x1206).to_le_bytes());
+    f.put(0x1206, &[0xc3]);
+    f.put(0x1300, &[0x0f, 0x85]);
+    f.put(0x1302, &(0x1400u32 - 0x1306).to_le_bytes());
+    f.put(0x1306, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    let out = compare_lab(&f, &[0x1000], None, 0);
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::InsideBody { owner: 0x1300 })
+    );
+    assert!(!accepted(&out).contains(&0x1200));
 }

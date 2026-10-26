@@ -9,86 +9,103 @@ use std::io::Write;
 use std::path::Path;
 
 #[cfg(feature = "serde")]
+fn seed_function(start: u32, evidence: &[Evidence]) -> Value {
+    json!({"start":start,"extent":null,"fragments":[],
+        "name":rdex::function_map::Name::Synthetic,
+        "source":rdex::function_map::NameSource::Address,
+        "aliases":[],"evidence":evidence,"code":rdex::function_map::FunctionCode::Native})
+}
+
+#[cfg(feature = "serde")]
 pub(super) fn seed_map(map: &FunctionMap) -> anyhow::Result<FunctionMap> {
     if map.is_64_bit() {
         return Ok(map.clone());
     }
+    let trace = map
+        .x86_discovery_trace()
+        .ok_or_else(|| anyhow::anyhow!("a fresh pre-discovery seed trace is required"))?;
     let mut wire = serde_json::to_value(map)?;
-    let functions = wire["functions"]
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("map functions are not an array"))?;
-    functions.retain(|f| {
-        f["evidence"].as_array().is_some_and(|es| {
-            es.iter()
-                .any(|e| e.get("DirectCall").is_none() && e.get("RelocatedPointer").is_none())
-        })
-    });
+    // Construct roots from the table captured before discovery. No start or
+    // evidence from the post-discovery function rows can become an oracle seed.
+    wire["functions"] = json!(
+        trace
+            .seeds
+            .iter()
+            .map(|(&start, evidence)| seed_function(start, evidence))
+            .collect::<Vec<_>>()
+    );
     wire["candidates"] = json!([]);
     Ok(serde_json::from_value(wire)?)
 }
-
 #[cfg(not(feature = "serde"))]
 pub(super) fn seed_map(map: &FunctionMap) -> anyhow::Result<FunctionMap> {
     if map.is_64_bit() {
         return Ok(map.clone());
     }
-    anyhow::bail!("the frozen-laboratory comparison requires a build with --features serde")
+    anyhow::bail!("frozen comparison requires --features serde")
 }
 
 fn kinds(evidence: &[Evidence]) -> BTreeSet<String> {
     evidence.iter().map(super::kind_of).collect()
 }
 
-fn reason(reason: CandidateReason) -> (String, &'static str) {
+fn reason(reason: CandidateReason) -> String {
     use CandidateReason::*;
     match reason {
-        Unproven => ("Unproven".into(), "support/domain"),
-        InsideBody { owner } => (format!("InsideBody({owner})"), "R1"),
-        ProposerDemoted { proposer } => (format!("ProposerDemoted({proposer})"), "support/domain"),
-        ScopeFunclet { owner } => (format!("ScopeFunclet({owner})"), "R2"),
-        JumpThunkTarget { target } => (format!("JumpThunkTarget({target})"), "R3"),
-        ImportThunk { iat_rva } => (format!("ImportThunk({iat_rva})"), "R4"),
-        Overlap { instruction } => (format!("Overlap({instruction})"), "R5"),
-        BodyInconsistent { at } => (format!("BodyInconsistent({at})"), "R6/R9"),
-        NotJudged => ("NotJudged".into(), "R7"),
-        NotInGuardTable => ("NotInGuardTable".into(), "R8"),
-        NoRelocations => ("NoRelocations".into(), "support/domain"),
-        MachineNotI386 => ("MachineNotI386".into(), "support/domain"),
-        Data => ("Data".into(), "R1"),
-        _ => (format!("{reason:?}"), "unknown"),
+        InsideBody { owner } => format!("InsideBody({owner})"),
+        ProposerDemoted { proposer } => format!("ProposerDemoted({proposer})"),
+        ScopeFunclet { owner } => format!("ScopeFunclet({owner})"),
+        JumpThunkTarget { target } => format!("JumpThunkTarget({target})"),
+        ImportThunk { iat_rva } => format!("ImportThunk({iat_rva})"),
+        Overlap { instruction } => format!("Overlap({instruction})"),
+        BodyInconsistent { at } => format!("BodyInconsistent({at})"),
+        other => format!("{other:?}"),
     }
 }
 
-/// S2 has only DirectCall proposals, so BodyInconsistent can arise from an
-/// invalid decode, an R9 violation, or instruction overlap. The offending
-/// bytes distinguish these without a second public reason vocabulary.
-fn body_rule(image: &PeImage, reloc: &BTreeSet<u32>, at: u32) -> &'static str {
-    use iced_x86::{Decoder, DecoderOptions};
-    let end = (at as usize).saturating_add(15).min(image.image().len());
-    let Some(bytes) = image.image().get(at as usize..end) else {
-        return "R6(a)";
-    };
-    let mut decoder = Decoder::with_ip(
-        32,
-        &bytes,
-        image.base().saturating_add(u64::from(at)),
-        DecoderOptions::NONE,
-    );
-    let instruction = decoder.decode();
-    if instruction.is_invalid() {
-        return "R6(a)";
-    }
-    let offsets = decoder.get_constant_offsets(&instruction);
-    for &site in reloc.range(at.saturating_sub(3)..at.saturating_add(instruction.len() as u32)) {
-        if !(site == at.saturating_add(offsets.immediate_offset() as u32)
-            && offsets.immediate_size() == 4)
-            && !(site == at.saturating_add(offsets.displacement_offset() as u32)
-                && offsets.displacement_size() == 4)
+#[derive(Clone, Default)]
+struct View {
+    starts: BTreeMap<u32, BTreeSet<String>>,
+    candidates: BTreeMap<u32, String>,
+    rules: BTreeMap<u32, &'static str>,
+    seeds: BTreeMap<u32, BTreeSet<String>>,
+}
+fn compare_views(expected: &View, actual: &View) -> Vec<Value> {
+    fn field<T: serde::Serialize + PartialEq>(
+        kind: &str,
+        want: &BTreeMap<u32, T>,
+        got: &BTreeMap<u32, T>,
+        out: &mut Vec<Value>,
+    ) {
+        for at in want
+            .keys()
+            .chain(got.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
         {
-            return "R9";
+            if want.get(&at) != got.get(&at) {
+                out.push(
+                    json!({"rva":at,"kind":kind,"expected":want.get(&at),"actual":got.get(&at)}),
+                );
+            }
         }
     }
-    "R6(b)"
+    let mut differences = Vec::new();
+    field(
+        "start/evidence",
+        &expected.starts,
+        &actual.starts,
+        &mut differences,
+    );
+    field(
+        "candidate/reason",
+        &expected.candidates,
+        &actual.candidates,
+        &mut differences,
+    );
+    field("rule", &expected.rules, &actual.rules, &mut differences);
+    field("seed", &expected.seeds, &actual.seeds, &mut differences);
+    differences
 }
 
 fn row(map: &FunctionMap, sample: &Sample, truth: &Truth) -> Value {
@@ -103,7 +120,7 @@ fn row(map: &FunctionMap, sample: &Sample, truth: &Truth) -> Value {
     let inferred: BTreeSet<_> = starts.difference(&proven).copied().collect();
     let mut candidates = BTreeMap::<String, usize>::new();
     for c in map.candidates() {
-        let (name, _) = reason(c.reason);
+        let name = reason(c.reason);
         *candidates
             .entry(name.split('(').next().unwrap_or(&name).to_owned())
             .or_default() += 1;
@@ -154,67 +171,104 @@ pub(super) fn measure(
             .iter()
             .map(|f| (f.start, kinds(&f.evidence)))
             .collect::<BTreeMap<_, _>>();
-        for at in expected
-            .keys()
-            .chain(actual.keys())
-            .copied()
-            .collect::<BTreeSet<_>>()
-        {
-            if expected.get(&at) != actual.get(&at) {
-                differences.push(json!({"rva":at,"kind":"start/evidence","expected":expected.get(&at),"actual":actual.get(&at)}));
-            }
-        }
-        let (blocks, _) = rdex::pe_relocations::relocation_blocks(image).unwrap_or_default();
-        let reloc: BTreeSet<_> = blocks
-            .into_iter()
-            .flat_map(|block| {
-                block.entries.into_iter().filter_map(move |(kind, offset)| {
-                    (kind == 3)
-                        .then(|| block.page_rva.checked_add(u32::from(offset)))
-                        .flatten()
-                })
-            })
-            .filter(|&site| {
-                image.is_code_rva(site)
-                    && image
-                        .image()
-                        .stretch_at(site as usize)
-                        .is_some_and(|(present, _)| present)
-            })
-            .collect();
-        let candidates = map
-            .candidates()
+        let trace = map
+            .x86_discovery_trace()
+            .ok_or_else(|| anyhow::anyhow!("library build trace missing"))?;
+        let oracle_seeds = seeds
+            .functions()
             .iter()
-            .map(|c| {
-                let mut mapped = reason(c.reason);
-                if let CandidateReason::BodyInconsistent { at } = c.reason {
-                    mapped.1 = body_rule(image, &reloc, at);
-                }
-                (c.start, mapped)
-            })
+            .map(|f| (f.start, kinds(&f.evidence)))
             .collect::<BTreeMap<_, _>>();
-        for at in oracle
-            .refused
+        let actual_seeds = trace
+            .seeds
             .keys()
-            .chain(candidates.keys())
-            .copied()
-            .collect::<BTreeSet<_>>()
-        {
-            let wanted = oracle.refused.get(&at).map(|r| format!("{r:?}"));
-            let got = candidates.get(&at).map(|r| r.0.clone());
-            let rule = oracle.rule.get(&at).copied();
-            let rule_matches = candidates.get(&at).is_some_and(|r| Some(r.1) == rule);
-            if wanted != got || !rule_matches {
-                differences.push(
-                    json!({"rva":at,"kind":"candidate/reason/rule","expected":wanted,"actual":got,
-                    "expected_rule":rule,"actual_rule":candidates.get(&at).map(|r|r.1)}),
-                );
-            }
-        }
+            .filter_map(|at| actual.get(at).map(|kinds| (*at, kinds.clone())))
+            .collect();
+        let wanted = View {
+            starts: expected.clone(),
+            candidates: oracle
+                .refused
+                .iter()
+                .map(|(&at, r)| (at, format!("{r:?}")))
+                .collect(),
+            rules: oracle.rule.clone(),
+            seeds: oracle_seeds,
+        };
+        let got = View {
+            starts: actual,
+            candidates: map
+                .candidates()
+                .iter()
+                .map(|c| (c.start, reason(c.reason)))
+                .collect(),
+            rules: trace.rules.clone(),
+            seeds: actual_seeds,
+        };
+        differences = compare_views(&wanted, &got);
+        result["bounds"] = json!(
+            trace
+                .bounds
+                .iter()
+                .map(|(name, b)| (
+                    *name,
+                    json!({"used":b.used,"limit":b.limit,"bound":b.bound})
+                ))
+                .collect::<BTreeMap<_, _>>()
+        );
+        result["scan_scope_cpp_eh4"] = json!(trace.scan_scope);
+        result["scope_visits"] = json!(trace.scope_visits);
+        result["l1_collisions"] = json!(trace.l1_collisions);
+        result["relation_entries"] = json!(trace.relation_entries);
+        result["table_slot_reads"] = json!(trace.table_slot_reads);
+        result["seed_count"] = json!(trace.seeds.len());
         result["oracle_starts"] = json!(expected.len());
         result["oracle_candidates"] = json!(oracle.refused.len());
         result["oracle_max_table"] = json!(oracle.max_table);
         result["oracle_ceilings"] = json!(oracle.ceilings);
+        result["oracle_accounting"] = json!({"decoded":oracle.decoded,"budget":oracle.budget,
+            "scope_visits":oracle.scope_records_read,"rounds":oracle.rounds,"cut_walks":oracle.cut_walks});
+        for (name, expected, actual) in [
+            (
+                "decode_bytes",
+                oracle.decoded,
+                trace.bounds["decode_bytes"].used,
+            ),
+            (
+                "scope_records",
+                oracle.scope_records_read,
+                trace.scope_visits,
+            ),
+            (
+                "rounds",
+                oracle.rounds as u64,
+                trace.bounds["promotion_rounds"].used,
+            ),
+        ] {
+            if expected != actual {
+                differences.push(json!({"kind":"shared_accounting","bound":name,"expected":expected,"actual":actual}));
+            }
+        }
+    }
+    if let Some(trace) = map.x86_discovery_trace() {
+        result["bounds"] = json!(
+            trace
+                .bounds
+                .iter()
+                .map(|(name, b)| (
+                    *name,
+                    json!({"used":b.used,"limit":b.limit,"bound":b.bound})
+                ))
+                .collect::<BTreeMap<_, _>>()
+        );
+        result["scan_scope_cpp_eh4"] = json!(trace.scan_scope);
+        result["scope_visits"] = json!(trace.scope_visits);
+        result["scan_spending"] = json!(trace.scan_spending);
+        result["auxiliary_bytes"] = json!(trace.auxiliary_bytes);
+        result["auxiliary_visits"] = json!(trace.auxiliary_visits);
+        result["l1_collisions"] = json!(trace.l1_collisions);
+        result["relation_entries"] = json!(trace.relation_entries);
+        result["table_slot_reads"] = json!(trace.table_slot_reads);
+        result["seed_count"] = json!(trace.seeds.len());
     }
     result["differences"] = json!(differences);
     let mut file = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(path)?);
@@ -228,4 +282,97 @@ pub(super) fn measure(
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn control() -> View {
+        View {
+            starts: BTreeMap::from([
+                (0x1000, BTreeSet::from(["seed".into()])),
+                (0x1200, BTreeSet::from(["direct call".into()])),
+            ]),
+            candidates: BTreeMap::from([(0x1400, "NoRelocations".into())]),
+            rules: BTreeMap::new(),
+            seeds: BTreeMap::from([(0x1000, BTreeSet::from(["seed".into()]))]),
+        }
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn seed_wire_rows_roundtrip_the_real_enum_shapes() {
+        let evidence = vec![Evidence::Seed(rdex::pe_seeds::EntryKind::DllMain)];
+        let function: rdex::function_map::Function =
+            serde_json::from_value(seed_function(0x1000, &evidence)).unwrap();
+        assert_eq!(function.start, 0x1000);
+        assert_eq!(function.evidence, evidence);
+        assert_eq!(function.name, rdex::function_map::Name::Synthetic);
+        assert_eq!(function.source, rdex::function_map::NameSource::Address);
+    }
+    #[test]
+    fn equality_adapter_control_is_exact() {
+        let v = control();
+        assert!(compare_views(&v, &v).is_empty());
+    }
+    #[test]
+    fn equality_adapter_reports_injected_start() {
+        let v = control();
+        let mut other = v.clone();
+        other.starts.remove(&0x1200);
+        assert!(
+            compare_views(&v, &other)
+                .iter()
+                .any(|x| x["rva"] == 0x1200 && x["kind"] == "start/evidence")
+        );
+    }
+    #[test]
+    fn equality_adapter_reports_injected_evidence() {
+        let v = control();
+        let mut other = v.clone();
+        other
+            .starts
+            .get_mut(&0x1200)
+            .unwrap()
+            .insert("import thunk".into());
+        assert!(
+            compare_views(&v, &other)
+                .iter()
+                .any(|x| x["rva"] == 0x1200 && x["kind"] == "start/evidence")
+        );
+    }
+    #[test]
+    fn equality_adapter_reports_injected_reason() {
+        let v = control();
+        let mut other = v.clone();
+        other.candidates.insert(0x1400, "Unproven".into());
+        assert!(
+            compare_views(&v, &other)
+                .iter()
+                .any(|x| x["kind"] == "candidate/reason")
+        );
+    }
+    #[test]
+    fn equality_adapter_reports_injected_rule_including_absent_domain_rule() {
+        let v = control();
+        let mut other = v.clone();
+        other.rules.insert(0x1400, "support/domain");
+        assert!(
+            compare_views(&v, &other)
+                .iter()
+                .any(|x| x["kind"] == "rule")
+        );
+    }
+    #[test]
+    fn equality_adapter_reports_injected_seed() {
+        let v = control();
+        let mut other = v.clone();
+        other
+            .seeds
+            .insert(0x1200, BTreeSet::from(["import thunk".into()]));
+        assert!(
+            compare_views(&v, &other)
+                .iter()
+                .any(|x| x["kind"] == "seed")
+        );
+    }
 }
