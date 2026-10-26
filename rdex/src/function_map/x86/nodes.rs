@@ -1,9 +1,26 @@
 //! Dense, stable node ids. Address order remains the externally visible order.
+//! Rows never move: a row is indexed by its id, and a separate id vector keeps
+//! address order. New ids are sorted alone and merged into that vector, so a
+//! round with k admissions costs O(k log k + N) word moves, never a row move.
 use super::*;
+
+/// Independent change journals. Each consumer drains its own: one consumer
+/// draining cannot lose an edit that another one still needs.
+pub(super) const VIEWS: usize = 0;
+pub(super) const PUBLISH: usize = 1;
+/// Edited since the last local reason pass restored or recomputed the node.
+pub(super) const REASON: usize = 2;
+/// Edited since the last viable pass.
+pub(super) const VIABLE: usize = 3;
+/// Edited since support pass 1 (resp. 2) last read its reach input.
+pub(super) const REACH: [usize; 2] = [4, 5];
+/// Edited since the last call-evidence refresh of either support pass.
+pub(super) const CALL: usize = 6;
+const JOURNALS: usize = 7;
+const ALL: u8 = (1 << JOURNALS) - 1;
 
 pub(super) struct Slot {
     at: u32,
-    id: usize,
     node: Node,
     /// Last complete round; also the rollback value on a local work cut.
     published: Option<Node>,
@@ -12,23 +29,22 @@ pub(super) struct Slot {
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 #[derive(Default)]
 pub(super) struct Nodes {
-    // Point lookup only; iteration/range queries use the ordered dense rows.
+    // Point lookup only; iteration/range queries use the ordered id vector.
     index: AddressMap<usize>,
+    /// Indexed by id; one byte of journal membership bits per id.
     rows: Vec<Slot>,
-    positions: Vec<usize>,
-    admissions: bool,
+    marked: Vec<u8>,
+    /// Ids in address order; `order[..sorted]` is sorted, the rest is new.
+    order: Vec<usize>,
+    sorted: usize,
     generation: usize,
-    changes: Vec<usize>,
-    changed: Vec<bool>,
-    publish: Vec<usize>,
-    publishing: Vec<bool>,
+    journals: [Vec<usize>; JOURNALS],
 }
 #[cfg(any(test, rdex_x86_validation))]
 impl Clone for Slot {
     fn clone(&self) -> Self {
         Self {
             at: self.at,
-            id: self.id,
             node: self.node.clone(),
             published: self.published.clone(),
             generation: self.generation,
@@ -49,40 +65,42 @@ impl Nodes {
         self.id(*at).map(|id| self.by_id_mut(id))
     }
     pub fn by_id(&self, id: usize) -> &Node {
-        &self.rows[self.positions[id]].node
+        &self.rows[id].node
     }
     pub fn by_id_mut(&mut self, id: usize) -> &mut Node {
         self.note_id(id);
-        &mut self.rows[self.positions[id]].node
+        &mut self.rows[id].node
     }
     fn note_id(&mut self, id: usize) {
-        if !self.changed[id] {
-            self.changed[id] = true;
-            self.changes.push(id);
+        let marked = self.marked[id];
+        if marked == ALL {
+            return;
         }
-        if !self.publishing[id] {
-            self.publishing[id] = true;
-            self.publish.push(id);
+        for (journal, ids) in self.journals.iter_mut().enumerate() {
+            if marked & (1 << journal) == 0 {
+                ids.push(id);
+            }
         }
+        self.marked[id] = ALL;
     }
     pub fn note(&mut self, at: u32) {
         if let Some(id) = self.id(at) {
             self.note_id(id);
         }
     }
-    pub fn take_changes(&mut self) -> Vec<usize> {
-        let ids = std::mem::take(&mut self.changes);
+    /// Every id edited since this journal was last drained, each once.
+    pub fn drain(&mut self, journal: usize) -> Vec<usize> {
+        let ids = std::mem::take(&mut self.journals[journal]);
         for &id in &ids {
-            self.changed[id] = false;
+            self.marked[id] &= !(1 << journal);
         }
         ids
     }
-    pub fn row(&self, position: usize) -> (usize, u32) {
-        let s = &self.rows[position];
-        (s.id, s.at)
+    pub fn take_changes(&mut self) -> Vec<usize> {
+        self.drain(VIEWS)
     }
     pub fn edit(&mut self, id: usize, edit: impl FnOnce(&mut Node)) {
-        let node = &mut self.rows[self.positions[id]].node;
+        let node = &mut self.rows[id].node;
         let before = node.clone();
         edit(node);
         if *node != before {
@@ -90,11 +108,11 @@ impl Nodes {
         }
     }
     pub fn published(&self, at: u32) -> Option<&Node> {
-        self.id(at)
-            .and_then(|id| self.rows[self.positions[id]].published.as_ref())
+        self.id(at).and_then(|id| self.rows[id].published.as_ref())
     }
+    /// viable := accepted. Only an id edited since the last pass can differ.
     pub fn set_viable(&mut self, stride: &mut Stride<'_, '_>) {
-        for id in 0..self.len() {
+        for id in self.drain(VIABLE) {
             if stride.tick() {
                 break;
             }
@@ -104,9 +122,11 @@ impl Nodes {
                 self.by_id_mut(id).viable = value;
             }
         }
+        // This pass's own edits already hold viable == accepted.
+        self.drain(VIABLE);
     }
     pub fn address(&self, id: usize) -> u32 {
-        self.rows[self.positions[id]].at
+        self.rows[id].at
     }
     pub fn contains_key(&self, at: &u32) -> bool {
         self.index.contains_key(at)
@@ -116,20 +136,17 @@ impl Nodes {
             *self.by_id_mut(id) = node;
             return;
         }
-        let id = self.positions.len();
-        self.positions.push(self.rows.len());
+        let id = self.rows.len();
         self.index.insert(at, id);
         self.rows.push(Slot {
             at,
-            id,
             node,
             published: None,
             generation: 0,
         });
-        self.changed.push(false);
-        self.publishing.push(false);
+        self.marked.push(0);
+        self.order.push(id);
         self.note_id(id);
-        self.admissions = true;
     }
     pub fn get_or_insert(&mut self, at: u32) -> &mut Node {
         if !self.contains_key(&at) {
@@ -137,22 +154,44 @@ impl Nodes {
         }
         self.get_mut(&at).expect("just admitted node")
     }
-    /// New addresses are batched during the walk. Sort once at publication,
-    /// preserving ids through the position array; every subsequent round scan
-    /// is contiguous and ordered. No tree lookup per scanned node.
+    /// New addresses are batched during the walk. Sort only them at
+    /// publication and merge them into the ordered ids; ids never change.
     pub fn order(&mut self) {
-        if self.admissions {
-            self.rows.sort_unstable_by_key(|s| s.at);
-            for (position, slot) in self.rows.iter().enumerate() {
-                self.positions[slot.id] = position;
-            }
-            self.admissions = false;
+        if self.sorted == self.order.len() {
+            return;
         }
+        let rows = &self.rows;
+        let mut new = self.order.split_off(self.sorted);
+        new.sort_unstable_by_key(|&id| rows[id].at);
+        if self
+            .order
+            .last()
+            .is_some_and(|&last| rows[last].at < rows[new[0]].at)
+        {
+            self.order.extend(new);
+        } else {
+            let old = std::mem::take(&mut self.order);
+            let mut merged = Vec::with_capacity(old.len() + new.len());
+            let (mut a, mut b) = (old.into_iter().peekable(), new.into_iter().peekable());
+            while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
+                if rows[x].at < rows[y].at {
+                    merged.push(x);
+                    a.next();
+                } else {
+                    merged.push(y);
+                    b.next();
+                }
+            }
+            merged.extend(a);
+            merged.extend(b);
+            self.order = merged;
+        }
+        self.sorted = self.order.len();
     }
     pub fn begin(&mut self) {
         self.order();
-        for &id in &self.publish {
-            let slot = &mut self.rows[self.positions[id]];
+        for &id in &self.journals[PUBLISH] {
+            let slot = &mut self.rows[id];
             if slot.published.is_none() {
                 slot.published = Some(slot.node.clone());
             }
@@ -164,9 +203,8 @@ impl Nodes {
     pub fn finish(&mut self) -> bool {
         self.generation += 1;
         let mut changed = false;
-        for id in std::mem::take(&mut self.publish) {
-            self.publishing[id] = false;
-            let slot = &mut self.rows[self.positions[id]];
+        for id in self.drain(PUBLISH) {
+            let slot = &mut self.rows[id];
             if slot.published.as_ref() != Some(&slot.node) {
                 slot.published = Some(slot.node.clone());
                 slot.generation = self.generation;
@@ -207,31 +245,41 @@ impl Nodes {
     }
     #[cfg(any(test, rdex_x86_validation))]
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
-        self.rows.iter().map(|slot| &slot.at)
+        self.order.iter().map(|&id| &self.rows[id].at)
     }
+    /// Id order, not address order: every caller is per-node independent.
     #[cfg(any(test, rdex_x86_validation))]
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Node> {
         self.rows.iter_mut().map(|slot| &mut slot.node)
     }
     #[cfg(any(test, rdex_x86_validation))]
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &Node)> {
-        self.rows.iter().map(|slot| (&slot.at, &slot.node))
+        self.order.iter().map(|&id| {
+            let slot = &self.rows[id];
+            (&slot.at, &slot.node)
+        })
     }
     pub fn ids_in(&self, lo: u32, hi: u32) -> impl Iterator<Item = usize> + '_ {
-        let begin = self.rows.partition_point(|slot| slot.at < lo);
-        self.rows[begin..]
+        let order = &self.order[..self.sorted];
+        let begin = order.partition_point(|&id| self.rows[id].at < lo);
+        order[begin..]
             .iter()
-            .take_while(move |slot| slot.at < hi)
-            .map(|slot| slot.id)
+            .take_while(move |&&id| self.rows[id].at < hi)
+            .copied()
     }
 }
 impl<'a> IntoIterator for &'a Nodes {
     type Item = (&'a u32, &'a Node);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, Slot>, fn(&'a Slot) -> Self::Item>;
+    type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.rows.iter().map(|slot| (&slot.at, &slot.node))
+        Box::new(self.order.iter().map(|&id| {
+            let slot = &self.rows[id];
+            (&slot.at, &slot.node)
+        }))
     }
 }
+/// Id order, not address order: every caller is per-node independent. No
+/// journal is written; callers use it only after the last round.
 impl<'a> IntoIterator for &'a mut Nodes {
     type Item = (&'a u32, &'a mut Node);
     type IntoIter = std::iter::Map<std::slice::IterMut<'a, Slot>, fn(&'a mut Slot) -> Self::Item>;
@@ -266,12 +314,14 @@ mod tests {
         nodes.begin();
         let id = nodes.id(40).unwrap();
         nodes.insert(10, Node::default());
+        nodes.insert(30, Node::default());
         nodes.order();
         assert_eq!(nodes.address(id), 40);
         assert_eq!(
             nodes.iter().map(|(&at, _)| at).collect::<Vec<_>>(),
-            vec![10, 40]
+            vec![10, 30, 40]
         );
+        assert_eq!(nodes.ids_in(20, 41).count(), 2);
         assert!(nodes.finish()); // new admission
         nodes.begin();
         nodes.by_id_mut(id).accepted = true;
@@ -280,6 +330,27 @@ mod tests {
         nodes.begin();
         nodes.by_id_mut(id).viable = true;
         assert!(nodes.finish());
-        assert_eq!(nodes.rows[nodes.positions[id]].generation, 3);
+        assert_eq!(nodes.rows[id].generation, 3);
+        nodes.insert(50, Node::default());
+        nodes.insert(5, Node::default());
+        nodes.order();
+        assert_eq!(
+            nodes.iter().map(|(&at, _)| at).collect::<Vec<_>>(),
+            vec![5, 10, 30, 40, 50]
+        );
+    }
+    #[test]
+    fn each_journal_sees_every_edit_once_until_it_drains() {
+        let mut nodes = Nodes::default();
+        nodes.insert(10, Node::default());
+        nodes.insert(20, Node::default());
+        assert_eq!(nodes.drain(REASON), vec![0, 1]);
+        nodes.by_id_mut(1).accepted = true;
+        nodes.by_id_mut(1).call = true;
+        assert_eq!(nodes.drain(REASON), vec![1]);
+        assert!(nodes.drain(REASON).is_empty());
+        // Another consumer still sees both admissions and the edit.
+        assert_eq!(nodes.drain(CALL), vec![0, 1]);
+        assert_eq!(nodes.take_changes(), vec![0, 1]);
     }
 }

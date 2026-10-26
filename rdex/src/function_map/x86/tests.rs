@@ -781,15 +781,20 @@ fn a_call_chain_reaching_the_round_limit_is_named() {
 }
 
 #[test]
-fn both_bitmap_bits_are_live_and_round_clear_preserves_relocations() {
+fn round_stamps_expire_the_memo_and_preserve_relocations() {
     let image = Fixture::new().image(true);
     let checkpoint = Checkpoint::never();
     let mut bits = Bits::new(&image, &checkpoint);
-    bits.set(0x1000, 0);
-    bits.set(0x1000, 1);
-    bits.round(&checkpoint);
-    assert!(bits.get(0x1000, 0));
-    assert!(!bits.get(0x1000, 1));
+    bits.set(0x1000);
+    let mut decoded = Decoded::default();
+    let id = decoded.id(0x1000);
+    let hole = decoded.id(0x0800_0000);
+    decoded.set_memo(id);
+    decoded.set_memo(hole);
+    assert!(decoded.memo(id) && decoded.memo(hole));
+    decoded.next_round();
+    assert!(bits.get(0x1000));
+    assert!(!decoded.memo(id) && !decoded.memo(hole));
 }
 
 /// Lab: jump_table_consumption_late_owner_and_permutation_m7.

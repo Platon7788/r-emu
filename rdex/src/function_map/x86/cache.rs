@@ -172,6 +172,7 @@ mod tests {
     #[test]
     fn compact_size_and_consumed_fields() {
         assert_eq!(std::mem::size_of::<Facts>(), 24);
+        assert_eq!(std::mem::size_of::<Entry>(), 40);
         for bytes in [
             vec![0xe8, 1, 0, 0, 0],
             vec![0xff, 0x24, 0x85, 0, 0x20, 0x40, 0],
@@ -197,20 +198,53 @@ mod tests {
 /// contain four-byte ids; compact entries hold decode facts and generation
 /// stamps. The hint is an index, never a pointer into a growing Vec. All pages
 /// and entries come from observed RVAs, never declared image/section counts.
-#[derive(Default)]
+///
+/// An entry is 40 bytes (asserted). Its count is bounded by the distinct
+/// addresses decoded or visited, which the shared decode allowance and the
+/// instruction-work bound already bound; a page is 1 KiB per 256 RVAs touched.
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Decoded {
     index: AddressMap<usize>,
     pages: Vec<(u32, Box<[u32; 256]>)>,
     hint: usize,
     entries: Vec<Entry>,
+    /// The current decode-memo round. An entry is memoised in this round iff
+    /// its stamp equals it: advancing the round expires every memo at once.
+    round: u32,
 }
+impl Default for Decoded {
+    fn default() -> Self {
+        Self {
+            index: AddressMap::default(),
+            pages: Vec::new(),
+            hint: 0,
+            entries: Vec::new(),
+            round: 1,
+        }
+    }
+}
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Entry {
     facts: Facts,
-    generation: usize,
-    mask: u16,
+    generation: u32,
     geometry: u32,
+    memo: u32,
+    mask: u16,
 }
 impl Decoded {
+    /// Expire every round memo; facts and walk stamps are kept.
+    pub fn next_round(&mut self) {
+        self.round += 1;
+    }
+    pub fn memo(&self, id: usize) -> bool {
+        self.entries[id].memo == self.round
+    }
+    pub fn set_memo(&mut self, id: usize) {
+        self.entries[id].memo = self.round;
+    }
+    pub fn id(&mut self, at: u32) -> usize {
+        self.slot(at)
+    }
     fn slot(&mut self, at: u32) -> usize {
         let page = at >> 8;
         if self.pages.get(self.hint).is_none_or(|p| p.0 != page) {
@@ -234,19 +268,19 @@ impl Decoded {
         self.entries.push(Entry {
             facts: unknown,
             generation: 0,
-            mask: 0,
             geometry: u32::MAX,
+            memo: 0,
+            mask: 0,
         });
         self.pages[self.hint].1[slot] =
             u32::try_from(id + 1).expect("instruction/candidate bounded cache");
         id
     }
-    pub fn instruction(
+    pub fn facts(
         &mut self,
-        at: u32,
+        id: usize,
         decode: impl FnOnce() -> Option<(Instruction, ConstantOffsets)>,
     ) -> Facts {
-        let id = self.slot(at);
         let entry = &mut self.entries[id];
         if entry.facts.len == u8::MAX {
             entry.facts = decode().map_or_else(Facts::invalid, |(i, o)| Facts::from_raw(i, o));
@@ -256,7 +290,7 @@ impl Decoded {
     pub fn visit(
         &mut self,
         at: u32,
-        generation: usize,
+        generation: u32,
         dominates: u16,
         bit: u16,
     ) -> Option<(bool, usize)> {

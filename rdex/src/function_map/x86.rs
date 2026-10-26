@@ -263,13 +263,12 @@ impl Work {
     }
 }
 
-/// Two live bits per present executable byte: HIGHLOW site and round memo.
-/// Holes do not allocate SizeOfImage bytes. Only attempted decodes in holes
-/// need a sparse memo, bounded by the image decode budget.
+/// One live bit per present executable byte: the HIGHLOW site. Holes do not
+/// allocate SizeOfImage bytes. The round decode memo is a stamp in the decode
+/// cache, so no per-round clear of these words is needed.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Bits {
-    runs: Vec<(u32, u32, Vec<[u64; 2]>)>,
-    holes: BTreeSet<u32>,
+    runs: Vec<(u32, u32, Vec<u64>)>,
 }
 impl Bits {
     fn new(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Self {
@@ -295,16 +294,13 @@ impl Bits {
                     runs.push((
                         (at + offset) as u32,
                         (at + offset + len) as u32,
-                        vec![[0; 2]; len.div_ceil(64)],
+                        vec![0; len.div_ceil(64)],
                     ));
                 }
             }
         }
         runs.sort_unstable_by_key(|r| r.0);
-        Self {
-            runs,
-            holes: BTreeSet::new(),
-        }
+        Self { runs }
     }
     /// One binary search, then a forward cursor even across sparse chunk edges.
     fn relocation_window(&self, lo: u32, hi: u32) -> u32 {
@@ -318,45 +314,32 @@ impl Bits {
                 && *start <= at
             {
                 let n = (at - start) as usize;
-                if words[n / 64][0] & (1 << (n % 64)) != 0 {
+                if words[n / 64] & (1 << (n % 64)) != 0 {
                     mask |= 1 << (at - lo);
                 }
             }
         }
         mask
     }
-    fn get(&self, at: u32, bit: usize) -> bool {
+    #[cfg(test)]
+    fn get(&self, at: u32) -> bool {
         let i = self.runs.partition_point(|run| run.1 <= at);
         self.runs.get(i).is_some_and(|(lo, _, words)| {
             at >= *lo && {
                 let n = (at - lo) as usize;
-                words[n / 64][bit] & (1 << (n % 64)) != 0
+                words[n / 64] & (1 << (n % 64)) != 0
             }
-        }) || (bit == 1 && self.holes.contains(&at))
+        })
     }
-    fn set(&mut self, at: u32, bit: usize) {
+    fn set(&mut self, at: u32) {
         let i = self.runs.partition_point(|run| run.1 <= at);
         if let Some((lo, hi, words)) = self.runs.get_mut(i)
             && *lo <= at
             && at < *hi
         {
             let n = (at - *lo) as usize;
-            words[n / 64][bit] |= 1 << (n % 64);
-        } else if bit == 1 {
-            self.holes.insert(at);
+            words[n / 64] |= 1 << (n % 64);
         }
-    }
-    fn round(&mut self, checkpoint: &Checkpoint<'_>) {
-        let mut stride = checkpoint.stride(cancel::PER_ITEM);
-        for (_, _, words) in &mut self.runs {
-            for word in words {
-                if stride.tick() {
-                    return;
-                }
-                word[1] = 0;
-            }
-        }
-        checkpoint.release(std::mem::take(&mut self.holes));
     }
 }
 
@@ -387,7 +370,7 @@ struct Engine<'a, 'c, 'p> {
     nodes: Nodes,
     views: Views,
     decoded: Decoded,
-    walk_generation: usize,
+    walk_generation: u32,
     components: Components,
     support: Support,
     judgement: Judgement,
@@ -520,12 +503,18 @@ impl Engine<'_, '_, '_> {
         if !self.work.instruction() {
             return None;
         }
-        let memo = self.bits.get(at, 1);
+        let id = self.decoded.id(at);
+        self.charged(id, at)
+    }
+    /// The memo/budget gate and the shared charge of one instruction whose
+    /// work unit was already taken; `id` is the decode entry of `at`.
+    fn charged(&mut self, id: usize, at: u32) -> Option<(Facts, Offsets)> {
+        let memo = self.decoded.memo(id);
         if !memo && self.budget.left < 15 {
             self.decode_cut = true;
             return None;
         }
-        let facts = self.decoded.instruction(at, || decode(self.image, at));
+        let facts = self.decoded.facts(id, || decode(self.image, at));
         #[cfg(any(test, rdex_x86_validation))]
         if self.validation_enabled {
             let raw = decode(self.image, at);
@@ -543,7 +532,7 @@ impl Engine<'_, '_, '_> {
             } else {
                 facts.len() as u64
             });
-            self.bits.set(at, 1);
+            self.decoded.set_memo(id);
         }
         facts.result()
     }
@@ -912,12 +901,19 @@ impl Engine<'_, '_, '_> {
                     }
                     break;
                 }
-                let Some((i, offsets)) = self.instruction(at) else {
+                // One entry lookup per visit: the visit's id also holds the
+                // decode facts and the round memo stamp.
+                let decoded = if self.work.instruction() {
+                    self.charged(visit_id, at)
+                } else {
+                    None
+                };
+                let Some((i, offsets)) = decoded else {
                     // A work refusal is a local cut even where another walk
                     // memoised this address in the same round.
                     if self.work.cut.get() {
                         body.cut = true;
-                    } else if self.bits.get(at, 1) {
+                    } else if self.decoded.memo(visit_id) {
                         if strong {
                             body.bad(at, "R6(a)");
                         }
@@ -1168,16 +1164,23 @@ impl Engine<'_, '_, '_> {
             return Vec::new();
         }
         self.judgement
-            .prepare(&self.nodes, &mut self.support.dirty, &mut self.stride);
+            .prepare(&self.nodes, &mut self.support, &mut self.stride);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Evidence, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        for position in 0..self.nodes.len() {
+        // Each node's local judgement is independent of every other node's.
+        // A node neither dirty nor edited since the last pass already holds
+        // what this pass would restore, so only those two journals are read.
+        let mut ids = self.nodes.drain(nodes::REASON);
+        ids.extend(self.support.take_dirty());
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
             if self.stride.tick() {
                 break;
             }
-            let (id, at) = self.nodes.row(position);
+            let at = self.nodes.address(id);
             self.nodes.edit(id, |node| {
                 if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
                     return;
@@ -1240,6 +1243,8 @@ impl Engine<'_, '_, '_> {
                 self.support.dirty[id] = false;
             });
         }
+        // This pass's own edits are exactly the restored or recomputed state.
+        self.nodes.drain(nodes::REASON);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Reason, clock);
         #[cfg(any(test, rdex_x86_validation))]
@@ -1275,7 +1280,10 @@ impl Engine<'_, '_, '_> {
             } else if self.work.cut.get() {
                 // Checked before the memo bit: a work cut is never R6(a).
                 Some(Reason::NotJudged)
-            } else if self.budget.decoded != before || self.bits.get(at, 1) {
+            } else if self.budget.decoded != before || {
+                let id = self.decoded.id(at);
+                self.decoded.memo(id)
+            } {
                 Some(Reason::BodyInconsistent { at })
             } else {
                 Some(Reason::NotJudged)
@@ -1645,7 +1653,7 @@ fn discover_with_work(
         if stride.tick() {
             break;
         }
-        bits.set(site, 0);
+        bits.set(site);
     }
     let mut e = Engine {
         #[cfg(any(test, rdex_x86_validation))]
@@ -1738,9 +1746,10 @@ fn discover_with_work(
         let phase_clock = e.round_profile.clock();
         e.rounds = round + 1;
         if round != 0 {
-            e.bits.round(checkpoint);
+            // One stamp advance expires the shared per-round decode memo.
             // Slot contents are immutable; keep positive and negative cache
-            // entries across rounds, unlike the shared per-round decode memo.
+            // entries across rounds, unlike that memo.
+            e.decoded.next_round();
         }
         e.nodes.begin();
         #[cfg(any(test, rdex_x86_validation))]
@@ -1790,14 +1799,18 @@ fn discover_with_work(
         e.round_profile.add(Phase::Walk, duration);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = e.round_profile.clock();
-        let mut marks = Vec::new();
-        for &slot in &e.table_slots {
-            if e.stride.tick() {
-                break;
+        // Slots only accumulate, and every new one is journaled for the next
+        // judgement: without one, the published intervals are unchanged.
+        if !e.judgement.data_slots.is_empty() {
+            let mut marks = Vec::new();
+            for &slot in &e.table_slots {
+                if e.stride.tick() {
+                    break;
+                }
+                marks.push((slot, slot.saturating_add(4)));
             }
-            marks.push((slot, slot.saturating_add(4)));
+            e.data = super::discovery::merged_under(marks, checkpoint);
         }
-        e.data = super::discovery::merged_under(marks, checkpoint);
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Data, clock);
         #[cfg(any(test, rdex_x86_validation))]

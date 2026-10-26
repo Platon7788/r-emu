@@ -282,8 +282,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             budget,
             nodes: self.nodes.clone(),
             views: self.views.clone(),
-            decoded: Decoded::default(),
-            walk_generation: 0,
+            decoded: self.decoded.clone(),
+            walk_generation: self.walk_generation,
             components: Components::default(),
             support: self.support.clone(),
             judgement: self.judgement.clone(),
@@ -441,7 +441,10 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 } else {
                     None
                 }
-            } else if self.budget.decoded != before || self.bits.get(at, 1) {
+            } else if self.budget.decoded != before || {
+                let id = self.decoded.id(at);
+                self.decoded.memo(id)
+            } {
                 Some(Reason::BodyInconsistent { at })
             } else {
                 Some(Reason::NotJudged)

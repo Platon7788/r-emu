@@ -22,14 +22,14 @@ pub(super) struct Judgement {
     pub data_slots: Vec<u32>,
 }
 impl Judgement {
-    pub fn prepare(&mut self, nodes: &Nodes, dirty: &mut [bool], stride: &mut Stride<'_, '_>) {
+    pub fn prepare(&mut self, nodes: &Nodes, support: &mut Support, stride: &mut Stride<'_, '_>) {
         self.local.resize_with(nodes.len(), || None);
         for at in self.pending.drain(..) {
             if stride.tick() {
                 break;
             }
             if let Some(id) = nodes.id(at) {
-                dirty[id] = true;
+                support.mark_dirty(id);
             }
         }
         for slot in self.data_slots.drain(..) {
@@ -37,7 +37,7 @@ impl Judgement {
                 break;
             }
             for id in nodes.ids_in(slot, slot.saturating_add(4)) {
-                dirty[id] = true;
+                support.mark_dirty(id);
             }
         }
     }
