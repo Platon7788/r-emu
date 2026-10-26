@@ -15,7 +15,7 @@ pub(super) struct Support {
     pub demoted: Vec<u32>,
     indexed: usize,
     edges: usize,
-    /// Incoming owners of each target, kept sorted by owner address on insert.
+    /// Incoming owners of each target, unordered and without repeats.
     incoming: Vec<Vec<usize>>,
     new_targets: Vec<usize>,
     reach: [Reach; 2],
@@ -80,12 +80,12 @@ impl Support {
             self.evidence[target] = true;
             self.proposer[target] = self.proposer[target].min(p.owner);
             self.outgoing[owner].push(target);
-            // Sorted insert by owner address: a popular target's list is never
-            // re-sorted as a whole when one more caller arrives.
+            // Readers only ask whether any owner is reached or accepted, so
+            // the list is unordered. One owner's proposals are contiguous (a
+            // body is walked once), so a repeated owner is the last one.
             let list = &mut self.incoming[target];
-            let at = nodes.address(owner);
-            if let Err(i) = list.binary_search_by_key(&at, |&id| nodes.address(id)) {
-                list.insert(i, owner);
+            if list.last() != Some(&owner) {
+                list.push(owner);
             }
             self.edges += 1;
             owners.push(owner);
@@ -98,7 +98,7 @@ impl Support {
             }
             let targets = &mut self.outgoing[owner];
             let before = targets.len();
-            targets.sort_unstable_by_key(|&id| nodes.address(id));
+            targets.sort_unstable();
             targets.dedup();
             self.edges -= before - targets.len();
         }
