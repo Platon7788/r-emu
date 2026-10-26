@@ -1,0 +1,472 @@
+//! Sparse weak-component plans. Isolated live candidates never enter the
+//! adjacency: they have no decisions or SCC cost. Their count still contributes
+//! to the ORIGINAL global allowance. Cache storage is at most O(live): a denser
+//! graph uses the unchanged full pass, without retaining a partial index.
+//! Dependencies: a changed candidate affects its outgoing edges, old incoming
+//! owners and current incoming owners. New immutable bodies expose overlaps to
+//! that new owner; both directions are covered by the incoming join. Component
+//! signatures include all edges and table bits, so merges, removals and ties
+//! replace exactly their affected plans. Unchanged components retain the plan.
+use super::*;
+type Signature = Vec<(u32, bool, Vec<u32>)>;
+#[derive(Default)]
+pub(super) struct Components {
+    forward: BTreeMap<u32, BTreeSet<u32>>,
+    reverse: BTreeMap<u32, BTreeSet<u32>>,
+    edges: usize,
+    valid: bool,
+    plans: BTreeMap<Signature, Plan>,
+}
+#[derive(Clone)]
+struct Step {
+    owner: u32,
+    cycle: bool,
+    term: u64,
+}
+struct Plan {
+    steps: Vec<Step>,
+    demoted: BTreeMap<u32, u32>,
+    cycles: usize,
+}
+struct Sparse<'a> {
+    forward: &'a BTreeMap<u32, BTreeSet<u32>>,
+    reverse: BTreeMap<u32, Vec<u32>>,
+}
+impl<'a> Sparse<'a> {
+    fn new(forward: &'a BTreeMap<u32, BTreeSet<u32>>) -> Self {
+        let mut reverse = BTreeMap::<u32, Vec<u32>>::new();
+        for (&owner, targets) in forward {
+            for &target in targets {
+                reverse.entry(target).or_default().push(owner);
+            }
+        }
+        Self { forward, reverse }
+    }
+}
+impl Graph for Sparse<'_> {
+    fn keys(&self) -> Vec<u32> {
+        self.forward.keys().copied().collect()
+    }
+    fn targets(&self, owner: u32) -> Vec<u32> {
+        self.forward
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+    fn incoming(&self, target: u32) -> Vec<u32> {
+        self.reverse.get(&target).cloned().unwrap_or_default()
+    }
+    fn counts(&self, live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64) {
+        let mut counts: BTreeMap<_, _> = live.iter().map(|&at| (at, 0)).collect();
+        let mut edges = 0;
+        for to in self.forward.values() {
+            for at in to {
+                if let Some(n) = counts.get_mut(at) {
+                    *n += 1;
+                }
+                edges += 1;
+            }
+        }
+        (counts, edges)
+    }
+}
+fn plan(
+    live: &BTreeSet<u32>,
+    g: &Sparse<'_>,
+    tables: &BTreeSet<u32>,
+    checkpoint: &Checkpoint<'_>,
+) -> Plan {
+    let mut remaining = live.clone();
+    let (mut incoming, _) = g.counts(live);
+    let mut ready: BTreeSet<_> = incoming
+        .iter()
+        .filter_map(|(&at, &n)| (n == 0).then_some(at))
+        .collect();
+    let mut steps = Vec::new();
+    let mut demoted = BTreeMap::new();
+    let mut cycles = 0;
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    while !remaining.is_empty() && !stride.tick() {
+        let (owner, cycle, term) = if let Some(at) = ready.pop_first() {
+            if !remaining.contains(&at) {
+                continue;
+            }
+            (at, false, 0)
+        } else {
+            // Six possible global cycle calls require the full bounded pass.
+            // Cache only this fallback marker; never finish an unbounded plan.
+            if cycles == 5 {
+                cycles = 6;
+                break;
+            }
+            let mut work = u64::MAX;
+            let Some(at) = relations::source(&remaining, g, &mut stride, &mut work) else {
+                break;
+            };
+            cycles += 1;
+            (at, true, (u64::MAX - work) - 2 * g.forward.len() as u64)
+        };
+        steps.push(Step { owner, cycle, term });
+        let mut remove = vec![owner];
+        for target in g.targets_among(owner, &remaining) {
+            if target != owner && !tables.contains(&target) {
+                demoted.entry(target).or_insert(owner);
+                remove.push(target);
+            }
+        }
+        remove.retain(|at| {
+            ready.remove(at);
+            remaining.remove(at)
+        });
+        if remaining.is_empty() {
+            break;
+        }
+        for at in remove {
+            for target in g.targets_among(at, &remaining) {
+                if let Some(n) = incoming.get_mut(&target) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        ready.insert(target);
+                    }
+                }
+            }
+        }
+    }
+    let survivors: BTreeSet<_> = live
+        .iter()
+        .filter(|at| !demoted.contains_key(at) && !remaining.contains(at))
+        .copied()
+        .collect();
+    for (&target, owner) in &mut demoted {
+        for other in g.incoming_from(target, &survivors) {
+            *owner = (*owner).min(other);
+        }
+    }
+    Plan {
+        steps,
+        demoted,
+        cycles,
+    }
+}
+impl Components {
+    fn clear(&mut self) {
+        self.forward.clear();
+        self.reverse.clear();
+        self.plans.clear();
+        self.edges = 0;
+        self.valid = false;
+    }
+    fn update(
+        &mut self,
+        live: &BTreeSet<u32>,
+        g: &impl Graph,
+        changes: &[u32],
+        checkpoint: &Checkpoint<'_>,
+    ) -> bool {
+        let mut affected: BTreeSet<u32> = if self.valid {
+            changes.iter().copied().collect()
+        } else {
+            g.keys().into_iter().collect()
+        };
+        if self.valid {
+            for &at in changes {
+                if let Some(owners) = self.reverse.get(&at) {
+                    affected.extend(owners);
+                }
+                affected.extend(g.incoming(at));
+            }
+        }
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for owner in affected {
+            if stride.tick() {
+                self.clear();
+                return false;
+            }
+            if let Some(old) = self.forward.remove(&owner) {
+                self.edges -= old.len();
+                for target in old {
+                    if let Some(owners) = self.reverse.get_mut(&target) {
+                        owners.remove(&owner);
+                        if owners.is_empty() {
+                            self.reverse.remove(&target);
+                        }
+                    }
+                }
+            }
+            let to: BTreeSet<_> = if live.contains(&owner) {
+                g.targets(owner).into_iter().collect()
+            } else {
+                BTreeSet::new()
+            };
+            self.edges += to.len();
+            if self.edges > live.len() {
+                self.clear();
+                return false;
+            }
+            for &target in &to {
+                self.reverse.entry(target).or_default().insert(owner);
+            }
+            if !to.is_empty() {
+                self.forward.insert(owner, to);
+            }
+        }
+        self.valid = true;
+        true
+    }
+    pub fn select(
+        &mut self,
+        live: &BTreeSet<u32>,
+        g: &impl Graph,
+        tables: &BTreeSet<u32>,
+        changes: &[u32],
+        checkpoint: &Checkpoint<'_>,
+    ) -> relations::Selection {
+        if !self.update(live, g, changes, checkpoint) {
+            return relations::select(live, g, tables, checkpoint);
+        }
+        let mut seen = BTreeSet::new();
+        let mut current = BTreeMap::new();
+        let mut old = std::mem::take(&mut self.plans);
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for &root in self.forward.keys() {
+            if seen.contains(&root) {
+                continue;
+            }
+            let mut members = BTreeSet::new();
+            let mut stack = vec![root];
+            while let Some(at) = stack.pop() {
+                if stride.tick() {
+                    self.clear();
+                    return relations::select(live, g, tables, checkpoint);
+                }
+                if !seen.insert(at) {
+                    continue;
+                }
+                members.insert(at);
+                stack.extend(self.forward.get(&at).into_iter().flatten().copied());
+                stack.extend(self.reverse.get(&at).into_iter().flatten().copied());
+            }
+            let signature: Vec<_> = members
+                .iter()
+                .map(|&at| {
+                    (
+                        at,
+                        tables.contains(&at),
+                        self.forward
+                            .get(&at)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let p = old.remove(&signature).unwrap_or_else(|| {
+                let edges: BTreeMap<_, _> = members
+                    .iter()
+                    .filter_map(|&at| self.forward.get(&at).map(|to| (at, to.clone())))
+                    .collect();
+                plan(&members, &Sparse::new(&edges), tables, checkpoint)
+            });
+            current.insert(signature, p);
+        }
+        self.plans = current;
+        let cycles: usize = self.plans.values().map(|p| p.cycles).sum();
+        // One full SCC call costs at most 6(V+E); at most five cannot exhaust
+        // 32(V+E+1). Any possibly binding case runs the original ordered pass.
+        if cycles > 5 || checkpoint.was_cancelled() {
+            return relations::select(live, g, tables, checkpoint);
+        }
+        let plans: Vec<_> = self.plans.values().collect();
+        let mut positions = vec![0usize; plans.len()];
+        let mut used = 0u64;
+        let mut ready = BTreeSet::new();
+        let mut cyclic = BTreeSet::new();
+        let mut terms = 0u64;
+        for (id, p) in plans.iter().enumerate() {
+            if let Some(s) = p.steps.first() {
+                if s.cycle {
+                    cyclic.insert((s.owner, id));
+                    terms += s.term;
+                } else {
+                    ready.insert((s.owner, id));
+                }
+            }
+        }
+        // Merge one head per component. No O(components) rescan per pick.
+        while !ready.is_empty() || !cyclic.is_empty() {
+            if stride.tick() {
+                return relations::select(live, g, tables, checkpoint);
+            }
+            let id = if let Some((_, id)) = ready.pop_first() {
+                id
+            } else {
+                used += 2 * self.forward.len() as u64 + terms;
+                let (_, id) = cyclic.pop_first().expect("nonempty component heads");
+                terms -= plans[id].steps[positions[id]].term;
+                id
+            };
+            positions[id] += 1;
+            if let Some(s) = plans[id].steps.get(positions[id]) {
+                if s.cycle {
+                    cyclic.insert((s.owner, id));
+                    terms += s.term;
+                } else {
+                    ready.insert((s.owner, id));
+                }
+            }
+        }
+        let limit = (live.len() as u64 + self.edges as u64 + 1).saturating_mul(32);
+        debug_assert!(used < limit);
+        relations::Selection {
+            demoted: plans
+                .iter()
+                .flat_map(|p| p.demoted.iter().map(|(&at, &owner)| (at, owner)))
+                .collect(),
+            cycles,
+            pending: BTreeSet::new(),
+            scc_used: used,
+            scc_limit: limit,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn same(
+        live: &BTreeSet<u32>,
+        g: &BTreeMap<u32, BTreeSet<u32>>,
+        tables: &BTreeSet<u32>,
+        cache: &mut Components,
+        changes: &[u32],
+    ) -> relations::Selection {
+        let checkpoint = Checkpoint::never();
+        let actual = cache.select(live, g, tables, changes, &checkpoint);
+        let expected = validation::frozen_selection(live, g, tables, &checkpoint);
+        assert_eq!(
+            (
+                &actual.demoted,
+                actual.cycles,
+                &actual.pending,
+                actual.scc_used,
+                actual.scc_limit
+            ),
+            (
+                &expected.demoted,
+                expected.cycles,
+                &expected.pending,
+                expected.scc_used,
+                expected.scc_limit
+            )
+        );
+        actual
+    }
+    #[test]
+    fn ties_and_later_component_merge_keep_global_picks_and_charges() {
+        let mut g: BTreeMap<u32, BTreeSet<u32>> = [
+            (10, [40].into()),
+            (40, [10].into()),
+            (20, [30].into()),
+            (30, [20].into()),
+        ]
+        .into();
+        let live = [5, 10, 20, 30, 40, 50].into();
+        let tables = BTreeSet::new();
+        let mut cache = Components::default();
+        let first = same(&live, &g, &tables, &mut cache, &[]);
+        assert_eq!(first.cycles, 2);
+        same(&live, &g, &tables, &mut cache, &[]); // retained component plans
+        g.get_mut(&40).unwrap().insert(20);
+        same(&live, &g, &tables, &mut cache, &[40, 20]);
+        g.get_mut(&20).unwrap().insert(10);
+        same(&live, &g, &tables, &mut cache, &[20, 10]);
+        // Removal splits the component and invalidates its old predecessor.
+        g.get_mut(&40).unwrap().remove(&20);
+        same(&live, &g, &tables, &mut cache, &[40, 20]);
+    }
+    #[test]
+    fn sparse_component_replays_match_frozen_global_order_for_256_graphs() {
+        let live: BTreeSet<_> = (0..40).collect();
+        for seed in 1u64..=256 {
+            let mut state = seed;
+            let mut g = BTreeMap::<u32, BTreeSet<u32>>::new();
+            let mut tables = BTreeSet::new();
+            for at in 0..8 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if state >> 62 == 0 {
+                    tables.insert(at);
+                }
+                for target in 0..8 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if at != target && state >> 61 == 0 {
+                        g.entry(at).or_default().insert(target);
+                    }
+                }
+            }
+            let mut cache = Components::default();
+            same(&live, &g, &tables, &mut cache, &[]);
+            g.entry(0).or_default().insert(7);
+            tables.insert(7);
+            same(&live, &g, &tables, &mut cache, &[0, 7]);
+            same(&live, &g, &tables, &mut cache, &[]);
+        }
+    }
+    #[test]
+    fn large_sparse_ring_and_finished_dags_keep_exact_global_charges() {
+        let mut ring = BTreeMap::<u32, BTreeSet<u32>>::new();
+        for at in 0..2048 {
+            ring.insert(at, [(at + 1) % 2048].into());
+        }
+        let live = ring.keys().copied().collect();
+        let out = same(
+            &live,
+            &ring,
+            &BTreeSet::new(),
+            &mut Components::default(),
+            &[],
+        );
+        assert_eq!(out.cycles, 1);
+        let mut g = BTreeMap::<u32, BTreeSet<u32>>::new();
+        for n in 0..512 {
+            g.insert(n * 2, [n * 2 + 1].into());
+        }
+        for at in 2000..2003 {
+            g.insert(at, [2000 + (at + 1 - 2000) % 3].into());
+        }
+        let live = g
+            .iter()
+            .flat_map(|(&at, to)| std::iter::once(at).chain(to.iter().copied()))
+            .collect();
+        let out = same(&live, &g, &BTreeSet::new(), &mut Components::default(), &[]);
+        assert_eq!(out.cycles, 1);
+        // Both key scans still include every already finished DAG component.
+        assert!(out.scc_used > 2 * 512);
+    }
+    #[test]
+    fn possibly_binding_allowance_falls_back_and_cuts_in_second_component() {
+        let mut g = BTreeMap::<u32, BTreeSet<u32>>::new();
+        // Two weak components. The first has one SCC, the second a chain of
+        // 120 SCCs. Each SCC costs a new global call; the cut lies in the latter.
+        g.insert(10, [11].into());
+        g.insert(11, [10].into());
+        for n in 0..120 {
+            let at = 1000 + 2 * n;
+            g.insert(at, [at + 1].into());
+            g.insert(at + 1, [at].into());
+            if n + 1 < 120 {
+                g.get_mut(&(at + 1)).unwrap().insert(at + 2);
+            }
+        }
+        let mut live: BTreeSet<_> = g.keys().copied().collect();
+        live.extend(10000..10250);
+        let mut cache = Components::default();
+        let out = same(&live, &g, &BTreeSet::new(), &mut cache, &[]);
+        assert!(!out.pending.is_empty());
+        assert!(!out.pending.contains(&10) && !out.pending.contains(&11));
+        assert!(out.pending.iter().all(|&at| at >= 1000));
+        assert_eq!(out.scc_used, out.scc_limit);
+    }
+}

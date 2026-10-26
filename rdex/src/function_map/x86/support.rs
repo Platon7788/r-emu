@@ -10,6 +10,7 @@ pub(super) struct Support {
     pub rejected: Vec<bool>,
     pub proposer: Vec<u32>,
     pub dirty: Vec<bool>,
+    pub demoted: Vec<u32>,
     indexed: usize,
     edges: usize,
     incoming: Vec<Vec<usize>>,
@@ -114,11 +115,16 @@ impl Support {
             return 0;
         }
         let mut count = 0;
-        for (id, &at, n) in nodes.iter_ids_mut() {
+        self.demoted.clear();
+        for position in 0..nodes.len() {
+            let (id, at) = nodes.row(position);
+            let n = nodes.by_id(id);
             if stride.tick() {
                 return count;
             }
             if n.accepted && !n.table && !cache.reached[id] {
+                self.demoted.push(at);
+                let n = nodes.by_id_mut(id);
                 n.accepted = false;
                 n.reason = Some(Reason::ProposerDemoted {
                     proposer: if self.proposer[id] == u32::MAX {
@@ -146,7 +152,9 @@ impl Support {
                 let call = self.incoming[id]
                     .iter()
                     .any(|&owner| nodes.by_id(owner).accepted);
-                nodes.by_id_mut(id).call = call;
+                if n.call != call {
+                    nodes.by_id_mut(id).call = call;
+                }
             }
         }
         count

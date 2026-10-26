@@ -176,33 +176,61 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// only newly completed geometry. Inactive owners are logical tombstones:
     /// every graph query filters `active`; their storage is still charged.
     /// This permits reactivation without re-copying instruction spans.
+    #[cfg(test)]
     pub(super) fn sync(&mut self, nodes: &impl NodeRows, bodies: &BTreeMap<u32, Body>) {
+        let rows: BTreeMap<_, _> = nodes.rows().map(|(&at, n)| (at, n)).collect();
+        let changes: Vec<_> = rows.keys().chain(self.active.iter()).copied().collect();
+        self.sync_diff(|at| rows.get(&at).copied(), bodies, &changes);
+    }
+    pub(super) fn sync_changed(
+        &mut self,
+        nodes: &Nodes,
+        bodies: &BTreeMap<u32, Body>,
+        changes: &[u32],
+    ) {
+        self.sync_diff(|at| nodes.get(&at), bodies, changes);
+    }
+    fn sync_diff<'n>(
+        &mut self,
+        node: impl Fn(u32) -> Option<&'n Node>,
+        bodies: &BTreeMap<u32, Body>,
+        changes: &[u32],
+    ) {
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         #[cfg(any(test, rdex_x86_validation))]
         {
             self.linear_calls.set(0);
             self.index_calls.set(0);
         }
-        self.active.clear();
-        self.nodes.clear();
-        let mut non_calls = BTreeSet::new();
-        for (&at, n) in nodes.rows() {
+        let mut non_calls_changed = false;
+        let mut candidates = Vec::new();
+        for &at in changes {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            if n.accepted {
-                self.active.insert(at);
-                if !n.table {
-                    self.nodes.insert(at);
-                    if !n.call {
-                        non_calls.insert(at);
-                    }
+            let n = node(at);
+            let accepted = n.is_some_and(|n| n.accepted);
+            let discovery = n.is_some_and(|n| n.accepted && !n.table);
+            let non_call = n.is_some_and(|n| n.accepted && !n.table && !n.call);
+            for (set, present) in [(&mut self.active, accepted), (&mut self.nodes, discovery)] {
+                if present {
+                    set.insert(at);
+                } else {
+                    set.remove(&at);
                 }
+            }
+            non_calls_changed |= if non_call {
+                self.non_calls.insert(at)
+            } else {
+                self.non_calls.remove(&at)
+            };
+            if accepted && bodies.contains_key(&at) && !self.owners.contains_key(&at) {
+                candidates.push(at);
             }
         }
         // Non-call weak-entry exceptions are outside S2's DirectCall sources.
         // Until their geometry is stable they must invalidate cached geometry.
-        if non_calls != self.non_calls {
+        if non_calls_changed {
             self.checkpoint.release((
                 std::mem::take(&mut self.owners),
                 std::mem::take(&mut self.groups),
@@ -211,13 +239,20 @@ impl<'c, 'p> Relations<'c, 'p> {
                 std::mem::take(&mut self.max_hi),
             ));
             self.stored_entries = 0;
-            self.non_calls = non_calls;
+            candidates = bodies
+                .keys()
+                .filter(|at| self.active.contains(at))
+                .copied()
+                .collect();
         }
         let mut added_owners = Vec::new();
         let mut added_starts = BTreeSet::new();
         let mut new_starts = Vec::new();
         let mut added_ranges = Vec::new();
-        for (&owner, body) in bodies {
+        candidates.sort_unstable();
+        candidates.dedup();
+        for owner in candidates {
+            let body = &bodies[&owner];
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -407,8 +442,27 @@ impl<'c, 'p> Relations<'c, 'p> {
             }
         }
         if !added_ranges.is_empty() {
-            self.ranges.extend(added_ranges);
-            self.ranges.sort_unstable();
+            added_ranges.sort_unstable();
+            let previous = std::mem::take(&mut self.ranges);
+            let (mut old, mut new) = (
+                previous.into_iter().peekable(),
+                added_ranges.into_iter().peekable(),
+            );
+            while old.peek().is_some() || new.peek().is_some() {
+                if stride.tick() || !self.work.relation() {
+                    return;
+                }
+                let from_old = match (old.peek(), new.peek()) {
+                    (Some(a), Some(b)) => a <= b,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                self.ranges.push(if from_old {
+                    old.next().unwrap()
+                } else {
+                    new.next().unwrap()
+                });
+            }
             self.max_hi.clear();
             let mut hi = 0;
             for &(_, end, _) in &self.ranges {
@@ -679,7 +733,7 @@ pub(super) struct Selection {
 }
 /// Shared SCC accounting is exactly the lab's: roots/order entries poll only;
 /// graph keys, DFS stack operations and edges consume the 32*(V+E+1) allowance.
-fn source<G: Graph>(
+pub(super) fn source<G: Graph>(
     live: &BTreeSet<u32>,
     graph: &G,
     stride: &mut Stride<'_, '_>,

@@ -216,6 +216,18 @@ fn is_compile_time_size(size: &str) -> bool {
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
+        "function_map/x86/components.rs",
+        "plans.len()",
+        1,
+        "one replay cursor per weak component, bounded by already admitted live candidates; no file-declared count (S2b r5b)",
+    ),
+    (
+        "function_map/x86/views.rs",
+        "nodes.len()",
+        1,
+        "one pre-selection relation snapshot per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r5b)",
+    ),
+    (
         "function_map/x86/validation.rs",
         "ids.len() + 1",
         1,

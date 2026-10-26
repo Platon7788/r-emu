@@ -35,6 +35,14 @@ mod validation;
 #[cfg(any(test, rdex_x86_validation))]
 use validation::Phase;
 
+mod cache;
+use cache::{AddressMap, Decoded, Facts, Offsets};
+mod components;
+use components::Components;
+
+mod views;
+use views::Views;
+
 mod judgement;
 use judgement::Judgement;
 
@@ -42,7 +50,9 @@ mod support;
 use support::Support;
 
 mod nodes;
-use nodes::{NodeRows, Nodes};
+#[cfg(test)]
+use nodes::NodeRows;
+use nodes::Nodes;
 
 mod relations;
 use relations::{Graph, Relations};
@@ -296,6 +306,25 @@ impl Bits {
             holes: BTreeSet::new(),
         }
     }
+    /// One binary search, then a forward cursor even across sparse chunk edges.
+    fn relocation_window(&self, lo: u32, hi: u32) -> u32 {
+        let mut i = self.runs.partition_point(|r| r.1 <= lo);
+        let mut mask = 0;
+        for at in lo..hi {
+            while self.runs.get(i).is_some_and(|r| r.1 <= at) {
+                i += 1;
+            }
+            if let Some((start, _, words)) = self.runs.get(i)
+                && *start <= at
+            {
+                let n = (at - start) as usize;
+                if words[n / 64][0] & (1 << (n % 64)) != 0 {
+                    mask |= 1 << (at - lo);
+                }
+            }
+        }
+        mask
+    }
     fn get(&self, at: u32, bit: usize) -> bool {
         let i = self.runs.partition_point(|run| run.1 <= at);
         self.runs.get(i).is_some_and(|(lo, _, words)| {
@@ -354,6 +383,10 @@ struct Engine<'a, 'c, 'p> {
     budget: &'a mut Budget,
     /// One provisional decision per table root or DirectCall target.
     nodes: Nodes,
+    views: Views,
+    decoded: Decoded,
+    walk_generation: usize,
+    components: Components,
     support: Support,
     judgement: Judgement,
     /// Reused dense instruction geometry; duplicate path flags merge at publication.
@@ -467,7 +500,7 @@ fn decode(image: &PeImage, at: u32) -> Option<(Instruction, ConstantOffsets)> {
     let instruction = decoder.decode();
     (!instruction.is_invalid()).then(|| (instruction, decoder.get_constant_offsets(&instruction)))
 }
-fn near(image: &PeImage, i: &Instruction) -> Option<u32> {
+fn near(image: &PeImage, i: &Facts) -> Option<u32> {
     if !matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32) {
         return None;
     }
@@ -481,28 +514,38 @@ fn data(ranges: &[(u32, u32)], at: u32) -> bool {
 }
 
 impl Engine<'_, '_, '_> {
-    fn instruction(&mut self, at: u32) -> Option<(Instruction, ConstantOffsets)> {
+    fn instruction(&mut self, at: u32) -> Option<(Facts, Offsets)> {
         if !self.work.instruction() {
             return None;
         }
-        if self.bits.get(at, 1) {
-            return decode(self.image, at);
-        }
-        if self.budget.left < 15 {
+        let memo = self.bits.get(at, 1);
+        if !memo && self.budget.left < 15 {
             self.decode_cut = true;
             return None;
         }
-        let result = decode(self.image, at);
-        let cost = result.map_or(15, |(i, _)| i.len() as u64);
-        self.budget.charge(cost);
-        self.bits.set(at, 1);
-        result
+        let facts = self.decoded.instruction(at, || decode(self.image, at));
+        #[cfg(any(test, rdex_x86_validation))]
+        if validation::shadow_enabled() {
+            let raw = decode(self.image, at);
+            assert_eq!(
+                facts.len(),
+                raw.map_or(0, |(i, _)| i.len()),
+                "shadow raw decode length {at:#x}"
+            );
+            let expected = raw.map_or_else(Facts::invalid, |(i, o)| Facts::from_raw(i, o));
+            assert_eq!(facts, expected, "cached decode facts {at:#x}");
+        }
+        if !memo {
+            self.budget.charge(if facts.len() == 0 {
+                15
+            } else {
+                facts.len() as u64
+            });
+            self.bits.set(at, 1);
+        }
+        facts.result()
     }
-    fn auxiliary(
-        &mut self,
-        at: u32,
-        stage: &'static str,
-    ) -> Option<(Instruction, ConstantOffsets)> {
+    fn auxiliary(&mut self, at: u32, stage: &'static str) -> Option<(Facts, Offsets)> {
         let before = self.budget.decoded;
         let result = self.instruction(at);
         *self.auxiliary_bytes.entry(stage).or_default() += self.budget.decoded - before;
@@ -691,7 +734,7 @@ impl Engine<'_, '_, '_> {
         }
         self.iat.as_ref().is_some_and(|ranges| data(ranges, slot))
     }
-    fn anchored(&mut self, at: u32, i: &Instruction, off: &ConstantOffsets) -> (Vec<u32>, bool) {
+    fn anchored(&mut self, at: u32, i: &Facts, off: &Offsets) -> (Vec<u32>, bool) {
         if i.mnemonic() != Mnemonic::Push || off.immediate_size() != 4 {
             return (Vec::new(), false);
         }
@@ -810,7 +853,10 @@ impl Engine<'_, '_, '_> {
         let first_proposal = self.proposals.len();
         // tail-owned, after-call ownership, call-fall history, entry strength.
         let mut pending = vec![(start, false, false, false, true)];
-        let mut visited: HashMap<u32, u16> = HashMap::new();
+        self.walk_generation += 1;
+        let generation = self.walk_generation;
+        #[cfg(any(test, rdex_x86_validation))]
+        let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut geometry = std::mem::take(&mut self.walk_geometry);
         geometry.clear();
         let mut local = 0u64;
@@ -830,15 +876,29 @@ impl Engine<'_, '_, '_> {
                     + usize::from(weak) * 4
                     + usize::from(after_call) * 2
                     + usize::from(!strong);
-                let seen = visited.entry(at).or_default();
                 const DOMINATES: [u16; 16] = [
                     1, 3, 5, 15, 17, 51, 85, 255, 257, 771, 1285, 3855, 4369, 13107, 21845, 65535,
                 ];
-                if *seen & DOMINATES[index] != 0 {
-                    break;
+                let visit = self
+                    .decoded
+                    .visit(at, generation, DOMINATES[index], 1 << index);
+                #[cfg(any(test, rdex_x86_validation))]
+                if validation::shadow_enabled() {
+                    let seen = expected_visited.entry(at).or_default();
+                    let expected = *seen & DOMINATES[index] == 0;
+                    assert_eq!(
+                        visit.is_some(),
+                        expected,
+                        "shadow visited generation {at:#x}"
+                    );
+                    if let Some((fresh, _)) = visit {
+                        assert_eq!(fresh, *seen == 0, "shadow fresh visit {at:#x}");
+                        *seen |= 1 << index;
+                    }
                 }
-                let fresh = *seen == 0;
-                *seen |= 1 << index;
+                let Some((fresh, visit_id)) = visit else {
+                    break;
+                };
                 if fresh
                     && (local + 15 > u64::from(MAX_FUNCTION_DECODE_BYTES) || self.budget.left < 15)
                 {
@@ -869,8 +929,10 @@ impl Engine<'_, '_, '_> {
                     break;
                 };
                 let mut inconsistent = false;
-                for site in at.saturating_sub(3)..next {
-                    if !self.bits.get(site, 0) {
+                let reloc_lo = at.saturating_sub(3);
+                let reloc_mask = self.bits.relocation_window(reloc_lo, next);
+                for site in reloc_lo..next {
+                    if reloc_mask & (1 << (site - reloc_lo)) == 0 {
                         continue;
                     }
                     if !(site == at.saturating_add(offsets.immediate_offset() as u32)
@@ -891,7 +953,8 @@ impl Engine<'_, '_, '_> {
                     break;
                 }
                 let flags = len as u8 | if weak { 0x20 } else { 0x10 };
-                if geometry.len() == geometry.capacity() {
+                let geometry_index = self.decoded.geometry(visit_id);
+                if geometry_index == u32::MAX && geometry.len() == geometry.capacity() {
                     let capacity = geometry.capacity().max(2).saturating_mul(2);
                     if !self.work.walk_storage(capacity) {
                         body.cut = true;
@@ -899,7 +962,12 @@ impl Engine<'_, '_, '_> {
                     }
                     geometry.reserve_exact(capacity - geometry.len());
                 }
-                geometry.push((at, flags));
+                if geometry_index == u32::MAX {
+                    self.decoded.set_geometry(visit_id, geometry.len());
+                    geometry.push((at, flags));
+                } else {
+                    geometry[geometry_index as usize].1 |= flags;
+                }
                 body.cover(at, next, tail, weak);
                 if i.mnemonic() == Mnemonic::Hlt {
                     break;
@@ -1099,69 +1167,72 @@ impl Engine<'_, '_, '_> {
         self.round_profile.finish(Phase::Evidence, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        for (id, &at, node) in self.nodes.iter_ids_mut() {
+        for position in 0..self.nodes.len() {
             if self.stride.tick() {
                 break;
             }
-            if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
-                continue;
-            }
-            if !self.support.dirty[id] {
-                let previous_call = node.call;
-                *node = self.judgement.local[id]
-                    .as_ref()
-                    .expect("unchanged local judgement")
-                    .clone();
-                if !self.support.evidence[id] {
-                    node.call = previous_call;
+            let (id, at) = self.nodes.row(position);
+            self.nodes.edit(id, |node| {
+                if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
+                    return;
                 }
-                continue;
-            }
-            node.reason = self
-                .bodies
-                .get(&at)
-                .and_then(|b| b.self_bad)
-                .map(|at| Reason::BodyInconsistent { at })
-                .or_else(|| {
-                    self.eh4
-                        .get(&at)
-                        .copied()
-                        .map(|owner| Reason::ScopeFunclet { owner })
-                })
-                .or_else(|| data(&self.data, at).then_some(Reason::Data))
-                .or_else(|| {
-                    self.funclets
-                        .get(&at)
-                        .copied()
-                        .map(|owner| Reason::ScopeFunclet { owner })
-                })
-                .or_else(|| {
-                    self.bodies.get(&at).and_then(|b| {
-                        b.bad
-                            .map(|at| Reason::BodyInconsistent { at })
-                            .or_else(|| b.cut.then_some(Reason::NotJudged))
-                    })
-                })
-                .or_else(|| {
-                    (!self.support.evidence[id] && self.support.rejected[id])
-                        .then_some(Reason::NotJudged)
-                });
-            node.rule = node.reason.and_then(|reason| match reason {
-                Reason::BodyInconsistent { .. } => self.bodies.get(&at).and_then(|b| {
-                    if b.self_bad.is_some() {
-                        Some("R6(b)")
-                    } else {
-                        b.bad_rule
+                if !self.support.dirty[id] {
+                    let previous_call = node.call;
+                    *node = self.judgement.local[id]
+                        .as_ref()
+                        .expect("unchanged local judgement")
+                        .clone();
+                    if !self.support.evidence[id] {
+                        node.call = previous_call;
                     }
-                }),
-                other => reason_rule(other),
+                    return;
+                }
+                node.reason = self
+                    .bodies
+                    .get(&at)
+                    .and_then(|b| b.self_bad)
+                    .map(|at| Reason::BodyInconsistent { at })
+                    .or_else(|| {
+                        self.eh4
+                            .get(&at)
+                            .copied()
+                            .map(|owner| Reason::ScopeFunclet { owner })
+                    })
+                    .or_else(|| data(&self.data, at).then_some(Reason::Data))
+                    .or_else(|| {
+                        self.funclets
+                            .get(&at)
+                            .copied()
+                            .map(|owner| Reason::ScopeFunclet { owner })
+                    })
+                    .or_else(|| {
+                        self.bodies.get(&at).and_then(|b| {
+                            b.bad
+                                .map(|at| Reason::BodyInconsistent { at })
+                                .or_else(|| b.cut.then_some(Reason::NotJudged))
+                        })
+                    })
+                    .or_else(|| {
+                        (!self.support.evidence[id] && self.support.rejected[id])
+                            .then_some(Reason::NotJudged)
+                    });
+                node.rule = node.reason.and_then(|reason| match reason {
+                    Reason::BodyInconsistent { .. } => self.bodies.get(&at).and_then(|b| {
+                        if b.self_bad.is_some() {
+                            Some("R6(b)")
+                        } else {
+                            b.bad_rule
+                        }
+                    }),
+                    other => reason_rule(other),
+                });
+                node.accepted = node.reason.is_none() && self.support.evidence[id];
+                if self.support.evidence[id] {
+                    node.call = true;
+                }
+                self.judgement.local[id] = Some(node.clone());
+                self.support.dirty[id] = false;
             });
-            node.accepted = node.reason.is_none() && self.support.evidence[id];
-            if self.support.evidence[id] {
-                node.call = true;
-            }
-            self.judgement.local[id] = Some(node.clone());
-            self.support.dirty[id] = false;
         }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Reason, clock);
@@ -1216,26 +1287,15 @@ impl Engine<'_, '_, '_> {
         self.round_profile.finish(Phase::R4, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        for node in self.nodes.values_mut() {
-            if self.stride.tick() {
-                break;
-            }
-            node.viable = node.accepted;
-        }
+        self.nodes.set_viable(&mut self.stride);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Viable, clock);
         self.demote();
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        let mut next = Vec::new();
-        for (&at, node) in &self.nodes {
-            if self.stride.tick() {
-                break;
-            }
-            if node.accepted && !self.bodies.contains_key(&at) {
-                next.push(at);
-            }
-        }
+        self.views
+            .refresh(&mut self.nodes, &self.bodies, &mut self.stride);
+        let next = self.views.next.iter().copied().collect();
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Next, phase_clock);
         next
@@ -1263,19 +1323,14 @@ impl Engine<'_, '_, '_> {
         self.round_profile.finish(Phase::Support1, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        let mut live = BTreeSet::new();
-        let mut tables = BTreeSet::new();
-        for (&at, n) in &self.nodes {
-            if self.stride.tick() {
-                return;
-            }
-            if n.accepted {
-                live.insert(at);
-            }
-            if n.table {
-                tables.insert(at);
-            }
+        if !self
+            .views
+            .refresh(&mut self.nodes, &self.bodies, &mut self.stride)
+        {
+            return;
         }
+        let mut live = std::mem::take(&mut self.views.live);
+        let relation_changes = self.views.relation_changes(&self.nodes, &self.bodies);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         let clock = self.profile.clock();
@@ -1283,7 +1338,7 @@ impl Engine<'_, '_, '_> {
             .relations
             .take()
             .unwrap_or_else(|| Relations::empty(self.work.clone(), self.checkpoint));
-        graph.sync(&self.nodes, &self.bodies);
+        graph.sync_changed(&self.nodes, &self.bodies, &relation_changes);
         let duration = elapsed(clock);
         self.profile.build += duration;
         #[cfg(any(test, rdex_x86_validation))]
@@ -1292,7 +1347,9 @@ impl Engine<'_, '_, '_> {
             .peak_relation_entries
             .max(self.work.entries_peak.get() as usize);
         if self.work.cut.get() || self.checkpoint.was_cancelled() {
-            self.relations = Some(graph);
+            // A cancelled or locally bounded sync must never publish its prefix.
+            graph.release();
+            self.relations = None;
             return;
         }
         self.peak_relation_entries = self.peak_relation_entries.max(graph.entries());
@@ -1307,7 +1364,13 @@ impl Engine<'_, '_, '_> {
         #[cfg(any(test, rdex_x86_validation))]
         let graph = validation::CheckedGraph::new(graph, &self.nodes, &self.bodies, self.rounds);
         let clock = self.profile.clock();
-        let selection = relations::select(&live, &graph, &tables, self.checkpoint);
+        let selection = self.components.select(
+            &live,
+            &graph,
+            &self.views.tables,
+            &relation_changes,
+            self.checkpoint,
+        );
         #[cfg(any(test, rdex_x86_validation))]
         if let Some(object) = self.round_profile.components.as_object_mut() {
             object.insert("scc_used".into(), selection.scc_used.into());
@@ -1336,6 +1399,7 @@ impl Engine<'_, '_, '_> {
         if !selection.pending.is_empty() {
             self.capped = true;
             for at in selection.pending {
+                live.remove(&at);
                 if self.stride.tick() {
                     self.relations = Some(retained_graph(graph));
                     return;
@@ -1354,13 +1418,9 @@ impl Engine<'_, '_, '_> {
             .finish(Phase::SelectMetadata, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        let survivors: BTreeSet<_> = live
-            .iter()
-            .filter(|at| {
-                !demoted.contains_key(at) && self.nodes.get(at).is_some_and(|n| n.accepted)
-            })
-            .copied()
-            .collect();
+        for at in demoted.keys() {
+            live.remove(at);
+        }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Survivors, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
@@ -1370,34 +1430,16 @@ impl Engine<'_, '_, '_> {
                 self.relations = Some(retained_graph(graph));
                 return;
             }
-            let mut best = None;
-            for container in graph.incoming_from(target, &survivors) {
-                if self.stride.tick() {
-                    self.relations = Some(retained_graph(graph));
-                    return;
-                }
-                if demoted.contains_key(&container)
-                    || !self.nodes.get(&container).is_some_and(|n| n.accepted)
-                {
-                    continue;
-                }
-                if let Some(reason) = graph.cause(container, target) {
-                    let rank = match reason {
-                        Reason::Overlap { .. } => 0,
-                        Reason::BodyInconsistent { .. } => 1,
-                        _ => 2,
-                    };
-                    if best
-                        .as_ref()
-                        .is_none_or(|&(r, o, _)| (rank, container) < (r, o))
-                    {
-                        best = Some((rank, container, reason));
-                    }
-                }
-            }
+            let reason = self.views.best(
+                target,
+                owner,
+                &live,
+                || graph.incoming(target),
+                |container| graph.cause(container, target),
+            );
             if let Some(n) = self.nodes.get_mut(&target) {
                 n.accepted = false;
-                n.reason = Some(best.map_or(Reason::InsideBody { owner }, |(_, _, r)| r));
+                n.reason = Some(reason);
                 n.rule = if matches!(n.reason, Some(Reason::BodyInconsistent { .. })) {
                     Some("R6(b)")
                 } else {
@@ -1414,16 +1456,7 @@ impl Engine<'_, '_, '_> {
         self.round_profile.finish(Phase::BestCause, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        let mut before = BTreeSet::new();
-        for (&at, node) in &self.nodes {
-            if self.stride.tick() {
-                self.relations = Some(retained_graph(graph));
-                return;
-            }
-            if node.accepted {
-                before.insert(at);
-            }
-        }
+        self.views.live = live;
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Before, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
@@ -1437,20 +1470,19 @@ impl Engine<'_, '_, '_> {
         self.round_profile.finish(Phase::Support2, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        for owner in graph.keys() {
+        // Exactly the owners accepted before support2 and demoted by it.
+        // No enumeration of every graph key and no pre-pass full snapshot.
+        for &owner in &self.support.demoted {
             if self.stride.tick() {
                 self.relations = Some(retained_graph(graph));
                 return;
             }
-            if before.contains(&owner) && !self.nodes.get(&owner).is_some_and(|n| n.accepted) {
-                for target in graph.targets(owner) {
-                    if self.stride.tick() {
-                        self.relations = Some(retained_graph(graph));
-                        return;
-                    }
-                    self.residue +=
-                        usize::from(!self.nodes.get(&target).is_some_and(|n| n.accepted));
+            for target in graph.targets(owner) {
+                if self.stride.tick() {
+                    self.relations = Some(retained_graph(graph));
+                    return;
                 }
+                self.residue += usize::from(!self.nodes.get(&target).is_some_and(|n| n.accepted));
             }
         }
         #[cfg(any(test, rdex_x86_validation))]
@@ -1600,6 +1632,10 @@ fn discover_with_work(
         stride,
         budget,
         nodes,
+        views: Views::default(),
+        decoded: Decoded::default(),
+        walk_generation: 0,
+        components: Components::default(),
         support: Support::default(),
         judgement: Judgement::default(),
         walk_geometry: Vec::new(),
@@ -1683,35 +1719,12 @@ fn discover_with_work(
         e.round_profile.finish(Phase::RoundBegin, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = e.round_profile.clock();
-        let mut boundaries = BTreeSet::new();
-        for (&at, n) in &e.nodes {
-            if e.stride.tick() {
-                break;
-            }
-            if n.accepted
-                || (n.viable
-                    && e.bodies.contains_key(&at)
-                    && matches!(
-                        n.reason,
-                        Some(Reason::InsideBody { .. } | Reason::Overlap { .. })
-                    ))
-            {
-                boundaries.insert(at);
-            }
-        }
+        e.views.refresh(&mut e.nodes, &e.bodies, &mut e.stride);
+        let boundaries = std::mem::take(&mut e.views.boundaries);
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Boundaries, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = e.round_profile.clock();
-        let mut settled_bodies = BTreeSet::new();
-        for (&at, node) in &e.nodes {
-            if e.stride.tick() {
-                break;
-            }
-            if node.accepted && e.bodies.get(&at).is_some_and(|body| !body.cut) {
-                settled_bodies.insert(at);
-            }
-        }
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Settled, phase_clock);
         let had_walks = !pending.is_empty();
@@ -1719,7 +1732,8 @@ fn discover_with_work(
             pending.reverse();
         }
         let clock = e.profile.clock();
-        for at in std::mem::take(&mut pending) {
+        let round_walks = std::mem::take(&mut pending);
+        for &at in &round_walks {
             if e.stride.tick() {
                 break;
             }
@@ -1733,11 +1747,13 @@ fn discover_with_work(
                 "a body is walked once: {at:#x}"
             );
             e.bodies.insert(at, body);
+            e.views.body_added(&mut e.nodes, at);
             e.judgement.pending.push(at);
             if e.work.cut.get() {
                 break;
             }
         }
+        e.views.boundaries = boundaries;
         let duration = elapsed(clock);
         e.profile.walk += duration;
         #[cfg(any(test, rdex_x86_validation))]
@@ -1791,6 +1807,19 @@ fn discover_with_work(
         validation::record(&e, &pending);
         if e.work.cut.get() {
             // Freeze the last complete judgement. Only unsettled work is refused.
+            // Only a cut needs a frozen rollback set. A body first walked in
+            // this round was not settled at its entry, even if it finished.
+            let new_walks: BTreeSet<_> = round_walks.into_iter().collect();
+            let settled_bodies = e
+                .bodies
+                .iter()
+                .filter_map(|(&at, b)| {
+                    (!b.cut
+                        && !new_walks.contains(&at)
+                        && e.nodes.published(at).is_some_and(|n| n.accepted))
+                    .then_some(at)
+                })
+                .collect();
             e.nodes.rollback(&settled_bodies, &e.eh4, &mut e.stride);
             e.capped = true;
             break;

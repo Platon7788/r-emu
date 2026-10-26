@@ -13,11 +13,15 @@ pub(super) struct Slot {
 #[derive(Default)]
 pub(super) struct Nodes {
     // Point lookup only; iteration/range queries use the ordered dense rows.
-    index: HashMap<u32, usize>,
+    index: AddressMap<usize>,
     rows: Vec<Slot>,
     positions: Vec<usize>,
     admissions: bool,
     generation: usize,
+    changes: Vec<usize>,
+    changed: Vec<bool>,
+    publish: Vec<usize>,
+    publishing: Vec<bool>,
 }
 #[cfg(any(test, rdex_x86_validation))]
 impl Clone for Slot {
@@ -48,7 +52,58 @@ impl Nodes {
         &self.rows[self.positions[id]].node
     }
     pub fn by_id_mut(&mut self, id: usize) -> &mut Node {
+        self.note_id(id);
         &mut self.rows[self.positions[id]].node
+    }
+    fn note_id(&mut self, id: usize) {
+        if !self.changed[id] {
+            self.changed[id] = true;
+            self.changes.push(id);
+        }
+        if !self.publishing[id] {
+            self.publishing[id] = true;
+            self.publish.push(id);
+        }
+    }
+    pub fn note(&mut self, at: u32) {
+        if let Some(id) = self.id(at) {
+            self.note_id(id);
+        }
+    }
+    pub fn take_changes(&mut self) -> Vec<usize> {
+        let ids = std::mem::take(&mut self.changes);
+        for &id in &ids {
+            self.changed[id] = false;
+        }
+        ids
+    }
+    pub fn row(&self, position: usize) -> (usize, u32) {
+        let s = &self.rows[position];
+        (s.id, s.at)
+    }
+    pub fn edit(&mut self, id: usize, edit: impl FnOnce(&mut Node)) {
+        let node = &mut self.rows[self.positions[id]].node;
+        let before = node.clone();
+        edit(node);
+        if *node != before {
+            self.note_id(id);
+        }
+    }
+    pub fn published(&self, at: u32) -> Option<&Node> {
+        self.id(at)
+            .and_then(|id| self.rows[self.positions[id]].published.as_ref())
+    }
+    pub fn set_viable(&mut self, stride: &mut Stride<'_, '_>) {
+        for id in 0..self.len() {
+            if stride.tick() {
+                break;
+            }
+            let n = self.by_id(id);
+            if n.viable != n.accepted {
+                let value = n.accepted;
+                self.by_id_mut(id).viable = value;
+            }
+        }
     }
     pub fn address(&self, id: usize) -> u32 {
         self.rows[self.positions[id]].at
@@ -71,6 +126,9 @@ impl Nodes {
             published: None,
             generation: 0,
         });
+        self.changed.push(false);
+        self.publishing.push(false);
+        self.note_id(id);
         self.admissions = true;
     }
     pub fn get_or_insert(&mut self, at: u32) -> &mut Node {
@@ -93,18 +151,22 @@ impl Nodes {
     }
     pub fn begin(&mut self) {
         self.order();
-        for slot in &mut self.rows {
+        for &id in &self.publish {
+            let slot = &mut self.rows[self.positions[id]];
             if slot.published.is_none() {
                 slot.published = Some(slot.node.clone());
             }
         }
     }
-    /// Publish only changed rows. No two whole-state snapshots, allocations or
-    /// cloned address-keyed maps are needed for convergence/rollback.
+    /// Independent publication journal: draining stage views cannot lose an
+    /// edit needed by convergence or rollback. New nodes remain unpublished
+    /// until finish, exactly as in the full scan.
     pub fn finish(&mut self) -> bool {
         self.generation += 1;
         let mut changed = false;
-        for slot in &mut self.rows {
+        for id in std::mem::take(&mut self.publish) {
+            self.publishing[id] = false;
+            let slot = &mut self.rows[self.positions[id]];
             if slot.published.as_ref() != Some(&slot.node) {
                 slot.published = Some(slot.node.clone());
                 slot.generation = self.generation;
@@ -147,16 +209,13 @@ impl Nodes {
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
         self.rows.iter().map(|slot| &slot.at)
     }
+    #[cfg(any(test, rdex_x86_validation))]
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Node> {
         self.rows.iter_mut().map(|slot| &mut slot.node)
     }
+    #[cfg(any(test, rdex_x86_validation))]
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &Node)> {
         self.rows.iter().map(|slot| (&slot.at, &slot.node))
-    }
-    pub fn iter_ids_mut(&mut self) -> impl Iterator<Item = (usize, &u32, &mut Node)> {
-        self.rows
-            .iter_mut()
-            .map(|slot| (slot.id, &slot.at, &mut slot.node))
     }
     pub fn ids_in(&self, lo: u32, hi: u32) -> impl Iterator<Item = usize> + '_ {
         let begin = self.rows.partition_point(|slot| slot.at < lo);
@@ -180,9 +239,11 @@ impl<'a> IntoIterator for &'a mut Nodes {
         self.rows.iter_mut().map(|slot| (&slot.at, &mut slot.node))
     }
 }
+#[cfg(test)]
 pub(super) trait NodeRows {
     fn rows(&self) -> impl Iterator<Item = (&u32, &Node)>;
 }
+#[cfg(test)]
 impl NodeRows for Nodes {
     fn rows(&self) -> impl Iterator<Item = (&u32, &Node)> {
         self.iter()
