@@ -19,10 +19,26 @@ struct Profile {
     judge: Duration,
     build: Duration,
     select: Duration,
+    /// Sub-phases named by `PARTS`, read only when enabled.
+    parts: [Duration; PARTS.len()],
 }
+const PARTS: [&str; 12] = [
+    "sync", "reason", "r4", "viable", "support1", "views", "support2", "best", "residue", "next",
+    "order", "data",
+];
 impl Profile {
     fn clock(&self) -> Option<Instant> {
         self.enabled.then(Instant::now)
+    }
+    /// Add the time since `clock` to part `name` and restart the clock.
+    fn part(&mut self, name: &str, clock: &mut Option<Instant>) {
+        if let Some(start) = clock {
+            let now = Instant::now();
+            if let Some(i) = PARTS.iter().position(|&p| p == name) {
+                self.parts[i] += now - *start;
+            }
+            *start = now;
+        }
     }
 }
 
@@ -56,6 +72,7 @@ mod nodes;
 use nodes::NodeRows;
 use nodes::Nodes;
 
+mod levels;
 mod relations;
 use relations::{Graph, Relations};
 #[cfg(any(test, rdex_x86_validation))]
@@ -1163,6 +1180,7 @@ impl Engine<'_, '_, '_> {
     /// Rejudge proposals against immutable published facts, then resolve support,
     /// containment and support again. A returned address needs its first walk.
     fn judge(&mut self) -> Vec<u32> {
+        let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         if !self
@@ -1175,6 +1193,7 @@ impl Engine<'_, '_, '_> {
             .prepare(&self.nodes, &mut self.support, &mut self.stride);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Evidence, clock);
+        self.profile.part("sync", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         // Each node's local judgement is independent of every other node's.
@@ -1255,17 +1274,21 @@ impl Engine<'_, '_, '_> {
         self.nodes.drain(nodes::REASON);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Reason, clock);
+        self.profile.part("reason", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         self.r4();
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::R4, clock);
+        self.profile.part("r4", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         self.nodes.set_viable(&mut self.stride);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Viable, clock);
+        self.profile.part("viable", &mut pc);
         self.demote();
+        let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         self.views
@@ -1273,6 +1296,7 @@ impl Engine<'_, '_, '_> {
         let next = self.views.next.iter().copied().collect();
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Next, phase_clock);
+        self.profile.part("next", &mut pc);
         next
     }
 
@@ -1288,6 +1312,7 @@ impl Engine<'_, '_, '_> {
         let clock = self.round_profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::SupportGraph, clock);
+        let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         self.demotions[0] += self.support.apply(
@@ -1297,6 +1322,7 @@ impl Engine<'_, '_, '_> {
         );
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support1, clock);
+        self.profile.part("support1", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         if !self
@@ -1309,6 +1335,7 @@ impl Engine<'_, '_, '_> {
         let relation_changes = self.views.relation_changes(&self.nodes, &self.bodies);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
+        self.profile.part("views", &mut pc);
         let clock = self.profile.clock();
         let mut graph = self
             .relations
@@ -1399,6 +1426,7 @@ impl Engine<'_, '_, '_> {
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile
             .finish(Phase::SelectMetadata, phase_clock);
+        let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         for at in demoted.keys() {
@@ -1437,6 +1465,7 @@ impl Engine<'_, '_, '_> {
         }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::BestCause, phase_clock);
+        self.profile.part("best", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         self.views.live = live;
@@ -1451,6 +1480,7 @@ impl Engine<'_, '_, '_> {
         );
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support2, clock);
+        self.profile.part("support2", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         // Exactly the owners accepted before support2 and demoted by it.
@@ -1470,6 +1500,7 @@ impl Engine<'_, '_, '_> {
         }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Residue, phase_clock);
+        self.profile.part("residue", &mut pc);
         if !self.work.cut.get() && !self.checkpoint.was_cancelled() {
             let (used, limit, cut, cycles) = accounting;
             if u128::from(used) * u128::from(self.scc_limit.max(1))
@@ -1758,6 +1789,7 @@ fn discover_with_work(
         e.round_profile.add(Phase::Walk, duration);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = e.round_profile.clock();
+        let mut pc = e.profile.clock();
         // Slots only accumulate, and every new one is journaled for the next
         // judgement: without one, the published intervals are unchanged.
         if !e.judgement.data_slots.is_empty() {
@@ -1772,11 +1804,13 @@ fn discover_with_work(
         }
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Data, clock);
+        e.profile.part("data", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = e.round_profile.clock();
         e.nodes.order();
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Order, phase_clock);
+        e.profile.part("order", &mut pc);
 
         if !e.work.cut.get() {
             #[cfg(any(test, rdex_x86_validation))]
@@ -1844,6 +1878,7 @@ fn discover_with_work(
                 "incoming_from_index_calls".into(),
                 graph.index_calls.get().into(),
             );
+            object.insert("non_call_rebuilds".into(), graph.rebuilds().into());
             object.insert("cycle_events".into(), e.cycles.into());
             object.insert("engine_scc_peak_used".into(), e.scc_used.into());
         }
@@ -2021,6 +2056,16 @@ fn discover_with_work(
             p.select.as_secs_f64(),
             (total - p.walk - p.judge).as_secs_f64(),
             total.as_secs_f64()
+        );
+        let parts: Vec<_> = PARTS
+            .iter()
+            .zip(&p.parts)
+            .map(|(name, time)| format!("{name}={:.6}", time.as_secs_f64()))
+            .collect();
+        eprintln!(
+            "x86 parts: {} non_call_rebuilds={}",
+            parts.join(" "),
+            e.relations.as_ref().map_or(0, Relations::rebuilds)
         );
     }
     out.diagnostics = std::mem::take(&mut e.diagnostics);

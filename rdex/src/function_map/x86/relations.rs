@@ -1,5 +1,6 @@
 //! Implicit containment graph. Range edges and shared instruction groups keep
 //! storage linear in owner geometry and instruction visits, even on nop slides.
+use super::levels::{Group, Groups, Spans};
 use super::*;
 
 /// Ordered logical adjacency, without requiring a materialized edge matrix.
@@ -60,7 +61,7 @@ struct Owner {
     conflicts: BTreeSet<u32>,
 }
 /// Indexes are owned; only checkpoint and independent work counters are shared.
-/// `groups[at]` contains owners with a strong instruction at that address.
+/// `groups` holds, per address, the owners with a strong instruction there.
 /// `back[at]` contains owners whose strong span contains that instruction start.
 /// Neither index contains owner/target pairs.
 pub(super) struct Relations<'c, 'p> {
@@ -69,16 +70,30 @@ pub(super) struct Relations<'c, 'p> {
     #[cfg(any(test, rdex_x86_validation))]
     pub(super) index_calls: Cell<usize>,
     owners: BTreeMap<u32, Owner>,
-    groups: BTreeMap<u32, Vec<(u32, u8)>>,
+    groups: Groups,
     back: BTreeMap<u32, BTreeSet<u32>>,
-    ranges: Vec<(u32, u32, u32)>,
-    max_hi: Vec<u32>,
+    spans: Spans,
     stored_entries: usize,
+    /// Full geometry rebuilds forced by a changed non-call node, cumulative.
+    rebuilds: usize,
     nodes: BTreeSet<u32>,
     active: BTreeSet<u32>,
     non_calls: BTreeSet<u32>,
     work: Rc<Work>,
     checkpoint: &'c Checkpoint<'p>,
+}
+/// First index of `level` at or after `from` whose start is at least `key`,
+/// given that every row before `from` starts below `key`. Galloping keeps a
+/// sweep over sorted keys proportional to the distance it moves.
+fn seek(level: &[Group], from: usize, key: u32) -> usize {
+    let mut lo = from;
+    let mut step = 1usize;
+    while lo + step <= level.len() && level[lo + step - 1].at < key {
+        lo += step;
+        step *= 2;
+    }
+    let hi = (lo + step).min(level.len());
+    lo + level[lo..hi].partition_point(|g| g.at < key)
 }
 fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u32)> {
     runs.sort_unstable();
@@ -149,11 +164,11 @@ impl<'c, 'p> Relations<'c, 'p> {
             #[cfg(any(test, rdex_x86_validation))]
             index_calls: Cell::new(0),
             owners: BTreeMap::new(),
-            groups: BTreeMap::new(),
+            groups: Groups::default(),
             back: BTreeMap::new(),
-            ranges: Vec::new(),
-            max_hi: Vec::new(),
+            spans: Spans::default(),
             stored_entries: 0,
+            rebuilds: 0,
             nodes: BTreeSet::new(),
             active: BTreeSet::new(),
             non_calls: BTreeSet::new(),
@@ -233,21 +248,19 @@ impl<'c, 'p> Relations<'c, 'p> {
         if non_calls_changed {
             self.checkpoint.release((
                 std::mem::take(&mut self.owners),
-                std::mem::take(&mut self.groups),
+                self.groups.take(),
                 std::mem::take(&mut self.back),
-                std::mem::take(&mut self.ranges),
-                std::mem::take(&mut self.max_hi),
+                self.spans.take(),
             ));
             self.stored_entries = 0;
+            self.rebuilds += 1;
             candidates = bodies
                 .keys()
                 .filter(|at| self.active.contains(at))
                 .copied()
                 .collect();
         }
-        let mut added_owners = Vec::new();
-        let mut added_starts = BTreeSet::new();
-        let mut new_starts = Vec::new();
+        let mut new_rows = Vec::new();
         let mut added_ranges = Vec::new();
         candidates.sort_unstable();
         candidates.dedup();
@@ -259,7 +272,6 @@ impl<'c, 'p> Relations<'c, 'p> {
             if !self.active.contains(&owner) || self.owners.contains_key(&owner) {
                 continue;
             }
-            added_owners.push(owner);
             let mut owned = Vec::new();
             let mut strong = Vec::new();
             for run in &body.owners {
@@ -293,13 +305,17 @@ impl<'c, 'p> Relations<'c, 'p> {
                 }
             }
             // S2's accepted discoveries are DirectCall targets. Keep the exact
-            // weak instruction exception for a non-call node as well.
-            for &at in &self.non_calls {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                if body.entry(at, 0x20, self.checkpoint) && data(&owned, at) {
-                    inside.push((at, at.saturating_add(1)));
+            // weak instruction exception for a non-call node as well: only a
+            // non-call node inside an owned run can qualify, so each run asks
+            // the ordered set for its range instead of scanning every node.
+            for &(lo, hi) in &owned {
+                for &at in self.non_calls.range(lo..hi) {
+                    if stride.tick() || !self.work.relation() {
+                        return;
+                    }
+                    if body.entry(at, 0x20, self.checkpoint) {
+                        inside.push((at, at.saturating_add(1)));
+                    }
                 }
             }
             let inside = merged(inside, self.checkpoint);
@@ -318,12 +334,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                 if !self.work.entry(self.stored_entries) {
                     return;
                 }
-                let group = self.groups.entry(at).or_default();
-                if group.is_empty() {
-                    new_starts.push(at);
-                }
-                group.push((owner, len));
-                added_starts.insert(at);
+                new_rows.push(Group { at, owner, len });
                 self.stored_entries += 1;
                 if len > 1 {
                     ranges.push((at + 1, at.saturating_add(u32::from(len))));
@@ -353,33 +364,49 @@ impl<'c, 'p> Relations<'c, 'p> {
 
         // New starts can expose an overlap in an old owner's span. Conversely,
         // a new owner's spans can contain starts already in the index. Join
-        // both directions over at most 14 neighbouring instruction groups.
-        for at in &added_starts {
+        // both directions over at most 14 neighbouring instruction starts.
+        // Both joins sweep sorted keys, so each level is read through one
+        // forward cursor instead of one tree or binary search per instruction.
+        new_rows.sort_unstable();
+        let mut new_starts = Vec::new();
+        let mut cursors = [0usize; 2];
+        let mut previous = None;
+        for row in &new_rows {
+            if previous == Some(row.at) {
+                continue;
+            }
+            previous = Some(row.at);
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            let g = self.groups.get_mut(at).expect("new instruction group");
-            g.sort_unstable();
-            g.dedup();
+            let mut present = false;
+            for (level, cursor) in self.groups.levels().into_iter().zip(&mut cursors) {
+                *cursor = seek(level, *cursor, row.at);
+                present |= level.get(*cursor).is_some_and(|g| g.at == row.at);
+            }
+            if !present {
+                new_starts.push(row.at);
+            }
         }
+        self.groups.add(&new_rows);
         let mut additions = Vec::new();
-        for owner in added_owners {
+        let mut cursors = [0usize; 2];
+        for row in &new_rows {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            for (&at, &len) in self.owners[&owner]
-                .strong
-                .starts
-                .iter()
-                .zip(&self.owners[&owner].strong.flags)
-            {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                for (&bad, _) in self
-                    .groups
-                    .range(at.saturating_add(1)..at.saturating_add(u32::from(len)))
-                {
+            let (lo, hi) = (
+                row.at.saturating_add(1),
+                row.at.saturating_add(u32::from(row.len)),
+            );
+            for (level, cursor) in self.groups.levels().into_iter().zip(&mut cursors) {
+                *cursor = seek(level, *cursor, lo);
+                let mut last = None;
+                for g in level[*cursor..].iter().take_while(|g| g.at < hi) {
+                    if last == Some(g.at) {
+                        continue;
+                    }
+                    last = Some(g.at);
                     if stride.tick() || !self.work.relation() {
                         return;
                     }
@@ -392,23 +419,22 @@ impl<'c, 'p> Relations<'c, 'p> {
                     ) {
                         return;
                     }
-                    additions.push((owner, bad));
+                    additions.push((row.owner, g.at));
                 }
             }
         }
-        for bad in new_starts {
+        let mut cursors = [0usize; 2];
+        for &bad in &new_starts {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            for (&at, group) in self.groups.range(bad.saturating_sub(14)..bad) {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                for &(owner, len) in group {
+            for (level, cursor) in self.groups.levels().into_iter().zip(&mut cursors) {
+                *cursor = seek(level, *cursor, bad.saturating_sub(14));
+                for g in level[*cursor..].iter().take_while(|g| g.at < bad) {
                     if stride.tick() || !self.work.relation() {
                         return;
                     }
-                    if bad < at.saturating_add(u32::from(len)) {
+                    if bad < g.at.saturating_add(u32::from(g.len)) {
                         if !self.work.entry(
                             self.stored_entries
                                 .saturating_add(additions.len().saturating_mul(2))
@@ -416,7 +442,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                         ) {
                             return;
                         }
-                        additions.push((owner, bad));
+                        additions.push((g.owner, bad));
                     }
                 }
             }
@@ -441,46 +467,15 @@ impl<'c, 'p> Relations<'c, 'p> {
                 self.back.entry(bad).or_default().insert(owner);
             }
         }
-        if !added_ranges.is_empty() {
-            added_ranges.sort_unstable();
-            let previous = std::mem::take(&mut self.ranges);
-            let (mut old, mut new) = (
-                previous.into_iter().peekable(),
-                added_ranges.into_iter().peekable(),
-            );
-            while old.peek().is_some() || new.peek().is_some() {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                let from_old = match (old.peek(), new.peek()) {
-                    (Some(a), Some(b)) => a <= b,
-                    (Some(_), None) => true,
-                    _ => false,
-                };
-                self.ranges.push(if from_old {
-                    old.next().unwrap()
-                } else {
-                    new.next().unwrap()
-                });
-            }
-            self.max_hi.clear();
-            let mut hi = 0;
-            for &(_, end, _) in &self.ranges {
-                if stride.tick() || !self.work.relation() {
-                    return;
-                }
-                hi = hi.max(end);
-                self.max_hi.push(hi);
-            }
-        }
+        added_ranges.sort_unstable();
+        self.spans.add(&added_ranges);
     }
-    pub(super) fn release(self) {
+    pub(super) fn release(mut self) {
         self.checkpoint.release((
             self.owners,
-            self.groups,
+            self.groups.take(),
             self.back,
-            self.ranges,
-            self.max_hi,
+            self.spans.take(),
             self.nodes,
             self.active,
             self.non_calls,
@@ -488,6 +483,10 @@ impl<'c, 'p> Relations<'c, 'p> {
     }
     pub(super) fn entries(&self) -> usize {
         self.stored_entries
+    }
+    /// Full geometry rebuilds forced by a changed non-call node so far.
+    pub(super) fn rebuilds(&self) -> usize {
+        self.rebuilds
     }
     pub(super) fn cause(&self, owner: u32, target: u32) -> Option<Reason> {
         if !self.active.contains(&owner) {
@@ -514,10 +513,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             if !self.work.relation() {
                 return None;
             }
-            if self.groups[&bad]
-                .binary_search_by_key(&target, |&(owner, _)| owner)
-                .is_ok()
-            {
+            if self.groups.contains(bad, target) {
                 return Some(Reason::BodyInconsistent { at: bad });
             }
         }
@@ -535,12 +531,12 @@ impl<'c, 'p> Relations<'c, 'p> {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            for &(target, _) in &self.groups[bad] {
+            for g in self.groups.group(*bad) {
                 if stride.tick() || !self.work.relation() {
                     return;
                 }
-                if target != owner && within.contains(&target) {
-                    result.insert(target);
+                if g.owner != owner && within.contains(&g.owner) {
+                    result.insert(g.owner);
                 }
             }
         }
@@ -608,20 +604,15 @@ impl Graph for Relations<'_, '_> {
         if !self.nodes.contains(&target) {
             return Vec::new();
         }
-        let mut i = self.ranges.partition_point(|&(lo, _, _)| lo <= target);
-        while i > 0 {
-            i -= 1;
-            if self.max_hi.get(i).is_none_or(|&hi| hi <= target) {
-                break;
-            }
+        self.spans.covering(target, |owner, hi| {
             if stride.tick() || !self.work.relation() {
-                break;
+                return false;
             }
-            let (_, hi, owner) = self.ranges[i];
             if owner != target && target < hi && self.active.contains(&owner) {
                 result.insert(owner);
             }
-        }
+            true
+        });
         if let Some(geometry) = self.owners.get(&target) {
             for bad in &geometry.strong.starts {
                 if stride.tick() || !self.work.relation() {
