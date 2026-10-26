@@ -128,39 +128,6 @@ fn changes(before: &[(u32, Node)], after: &[(u32, Node)]) -> (usize, usize, usiz
     }
     (changed, new + after.len() - b, removed + before.len() - a)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn change_count_separates_admission_removal_and_tuple_change() {
-        let before = vec![
-            (10, Node::default()),
-            (20, Node::default()),
-            (40, Node::default()),
-        ];
-        let after = vec![
-            (
-                10,
-                Node {
-                    table: true,
-                    ..Node::default()
-                },
-            ),
-            (
-                20,
-                Node {
-                    call: true,
-                    ..Node::default()
-                },
-            ),
-            (30, Node::default()),
-        ];
-        assert_eq!(changes(&before, &after), (1, 1, 1));
-        assert_eq!(changes(&[], &after), (0, 3, 0));
-        assert_eq!(changes(&before, &[]), (0, 0, 3));
-    }
-}
-
 // Frozen before the dense/delta work. This path deliberately re-judges every
 // node, rebuilds support twice and constructs a fresh containment index each
 // round. It starts from an independent copy of the pre-judgement state, so it
@@ -179,6 +146,9 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             stride: self.checkpoint.stride(cancel::PER_ITEM),
             budget,
             nodes: self.nodes.clone(),
+            support: self.support.clone(),
+            judgement: self.judgement.clone(),
+            walk_geometry: Vec::new(),
             root_count: self.root_count,
             bodies: self.bodies.clone(),
             proposals: self.proposals.clone(),
@@ -696,7 +666,7 @@ pub(super) struct CheckedGraph<'c, 'p> {
 impl<'c, 'p> CheckedGraph<'c, 'p> {
     pub fn new(
         actual: Relations<'c, 'p>,
-        nodes: &BTreeMap<u32, Node>,
+        nodes: &Nodes,
         bodies: &BTreeMap<u32, Body>,
         round: usize,
     ) -> Self {
@@ -755,4 +725,37 @@ impl Graph for CheckedGraph<'_, '_> {
     checked_query!(incoming_from(target: u32, live: &BTreeSet<u32>) -> Vec<u32>);
     checked_query!(targets_among(owner: u32, live: &BTreeSet<u32>) -> Vec<u32>);
     checked_query!(counts(live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn change_count_separates_admission_removal_and_tuple_change() {
+        let before = vec![
+            (10, Node::default()),
+            (20, Node::default()),
+            (40, Node::default()),
+        ];
+        let after = vec![
+            (
+                10,
+                Node {
+                    table: true,
+                    ..Node::default()
+                },
+            ),
+            (
+                20,
+                Node {
+                    call: true,
+                    ..Node::default()
+                },
+            ),
+            (30, Node::default()),
+        ];
+        assert_eq!(changes(&before, &after), (1, 1, 1));
+        assert_eq!(changes(&[], &after), (0, 3, 0));
+        assert_eq!(changes(&before, &[]), (0, 0, 3));
+    }
 }

@@ -1,7 +1,7 @@
 //! Fixed, replayable small-image differential cases; no corpus inputs.
 use super::*;
 
-const CLASSES: [&str; 9] = [
+const CLASSES: [&str; 10] = [
     "calls",
     "jumps",
     "jcc",
@@ -11,6 +11,7 @@ const CLASSES: [&str; 9] = [
     "nops",
     "code_data",
     "no_reloc",
+    "late_bad_body",
 ];
 
 fn random(state: &mut u64) -> u64 {
@@ -68,7 +69,7 @@ fn seeded_small_images_match_frozen_lab() {
     if let Some(mut state) = extra_seed {
         seeds.extend((0..extra_iters).map(|_| random(&mut state)));
     }
-    let mut reached = [0usize; 9];
+    let mut reached = [0usize; 10];
     let mut reloc_present = 0;
     for (iteration, seed) in seeds.iter().copied().enumerate() {
         let mut state = seed;
@@ -112,8 +113,11 @@ fn seeded_small_images_match_frozen_lab() {
                 f.branch(0x1400, 0xe8, target);
                 f.put(target, &[0xc3]);
                 if class == 7 {
-                    f.branch(0x1005, 0xe8, 0x1800);
+                    f.branch(0x1000, 0xe8, 0x1800);
+                    f.branch(0x1005, 0xe8, 0x1100);
                     f.put(0x100a, &[0xc3]);
+                    f.branch(0x1100, 0xe8, 0x1200);
+                    f.put(0x1105, &[0xc3]);
                 }
             }
             4 => {
@@ -140,6 +144,17 @@ fn seeded_small_images_match_frozen_lab() {
                 f.put(0x1200, &vec![0x90; length]);
                 f.put(0x1200 + length as u32, &[0xc3]);
             }
+            9 => {
+                f.branch(0x1000, 0xe8, 0x1200);
+                f.branch(0x1005, 0xe8, target);
+                f.put(0x100a, &[0xc3]);
+                // R4 sees a valid entry; the next body walk reaches an
+                // invalid strong instruction before a call weakens it.
+                let length = 1 + random(&mut state) as usize % 16;
+                f.put(0x1200, &vec![0x90; length]);
+                f.put(0x1200 + length as u32, &[0x0f, 0x04]);
+                f.put(target, &[0xc3]);
+            }
             _ => unreachable!(),
         }
         let out = compare(&f.image(class != 8), &roots, seed);
@@ -164,6 +179,10 @@ fn seeded_small_images_match_frozen_lab() {
                         .candidates
                         .iter()
                         .any(|c| c.reason == Reason::NoRelocations)
+            }
+            9 => {
+                matches!(reason(&out, 0x1200), Some(Reason::BodyInconsistent { .. }))
+                    && starts.contains(&target)
             }
             _ => false,
         };

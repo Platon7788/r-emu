@@ -124,12 +124,12 @@ impl<'c, 'p> Relations<'c, 'p> {
     /// only newly completed geometry. Inactive owners are logical tombstones:
     /// every graph query filters `active`; their storage is still charged.
     /// This permits reactivation without re-copying instruction spans.
-    pub(super) fn sync(&mut self, nodes: &BTreeMap<u32, Node>, bodies: &BTreeMap<u32, Body>) {
+    pub(super) fn sync(&mut self, nodes: &impl NodeRows, bodies: &BTreeMap<u32, Body>) {
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         self.active.clear();
         self.nodes.clear();
         let mut non_calls = BTreeSet::new();
-        for (&at, n) in nodes {
+        for (&at, n) in nodes.rows() {
             if stride.tick() || !self.work.relation() {
                 return;
             }

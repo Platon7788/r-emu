@@ -5,7 +5,9 @@
 //! laboratory's diagnostic per-byte maps. No file count reserves memory.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+#[cfg(any(test, rdex_x86_validation))]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,15 @@ fn elapsed(clock: Option<Instant>) -> Duration {
 mod validation;
 #[cfg(any(test, rdex_x86_validation))]
 use validation::Phase;
+
+mod judgement;
+use judgement::Judgement;
+
+mod support;
+use support::Support;
+
+mod nodes;
+use nodes::{NodeRows, Nodes};
 
 mod relations;
 use relations::{Graph, Relations};
@@ -146,6 +157,10 @@ struct Work {
     entries_peak: Cell<u64>,
     entry_limit: u64,
     entry_cut: Cell<bool>,
+    geometry_peak: Cell<usize>,
+    extra_entries: Cell<usize>,
+    support_entries: Cell<usize>,
+    walk_entries: Cell<usize>,
 }
 impl Work {
     fn new() -> Self {
@@ -160,19 +175,53 @@ impl Work {
             entries_peak: Cell::new(0),
             entry_limit: crate::limits::MAX_X86_RELATION_ENTRIES,
             entry_cut: Cell::new(false),
+            geometry_peak: Cell::new(0),
+            extra_entries: Cell::new(0),
+            support_entries: Cell::new(0),
+            walk_entries: Cell::new(0),
         }
     }
     fn entry(&self, used: usize) -> bool {
         if self.cut.get() {
             return false;
         }
-        if used as u64 >= self.entry_limit {
+        let total = used.saturating_add(self.extra_entries.get());
+        if total as u64 >= self.entry_limit {
             self.cut.set(true);
             self.entry_cut.set(true);
             return false;
         }
+        self.geometry_peak
+            .set(self.geometry_peak.get().max(used.saturating_add(1)));
         self.entries_peak
-            .set(self.entries_peak.get().max(used as u64 + 1));
+            .set(self.entries_peak.get().max(total as u64 + 1));
+        true
+    }
+    fn overhead(&self, used: usize) -> bool {
+        if !self.extra(used, self.walk_entries.get()) {
+            return false;
+        }
+        self.support_entries.set(used);
+        true
+    }
+    fn walk_storage(&self, used: usize) -> bool {
+        if !self.extra(self.support_entries.get(), used) {
+            return false;
+        }
+        self.walk_entries.set(used);
+        true
+    }
+    fn extra(&self, support: usize, walk: usize) -> bool {
+        let extra = support.saturating_add(walk);
+        let total = self.geometry_peak.get().saturating_add(extra);
+        if self.cut.get() || total as u64 >= self.entry_limit {
+            self.cut.set(true);
+            self.entry_cut.set(true);
+            return false;
+        }
+        self.extra_entries.set(extra);
+        self.entries_peak
+            .set(self.entries_peak.get().max(total as u64));
         true
     }
     fn instruction(&self) -> bool {
@@ -299,7 +348,11 @@ struct Engine<'a, 'c, 'p> {
     /// The oracle-shared charged-decode and candidate allowances.
     budget: &'a mut Budget,
     /// One provisional decision per table root or DirectCall target.
-    nodes: BTreeMap<u32, Node>,
+    nodes: Nodes,
+    support: Support,
+    judgement: Judgement,
+    /// Reused dense instruction geometry; duplicate path flags merge at publication.
+    walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
     root_count: usize,
     /// Completed or locally cut walks, indexed by their root.
@@ -712,7 +765,7 @@ impl Engine<'_, '_, '_> {
             self.budget.candidates_capped = true;
             return;
         }
-        let node = self.nodes.entry(target).or_default();
+        let node = self.nodes.get_or_insert(target);
         if node.table {
             return;
         }
@@ -753,7 +806,8 @@ impl Engine<'_, '_, '_> {
         // tail-owned, after-call ownership, call-fall history, entry strength.
         let mut pending = vec![(start, false, false, false, true)];
         let mut visited: HashMap<u32, u16> = HashMap::new();
-        let mut geometry: BTreeMap<u32, u8> = BTreeMap::new();
+        let mut geometry = std::mem::take(&mut self.walk_geometry);
+        geometry.clear();
         let mut local = 0u64;
         while let Some((mut at, mut tail, mut weak, mut after_call, mut strong)) = pending.pop() {
             loop {
@@ -832,7 +886,15 @@ impl Engine<'_, '_, '_> {
                     break;
                 }
                 let flags = len as u8 | if weak { 0x20 } else { 0x10 };
-                *geometry.entry(at).or_default() |= flags;
+                if geometry.len() == geometry.capacity() {
+                    let capacity = geometry.capacity().max(2).saturating_mul(2);
+                    if !self.work.walk_storage(capacity) {
+                        body.cut = true;
+                        break;
+                    }
+                    geometry.reserve_exact(capacity - geometry.len());
+                }
+                geometry.push((at, flags));
                 body.cover(at, next, tail, weak);
                 if i.mnemonic() == Mnemonic::Hlt {
                     break;
@@ -844,6 +906,7 @@ impl Engine<'_, '_, '_> {
                         break;
                     }
                     if !cxx {
+                        self.judgement.pending.push(target);
                         self.funclets
                             .entry(target)
                             .and_modify(|old| *old = (*old).min(start))
@@ -922,7 +985,9 @@ impl Engine<'_, '_, '_> {
                                     break;
                                 };
                                 entries += 1;
-                                self.table_slots.insert(slot);
+                                if self.table_slots.insert(slot) {
+                                    self.judgement.data_slots.push(slot);
+                                }
                                 pending.push((target, false, weak, after_call, false));
                             }
                             self.max_table = self.max_table.max(entries);
@@ -947,8 +1012,22 @@ impl Engine<'_, '_, '_> {
                 break;
             }
         }
+        // Immutable bytes give one length per address. OR the path strength
+        // flags exactly as the previous BTreeMap did, in the same RVA order.
+        geometry.sort_unstable_by_key(|&(at, _)| at);
+        let mut kept = 0;
+        for index in 0..geometry.len() {
+            let (at, flags) = geometry[index];
+            if kept != 0 && geometry[kept - 1].0 == at {
+                geometry[kept - 1].1 |= flags;
+            } else {
+                geometry[kept] = (at, flags);
+                kept += 1;
+            }
+        }
+        geometry.truncate(kept);
         let mut previous_end = None;
-        for (at, flags) in geometry {
+        for &(at, flags) in &geometry {
             if self.stride.tick() {
                 body.cut = true;
                 break;
@@ -977,9 +1056,12 @@ impl Engine<'_, '_, '_> {
                 proposal.cut = true;
             }
         }
+        geometry.clear();
+        self.walk_geometry = geometry;
         body
     }
 
+    #[cfg(any(test, rdex_x86_validation))]
     fn state(&mut self) -> Vec<(u32, Node)> {
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
@@ -1000,27 +1082,30 @@ impl Engine<'_, '_, '_> {
     fn judge(&mut self) -> Vec<u32> {
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        let mut evidence = BTreeSet::new();
-        let mut rejected = BTreeMap::new();
-        for proposal in &self.proposals {
-            if self.stride.tick() {
-                break;
-            }
-            if !proposal.cut {
-                evidence.insert(proposal.target);
-            } else {
-                rejected.entry(proposal.target).or_insert(Reason::NotJudged);
-            }
+        if !self
+            .support
+            .sync(&self.proposals, &self.nodes, &mut self.stride, &self.work)
+        {
+            return Vec::new();
         }
+        self.judgement
+            .prepare(&self.nodes, &mut self.support.dirty, &mut self.stride);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Evidence, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        for (&at, node) in &mut self.nodes {
+        for (id, &at, node) in self.nodes.iter_ids_mut() {
             if self.stride.tick() {
                 break;
             }
             if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
+                continue;
+            }
+            if !self.support.dirty[id] {
+                *node = self.judgement.local[id]
+                    .as_ref()
+                    .expect("unchanged local judgement")
+                    .clone();
                 continue;
             }
             node.reason = self
@@ -1049,9 +1134,8 @@ impl Engine<'_, '_, '_> {
                     })
                 })
                 .or_else(|| {
-                    (!evidence.contains(&at))
-                        .then(|| rejected.get(&at).copied())
-                        .flatten()
+                    (!self.support.evidence[id] && self.support.rejected[id])
+                        .then_some(Reason::NotJudged)
                 });
             node.rule = node.reason.and_then(|reason| match reason {
                 Reason::BodyInconsistent { .. } => self.bodies.get(&at).and_then(|b| {
@@ -1063,10 +1147,12 @@ impl Engine<'_, '_, '_> {
                 }),
                 other => reason_rule(other),
             });
-            node.accepted = node.reason.is_none() && evidence.contains(&at);
-            if evidence.contains(&at) {
+            node.accepted = node.reason.is_none() && self.support.evidence[id];
+            if self.support.evidence[id] {
                 node.call = true;
             }
+            self.judgement.local[id] = Some(node.clone());
+            self.support.dirty[id] = false;
         }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Reason, clock);
@@ -1142,87 +1228,6 @@ impl Engine<'_, '_, '_> {
         next
     }
 
-    /// Keep only accepted discoveries reachable from independent table roots.
-    /// A dead proposer cannot lend evidence; record the lowest original owner.
-    fn support(&mut self, graph: &BTreeMap<u32, BTreeSet<u32>>) -> usize {
-        let mut reached = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        let mut proposers: BTreeMap<u32, u32> = BTreeMap::new();
-        for (&at, node) in &self.nodes {
-            if self.stride.tick() {
-                return 0;
-            }
-            if node.table {
-                reached.insert(at);
-                queue.push_back(at);
-            }
-        }
-        for (&owner, targets) in graph {
-            for &target in targets {
-                if self.stride.tick() {
-                    return 0;
-                }
-                proposers
-                    .entry(target)
-                    .and_modify(|old| *old = (*old).min(owner))
-                    .or_insert(owner);
-            }
-        }
-        while let Some(owner) = queue.pop_front() {
-            if self.stride.tick() {
-                return 0;
-            }
-            if let Some(targets) = graph.get(&owner) {
-                for &target in targets {
-                    if self.stride.tick() {
-                        return 0;
-                    }
-                    if self.nodes.get(&target).is_some_and(|n| n.accepted) && reached.insert(target)
-                    {
-                        queue.push_back(target);
-                    }
-                }
-            }
-        }
-        let mut count = 0;
-        for (&at, node) in &mut self.nodes {
-            if self.stride.tick() {
-                break;
-            }
-            if node.accepted && !node.table && !reached.contains(&at) {
-                node.accepted = false;
-                node.reason = Some(Reason::ProposerDemoted {
-                    proposer: proposers.get(&at).copied().unwrap_or(at),
-                });
-                node.rule = Some("support/domain");
-                self.demoted_examples.insert(at);
-                if self.demoted_examples.len() > 4 {
-                    self.demoted_examples.pop_last();
-                }
-                count += 1;
-            }
-        }
-        // Surviving evidence comes only from surviving, complete proposers.
-        let mut calls = BTreeSet::new();
-        for p in &self.proposals {
-            if self.stride.tick() {
-                break;
-            }
-            if !p.cut && self.nodes.get(&p.owner).is_some_and(|n| n.accepted) {
-                calls.insert(p.target);
-            }
-        }
-        for (&at, n) in &mut self.nodes {
-            if self.stride.tick() {
-                break;
-            }
-            if n.accepted && !n.table {
-                n.call = calls.contains(&at);
-            }
-        }
-        count
-    }
-
     /// Three ordered passes: rooted support, implicit containment/SCC selection,
     /// then support recheck. Complete decisions are frozen on a local work cut.
     fn demote(&mut self) {
@@ -1232,20 +1237,15 @@ impl Engine<'_, '_, '_> {
         self.cycles = 0;
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        let mut support: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for p in &self.proposals {
-            if self.stride.tick() {
-                return;
-            }
-            if !p.cut {
-                support.entry(p.owner).or_default().insert(p.target);
-            }
-        }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::SupportGraph, clock);
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        self.demotions[0] += self.support(&support);
+        self.demotions[0] += self.support.apply(
+            &mut self.nodes,
+            &mut self.demoted_examples,
+            &mut self.stride,
+        );
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support1, clock);
         let mut live = BTreeSet::new();
@@ -1380,7 +1380,11 @@ impl Engine<'_, '_, '_> {
         }
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        self.demotions[2] += self.support(&support);
+        self.demotions[2] += self.support.apply(
+            &mut self.nodes,
+            &mut self.demoted_examples,
+            &mut self.stride,
+        );
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Support2, clock);
         for owner in graph.keys() {
@@ -1467,7 +1471,7 @@ fn discover_with_work(
 ) -> Output {
     let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
-    let mut nodes = BTreeMap::new();
+    let mut nodes = Nodes::default();
     for &at in known {
         if stride.tick() {
             break;
@@ -1525,6 +1529,9 @@ fn discover_with_work(
         stride,
         budget,
         nodes,
+        support: Support::default(),
+        judgement: Judgement::default(),
+        walk_geometry: Vec::new(),
         root_count: known.len(),
         bodies: BTreeMap::new(),
         proposals: Vec::new(),
@@ -1594,6 +1601,8 @@ fn discover_with_work(
             // Slot contents are immutable; keep positive and negative cache
             // entries across rounds, unlike the shared per-round decode memo.
         }
+        e.nodes.begin();
+        #[cfg(any(test, rdex_x86_validation))]
         let before = e.state();
         let mut boundaries = BTreeSet::new();
         for (&at, n) in &e.nodes {
@@ -1612,7 +1621,7 @@ fn discover_with_work(
             }
         }
         let mut settled_bodies = BTreeSet::new();
-        for &(at, ref node) in &before {
+        for (&at, node) in &e.nodes {
             if e.stride.tick() {
                 break;
             }
@@ -1634,7 +1643,12 @@ fn discover_with_work(
                 e.round_profile.walks += 1;
             }
             let body = e.walk(at, &boundaries);
+            debug_assert!(
+                !e.bodies.contains_key(&at),
+                "a body is walked once: {at:#x}"
+            );
             e.bodies.insert(at, body);
+            e.judgement.pending.push(at);
             if e.work.cut.get() {
                 break;
             }
@@ -1655,6 +1669,7 @@ fn discover_with_work(
         e.data = super::discovery::merged_under(marks, checkpoint);
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Data, clock);
+        e.nodes.order();
         if !e.work.cut.get() {
             #[cfg(any(test, rdex_x86_validation))]
             let mut shadow_budget = e.budget.clone();
@@ -1672,31 +1687,11 @@ fn discover_with_work(
         }
         if e.work.cut.get() {
             // Freeze the last complete judgement. Only unsettled work is refused.
-            let previous: BTreeMap<_, _> = before.into_iter().collect();
-            for (&at, node) in &mut e.nodes {
-                if e.stride.tick() {
-                    break;
-                }
-                if let Some(old) = previous
-                    .get(&at)
-                    .filter(|old| !old.accepted || old.table || settled_bodies.contains(&at))
-                {
-                    *node = old.clone();
-                } else if !node.table
-                    && !matches!(node.reason, Some(Reason::JumpThunkTarget { .. }))
-                    && !e
-                        .eh4
-                        .get(&at)
-                        .is_some_and(|&owner| node.reason == Some(Reason::ScopeFunclet { owner }))
-                {
-                    node.accepted = false;
-                    node.reason = Some(Reason::NotJudged);
-                    node.rule = Some("R7");
-                }
-            }
+            e.nodes.rollback(&settled_bodies, &e.eh4, &mut e.stride);
             e.capped = true;
             break;
         }
+        #[cfg(any(test, rdex_x86_validation))]
         let after = e.state();
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.write(
@@ -1705,7 +1700,8 @@ fn discover_with_work(
             &after,
             e.proposals.len() - proposals_before,
         );
-        if !had_walks && pending.is_empty() && before == after {
+        let changed = e.nodes.finish();
+        if !had_walks && pending.is_empty() && !changed {
             converged = true;
             break;
         }

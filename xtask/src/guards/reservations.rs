@@ -215,6 +215,24 @@ fn is_compile_time_size(size: &str) -> bool {
 /// present is `SparseImage::to_flat`, which says so and which no reader
 /// calls.
 const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
+    (
+        "function_map/x86/judgement.rs",
+        "nodes.len()",
+        1,
+        "one cached local judgement per already admitted dense candidate, bounded by the candidate allowance; not a PE-declared count (S2b r4)",
+    ),
+    (
+        "function_map/x86/support.rs",
+        "nodes.len()",
+        9,
+        "six adjacency/evidence fields and three fields in each of the two reach caches, per already admitted dense node; Support::sync preflights retained logical entries before growth, never a PE declaration (S2b r4)",
+    ),
+    (
+        "function_map/x86.rs",
+        "capacity - geometry.len()",
+        1,
+        "instruction geometry grows from actual visited instructions, doubling the existing capacity only after Work::walk_storage grants the retained-entry reservation; no PE-declared size (S2b r4)",
+    ),
     // --- the decodes of task R39 Phase A ---
     (
         "pe_exception.rs",
