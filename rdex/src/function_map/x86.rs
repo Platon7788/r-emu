@@ -1232,7 +1232,7 @@ impl<'a> Engine<'a, '_, '_> {
     }
 
     /// Walk the body of `start` straight into the body arena.
-    fn walk(&mut self, start: u32, known: &BTreeSet<u32>) {
+    fn walk(&mut self, start: u32, known: &views::IdSet) {
         let mut body = bodies::Scalars::default();
         self.bodies.begin();
         let first_proposal = self.proposals.len();
@@ -1420,7 +1420,7 @@ impl<'a> Engine<'a, '_, '_> {
                             break;
                         };
                         if i.len() == 5 {
-                            if known.contains(&target) {
+                            if self.nodes.id(target).is_some_and(|id| known.contains(id)) {
                                 break;
                             }
                             tail = true;
@@ -1661,7 +1661,7 @@ impl<'a> Engine<'a, '_, '_> {
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
         self.views.refresh(&mut self.nodes, &mut self.stride);
-        let next = self.views.next.iter().copied().collect();
+        let next = self.views.next.addresses(&self.nodes);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Next, phase_clock);
         self.profile.part("next", &mut pc);

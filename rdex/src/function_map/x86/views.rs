@@ -21,13 +21,57 @@ struct Witness {
     epoch: usize,
     best: Option<(u32, Reason)>,
 }
+/// A set of node ids: one bit per admitted candidate, bounded by the
+/// candidate cap. Membership is a bit test; the members in address order
+/// are read through the node ids' address order.
+#[derive(Default, Clone)]
+pub(super) struct IdSet {
+    words: Vec<u64>,
+}
+impl IdSet {
+    pub fn contains(&self, id: usize) -> bool {
+        self.words
+            .get(id / 64)
+            .is_some_and(|word| word & (1 << (id % 64)) != 0)
+    }
+    fn set(&mut self, id: usize, present: bool) {
+        if self.words.len() <= id / 64 {
+            if !present {
+                return;
+            }
+            self.words.resize(id / 64 + 1, 0);
+        }
+        if present {
+            self.words[id / 64] |= 1 << (id % 64);
+        } else {
+            self.words[id / 64] &= !(1 << (id % 64));
+        }
+    }
+    /// The members' addresses, ascending: a scan of the words, then a sort
+    /// of the members found.
+    pub fn addresses(&self, nodes: &Nodes) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (n, &word) in self.words.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                out.push(nodes.address(n * 64 + word.trailing_zeros() as usize));
+                word &= word - 1;
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Views {
     pub live: BTreeSet<u32>,
     pub tables: BTreeSet<u32>,
-    pub boundaries: BTreeSet<u32>,
-    pub next: BTreeSet<u32>,
+    /// Walk boundaries, by node id.
+    pub boundaries: IdSet,
+    /// Accepted nodes without a body yet, by node id.
+    pub next: IdSet,
     /// Ids journaled since the last relation snapshot, each once (`dirty`).
     relation_dirty: Vec<usize>,
     dirty: Vec<bool>,
@@ -71,10 +115,9 @@ impl Views {
             if n.table {
                 self.tables.insert(at);
             }
-            membership(&mut self.next, at, n.accepted && !body);
-            membership(
-                &mut self.boundaries,
-                at,
+            self.next.set(id, n.accepted && !body);
+            self.boundaries.set(
+                id,
                 n.accepted
                     || (n.viable
                         && body

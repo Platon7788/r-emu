@@ -228,6 +228,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "one pre-selection relation snapshot, one walked bit and one relation-dirty bit per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r5b, r6a)",
     ),
     (
+        "function_map/x86/views.rs",
+        "id / 64 + 1",
+        1,
+        "a node-id bit set grown to an already admitted candidate's id, bounded by the candidate allowance; no PE-declared count (S2b r6a2)",
+    ),
+    (
         "function_map/x86/validation.rs",
         "ids.len() + 1",
         1,
