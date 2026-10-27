@@ -224,8 +224,8 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map/x86/views.rs",
         "nodes.len()",
-        1,
-        "one pre-selection relation snapshot per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r5b)",
+        3,
+        "one pre-selection relation snapshot, one walked bit and one relation-dirty bit per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r5b, r6a)",
     ),
     (
         "function_map/x86/validation.rs",
@@ -248,14 +248,56 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     (
         "function_map/x86/support.rs",
         "nodes.len()",
-        9,
-        "six adjacency/evidence fields and three fields in each of the two reach caches, per already admitted dense node; Support::sync preflights retained logical entries before growth, never a PE declaration (S2b r4)",
+        10,
+        "six adjacency/evidence fields, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node; Support::sync preflights retained logical entries before growth, never a PE declaration (S2b r4, r6a)",
     ),
     (
         "function_map/x86.rs",
         "capacity - geometry.len()",
         1,
         "instruction geometry grows from actual visited instructions, doubling the existing capacity only after Work::walk_storage grants the retained-entry reservation; no PE-declared size (S2b r4)",
+    ),
+    (
+        "function_map/x86.rs",
+        "kept",
+        2,
+        "a finished walk's deduplicated instruction geometry, already held in the walk buffer; the body's two vectors are sized once to it (S2b r6a)",
+    ),
+    (
+        "function_map/x86.rs",
+        "strong",
+        2,
+        "the strong subset of that held geometry, counted from it (S2b r6a)",
+    ),
+    (
+        "function_map/x86.rs",
+        "self.nodes.len()",
+        1,
+        "dense lowest proposing site per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r6a)",
+    ),
+    (
+        "function_map/x86/r4.rs",
+        "self.nodes.len()",
+        1,
+        "one 12-byte R4 row per already admitted candidate, bounded by the candidate allowance; no PE-declared count (S2b r6a)",
+    ),
+    (
+        "function_map/x86/nodes.rs",
+        "old.len() + new.len()",
+        1,
+        "the address-order id vector of already admitted candidates, exactly their count, bounded by the candidate allowance (S2b r6a)",
+    ),
+    (
+        "function_map/x86/levels.rs",
+        "a.len() + b.len()",
+        1,
+        "merging two sorted index levels already held in memory: exactly their combined rows, each a strong instruction or span of a retained body charged to the relation-entry bound; no PE-declared count (S2b r6a)",
+    ),
+    (
+        "function_map/x86/relations.rs",
+        "body.strong.starts.len()",
+        2,
+        "a retained body's strong instructions, already decoded and held, copied once into the owner index (S2b r6a)",
     ),
     // --- the decodes of task R39 Phase A ---
     (
@@ -574,7 +616,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86.rs",
         "len.div_ceil(64)",
         1,
-        "Bits::new: two live bits per byte already present in a borrowed executable run, filled in chunks of at most 64 KiB with a checkpoint between chunks; no stretch copy or allocation for declared virtual holes",
+        "Bits::new: one live bit per byte already present in a borrowed executable run, filled in chunks of at most 64 KiB with a checkpoint between chunks; no stretch copy or allocation for declared virtual holes",
     ),
     (
         "function_map/x86/relations.rs",
