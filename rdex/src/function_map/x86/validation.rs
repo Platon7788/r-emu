@@ -382,6 +382,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         Engine {
             round_profile: RoundProfile::disabled(),
             validation_enabled: self.validation_enabled,
+            proposal_rvas: self.proposal_rvas.clone(),
+            walking: self.walking,
             relations: None,
             profile: Profile::default(),
             image: self.image,
@@ -408,6 +410,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             r3: self.r3.clone(),
             reloc: self.reloc.clone(),
             has_reloc: self.has_reloc,
+            reloc_refused: self.reloc_refused,
             bits: self.bits.clone(),
             data: self.data.clone(),
             data_generation: self.data_generation,
@@ -462,11 +465,13 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         let clock = self.round_profile.clock();
         let mut evidence = BTreeSet::new();
         let mut rejected = BTreeMap::new();
-        for proposal in &self.proposals {
+        // C1d part 3: the reference reads each proposal's addresses from its
+        // own record, never through the ids production reads.
+        assert_eq!(self.proposal_rvas.len(), self.proposals.len());
+        for (proposal, &(_, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
             if self.stride.tick() {
                 break;
             }
-            let target = proposal.target(&self.nodes);
             if !proposal.cut {
                 evidence.insert(target);
             } else {
@@ -663,12 +668,12 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         }
         // Surviving evidence comes only from surviving, complete proposers.
         let mut calls = BTreeSet::new();
-        for p in &self.proposals {
+        for (p, &(owner, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
             if self.stride.tick() {
                 break;
             }
-            if !p.cut && self.nodes.by_id(p.owner_id as usize).accepted {
-                calls.insert(p.target(&self.nodes));
+            if !p.cut && self.nodes.get(&owner).is_some_and(|n| n.accepted) {
+                calls.insert(target);
             }
         }
         for (&at, n) in &mut self.nodes {
@@ -690,15 +695,12 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         let mut support: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for p in &self.proposals {
+        for (p, &(owner, target)) in self.proposals.iter().zip(&self.proposal_rvas) {
             if self.stride.tick() {
                 return;
             }
             if !p.cut {
-                support
-                    .entry(p.owner(&self.nodes))
-                    .or_default()
-                    .insert(p.target(&self.nodes));
+                support.entry(owner).or_default().insert(target);
             }
         }
         #[cfg(any(test, rdex_x86_validation))]

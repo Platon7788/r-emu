@@ -55,10 +55,11 @@ fn without_x86_discovery_the_sets_are_facts_29s() {
         repo += usize::from(name.starts_with("repo:"));
     }
     println!("{compared} of {} inputs compared", inputs.len());
-    // C1c part 4: the host half's loss is said loudly, and is a failure
-    // where it must not happen: with RDEX_X86_OPTOUT_HOST=required (the host
-    // the record was made on, until a Windows update moves its DLLs; the
-    // record's regeneration is documented in x86_optout_record.rs).
+    // C1c part 4: the host half's loss is said loudly. C1d part 4: and is a
+    // failure where it must not happen, under the gate's strict variable:
+    // with RDEX_REQUIRE_X86_OPTOUT_HOST=1 (the host the record was made on,
+    // until a Windows update moves its DLLs; the record's regeneration is
+    // documented in x86_optout_record.rs) every host input is compared.
     let host = inputs.len() - repo;
     if !skipped.is_empty() {
         println!(
@@ -67,11 +68,16 @@ fn without_x86_discovery_the_sets_are_facts_29s() {
             skipped.join(", ")
         );
     }
-    if std::env::var_os("RDEX_X86_OPTOUT_HOST").is_some_and(|v| v == "required") {
+    if std::env::var(STRICT).as_deref() == Ok("1") {
         assert!(
-            skipped.len() < host,
-            "RDEX_X86_OPTOUT_HOST=required, but none of the {host} host inputs was compared"
+            skipped.is_empty(),
+            "{STRICT}=1, but {} of the {host} host inputs were not compared: {}",
+            skipped.len(),
+            skipped.join(", ")
         );
     }
     assert!(repo >= 7, "every in-tree input is compared");
 }
+
+/// The gate's strict variable for the opt-out's host half (C1d part 4).
+const STRICT: &str = "RDEX_REQUIRE_X86_OPTOUT_HOST";

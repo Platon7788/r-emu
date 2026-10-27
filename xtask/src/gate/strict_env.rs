@@ -505,6 +505,13 @@ pub(crate) const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // symbol store only; unset elsewhere every comparison would skip and the
     // gate would still be green.
     ("RDEX_REQUIRE_CRT_HELPERS_ORACLE", "1"),
+    // `rdex/tests/x86_optout_sets.rs`'s host half — task X86-RECALL C1d. Its
+    // references are five of this host's SysWOW64 DLLs, each compared only
+    // while it is the file the FACTS 29 record names (its SHA-256). A host
+    // without them, or after a Windows update, skips them by name; unset,
+    // the opt-out would be held to the seven in-tree images alone and the
+    // gate would still be green.
+    ("RDEX_REQUIRE_X86_OPTOUT_HOST", "1"),
     // R21 known-truth probe fixture, built and executed at both widths.
     ("RDEX_REQUIRE_PROBE_ORACLE", "1"),
     // R21 S7: system L-scratch / Stop / R22 reach floor, cap and frame checks.

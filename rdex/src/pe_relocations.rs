@@ -388,6 +388,14 @@ pub fn relocation_blocks_of_typed(
     relocation_blocks_walk(&source)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Under the tests, the relocation walks this thread has made (task
+    /// X86-RECALL C1d): a test reads it to see that a read refused before
+    /// it is made is never made.
+    pub(crate) static WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// [`relocation_blocks_of_typed`]: the one walk. A lenient source
 /// ([`DirectoryBytes::cut_sites`]) stops at its entry ceiling and keeps the
 /// blocks it listed; its last note is then the
@@ -396,6 +404,8 @@ pub fn relocation_blocks_of_typed(
 pub(crate) fn relocation_blocks_walk<D: DirectoryBytes + ?Sized>(
     source: &D,
 ) -> std::result::Result<(Vec<RelocationBlock>, Vec<LoadNote>), RelocationWalkError> {
+    #[cfg(test)]
+    WALKS.with(|walks| walks.set(walks.get() + 1));
     let Some((directory_rva, directory_size)) = source.directory() else {
         return Ok((Vec::new(), Vec::new()));
     };

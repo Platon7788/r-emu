@@ -506,6 +506,13 @@ mod tests {
     /// pool's quarter blocks; a new walk meets none of an old walk's state,
     /// the memo stamp and the facts are the entry's own, and the pool grows
     /// only when admitted, counted with the cache.
+    /// Whether a visit was made, and if so whether it was the first.
+    fn made(visit: Visit) -> Option<bool> {
+        match visit {
+            Visit::Made(fresh, _) => Some(fresh),
+            _ => None,
+        }
+    }
     #[test]
     fn the_walk_state_is_the_walks_own() {
         let free = |_, _| true;
@@ -515,29 +522,41 @@ mod tests {
         decoded.set_memo(a);
         decoded.begin_walk();
         decoded.id(0x1000);
-        assert_eq!(decoded.visit(0x1000, 0, 1 << 15, free), Visit::Made(true));
+        let Visit::Made(true, state) = decoded.visit(0x1000, 0, 1 << 15, free) else {
+            panic!("a first visit");
+        };
         assert_eq!(decoded.geometry(0x1000), u32::MAX);
+        assert_eq!(decoded.geometry_of(state), u32::MAX);
         let row = (1 << 20) - 1;
-        decoded.set_geometry(0x1000, row);
+        decoded.set_geometry_of(state, row);
         assert_eq!(decoded.geometry(0x1000), row as u32);
         assert_eq!(decoded.visit(0x1000, 1 << 15, 1, free), Visit::Dominated);
-        assert_eq!(decoded.visit(0x1000, 1, 1, free), Visit::Made(false));
+        assert_eq!(
+            decoded.visit(0x1000, 1, 1, free),
+            Visit::Made(false, state),
+            "a later visit finds the same state"
+        );
         assert_eq!(decoded.geometry(0x1000), row as u32);
         // The neighbours in the quarter and in the next one start empty.
         for at in [0x1001, 0x1040, 0x10ff] {
             decoded.id(at);
             assert_eq!(decoded.geometry(at), u32::MAX);
-            assert_eq!(decoded.visit(at, 1 << 15, 1 << 15, free), Visit::Made(true));
+            assert_eq!(made(decoded.visit(at, 1 << 15, 1 << 15, free)), Some(true));
         }
         assert_eq!(decoded.taken, 3);
         assert!(decoded.memo(a) && decoded.known(a).is_none());
+        // C1d part 4: a visit whose page is not the hint finds its page.
+        decoded.id(0x1000);
+        decoded.id(0x2000);
+        assert_eq!(decoded.visit(0x1000, 1 << 15, 1, free), Visit::Dominated);
+        assert_eq!(decoded.geometry(0x1000), row as u32);
         // A new walk meets none of it, and reuses the blocks.
         decoded.begin_walk();
         decoded.id(0x1000);
         assert_eq!(decoded.geometry(0x1000), u32::MAX);
         assert_eq!(
-            decoded.visit(0x1000, 1 << 15, 1 << 15, free),
-            Visit::Made(true)
+            made(decoded.visit(0x1000, 1 << 15, 1 << 15, free)),
+            Some(true)
         );
         assert_eq!(decoded.taken, 1);
         // Past u32::MAX walks the stamps restart without meeting old ones.
@@ -546,8 +565,8 @@ mod tests {
         assert_eq!(decoded.walk, 1);
         decoded.id(0x1000);
         assert_eq!(
-            decoded.visit(0x1000, 1 << 15, 1 << 15, free),
-            Visit::Made(true)
+            made(decoded.visit(0x1000, 1 << 15, 1 << 15, free)),
+            Some(true)
         );
         // Growth is asked for, refused leaves the pool as it was.
         decoded.begin_walk();
@@ -569,7 +588,7 @@ mod tests {
                 refused += 1;
                 break;
             }
-            assert_eq!(visit, Visit::Made(true));
+            assert_eq!(made(visit), Some(true));
         }
         assert_eq!(refused, 1);
         decoded.next_round();
@@ -692,12 +711,21 @@ fn pool_bytes(capacity: usize) -> u64 {
 /// What a visit found (C1c lever 5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Visit {
-    /// Its first visit in this walk, or not.
-    Made(bool),
+    /// Its first visit in this walk, or not, and where the walk state it
+    /// recorded is (C1d: its geometry row is read and set there).
+    Made(bool, WalkState),
     /// An earlier visit of this walk dominates it.
     Dominated,
     /// The walk-state pool could not grow within the ceiling.
     Refused,
+}
+/// One RVA's walk state in the current walk (C1d part 4): its block of the
+/// pool and its place there. Blocks are indexes, so it stays valid while
+/// the pool grows; it is the current walk's until the next `begin_walk`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct WalkState {
+    block: u32,
+    place: u32,
 }
 /// Entries per block of a page (C1c lever 2): the ids a page takes at once.
 const BLOCK: usize = 16;
@@ -1273,15 +1301,19 @@ impl Decoded {
         self.walk += 1;
         self.taken = 0;
     }
-    /// The walk state of `at`, whose page is the hint (`id(at)` or `find(at)`
-    /// was the last lookup): its quarter's block in the pool, made when the
-    /// current walk first meets the quarter. A new block that the pool has
-    /// no room for grows it, when `admit` admits the bytes the cache holds
-    /// while it grows and then; `None` when it refuses.
-    fn walk_slot(&mut self, at: u32, admit: impl FnOnce(u64, u64) -> bool) -> Option<&mut u64> {
+    /// The walk state of `at`, an RVA with an entry: its quarter's block in
+    /// the pool, made when the current walk first meets the quarter. A new
+    /// block that the pool has no room for grows it, when `admit` admits
+    /// the bytes the cache holds while it grows and then; `None` when it
+    /// refuses. The page is the hint when `id(at)` or `find(at)` was the
+    /// last lookup; C1d part 4: checked in every build, and found when it
+    /// is not (`None` when `at` has no page).
+    fn walk_slot(&mut self, at: u32, admit: impl FnOnce(u64, u64) -> bool) -> Option<WalkState> {
         let walk = self.walk;
+        if self.pages.get(self.hint).is_none_or(|p| p.page != at >> 8) {
+            self.hint_page(at)?;
+        }
         let hint = self.hint;
-        debug_assert_eq!(self.pages.get(hint).map(|p| p.page), Some(at >> 8));
         let slot = (at & 255) as usize;
         let quarter = slot / QUARTER;
         let page = &mut self.pages[hint];
@@ -1310,13 +1342,20 @@ impl Decoded {
                 u32::try_from(self.taken).expect("one-function walk bound");
             self.taken += 1;
         }
-        let block = self.pages[hint].quarters[quarter] as usize;
-        Some(&mut self.pool[block][slot % QUARTER])
+        Some(WalkState {
+            block: self.pages[hint].quarters[quarter],
+            place: (slot % QUARTER) as u32,
+        })
+    }
+    /// The word of a walk state.
+    #[inline]
+    fn state_mut(&mut self, state: WalkState) -> &mut u64 {
+        &mut self.pool[state.block as usize][state.place as usize]
     }
     /// Record a visit of `at` in the current walk (C1c lever 5; its page is
     /// the hint): `Dominated` when an earlier visit of this walk dominates
-    /// it, else whether it is the first; `Refused` when the walk state
-    /// could not grow within `admit`.
+    /// it, else whether it is the first and where its state is; `Refused`
+    /// when the walk state could not grow within `admit`.
     pub fn visit(
         &mut self,
         at: u32,
@@ -1324,33 +1363,38 @@ impl Decoded {
         bit: u16,
         admit: impl FnOnce(u64, u64) -> bool,
     ) -> Visit {
-        let Some(state) = self.walk_slot(at, admit) else {
+        let Some(at_state) = self.walk_slot(at, admit) else {
             return Visit::Refused;
         };
+        let state = self.state_mut(at_state);
         let mask = *state as u16;
         if mask & dominates != 0 {
             return Visit::Dominated;
         }
         *state |= u64::from(bit);
-        Visit::Made(mask == 0)
+        Visit::Made(mask == 0, at_state)
     }
-    /// The geometry row of `at` in the current walk, which visited it (its
-    /// page is the hint), `u32::MAX` when it has none.
+    /// The geometry row a visit of the current walk recorded at `state`,
+    /// `u32::MAX` when it has none (C1d part 4: read where the visit left
+    /// it, with no second lookup).
     #[inline]
-    pub fn geometry(&mut self, at: u32) -> u32 {
-        let row = self
-            .walk_slot(at, |_, _| false)
-            .map_or(0, |state| *state >> 16);
+    pub fn geometry_of(&mut self, state: WalkState) -> u32 {
+        let row = *self.state_mut(state) >> 16;
         if row == 0 { u32::MAX } else { row as u32 - 1 }
     }
     #[inline]
-    pub fn set_geometry(&mut self, at: u32, position: usize) {
+    pub fn set_geometry_of(&mut self, state: WalkState, position: usize) {
         // Unreachable: a walk's geometry holds one row per fresh instruction,
         // pushed only past the fresh-byte guard: fewer than 2^20 rows.
         let row = u32::try_from(position).expect("one-function instruction bound");
-        if let Some(state) = self.walk_slot(at, |_, _| false) {
-            *state = (*state & 0xffff) | ((u64::from(row) + 1) << 16);
-        }
+        let state = self.state_mut(state);
+        *state = (*state & 0xffff) | ((u64::from(row) + 1) << 16);
+    }
+    /// The geometry row of `at` in the current walk, for the tests.
+    #[cfg(test)]
+    fn geometry(&mut self, at: u32) -> u32 {
+        self.walk_slot(at, |_, _| false)
+            .map_or(u32::MAX, |state| self.geometry_of(state))
     }
     /// The pool's blocks, for the tests.
     #[cfg(test)]

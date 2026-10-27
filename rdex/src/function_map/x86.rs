@@ -1453,6 +1453,14 @@ struct Engine<'a, 'c, 'p> {
     round_profile: validation::RoundProfile,
     #[cfg(any(test, rdex_x86_validation))]
     validation_enabled: bool,
+    /// The shadow's own record of each proposal, by address (C1d part 3):
+    /// the walk's start and the call's target, taken where they are met,
+    /// never through the node ids, which `propose` checks against it.
+    #[cfg(any(test, rdex_x86_validation))]
+    proposal_rvas: Vec<(u32, u32)>,
+    /// The start of the walk being made, for `proposal_rvas`.
+    #[cfg(any(test, rdex_x86_validation))]
+    walking: u32,
     relations: Option<Relations<'c, 'p>>,
     profile: Profile,
     /// The immutable PE and its readers-layer facts.
@@ -1496,6 +1504,10 @@ struct Engine<'a, 'c, 'p> {
     reloc: Sites,
     /// Whether the image permits promotion in the I386 domain.
     has_reloc: bool,
+    /// The retained-bytes ceiling refused the relocation read (C1d part 4):
+    /// the directory was not read, not found absent. The cut is the cause
+    /// (PE0370), so no `NoRelocations` is said.
+    reloc_refused: bool,
     /// Only HIGHLOW bits over present executable bytes.
     bits: Bits,
     /// Immutable data intervals published at the preceding round boundary.
@@ -2440,18 +2452,46 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.proposals
             .reserve_exact(capacity - self.proposals.len());
-        self.proposals.push(Proposal {
+        let proposal = Proposal {
             owner_id,
             target_id: id as u32,
             cut: false,
-        });
+        };
+        #[cfg(any(test, rdex_x86_validation))]
+        self.record_proposal(&proposal, target);
+        self.proposals.push(proposal);
         true
+    }
+    /// C1d part 3: the shadow's record of a proposal about to be pushed, by
+    /// address, and the check that its ids name those addresses: the owner
+    /// the walk being made, the target the call's.
+    #[cfg(any(test, rdex_x86_validation))]
+    fn record_proposal(&mut self, proposal: &Proposal, target: u32) {
+        let named = |id: u32| {
+            let id = id as usize;
+            (id < self.nodes.len()).then(|| self.nodes.address(id))
+        };
+        assert_eq!(
+            named(proposal.owner_id),
+            Some(self.walking),
+            "a proposal's owner id does not name the walk's start"
+        );
+        assert_eq!(
+            named(proposal.target_id),
+            Some(target),
+            "a proposal's target id does not name the call's target"
+        );
+        self.proposal_rvas.push((self.walking, target));
     }
 
     /// Walk the body of `start` straight into the body arena.
     fn walk(&mut self, start: u32, known: &views::IdSet) {
         let mut body = bodies::Scalars::default();
         self.bodies.begin();
+        #[cfg(any(test, rdex_x86_validation))]
+        {
+            self.walking = start;
+        }
         let first_proposal = self.proposals.len();
         // Every walked start is a node: a table root or an accepted candidate.
         let start_id = self.nodes.id(start).map_or(u32::MAX, |id| id as u32);
@@ -2515,7 +2555,7 @@ impl<'a> Engine<'a, '_, '_> {
                             break;
                         }
                         cache::Visit::Dominated => None,
-                        cache::Visit::Made(fresh) => Some(fresh),
+                        cache::Visit::Made(fresh, state) => Some((fresh, state)),
                     };
                 #[cfg(any(test, rdex_x86_validation))]
                 if self.validation_enabled {
@@ -2532,12 +2572,12 @@ impl<'a> Engine<'a, '_, '_> {
                         expected,
                         "shadow visited generation {at:#x}"
                     );
-                    if let Some(fresh) = visit {
+                    if let Some((fresh, _)) = visit {
                         assert_eq!(fresh, *seen == 0, "shadow fresh visit {at:#x}");
                         *seen |= 1 << index;
                     }
                 }
-                let Some(fresh) = visit else {
+                let Some((fresh, state)) = visit else {
                     break;
                 };
                 if fresh
@@ -2589,7 +2629,9 @@ impl<'a> Engine<'a, '_, '_> {
                     break;
                 }
                 let flags = len as u8 | if weak { 0x20 } else { 0x10 };
-                let geometry_index = self.decoded.geometry(at);
+                // C1d part 4: where the visit recorded `at`'s state, with no
+                // second lookup.
+                let geometry_index = self.decoded.geometry_of(state);
                 if geometry_index == u32::MAX && geometry.len() == geometry.capacity() {
                     // One row per fresh instruction of this walk, so at most
                     // MAX_FUNCTION_DECODE_BYTES rows (review M3: stated in
@@ -2605,7 +2647,7 @@ impl<'a> Engine<'a, '_, '_> {
                     geometry.reserve_exact(capacity - geometry.len());
                 }
                 if geometry_index == u32::MAX {
-                    self.decoded.set_geometry(at, geometry.len());
+                    self.decoded.set_geometry_of(state, geometry.len());
                     geometry.push((at, flags));
                 } else {
                     geometry[geometry_index as usize].1 |= flags;
@@ -3496,6 +3538,10 @@ fn discover_with_work(
         round_profile: validation::RoundProfile::new(),
         #[cfg(any(test, rdex_x86_validation))]
         validation_enabled: validation::shadow_enabled(),
+        #[cfg(any(test, rdex_x86_validation))]
+        proposal_rvas: Vec::new(),
+        #[cfg(any(test, rdex_x86_validation))]
+        walking: 0,
         relations: None,
         profile: Profile {
             enabled: total_clock.is_some(),
@@ -3525,6 +3571,7 @@ fn discover_with_work(
         r3: Vec::new(),
         reloc,
         has_reloc,
+        reloc_refused: !made,
         bits,
         data: Vec::new(),
         data_generation: 1,
@@ -3905,7 +3952,7 @@ fn discover_with_work(
             .filter(|&site| site != u32::MAX)
             .unwrap_or(at);
         let reason = if n.accepted {
-            domain_reason(image.machine(), e.has_reloc)
+            domain_reason(image.machine(), e.has_reloc, e.reloc_refused)
         } else {
             Some(n.reason.unwrap_or(Reason::NotJudged))
         };
@@ -4102,9 +4149,14 @@ fn discover_with_work(
     out
 }
 
-fn domain_reason(machine: u16, has_reloc: bool) -> Option<Reason> {
+/// Why an accepted node of this image is not promoted, if it is not. A
+/// relocation read the ceiling refused (C1d part 4) leaves the domain
+/// unjudged, not without relocations: the cut is named in PE0370.
+fn domain_reason(machine: u16, has_reloc: bool, reloc_refused: bool) -> Option<Reason> {
     if machine != 0x14c {
         Some(Reason::MachineNotI386)
+    } else if reloc_refused {
+        Some(Reason::NotJudged)
     } else if !has_reloc {
         Some(Reason::NoRelocations)
     } else {
@@ -4242,7 +4294,9 @@ impl Engine<'_, '_, '_> {
             self.diagnostics.push(Refusal::degraded("x86 discovery",
                 format!("MAX_X86_PROMOTION_ROUNDS={MAX_X86_PROMOTION_ROUNDS} reached without an unchanged round"), diagnostics::X86_PROMOTION_ROUNDS_CEILING));
         }
-        if !self.has_reloc {
+        // C1d part 4: a read the ceiling refused is the PE0370 cut's, not
+        // an absent directory.
+        if !self.has_reloc && !self.reloc_refused {
             self.diagnostics.push(Refusal::degraded("x86 discovery",
                 "No usable HIGHLOW relocation directory; no discovered entry is promoted (NoRelocations). A dump needs the directory from capture or its matched file.", diagnostics::X86_DISCOVERY_NO_RELOCATIONS));
         }

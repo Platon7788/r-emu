@@ -325,10 +325,21 @@ fn no_relocations_is_an_explicit_candidate() {
 fn machine_guard_precedes_relocation_guard() {
     // PeImage rejects an ARMNT PE32 before discovery. Test the same domain
     // predicate used at publication, including that hostile header value.
-    assert_eq!(domain_reason(0x1c4, true), Some(Reason::MachineNotI386));
-    assert_eq!(domain_reason(0x1c4, false), Some(Reason::MachineNotI386));
-    assert_eq!(domain_reason(0x14c, false), Some(Reason::NoRelocations));
-    assert_eq!(domain_reason(0x14c, true), None);
+    assert_eq!(
+        domain_reason(0x1c4, true, false),
+        Some(Reason::MachineNotI386)
+    );
+    assert_eq!(
+        domain_reason(0x1c4, false, false),
+        Some(Reason::MachineNotI386)
+    );
+    assert_eq!(
+        domain_reason(0x14c, false, false),
+        Some(Reason::NoRelocations)
+    );
+    assert_eq!(domain_reason(0x14c, true, false), None);
+    // C1d part 4: a read the ceiling refused is unjudged, not absent.
+    assert_eq!(domain_reason(0x14c, false, true), Some(Reason::NotJudged));
 }
 
 /// Lab: budget_and_round_cut_remain_not_judged.
@@ -719,7 +730,10 @@ fn unsupported_machine_header_is_refused_before_discovery() {
     bytes[0x44..0x46].copy_from_slice(&0x1c4u16.to_le_bytes());
     assert!(PeImage::load(&bytes).is_err());
     let machine = u16::from_le_bytes([bytes[0x44], bytes[0x45]]);
-    assert_eq!(domain_reason(machine, true), Some(Reason::MachineNotI386));
+    assert_eq!(
+        domain_reason(machine, true, false),
+        Some(Reason::MachineNotI386)
+    );
 }
 
 #[test]
@@ -4181,7 +4195,12 @@ fn patch_words_over_zero_fill_are_not_backed_bytes() {
 /// C1c part 3: the relocation blocks are admitted, by a bound read from the
 /// directory's size, before any of them is read. A ceiling below that bound
 /// plus the sites and bits reads none and holds nothing for them; an
-/// admission that left the read out would fit under it.
+/// admission that left the read out would fit under it. C1d part 3: that
+/// the read is never made is seen, not inferred: the relocation walks this
+/// thread makes are counted (`pe_relocations::WALKS`), and a read made
+/// before the admission and dropped on its refusal is one walk. C1d part 4:
+/// a refused read is not an absent directory. The cut is the stated cause
+/// (PE0370); no `NoRelocations` is reported.
 #[test]
 fn the_relocation_read_is_admitted_before_it_is_made() {
     let mut f = Fixture::new();
@@ -4193,7 +4212,8 @@ fn the_relocation_read_is_admitted_before_it_is_made() {
     let bound = relocation_read_bound(directory);
     let run = |work: Work| {
         let work = Rc::new(work);
-        discover_with_work(
+        let walks = crate::pe_relocations::WALKS.with(Cell::get);
+        let out = discover_with_work(
             &image,
             &BTreeSet::from([0x1000]),
             &mut Budget::for_image(&image),
@@ -4202,18 +4222,41 @@ fn the_relocation_read_is_admitted_before_it_is_made() {
             work.clone(),
             0,
         );
-        work
+        let walks = crate::pe_relocations::WALKS.with(Cell::get) - walks;
+        (work, out, walks)
     };
     let relocations = |work: &Work| work.held[Held::Relocations as usize].get();
-    let full = run(Work::new());
+    let (full, _, walks) = run(Work::new());
     assert!(relocations(&full) > 0, "the sites are held");
     assert!(!full.held_cut.get());
-    let refused = run(Work {
+    assert_eq!(walks, 1, "the admitted read is made once");
+    let (refused, out, walks) = run(Work {
         held_limit: bound,
         ..Work::new()
     });
     assert!(refused.held_cut.get(), "the read bound {bound} is refused");
     assert_eq!(relocations(&refused), 0, "nothing is held for the sites");
+    assert_eq!(walks, 0, "the refused read was made");
+    assert!(
+        out.diagnostics
+            .by_code(diagnostics::X86_DISCOVERY_NO_RELOCATIONS)
+            .is_empty(),
+        "a refused read is reported as an absent directory"
+    );
+    assert!(
+        out.candidates
+            .iter()
+            .all(|c| c.reason != Reason::NoRelocations),
+        "a candidate is said to have no relocations"
+    );
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains(&format!(
+            "MAX_X86_RETAINED_BYTES={bound}: peak {}, cut=true",
+            refused.held_peak.get()
+        )),
+        "{summary}"
+    );
 }
 
 /// C1c part 3: a scope anchor row is charged to the ceiling once per
