@@ -462,8 +462,7 @@ struct Engine<'a, 'c, 'p> {
     nodes: Nodes,
     views: Views,
     decoded: Decoded,
-    /// The current walk's visit state, reused across walks.
-    walked: cache::Walked,
+    walk_generation: u32,
     components: Components,
     support: Support,
     judgement: Judgement,
@@ -1157,7 +1156,8 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pending = std::mem::take(&mut self.walk_pending);
         pending.clear();
         pending.push((start, false, false, false, true));
-        self.walked.begin();
+        self.walk_generation += 1;
+        let generation = self.walk_generation;
         #[cfg(any(test, rdex_x86_validation))]
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut geometry = std::mem::take(&mut self.walk_geometry);
@@ -1189,7 +1189,9 @@ impl<'a> Engine<'a, '_, '_> {
                 const DOMINATES: [u16; 16] = [
                     1, 3, 5, 15, 17, 51, 85, 255, 257, 771, 1285, 3855, 4369, 13107, 21845, 65535,
                 ];
-                let visit = self.walked.visit(visit_id, DOMINATES[index], 1 << index);
+                let visit = self
+                    .decoded
+                    .visit(visit_id, generation, DOMINATES[index], 1 << index);
                 #[cfg(any(test, rdex_x86_validation))]
                 if self.validation_enabled {
                     assert_eq!(
@@ -1205,12 +1207,12 @@ impl<'a> Engine<'a, '_, '_> {
                         expected,
                         "shadow visited generation {at:#x}"
                     );
-                    if let Some((fresh, _)) = visit {
+                    if let Some(fresh) = visit {
                         assert_eq!(fresh, *seen == 0, "shadow fresh visit {at:#x}");
                         *seen |= 1 << index;
                     }
                 }
-                let Some((fresh, visit_slot)) = visit else {
+                let Some(fresh) = visit else {
                     break;
                 };
                 if fresh
@@ -1262,7 +1264,7 @@ impl<'a> Engine<'a, '_, '_> {
                     break;
                 }
                 let flags = len as u8 | if weak { 0x20 } else { 0x10 };
-                let geometry_index = self.walked.geometry(visit_slot);
+                let geometry_index = self.decoded.geometry(visit_id);
                 if geometry_index == u32::MAX && geometry.len() == geometry.capacity() {
                     let capacity = geometry.capacity().max(2).saturating_mul(2);
                     if !self.work.walk_storage(capacity) {
@@ -1272,7 +1274,7 @@ impl<'a> Engine<'a, '_, '_> {
                     geometry.reserve_exact(capacity - geometry.len());
                 }
                 if geometry_index == u32::MAX {
-                    self.walked.set_geometry(visit_slot, geometry.len());
+                    self.decoded.set_geometry(visit_id, geometry.len());
                     geometry.push((at, flags));
                 } else {
                     geometry[geometry_index as usize].1 |= flags;
@@ -1961,7 +1963,7 @@ fn discover_with_work(
         nodes,
         views: Views::default(),
         decoded: Decoded::default(),
-        walked: cache::Walked::default(),
+        walk_generation: 0,
         components: Components::default(),
         support: Support::default(),
         judgement: Judgement::default(),
