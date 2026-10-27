@@ -201,7 +201,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 funclet_pushes: (e.probes.funclet_judged, e.probes.funclet_walked),
                 fast_memory: e.probes.fast_memory,
                 retained: e.retained_bytes(),
-                decode: (e.decoded.len(), e.decoded.pages()),
+                decode: (e.decoded.entries(), e.decoded.pages()),
                 held: e.work.held_total.get(),
                 peak: e.work.held_peak.get(),
             });

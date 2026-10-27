@@ -3828,7 +3828,7 @@ impl Engine<'_, '_, '_> {
             self.work.unbacked_pages.get(),
             self.work.cache_page_limit,
             self.work.cache_page_cut.get(),
-            self.decoded.len(),
+            self.decoded.entries(),
             self.decoded.pages(),
             self.work.held_limit,
             self.work.held_peak.get(),
