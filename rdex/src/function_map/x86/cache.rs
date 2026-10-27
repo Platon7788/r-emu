@@ -218,11 +218,45 @@ mod tests {
             );
         }
     }
+    /// Review L9: a tiny image does not allocate a whole entry chunk, and
+    /// ids past the first chunk still address their own entries.
+    #[test]
+    fn the_first_entry_chunk_grows_from_a_small_capacity() {
+        let mut decoded = Decoded::default();
+        decoded.id(0x1000);
+        assert!(decoded.chunks[0].capacity() <= FIRST_CHUNK);
+        for at in 0..(CHUNK as u32 + 100) {
+            let id = decoded.id(0x10_0000 + at);
+            decoded.set_geometry(id, id);
+        }
+        assert_eq!(decoded.chunks[0].capacity(), CHUNK);
+        for at in (0..(CHUNK as u32 + 100)).step_by(997) {
+            let id = decoded.id(0x10_0000 + at);
+            assert_eq!(decoded.geometry(id), id as u32);
+        }
+    }
+    /// Review L2: a data query whose page is not the hint is answered from
+    /// the intervals, not from another page's bits.
+    #[test]
+    fn a_data_query_off_the_hint_page_reads_the_intervals() {
+        let data = [(0x2000u32, 0x2004u32)];
+        let mut decoded = Decoded::default();
+        decoded.id(0x1000);
+        assert!(decoded.data_at(0x2002, &data, 1));
+        assert!(!decoded.data_at(0x2008, &data, 1));
+        assert!(!decoded.data_at(0x1002, &data, 1));
+        decoded.id(0x2002);
+        assert!(decoded.data_at(0x2002, &data, 1));
+        assert!(!decoded.data_at(0x2004, &data, 1));
+    }
 }
 
-/// Entries live in fixed-capacity chunks: the arena never reallocates or
-/// copies what it holds as it grows.
+/// Entries live in fixed-capacity chunks: past the first chunk, the arena
+/// never reallocates or copies what it holds as it grows.
 const CHUNK: usize = 1 << 16;
+/// The first chunk's initial capacity (32 KiB of entries). It grows by
+/// doubling to exactly CHUNK, so it copies at most 2 MiB once in a build.
+const FIRST_CHUNK: usize = 1 << 10;
 
 /// Page-local ids avoid a hash lookup on every instruction or visit. A page
 /// covers 256 RVAs: 1 KiB of four-byte ids plus its relocation and published
@@ -244,6 +278,7 @@ pub(super) struct Decoded {
     len: usize,
     /// The current decode-memo round. An entry is memoised in this round iff
     /// its stamp equals it: advancing the round expires every memo at once.
+    /// It starts at 1 and advances once per round, so it never wraps.
     round: u16,
     /// Node linked to an entry by R4, for entries flagged `LINKED`: at most
     /// one per candidate.
@@ -252,6 +287,8 @@ pub(super) struct Decoded {
     /// once (a stamp is set once per round). At most the linked nodes.
     node_memo: Vec<u32>,
 }
+// The u16 round stamp: one advance per promotion round after the first.
+const _: () = assert!(MAX_X86_PROMOTION_ROUNDS < u16::MAX as usize);
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Page {
     page: u32,
@@ -318,11 +355,14 @@ impl Decoded {
     pub fn set_flags(&mut self, id: usize, bits: u8) {
         self.entry_mut(id).flags |= bits;
     }
-    /// Whether `at`, whose page is the hint (`id(at)` was the last lookup),
-    /// lies in the published data intervals of generation `generation`.
+    /// Whether `at` lies in the published data intervals `data` of
+    /// generation `generation`. The hint page's bits answer when it is the
+    /// page of `at` (`id(at)` was the last lookup); any other page asks the
+    /// intervals themselves.
     pub fn data_at(&mut self, at: u32, data: &[(u32, u32)], generation: u32) -> bool {
-        let page = &mut self.pages[self.hint];
-        debug_assert_eq!(page.page, at >> 8, "data query on the hint page");
+        let Some(page) = self.pages.get_mut(self.hint).filter(|p| p.page == at >> 8) else {
+            return super::data(data, at);
+        };
         if page.data_generation != generation {
             let lo = page.page << 8;
             let hi = lo.saturating_add(256);
@@ -437,7 +477,11 @@ impl Decoded {
         let id = self.len;
         let mut unknown = Facts::invalid();
         unknown.len = u8::MAX;
-        if id.is_multiple_of(CHUNK) {
+        if id == 0 {
+            // A small image never pays for a whole chunk: the first one
+            // starts at FIRST_CHUNK entries and doubles up to CHUNK.
+            self.chunks.push(Vec::with_capacity(FIRST_CHUNK));
+        } else if id.is_multiple_of(CHUNK) {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
         self.chunks[id / CHUNK].push(Entry {
