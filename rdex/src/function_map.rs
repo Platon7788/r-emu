@@ -1307,6 +1307,7 @@ pub struct X86DiscoveryTrace {
 #[derive(Clone, Default)]
 pub struct FunctionMapOptions {
     cancel: Option<crate::cancel::HeldProbe>,
+    x86_trace: bool,
 }
 
 impl FunctionMapOptions {
@@ -1328,6 +1329,20 @@ impl FunctionMapOptions {
         self.cancel.as_ref().map(crate::cancel::HeldProbe::get)
     }
 
+    /// Also keep the x86 discovery's build accounting
+    /// ([`FunctionMap::x86_discovery_trace`]): the pre-discovery seed table
+    /// and every bound's use. A validation aid, built only when asked for:
+    /// without it a map holds no trace and its build pays nothing for one.
+    pub fn with_x86_discovery_trace(mut self) -> Self {
+        self.x86_trace = true;
+        self
+    }
+
+    /// Whether the x86 discovery trace is kept.
+    pub fn x86_discovery_trace(&self) -> bool {
+        self.x86_trace
+    }
+
     fn checkpoint(&self) -> Checkpoint<'_> {
         Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
@@ -1342,6 +1357,7 @@ impl std::fmt::Debug for FunctionMapOptions {
                     self.cancel.as_ref().map(crate::cancel::HeldProbe::get),
                 ),
             )
+            .field("x86_trace", &self.x86_trace)
             .finish()
     }
 }
@@ -1386,6 +1402,7 @@ impl FunctionMap {
             discovery::Budget::for_image(image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
             &checkpoint,
+            options.x86_trace,
         )?;
         checkpoint.finish(map)
     }
@@ -1427,6 +1444,7 @@ impl FunctionMap {
             discovery::Budget::for_image(image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
             &Checkpoint::never(),
+            false,
         ))
     }
 
@@ -1445,16 +1463,19 @@ impl FunctionMap {
             discovery_budget,
             scope_records,
             &Checkpoint::never(),
+            false,
         ))
     }
 
-    /// [`of_parsed`](Self::of_parsed) with the two budgets given.
+    /// [`of_parsed`](Self::of_parsed) with the two budgets given; the x86
+    /// discovery trace is built only when `keep_trace` asks for it.
     fn of_parsed_with_budgets(
         parsed: &ParsedImage<'_>,
         types: Option<&TypeInfo>,
         mut discovery_budget: discovery::Budget,
         scope_records: u64,
         checkpoint: &Checkpoint<'_>,
+        keep_trace: bool,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         let image = parsed.image();
         let base = image.base();
@@ -1876,7 +1897,9 @@ impl FunctionMap {
         // extents and relocated code pointers on x64; structural direct-call
         // discovery and explicit candidate refusals on x86. See the module doc.
         let mut x86_trace = X86DiscoveryTrace::default();
-        if !image.is_64_bit() {
+        // Review L-f: the seed table (one row per pre-discovery start) is
+        // built only for a caller that asked for the trace.
+        if keep_trace && !image.is_64_bit() {
             let mut stride = checkpoint.stride(cancel::PER_ITEM);
             for (&start, evidence) in &b.starts {
                 if stride.tick() {
@@ -2257,7 +2280,7 @@ impl FunctionMap {
             diagnostics: std::mem::take(&mut b.diagnostics),
             managed: None,
             fingerprint: FunctionMapFingerprint::UNSET,
-            x86_discovery: (!image.is_64_bit()).then_some(x86_trace),
+            x86_discovery: (keep_trace && !image.is_64_bit()).then_some(x86_trace),
         }
         .sealed_with(checkpoint)
     }
@@ -2286,8 +2309,10 @@ impl FunctionMap {
         }
     }
 
-    /// Independent x86 discovery accounting from this fresh build. `None`
-    /// on x64 and on facts deserialized without executing discovery.
+    /// Independent x86 discovery accounting from this fresh build, when the
+    /// build asked for it ([`FunctionMapOptions::with_x86_discovery_trace`]).
+    /// `None` on x64, on facts deserialized without executing discovery, and
+    /// on every build that did not ask.
     pub fn x86_discovery_trace(&self) -> Option<&X86DiscoveryTrace> {
         self.x86_discovery.as_ref()
     }
@@ -2337,7 +2362,7 @@ impl FunctionMap {
     /// the map is built without vtables — never a silent loss of those
     /// names (fix round 1, I5). What `PeSymbolizer` builds per module.
     pub fn of_with_type_recovery(image: &PeImage) -> FunctionMap {
-        cancel::uncancelled(Self::recovering_under(image, &Checkpoint::never()))
+        cancel::uncancelled(Self::recovering_under(image, &Checkpoint::never(), false))
     }
 
     /// [`of_with_type_recovery`](Self::of_with_type_recovery) under
@@ -2351,7 +2376,7 @@ impl FunctionMap {
         options: &FunctionMapOptions,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         let checkpoint = options.checkpoint();
-        let map = Self::recovering_under(image, &checkpoint);
+        let map = Self::recovering_under(image, &checkpoint, options.x86_trace);
         checkpoint.settle(map)
     }
 
@@ -2359,6 +2384,7 @@ impl FunctionMap {
     fn recovering_under(
         image: &PeImage,
         checkpoint: &Checkpoint<'_>,
+        keep_trace: bool,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         // The map reads `vtables` only: the vtables without RTTI are left
         // out, the scan's cuts kept (task P2 fix round 1, review I5c).
@@ -2374,7 +2400,7 @@ impl FunctionMap {
             checkpoint.bury(types);
             return Err(Cancelled);
         }
-        Self::with_types_result_under(image, types, checkpoint)
+        Self::with_types_result_under(image, types, checkpoint, keep_trace)
     }
 
     /// [`of`](Self::of) over a type recovery's result, its refusal named —
@@ -2388,6 +2414,7 @@ impl FunctionMap {
             image,
             types,
             &Checkpoint::never(),
+            false,
         ))
     }
 
@@ -2395,6 +2422,7 @@ impl FunctionMap {
         image: &PeImage,
         types: std::result::Result<TypeInfo, crate::rtti::PeRttiError>,
         checkpoint: &Checkpoint<'_>,
+        keep_trace: bool,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         let parsed = ParsedImage::new(image);
         let budget = || discovery::Budget::for_image(image);
@@ -2407,6 +2435,7 @@ impl FunctionMap {
                     budget(),
                     scope_records,
                     checkpoint,
+                    keep_trace,
                 );
                 if checkpoint.was_cancelled() {
                     checkpoint.bury(types);
@@ -2420,6 +2449,7 @@ impl FunctionMap {
                     budget(),
                     scope_records,
                     checkpoint,
+                    keep_trace,
                 )?;
                 map.diagnostics.push(Refusal::degraded(
                     "RTTI",
@@ -2442,7 +2472,7 @@ impl FunctionMap {
         base: u64,
         types: Option<&TypeInfo>,
     ) -> Result<FunctionMap> {
-        Self::mapped_under(memory, base, types, &Checkpoint::never())
+        Self::mapped_under(memory, base, types, &Checkpoint::never(), false)
     }
 
     /// [`of_mapped_memory`](Self::of_mapped_memory) under `options` (task
@@ -2457,7 +2487,7 @@ impl FunctionMap {
         options: &FunctionMapOptions,
     ) -> Result<FunctionMap> {
         let checkpoint = options.checkpoint();
-        let map = Self::mapped_under(memory, base, types, &checkpoint);
+        let map = Self::mapped_under(memory, base, types, &checkpoint, options.x86_trace);
         checkpoint.settle(map)
     }
 
@@ -2466,6 +2496,7 @@ impl FunctionMap {
         base: u64,
         types: Option<&TypeInfo>,
         checkpoint: &Checkpoint<'_>,
+        keep_trace: bool,
     ) -> Result<FunctionMap> {
         let image = PeImage::from_mapped_memory_under(memory, base, checkpoint)?;
         let built = Self::of_parsed_with_budgets(
@@ -2474,6 +2505,7 @@ impl FunctionMap {
             discovery::Budget::for_image(&image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
             checkpoint,
+            keep_trace,
         );
         let mut map = match built {
             Ok(map) => map,
@@ -2496,7 +2528,7 @@ impl FunctionMap {
     /// An error when the loader refuses the native image, or the metadata
     /// reader the managed one.
     pub fn of_file(file: &[u8]) -> Result<FunctionMap> {
-        Self::file_under(file, &Checkpoint::never())
+        Self::file_under(file, &Checkpoint::never(), false)
     }
 
     /// [`of_file`](Self::of_file) under `options` (task R8): the same map,
@@ -2506,11 +2538,15 @@ impl FunctionMap {
     /// built in part.
     pub fn of_file_with(file: &[u8], options: &FunctionMapOptions) -> Result<FunctionMap> {
         let checkpoint = options.checkpoint();
-        let map = Self::file_under(file, &checkpoint);
+        let map = Self::file_under(file, &checkpoint, options.x86_trace);
         checkpoint.settle(map)
     }
 
-    fn file_under(file: &[u8], checkpoint: &Checkpoint<'_>) -> Result<FunctionMap> {
+    fn file_under(
+        file: &[u8],
+        checkpoint: &Checkpoint<'_>,
+        keep_trace: bool,
+    ) -> Result<FunctionMap> {
         if let Some(map) = Self::managed_under(file, checkpoint)?? {
             return Ok(map);
         }
@@ -2521,7 +2557,7 @@ impl FunctionMap {
             return Err(Cancelled.into());
         }
         let (image, _) = loaded?;
-        let mut map = match Self::recovering_under(&image, checkpoint) {
+        let mut map = match Self::recovering_under(&image, checkpoint, keep_trace) {
             Ok(map) => map,
             Err(cancelled) => {
                 checkpoint.bury(image);

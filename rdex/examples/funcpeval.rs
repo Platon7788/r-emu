@@ -444,7 +444,15 @@ fn measure(
     let image = PeImage::load(&bytes)
         .map_err(|e| format!("{}: the loader refused it: {e}", sample.label()))?;
     let began = Instant::now();
-    let map = FunctionMap::of_with_type_recovery(&image);
+    // The library rows read the x86 discovery trace, which a build keeps
+    // only when asked; an ordinary run (and its timing) builds none.
+    let map = if library.is_some() {
+        let options = rdex::function_map::FunctionMapOptions::new().with_x86_discovery_trace();
+        FunctionMap::of_with_type_recovery_with(&image, &options)
+            .map_err(|e| format!("{}: {e}", sample.label()))?
+    } else {
+        FunctionMap::of_with_type_recovery(&image)
+    };
     let build = began.elapsed();
     let truth = read_truth(&sample.truth, &image).map_err(|e| {
         format!(

@@ -1,7 +1,9 @@
 //! S2 library/oracle comparison. The frozen laboratory is run on a map
 //! containing only the pre-discovery seeds; it never calls library discovery.
 use super::{Sample, Truth, x86_recall};
-use rdex::function_map::{CandidateReason, Evidence, FunctionMap};
+use rdex::function_map::{
+    Candidate, CandidateReason, Evidence, Function, FunctionMap, X86DiscoveryTrace,
+};
 use rdex::pe_image::PeImage;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -108,6 +110,78 @@ fn compare_views(expected: &View, actual: &View) -> Vec<Value> {
     differences
 }
 
+/// The lab's decisions the views read: its accepted starts and their
+/// sources, its refusals and its rules.
+struct Lab<'a> {
+    accepted: &'a BTreeMap<u32, BTreeSet<x86_recall::Source>>,
+    refused: &'a BTreeMap<u32, x86_recall::Reason>,
+    rules: &'a BTreeMap<u32, &'static str>,
+}
+
+/// The two views compared, each built from its own side only. The lab's:
+/// the seed map's starts and evidence with the lab's accepted starts added,
+/// its refusals and its rules, and the seeds themselves. The library's: the
+/// map's starts, evidence and candidates, the build trace's rules (never
+/// rebuilt from reasons) and the trace's seeds (never the oracle's), with
+/// the evidence the map holds for them. Neither side is filtered by the
+/// other's keys.
+fn views(
+    seeds: &[Function],
+    lab: Lab<'_>,
+    functions: &[Function],
+    candidates: &[Candidate],
+    trace: &X86DiscoveryTrace,
+) -> (View, View) {
+    let mut expected = seeds
+        .iter()
+        .map(|f| (f.start, kinds(&f.evidence)))
+        .collect::<BTreeMap<_, _>>();
+    for (&at, sources) in lab.accepted {
+        expected
+            .entry(at)
+            .or_default()
+            .extend(sources.iter().map(|s| match s {
+                x86_recall::Source::DirectCall => "direct call".to_owned(),
+                _ => format!("unexpected S2 source {s:?}"),
+            }));
+    }
+    let actual = functions
+        .iter()
+        .map(|f| (f.start, kinds(&f.evidence)))
+        .collect::<BTreeMap<_, _>>();
+    let oracle_seeds = seeds
+        .iter()
+        .map(|f| (f.start, kinds(&f.evidence)))
+        .collect::<BTreeMap<_, _>>();
+    // A trace seed the map does not hold is left out of this side only, so
+    // it still differs from the lab's seed.
+    let actual_seeds = trace
+        .seeds
+        .keys()
+        .filter_map(|at| actual.get(at).map(|kinds| (*at, kinds.clone())))
+        .collect();
+    let wanted = View {
+        starts: expected,
+        candidates: lab
+            .refused
+            .iter()
+            .map(|(&at, r)| (at, format!("{r:?}")))
+            .collect(),
+        rules: lab.rules.clone(),
+        seeds: oracle_seeds,
+    };
+    let got = View {
+        starts: actual,
+        candidates: candidates
+            .iter()
+            .map(|c| (c.start, reason(c.reason)))
+            .collect(),
+        rules: trace.rules.clone(),
+        seeds: actual_seeds,
+    };
+    (wanted, got)
+}
+
 fn row(map: &FunctionMap, sample: &Sample, truth: &Truth) -> Value {
     let gt: BTreeSet<_> = truth.starts.iter().copied().collect();
     let starts: BTreeSet<_> = map.functions().iter().map(|f| f.start).collect();
@@ -159,58 +233,21 @@ pub(super) fn measure(
             clock.elapsed().as_secs_f64()
         );
         anyhow::ensure!(!oracle.cancelled, "laboratory cancelled");
-        let mut expected = seeds
-            .functions()
-            .iter()
-            .map(|f| (f.start, kinds(&f.evidence)))
-            .collect::<BTreeMap<_, _>>();
-        for (&at, sources) in &oracle.accepted {
-            expected
-                .entry(at)
-                .or_default()
-                .extend(sources.iter().map(|s| match s {
-                    x86_recall::Source::DirectCall => "direct call".to_owned(),
-                    _ => format!("unexpected S2 source {s:?}"),
-                }));
-        }
-        let actual = map
-            .functions()
-            .iter()
-            .map(|f| (f.start, kinds(&f.evidence)))
-            .collect::<BTreeMap<_, _>>();
         let trace = map
             .x86_discovery_trace()
             .ok_or_else(|| anyhow::anyhow!("library build trace missing"))?;
-        let oracle_seeds = seeds
-            .functions()
-            .iter()
-            .map(|f| (f.start, kinds(&f.evidence)))
-            .collect::<BTreeMap<_, _>>();
-        let actual_seeds = trace
-            .seeds
-            .keys()
-            .filter_map(|at| actual.get(at).map(|kinds| (*at, kinds.clone())))
-            .collect();
-        let wanted = View {
-            starts: expected.clone(),
-            candidates: oracle
-                .refused
-                .iter()
-                .map(|(&at, r)| (at, format!("{r:?}")))
-                .collect(),
-            rules: oracle.rule.clone(),
-            seeds: oracle_seeds,
-        };
-        let got = View {
-            starts: actual,
-            candidates: map
-                .candidates()
-                .iter()
-                .map(|c| (c.start, reason(c.reason)))
-                .collect(),
-            rules: trace.rules.clone(),
-            seeds: actual_seeds,
-        };
+        let (wanted, got) = views(
+            seeds.functions(),
+            Lab {
+                accepted: &oracle.accepted,
+                refused: &oracle.refused,
+                rules: &oracle.rule,
+            },
+            map.functions(),
+            map.candidates(),
+            trace,
+        );
+        let expected = &wanted.starts;
         differences = compare_views(&wanted, &got);
         #[cfg(rdex_x86_validation)]
         {
@@ -418,6 +455,133 @@ mod tests {
                 .iter()
                 .any(|x| x["kind"] == "rule")
         );
+    }
+    /// Review P5: both sides as `measure` builds them, before one injected
+    /// change to the library's map or trace. One seed (0x1000), one direct
+    /// call the lab accepted (0x1200), one refusal (0x1400) and its rule.
+    #[cfg(feature = "serde")]
+    struct Sides {
+        seeds: Vec<Function>,
+        accepted: BTreeMap<u32, BTreeSet<x86_recall::Source>>,
+        refused: BTreeMap<u32, x86_recall::Reason>,
+        rules: BTreeMap<u32, &'static str>,
+        functions: Vec<Function>,
+        candidates: Vec<Candidate>,
+        trace: X86DiscoveryTrace,
+    }
+    #[cfg(feature = "serde")]
+    fn function(at: u32, evidence: &[Evidence]) -> Function {
+        serde_json::from_value(seed_function(at, evidence)).unwrap()
+    }
+    #[cfg(feature = "serde")]
+    fn candidate(at: u32, reason: CandidateReason) -> Candidate {
+        let mut c: Candidate =
+            serde_json::from_value(json!({"start": at, "evidence": []})).unwrap();
+        c.evidence = vec![Evidence::DirectCall { site: 0x1001 }];
+        c.reason = reason;
+        c
+    }
+    #[cfg(feature = "serde")]
+    fn sides() -> Sides {
+        let seed = vec![Evidence::Seed(rdex::pe_seeds::EntryKind::DllMain)];
+        let call = vec![Evidence::DirectCall { site: 0x1001 }];
+        let mut trace = X86DiscoveryTrace::default();
+        trace.seeds.insert(0x1000, seed.clone());
+        trace.rules.insert(0x1400, "R1");
+        Sides {
+            seeds: vec![function(0x1000, &seed)],
+            accepted: BTreeMap::from([(0x1200, BTreeSet::from([x86_recall::Source::DirectCall]))]),
+            refused: BTreeMap::from([(0x1400, x86_recall::Reason::InsideBody(0x1200))]),
+            rules: BTreeMap::from([(0x1400, "R1")]),
+            functions: vec![function(0x1000, &seed), function(0x1200, &call)],
+            candidates: vec![candidate(
+                0x1400,
+                CandidateReason::InsideBody { owner: 0x1200 },
+            )],
+            trace,
+        }
+    }
+    #[cfg(feature = "serde")]
+    fn built(s: &Sides) -> Vec<Value> {
+        let (wanted, got) = views(
+            &s.seeds,
+            Lab {
+                accepted: &s.accepted,
+                refused: &s.refused,
+                rules: &s.rules,
+            },
+            &s.functions,
+            &s.candidates,
+            &s.trace,
+        );
+        compare_views(&wanted, &got)
+    }
+    #[cfg(feature = "serde")]
+    fn reported(s: &Sides, rva: u32, kind: &str) -> bool {
+        built(s)
+            .iter()
+            .any(|x| x["rva"] == rva && x["kind"] == kind)
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn measure_views_control_is_exact() {
+        assert_eq!(built(&sides()), Vec::<Value>::new());
+    }
+    /// A start or evidence the library alone holds, or lacks, is reported:
+    /// neither side is filtered by the other's keys.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn measure_views_report_a_start_and_evidence_from_either_side() {
+        let mut s = sides();
+        s.functions.retain(|f| f.start != 0x1200);
+        assert!(reported(&s, 0x1200, "start/evidence"));
+        let mut s = sides();
+        s.functions
+            .push(function(0x1300, &[Evidence::DirectCall { site: 0x1001 }]));
+        assert!(reported(&s, 0x1300, "start/evidence"));
+        let mut s = sides();
+        s.functions[1]
+            .evidence
+            .push(Evidence::ImportThunk { iat_rva: 0x3000 });
+        assert!(reported(&s, 0x1200, "start/evidence"));
+    }
+    #[cfg(feature = "serde")]
+    #[test]
+    fn measure_views_report_a_reason_from_either_side() {
+        let mut s = sides();
+        s.candidates[0].reason = CandidateReason::Overlap {
+            instruction: 0x1200,
+        };
+        assert!(reported(&s, 0x1400, "candidate/reason"));
+        let mut s = sides();
+        s.candidates
+            .push(candidate(0x1500, CandidateReason::NotJudged));
+        assert!(reported(&s, 0x1500, "candidate/reason"));
+    }
+    /// The library's rules are the trace's own, never rebuilt from its
+    /// reasons: a changed rule beside an unchanged reason is reported.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn measure_views_read_rules_from_the_trace_not_the_reasons() {
+        let mut s = sides();
+        s.trace.rules.insert(0x1400, "R5");
+        assert!(reported(&s, 0x1400, "rule"));
+        let mut s = sides();
+        s.trace.rules.clear();
+        assert!(reported(&s, 0x1400, "rule"));
+    }
+    /// The library's seeds are the trace's, never the oracle's.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn measure_views_read_seeds_from_the_trace_not_the_oracle() {
+        let mut s = sides();
+        s.trace
+            .seeds
+            .insert(0x1200, vec![Evidence::DirectCall { site: 0x1001 }]);
+        assert!(reported(&s, 0x1200, "seed"));
+        let mut s = sides();
+        s.trace.seeds.clear();
+        assert!(reported(&s, 0x1000, "seed"));
     }
     #[test]
     fn equality_adapter_reports_injected_seed() {

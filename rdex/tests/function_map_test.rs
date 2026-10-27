@@ -1788,8 +1788,16 @@ fn build_trace_is_not_a_serialized_or_fingerprinted_fact() {
     let mut fixture = Fixture::x86().section(Section::text(vec![0xC3; 0x10]));
     fixture.entry_point = 0x1000;
     let image = PeImage::load(&fixture.build()).expect("loads");
-    let map = FunctionMap::of(&image, None);
+    // Review L-f: the trace is built only on request.
+    assert!(
+        FunctionMap::of(&image, None)
+            .x86_discovery_trace()
+            .is_none()
+    );
+    let options = rdex::function_map::FunctionMapOptions::new().with_x86_discovery_trace();
+    let map = FunctionMap::of_with(&image, None, &options).expect("no probe");
     assert!(map.x86_discovery_trace().is_some());
+    assert_eq!(map, FunctionMap::of(&image, None));
     let restored: FunctionMap =
         serde_json::from_str(&serde_json::to_string(&map).unwrap()).unwrap();
     assert!(restored.x86_discovery_trace().is_none());

@@ -2194,7 +2194,8 @@ fn discovered_import_evidence_does_not_turn_into_an_oracle_seed() {
     file[slot..slot + 4].copy_from_slice(&0x3c00u32.to_le_bytes());
     file[slot + 4..slot + 8].copy_from_slice(&24u32.to_le_bytes());
     let image = PeImage::load(&file).unwrap();
-    let map = FunctionMap::of(&image, None);
+    let options = crate::function_map::FunctionMapOptions::new().with_x86_discovery_trace();
+    let map = FunctionMap::of_with(&image, None, &options).unwrap();
     let thunk = map
         .functions()
         .iter()
