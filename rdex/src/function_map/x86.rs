@@ -397,8 +397,10 @@ const JUMP_BYTES: u64 =
 /// holds for it (each states its own derivation), and here its first
 /// proposing site, its R3 row, its R4 link and memo log entry in the decode
 /// cache, its places in the containment index's three sets and in a
-/// rebuild's two candidate lists.
-const NODE_BYTES: u64 = nodes::NODE_BYTES
+/// rebuild's two candidate lists; and what a full containment pass holds
+/// for it (C1c part 3).
+const NODE_BYTES: u64 = relations::SELECTION_NODE_BYTES
+    + nodes::NODE_BYTES
     + support::NODE_BYTES
     + views::NODE_BYTES
     + judgement::NODE_BYTES

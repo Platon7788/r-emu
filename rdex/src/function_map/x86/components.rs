@@ -10,44 +10,67 @@
 use super::*;
 type Signature = Vec<(u32, bool, Vec<u32>)>;
 /// What one live node holds here at the worst instant (C1b part 2; the
-/// rules are in `x86.rs`). The sparse cache is kept only while it has at
-/// most one edge per live node, so each node is charged one edge: as an
-/// owner and as a target, its entry in `forward` and `reverse`, a whole
-/// first node of its set and one further element; the per-pass reverse
-/// adjacency's entry and block of at least 4 owners; in its component's
-/// signature, its row, its target list's block and one target; its plan
-/// step and demotion. A plan's own record is counted when it is made
-/// (`PLAN_FIRST`, `PLAN_MORE`; C1c part 3), not here as if every node made
-/// one.
-pub(super) const NODE_BYTES: u64 = 2
-    * (btree_more(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0) + btree_more(4, 0))
-    + btree_more(4, std::mem::size_of::<Vec<u32>>())
-    + heap_block(16)
-    + vec_unit(std::mem::size_of::<(u32, bool, Vec<u32>)>())
-    + heap_block(16)
-    + vec_unit(4)
-    + vec_unit(std::mem::size_of::<Step>())
-    + btree_more(4, 4);
-/// A plan's own record (C1c part 3): its element of the plan tree (the
-/// tree's first, or a further one), its demotion tree's first node, and the
-/// headers of its signature's and its steps' blocks, whose rows are counted
-/// per node above.
-const PLAN_OWN: u64 = btree_first(4, 4) + 2 * SMALL_BLOCK_HEADER;
-const PLAN_FIRST: u64 = btree_first(
-    std::mem::size_of::<Signature>(),
-    std::mem::size_of::<Plan>(),
-) + PLAN_OWN;
-const PLAN_MORE: u64 = btree_more(
-    std::mem::size_of::<Signature>(),
-    std::mem::size_of::<Plan>(),
-) + PLAN_OWN;
-/// What `n` plans hold.
-fn plans_bytes(n: usize) -> u64 {
-    if n == 0 {
-        0
-    } else {
-        PLAN_FIRST + (n as u64 - 1) * PLAN_MORE
-    }
+/// rules are in `x86.rs`) that the cache does not count when it is made
+/// (C1c part 3): its element of the affected, seen and members sets and its
+/// rows on the component search's stack (its own, and one per edge, at most
+/// one edge per live node while the cache is kept); its plan's place in the
+/// merge (a reference, a position and a head in the ready or cyclic set)
+/// and its demotion in the merged answer. Everything the cache keeps, and
+/// what a plan holds while it is made, is counted when it is made
+/// (`Components::held`, through `Graph::components`), not per node: a
+/// dense image keeps none of it.
+pub(super) const NODE_BYTES: u64 =
+    3 * btree_more(4, 0) + 3 * vec_unit(4) + 2 * vec_unit(8) + btree_more(16, 0) + btree_more(4, 4);
+/// A key of `forward` or `reverse` (C1c part 3): its element of the map
+/// and its set's first node.
+const KEY_BYTES: u64 = btree_more(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0);
+/// An edge: its element of its owner's set in `forward` and of its target's
+/// in `reverse`.
+const EDGE_BYTES: u64 = 2 * btree_more(4, 0);
+/// An owner outside `live`: its element of `outside`.
+const OUTSIDE_BYTES: u64 = btree_more(4, std::mem::size_of::<usize>());
+/// Each map's first node, held once anything is: `forward`, `reverse`,
+/// `outside` and `plans`.
+const MAPS_BYTES: u64 = 3 * btree_first(4, std::mem::size_of::<BTreeSet<u32>>())
+    + btree_first(
+        std::mem::size_of::<Signature>(),
+        std::mem::size_of::<Plan>(),
+    );
+/// What the cache's adjacency holds with `keys` keys, `edges` edges and
+/// `outside` outside owners.
+fn adjacency_bytes(keys: usize, edges: usize, outside: usize) -> u64 {
+    let maps = if keys + outside == 0 { 0 } else { MAPS_BYTES };
+    keys as u64 * KEY_BYTES + edges as u64 * EDGE_BYTES + outside as u64 * OUTSIDE_BYTES + maps
+}
+/// What a component's plan keeps (C1c part 3): its element of `plans`, its
+/// signature (a 32-byte row per member, and each member's target list as a
+/// block), its steps (a doubling list, at most one per member) and its
+/// demotions (at most one per member).
+fn plan_bytes(members: usize, lists: u64) -> u64 {
+    btree_more(
+        std::mem::size_of::<Signature>(),
+        std::mem::size_of::<Plan>(),
+    ) + heap_block(members * std::mem::size_of::<(u32, bool, Vec<u32>)>())
+        + lists
+        + members as u64 * vec_unit(std::mem::size_of::<Step>())
+        + btree_first(4, 4)
+        + members as u64 * btree_more(4, 4)
+}
+/// What making a plan holds beside it, freed once it is made: the
+/// component's edges copied (a key and an edge per member, at most one
+/// edge each), the plan's reverse adjacency (an entry and a doubling list
+/// per member), and its sets and counts of the remaining, ready and
+/// surviving members, its removal lists and the target lists it asks for.
+fn plan_scratch(members: usize) -> u64 {
+    members as u64
+        * (KEY_BYTES
+            + EDGE_BYTES
+            + btree_more(4, std::mem::size_of::<Vec<u32>>())
+            + heap_block(16)
+            + 3 * btree_more(4, 0)
+            + btree_more(4, std::mem::size_of::<usize>())
+            + 2 * vec_unit(4))
+        + MAPS_BYTES
 }
 #[derive(Default)]
 pub(super) struct Components {
@@ -62,6 +85,11 @@ pub(super) struct Components {
     outside: BTreeMap<u32, usize>,
     valid: bool,
     plans: BTreeMap<Signature, Plan>,
+    /// Edges kept in `forward` (and so in `reverse`).
+    stored: usize,
+    /// What the plans held hold (`Plan::bytes`, summed), the old ones
+    /// beside the current ones while a selection replaces them.
+    plans_held: u64,
     /// The last complete selection had E > live. A dense round runs the full
     /// pass, whose own `counts` already yields E: no key scan or partial
     /// adjacency is paid to learn that it is still dense. Only the transition
@@ -78,6 +106,8 @@ struct Plan {
     steps: Vec<Step>,
     demoted: BTreeMap<u32, u32>,
     cycles: usize,
+    /// What it keeps, as counted when it was made (`plan_bytes`).
+    bytes: u64,
 }
 struct Sparse<'a> {
     forward: &'a BTreeMap<u32, BTreeSet<u32>>,
@@ -199,6 +229,7 @@ fn plan(
         steps,
         demoted,
         cycles,
+        bytes: 0,
     }
 }
 /// The one density test: E, counted as `Graph::counts` counts it, exceeds
@@ -213,7 +244,17 @@ impl Components {
         self.outside.clear();
         self.plans.clear();
         self.edges = 0;
+        self.stored = 0;
+        self.plans_held = 0;
         self.valid = false;
+    }
+    /// What the cache holds (C1c part 3): its adjacency and its plans.
+    fn held(&self) -> u64 {
+        adjacency_bytes(
+            self.forward.len() + self.reverse.len(),
+            self.stored,
+            self.outside.len(),
+        ) + self.plans_held
     }
     fn update(
         &mut self,
@@ -246,6 +287,7 @@ impl Components {
             }
             if let Some(old) = self.forward.remove(&owner) {
                 self.edges -= old.len();
+                self.stored -= old.len();
                 for target in old {
                     if let Some(owners) = self.reverse.get_mut(&target) {
                         owners.remove(&owner);
@@ -264,26 +306,51 @@ impl Components {
                 self.clear();
                 return false;
             }
-            let to: BTreeSet<_> = g.targets(owner).into_iter().collect();
-            self.edges += to.len();
+            // The distinct targets, as the set made of them counts them.
+            let mut targets = g.targets(owner);
+            targets.sort_unstable();
+            targets.dedup();
+            self.edges += targets.len();
             if dense(self.edges as u64, live) {
                 let complete = g.complete();
                 self.clear();
                 self.dense = complete;
                 return false;
             }
-            if !live.contains(&owner) {
-                if !to.is_empty() {
-                    self.outside.insert(owner, to.len());
-                }
+            if targets.is_empty() {
                 continue;
             }
+            // C1c part 3: the owner's edges within the ceiling, before they
+            // are kept: a key, its edges and, at most, a new key per target.
+            let n = targets.len();
+            let bound = if live.contains(&owner) {
+                adjacency_bytes(
+                    self.forward.len() + self.reverse.len() + 1 + n,
+                    self.stored + n,
+                    self.outside.len(),
+                )
+            } else {
+                adjacency_bytes(
+                    self.forward.len() + self.reverse.len(),
+                    self.stored,
+                    self.outside.len() + 1,
+                )
+            };
+            if !g.components(bound + self.plans_held) {
+                self.clear();
+                return false;
+            }
+            if !live.contains(&owner) {
+                self.outside.insert(owner, n);
+                continue;
+            }
+            let to: BTreeSet<_> = targets.into_iter().collect();
             for &target in &to {
                 self.reverse.entry(target).or_default().insert(owner);
             }
-            if !to.is_empty() {
-                self.forward.insert(owner, to);
-            }
+            self.stored += to.len();
+            self.forward.insert(owner, to);
+            g.components(self.held());
         }
         // A relation cut or cancel may have shortened any answer above.
         if !g.complete() || checkpoint.was_cancelled() {
@@ -306,8 +373,8 @@ impl Components {
         checkpoint: &Checkpoint<'_>,
     ) -> relations::Selection {
         let selection = self.select_plans(live, g, tables, changes, checkpoint);
-        // What is kept, a release only (every plan was admitted).
-        g.components(plans_bytes(self.plans.len()));
+        // What is kept, a release only (all of it was admitted).
+        g.components(self.held());
         selection
     }
     fn select_plans(
@@ -356,6 +423,22 @@ impl Components {
                 stack.extend(self.forward.get(&at).into_iter().flatten().copied());
                 stack.extend(self.reverse.get(&at).into_iter().flatten().copied());
             }
+            // C1c part 3: the component's signature and, when it has no
+            // plan yet, its plan and what making it holds, within the
+            // ceiling before any of it is made; refused, a named cut.
+            let lists: u64 = members
+                .iter()
+                .map(|at| {
+                    self.forward
+                        .get(at)
+                        .map_or(0, |to| heap_block(to.len() * std::mem::size_of::<u32>()))
+                })
+                .sum();
+            let bytes = plan_bytes(members.len(), lists);
+            if !g.components(self.held() + bytes + plan_scratch(members.len())) {
+                self.clear();
+                return relations::select(live, g, tables, checkpoint);
+            }
             let signature: Vec<_> = members
                 .iter()
                 .map(|&at| {
@@ -374,26 +457,27 @@ impl Components {
             let p = match old.remove(&signature) {
                 Some(p) => p,
                 None => {
-                    // C1c part 3: a new plan beside the kept and old ones,
-                    // within the ceiling; refused, a named cut.
-                    if !g.components(plans_bytes(current.len() + old.len() + 1)) {
-                        self.clear();
-                        return relations::select(live, g, tables, checkpoint);
-                    }
                     let edges: BTreeMap<_, _> = members
                         .iter()
                         .filter_map(|&at| self.forward.get(&at).map(|to| (at, to.clone())))
                         .collect();
-                    plan(&members, &Sparse::new(&edges), tables, checkpoint)
+                    let mut made = plan(&members, &Sparse::new(&edges), tables, checkpoint);
+                    made.bytes = bytes;
+                    self.plans_held += bytes;
+                    made
                 }
             };
             current.insert(signature, p);
+            // What making it held is freed.
+            g.components(self.held());
         }
         // A plan built under cancellation may be a prefix: never store it.
         if checkpoint.was_cancelled() || !g.complete() {
             self.clear();
             return relations::select(live, g, tables, checkpoint);
         }
+        // The old plans not kept are freed.
+        self.plans_held = current.values().map(|p| p.bytes).sum();
         self.plans = current;
         let cycles: usize = self.plans.values().map(|p| p.cycles).sum();
         // One full SCC call costs at most 6(V+E); at most five cannot exhaust

@@ -1183,6 +1183,24 @@ impl Graph for Relations<'_, '_> {
     }
 }
 
+/// What one live node holds in a full containment pass at the worst
+/// instant (C1c part 3), counted per node (its DFS stacks are counted as
+/// they grow, `Held::Selection`): its id and range difference in `counts`
+/// and its count there; its places in the remaining, ready, dead and
+/// surviving sets and its demotion; in the cycle search, its key, its
+/// place in the seen set, the finish order and the component map, and its
+/// component's lowest start and incoming flag.
+pub(super) const SELECTION_NODE_BYTES: u64 = 4
+    + 8
+    + btree_more(4, 8)
+    + 4 * btree_more(4, 0)
+    + btree_more(4, 4)
+    + vec_unit(4)
+    + btree_more(4, 0)
+    + vec_unit(4)
+    + btree_more(4, 8)
+    + vec_unit(4)
+    + 1;
 pub(super) struct Selection {
     pub demoted: BTreeMap<u32, u32>,
     pub cycles: usize,
