@@ -332,6 +332,8 @@ struct Work {
     held: [Cell<u64>; HELD_KINDS],
     held_total: Cell<u64>,
     held_peak: Cell<u64>,
+    /// Each kind's bytes when the sum peaked, for PE0370.
+    held_at_peak: [Cell<u64>; HELD_KINDS],
     held_limit: u64,
     held_cut: Cell<bool>,
     /// The first invariant check that failed (review M3): a local cut in a
@@ -365,6 +367,7 @@ impl Work {
             held: Default::default(),
             held_total: Cell::new(0),
             held_peak: Cell::new(0),
+            held_at_peak: Default::default(),
             held_limit: crate::limits::MAX_X86_RETAINED_BYTES,
             held_cut: Cell::new(false),
             invariant: Cell::new(None),
@@ -384,7 +387,12 @@ impl Work {
         }
         slot.set(bytes);
         self.held_total.set(total);
-        self.held_peak.set(self.held_peak.get().max(total));
+        if total > self.held_peak.get() {
+            self.held_peak.set(total);
+            for (at_peak, now) in self.held_at_peak.iter().zip(&self.held) {
+                at_peak.set(now.get());
+            }
+        }
         true
     }
     /// The production limits for `image`, whose decode budget is
@@ -3619,7 +3627,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; invariant check failed={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch, nodes, relocations) {:?}; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,
@@ -3654,6 +3662,7 @@ impl Engine<'_, '_, '_> {
             self.work.held_limit,
             self.work.held_peak.get(),
             self.work.held_cut.get(),
+            self.work.held_at_peak.each_ref().map(Cell::get),
             self.work.invariant.get().unwrap_or("none")
         );
         let mut failures = Vec::new();
