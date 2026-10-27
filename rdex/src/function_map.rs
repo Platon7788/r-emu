@@ -1281,18 +1281,31 @@ pub struct X86DiscoveryTrace {
     pub scan_spending: BTreeMap<&'static str, u64>,
     /// Actual dispatch-slot reads; overlapping starts and rounds share them.
     pub table_slot_reads: u64,
-    /// Private validation build and the lib's own tests only; excluded from
-    /// ordinary builds and facts. The tests compile it so that the gate
-    /// builds every item behind the validation cfg.
-    #[cfg(any(test, rdex_x86_validation))]
+    /// Filled by the private validation build and the lib's own tests only,
+    /// read through [`validation_fields`](Self::validation_fields); empty in
+    /// every other build. Private and present in every build (task
+    /// X86-RECALL C1, A1), so the public shape does not follow a `--cfg`.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) validation_call_viable: BTreeMap<u32, (bool, bool)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) validation_cycles: usize,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) validation_residue: usize,
+}
+
+impl X86DiscoveryTrace {
+    /// The private validation build's call and viable flags by start, its
+    /// containment cycles and its support residue, for the comparison
+    /// runner; empty and zero in every other build. Not a fact and not a
+    /// contract.
     #[doc(hidden)]
-    pub validation_call_viable: BTreeMap<u32, (bool, bool)>,
-    #[cfg(any(test, rdex_x86_validation))]
-    #[doc(hidden)]
-    pub validation_cycles: usize,
-    #[cfg(any(test, rdex_x86_validation))]
-    #[doc(hidden)]
-    pub validation_residue: usize,
+    pub fn validation_fields(&self) -> (&BTreeMap<u32, (bool, bool)>, usize, usize) {
+        (
+            &self.validation_call_viable,
+            self.validation_cycles,
+            self.validation_residue,
+        )
+    }
 }
 
 /// How a [`FunctionMap`] is built — the options of the `_with` builders
@@ -1308,6 +1321,16 @@ pub struct X86DiscoveryTrace {
 pub struct FunctionMapOptions {
     cancel: Option<crate::cancel::HeldProbe>,
     x86_trace: bool,
+    x86_discovery_off: bool,
+}
+
+/// What a build's x86 discovery does: whether its trace is kept, and
+/// whether it runs at all ([`FunctionMapOptions::without_x86_discovery`]).
+/// The doors without options take the default: discovery on, no trace.
+#[derive(Clone, Copy, Default)]
+struct X86Build {
+    trace: bool,
+    off: bool,
 }
 
 impl FunctionMapOptions {
@@ -1343,6 +1366,34 @@ impl FunctionMapOptions {
         self.x86_trace
     }
 
+    /// Build the map of a PE32 image without x86 discovery: exactly what
+    /// FACTS 29 built. No direct-call target becomes a start; each is
+    /// offered as a [`Candidate`] (reason [`CandidateReason::Unproven`],
+    /// evidence [`Evidence::DirectCall`]) from the straight-line descent,
+    /// and none of the PE0370–PE0376 diagnostics is made. Discovery is on
+    /// by default; this is the consumer's escape hatch when a map's time or
+    /// memory must stay at FACTS 29's (an x86 discovery build of a
+    /// chrome.dll-sized image takes about 3.6 times as long and about 2 GB at
+    /// its peak). It changes nothing on a PE32+ image, and no x86 discovery
+    /// trace is kept ([`FunctionMap::x86_discovery_trace`] is `None`).
+    pub fn without_x86_discovery(mut self) -> Self {
+        self.x86_discovery_off = true;
+        self
+    }
+
+    /// Whether x86 discovery runs: `true` unless
+    /// [`without_x86_discovery`](Self::without_x86_discovery) was asked.
+    pub fn x86_discovery(&self) -> bool {
+        !self.x86_discovery_off
+    }
+
+    fn x86(&self) -> X86Build {
+        X86Build {
+            trace: self.x86_trace,
+            off: self.x86_discovery_off,
+        }
+    }
+
     fn checkpoint(&self) -> Checkpoint<'_> {
         Checkpoint::new(self.cancel.as_ref().map(crate::cancel::HeldProbe::get))
     }
@@ -1358,6 +1409,7 @@ impl std::fmt::Debug for FunctionMapOptions {
                 ),
             )
             .field("x86_trace", &self.x86_trace)
+            .field("x86_discovery", &!self.x86_discovery_off)
             .finish()
     }
 }
@@ -1402,7 +1454,7 @@ impl FunctionMap {
             discovery::Budget::for_image(image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
             &checkpoint,
-            options.x86_trace,
+            options.x86(),
         )?;
         checkpoint.finish(map)
     }
@@ -1444,7 +1496,7 @@ impl FunctionMap {
             discovery::Budget::for_image(image),
             crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
             &Checkpoint::never(),
-            false,
+            X86Build::default(),
         ))
     }
 
@@ -1463,20 +1515,22 @@ impl FunctionMap {
             discovery_budget,
             scope_records,
             &Checkpoint::never(),
-            false,
+            X86Build::default(),
         ))
     }
 
     /// [`of_parsed`](Self::of_parsed) with the two budgets given; the x86
-    /// discovery trace is built only when `keep_trace` asks for it.
+    /// discovery runs unless `x86` turns it off, and its trace is built only
+    /// when `x86` asks for it.
     fn of_parsed_with_budgets(
         parsed: &ParsedImage<'_>,
         types: Option<&TypeInfo>,
         mut discovery_budget: discovery::Budget,
         scope_records: u64,
         checkpoint: &Checkpoint<'_>,
-        keep_trace: bool,
+        x86: X86Build,
     ) -> std::result::Result<FunctionMap, Cancelled> {
+        let keep_trace = x86.trace && !x86.off;
         let image = parsed.image();
         let base = image.base();
         let memory = image.as_memory();
@@ -1921,7 +1975,7 @@ impl FunctionMap {
             parsed,
             discovery_budget,
             checkpoint,
-            &mut x86_trace,
+            (!x86.off).then_some(&mut x86_trace),
         );
         checkpoint.check()?;
 
@@ -2311,8 +2365,10 @@ impl FunctionMap {
 
     /// Independent x86 discovery accounting from this fresh build, when the
     /// build asked for it ([`FunctionMapOptions::with_x86_discovery_trace`]).
-    /// `None` on x64, on facts deserialized without executing discovery, and
-    /// on every build that did not ask.
+    /// `None` on x64, on facts deserialized without executing discovery, on
+    /// a build without x86 discovery
+    /// ([`FunctionMapOptions::without_x86_discovery`]), and on every build
+    /// that did not ask.
     pub fn x86_discovery_trace(&self) -> Option<&X86DiscoveryTrace> {
         self.x86_discovery.as_ref()
     }
@@ -2362,7 +2418,11 @@ impl FunctionMap {
     /// the map is built without vtables — never a silent loss of those
     /// names (fix round 1, I5). What `PeSymbolizer` builds per module.
     pub fn of_with_type_recovery(image: &PeImage) -> FunctionMap {
-        cancel::uncancelled(Self::recovering_under(image, &Checkpoint::never(), false))
+        cancel::uncancelled(Self::recovering_under(
+            image,
+            &Checkpoint::never(),
+            X86Build::default(),
+        ))
     }
 
     /// [`of_with_type_recovery`](Self::of_with_type_recovery) under
@@ -2376,7 +2436,7 @@ impl FunctionMap {
         options: &FunctionMapOptions,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         let checkpoint = options.checkpoint();
-        let map = Self::recovering_under(image, &checkpoint, options.x86_trace);
+        let map = Self::recovering_under(image, &checkpoint, options.x86());
         checkpoint.settle(map)
     }
 
@@ -2384,7 +2444,7 @@ impl FunctionMap {
     fn recovering_under(
         image: &PeImage,
         checkpoint: &Checkpoint<'_>,
-        keep_trace: bool,
+        keep_trace: X86Build,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         // The map reads `vtables` only: the vtables without RTTI are left
         // out, the scan's cuts kept (task P2 fix round 1, review I5c).
@@ -2414,7 +2474,7 @@ impl FunctionMap {
             image,
             types,
             &Checkpoint::never(),
-            false,
+            X86Build::default(),
         ))
     }
 
@@ -2422,7 +2482,7 @@ impl FunctionMap {
         image: &PeImage,
         types: std::result::Result<TypeInfo, crate::rtti::PeRttiError>,
         checkpoint: &Checkpoint<'_>,
-        keep_trace: bool,
+        keep_trace: X86Build,
     ) -> std::result::Result<FunctionMap, Cancelled> {
         let parsed = ParsedImage::new(image);
         let budget = || discovery::Budget::for_image(image);
@@ -2472,7 +2532,13 @@ impl FunctionMap {
         base: u64,
         types: Option<&TypeInfo>,
     ) -> Result<FunctionMap> {
-        Self::mapped_under(memory, base, types, &Checkpoint::never(), false)
+        Self::mapped_under(
+            memory,
+            base,
+            types,
+            &Checkpoint::never(),
+            X86Build::default(),
+        )
     }
 
     /// [`of_mapped_memory`](Self::of_mapped_memory) under `options` (task
@@ -2487,7 +2553,7 @@ impl FunctionMap {
         options: &FunctionMapOptions,
     ) -> Result<FunctionMap> {
         let checkpoint = options.checkpoint();
-        let map = Self::mapped_under(memory, base, types, &checkpoint, options.x86_trace);
+        let map = Self::mapped_under(memory, base, types, &checkpoint, options.x86());
         checkpoint.settle(map)
     }
 
@@ -2496,7 +2562,7 @@ impl FunctionMap {
         base: u64,
         types: Option<&TypeInfo>,
         checkpoint: &Checkpoint<'_>,
-        keep_trace: bool,
+        keep_trace: X86Build,
     ) -> Result<FunctionMap> {
         let image = PeImage::from_mapped_memory_under(memory, base, checkpoint)?;
         let built = Self::of_parsed_with_budgets(
@@ -2528,7 +2594,7 @@ impl FunctionMap {
     /// An error when the loader refuses the native image, or the metadata
     /// reader the managed one.
     pub fn of_file(file: &[u8]) -> Result<FunctionMap> {
-        Self::file_under(file, &Checkpoint::never(), false)
+        Self::file_under(file, &Checkpoint::never(), X86Build::default())
     }
 
     /// [`of_file`](Self::of_file) under `options` (task R8): the same map,
@@ -2538,14 +2604,14 @@ impl FunctionMap {
     /// built in part.
     pub fn of_file_with(file: &[u8], options: &FunctionMapOptions) -> Result<FunctionMap> {
         let checkpoint = options.checkpoint();
-        let map = Self::file_under(file, &checkpoint, options.x86_trace);
+        let map = Self::file_under(file, &checkpoint, options.x86());
         checkpoint.settle(map)
     }
 
     fn file_under(
         file: &[u8],
         checkpoint: &Checkpoint<'_>,
-        keep_trace: bool,
+        keep_trace: X86Build,
     ) -> Result<FunctionMap> {
         if let Some(map) = Self::managed_under(file, checkpoint)?? {
             return Ok(map);
@@ -2934,7 +3000,8 @@ fn discover(
     parsed: &ParsedImage<'_>,
     mut budget: discovery::Budget,
     checkpoint: &Checkpoint<'_>,
-    trace: &mut X86DiscoveryTrace,
+    // `None`: without x86 discovery (`FunctionMapOptions::without_x86_discovery`).
+    x86_trace: Option<&mut X86DiscoveryTrace>,
 ) -> Vec<Candidate> {
     // Cancelled (task R8), each phase stops and returns what it has; the
     // build that called refuses its call on the same checkpoint.
@@ -3217,7 +3284,7 @@ fn discover(
             }
             Err(error) => b.refused("base relocation directory", &error),
         }
-    } else {
+    } else if let Some(trace) = x86_trace {
         let known: BTreeSet<u32> = b.starts.keys().copied().collect();
         let found = x86::discover(image, &known, &mut budget, checkpoint);
         let seeds = std::mem::take(&mut trace.seeds);
@@ -3240,6 +3307,28 @@ fn discover(
         }
         b.diagnostics.entries.extend(found.diagnostics.entries);
         return found.candidates;
+    } else {
+        // FunctionMapOptions::without_x86_discovery (task X86-RECALL C1):
+        // FACTS 29's x86 discovery, unchanged — the straight-line descent's
+        // call targets, candidates only, never starts.
+        let known: BTreeSet<u32> = b.starts.keys().copied().collect();
+        let found = discovery::x86_candidates(image, &known, &mut budget, checkpoint);
+        if checkpoint.was_cancelled() {
+            return candidates;
+        }
+        summary.push(format!(
+            "{} unproven x86 call-target candidate(s) from the straight-line descent over {} start(s) — published beside the map, never starts",
+            found.len(),
+            known.len()
+        ));
+        candidates = found
+            .into_iter()
+            .map(|(start, site)| Candidate {
+                start,
+                evidence: vec![Evidence::DirectCall { site }],
+                reason: CandidateReason::Unproven,
+            })
+            .collect();
     }
     if budget.long_walks > 0
         || budget.walks_not_made > 0
@@ -4031,6 +4120,56 @@ mod tests {
             "{}",
             capped.diagnostics()
         );
+    }
+
+    /// Task X86-RECALL C1 (V1): without x86 discovery, FACTS 29's numbers for
+    /// the fixture above, from its test at 2b477cdd: eight candidates, three
+    /// under a ceiling of three (no table root counted), and the ceiling
+    /// named; no x86 discovery diagnostic.
+    #[test]
+    fn without_x86_discovery_the_candidate_ceiling_is_facts_29s() {
+        let mut code = vec![0xC3u8; 0x200];
+        for i in 0..8u32 {
+            let at = 0x1000 + i * 5;
+            let target = 0x1100 + i * 0x10;
+            let o = (i * 5) as usize;
+            code[o] = 0xE8;
+            let rel = (i64::from(target) - i64::from(at + 5)) as i32;
+            code[o + 1..o + 5].copy_from_slice(&rel.to_le_bytes());
+        }
+        let image = test_image::build(false, &[(".text", 0x1000, CODE, code)], &[], 0x1000);
+        let off = X86Build {
+            trace: false,
+            off: true,
+        };
+        let build = |budget| {
+            cancel::uncancelled(FunctionMap::of_parsed_with_budgets(
+                &ParsedImage::new(&image),
+                None,
+                budget,
+                crate::limits::MAX_SCOPE_RECORDS_PER_IMAGE,
+                &Checkpoint::never(),
+                off,
+            ))
+        };
+        let whole = build(discovery::Budget::for_image(&image));
+        assert_eq!(whole.candidates().len(), 8, "{}", whole.diagnostics());
+        assert!(
+            whole
+                .candidates()
+                .iter()
+                .all(|c| c.reason == CandidateReason::Unproven
+                    && matches!(c.evidence[..], [Evidence::DirectCall { .. }]))
+        );
+        let capped = build(discovery::Budget::with_limits(1 << 20, 3));
+        assert_eq!(capped.candidates().len(), 3);
+        let ceiling = capped.diagnostics().by_code("PE0115");
+        assert!(
+            ceiling.len() == 1 && ceiling[0].message.contains("MAX_FUNCTION_CANDIDATES (3)"),
+            "{}",
+            capped.diagnostics()
+        );
+        assert!(whole.diagnostics().by_code("PE0370").is_empty());
     }
 
     // --- Wave 6 task PAD: a `.pdata` `BeginAddress` inside the `int3` filler.

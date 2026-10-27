@@ -1547,7 +1547,7 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 /// up to a whole million, leaves a measured margin without changing shared
 /// decode charges. A cut preserves completed decisions and names unfinished
 /// work NotJudged (PE0370). Enforced by `function_map/x86.rs`.
-pub const MAX_X86_DISCOVERY_VISITS: u64 = 333_000_000;
+pub(crate) const MAX_X86_DISCOVERY_VISITS: u64 = 333_000_000;
 /// Per-image relation-entry visits through implicit adjacency, dispatch
 /// slots and pushed funclet targets. `measured:` 2026-10-27 at commit
 /// 02b55dd2, over all 138 development x86 rows: peak 70,277,339 visits, on
@@ -1555,7 +1555,7 @@ pub const MAX_X86_DISCOVERY_VISITS: u64 = 333_000_000;
 /// up to a whole million, bounds repeated queries independently of decoded
 /// bytes. A cut is local and named (PE0370). Enforced by
 /// `function_map/x86.rs` and its `relations` module.
-pub const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
+pub(crate) const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
 /// Peak stored containment rows: owner geometry, chain rows, spans and
 /// conflicts (review M3: support storage and walk buffers are not counted;
 /// see the memory statement above). `measured:` 2026-10-27 at commit
@@ -1565,7 +1565,7 @@ pub const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
 /// expanded pairs. Admission is checked before allocation; a cut preserves
 /// prior judgements and is named (PE0370). Enforced by
 /// `function_map/x86/relations.rs`.
-pub const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
+pub(crate) const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 
 /// The three library-only limits above follow the image (review H1, S2b
 /// r6b2): each applies as `min(CONST, ceil(k * byte_limit))`, where
@@ -1578,7 +1578,7 @@ pub const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 /// A small image gets small limits: an image of a few hundred KB can no
 /// longer spend the 333M visits a 256 MiB budget earns.
 /// Enforced by `function_map/x86.rs` (`Work::for_budget`).
-pub const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -> u64 {
+pub(crate) const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -> u64 {
     let relative = byte_limit.saturating_mul(per_64).div_ceil(64);
     if relative < cap { relative } else { cap }
 }
@@ -1586,17 +1586,17 @@ pub const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -> u64 {
 /// 2026-10-27 at commit 02b55dd2 (the stage-B calibration run, 138 rows):
 /// largest ratio 0.310009, 83,217,474 visits over a 268,435,456-byte budget,
 /// on `chromium/random-padding/x86/chrome.dll`; four times that is 1.2400.
-pub const X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES: u64 = 80;
+pub(crate) const X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES: u64 = 80;
 /// `k` for [`MAX_X86_RELATION_VISITS`]: 68/64 = 1.0625. `measured:`
 /// 2026-10-27 at commit 02b55dd2: largest ratio 0.261803, 70,277,339 visits
 /// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
 /// four times that is 1.0472.
-pub const X86_RELATION_VISITS_PER_64_BUDGET_BYTES: u64 = 68;
+pub(crate) const X86_RELATION_VISITS_PER_64_BUDGET_BYTES: u64 = 68;
 /// `k` for [`MAX_X86_RELATION_ENTRIES`]: 17/64 = 0.265625. `measured:`
 /// 2026-10-27 at commit 02b55dd2: largest ratio 0.064887, 17,417,993 entries
 /// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
 /// four times that is 0.2595.
-pub const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 17;
+pub(crate) const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 17;
 /// `k` for the stored DirectCall proposals, in 64ths of the decode budget:
 /// 4/64 = 0.0625, with no constant (review H1 r6b2: a proposal and its
 /// support edges hold 36 B, one per call visit, so the instruction-work
@@ -1607,7 +1607,7 @@ pub const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 17;
 /// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0564.
 /// A refused proposal is a local named cut (PE0370). Enforced by
 /// `function_map/x86.rs` (`propose`).
-pub const X86_PROPOSALS_PER_64_BUDGET_BYTES: u64 = 4;
+pub(crate) const X86_PROPOSALS_PER_64_BUDGET_BYTES: u64 = 4;
 /// `k` for the dispatch slots read and cached, in 64ths of the decode
 /// budget: 1/64, with no constant. Each read holds a slot-cache entry and, for
 /// a code pointer, a consumed-slot mark and a data interval; the relation
@@ -1615,7 +1615,7 @@ pub const X86_PROPOSALS_PER_64_BUDGET_BYTES: u64 = 4;
 /// run: largest ratio 0.000708, 190,157 reads over 268,435,456 bytes, on
 /// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0028,
 /// rounded up to a 64th. Enforced by `function_map/x86.rs` (`dispatch`).
-pub const X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES: u64 = 1;
+pub(crate) const X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES: u64 = 1;
 /// The decode-cache allowance (review M1, r6b2), separate from the shared
 /// decode budget, which follows declared section sizes and stays as the
 /// laboratory defines it: at most `2 * backed + 65,536` entries and
@@ -1632,18 +1632,18 @@ pub const X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES: u64 = 1;
 /// raw data, 49% above the backed bytes); their entries stay below 1% of the
 /// allowance. A refusal is a local named cut (PE0370). Enforced by
 /// `function_map/x86.rs` (`entry_id`) and `function_map/x86/cache.rs`.
-pub const X86_DECODE_ENTRIES_PER_BACKED_BYTE: u64 = 2;
+pub(crate) const X86_DECODE_ENTRIES_PER_BACKED_BYTE: u64 = 2;
 /// Decode entries allowed beyond the backed multiple: 65,536 (2.2 MB of
 /// entries), for a small image's entries outside its backed bytes; no
 /// development row has any beyond them.
-pub const MAX_X86_UNBACKED_DECODE_ENTRIES: u64 = 1 << 16;
+pub(crate) const MAX_X86_UNBACKED_DECODE_ENTRIES: u64 = 1 << 16;
 /// Decode pages per 256 backed executable bytes: 4. `measured:` 2026-10-27,
 /// same run: the largest pages / ceil(backed / 256) is exactly 1.0
 /// (`byteweight/normal-padding/x86/msvs_whatever_32_O1_hidapi`, 22 pages);
 /// four times that.
-pub const X86_DECODE_PAGES_PER_BACKED_PAGE: u64 = 4;
+pub(crate) const X86_DECODE_PAGES_PER_BACKED_PAGE: u64 = 4;
 /// Decode pages allowed beyond the backed multiple: 1,024 (1.2 MB).
-pub const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
+pub(crate) const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
 /// The absolute ceiling on the bytes x86 discovery retains (task
 /// X86-RECALL C1 part 2): a weighted sum over the structures the memory
 /// statement above names, each counted where it grows, checked before it

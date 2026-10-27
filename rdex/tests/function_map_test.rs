@@ -1428,6 +1428,67 @@ fn x86_without_relocations_keeps_proposals_with_reasons() {
     assert_eq!(map.diagnostics().by_code("PE0376").len(), 1);
 }
 
+/// Task X86-RECALL C1 (V1): `without_x86_discovery` builds exactly FACTS
+/// 29's x86 map. The fixture and the expectations are FACTS 29's own test
+/// (`x86_call_targets_are_candidates_never_starts`, at 2b477cdd), word for
+/// word; the reason is the one a FACTS 29 candidate deserializes with.
+#[test]
+fn without_x86_discovery_the_x86_map_is_facts_29s() {
+    use rdex::function_map::{CandidateReason, FunctionMapOptions};
+    let mut code = vec![0xCCu8; 0x300];
+    branch(&mut code, 0xE8, 0x1000, 0x1100);
+    branch(&mut code, 0xE9, 0x1005, 0x1180); // tail: walked, never offered
+    code[0x100] = 0xE8; // 0x1100: a call into the entry's first instruction
+    code[0x101..0x105].copy_from_slice(&rel32(0x1100, 0x1001));
+    code[0x105] = 0xC3;
+    branch(&mut code, 0xE8, 0x1180, 0x1200);
+    code[0x185] = 0xC3;
+    code[0x200] = 0xC3;
+    let mut fixture = Fixture::x86().section(Section::text(code));
+    fixture.entry_point = 0x1000;
+    let image = PeImage::load(&fixture.build()).expect("loads");
+    let options = FunctionMapOptions::new()
+        .without_x86_discovery()
+        .with_x86_discovery_trace();
+    assert!(!options.x86_discovery() && FunctionMapOptions::new().x86_discovery());
+    let map = FunctionMap::of_with(&image, None, &options).expect("no probe");
+    let starts: Vec<u32> = map.functions().iter().map(|f| f.start).collect();
+    assert_eq!(starts, [0x1000], "only the entry point is a start");
+    let candidates: Vec<(u32, Vec<Evidence>)> = map
+        .candidates()
+        .iter()
+        .map(|c| (c.start, c.evidence.clone()))
+        .collect();
+    assert_eq!(
+        candidates,
+        vec![
+            (0x1100, vec![Evidence::DirectCall { site: 0x1000 }]),
+            (0x1200, vec![Evidence::DirectCall { site: 0x1180 }]),
+        ],
+        "the tail target is walked but not offered; a call into a walked body is dropped"
+    );
+    assert!(
+        map.candidates()
+            .iter()
+            .all(|c| c.reason == CandidateReason::Unproven)
+    );
+    for code in [
+        "PE0370", "PE0371", "PE0372", "PE0373", "PE0374", "PE0375", "PE0376",
+    ] {
+        assert!(map.diagnostics().by_code(code).is_empty(), "{code}");
+    }
+    assert!(
+        map.diagnostics().entries.iter().any(|d| d.message.contains(
+            "2 unproven x86 call-target candidate(s) from the straight-line descent over 1 start(s)"
+        )),
+        "{}",
+        map.diagnostics()
+    );
+    assert!(map.x86_discovery_trace().is_none());
+    // The door without options discovers.
+    assert_ne!(FunctionMap::of(&image, None), map);
+}
+
 // ===========================================================================
 // Wave 6 task PAD, fix round 1: a `.pdata` begin in the filler, as the
 // symbolizer and the other tables see it

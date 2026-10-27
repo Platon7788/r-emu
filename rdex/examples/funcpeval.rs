@@ -439,6 +439,7 @@ fn measure(
     s1: Option<&Path>,
     diagnostic: bool,
     library: Option<(&Path, bool)>,
+    without_x86: bool,
 ) -> Result<(Measured, String), String> {
     let bytes = std::fs::read(&sample.binary).map_err(|e| format!("{}: {e}", sample.label()))?;
     let image = PeImage::load(&bytes)
@@ -446,8 +447,15 @@ fn measure(
     let began = Instant::now();
     // The library rows read the x86 discovery trace, which a build keeps
     // only when asked; an ordinary run (and its timing) builds none.
-    let map = if library.is_some() {
-        let options = rdex::function_map::FunctionMapOptions::new().with_x86_discovery_trace();
+    // `--without-x86-discovery` builds FACTS 29's x86 map.
+    let map = if library.is_some() || without_x86 {
+        let mut options = rdex::function_map::FunctionMapOptions::new();
+        if library.is_some() {
+            options = options.with_x86_discovery_trace();
+        }
+        if without_x86 {
+            options = options.without_x86_discovery();
+        }
         FunctionMap::of_with_type_recovery_with(&image, &options)
             .map_err(|e| format!("{}: {e}", sample.label()))?
     } else {
@@ -778,7 +786,7 @@ fn samples_of(dataset: &Path) -> Vec<Sample> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> | --library-jsonl <new.jsonl>]"
+        "usage: cargo xtask funcpeval --corpus <dir> [--corpus <dir>]... [--only <substring>] [--quiet] [--crt-helpers] [--x86-recall-s1 <new.jsonl>] [--x86-recall-diagnostic] [--x86-library-equality <new.jsonl> | --library-jsonl <new.jsonl>] [--without-x86-discovery]"
     );
     eprintln!();
     eprintln!("Each <dir> is searched for datasets shaped");
@@ -799,6 +807,7 @@ fn main() {
     let mut s1 = None;
     let mut diagnostic = false;
     let mut library: Option<(PathBuf, bool)> = None;
+    let mut without_x86 = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -815,6 +824,7 @@ fn main() {
             "--quiet" => quiet = true,
             "--crt-helpers" => crt = true,
             "--x86-recall-diagnostic" => diagnostic = true,
+            "--without-x86-discovery" => without_x86 = true,
             "--x86-library-equality" | "--library-jsonl" => {
                 let compare = args[i] == "--x86-library-equality";
                 i += 1;
@@ -832,6 +842,10 @@ fn main() {
     }
     if roots.is_empty() {
         usage();
+    }
+    if without_x86 && library.as_ref().is_some_and(|(_, compare)| *compare) {
+        eprintln!("--without-x86-discovery has no x86 discovery to compare with the laboratory");
+        std::process::exit(2);
     }
     if diagnostic && (s1.is_none() || only.as_deref() != Some("chrome.dll")) {
         eprintln!("diagnostic requires --x86-recall-s1 and --only chrome.dll");
@@ -897,6 +911,7 @@ fn main() {
             library
                 .as_ref()
                 .map(|(path, compare)| (path.as_path(), *compare)),
+            without_x86,
         ) {
             Ok((m, note)) => {
                 println!("== {}", sample.label());

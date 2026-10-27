@@ -274,19 +274,20 @@ pub(super) fn measure(
                     );
                 }
             }
+            let (call_viable, cycles, residue) = trace.validation_fields();
             for at in flags
                 .keys()
-                .chain(trace.validation_call_viable.keys())
+                .chain(call_viable.keys())
                 .copied()
                 .collect::<BTreeSet<_>>()
             {
-                if flags.get(&at) != trace.validation_call_viable.get(&at) {
-                    differences.push(json!({"kind":"call/viable","rva":at,"expected":flags.get(&at),"actual":trace.validation_call_viable.get(&at)}));
+                if flags.get(&at) != call_viable.get(&at) {
+                    differences.push(json!({"kind":"call/viable","rva":at,"expected":flags.get(&at),"actual":call_viable.get(&at)}));
                 }
             }
             for (name, expected, actual) in [
-                ("cycles", oracle.containment_cycles, trace.validation_cycles),
-                ("residue", oracle.support_residue, trace.validation_residue),
+                ("cycles", oracle.containment_cycles, cycles),
+                ("residue", oracle.support_residue, residue),
             ] {
                 if expected != actual {
                     differences.push(json!({"kind":name,"expected":expected,"actual":actual}));
