@@ -13,10 +13,12 @@
 //! derivation (C1b's, kept as documentation): here a weight that is too
 //! small fails against the allocator, whatever its derivation said.
 //!
-//! The inputs: every in-tree x86 image, and, while they are on this host, a
-//! few of its 32-bit system DLLs (only their memory is looked at here).
+//! The inputs: every in-tree x86 image, a synthetic one whose discovery
+//! holds mostly nodes, and, while they are on this host, a few of its 32-bit
+//! system DLLs (only their memory is looked at here).
 
 mod host_files;
+mod pe_fixture;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
@@ -136,6 +138,7 @@ fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
     x86_counted_bytes_probe(Some(probe));
     let map = FunctionMap::of(&image, None);
     x86_counted_bytes_probe(None);
+    FUNCTIONS.store(map.functions().len() as u64, Ordering::Relaxed);
     drop(map);
     (
         BOUNDARIES.load(Ordering::Relaxed),
@@ -143,6 +146,41 @@ fn measure(bytes: &[u8]) -> (u64, i64, i64, u64) {
         PEAK_OVER.load(Ordering::Relaxed),
         COUNTED_PEAK.load(Ordering::Relaxed),
     )
+}
+
+/// The functions of the last map `measure` built.
+static FUNCTIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The synthetic image's uncounted allowance: it has no scope table, no
+/// FuncInfo and no import, and its walks are of at most 501 instructions,
+/// so of `UNCOUNTED`'s terms only the small tables and vectors are left.
+/// At `UNCOUNTED` itself a node weight would have to fall below about 10
+/// bytes to show (measured: a weight of 0 exceeds it by 0.98 MB); at this
+/// one, below what a node holds at the peak.
+const SYNTHETIC_UNCOUNTED: u64 = 1 << 20;
+
+/// Measure `bytes` and hold what x86 discovery held to what it counted,
+/// beyond `allowed` bytes held uncounted.
+fn check(name: &str, bytes: &[u8], allowed: u64) {
+    let (boundaries, live_over, peak_over, counted) = measure(bytes);
+    let kinds: Vec<u64> = LAST_KINDS
+        .iter()
+        .map(|k| k.load(Ordering::Relaxed))
+        .collect();
+    println!(
+        "{name}: {boundaries} boundaries, {} functions, counted peak {counted}, live over counted {live_over}, peak over counted peak {peak_over}, uncounted allowance {allowed}; at the last boundary live {} and by kind {kinds:?}",
+        FUNCTIONS.load(Ordering::Relaxed),
+        LAST_LIVE.load(Ordering::Relaxed)
+    );
+    assert!(boundaries >= 2, "{name}: a start and a round");
+    assert!(
+        live_over <= allowed as i64,
+        "{name}: at a round boundary x86 discovery held {live_over} bytes more than it counted, beyond the {allowed} allowed uncounted"
+    );
+    assert!(
+        peak_over <= allowed as i64,
+        "{name}: x86 discovery's live peak exceeded its counted peak by {peak_over} bytes, beyond the {allowed} allowed uncounted"
+    );
 }
 
 const REPO: &[&str] = &[
@@ -155,6 +193,71 @@ const REPO: &[&str] = &[
     "tests/class_witness/bin/witness-x86-nogr-od.bin",
 ];
 const SYSWOW64: &[&str] = &["kernel32.dll", "user32.dll", "msvcrt.dll", "shlwapi.dll"];
+
+/// The synthetic image's shape: its entry calls `MIDS` functions, each of
+/// which calls `LEAVES` functions of its own.
+const MIDS: u32 = 200;
+const LEAVES: u32 = 500;
+
+fn put(text: &mut [u8], at: u32, bytes: &[u8]) {
+    let at = (at - pe_fixture::TEXT_RVA) as usize;
+    text[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+fn call(text: &mut [u8], at: u32, target: u32) {
+    put(text, at, &[0xe8]);
+    put(text, at + 1, &target.wrapping_sub(at + 5).to_le_bytes());
+}
+
+/// A PE32 whose discovery holds mostly nodes: `MIDS * LEAVES` leaves
+/// (`xor eax, eax; ret`, 16 bytes apart), each a node of one short body, so
+/// that a node weight below what a node holds shows here, where the other
+/// kinds' margins on a real image cover it. The entry's first instruction
+/// carries the one relocation site x86 discovery needs to run.
+fn many_nodes() -> Vec<u8> {
+    use pe_fixture::{
+        DIRECTORY_BASERELOC, Fixture, IMAGE_REL_BASED_HIGHLOW, IMAGE_SCN_CNT_INITIALIZED_DATA,
+        IMAGE_SCN_MEM_READ, PREFERRED_BASE_32, Section, TEXT_RVA,
+    };
+    const MID_RVA: u32 = TEXT_RVA + 0x1000;
+    const MID_STRIDE: u32 = 0x1000;
+    const LEAF_RVA: u32 = MID_RVA + MIDS * MID_STRIDE;
+    let end = LEAF_RVA + MIDS * LEAVES * 16;
+    let mut text = vec![0xcc_u8; (end - TEXT_RVA) as usize];
+    let entry = PREFERRED_BASE_32 as u32 + TEXT_RVA;
+    put(&mut text, TEXT_RVA, &[0xb8]);
+    put(&mut text, TEXT_RVA + 1, &entry.to_le_bytes());
+    for mid in 0..MIDS {
+        let at = MID_RVA + mid * MID_STRIDE;
+        call(&mut text, TEXT_RVA + 5 + 5 * mid, at);
+        for leaf in 0..LEAVES {
+            let target = LEAF_RVA + (mid * LEAVES + leaf) * 16;
+            call(&mut text, at + 5 * leaf, target);
+            put(&mut text, target, &[0x31, 0xc0, 0xc3]);
+        }
+        put(&mut text, at + 5 * LEAVES, &[0xc3]);
+    }
+    put(&mut text, TEXT_RVA + 5 + 5 * MIDS, &[0xc3]);
+    let reloc_rva = end.next_multiple_of(0x1000);
+    let mut block = TEXT_RVA.to_le_bytes().to_vec();
+    block.extend(12u32.to_le_bytes());
+    block.extend(((IMAGE_REL_BASED_HIGHLOW << 12) | 1).to_le_bytes());
+    block.extend(0u16.to_le_bytes());
+    Fixture {
+        entry_point: TEXT_RVA,
+        size_of_image: reloc_rva + 0x1000,
+        ..Fixture::x86()
+    }
+    .section(Section::text(text))
+    .section(Section::new(
+        ".reloc",
+        reloc_rva,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        block,
+    ))
+    .directory(DIRECTORY_BASERELOC, reloc_rva, 12)
+    .build()
+}
 
 #[test]
 fn the_counted_bytes_cover_what_x86_discovery_holds() {
@@ -191,25 +294,13 @@ fn the_counted_bytes_cover_what_x86_discovery_holds() {
             }
             Err(failure) => panic!("{name}: {failure}"),
         };
-        let (boundaries, live_over, peak_over, counted) = measure(&bytes);
-        let kinds: Vec<u64> = LAST_KINDS
-            .iter()
-            .map(|k| k.load(Ordering::Relaxed))
-            .collect();
-        println!(
-            "{name}: {boundaries} boundaries, counted peak {counted}, live over counted {live_over}, peak over counted peak {peak_over}, uncounted allowance {UNCOUNTED}; at the last boundary live {} and by kind {kinds:?}",
-            LAST_LIVE.load(Ordering::Relaxed)
-        );
-        assert!(boundaries >= 2, "{name}: a start and a round");
-        assert!(
-            live_over <= UNCOUNTED as i64,
-            "{name}: at a round boundary x86 discovery held {live_over} bytes more than it counted, beyond the {UNCOUNTED} the memory statement allows uncounted"
-        );
-        assert!(
-            peak_over <= UNCOUNTED as i64,
-            "{name}: x86 discovery's live peak exceeded its counted peak by {peak_over} bytes, beyond the {UNCOUNTED} allowed uncounted"
-        );
+        check(name, &bytes, UNCOUNTED);
         measured += 1;
     }
     assert!(measured >= REPO.len(), "every in-tree input is measured");
+    check("synthetic:many-nodes", &many_nodes(), SYNTHETIC_UNCOUNTED);
+    assert!(
+        FUNCTIONS.load(Ordering::Relaxed) > u64::from(MIDS * LEAVES),
+        "the synthetic image's leaves are functions"
+    );
 }
