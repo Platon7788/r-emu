@@ -54,6 +54,11 @@ pub(super) struct RoundTrace {
     pub funclet_pushes: (u64, u64),
     /// Fast-decoder answers for an instruction with a memory operand.
     pub fast_memory: u64,
+    /// Bytes held by the work- and decode-bounded structures at the
+    /// boundary (`Engine::retained_bytes`), and the decode cache's entries
+    /// and pages.
+    pub retained: u64,
+    pub decode: (usize, usize),
 }
 #[cfg(test)]
 std::thread_local! {
@@ -118,6 +123,8 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 walk_pending: (e.walk_pending.capacity(), e.probes.walk_pending_peak),
                 funclet_pushes: (e.probes.funclet_judged, e.probes.funclet_walked),
                 fast_memory: e.probes.fast_memory,
+                retained: e.retained_bytes(),
+                decode: (e.decoded.len(), e.decoded.pages()),
             });
         }
     });

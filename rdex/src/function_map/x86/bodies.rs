@@ -93,6 +93,16 @@ impl Bodies {
     pub fn len(&self) -> usize {
         self.records.len()
     }
+    /// The bytes the arena holds, from its own capacities.
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        (self.by_node.capacity() * size_of::<u32>()
+            + self.records.capacity() * size_of::<Record>()
+            + self.runs.capacity() * size_of::<Run>()
+            + self.starts.capacity() * size_of::<u32>()
+            + self.flags.capacity()) as u64
+    }
     /// Start the next body's runs.
     pub fn begin(&mut self) {
         self.open = self.runs.len();

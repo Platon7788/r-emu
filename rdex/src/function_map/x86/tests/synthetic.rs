@@ -436,13 +436,20 @@ fn seeded_delta_transitions_match_frozen_lab() {
                     || Budget::for_image(&image),
                     |b| Budget::with_limits(b, crate::limits::MAX_FUNCTION_CANDIDATES),
                 );
+                // Production limits for the image's own budget (see
+                // `compare_lab_image`).
+                let work = if bytes.is_none() {
+                    Work::for_budget(budget.byte_limit)
+                } else {
+                    Work::new()
+                };
                 discover_with_work(
                     &image,
                     &roots.iter().copied().collect(),
                     &mut budget,
                     &Checkpoint::never(),
                     false,
-                    Rc::new(Work::new()),
+                    Rc::new(work),
                     scope,
                 )
             });

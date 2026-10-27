@@ -198,7 +198,8 @@ impl Body {
 
 /// Independent limits for repeated instruction work and relation-entry visits.
 /// Values are calibrated from the complete development maximum, then multiplied
-/// by four. No shared decode charge is changed by either guard.
+/// by four, and follow the image's decode budget (`Work::for_budget`). No
+/// shared decode charge is changed by either guard.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Work {
     instructions: Cell<u64>,
@@ -225,6 +226,35 @@ impl Work {
             entries_peak: Cell::new(0),
             entry_limit: crate::limits::MAX_X86_RELATION_ENTRIES,
             entry_cut: Cell::new(false),
+        }
+    }
+    /// The limits for an image whose decode budget is `byte_limit` (review
+    /// H1): each constant, or `k * byte_limit` when that is smaller, so the
+    /// work and the storage it retains follow the image, not a fixed
+    /// per-image ceiling. See `limits::x86_relative_limit`.
+    fn for_budget(byte_limit: u64) -> Self {
+        use crate::limits::{
+            MAX_X86_DISCOVERY_VISITS, MAX_X86_RELATION_ENTRIES, MAX_X86_RELATION_VISITS,
+            X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+            X86_RELATION_VISITS_PER_64_BUDGET_BYTES, x86_relative_limit,
+        };
+        Self {
+            instruction_limit: x86_relative_limit(
+                MAX_X86_DISCOVERY_VISITS,
+                X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
+            relation_limit: x86_relative_limit(
+                MAX_X86_RELATION_VISITS,
+                X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
+            entry_limit: x86_relative_limit(
+                MAX_X86_RELATION_ENTRIES,
+                X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
+            ..Self::new()
         }
     }
     /// Admit one more retained containment row: owner geometry, a chain
@@ -1589,6 +1619,22 @@ impl<'a> Engine<'a, '_, '_> {
             + self.walk_pending.capacity() * std::mem::size_of::<(u32, bool, bool, bool, bool)>()
     }
 
+    /// The bytes held by the structures whose counts follow instruction
+    /// work and decodes (the memory statement in `limits.rs`): the decode
+    /// cache, the body arena, the proposals and their adjacency, and the
+    /// dispatch caches, each from its own capacities. The hostile fixtures'
+    /// memory figure.
+    #[cfg(test)]
+    fn retained_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        self.decoded.retained_bytes()
+            + self.bodies.retained_bytes()
+            + (self.proposals.capacity() * size_of::<Proposal>()) as u64
+            + self.support.retained_bytes()
+            + (self.tables.capacity() * size_of::<(u32, Option<u32>)>()) as u64
+            + self.retained_dispatch_bytes() as u64
+    }
+
     #[cfg(any(test, rdex_x86_validation))]
     fn state(&mut self) -> Vec<(u32, Node)> {
         #[cfg(any(test, rdex_x86_validation))]
@@ -2029,7 +2075,7 @@ fn discover_ordered(
         budget,
         checkpoint,
         reverse,
-        Rc::new(Work::new()),
+        Rc::new(Work::for_budget(budget.byte_limit)),
         0,
     )
 }

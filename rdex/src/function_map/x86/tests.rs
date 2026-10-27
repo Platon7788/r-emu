@@ -131,6 +131,22 @@ impl Fixture {
     }
 }
 
+/// `discover` with the fixed constants as its work limits. A test-sized
+/// decode budget (far below the 1 MiB floor of any image's own) measures the
+/// shared budget's cut, which the image-relative work bound of production
+/// (`Work::for_budget`) would otherwise reach first.
+fn discover_fixed(image: &PeImage, roots: &BTreeSet<u32>, budget: &mut Budget) -> Output {
+    discover_with_work(
+        image,
+        roots,
+        budget,
+        &Checkpoint::never(),
+        false,
+        Rc::new(Work::new()),
+        0,
+    )
+}
+
 fn accepted(out: &Output) -> BTreeSet<u32> {
     out.accepted.iter().map(|p| p.0).collect()
 }
@@ -323,11 +339,10 @@ fn budget_cut_is_not_judged() {
     f.put(0x1005, &[0xc3]);
     f.put(0x1200, &[0xc3]);
     let image = f.image(true);
-    let out = discover(
+    let out = discover_fixed(
         &image,
         &BTreeSet::from([0x1000]),
         &mut Budget::with_limits(20, 100),
-        &Checkpoint::never(),
     );
     assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
 }
@@ -954,11 +969,10 @@ fn dense_owner_intervals_keep_the_lowest_sled_start_at_budget_800() {
     f.put(0x1300, &[0x90; 100]);
     f.put(0x1364, &[0xc3]);
     let image = f.image(true);
-    let out = discover(
+    let out = discover_fixed(
         &image,
         &BTreeSet::from([0x1000]),
         &mut Budget::with_limits(800, 1000),
-        &Checkpoint::never(),
     );
     assert_eq!(accepted(&out), BTreeSet::from([0x1300]));
     assert_eq!(out.candidates.len(), 99);
@@ -1005,12 +1019,7 @@ fn stronger_path_reuses_a_charged_instruction() {
     f.put(0x1300, &[0xc3]);
     let image = f.image(true);
     let mut budget = Budget::with_limits(29, 100);
-    let out = discover(
-        &image,
-        &BTreeSet::from([0x1000]),
-        &mut budget,
-        &Checkpoint::never(),
-    );
+    let out = discover_fixed(&image, &BTreeSet::from([0x1000]), &mut budget);
     assert!(accepted(&out).contains(&0x1300));
     assert_eq!(budget.decoded, 15);
 }
@@ -1025,12 +1034,7 @@ fn an_invalid_last_decode_keeps_its_specific_refusal() {
     f.put(0x1201, &[0x66; 15]);
     let image = f.image(true);
     let mut budget = Budget::with_limits(23, 100);
-    let out = discover(
-        &image,
-        &BTreeSet::from([0x1000]),
-        &mut budget,
-        &Checkpoint::never(),
-    );
+    let out = discover_fixed(&image, &BTreeSet::from([0x1000]), &mut budget);
     assert_eq!(budget.decoded, 23);
     assert_eq!(
         reason(&out, 0x1200),
@@ -1205,13 +1209,21 @@ fn compare_lab_image(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: 
         || Budget::for_image(image),
         |b| Budget::with_limits(b, crate::limits::MAX_FUNCTION_CANDIDATES),
     );
+    // An image's own budget gets the production limits, relative to it; a
+    // test-sized byte budget (far below any image's 1 MiB floor) keeps the
+    // constants, so a shared-budget cut is what such a fixture measures.
+    let work = if bytes.is_none() {
+        Work::for_budget(budget.byte_limit)
+    } else {
+        Work::new()
+    };
     let out = discover_with_work(
         image,
         &roots.iter().copied().collect(),
         &mut budget,
         &Checkpoint::never(),
         false,
-        Rc::new(Work::new()),
+        Rc::new(work),
         scope,
     );
     let oracle = lab(image, roots, bytes, scope);
@@ -2057,12 +2069,8 @@ fn nop_slide_1500_and_20000_call_sites_equal_lab_without_a_cut() {
             &[(5, 0x31000, 12)],
             0x1000,
         );
-        let out = discover(
-            &image,
-            &BTreeSet::from([0x1000]),
-            &mut Budget::for_image(&image),
-            &Checkpoint::never(),
-        );
+        let roots = BTreeSet::from([0x1000]);
+        let out = discover_fixed(&image, &roots, &mut Budget::for_image(&image));
         let frozen = lab(&image, &[0x1000], None, 0);
         assert_eq!(decisions(&out), lab_decisions(&frozen));
         assert_eq!(accepted(&out), BTreeSet::from([sled]));
@@ -2074,6 +2082,43 @@ fn nop_slide_1500_and_20000_call_sites_equal_lab_without_a_cut() {
         assert!(
             !out.usage.bounds["instruction_visits"].bound
                 && !out.usage.bounds["relation_visits"].bound
+        );
+        // Review H1 (r6b2): the shape is quadratic (1500 starts falling
+        // through one 1500-byte sled). With production limits, which follow
+        // the 1.6 MB budget, its stored chain rows (one per strong sled
+        // instruction of each owner) cross the relation entry bound (17/64
+        // of the budget): a local, named cut that
+        // contradicts no decision of the lab's.
+        let production = discover(
+            &image,
+            &roots,
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+        );
+        let entries = &production.usage.bounds["relation_entries"];
+        assert!(entries.bound && !production.usage.bounds["instruction_visits"].bound);
+        assert_eq!(
+            entries.limit,
+            crate::limits::x86_relative_limit(
+                crate::limits::MAX_X86_RELATION_ENTRIES,
+                crate::limits::X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+                Budget::for_image(&image).byte_limit,
+            )
+        );
+        let summary = &production.diagnostics.by_code("PE0370")[0].message;
+        assert!(
+            summary.contains(&format!(
+                "MAX_X86_RELATION_ENTRIES={}: peak {}, cut=true",
+                entries.limit, entries.used
+            )),
+            "{summary}"
+        );
+        assert!(accepted(&production).is_subset(&accepted(&out)));
+        assert!(
+            production
+                .candidates
+                .iter()
+                .all(|c| c.reason == Reason::NotJudged)
         );
     }
 }
@@ -2100,26 +2145,62 @@ fn the_calibrated_library_limits_are_applied_and_named() {
             crate::limits::MAX_X86_RELATION_ENTRIES
         )
     );
+    // Review H1 (r6b2): at the 256 MiB budget cap the relative limits are
+    // the constants, so chrome.dll's are unchanged.
+    let cap = Work::for_budget(crate::limits::MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE);
+    assert_eq!(
+        (cap.instruction_limit, cap.relation_limit, cap.entry_limit),
+        (
+            work.instruction_limit,
+            work.relation_limit,
+            work.entry_limit
+        )
+    );
+    // Below it they are ceil(k * byte_limit), k in 64ths: exactly, at a
+    // budget that is not a multiple of 64.
+    let small = Work::for_budget((1 << 20) + 1);
+    assert_eq!(
+        (
+            small.instruction_limit,
+            small.relation_limit,
+            small.entry_limit
+        ),
+        (1_310_722, 1_114_114, 278_529)
+    );
     let mut f = Fixture::new();
     f.branch(0x1000, 0xe8, 0x1200);
     f.put(0x1005, &[0xc3]);
     f.put(0x1200, &[0xc3]);
     let out = f.run(&[0x1000]);
+    let byte_limit = Budget::for_image(&f.image(true)).byte_limit;
     let summary = &out.diagnostics.by_code("PE0370")[0].message;
     for (name, limit) in [
         (
             "MAX_X86_DISCOVERY_VISITS",
-            crate::limits::MAX_X86_DISCOVERY_VISITS,
+            crate::limits::x86_relative_limit(
+                crate::limits::MAX_X86_DISCOVERY_VISITS,
+                crate::limits::X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
         ),
         (
             "MAX_X86_RELATION_VISITS",
-            crate::limits::MAX_X86_RELATION_VISITS,
+            crate::limits::x86_relative_limit(
+                crate::limits::MAX_X86_RELATION_VISITS,
+                crate::limits::X86_RELATION_VISITS_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
         ),
         (
             "MAX_X86_RELATION_ENTRIES",
-            crate::limits::MAX_X86_RELATION_ENTRIES,
+            crate::limits::x86_relative_limit(
+                crate::limits::MAX_X86_RELATION_ENTRIES,
+                crate::limits::X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
         ),
     ] {
+        assert!(limit < 2 * byte_limit, "{name} follows the image: {limit}");
         assert!(summary.contains(&format!("{name}={limit}:")), "{summary}");
         assert_eq!(
             out.usage
@@ -2925,6 +3006,92 @@ fn non_call_exceptions_cost_linear_relation_work() {
         work.relations.get()
     );
     drop(graph);
+}
+
+/// The H1 shape: thousands of call targets falling into one common 64 KB
+/// block. Every walk falls through the shared nops to the block's `ret`,
+/// and within a round the memo makes each repeat free of decode bytes, so
+/// only the instruction-work bound stops it. Starts every 16 bytes, so `n`
+/// targets ask about `n * 32K` visits in one round.
+fn shared_block_image(targets: u32) -> PeImage {
+    let block = 0x2_0000u32;
+    let mut code = vec![0xcc; 0x3_0000];
+    for n in 0..targets {
+        let at = 0x1000 + 5 * n;
+        let index = (at - 0x1000) as usize;
+        code[index] = 0xe8;
+        code[index + 1..index + 5].copy_from_slice(&(block + 16 * n - at - 5).to_le_bytes());
+    }
+    code[(5 * targets) as usize] = 0xc3;
+    code[(block - 0x1000) as usize..(block - 0x1000 + 0x1_0000) as usize].fill(0x90);
+    code[(block - 0x1000 + 0x1_0000) as usize] = 0xc3;
+    let rel = [0, 0x10, 3, 0, 12, 0, 0, 0, 0, 0x30, 0, 0];
+    test_image::build(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code),
+            (".rdata", 0x3_1000, test_image::RDATA, vec![0; 4]),
+            (".reloc", 0x3_2000, test_image::RDATA, rel.to_vec()),
+        ],
+        &[(5, 0x3_2000, 12)],
+        0x1000,
+    )
+}
+
+/// Review H1 (r6b2): the instruction-work bound follows the image's decode
+/// budget, so the H1 shape stops at about 1.25 visits per budget byte with a
+/// local, named cut, and what it retains is a small multiple of that budget
+/// rather than of the fixed 333M-visit ceiling (which would let this 196 KB
+/// code section retain about 4,000 * 32K visits * 17 B = 2.2 GB of bodies).
+#[test]
+fn hostile_shared_block_retains_a_multiple_of_the_image_budget() {
+    let image = shared_block_image(4000);
+    let mut budget = Budget::for_image(&image);
+    let byte_limit = budget.byte_limit;
+    assert_eq!(byte_limit, 4 * 0x3_0000 + (1 << 20));
+    let work = Rc::new(Work::for_budget(byte_limit));
+    // Checked before the run: with the fixed ceiling the run is 2.2 GB.
+    assert!(
+        work.instruction_limit <= 2 * byte_limit,
+        "the visit limit {} follows the {byte_limit}-byte budget",
+        work.instruction_limit
+    );
+    let (out, trace) = validation::capture(|| {
+        discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut budget,
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        )
+    });
+    assert!(work.instruction_cut.get() && work.cut.get());
+    assert_eq!(work.instructions.get(), work.instruction_limit);
+    // The shared decode budget did not bind: each repeat walk was free.
+    assert!(!out.usage.bounds["decode_bytes"].bound);
+    assert!(out.usage.bounds["instruction_visits"].bound);
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains(&format!(
+            "MAX_X86_DISCOVERY_VISITS={}: used {}",
+            work.instruction_limit, work.instruction_limit
+        )),
+        "{summary}"
+    );
+    assert!(summary.contains("local cut=true"));
+    let peak = trace.iter().map(|t| t.retained).max().expect("rounds");
+    eprintln!(
+        "H1 shape: byte_limit={byte_limit} visits={} retained peak={peak} ({:.2} x byte_limit) decode entries/pages={:?}",
+        work.instructions.get(),
+        peak as f64 / byte_limit as f64,
+        trace.last().map(|t| t.decode)
+    );
+    assert!(
+        peak <= 16 * byte_limit,
+        "retained {peak} bytes for a {byte_limit}-byte budget"
+    );
 }
 
 mod synthetic;

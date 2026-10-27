@@ -1553,6 +1553,37 @@ pub const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
 /// `function_map/x86/relations.rs`.
 pub const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 
+/// The three library-only limits above follow the image (review H1, S2b
+/// r6b2): each applies as `min(CONST, ceil(k * byte_limit))`, where
+/// `byte_limit` is the decode budget the image already gets (`4 * code +
+/// 1 MiB`, at most [`MAX_DISCOVERY_DECODE_BYTES_PER_IMAGE`]) and `k`, in
+/// 64ths, is four times the largest `counter / byte_limit` over the 138
+/// development x86 rows, rounded up to a 64th. At the 256 MiB cap every
+/// relative value lies above its constant, so the limits there are the
+/// constants (chrome.dll's are unchanged), and no development row binds.
+/// A small image gets small limits: an image of a few hundred KB can no
+/// longer spend the 333M visits a 256 MiB budget earns.
+/// Enforced by `function_map/x86.rs` (`Work::for_budget`).
+pub const fn x86_relative_limit(cap: u64, per_64: u64, byte_limit: u64) -> u64 {
+    let relative = byte_limit.saturating_mul(per_64).div_ceil(64);
+    if relative < cap { relative } else { cap }
+}
+/// `k` for [`MAX_X86_DISCOVERY_VISITS`]: 80/64 = 1.25. `measured:`
+/// 2026-10-27 at commit 02b55dd2 (the stage-B calibration run, 138 rows):
+/// largest ratio 0.310009, 83,217,474 visits over a 268,435,456-byte budget,
+/// on `chromium/random-padding/x86/chrome.dll`; four times that is 1.2400.
+pub const X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES: u64 = 80;
+/// `k` for [`MAX_X86_RELATION_VISITS`]: 68/64 = 1.0625. `measured:`
+/// 2026-10-27 at commit 02b55dd2: largest ratio 0.261803, 70,277,339 visits
+/// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
+/// four times that is 1.0472.
+pub const X86_RELATION_VISITS_PER_64_BUDGET_BYTES: u64 = 68;
+/// `k` for [`MAX_X86_RELATION_ENTRIES`]: 17/64 = 0.265625. `measured:`
+/// 2026-10-27 at commit 02b55dd2: largest ratio 0.064887, 17,417,993 entries
+/// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
+/// four times that is 0.2595.
+pub const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 17;
+
 // -- The virtual-call query (task P4) ----------------------------------------
 
 /// The most incremental-link jump stubs followed from one vtable slot: 2.

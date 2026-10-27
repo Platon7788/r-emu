@@ -632,6 +632,23 @@ impl Decoded {
             page.strong = [0; 4];
         }
     }
+    /// Pages held: at most one per 256 RVAs holding an entry.
+    #[cfg(test)]
+    pub fn pages(&self) -> usize {
+        self.pages.len()
+    }
+    /// The bytes the cache holds, from its own capacities: the entry
+    /// chunks, the page records and their id boxes, and the page index (a
+    /// key and a value per slot). The tests' memory figure.
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> u64 {
+        use std::mem::size_of;
+        let entries = self.chunks.iter().map(Vec::capacity).sum::<usize>() * size_of::<Entry>();
+        let pages =
+            self.pages.capacity() * size_of::<Page>() + self.pages.len() * size_of::<[u32; 256]>();
+        let index = self.index.capacity() * (size_of::<u32>() + size_of::<usize>());
+        (entries + pages + index) as u64
+    }
     /// Sizes for the opt-in profile line.
     pub fn stats(&self) -> String {
         format!("entries={} pages={}", self.len, self.pages.len())

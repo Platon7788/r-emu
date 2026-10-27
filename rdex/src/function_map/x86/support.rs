@@ -39,6 +39,15 @@ impl Support {
     pub fn take_dirty(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.dirty_ids)
     }
+    /// The bytes the proposal adjacency holds, from its own capacities.
+    #[cfg(test)]
+    pub fn retained_bytes(&self) -> u64 {
+        let lists = |l: &Vec<Vec<usize>>| {
+            l.capacity() * std::mem::size_of::<Vec<usize>>()
+                + l.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<usize>()
+        };
+        (lists(&self.outgoing) + lists(&self.incoming)) as u64
+    }
     /// Proposals already indexed: a prefix of the append-only list.
     pub fn indexed(&self) -> usize {
         self.indexed
