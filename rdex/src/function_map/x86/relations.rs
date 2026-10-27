@@ -453,7 +453,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             while mask != 0 {
                 let before = lo + mask.trailing_zeros();
                 mask &= mask - 1;
-                let id = ids.find(before).expect("a marked start has an entry") as usize;
+                let id = ids.find(before).expect("a marked start has an entry");
                 if bad >= before.saturating_add(u32::from(self.chains.len_at(id))) {
                     continue;
                 }
@@ -482,12 +482,12 @@ impl<'c, 'p> Relations<'c, 'p> {
                 .get_mut(&owner)
                 .expect("indexed owner")
                 .conflicts;
-            if !conflicts.contains_key(&bad) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = conflicts.entry(bad) {
                 if !self.work.entry(self.stored_entries) {
                     return;
                 }
                 self.stored_entries += 1;
-                conflicts.insert(bad, bad_id);
+                slot.insert(bad_id);
                 self.back.entry(bad).or_default().insert(owner);
             }
         }

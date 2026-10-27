@@ -63,13 +63,8 @@ impl Chains {
         }
         true
     }
-    pub fn take(&mut self) -> (Vec<u32>, Vec<u8>, Vec<Vec<(u32, u32)>>) {
-        self.len = 0;
-        (
-            std::mem::take(&mut self.heads),
-            std::mem::take(&mut self.lens),
-            std::mem::take(&mut self.rows),
-        )
+    pub fn take(&mut self) -> Self {
+        std::mem::take(self)
     }
 }
 
