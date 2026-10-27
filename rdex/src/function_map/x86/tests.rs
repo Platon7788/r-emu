@@ -2373,10 +2373,19 @@ fn r4_closed_form_matches_the_ordered_pass_at_every_budget() {
     f.put(0x1200, &[0xb8, 1, 2, 3, 4, 0xc3]);
     f.put(0x1300, &[0xc3]);
     f.put(0x1400, &[0x8d, 0x44, 0x24, 0x04, 0xc3]);
-    let full = compare_lab(&f, &[0x1000], None, 0);
+    let (full, trace) = validation::capture(|| compare_lab(&f, &[0x1000], None, 0));
     let used = full.usage.bounds["decode_bytes"].used;
+    // Review L8: the closed form ticks the cancel stride as the ordered
+    // pass does, so a cancel is seen at the same cadence on either path.
+    let ticks = trace.last().expect("rounds").r4_ticks;
+    assert!(
+        ticks.0 > 0 && ticks.0 == ticks.1,
+        "R4 stride units {ticks:?}"
+    );
     for bytes in 1..used + 40 {
-        compare_lab(&f, &[0x1000], Some(bytes), 0);
+        let (_, trace) = validation::capture(|| compare_lab(&f, &[0x1000], Some(bytes), 0));
+        let ticks = trace.last().map_or((0, 0), |r| r.r4_ticks);
+        assert_eq!(ticks.0, ticks.1, "R4 stride units at budget {bytes}");
     }
 }
 

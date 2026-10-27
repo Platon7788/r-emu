@@ -60,6 +60,14 @@ pub(super) struct Entries {
     flagged: BTreeMap<u32, usize>,
 }
 
+/// Cancel-stride units R4 took, against what the ordered pass takes.
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct Ticks {
+    pub expected: u64,
+    pub taken: u64,
+}
+
 impl Engine<'_, '_, '_> {
     pub(super) fn r4(&mut self) {
         let mut linked = Vec::new();
@@ -135,12 +143,30 @@ impl Engine<'_, '_, '_> {
         }
         let charge = self.entries.charges - memoised;
         let n = self.entries.members;
+        // The ordered pass ticks once per node and once per member entry.
+        let ticks = (self.nodes.len() as u64).saturating_add(n);
+        #[cfg(test)]
+        {
+            self.r4_ticks.expected += ticks;
+        }
         let work = &self.work;
         if work.cut.get()
             || work.instructions.get().saturating_add(n) > work.instruction_limit
             || self.budget.left < charge.saturating_add(15)
         {
             self.r4_ordered();
+            return;
+        }
+        // The closed form polls the cancel stride exactly as often as the
+        // ordered pass would have: the same units, taken at once.
+        #[cfg(test)]
+        {
+            self.r4_ticks.taken += ticks;
+        }
+        if self
+            .stride
+            .tick_by(u32::try_from(ticks).unwrap_or(u32::MAX))
+        {
             return;
         }
         work.instructions.set(work.instructions.get() + n);
@@ -186,6 +212,10 @@ impl Engine<'_, '_, '_> {
     fn r4_ordered(&mut self) {
         let mut entries = Vec::new();
         for (&at, node) in &self.nodes {
+            #[cfg(test)]
+            {
+                self.r4_ticks.taken += 1;
+            }
             if self.stride.tick() {
                 break;
             }
@@ -194,6 +224,10 @@ impl Engine<'_, '_, '_> {
             }
         }
         for at in entries {
+            #[cfg(test)]
+            {
+                self.r4_ticks.taken += 1;
+            }
             if self.stride.tick() {
                 break;
             }

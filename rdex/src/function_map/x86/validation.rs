@@ -44,6 +44,8 @@ pub(super) struct RoundTrace {
     /// Distinct indirect jumps and dispatch slots cached at the boundary.
     pub jumps: usize,
     pub slots: usize,
+    /// Cumulative R4 cancel-stride units: (the ordered pass's, taken).
+    pub r4_ticks: (u64, u64),
 }
 #[cfg(test)]
 std::thread_local! {
@@ -104,6 +106,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 dispatch_bytes: e.retained_dispatch_bytes(),
                 jumps: e.jumps.len(),
                 slots: e.tables.len(),
+                r4_ticks: (e.r4_ticks.expected, e.r4_ticks.taken),
             });
         }
     });
@@ -296,6 +299,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             support: self.support.clone(),
             judgement: self.judgement.clone(),
             entries: self.entries.clone(),
+            #[cfg(test)]
+            r4_ticks: r4::Ticks::default(),
             walk_pending: Vec::new(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,

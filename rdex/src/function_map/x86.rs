@@ -468,6 +468,8 @@ struct Engine<'a, 'c, 'p> {
     judgement: Judgement,
     /// R4 entry membership, charges and immutable verdicts.
     entries: r4::Entries,
+    #[cfg(test)]
+    r4_ticks: r4::Ticks,
     /// Reused walk stack: (address, tail, weak, after-call, strong). Its
     /// capacity kept between walks is at most `WALK_PENDING_RETAINED`.
     walk_pending: Vec<(u32, bool, bool, bool, bool)>,
@@ -1960,6 +1962,8 @@ fn discover_with_work(
         support: Support::default(),
         judgement: Judgement::default(),
         entries: r4::Entries::default(),
+        #[cfg(test)]
+        r4_ticks: r4::Ticks::default(),
         walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
         root_count: known.len(),
