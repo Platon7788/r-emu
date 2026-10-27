@@ -451,6 +451,20 @@ fn walk_room(
     true
 }
 
+// C1c part 3: the memory statement's constant term covers what it lists:
+// the IAT intervals kept, one FuncInfo's records in a doubling list, the
+// chain arena's slack, the walk stack kept and the small tables.
+const _: () = assert!(
+    crate::limits::X86_UNCOUNTED_BYTES
+        >= crate::limits::MAX_LOADER_WRITTEN_RANGES as u64 * 8
+            + (crate::limits::MAX_CXX_EH_STATES as u64 + crate::limits::MAX_CXX_EH_HANDLERS_TOTAL)
+                * 8
+                * 3
+            + (1 << 20)
+            + (32 << 10)
+            + (64 << 10)
+);
+
 /// The capacity a full vector of `len` grows to: double, at least 4.
 fn grown(len: usize, capacity: usize) -> usize {
     if len < capacity {
