@@ -664,4 +664,3 @@ impl Decoded {
             u32::try_from(position).expect("one-function instruction bound");
     }
 }
-
