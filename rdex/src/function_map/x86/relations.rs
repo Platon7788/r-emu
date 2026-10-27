@@ -56,6 +56,39 @@ pub(super) trait Graph {
     fn complete(&self) -> bool {
         true
     }
+    /// The selection's scratch now holds `bytes` (C1c part 3: its DFS
+    /// stack, one row per logical edge at most): false, a named cut, when
+    /// the retained-bytes ceiling refuses it. A graph without a ceiling
+    /// admits everything.
+    fn scratch(&self, _bytes: u64) -> bool {
+        true
+    }
+    /// The sparse components cache's plans now hold `bytes` (C1c part 3):
+    /// false, a named cut, when the ceiling refuses it.
+    fn components(&self, _bytes: u64) -> bool {
+        true
+    }
+}
+/// Room for one more row on a DFS stack of `source`, within `graph`'s
+/// scratch (C1c part 3): a full stack doubles, its old and new blocks held
+/// while it is copied. False when refused.
+fn stack_room<G: Graph, T>(graph: &G, stack: &mut Vec<T>) -> bool {
+    if stack.len() < stack.capacity() {
+        return true;
+    }
+    let size = std::mem::size_of::<T>();
+    let capacity = (stack.capacity() * 2).max(16);
+    let old = if stack.capacity() == 0 {
+        0
+    } else {
+        heap_block(stack.capacity() * size)
+    };
+    let new = heap_block(capacity * size);
+    if !graph.scratch(old + new) {
+        return false;
+    }
+    stack.reserve_exact(capacity - stack.len());
+    graph.scratch(new)
 }
 #[cfg(test)]
 impl Graph for BTreeMap<u32, BTreeSet<u32>> {
@@ -971,6 +1004,12 @@ impl Graph for Relations<'_, '_> {
     fn complete(&self) -> bool {
         !self.work.cut.get() && !self.checkpoint.was_cancelled()
     }
+    fn scratch(&self, bytes: u64) -> bool {
+        self.work.hold(Held::Selection, bytes)
+    }
+    fn components(&self, bytes: u64) -> bool {
+        self.work.hold(Held::Components, bytes)
+    }
     fn keys(&self) -> Vec<u32> {
         let mut result = Vec::new();
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
@@ -1159,6 +1198,20 @@ pub(super) fn source<G: Graph>(
     stride: &mut Stride<'_, '_>,
     work: &mut u64,
 ) -> Option<u32> {
+    let found = source_with(live, graph, stride, work);
+    // The DFS stacks were freed with the pass.
+    graph.scratch(0);
+    found
+}
+/// [`source`]'s pass. Its two DFS stacks are reused across roots and grow
+/// within the graph's scratch (C1c part 3); the rows pushed and popped, and
+/// so the SCC work charged, are the lab's.
+fn source_with<G: Graph>(
+    live: &BTreeSet<u32>,
+    graph: &G,
+    stride: &mut Stride<'_, '_>,
+    work: &mut u64,
+) -> Option<u32> {
     let tick = |stride: &mut Stride<'_, '_>, work: &mut u64| {
         if *work == 0 {
             true
@@ -1181,6 +1234,7 @@ pub(super) fn source<G: Graph>(
     }
     let mut seen = BTreeSet::new();
     let mut order = Vec::new();
+    let mut stack = Vec::new();
     for &root in live {
         if stride.tick() {
             return None;
@@ -1188,7 +1242,11 @@ pub(super) fn source<G: Graph>(
         if seen.contains(&root) {
             continue;
         }
-        let mut stack = vec![(root, false)];
+        stack.clear();
+        if !stack_room(graph, &mut stack) {
+            return None;
+        }
+        stack.push((root, false));
         while let Some((at, exit)) = stack.pop() {
             if tick(stride, work) {
                 return None;
@@ -1206,13 +1264,19 @@ pub(super) fn source<G: Graph>(
                     return None;
                 }
                 if live.contains(&target) && !seen.contains(&target) {
+                    if !stack_room(graph, &mut stack) {
+                        return None;
+                    }
                     stack.push((target, false));
                 }
             }
         }
     }
+    drop(stack);
+    graph.scratch(0);
     let mut components = BTreeMap::new();
     let mut minima = Vec::new();
+    let mut stack = Vec::new();
     for root in order.into_iter().rev() {
         if stride.tick() {
             return None;
@@ -1222,7 +1286,11 @@ pub(super) fn source<G: Graph>(
         }
         let id = minima.len();
         let mut lowest = root;
-        let mut stack = vec![root];
+        stack.clear();
+        if !stack_room(graph, &mut stack) {
+            return None;
+        }
+        stack.push(root);
         while let Some(at) = stack.pop() {
             if tick(stride, work) {
                 return None;
@@ -1237,6 +1305,9 @@ pub(super) fn source<G: Graph>(
                     return None;
                 }
                 if !components.contains_key(&owner) {
+                    if !stack_room(graph, &mut stack) {
+                        return None;
+                    }
                     stack.push(owner);
                 }
             }

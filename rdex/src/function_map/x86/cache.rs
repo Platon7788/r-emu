@@ -804,6 +804,8 @@ pub(super) const ANCHOR_KNOWN: u8 = 16;
 /// `push imm32` whose immediate is a relocation site: the only instruction
 /// the anchored-funclet reader can accept.
 pub(super) const ANCHOR: u8 = 32;
+/// Its scope anchor row is recorded (C1c part 3): once per instruction.
+pub(super) const ANCHOR_RECORDED: u8 = 64;
 fn bit(words: &[u64; 4], n: u32) -> bool {
     words[(n / 64) as usize] & (1 << (n % 64)) != 0
 }

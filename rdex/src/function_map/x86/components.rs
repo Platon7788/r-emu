@@ -16,8 +16,9 @@ type Signature = Vec<(u32, bool, Vec<u32>)>;
 /// first node of its set and one further element; the per-pass reverse
 /// adjacency's entry and block of at least 4 owners; in its component's
 /// signature, its row, its target list's block and one target; its plan
-/// step and demotion; and a whole plan with its demotion tree's first node,
-/// as if it were the only member of its component.
+/// step and demotion. A plan's own record is counted when it is made
+/// (`PLAN_FIRST`, `PLAN_MORE`; C1c part 3), not here as if every node made
+/// one.
 pub(super) const NODE_BYTES: u64 = 2
     * (btree_more(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0) + btree_more(4, 0))
     + btree_more(4, std::mem::size_of::<Vec<u32>>())
@@ -26,12 +27,28 @@ pub(super) const NODE_BYTES: u64 = 2
     + heap_block(16)
     + vec_unit(4)
     + vec_unit(std::mem::size_of::<Step>())
-    + btree_more(4, 4)
-    + btree_more(
-        std::mem::size_of::<Signature>(),
-        std::mem::size_of::<Plan>(),
-    )
-    + btree_first(4, 4);
+    + btree_more(4, 4);
+/// A plan's own record (C1c part 3): its element of the plan tree (the
+/// tree's first, or a further one), its demotion tree's first node, and the
+/// headers of its signature's and its steps' blocks, whose rows are counted
+/// per node above.
+const PLAN_OWN: u64 = btree_first(4, 4) + 2 * SMALL_BLOCK_HEADER;
+const PLAN_FIRST: u64 = btree_first(
+    std::mem::size_of::<Signature>(),
+    std::mem::size_of::<Plan>(),
+) + PLAN_OWN;
+const PLAN_MORE: u64 = btree_more(
+    std::mem::size_of::<Signature>(),
+    std::mem::size_of::<Plan>(),
+) + PLAN_OWN;
+/// What `n` plans hold.
+fn plans_bytes(n: usize) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        PLAN_FIRST + (n as u64 - 1) * PLAN_MORE
+    }
+}
 #[derive(Default)]
 pub(super) struct Components {
     forward: BTreeMap<u32, BTreeSet<u32>>,
@@ -276,7 +293,24 @@ impl Components {
         self.valid = true;
         true
     }
+    /// The selection, through the sparse cache when it applies. The plans
+    /// it keeps are counted through `g` (`Graph::components`, C1c part 3):
+    /// a new one is admitted before it is made, and on return the count is
+    /// what is kept.
     pub fn select(
+        &mut self,
+        live: &BTreeSet<u32>,
+        g: &impl Graph,
+        tables: &BTreeSet<u32>,
+        changes: &[u32],
+        checkpoint: &Checkpoint<'_>,
+    ) -> relations::Selection {
+        let selection = self.select_plans(live, g, tables, changes, checkpoint);
+        // What is kept, a release only (every plan was admitted).
+        g.components(plans_bytes(self.plans.len()));
+        selection
+    }
+    fn select_plans(
         &mut self,
         live: &BTreeSet<u32>,
         g: &impl Graph,
@@ -337,13 +371,22 @@ impl Components {
                     )
                 })
                 .collect();
-            let p = old.remove(&signature).unwrap_or_else(|| {
-                let edges: BTreeMap<_, _> = members
-                    .iter()
-                    .filter_map(|&at| self.forward.get(&at).map(|to| (at, to.clone())))
-                    .collect();
-                plan(&members, &Sparse::new(&edges), tables, checkpoint)
-            });
+            let p = match old.remove(&signature) {
+                Some(p) => p,
+                None => {
+                    // C1c part 3: a new plan beside the kept and old ones,
+                    // within the ceiling; refused, a named cut.
+                    if !g.components(plans_bytes(current.len() + old.len() + 1)) {
+                        self.clear();
+                        return relations::select(live, g, tables, checkpoint);
+                    }
+                    let edges: BTreeMap<_, _> = members
+                        .iter()
+                        .filter_map(|&at| self.forward.get(&at).map(|to| (at, to.clone())))
+                        .collect();
+                    plan(&members, &Sparse::new(&edges), tables, checkpoint)
+                }
+            };
             current.insert(signature, p);
         }
         // A plan built under cancellation may be a prefix: never store it.

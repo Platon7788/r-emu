@@ -734,6 +734,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86/relations.rs",
+        "capacity - stack.len()",
+        1,
+        "a containment pass's DFS stack doubled from its own capacity, a row per logical edge of nodes already retained, only after the retained-bytes ceiling admitted its old and new blocks (C1c part 3); no PE-declared count",
+    ),
+    (
+        "function_map/x86/relations.rs",
         "minima.len()",
         1,
         "one incoming-edge flag per SCC already built from retained nodes and implicit adjacency; the vector does not expand owner pairs",

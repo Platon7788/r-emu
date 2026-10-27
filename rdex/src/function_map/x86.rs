@@ -170,6 +170,7 @@ impl Proposal {
         nodes.address(self.owner_id as usize)
     }
     /// The target's address.
+    #[cfg(any(test, rdex_x86_validation))]
     fn target(&self, nodes: &Nodes) -> u32 {
         nodes.address(self.target_id as usize)
     }
@@ -185,8 +186,10 @@ struct Run {
 
 /// Sorted instruction starts and flags. Parallel vectors use five bytes per
 /// instruction; overlapping instruction runs cannot invalidate a binary search.
-#[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+/// The validation readers' and the fixtures' shape (C1c lever 3: discovery
+/// keeps instructions in the body arena and the index's pools).
+#[cfg(any(test, rdex_x86_validation))]
+#[derive(Default, Clone)]
 struct Instructions {
     starts: Vec<u32>,
     flags: Vec<u8>,
@@ -263,14 +266,21 @@ enum Held {
     /// The containment index of the last sync: rows by weight, chain heads
     /// by capacity. Replaced on every rebuild, zero once released.
     Relations,
-    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row.
+    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row, and
+    /// the EH metadata and anchor caches (C1c part 3, `Engine::eh_bytes`).
     Dispatch,
     /// `NODE_BYTES` per node.
     Nodes,
     /// The relocation sites and their code bits, by capacity.
     Relocations,
+    /// A full containment pass's DFS stacks, by capacity, while it runs
+    /// (C1c part 3): a row per logical edge at most.
+    Selection,
+    /// The sparse components cache's plans, each counted when it is made
+    /// (C1c part 3); their rows are counted per node.
+    Components,
 }
-const HELD_KINDS: usize = 8;
+const HELD_KINDS: usize = 10;
 // How every weight is derived (C1b part 2). A weight is an upper bound on
 // what one unit holds at the worst instant, never an average, and is
 // computed from the stored types' `size_of`:
@@ -361,6 +371,24 @@ const SLOT_BYTES: u64 = hash_unit(std::mem::size_of::<(u32, Option<u32>)>())
     + btree_more(4, 0)
     + vec_unit(4)
     + vec_unit(8);
+/// A scope anchor: its `(table, instruction)` row in a doubling `Vec`, and
+/// its table in the scan's referenced list, a doubling `Vec<u32>` (C1c part
+/// 3).
+const SCOPE_ANCHOR_BYTES: u64 = vec_unit(8) + vec_unit(4);
+/// One more element of a std B-tree of `key`- and `value`-byte elements:
+/// a whole node for its first, a fifth of one after (C1c part 3).
+const fn tree_element(first: bool, key: usize, value: usize) -> u64 {
+    if first {
+        btree_first(key, value)
+    } else {
+        btree_more(key, value)
+    }
+}
+/// A vector of `n` items of `size` bytes, made at its length: its heap
+/// block, nothing for an empty one.
+const fn exact_block(n: usize, size: usize) -> u64 {
+    if n == 0 { 0 } else { heap_block(n * size) }
+}
 /// A jump row: its cache item (`(u32, Option<Jump>)`), its table in the
 /// seen set and in the cut set, each a `BTreeSet<u32>`.
 const JUMP_BYTES: u64 =
@@ -879,6 +907,28 @@ fn invariant_fired() -> bool {
     false
 }
 
+std::thread_local! {
+    /// The counted-bytes probe (C1c part 3): told, on the discovery
+    /// thread, the bytes the ceiling counts and their peak, when discovery
+    /// starts and at every round boundary. A test seam only
+    /// (`rdex/tests/x86_counted_bytes.rs`, which holds them against what a
+    /// counting allocator sees live); `None`, the default, costs a load per
+    /// round.
+    static ROUND_PROBE: Cell<Option<fn(u64, u64, &[u64])>> = const { Cell::new(None) };
+}
+/// Set or clear this thread's counted-bytes probe.
+pub(super) fn set_round_probe(probe: Option<fn(u64, u64, &[u64])>) {
+    ROUND_PROBE.with(|slot| slot.set(probe));
+}
+/// Tell this thread's probe what `work` counts: the sum, its peak, and the
+/// sum by kind, in `Held` order.
+fn round_probe(work: &Work) {
+    if let Some(probe) = ROUND_PROBE.with(Cell::get) {
+        let kinds = work.held.each_ref().map(Cell::get);
+        probe(work.held_total.get(), work.held_peak.get(), &kinds);
+    }
+}
+
 /// The executable bytes `image` backs: the bytes its executable sections
 /// hold, the file's raw data or a dump's captured pages, never the zero fill
 /// a section declares past them (review M1), nor a relocation patch word a
@@ -955,6 +1005,34 @@ struct Sites {
     count: u64,
 }
 impl Sites {
+    /// What [`over`](Self::over) and [`fill`](Self::fill) make, counted
+    /// first without making it (C1c part 3): the stretches and their bit
+    /// words.
+    fn layout(image: &PeImage, checkpoint: &Checkpoint<'_>) -> (usize, usize) {
+        let (mut stretches, mut words) = (0usize, 0usize);
+        let mut last: Option<(u32, u32)> = None;
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (at, bytes) in image.image().runs(0..image.image().len()) {
+            if stride.tick() {
+                break;
+            }
+            let (lo, hi) = (at as u32, (at + bytes.len()) as u32);
+            last = match last {
+                Some((first, end)) if end == lo => Some((first, hi)),
+                Some((first, end)) => {
+                    stretches += 1;
+                    words += (end - first).div_ceil(64) as usize;
+                    Some((lo, hi))
+                }
+                None => Some((lo, hi)),
+            };
+        }
+        if let Some((first, end)) = last {
+            stretches += 1;
+            words += (end - first).div_ceil(64) as usize;
+        }
+        (stretches, words)
+    }
     /// The stretches of `image`'s held bytes, with room for their bits
     /// counted but not yet made: [`fill`](Self::fill) makes it.
     fn over(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Self {
@@ -1082,6 +1160,21 @@ impl Sites {
             + self.outside.capacity() * 4) as u64
     }
 }
+/// What reading a `.reloc` of `size` declared bytes can hold at once, known
+/// before it is read (C1c part 3): every entry is two of those bytes and
+/// every block at least eight, so at most `size / 2` entries, each held in
+/// its block's doubling list and, while the sites are filled, once more as
+/// a site in zero fill; and `size / 8 + 1` blocks, each a row of the
+/// doubling block list, its entry list's block and up to two notes.
+fn relocation_read_bound(size: u32) -> u64 {
+    let entries = u64::from(size / 2);
+    let blocks = u64::from(size / 8) + 1;
+    entries * (vec_unit(std::mem::size_of::<(u16, u16)>()) + vec_unit(4))
+        + blocks
+            * (vec_unit(std::mem::size_of::<crate::pe_relocations::RelocationBlock>())
+                + SMALL_BLOCK_HEADER
+                + 2 * vec_unit(std::mem::size_of::<crate::pe_load_note::LoadNote>()))
+}
 /// What the relocation sites and the code bits hold once filled
 /// (`Held::Relocations`): their buffers by capacity, and a block slack for
 /// each of the sites' three buffers and each run of bits (C1b part 2).
@@ -1130,18 +1223,35 @@ impl Bits {
         }
         chunks
     }
+    /// What [`chunks`](Self::chunks) and [`new`](Self::new) make, counted
+    /// first without making it (C1c part 3): the chunks and their words.
+    fn layout(image: &PeImage, checkpoint: &Checkpoint<'_>) -> (usize, usize) {
+        let (mut chunks, mut words) = (0usize, 0usize);
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for section in image.sections() {
+            if !image.is_code_rva(section.rva) {
+                continue;
+            }
+            for (_, bytes) in image
+                .image()
+                .runs(section.rva as usize..section.end_rva() as usize)
+            {
+                if stride.tick() {
+                    return (chunks, words);
+                }
+                for offset in (0..bytes.len()).step_by(64 * 1024) {
+                    let len = (bytes.len() - offset).min(64 * 1024);
+                    chunks += 1;
+                    words += len.div_ceil(64);
+                }
+            }
+        }
+        (chunks, words)
+    }
     /// The bytes it holds, by capacity.
     fn bytes(&self) -> u64 {
         let words: usize = self.runs.iter().map(|r| r.2.capacity()).sum();
         (self.runs.capacity() * std::mem::size_of::<(u32, u32, Vec<u64>)>() + words * 8) as u64
-    }
-    /// The bytes [`new`](Self::new) holds for `chunks`.
-    fn bytes_for(chunks: &[(u32, u32)]) -> u64 {
-        let words: usize = chunks
-            .iter()
-            .map(|&(lo, hi)| (hi - lo).div_ceil(64) as usize)
-            .sum();
-        (chunks.len() * std::mem::size_of::<(u32, u32, Vec<u64>)>() + words * 8) as u64
     }
     fn new(chunks: Vec<(u32, u32)>) -> Self {
         let mut runs: Vec<_> = chunks
@@ -1417,9 +1527,14 @@ struct Engine<'a, 'c, 'p> {
     /// Referenced tables and anchored thunks sharing an RVA (not a cache key).
     cache_collisions: BTreeSet<u32>,
     /// Instructions which reference each EH4 table, for actionable refusals.
-    /// `(table, instruction)` pairs, unsorted and possibly repeated: only a
-    /// refused table's anchors are ever read, once, for its diagnostic.
+    /// `(table, instruction)` pairs, unsorted, one per instruction (C1c
+    /// part 3): only a refused table's anchors are ever read, once, for its
+    /// diagnostic.
     scope_anchors: Vec<(u32, u32)>,
+    /// What the EH metadata and anchor caches hold, counted with the
+    /// dispatch caches (C1c part 3): `scope`, `cxx`, `anchors`, `fs`,
+    /// `eh4`, `funclets`, `cache_collisions` and `scope_anchors`.
+    eh_bytes: u64,
     /// Peak per-walk fresh decode bytes, in the lab accounting.
     peak_walk: u64,
     /// Peak validated EH4 records in a single table.
@@ -1790,6 +1905,19 @@ impl<'a> Engine<'a, '_, '_> {
             );
             self.scope_cut |= cut;
             self.capped |= cut && self.scope_visits >= MAX_SCOPE_RECORDS_PER_IMAGE;
+            // C1c part 3: a table's entry, and its records, within the
+            // ceiling (the records were read at one scope visit each).
+            let key = tree_element(
+                self.cxx.is_empty(),
+                4,
+                std::mem::size_of::<Option<Vec<(u32, u32)>>>(),
+            );
+            let rows = records.as_ref().map_or(0, |r| {
+                exact_block(r.capacity(), std::mem::size_of::<(u32, u32)>())
+            });
+            if !self.hold_eh(key + rows) {
+                return Vec::new();
+            }
             self.cxx.insert(table, records);
         }
         let mut out = Vec::new();
@@ -1814,6 +1942,17 @@ impl<'a> Engine<'a, '_, '_> {
             );
             self.scope_cut |= read.cut;
             self.peak_scope_table = self.peak_scope_table.max(read.records);
+            // C1c part 3: a table's entry and its targets, within the
+            // ceiling (one scope visit read each record).
+            let key = tree_element(
+                self.scope.is_empty(),
+                4,
+                std::mem::size_of::<seh::ScopeRead>(),
+            );
+            let targets = exact_block(read.targets.capacity(), 4);
+            if !self.hold_eh(key + targets) {
+                return Vec::new();
+            }
             self.scope.insert(table, read);
         }
         self.scope
@@ -1852,7 +1991,10 @@ impl<'a> Engine<'a, '_, '_> {
                     && off.immediate_size() == 4
                     && off.immediate_offset() as u32 == delta
                 {
-                    self.scope_anchors.push((table, at));
+                    // C1c part 3: counted with its referenced-list place.
+                    if !self.record_anchor(table, at) {
+                        return;
+                    }
                     referenced.push(table);
                     break;
                 }
@@ -1890,6 +2032,12 @@ impl<'a> Engine<'a, '_, '_> {
                 if self.stride.tick() {
                     return;
                 }
+                // C1c part 3: a new target within the ceiling.
+                if !self.eh4.contains_key(&target)
+                    && !self.hold_eh(tree_element(self.eh4.is_empty(), 4, 4))
+                {
+                    return;
+                }
                 self.eh4.entry(target).or_insert(table);
             }
         }
@@ -1922,7 +2070,11 @@ impl<'a> Engine<'a, '_, '_> {
             };
             at = next;
         }
-        self.fs.insert(start, yes);
+        // C1c part 3: the memo within the ceiling; refused, the answer
+        // stands unmemoised and the cut stops the round.
+        if self.hold_eh(tree_element(self.fs.is_empty(), 4, 1)) {
+            self.fs.insert(start, yes);
+        }
         yes
     }
     fn is_iat(&mut self, slot: u32) -> bool {
@@ -1969,8 +2121,8 @@ impl<'a> Engine<'a, '_, '_> {
             // Review L-a: the lab consults its one scope cache here, before
             // thunk detection, so an EH4 key met here is a collision whether
             // or not a thunk follows.
-            if self.scope.contains_key(&target) {
-                self.cache_collisions.insert(target);
+            if self.scope.contains_key(&target) && !self.collide(target) {
+                return (Vec::new(), false);
             }
             if let Some(targets) = self.anchors.get(&target) {
                 return (targets.clone(), true);
@@ -1993,6 +2145,13 @@ impl<'a> Engine<'a, '_, '_> {
                 {
                     targets = self.cxx_records(thunk.func_info_rva);
                 }
+            }
+            // C1c part 3: the thunk's entry and its copy of the targets,
+            // within the ceiling (thunks sharing a FuncInfo each hold one).
+            let entry = tree_element(self.anchors.is_empty(), 4, std::mem::size_of::<Vec<u32>>())
+                + exact_block(targets.len(), 4);
+            if !self.hold_eh(entry) {
+                return (Vec::new(), false);
             }
             self.anchors.insert(target, targets.clone());
             return (targets, true);
@@ -2021,9 +2180,10 @@ impl<'a> Engine<'a, '_, '_> {
             None
         };
         if callee.is_some_and(|c| self.touches_fs(c)) {
-            self.scope_anchors.push((target, at));
-            if self.anchors.contains_key(&target) {
-                self.cache_collisions.insert(target);
+            if !self.record_anchor(target, at)
+                || (self.anchors.contains_key(&target) && !self.collide(target))
+            {
+                return (Vec::new(), false);
             }
             (self.scope_records(target), false)
         } else {
@@ -2036,8 +2196,54 @@ impl<'a> Engine<'a, '_, '_> {
         self.work.hold(
             Held::Dispatch,
             (self.table_slot_reads + slots) * SLOT_BYTES
-                + (self.jumps.len() as u64 + jumps) * JUMP_BYTES,
+                + (self.jumps.len() as u64 + jumps) * JUMP_BYTES
+                + self.eh_bytes,
         )
+    }
+    /// Room for `more` bytes of the EH metadata and anchor caches (C1c part
+    /// 3: their keys follow the anchoring instructions, not a constant),
+    /// counted with the dispatch caches before they are made. False, a
+    /// named cut, when the ceiling refuses.
+    fn hold_eh(&mut self, more: u64) -> bool {
+        let total = self.table_slot_reads * SLOT_BYTES
+            + self.jumps.len() as u64 * JUMP_BYTES
+            + self.eh_bytes
+            + more;
+        if !self.work.hold(Held::Dispatch, total) {
+            return false;
+        }
+        self.eh_bytes += more;
+        true
+    }
+    /// Note a referenced table and anchored thunk sharing `target`, within
+    /// the ceiling (C1c part 3). False, a named cut, when it refuses.
+    fn collide(&mut self, target: u32) -> bool {
+        if self.cache_collisions.contains(&target) {
+            return true;
+        }
+        if !self.hold_eh(tree_element(self.cache_collisions.is_empty(), 4, 0)) {
+            return false;
+        }
+        self.cache_collisions.insert(target);
+        true
+    }
+    /// Record that the `push imm32` at `at` anchors `table`, once per
+    /// instruction (C1c part 3: it was one row per visit, bounded by the
+    /// visits alone): its decode entry carries the mark. False, a named
+    /// cut, when the ceiling refuses the row.
+    fn record_anchor(&mut self, table: u32, at: u32) -> bool {
+        let id = self.decoded.find(at);
+        if id.is_some_and(|id| self.decoded.flags(id) & cache::ANCHOR_RECORDED != 0) {
+            return true;
+        }
+        if !self.hold_eh(SCOPE_ANCHOR_BYTES) {
+            return false;
+        }
+        if let Some(id) = id {
+            self.decoded.set_flags(id, cache::ANCHOR_RECORDED);
+        }
+        self.scope_anchors.push((table, at));
+        true
     }
     /// One node lookup per call site. An existing node that this proposal
     /// does not edit is not journaled: no journal consumer reads a proposal
@@ -2362,6 +2568,13 @@ impl<'a> Engine<'a, '_, '_> {
                         // M4: a target's local judgement reads only its
                         // lowest owner, so it is handed to the next judgement
                         // only when its entry is inserted or its owner drops.
+                        // C1c part 3: a new funclet within the ceiling.
+                        if !self.funclets.contains_key(&target)
+                            && !self.hold_eh(tree_element(self.funclets.is_empty(), 4, 4))
+                        {
+                            body.cut = true;
+                            break;
+                        }
                         let changed = match self.funclets.entry(target) {
                             std::collections::btree_map::Entry::Vacant(slot) => {
                                 slot.insert(start);
@@ -3110,6 +3323,7 @@ fn discover_with_work(
     initial_scope: u64,
 ) -> Output {
     let total_clock = std::env::var_os("RDEX_X86_PROFILE").map(|_| Instant::now());
+    round_probe(&work);
     let mut stride = checkpoint.stride(cancel::PER_ITEM);
     let mut nodes = Nodes::default();
     for &at in known {
@@ -3131,38 +3345,51 @@ fn discover_with_work(
         );
     }
     nodes.seal_roots();
-    let read = relocation_blocks(image);
-    let readable = read.is_ok();
-    let (blocks, notes) = read.unwrap_or_default();
+    // C1 part 2: the sites go straight from the blocks into a bitset over
+    // the held bytes, and its bits and the code bits are made only within
+    // the retained-bytes ceiling. C1c part 3: all of it, the blocks read
+    // from .reloc included, is admitted before any of it is made, from
+    // sizes known first: the stretches and code chunks counted over the
+    // image's runs, and the read bounded by the directory's declared size,
+    // which lies inside the image. Refused, nothing is read and the round
+    // loop never starts.
+    let (stretches, words) = Sites::layout(image, checkpoint);
+    let (chunk_count, bit_words) = Bits::layout(image, checkpoint);
+    let directory = image.data_directory(5).map_or(0, |(_, size)| size);
+    let made = work.hold(
+        Held::Relocations,
+        relocation_read_bound(directory)
+            + stretches as u64 * vec_unit(std::mem::size_of::<(u32, u32, usize)>())
+            + words as u64 * 8
+            + chunk_count as u64
+                * (vec_unit(8) + std::mem::size_of::<(u32, u32, Vec<u64>)>() as u64)
+            + bit_words as u64 * 8
+            + (4 + chunk_count as u64) * LARGE_BLOCK_SLACK,
+    );
+    let (readable, blocks, notes) = if made {
+        let read = relocation_blocks(image);
+        let readable = read.is_ok();
+        let (blocks, notes) = read.unwrap_or_default();
+        (readable, blocks, notes)
+    } else {
+        (false, Vec::new(), Vec::new())
+    };
     let degraded = notes
         .iter()
         .any(|n| Refusal::from(n.clone()).severity >= diagnostics::Severity::Degraded);
-    // C1 part 2: the sites go straight from the blocks into a bitset over
-    // the held bytes, and its bits and the code bits are made only within
-    // the retained-bytes ceiling (their sizes are known before).
-    let mut reloc = Sites::over(image, checkpoint);
-    let chunks = Bits::chunks(image, checkpoint);
-    // C1b part 2: while the sites are filled, the blocks read from .reloc
-    // are held too, and the sites in zero fill grow by doubling, at most
-    // one per entry.
-    let entries: usize = blocks.iter().map(|b| b.entries.capacity()).sum();
-    let read_bytes = (blocks.capacity()
-        * std::mem::size_of::<crate::pe_relocations::RelocationBlock>()
-        + entries * std::mem::size_of::<(u16, u16)>()) as u64
-        + blocks.len() as u64 * SMALL_BLOCK_HEADER
-        + entries as u64 * vec_unit(4)
-        + (4 + chunks.len() as u64) * LARGE_BLOCK_SLACK;
-    let made = work.hold(
-        Held::Relocations,
-        read_bytes + reloc.bytes() + reloc.word_count() as u64 * 8 + Bits::bytes_for(&chunks),
-    );
-    // Refused, the round loop never starts; the domain still says whether
-    // the image has HIGHLOW sites.
-    let any_highlow = !made
-        && blocks
-            .iter()
-            .any(|block| block.entries.iter().any(|&(kind, _)| kind == 3));
-    let mut bits = Bits::new(if made { chunks } else { Vec::new() });
+    let mut reloc = if made {
+        Sites::over(image, checkpoint)
+    } else {
+        Sites::default()
+    };
+    let mut bits = Bits::new(if made {
+        Bits::chunks(image, checkpoint)
+    } else {
+        Vec::new()
+    });
+    // Refused, the round loop never starts and no candidate is made, so
+    // the domain, which only names candidates, reads nothing.
+    let any_highlow = false;
     if made {
         reloc.fill(blocks, &mut stride);
         // The sites in zero fill, known only now, by their capacity; the
@@ -3250,6 +3477,7 @@ fn discover_with_work(
         scan_scope: [0; 2],
         cache_collisions: BTreeSet::new(),
         scope_anchors: Vec::new(),
+        eh_bytes: 0,
         peak_walk: 0,
         peak_scope_table: 0,
         scc_used: 0,
@@ -3550,6 +3778,7 @@ fn discover_with_work(
                 e.nodes.len()
             );
         }
+        round_probe(&e.work);
         if !had_walks && pending.is_empty() && !changed {
             converged = true;
             break;
@@ -3558,6 +3787,7 @@ fn discover_with_work(
             break;
         }
     }
+    round_probe(&e.work);
     e.rounds_cut = e.rounds == MAX_X86_PROMOTION_ROUNDS && !converged;
     // Id order: the mutable node iteration yields rows by id.
     for (id, (_, n)) in (&mut e.nodes).into_iter().enumerate() {
@@ -3844,7 +4074,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch, nodes, relocations) {:?}; invariant check failed={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; at the peak by kind (decode, bodies, walk, proposals, relations, dispatch and EH caches, nodes, relocations, selection, component plans) {:?}; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,

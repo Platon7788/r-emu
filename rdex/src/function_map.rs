@@ -1308,6 +1308,20 @@ impl X86DiscoveryTrace {
     }
 }
 
+/// Test seam (task X86-RECALL C1c part 3), not a supported item: `probe`
+/// is told, on this thread, the bytes x86 discovery's retained-bytes
+/// ceiling counts, their peak and the count by kind (decode cache, body
+/// arena, walk buffers, proposals, containment index, dispatch and EH
+/// caches, nodes, relocations, selection, component plans), when
+/// discovery starts and at
+/// every round boundary, so a test can hold them against what a counting
+/// allocator sees live (`rdex/tests/x86_counted_bytes.rs`). `None` clears
+/// it.
+#[doc(hidden)]
+pub fn x86_counted_bytes_probe(probe: Option<fn(u64, u64, &[u64])>) {
+    x86::set_round_probe(probe);
+}
+
 /// How a [`FunctionMap`] is built — the options of the `_with` builders
 /// ([`FunctionMap::of_with`], [`FunctionMap::of_parsed_with`],
 /// [`FunctionMap::of_mapped_memory_with`],

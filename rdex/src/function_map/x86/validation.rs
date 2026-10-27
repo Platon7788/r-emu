@@ -126,7 +126,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
     assert_eq!(held(Held::Nodes), e.nodes.len() as u64 * NODE_BYTES);
     assert_eq!(
         held(Held::Dispatch),
-        e.table_slot_reads * SLOT_BYTES + e.jumps.len() as u64 * JUMP_BYTES
+        e.table_slot_reads * SLOT_BYTES + e.jumps.len() as u64 * JUMP_BYTES + e.eh_bytes
     );
     assert_eq!(
         held(Held::Relocations),
@@ -439,6 +439,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             scan_scope: self.scan_scope,
             cache_collisions: self.cache_collisions.clone(),
             scope_anchors: self.scope_anchors.clone(),
+            eh_bytes: self.eh_bytes,
             peak_walk: self.peak_walk,
             peak_scope_table: self.peak_scope_table,
             scc_used: self.scc_used,
@@ -1038,6 +1039,12 @@ macro_rules! checked_query {
 impl Graph for CheckedGraph<'_, '_> {
     fn complete(&self) -> bool {
         self.actual.complete()
+    }
+    fn scratch(&self, bytes: u64) -> bool {
+        self.actual.scratch(bytes)
+    }
+    fn components(&self, bytes: u64) -> bool {
+        self.actual.components(bytes)
     }
     checked_query!(keys() -> Vec<u32>);
     checked_query!(targets(owner: u32) -> Vec<u32>);
