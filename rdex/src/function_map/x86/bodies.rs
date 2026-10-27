@@ -2,18 +2,43 @@
 //! straight into the arena: its owner runs, then its instruction geometry in
 //! address order. Nothing is copied afterwards; readers borrow slices.
 //!
-//! Per body, one 64-byte record. Per run, 12 bytes; per instruction start,
-//! 5 bytes. Runs and starts are bounded by the walk's fresh decode bytes
-//! (each run and start covers at least one byte the walk decoded), which
-//! the shared decode allowance bounds; bodies by the walked nodes.
+//! Per body, one record. Per run, 12 bytes; per instruction start, 5 bytes.
+//! Runs and starts are bounded by the walk's instruction visits, which the
+//! shared decode allowance and the instruction-work bound bound; bodies by
+//! the walked nodes.
+//!
+//! The arena is segmented (C1c lever 3): runs, instruction starts and their
+//! flags live in blocks of fixed capacity, records in chunks, and a body's
+//! runs and instructions each lie in one block. A full block is never moved
+//! or copied: only the first block of each grows, by doubling, so a small
+//! image never pays for a whole one. So the arena holds what it stores, and
+//! at most one partly filled block of each; it never holds an old and a new
+//! copy of everything at once, as a doubling vector did.
 use super::*;
 
-/// A body's scalar facts and its slices of the arena.
+/// Runs per run block. A body's runs are one slice: when its block fills
+/// while it is walked, its runs so far move to a new block, made larger
+/// than this when they would not fit it.
+const RUN_BLOCK: usize = 1 << 18;
+/// Instructions per code block. A walk stores one instruction per fresh
+/// one, fewer than `MAX_FUNCTION_DECODE_BYTES` (the fresh-byte guard), so
+/// a body always fits an empty block.
+const CODE_BLOCK: usize = 1 << 20;
+const _: () = assert!(MAX_FUNCTION_DECODE_BYTES as usize <= CODE_BLOCK);
+/// Records per record chunk.
+const RECORD_CHUNK: usize = 1 << 12;
+/// The first run block, code block and record chunk start at this many
+/// items and double up to their size.
+const FIRST_BLOCK: usize = 1 << 8;
+
+/// A body's scalar facts and where it lies in the arena.
 #[derive(Clone, Copy)]
 struct Record {
     at: u32,
-    runs: (u32, u32),
-    code: (u32, u32),
+    /// Its runs: their block, and their range in it.
+    runs: (u32, u32, u32),
+    /// Its instructions: their block, and their range in it.
+    code: (u32, u32, u32),
     bad: Option<u32>,
     bad_rule: Option<&'static str>,
     self_bad: Option<u32>,
@@ -87,88 +112,102 @@ pub(super) enum Finish {
     Refused,
 }
 
+/// What a block of `capacity` items of `T` holds: the items and the block's
+/// slack (`LARGE_BLOCK_SLACK`); nothing for no block.
+fn block<T>(capacity: usize) -> u64 {
+    if capacity == 0 {
+        0
+    } else {
+        (capacity * std::mem::size_of::<T>()) as u64 + LARGE_BLOCK_SLACK
+    }
+}
+
+/// The capacity a block list's last block grows to so that `n` more items
+/// fit, as `(capacity, in place)`: the only block, while below `size`,
+/// doubles in place (copied), at least to fit; otherwise a new block of
+/// `size`, or, when what must move into it (`moving`) and the `n` exceed
+/// that, of twice what moves and the `n`.
+fn next_block<T>(blocks: &[Vec<T>], moving: usize, n: usize, size: usize) -> (usize, bool) {
+    match blocks {
+        [] => (FIRST_BLOCK.max(n), false),
+        [only] if only.capacity() < size && only.len() + n <= size => {
+            ((only.capacity() * 2).max(only.len() + n).min(size), true)
+        }
+        _ => (size.max(2 * moving + n), false),
+    }
+}
+
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Bodies {
     /// Per node id: its record, `u32::MAX` while it has no body.
     by_node: Vec<u32>,
-    records: Vec<Record>,
-    runs: Vec<Run>,
-    starts: Vec<u32>,
-    flags: Vec<u8>,
-    /// Where the body being walked begins in `runs`.
+    records: Vec<Vec<Record>>,
+    /// Records stored.
+    count: usize,
+    runs: Vec<Vec<Run>>,
+    starts: Vec<Vec<u32>>,
+    flags: Vec<Vec<u8>>,
+    /// Where the body being walked begins in the last run block.
     open: usize,
+    /// Where its instructions begin in the last code block.
+    code_open: usize,
+    /// What the arena holds (`Held::Bodies`), kept by exact deltas at each
+    /// growth: every block and chunk by capacity with its slack, and the
+    /// per-node index.
+    held: u64,
 }
 impl Bodies {
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.count
     }
     /// The bytes the arena holds, from its own capacities.
     #[cfg(test)]
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
-        (self.by_node.capacity() * size_of::<u32>()
-            + self.records.capacity() * size_of::<Record>()
-            + self.runs.capacity() * size_of::<Run>()
-            + self.starts.capacity() * size_of::<u32>()
-            + self.flags.capacity()) as u64
+        let items = |caps: usize, size: usize| (caps * size) as u64;
+        items(self.by_node.capacity(), 4)
+            + items(
+                self.records.iter().map(Vec::capacity).sum(),
+                size_of::<Record>(),
+            )
+            + items(self.runs.iter().map(Vec::capacity).sum(), size_of::<Run>())
+            + items(self.starts.iter().map(Vec::capacity).sum(), 4)
+            + items(self.flags.iter().map(Vec::capacity).sum(), 1)
     }
-    /// The bytes the arena holds (C1 part 2's `Held::Bodies`), by capacity.
-    /// The tests check the count against it.
+    /// The bytes the arena holds (C1 part 2's `Held::Bodies`), read from
+    /// the blocks themselves, independently of the count it keeps: every
+    /// block and chunk by capacity, with a block slack each. The tests
+    /// check the count against it.
     #[cfg(test)]
     pub fn held(&self) -> u64 {
-        self.held_with([
-            self.runs.capacity(),
-            self.starts.capacity(),
-            self.flags.capacity(),
-            self.records.capacity(),
-            self.by_node.capacity(),
-        ])
-    }
-    /// The bytes held at these capacities of runs, starts, flags, records
-    /// and the per-node index, with a block slack per buffer held (C1b part
-    /// 2).
-    fn held_with(&self, capacities: [usize; 5]) -> u64 {
-        let buffers = capacities.iter().filter(|&&c| c != 0).count() as u64;
-        Self::sized(capacities) + buffers * LARGE_BLOCK_SLACK
-    }
-    fn sized([runs, starts, flags, records, by_node]: [usize; 5]) -> u64 {
-        use std::mem::size_of;
-        (runs * size_of::<Run>()
-            + starts * size_of::<u32>()
-            + flags
-            + records * size_of::<Record>()
-            + by_node * size_of::<u32>()) as u64
-    }
-    fn capacities(&self) -> [usize; 5] {
-        [
-            self.runs.capacity(),
-            self.starts.capacity(),
-            self.flags.capacity(),
-            self.records.capacity(),
-            self.by_node.capacity(),
-        ]
-    }
-    /// What growing to `next` holds while it copies (C1b part 2): what it
-    /// then holds, and the old blocks of the buffers that grow.
-    fn during(&self, next: [usize; 5], after: u64) -> u64 {
-        let now = self.capacities();
-        let mut old = [0; 5];
-        for i in 0..5 {
-            if next[i] != now[i] {
-                old[i] = now[i];
-            }
+        fn blocks<T>(list: &[Vec<T>]) -> u64 {
+            list.iter().map(|b| block::<T>(b.capacity())).sum()
         }
-        after + Self::sized(old)
+        block::<u32>(self.by_node.capacity())
+            + blocks(&self.records)
+            + blocks(&self.runs)
+            + blocks(&self.starts)
+            + blocks(&self.flags)
+    }
+    /// The count the arena keeps (`Held::Bodies`).
+    #[cfg(test)]
+    pub fn held_count(&self) -> u64 {
+        self.held
     }
     /// Start the next body's runs.
     pub fn begin(&mut self) {
-        self.open = self.runs.len();
+        self.open = self.runs.last().map_or(0, Vec::len);
+        self.code_open = self.starts.last().map_or(0, Vec::len);
     }
-    /// Extend the open body's last run or add one. A full vector grows only
-    /// when `hold` admits what the arena holds while it grows and then
-    /// (C1b part 2: `(during, after)`); `false`, and nothing added, when it
-    /// refuses.
+    /// The open body's runs so far.
+    fn open_runs(&self) -> &[Run] {
+        self.runs.last().map_or(&[], |b| &b[self.open..])
+    }
+    /// Extend the open body's last run or add one. A full block grows, or
+    /// a new one is made, only when `hold` admits what the arena holds
+    /// while it grows and then (C1b part 2: `(during, after)`); `false`,
+    /// and nothing added, when it refuses.
     pub fn cover(
         &mut self,
         lo: u32,
@@ -177,8 +216,10 @@ impl Bodies {
         weak: bool,
         hold: impl FnOnce(u64, u64) -> bool,
     ) -> bool {
-        if self.runs.len() > self.open
-            && let Some(last) = self.runs.last_mut()
+        let open = self.open;
+        if let Some(block) = self.runs.last_mut()
+            && block.len() > open
+            && let Some(last) = block.last_mut()
             && last.hi == lo
             && last.tail == tail
             && last.weak == weak
@@ -186,58 +227,90 @@ impl Bodies {
             last.hi = hi;
             return true;
         }
-        let runs = grown(self.runs.len(), self.runs.capacity());
-        if runs != self.runs.capacity() {
-            let next = [
-                runs,
-                self.starts.capacity(),
-                self.flags.capacity(),
-                self.records.capacity(),
-                self.by_node.capacity(),
-            ];
-            let bytes = self.held_with(next);
-            if !hold(self.during(next, bytes), bytes) {
-                return false;
-            }
-            self.runs.reserve_exact(runs - self.runs.len());
+        let run = Run { lo, hi, tail, weak };
+        if let Some(block) = self.runs.last_mut()
+            && block.len() < block.capacity()
+        {
+            block.push(run);
+            return true;
         }
-        self.runs.push(Run { lo, hi, tail, weak });
+        let moving = self.open_runs().len();
+        let (capacity, in_place) = next_block(&self.runs, moving, 1, RUN_BLOCK);
+        let old = self.runs.last().map_or(0, Vec::capacity);
+        let (during, after) = if in_place {
+            let after = self.held - block::<Run>(old) + block::<Run>(capacity);
+            (after + block::<Run>(old), after)
+        } else {
+            let after = self.held + block::<Run>(capacity);
+            (after, after)
+        };
+        if !hold(during, after) {
+            return false;
+        }
+        self.held = after;
+        if in_place {
+            let only = &mut self.runs[0];
+            only.reserve_exact(capacity - only.len());
+        } else {
+            // The open body's runs so far move with it: a body's runs are
+            // one slice. Its old block keeps its capacity, counted.
+            let mut fresh = Vec::with_capacity(capacity);
+            if let Some(previous) = self.runs.last_mut() {
+                fresh.extend_from_slice(&previous[self.open..]);
+                previous.truncate(self.open);
+            }
+            self.runs.push(fresh);
+            self.open = 0;
+        }
+        if let Some(block) = self.runs.last_mut() {
+            block.push(run);
+        }
         true
     }
-    /// Room for the open body's `n` instructions, made once per body (C1c
-    /// part 1): growth as [`cover`](Self::cover)'s, to twice the capacity
-    /// or to fit them; `false`, and nothing grown, when `hold` refuses.
+    /// Room for the open body's `n` instructions, made once per body, before
+    /// any is added (C1c part 1): in the last code block, which doubles in
+    /// place while it is the only one, or in a new block. `false`, and
+    /// nothing grown, when `hold` refuses.
     pub fn room(&mut self, n: usize, hold: impl FnOnce(u64, u64) -> bool) -> bool {
-        if self.starts.capacity() - self.starts.len() >= n
-            && self.flags.capacity() - self.flags.len() >= n
+        debug_assert_eq!(self.code_open, self.starts.last().map_or(0, Vec::len));
+        if let Some(block) = self.starts.last()
+            && block.capacity() - block.len() >= n
         {
             return true;
         }
-        let fit = |len: usize, capacity: usize| (capacity * 2).max(len + n).max(4);
-        let starts = fit(self.starts.len(), self.starts.capacity());
-        let flag_bytes = fit(self.flags.len(), self.flags.capacity());
-        let next = [
-            self.runs.capacity(),
-            starts,
-            flag_bytes,
-            self.records.capacity(),
-            self.by_node.capacity(),
-        ];
-        let bytes = self.held_with(next);
-        if !hold(self.during(next, bytes), bytes) {
+        let (capacity, in_place) = next_block(&self.starts, 0, n, CODE_BLOCK);
+        let old = self.starts.last().map_or(0, Vec::capacity);
+        let code = |capacity| block::<u32>(capacity) + block::<u8>(capacity);
+        let (during, after) = if in_place {
+            let after = self.held - code(old) + code(capacity);
+            (after + code(old), after)
+        } else {
+            let after = self.held + code(capacity);
+            (after, after)
+        };
+        if !hold(during, after) {
             return false;
         }
-        self.starts.reserve_exact(starts - self.starts.len());
-        self.flags.reserve_exact(flag_bytes - self.flags.len());
+        self.held = after;
+        if in_place {
+            let (starts, flags) = (&mut self.starts[0], &mut self.flags[0]);
+            starts.reserve_exact(capacity - starts.len());
+            flags.reserve_exact(capacity - flags.len());
+        } else {
+            self.starts.push(Vec::with_capacity(capacity));
+            self.flags.push(Vec::with_capacity(capacity));
+            self.code_open = 0;
+        }
         true
     }
     /// Add the open body's next instruction, in address order, into the
     /// room [`room`](Self::room) made.
     pub fn push_reserved(&mut self, at: u32, flags: u8) {
-        debug_assert!(self.starts.len() < self.starts.capacity());
-        debug_assert!(self.flags.len() < self.flags.capacity());
-        self.starts.push(at);
-        self.flags.push(flags);
+        if let (Some(starts), Some(bits)) = (self.starts.last_mut(), self.flags.last_mut()) {
+            debug_assert!(starts.len() < starts.capacity());
+            starts.push(at);
+            bits.push(flags);
+        }
     }
     /// Whether node `node` has a body.
     pub fn walked(&self, node: usize) -> bool {
@@ -245,18 +318,20 @@ impl Bodies {
     }
     /// Drop the open body's rows.
     pub fn discard(&mut self) {
-        let code_lo = self.records.last().map_or(0, |r| r.code.1) as usize;
-        self.runs.truncate(self.open);
-        self.starts.truncate(code_lo);
-        self.flags.truncate(code_lo);
+        if let Some(block) = self.runs.last_mut() {
+            block.truncate(self.open);
+        }
+        if let (Some(starts), Some(flags)) = (self.starts.last_mut(), self.flags.last_mut()) {
+            starts.truncate(self.code_open);
+            flags.truncate(self.code_open);
+        }
     }
     /// Close the open body as node `node`'s, walked from `at`. Not stored,
     /// and the open body's rows dropped, when the node already has a body
     /// (review L6: a body is walked once; M3: the caller cuts, it does not
     /// panic), when an arena position would exceed `limit` (`u32::MAX` but
-    /// in the tests; C1 finding 1: runs and starts are at most one per
-    /// instruction visit, at most `MAX_X86_DISCOVERY_VISITS`, and records
-    /// one per node, so no input reaches it), or when `hold` refuses the
+    /// in the tests; C1 finding 1: blocks, positions in a block and records
+    /// are far below it, so no input reaches it), or when `hold` refuses the
     /// bytes its record would add (C1 part 2).
     pub fn finish(
         &mut self,
@@ -266,44 +341,77 @@ impl Bodies {
         limit: usize,
         hold: impl FnOnce(u64, u64) -> bool,
     ) -> Finish {
-        let code_lo = self.records.last().map_or(0, |r| r.code.1);
         // C1b part 3: a record index equal to `limit` would be stored as
         // `u32::MAX`, the "no body" sentinel, so it is refused too.
+        let runs_at = self.runs.last().map_or(0, Vec::len);
+        let code_at = self.starts.last().map_or(0, Vec::len);
         if self.walked(node)
+            || self.count >= limit
             || self.runs.len() > limit
             || self.starts.len() > limit
-            || self.records.len() >= limit
+            || runs_at > limit
+            || code_at > limit
         {
             self.discard();
             return Finish::Overflow;
         }
-        let records = grown(self.records.len(), self.records.capacity());
+        // A new record chunk when the last is full: the first doubles in
+        // place up to RECORD_CHUNK; and the per-node index doubles.
+        let full = self.records.last().is_none_or(|c| c.len() == c.capacity());
+        let (chunk, in_place) = if full {
+            next_block(&self.records, 0, 1, RECORD_CHUNK)
+        } else {
+            (0, false)
+        };
         let by_node = if self.by_node.len() <= node {
             grown(node, self.by_node.capacity()).max(node + 1)
         } else {
             self.by_node.capacity()
         };
-        if records != self.records.capacity() || by_node != self.by_node.capacity() {
-            let next = [
-                self.runs.capacity(),
-                self.starts.capacity(),
-                self.flags.capacity(),
-                records,
-                by_node,
-            ];
-            let bytes = self.held_with(next);
-            if !hold(self.during(next, bytes), bytes) {
+        if full || by_node != self.by_node.capacity() {
+            let old_chunk = if in_place {
+                self.records[0].capacity()
+            } else {
+                0
+            };
+            let old_index = self.by_node.capacity();
+            let after = self.held + block::<Record>(chunk) - block::<Record>(old_chunk)
+                + block::<u32>(by_node)
+                - block::<u32>(old_index);
+            let copied = block::<Record>(old_chunk)
+                + if by_node != old_index {
+                    block::<u32>(old_index)
+                } else {
+                    0
+                };
+            if !hold(after + copied, after) {
                 self.discard();
                 return Finish::Refused;
             }
-            self.records.reserve_exact(records - self.records.len());
+            self.held = after;
+            if full {
+                if in_place {
+                    let only = &mut self.records[0];
+                    only.reserve_exact(chunk - only.len());
+                } else {
+                    self.records.push(Vec::with_capacity(chunk));
+                }
+            }
             self.by_node.reserve_exact(by_node - self.by_node.len());
         }
         let index = |n: usize| n as u32;
         let record = Record {
             at,
-            runs: (index(self.open), index(self.runs.len())),
-            code: (code_lo, index(self.starts.len())),
+            runs: (
+                index(self.runs.len().saturating_sub(1)),
+                index(self.open),
+                index(runs_at),
+            ),
+            code: (
+                index(self.starts.len().saturating_sub(1)),
+                index(self.code_open),
+                index(code_at),
+            ),
             bad: scalars.bad,
             bad_rule: scalars.bad_rule,
             self_bad: scalars.self_bad,
@@ -313,17 +421,31 @@ impl Bodies {
         if self.by_node.len() <= node {
             self.by_node.resize(node + 1, u32::MAX);
         }
-        self.by_node[node] = index(self.records.len());
-        self.records.push(record);
+        self.by_node[node] = index(self.count);
+        if let Some(chunk) = self.records.last_mut() {
+            chunk.push(record);
+        }
+        self.count += 1;
         Finish::Stored
     }
     fn view(&self, record: &Record) -> BodyRef<'_> {
-        let runs = record.runs.0 as usize..record.runs.1 as usize;
-        let code = record.code.0 as usize..record.code.1 as usize;
+        let slice = |(block, lo, hi): (u32, u32, u32)| (block as usize, lo as usize..hi as usize);
+        let (runs, owned) = slice(record.runs);
+        let (code, range) = slice(record.code);
+        let empty = owned.is_empty();
+        let no_code = range.is_empty();
         BodyRef {
-            owners: &self.runs[runs],
-            starts: &self.starts[code.clone()],
-            flags: &self.flags[code],
+            owners: if empty { &[] } else { &self.runs[runs][owned] },
+            starts: if no_code {
+                &[]
+            } else {
+                &self.starts[code][range.clone()]
+            },
+            flags: if no_code {
+                &[]
+            } else {
+                &self.flags[code][range]
+            },
             strong: None,
             bad: record.bad,
             bad_rule: record.bad_rule,
@@ -332,14 +454,19 @@ impl Bodies {
             bytes: record.bytes,
         }
     }
+    /// The record at `index`, in its chunk: the first chunk holds up to
+    /// RECORD_CHUNK records, as every later one does.
+    fn record(&self, index: usize) -> &Record {
+        &self.records[index / RECORD_CHUNK][index % RECORD_CHUNK]
+    }
     /// Node `node`'s body, once walked.
     pub fn get(&self, node: usize) -> Option<BodyRef<'_>> {
         let &index = self.by_node.get(node)?;
-        (index != u32::MAX).then(|| self.view(&self.records[index as usize]))
+        (index != u32::MAX).then(|| self.view(self.record(index as usize)))
     }
     /// Every body's start and view, in walk order.
     pub fn iter(&self) -> impl Iterator<Item = (u32, BodyRef<'_>)> {
-        self.records.iter().map(|r| (r.at, self.view(r)))
+        self.records.iter().flatten().map(|r| (r.at, self.view(r)))
     }
     /// The owned copies the frozen validation readers take.
     #[cfg(any(test, rdex_x86_validation))]
@@ -372,19 +499,29 @@ impl Bodies {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// C1b part 2: the arena's charge is its five buffers by capacity, with
-    /// a block slack each, read from the buffers themselves; while one
-    /// grows, its old block is charged too, and nothing else.
+    /// C1b part 2, C1c lever 3: the arena's count is its blocks and chunks
+    /// by capacity, with a block slack each, read from the blocks
+    /// themselves; while the only block of a kind doubles, its old block
+    /// is counted too; a new block copies nothing. Bodies stay whole and
+    /// equal to what was stored.
     #[test]
-    fn the_body_charge_is_its_buffers_and_its_copies() {
-        use std::mem::size_of;
+    fn the_body_charge_is_its_blocks_and_its_copies() {
         let mut bodies = Bodies::default();
-        let mut growths = 0;
-        for node in 0..3000usize {
+        let mut growths = (0, 0);
+        let mut stored = Vec::new();
+        for node in 0..20_000usize {
             bodies.begin();
-            for i in 0..(node % 7 + 1) as u32 {
-                let at = ((node as u32) << 8) | (i * 2);
-                let old = bodies.capacities();
+            // Bodies of a few to a few thousand runs and instructions, so
+            // blocks fill and open runs move.
+            let n = if node % 997 == 0 {
+                60_000
+            } else {
+                node % 7 + 1
+            };
+            let mut runs = Vec::new();
+            for i in 0..n as u32 {
+                let at = ((node as u32) << 12) | (i * 2);
+                let before = bodies.held;
                 let mut asked = None;
                 assert!(
                     bodies.cover(at, at + 1, false, i % 2 == 0, |during, after| {
@@ -392,31 +529,27 @@ mod tests {
                         true
                     })
                 );
-                let covered = bodies.capacities();
-                let mut pushed = None;
-                assert!(bodies.room(1, |during, after| {
-                    pushed = Some((during, after));
-                    true
-                }));
-                bodies.push_reserved(at, 0x11);
-                let now = bodies.capacities();
-                assert_eq!(pushed.is_some(), now != covered);
-                for (asked, old, now) in [(asked, old, covered), (pushed, covered, now)] {
-                    let Some((during, after)) = asked else {
-                        continue;
-                    };
-                    let sizes = [size_of::<Run>(), 4, 1, size_of::<Record>(), 4];
-                    let held: usize = now.iter().zip(sizes).map(|(c, s)| c * s).sum();
-                    let buffers = now.iter().filter(|&&c| c != 0).count() as u64;
-                    assert_eq!(after, held as u64 + buffers * LARGE_BLOCK_SLACK);
-                    let copied: usize = (0..5)
-                        .filter(|&k| now[k] != old[k])
-                        .map(|k| old[k] * sizes[k])
-                        .sum();
-                    // Only the buffer asked about grew since `old`.
-                    assert_eq!(during - after, copied as u64, "node {node}");
-                    growths += usize::from(copied != 0);
+                runs.push(at);
+                if let Some((during, after)) = asked {
+                    assert_eq!(after, bodies.held());
+                    assert_eq!(bodies.held_count(), after);
+                    growths.0 += usize::from(during > after);
+                    growths.1 += usize::from(during == after && after > before);
+                } else {
+                    assert_eq!(bodies.held(), before);
                 }
+            }
+            let mut asked = None;
+            assert!(bodies.room(n, |during, after| {
+                asked = Some((during, after));
+                true
+            }));
+            if let Some((during, after)) = asked {
+                assert_eq!(after, bodies.held());
+                assert!(during >= after);
+            }
+            for i in 0..n as u32 {
+                bodies.push_reserved(((node as u32) << 12) | (i * 2), 0x11);
             }
             let finished = bodies.finish(
                 node,
@@ -429,13 +562,44 @@ mod tests {
                 },
             );
             assert_eq!(finished, Finish::Stored);
+            assert_eq!(bodies.held(), bodies.held_count());
+            stored.push((node, runs));
         }
-        assert!(growths > 10);
-        assert_eq!(
-            bodies.held(),
-            bodies.retained_bytes()
-                + bodies.capacities().iter().filter(|&&c| c != 0).count() as u64
-                    * LARGE_BLOCK_SLACK
-        );
+        assert!(growths.0 > 5, "{growths:?} in-place doublings");
+        assert!(growths.1 > 1, "{growths:?} new blocks");
+        assert!(bodies.runs.len() > 1 && bodies.starts.len() > 1);
+        for (node, runs) in stored.iter().step_by(37) {
+            let body = bodies.get(*node).expect("stored");
+            let lows: Vec<_> = body.owners.iter().map(|r| r.lo).collect();
+            assert_eq!(&lows, runs, "node {node}");
+            assert_eq!(body.starts, &runs[..], "node {node}");
+            assert!(body.flags.iter().all(|&f| f == 0x11));
+        }
+        assert_eq!(bodies.iter().count(), 20_000);
+        assert!(bodies.held() >= bodies.retained_bytes());
+    }
+    /// C1c lever 3: a discarded body leaves no rows, even after its runs
+    /// moved to a new block.
+    #[test]
+    fn a_discarded_body_leaves_no_rows() {
+        let mut bodies = Bodies::default();
+        let free = |_, _| true;
+        bodies.begin();
+        for i in 0..(RUN_BLOCK as u32 + 10) {
+            assert!(bodies.cover(i * 4, i * 4 + 1, false, false, free));
+        }
+        assert!(bodies.room(5, free));
+        bodies.push_reserved(0, 0x11);
+        bodies.discard();
+        assert!(bodies.runs.iter().all(Vec::is_empty));
+        assert!(bodies.starts.iter().all(Vec::is_empty));
+        bodies.begin();
+        assert!(bodies.cover(7, 8, false, false, free));
+        assert!(bodies.room(1, free));
+        bodies.push_reserved(7, 0x11);
+        let finished = bodies.finish(3, 7, Scalars::default(), u32::MAX as usize, free);
+        assert_eq!(finished, Finish::Stored);
+        let body = bodies.get(3).expect("stored");
+        assert_eq!((body.owners.len(), body.starts), (1, &[7][..]));
     }
 }
