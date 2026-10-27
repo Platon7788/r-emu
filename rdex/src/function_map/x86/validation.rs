@@ -391,7 +391,6 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             nodes: self.nodes.clone(),
             views: self.views.clone(),
             decoded: self.decoded.clone(),
-            walk_generation: self.walk_generation,
             components: Components::default(),
             support: self.support.clone(),
             judgement: self.judgement.clone(),

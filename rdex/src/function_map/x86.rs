@@ -1323,7 +1323,6 @@ struct Engine<'a, 'c, 'p> {
     nodes: Nodes,
     views: Views,
     decoded: Decoded,
-    walk_generation: u32,
     components: Components,
     support: Support,
     judgement: Judgement,
@@ -2183,14 +2182,8 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             body.cut = true;
         }
-        // C1c lever 1: an entry stores `GENERATION_LIMIT` walks; past it the
-        // stamps are forgotten and the count restarts at 1.
-        if self.walk_generation == cache::GENERATION_LIMIT {
-            self.decoded.forget_walks();
-            self.walk_generation = 0;
-        }
-        self.walk_generation += 1;
-        let generation = self.walk_generation;
+        // C1c lever 5: the walk state is this walk's own, in the cache.
+        self.decoded.begin_walk();
         #[cfg(any(test, rdex_x86_validation))]
         let mut expected_visited = BTreeMap::<u32, u16>::new();
         let mut local = 0u64;
@@ -2223,9 +2216,23 @@ impl<'a> Engine<'a, '_, '_> {
                 const DOMINATES: [u16; 16] = [
                     1, 3, 5, 15, 17, 51, 85, 255, 257, 771, 1285, 3855, 4369, 13107, 21845, 65535,
                 ];
-                let visit = self
-                    .decoded
-                    .visit(visit_id, generation, DOMINATES[index], 1 << index);
+                // C1c lever 5: the walk state of `at`, whose page the entry
+                // lookup above made the hint; a new state block only within
+                // the ceiling.
+                let work = &self.work;
+                let visit =
+                    match self
+                        .decoded
+                        .visit(at, DOMINATES[index], 1 << index, |during, after| {
+                            work.grow(Held::Decode, during, after)
+                        }) {
+                        cache::Visit::Refused => {
+                            body.cut = true;
+                            break;
+                        }
+                        cache::Visit::Dominated => None,
+                        cache::Visit::Made(fresh) => Some(fresh),
+                    };
                 #[cfg(any(test, rdex_x86_validation))]
                 if self.validation_enabled {
                     assert_eq!(
@@ -2298,7 +2305,7 @@ impl<'a> Engine<'a, '_, '_> {
                     break;
                 }
                 let flags = len as u8 | if weak { 0x20 } else { 0x10 };
-                let geometry_index = self.decoded.geometry(visit_id);
+                let geometry_index = self.decoded.geometry(at);
                 if geometry_index == u32::MAX && geometry.len() == geometry.capacity() {
                     // One row per fresh instruction of this walk, so at most
                     // MAX_FUNCTION_DECODE_BYTES rows (review M3: stated in
@@ -2314,7 +2321,7 @@ impl<'a> Engine<'a, '_, '_> {
                     geometry.reserve_exact(capacity - geometry.len());
                 }
                 if geometry_index == u32::MAX {
-                    self.decoded.set_geometry(visit_id, geometry.len());
+                    self.decoded.set_geometry(at, geometry.len());
                     geometry.push((at, flags));
                 } else {
                     geometry[geometry_index as usize].1 |= flags;
@@ -3195,7 +3202,6 @@ fn discover_with_work(
         nodes,
         views: Views::default(),
         decoded: Decoded::default(),
-        walk_generation: 0,
         components: Components::default(),
         support: Support::default(),
         judgement: Judgement::default(),

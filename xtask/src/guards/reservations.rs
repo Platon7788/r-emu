@@ -349,6 +349,12 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86/cache.rs",
+        "capacity - self.pool.len()",
+        1,
+        "the decode cache's walk-state pool doubled from its own capacity, one 512-byte block per page quarter the current walk meets, at most one per fresh instruction of the walk (fewer than MAX_FUNCTION_DECODE_BYTES), within the retained-bytes ceiling; no PE-declared count (C1c lever 5)",
+    ),
+    (
+        "function_map/x86/cache.rs",
         "growth",
         1,
         "the first entry chunk doubled from its own capacity up to CHUNK entries, within the allowance and the ceiling (C1 part 2)",

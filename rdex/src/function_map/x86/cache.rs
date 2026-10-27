@@ -45,9 +45,10 @@ impl Offsets {
 /// every reader computes from them (`checked_sub(base)` then `u32`), with a
 /// validity bit, rather than as 64-bit virtual addresses.
 ///
-/// `verdict` is not a decode fact: it carries the decode cache's immutable
-/// per-address verdict bits in the entry's spare byte, so one 16-byte entry
-/// answers a visit. Equality compares the decode facts only.
+/// `verdict` and `memo` are not decode facts: they carry the decode cache's
+/// immutable per-address verdict bits and its round memo stamp in the
+/// entry's spare bytes, so one 16-byte entry answers a visit (C1c lever 5).
+/// Equality compares the decode facts only.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Facts {
     near: u32,
@@ -57,7 +58,12 @@ pub(super) struct Facts {
     flow: FlowControl,
     offsets: Offsets,
     verdict: u8,
+    /// The round that last memoised the entry: 0 for none, else 1 to
+    /// `MAX_X86_PROMOTION_ROUNDS` (64).
+    memo: u8,
 }
+const _: () = assert!(std::mem::size_of::<Facts>() == 16);
+const _: () = assert!(MAX_X86_PROMOTION_ROUNDS <= u8::MAX as usize);
 impl PartialEq for Facts {
     fn eq(&self, other: &Self) -> bool {
         (
@@ -114,6 +120,7 @@ impl Facts {
             flow: FlowControl::Next,
             offsets: Offsets::default(),
             verdict: 0,
+            memo: 0,
         }
     }
     pub fn from_raw(i: Instruction, o: ConstantOffsets, base: u64) -> Self {
@@ -156,6 +163,7 @@ impl Facts {
                 o.displacement_size(),
             ),
             verdict: 0,
+            memo: 0,
         }
     }
     /// The facts of an unprefixed instruction decoded by `fast`, computed
@@ -199,6 +207,7 @@ impl Facts {
                 usize::from(p.displacement_at.1),
             ),
             verdict: 0,
+            memo: 0,
         }
     }
     fn flag(self, n: usize) -> bool {
@@ -377,7 +386,7 @@ mod tests {
     #[test]
     fn compact_size_and_consumed_fields() {
         assert_eq!(std::mem::size_of::<Facts>(), 16);
-        assert_eq!(std::mem::size_of::<Entry>(), 24);
+        assert_eq!(std::mem::size_of::<Entry>(), 16);
         let base = 0x40_0000u64;
         for bytes in [
             vec![0xe8, 1, 0, 0, 0],
@@ -472,43 +481,76 @@ mod tests {
         decoded.next_round();
         assert!(!decoded.memo(id) && decoded.flags(id) == TABLE_ROOT | R9_KNOWN);
     }
-    /// C1c lever 1: the packed walk state keeps each field to its own bits
-    /// at the extremes of every field, and forgetting the walks restarts
-    /// the count without meeting an old stamp.
+    /// C1c lever 5: the walk state is the current walk's, per RVA, in the
+    /// pool's quarter blocks; a new walk meets none of an old walk's state,
+    /// the memo stamp and the facts are the entry's own, and the pool grows
+    /// only when admitted, counted with the cache.
     #[test]
-    fn the_packed_walk_state_keeps_its_fields_apart() {
+    fn the_walk_state_is_the_walks_own() {
+        let free = |_, _| true;
         let mut decoded = Decoded::default();
         let a = decoded.id(0x1000);
-        let b = decoded.id(0x1001);
         decoded.round = MAX_X86_PROMOTION_ROUNDS as u16;
         decoded.set_memo(a);
-        assert!(decoded.memo(a) && !decoded.memo(b));
-        assert_eq!(decoded.visit(a, GENERATION_LIMIT, 0, 1 << 15), Some(true));
-        assert_eq!(decoded.geometry(a), u32::MAX);
-        let row = GEOMETRY_NONE as usize - 1;
-        decoded.set_geometry(a, row);
-        assert_eq!(decoded.geometry(a), row as u32);
-        assert_eq!(decoded.visit(a, GENERATION_LIMIT, 1 << 15, 1), None);
-        assert_eq!(decoded.visit(a, GENERATION_LIMIT, 1, 1), Some(false));
-        assert_eq!(decoded.geometry(a), row as u32);
-        assert!(decoded.memo(a));
-        // Untouched: the neighbour and the facts.
-        assert_eq!(decoded.geometry(b), u32::MAX);
+        decoded.begin_walk();
+        decoded.id(0x1000);
+        assert_eq!(decoded.visit(0x1000, 0, 1 << 15, free), Visit::Made(true));
+        assert_eq!(decoded.geometry(0x1000), u32::MAX);
+        let row = (1 << 20) - 1;
+        decoded.set_geometry(0x1000, row);
+        assert_eq!(decoded.geometry(0x1000), row as u32);
+        assert_eq!(decoded.visit(0x1000, 1 << 15, 1, free), Visit::Dominated);
+        assert_eq!(decoded.visit(0x1000, 1, 1, free), Visit::Made(false));
+        assert_eq!(decoded.geometry(0x1000), row as u32);
+        // The neighbours in the quarter and in the next one start empty.
+        for at in [0x1001, 0x1040, 0x10ff] {
+            decoded.id(at);
+            assert_eq!(decoded.geometry(at), u32::MAX);
+            assert_eq!(decoded.visit(at, 1 << 15, 1 << 15, free), Visit::Made(true));
+        }
+        assert_eq!(decoded.taken, 3);
+        assert!(decoded.memo(a) && decoded.known(a).is_none());
+        // A new walk meets none of it, and reuses the blocks.
+        decoded.begin_walk();
+        decoded.id(0x1000);
+        assert_eq!(decoded.geometry(0x1000), u32::MAX);
         assert_eq!(
-            decoded.visit(b, GENERATION_LIMIT, 1 << 15, 1 << 15),
-            Some(true)
+            decoded.visit(0x1000, 1 << 15, 1 << 15, free),
+            Visit::Made(true)
         );
-        assert!(decoded.known(a).is_none());
-        // A new walk resets the row and the mask and keeps the memo.
-        assert_eq!(decoded.visit(a, 1, 1 << 15, 1 << 15), Some(true));
-        assert_eq!(decoded.geometry(a), u32::MAX);
-        assert!(decoded.memo(a));
-        decoded.set_geometry(a, 0);
-        // Forgotten, an old stamp equal to the restarted count is not met.
-        decoded.forget_walks();
-        assert_eq!(decoded.visit(a, 1, 1 << 15, 1 << 15), Some(true));
-        assert_eq!(decoded.geometry(a), u32::MAX);
-        assert!(decoded.memo(a));
+        assert_eq!(decoded.taken, 1);
+        // Past u32::MAX walks the stamps restart without meeting old ones.
+        decoded.walk = u32::MAX;
+        decoded.begin_walk();
+        assert_eq!(decoded.walk, 1);
+        decoded.id(0x1000);
+        assert_eq!(
+            decoded.visit(0x1000, 1 << 15, 1 << 15, free),
+            Visit::Made(true)
+        );
+        // Growth is asked for, refused leaves the pool as it was.
+        decoded.begin_walk();
+        let blocks = decoded.pool_capacity();
+        let mut refused = 0;
+        for page in 0..(blocks as u32 + 8) {
+            let at = 0x10_0000 + page * 256;
+            decoded.id(at);
+            let before = decoded.held_bytes();
+            let mut asked = None;
+            let visit = decoded.visit(at, 1, 1, |during, after| {
+                asked = Some((during, after));
+                false
+            });
+            if let Some((during, after)) = asked {
+                assert_eq!(visit, Visit::Refused);
+                assert_eq!(decoded.held_bytes(), before);
+                assert!(during > after && after > before);
+                refused += 1;
+                break;
+            }
+            assert_eq!(visit, Visit::Made(true));
+        }
+        assert_eq!(refused, 1);
         decoded.next_round();
         assert!(!decoded.memo(a));
     }
@@ -555,15 +597,16 @@ const FIRST_CHUNK: usize = 1 << 10;
 /// not fit: 423,598 of those pages span more than 2^20 ids, for their
 /// entries are made over many walks.
 ///
-/// An entry is 24 bytes (asserted): its facts with, in their spare byte, the
-/// immutable verdict bits (table root, R9, anchor, linked); and one packed
-/// word (C1c lever 1) holding the walk stamp, path mask and geometry row of
-/// the walk that last visited it, and the round memo stamp. A visit reads
-/// and writes one entry. (Moving the walk state out to a per-walk table,
-/// which made the entry 16 bytes, cost a hash probe per visit and measured
-/// slower.) The entry count is bounded by the distinct addresses decoded or
-/// visited, which the shared decode allowance and the instruction-work
-/// bound already bound.
+/// An entry is 16 bytes (asserted): its facts with, in their spare bytes,
+/// the immutable verdict bits (table root, R9, anchor, linked) and the round
+/// memo stamp. The walk state (path mask and geometry row) is the current
+/// walk's, in a pool of quarter-page blocks found through the page record
+/// the lookup already holds (C1c lever 5; lever 1 had packed it into the
+/// entry, at 24 bytes). An earlier move to a per-walk table keyed by a hash
+/// cost a probe per visit and measured slower; this one keys by page. The
+/// entry count is bounded by the distinct addresses decoded or visited,
+/// which the shared decode allowance and the instruction-work bound already
+/// bound, and at most `BLOCK - 1` unused per page.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Decoded {
     index: AddressMap<usize>,
@@ -587,45 +630,54 @@ pub(super) struct Decoded {
     /// Linked node ids whose start entry was memoised in this round, each
     /// once (a stamp is set once per round). At most the linked nodes.
     node_memo: Vec<u32>,
+    /// The current walk's stamp (C1c lever 5): a page whose `walk` differs
+    /// has no walk state in it yet.
+    walk: u32,
+    /// The walk state, a block per page quarter the current walk visited,
+    /// reused by the next walks: as many blocks as the most quarters one
+    /// walk visited, each a quarter that holds one of its fresh
+    /// instructions, so at most one per fresh instruction (fewer than
+    /// MAX_FUNCTION_DECODE_BYTES), and grown within the ceiling.
+    pool: Vec<Quarter>,
+    /// Blocks of `pool` the current walk has taken.
+    taken: usize,
 }
+/// An entry is its facts, with the verdict bits and the memo stamp in their
+/// spare bytes: 16 bytes (C1c lever 5). The walk state is the walk's own,
+/// in `Decoded::pool`, keyed by page, never by a hash.
 #[derive(Clone, Copy)]
 struct Entry {
     facts: Facts,
-    /// The walk state and the memo stamp, packed (C1c lever 1): bits 0-15
-    /// the path mask, 16-35 the geometry row (`GEOMETRY_NONE`: none), 36-56
-    /// the walk generation, 57-63 the round memo stamp.
-    state: u64,
 }
-const _: () = assert!(std::mem::size_of::<Entry>() == 24);
-// Each field's width, from the bound on what it holds:
-// - the path mask is the 16 path bits of `DOMINATES`;
-// - the geometry row is the index of a row of one walk's geometry, one row
-//   per fresh instruction, each at least a byte, pushed only after the
-//   fresh-byte guard (`local + 15 <= MAX_FUNCTION_DECODE_BYTES`) passed: at
-//   most 2^20 - 15, below the 20-bit sentinel `GEOMETRY_NONE`;
-// - the walk generation advances once per walk; past `GENERATION_LIMIT`
-//   the cache forgets every stamp (`forget_walks`) and the count restarts;
-// - the memo stamp is the round, 1 to `MAX_X86_PROMOTION_ROUNDS` (64).
-const MASK_BITS: u32 = 16;
-const GEOMETRY_SHIFT: u32 = MASK_BITS;
-const GEOMETRY_BITS: u32 = 20;
-const GENERATION_SHIFT: u32 = GEOMETRY_SHIFT + GEOMETRY_BITS;
-const GENERATION_BITS: u32 = 21;
-const MEMO_SHIFT: u32 = GENERATION_SHIFT + GENERATION_BITS;
-const MEMO_BITS: u32 = 7;
-const _: () = assert!(MEMO_SHIFT + MEMO_BITS == 64);
-/// The geometry field of an entry no row of the current walk holds.
-const GEOMETRY_NONE: u64 = (1 << GEOMETRY_BITS) - 1;
-const _: () = assert!(MAX_FUNCTION_DECODE_BYTES as u64 - 15 < GEOMETRY_NONE);
-/// The largest walk generation an entry stores.
-pub(super) const GENERATION_LIMIT: u32 = (1 << GENERATION_BITS) - 1;
-const _: () = assert!(MAX_X86_PROMOTION_ROUNDS < 1 << MEMO_BITS);
-/// A field's bits in the packed word.
-const fn field(shift: u32, bits: u32) -> u64 {
-    ((1 << bits) - 1) << shift
+const _: () = assert!(std::mem::size_of::<Entry>() == 16);
+/// Walk state slots per pool block: a quarter of a page (C1c lever 5).
+const QUARTER: usize = 64;
+/// A page quarter the current walk has no block for.
+const NO_BLOCK: u32 = u32::MAX;
+/// A pool block: per RVA of a page quarter, the path mask of its visits in
+/// the current walk (bits 0-15) and one more than its geometry row (bits
+/// 16-47; 0 for none). A row is the index of one fresh instruction of one
+/// walk, fewer than 2^20 (the fresh-byte guard), so it fits.
+type Quarter = [u64; QUARTER];
+const _: () = assert!(MAX_FUNCTION_DECODE_BYTES as u64 + 1 < 1 << 32);
+/// What a pool of `capacity` blocks holds: the blocks and a block slack.
+fn pool_bytes(capacity: usize) -> u64 {
+    if capacity == 0 {
+        0
+    } else {
+        (capacity * std::mem::size_of::<Quarter>()) as u64 + LARGE_BLOCK_SLACK
+    }
 }
-/// A new entry's word: no walk, no row, no mask, no memo.
-const STATE_NEW: u64 = GEOMETRY_NONE << GEOMETRY_SHIFT;
+/// What a visit found (C1c lever 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Visit {
+    /// Its first visit in this walk, or not.
+    Made(bool),
+    /// An earlier visit of this walk dominates it.
+    Dominated,
+    /// The walk-state pool could not grow within the ceiling.
+    Refused,
+}
 /// Entries per block of a page (C1c lever 2): the ids a page takes at once.
 const BLOCK: usize = 16;
 /// A page's blocks: enough for an entry at every one of its 256 RVAs.
@@ -634,22 +686,29 @@ const BLOCKS: usize = 256 / BLOCK;
 const _: () = assert!(FIRST_CHUNK.is_multiple_of(BLOCK) && CHUNK.is_multiple_of(BLOCK));
 /// A page's place map, as a heap block.
 const MAP_BYTES: u64 = heap_block(256);
-/// The hot fields first, in the record's first cache line: the page, its
-/// place map and its first twelve blocks, which every lookup reads.
+/// The hot fields first: the page, the walk state's keys, its place map and
+/// its blocks, which every lookup and visit reads.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
-#[repr(C, align(64))]
+#[repr(C)]
 struct Page {
     page: u32,
+    /// The walk that last visited the page (C1c lever 5): `quarters` are
+    /// that walk's.
+    walk: u32,
+    /// Per RVA of the page, 0 for none, else one more than the place of
+    /// its entry: its block is `blocks[place / BLOCK]`, its id that block's
+    /// first id plus `place % BLOCK`.
+    map: Box<[u8; 256]>,
     /// Entries made: the next entry's place.
     count: u16,
     /// Every RVA has an entry: a zero byte of `map` is then the place 255,
     /// the one place a byte cannot name beside "none".
     full: bool,
     filled: bool,
-    /// Per RVA of the page, 0 for none, else one more than the place of
-    /// its entry: its block is `blocks[place / BLOCK]`, its id that block's
-    /// first id plus `place % BLOCK`.
-    map: Box<[u8; 256]>,
+    data_generation: u32,
+    /// Per quarter of the page, its walk-state block in the pool, or
+    /// `NO_BLOCK`, for the walk `walk`.
+    quarters: [u32; 4],
     /// The first id of each block taken, in order.
     blocks: [u32; BLOCKS],
     /// HIGHLOW sites among the page's present code bytes, once `filled`.
@@ -660,15 +719,17 @@ struct Page {
     /// strong instruction: the index's presence bits, kept here so a join
     /// over neighbouring bytes reads one page, not one entry per byte.
     strong: [u64; 4],
-    data_generation: u32,
 }
+const _: () = assert!(std::mem::size_of::<Page>() == 200);
 impl Page {
     fn new(page: u32) -> Self {
         Self {
             page,
+            walk: 0,
             count: 0,
             full: false,
             filled: false,
+            quarters: [NO_BLOCK; 4],
             map: Box::new([0; 256]),
             blocks: [0; BLOCKS],
             reloc: [0; 4],
@@ -723,6 +784,9 @@ impl Default for Decoded {
             round: 1,
             links: AddressMap::default(),
             node_memo: Vec::new(),
+            walk: 0,
+            pool: Vec::new(),
+            taken: 0,
         }
     }
 }
@@ -810,12 +874,13 @@ impl Decoded {
         self.node_memo.clear();
     }
     pub fn memo(&self, id: usize) -> bool {
-        self.entry(id).state >> MEMO_SHIFT == u64::from(self.round)
+        u16::from(self.entry(id).facts.memo) == self.round
     }
     pub fn set_memo(&mut self, id: usize) {
-        let round = u64::from(self.round);
+        // The round is at most MAX_X86_PROMOTION_ROUNDS (asserted at `Facts`).
+        let round = self.round as u8;
         let entry = self.entry_mut(id);
-        entry.state = (entry.state & !field(MEMO_SHIFT, MEMO_BITS)) | (round << MEMO_SHIFT);
+        entry.facts.memo = round;
         if entry.facts.verdict & LINKED != 0 {
             // Unreachable panic: `link` inserts the link before it sets
             // `LINKED`, and no link is ever removed.
@@ -949,21 +1014,33 @@ impl Decoded {
             .iter()
             .map(|p| heap_block(size_of_val(&*p.map)))
             .sum();
+        let pool = if self.pool.capacity() == 0 {
+            0
+        } else {
+            (self.pool.capacity() * size_of::<Quarter>()) as u64 + LARGE_BLOCK_SLACK
+        };
         (entries * size_of::<Entry>() + self.pages.capacity() * size_of::<Page>()) as u64
             + buffers as u64 * LARGE_BLOCK_SLACK
             + self.pages.len() as u64 * INDEX_SLOT_BYTES
             + maps
+            + pool
     }
     /// What `held_with` counts at these capacities: the entry chunks and
     /// page records by capacity, a block slack per buffer
-    /// (`LARGE_BLOCK_SLACK`), and per page its place map as a heap block
-    /// (C1c lever 2) and its index item (C1b part 2).
+    /// (`LARGE_BLOCK_SLACK`), per page its place map as a heap block (C1c
+    /// lever 2) and its index item (C1b part 2), and the walk-state pool by
+    /// capacity (C1c lever 5).
     fn held_with(&self, entries: usize, page_capacity: usize, pages: usize) -> u64 {
         use std::mem::size_of;
         let buffers = entries.div_ceil(CHUNK) + usize::from(page_capacity != 0);
         (entries * size_of::<Entry>() + page_capacity * size_of::<Page>()) as u64
             + buffers as u64 * LARGE_BLOCK_SLACK
             + pages as u64 * (MAP_BYTES + INDEX_SLOT_BYTES)
+            + pool_bytes(self.pool.capacity())
+    }
+    /// What the cache holds now (`Held::Decode`).
+    fn held_now(&self) -> u64 {
+        self.held_with(self.entry_capacity, self.pages.capacity(), self.pages.len())
     }
     /// The old blocks a growth copies from, held beside the new ones while
     /// it runs (C1b part 2): the page records' when they grow to
@@ -1105,10 +1182,7 @@ impl Decoded {
             self.entry_capacity += growth;
             let mut unknown = Facts::invalid();
             unknown.len = u8::MAX;
-            let new = Entry {
-                facts: unknown,
-                state: STATE_NEW,
-            };
+            let new = Entry { facts: unknown };
             let chunk = &mut self.chunks[first / CHUNK];
             chunk.extend(std::iter::repeat_n(new, BLOCK));
             self.len += BLOCK;
@@ -1133,65 +1207,109 @@ impl Decoded {
         facts.len = len;
         self.store(id, facts);
     }
-    /// Store the decode facts of entry `id`, keeping its verdict bits.
+    /// Store the decode facts of entry `id`, keeping its verdict bits and
+    /// its memo stamp.
     pub fn store(&mut self, id: usize, facts: Facts) {
         let entry = &mut self.entry_mut(id).facts;
         *entry = Facts {
             verdict: entry.verdict,
+            memo: entry.memo,
             ..facts
         };
     }
-    /// Record a visit of entry `id` in walk `generation`; `None` when an
-    /// earlier visit of this walk dominates it, else whether it is the first.
-    /// `generation` is at most `GENERATION_LIMIT` (`forget_walks`).
-    pub fn visit(&mut self, id: usize, generation: u32, dominates: u16, bit: u16) -> Option<bool> {
-        debug_assert!(generation != 0 && generation <= GENERATION_LIMIT);
-        let entry = self.entry_mut(id);
-        let mut state = entry.state;
-        let walk = u64::from(generation) << GENERATION_SHIFT;
-        if state & field(GENERATION_SHIFT, GENERATION_BITS) != walk {
-            // A new walk: its stamp, no row and no path yet; the memo stays.
-            state = (state & field(MEMO_SHIFT, MEMO_BITS)) | walk | STATE_NEW;
-        }
-        let mask = state as u16;
-        if mask & dominates != 0 {
-            entry.state = state;
-            return None;
-        }
-        entry.state = state | u64::from(bit);
-        Some(mask == 0)
-    }
-    /// The geometry row of entry `id` in the walk that last visited it,
-    /// `u32::MAX` when it has none.
-    pub fn geometry(&self, id: usize) -> u32 {
-        let row = (self.entry(id).state >> GEOMETRY_SHIFT) & GEOMETRY_NONE;
-        if row == GEOMETRY_NONE {
-            u32::MAX
-        } else {
-            row as u32
-        }
-    }
-    pub fn set_geometry(&mut self, id: usize, position: usize) {
-        // Unreachable: a walk's geometry holds one row per fresh instruction,
-        // pushed only past the fresh-byte guard: at most 2^20 - 14 rows, so
-        // every index is below the sentinel (asserted at `GEOMETRY_NONE`).
-        let row = u64::try_from(position)
-            .ok()
-            .filter(|&row| row < GEOMETRY_NONE)
-            .expect("one-function instruction bound");
-        let entry = self.entry_mut(id);
-        entry.state =
-            (entry.state & !field(GEOMETRY_SHIFT, GEOMETRY_BITS)) | (row << GEOMETRY_SHIFT);
-    }
-    /// Forget every entry's walk stamp, so the next walk count restarts at
-    /// 1 without meeting an old stamp (C1c lever 1): the generation field
-    /// holds `GENERATION_LIMIT` walks. Rows and masks are reset with the
-    /// stamp at a stamp's next visit, so the stamp alone is cleared.
-    pub fn forget_walks(&mut self) {
-        for chunk in &mut self.chunks {
-            for entry in chunk {
-                entry.state &= !field(GENERATION_SHIFT, GENERATION_BITS);
+    /// Start a walk (C1c lever 5): no page has its walk state yet, and the
+    /// pool's blocks are free for it. Past `u32::MAX` walks, every page
+    /// forgets its stamp and the count restarts.
+    pub fn begin_walk(&mut self) {
+        if self.walk == u32::MAX {
+            for page in &mut self.pages {
+                page.walk = 0;
             }
+            self.walk = 0;
         }
+        self.walk += 1;
+        self.taken = 0;
+    }
+    /// The walk state of `at`, whose page is the hint (`id(at)` or `find(at)`
+    /// was the last lookup): its quarter's block in the pool, made when the
+    /// current walk first meets the quarter. A new block that the pool has
+    /// no room for grows it, when `admit` admits the bytes the cache holds
+    /// while it grows and then; `None` when it refuses.
+    fn walk_slot(&mut self, at: u32, admit: impl FnOnce(u64, u64) -> bool) -> Option<&mut u64> {
+        let walk = self.walk;
+        let hint = self.hint;
+        debug_assert_eq!(self.pages.get(hint).map(|p| p.page), Some(at >> 8));
+        let slot = (at & 255) as usize;
+        let quarter = slot / QUARTER;
+        let page = &mut self.pages[hint];
+        if page.walk != walk {
+            page.walk = walk;
+            page.quarters = [NO_BLOCK; 4];
+        }
+        if page.quarters[quarter] == NO_BLOCK {
+            if self.taken == self.pool.len() {
+                if self.taken == self.pool.capacity() {
+                    let capacity = (self.pool.capacity() * 2).max(4);
+                    let now = self.held_now();
+                    let after = now - pool_bytes(self.pool.capacity()) + pool_bytes(capacity);
+                    if !admit(after + pool_bytes(self.pool.capacity()), after) {
+                        return None;
+                    }
+                    self.pool.reserve_exact(capacity - self.pool.len());
+                }
+                self.pool.push([0; QUARTER]);
+            } else {
+                self.pool[self.taken] = [0; QUARTER];
+            }
+            // Unreachable: blocks are at most one per fresh instruction of
+            // a walk, fewer than MAX_FUNCTION_DECODE_BYTES.
+            self.pages[hint].quarters[quarter] =
+                u32::try_from(self.taken).expect("one-function walk bound");
+            self.taken += 1;
+        }
+        let block = self.pages[hint].quarters[quarter] as usize;
+        Some(&mut self.pool[block][slot % QUARTER])
+    }
+    /// Record a visit of `at` in the current walk (C1c lever 5; its page is
+    /// the hint): `Dominated` when an earlier visit of this walk dominates
+    /// it, else whether it is the first; `Refused` when the walk state
+    /// could not grow within `admit`.
+    pub fn visit(
+        &mut self,
+        at: u32,
+        dominates: u16,
+        bit: u16,
+        admit: impl FnOnce(u64, u64) -> bool,
+    ) -> Visit {
+        let Some(state) = self.walk_slot(at, admit) else {
+            return Visit::Refused;
+        };
+        let mask = *state as u16;
+        if mask & dominates != 0 {
+            return Visit::Dominated;
+        }
+        *state |= u64::from(bit);
+        Visit::Made(mask == 0)
+    }
+    /// The geometry row of `at` in the current walk, which visited it (its
+    /// page is the hint), `u32::MAX` when it has none.
+    pub fn geometry(&mut self, at: u32) -> u32 {
+        let row = self
+            .walk_slot(at, |_, _| false)
+            .map_or(0, |state| *state >> 16);
+        if row == 0 { u32::MAX } else { row as u32 - 1 }
+    }
+    pub fn set_geometry(&mut self, at: u32, position: usize) {
+        // Unreachable: a walk's geometry holds one row per fresh instruction,
+        // pushed only past the fresh-byte guard: fewer than 2^20 rows.
+        let row = u32::try_from(position).expect("one-function instruction bound");
+        if let Some(state) = self.walk_slot(at, |_, _| false) {
+            *state = (*state & 0xffff) | ((u64::from(row) + 1) << 16);
+        }
+    }
+    /// The pool's blocks, for the tests.
+    #[cfg(test)]
+    fn pool_capacity(&self) -> usize {
+        self.pool.capacity()
     }
 }
