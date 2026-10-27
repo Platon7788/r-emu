@@ -1389,9 +1389,9 @@ impl FunctionMapOptions {
     /// and none of the PE0370–PE0376 diagnostics is made. Discovery is on
     /// by default; this is the consumer's escape hatch when a map's time or
     /// memory must stay at FACTS 29's (an x86 discovery build of a
-    /// chrome.dll-sized image takes about 3.6 times as long and about 3.5 GB
-    /// more at its peak, 3.9 GB private in all, measured exactly after the
-    /// process exits). It changes nothing on a PE32+ image, and no x86 discovery
+    /// chrome.dll-sized image takes about 3.6 times as long and about 2.2 GB
+    /// more at its peak, 2.7 GB private in all for a map built alone,
+    /// measured exactly after the process exits). It changes nothing on a PE32+ image, and no x86 discovery
     /// trace is kept ([`FunctionMap::x86_discovery_trace`] is `None`).
     pub fn without_x86_discovery(mut self) -> Self {
         self.x86_discovery_off = true;
