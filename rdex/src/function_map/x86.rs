@@ -447,6 +447,29 @@ struct Jump {
     /// Complete with 1024 entries and a further code pointer: the table cut.
     cut_next: bool,
 }
+// Review H1: a jump entry is fixed-size and `Copy`, and needs no drop, so
+// no field can own heap storage.
+const _: () = assert!(std::mem::size_of::<Jump>() == 12);
+const _: () = assert!(!std::mem::needs_drop::<Jump>());
+const fn copy<T: Copy>() {}
+const _: () = copy::<Jump>();
+
+/// Test-only counters, read by the fixtures through the round trace.
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct Probes {
+    /// R4's measured stride units and its closed-form passes.
+    r4: r4::Units,
+    /// The largest capacity a walk's stack reached before it was released.
+    walk_pending_peak: usize,
+    /// Funclet targets handed to the next judgement, and pushed onto a walk
+    /// stack.
+    funclet_judged: u64,
+    funclet_walked: u64,
+    /// Decodes the fast decoder answered for an instruction with a memory
+    /// operand.
+    fast_memory: u64,
+}
 /// A proposal target's immutable R2/R3 inputs, by node id: its EH4 owner,
 /// and once decoded, its decode entry and facts. At most 32 bytes per node,
 /// bounded by the candidate cap.
@@ -497,7 +520,7 @@ struct Engine<'a, 'c, 'p> {
     /// R4 entry membership, charges and immutable verdicts.
     entries: r4::Entries,
     #[cfg(test)]
-    r4_ticks: r4::Ticks,
+    probes: Probes,
     /// Reused walk stack: (address, tail, weak, after-call, strong). Its
     /// capacity kept between walks is at most `WALK_PENDING_RETAINED`.
     walk_pending: Vec<(u32, bool, bool, bool, bool)>,
@@ -675,6 +698,11 @@ impl<'a> Engine<'a, '_, '_> {
                 base.saturating_add(u64::from(at)),
             )
         {
+            #[cfg(test)]
+            {
+                self.probes.fast_memory +=
+                    u64::from(parts.base || parts.index || parts.displacement_at.1 != 0);
+            }
             return Facts::from_parts(&parts, base);
         }
         let i;
@@ -693,6 +721,11 @@ impl<'a> Engine<'a, '_, '_> {
                 return Facts::invalid();
             };
             if let Some(parts) = fast::parts(&bytes, base.saturating_add(u64::from(at))) {
+                #[cfg(test)]
+                {
+                    self.probes.fast_memory +=
+                        u64::from(parts.base || parts.index || parts.displacement_at.1 != 0);
+                }
                 return Facts::from_parts(&parts, base);
             }
             let mut decoder = Decoder::with_ip(
@@ -1533,6 +1566,10 @@ impl<'a> Engine<'a, '_, '_> {
         }
         geometry.clear();
         self.walk_geometry = geometry;
+        #[cfg(test)]
+        {
+            self.probes.walk_pending_peak = self.probes.walk_pending_peak.max(pending.capacity());
+        }
         pending.clear();
         pending.shrink_to(WALK_PENDING_RETAINED);
         self.walk_pending = pending;
@@ -2060,7 +2097,7 @@ fn discover_with_work(
         judgement: Judgement::default(),
         entries: r4::Entries::default(),
         #[cfg(test)]
-        r4_ticks: r4::Ticks::default(),
+        probes: Probes::default(),
         walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
         root_count: known.len(),

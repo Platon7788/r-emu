@@ -60,16 +60,41 @@ pub(super) struct Entries {
     flagged: BTreeMap<u32, usize>,
 }
 
-/// Cancel-stride units R4 took, against what the ordered pass takes.
+/// What R4 actually ticked: the cancel-stride units counted inside the
+/// engine's stride across every R4 pass, and how many passes took the
+/// closed form. A test compares these with a run forced to the ordered pass.
 #[cfg(test)]
 #[derive(Clone, Copy, Default)]
-pub(super) struct Ticks {
-    pub expected: u64,
-    pub taken: u64,
+pub(super) struct Units {
+    pub units: u64,
+    pub closed: u64,
+}
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: take the RVA-ordered pass in every round.
+    pub(super) static FORCE_ORDERED: Cell<bool> = const { Cell::new(false) };
+}
+#[cfg(test)]
+fn force_ordered() -> bool {
+    FORCE_ORDERED.with(Cell::get)
+}
+#[cfg(not(test))]
+fn force_ordered() -> bool {
+    false
 }
 
 impl Engine<'_, '_, '_> {
     pub(super) fn r4(&mut self) {
+        #[cfg(test)]
+        let before = self.stride.units;
+        self.r4_pass();
+        #[cfg(test)]
+        {
+            self.probes.r4.units += self.stride.units - before;
+        }
+    }
+
+    fn r4_pass(&mut self) {
         let mut linked = Vec::new();
         self.entries.rows.resize(self.nodes.len(), Row::default());
         for id in self.nodes.drain(nodes::R4) {
@@ -145,14 +170,11 @@ impl Engine<'_, '_, '_> {
         let n = self.entries.members;
         // The ordered pass ticks once per node and once per member entry.
         let ticks = (self.nodes.len() as u64).saturating_add(n);
-        #[cfg(test)]
-        {
-            self.r4_ticks.expected += ticks;
-        }
         let work = &self.work;
         if work.cut.get()
             || work.instructions.get().saturating_add(n) > work.instruction_limit
             || self.budget.left < charge.saturating_add(15)
+            || force_ordered()
         {
             self.r4_ordered();
             return;
@@ -161,7 +183,7 @@ impl Engine<'_, '_, '_> {
         // ordered pass would have: the same units, taken at once.
         #[cfg(test)]
         {
-            self.r4_ticks.taken += ticks;
+            self.probes.r4.closed += 1;
         }
         if self
             .stride
@@ -212,10 +234,6 @@ impl Engine<'_, '_, '_> {
     fn r4_ordered(&mut self) {
         let mut entries = Vec::new();
         for (&at, node) in &self.nodes {
-            #[cfg(test)]
-            {
-                self.r4_ticks.taken += 1;
-            }
             if self.stride.tick() {
                 break;
             }
@@ -224,10 +242,6 @@ impl Engine<'_, '_, '_> {
             }
         }
         for at in entries {
-            #[cfg(test)]
-            {
-                self.r4_ticks.taken += 1;
-            }
             if self.stride.tick() {
                 break;
             }

@@ -44,8 +44,16 @@ pub(super) struct RoundTrace {
     /// Distinct indirect jumps and dispatch slots cached at the boundary.
     pub jumps: usize,
     pub slots: usize,
-    /// Cumulative R4 cancel-stride units: (the ordered pass's, taken).
-    pub r4_ticks: (u64, u64),
+    /// Cumulative R4 stride units as the stride counted them, and the R4
+    /// passes that took the closed form.
+    pub r4_units: (u64, u64),
+    /// The walk stack's retained capacity at the boundary, and the largest
+    /// capacity any walk reached.
+    pub walk_pending: (usize, usize),
+    /// Funclet targets handed to judgement, and pushed onto walk stacks.
+    pub funclet_pushes: (u64, u64),
+    /// Fast-decoder answers for an instruction with a memory operand.
+    pub fast_memory: u64,
 }
 #[cfg(test)]
 std::thread_local! {
@@ -106,7 +114,10 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 dispatch_bytes: e.retained_dispatch_bytes(),
                 jumps: e.jumps.len(),
                 slots: e.tables.len(),
-                r4_ticks: (e.r4_ticks.expected, e.r4_ticks.taken),
+                r4_units: (e.probes.r4.units, e.probes.r4.closed),
+                walk_pending: (e.walk_pending.capacity(), e.probes.walk_pending_peak),
+                funclet_pushes: (e.probes.funclet_judged, e.probes.funclet_walked),
+                fast_memory: e.probes.fast_memory,
             });
         }
     });
@@ -300,7 +311,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             judgement: self.judgement.clone(),
             entries: self.entries.clone(),
             #[cfg(test)]
-            r4_ticks: r4::Ticks::default(),
+            probes: Probes::default(),
             walk_pending: Vec::new(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,

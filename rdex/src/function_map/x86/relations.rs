@@ -533,20 +533,21 @@ impl<'c, 'p> Relations<'c, 'p> {
         if data(&geometry.inside, target) {
             return Some(Reason::InsideBody { owner });
         }
-        for (&bad, &id) in &geometry.conflicts {
+        // The chain at `bad` holds exactly the indexed owners with a strong
+        // instruction starting there, so `target` is on it iff its own sorted
+        // strong starts hold `bad`: one search per conflict, one unit each,
+        // however many owners share that start. A conflict costs one unit and
+        // its search one more, as one chain step did.
+        let starts = self.owners.get(&target).map(|t| &t.strong.starts);
+        for &bad in geometry.conflicts.keys() {
             if !self.work.relation() {
                 return None;
             }
-            let mut found = false;
-            let complete = self.chains.owners(id as usize, |other| {
-                found = other == target;
-                !found && self.work.relation()
-            });
-            if found {
-                return Some(Reason::BodyInconsistent { at: bad });
-            }
-            if !complete {
+            if !self.work.relation() {
                 return None;
+            }
+            if starts.is_some_and(|starts| starts.binary_search(&bad).is_ok()) {
+                return Some(Reason::BodyInconsistent { at: bad });
             }
         }
         None
@@ -1048,8 +1049,18 @@ mod tests {
             nodes.insert(at, node);
             bodies.insert(at, body);
         }
+        let before = work.relations.get();
         graph.sync(&nodes, &bodies);
         assert!(!work.cut.get());
+        // Review L3 (r6b): the second sync's units, each named. 18 for the
+        // changes (10 rows and the 8 owners already active); 4 for each of
+        // the two new owners (the owner, its one run, its one overlap step,
+        // its one strong instruction); 3 for the first join (two new rows,
+        // one marked start inside 0x1fff's instruction); 1 for the second
+        // (0x1fff is the one new start, with no marked start before it); 1
+        // for the single conflict added. A start held by eight owners and
+        // a ninth is joined once.
+        assert_eq!(work.relations.get() - before, 18 + 2 * 4 + 3 + 1 + 1);
         let covering = &graph.owners[&0x1009];
         assert_eq!(
             covering.conflicts.keys().copied().collect::<Vec<_>>(),
@@ -1064,5 +1075,49 @@ mod tests {
             assert!(graph.targets(0x1009).contains(&other));
         }
         assert_eq!(graph.cause(0x1009, 0x1009), None);
+    }
+
+    /// Review finding 4: `cause` answers a strong start shared by many
+    /// owners with one search per conflict, whichever owner is asked about,
+    /// at a cost independent of how many owners share the start.
+    #[test]
+    fn cause_at_a_start_shared_by_many_owners_is_one_search_per_conflict() {
+        const SHARED: u32 = 3000;
+        let checkpoint = Checkpoint::never();
+        let work = Rc::new(Work::new());
+        let mut nodes = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        for n in 0..SHARED {
+            let (node, body) = owner(0x2000, 1);
+            nodes.insert(0x10_0000 + n, node);
+            bodies.insert(0x10_0000 + n, body);
+        }
+        let mut graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+        // A later owner whose 3-byte instruction covers the shared start, and
+        // an owner that does not hold it.
+        for (at, start, len) in [(0x1000, 0x1fff, 3), (0x1001, 0x3000, 1)] {
+            let (node, body) = owner(start, len);
+            nodes.insert(at, node);
+            bodies.insert(at, body);
+        }
+        graph.sync(&nodes, &bodies);
+        assert!(!work.cut.get());
+        let conflicts = graph.owners[&0x1000].conflicts.len() as u64;
+        assert_eq!(conflicts, 1);
+        // The first linked owner is the last on its chain, the newest first.
+        for target in [0x10_0000, 0x10_0000 + SHARED / 2, 0x10_0000 + SHARED - 1] {
+            let before = work.relations.get();
+            assert_eq!(
+                graph.cause(0x1000, target),
+                Some(Reason::BodyInconsistent { at: 0x2000 })
+            );
+            assert!(
+                work.relations.get() - before <= 2 * conflicts + 2,
+                "{} units for one conflict",
+                work.relations.get() - before
+            );
+        }
+        assert_eq!(graph.cause(0x1000, 0x1001), None);
+        assert!(graph.targets(0x1000).len() as u32 >= SHARED);
     }
 }

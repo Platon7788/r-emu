@@ -315,6 +315,62 @@ mod tests {
         }
     }
 
+    /// Review finding 6: every raw field the fast decoder reports, against
+    /// iced's own fields rather than through `Facts`, which drops a field
+    /// whose RVA falls outside the image (a displacement or target below
+    /// the base, or past 4 GiB).
+    fn raw(p: &Parts, window: &[u8], ip: u64) {
+        use iced_x86::{OpKind, Register};
+        let mut d = Decoder::with_ip(32, window, ip, DecoderOptions::NONE);
+        let i = d.decode();
+        assert!(
+            !i.is_invalid(),
+            "{window:02x?}: fast answered an invalid window"
+        );
+        let o = d.get_constant_offsets(&i);
+        let at = format!("{window:02x?} at {ip:#x}");
+        assert_eq!(usize::from(p.len), i.len(), "len {at}");
+        assert_eq!(p.flow, i.flow_control(), "flow {at}");
+        let near = matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32);
+        assert_eq!(p.near, near.then(|| i.near_branch_target()), "near {at}");
+        assert_eq!(
+            p.displacement,
+            i.memory_displacement64(),
+            "displacement {at}"
+        );
+        assert_eq!(
+            (
+                usize::from(p.displacement_at.0),
+                usize::from(p.displacement_at.1)
+            ),
+            (o.displacement_offset(), o.displacement_size()),
+            "displacement offset {at}"
+        );
+        assert_eq!(
+            (usize::from(p.immediate.0), usize::from(p.immediate.1)),
+            (o.immediate_offset(), o.immediate_size()),
+            "immediate offset {at}"
+        );
+        assert_eq!(p.op0_memory, i.op0_kind() == OpKind::Memory, "op0 {at}");
+        assert_eq!(p.op0_eax, i.op0_register() == Register::EAX, "eax {at}");
+        assert_eq!(p.base, i.memory_base() != Register::None, "base {at}");
+        assert_eq!(p.index, i.memory_index() != Register::None, "index {at}");
+        if p.index {
+            assert_eq!(1u32 << p.scale, i.memory_index_scale(), "scale {at}");
+        }
+        if p.mnemonic != Mnemonic::INVALID {
+            assert_eq!(p.mnemonic, i.mnemonic(), "mnemonic {at}");
+        } else {
+            assert!(
+                !matches!(
+                    i.mnemonic(),
+                    Mnemonic::Jmp | Mnemonic::Push | Mnemonic::Mov | Mnemonic::Hlt
+                ),
+                "unnamed mnemonic {at}"
+            );
+        }
+    }
+
     /// Every opcode the fast decoder answers, with every ModRM byte, every
     /// SIB byte where one follows, and displacement and immediate bytes
     /// drawn from patterns that cover sign, zero and the top bit; at two
@@ -340,6 +396,7 @@ mod tests {
                     iced(bytes, ip, base),
                     "{bytes:02x?} at {ip:#x}"
                 );
+                raw(&p, bytes, ip);
             }
         };
         for two in [false, true] {
@@ -375,10 +432,23 @@ mod tests {
                             window.truncate(15);
                             check(&window, base + 0x10);
                             if !sib {
-                                // A backward branch below the base, and
-                                // windows cut short of the instruction.
+                                // A backward branch below the base, a
+                                // forward one past 4 GiB (iced wraps it to
+                                // 32 bits), and windows cut short of the
+                                // instruction.
                                 check(&window, base + 0x7fff_0000);
+                                check(&window, 0xffff_fff8);
                                 for cut in 1..window.len().min(8) {
+                                    check(&window[..cut], base + 0x10);
+                                }
+                            } else if matches!(
+                                sib_byte,
+                                Some(0x05 | 0x24 | 0x25 | 0x65 | 0x85 | 0xe5)
+                            ) && tail == &tails[1]
+                            {
+                                // Truncated SIB windows: cut inside the SIB
+                                // byte's displacement, or before the SIB.
+                                for cut in 1..window.len().min(10) {
                                     check(&window[..cut], base + 0x10);
                                 }
                             }

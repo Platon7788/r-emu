@@ -248,7 +248,7 @@ fn translated(mut f: Fixture, delta: u32) -> Fixture {
     f
 }
 
-const TRANSITIONS: [&str; 12] = [
+const TRANSITIONS: [&str; 14] = [
     "proposer_removed",
     "recursion_supported",
     "recursion_unsupported",
@@ -261,6 +261,30 @@ const TRANSITIONS: [&str; 12] = [
     "decode_bound",
     "scope_bound",
     "sticky_call_after_support_loss",
+    "shared_strong_start",
+    "fast_memory_forms",
+];
+
+/// Unprefixed instructions with a memory operand, every one answered by the
+/// fast decoder: ModRM with and without SIB, disp8 and disp32, imm8 and
+/// imm32, the G and E forms of `mov`, and 0F forms.
+const FAST_MEMORY_FORMS: [&[u8]; 16] = [
+    &[0x8b, 0x45, 0x08],
+    &[0x8b, 0x4c, 0x24, 0x04],
+    &[0x89, 0x44, 0x24, 0x08],
+    &[0x8d, 0x4c, 0x24, 0x10],
+    &[0xff, 0x75, 0x0c],
+    &[0xc7, 0x45, 0xfc, 0x01, 0x00, 0x00, 0x00],
+    &[0x0f, 0xb6, 0x45, 0x08],
+    &[0x83, 0x7d, 0x08, 0x00],
+    &[0x8b, 0x04, 0x8d, 0x00, 0x10, 0x00, 0x00],
+    &[0x8b, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00],
+    &[0x03, 0x06],
+    &[0xf7, 0x46, 0x04, 0x01, 0x00, 0x00, 0x00],
+    &[0x0f, 0xaf, 0x47, 0x08],
+    &[0xc6, 0x00, 0x01],
+    &[0xfe, 0x40, 0x01],
+    &[0xd1, 0x66, 0x04],
 ];
 
 #[test]
@@ -273,9 +297,10 @@ fn seeded_delta_transitions_match_frozen_lab() {
         let mut reached = 0;
         for seed in 0..51u32 {
             let mut f = Fixture::new();
-            let roots = vec![0x1000];
+            let mut roots = vec![0x1000];
             let mut bytes = None;
             let mut scope = 0;
+            let mut memory_forms = 0;
             match class {
                 0..=2 | 11 => {
                     f.branch(0x1000, 0xe8, 0x1200);
@@ -364,6 +389,37 @@ fn seeded_delta_transitions_match_frozen_lab() {
                     f.ptr(0x3018, 0x1400);
                     f.put(0x1400, &[0xc3]);
                     scope = MAX_SCOPE_RECORDS_PER_IMAGE;
+                }
+                12 => {
+                    // Review finding 5: two call targets, 0x11fe and 0x11ff,
+                    // reach the same strong starts 0x1201.. through
+                    // `cmp al, 0xb8`; a table root at 0x1200 decodes `mov
+                    // eax, imm32` there, covering them. Only the owner
+                    // chains at 0x1201.. join that root to both targets,
+                    // and the second target is the newer row on each chain.
+                    f.branch(0x1000, 0xe8, 0x11fe);
+                    f.branch(0x1005, 0xe8, 0x11ff);
+                    f.put(0x100a, &[0xc3]);
+                    f.put(0x11fe, &[0x90, 0x3c, 0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+                    roots.push(0x1200);
+                }
+                13 => {
+                    // Review M2: a new fast path, the table-driven decoder,
+                    // on memory forms no other class decodes.
+                    let mut state = u64::from(seed);
+                    for (n, at) in [0x1200u32, 0x1300].into_iter().enumerate() {
+                        f.branch(0x1000 + 5 * n as u32, 0xe8, at);
+                        let mut cursor = at;
+                        for _ in 0..4 + random(&mut state) % 9 {
+                            let form = FAST_MEMORY_FORMS
+                                [random(&mut state) as usize % FAST_MEMORY_FORMS.len()];
+                            f.put(cursor, form);
+                            cursor += form.len() as u32;
+                            memory_forms += 1;
+                        }
+                        f.put(cursor, &[0xc3]);
+                    }
+                    f.put(0x100a, &[0xc3]);
                 }
                 _ => unreachable!(),
             }
@@ -455,6 +511,13 @@ fn seeded_delta_transitions_match_frozen_lab() {
                     .any(|r| r.scc_cut && r.scc_used == r.scc_limit && r.cycles > 0),
                 9 => trace.iter().any(|r| r.decode_cut),
                 10 => trace.iter().any(|r| r.scope_cut),
+                12 => [0x11fe, 0x11ff].into_iter().all(|start| {
+                    reason(&out, at(start)) == Some(Reason::BodyInconsistent { at: at(0x1201) })
+                }),
+                // Every placed form was decoded by the fast path.
+                13 => trace.last().is_some_and(|r| {
+                    r.fast_memory >= memory_forms && accepted(&out).contains(&at(0x1200))
+                }),
                 _ => false,
             };
             assert!(

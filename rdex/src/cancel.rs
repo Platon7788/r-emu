@@ -399,6 +399,8 @@ impl<'p> Checkpoint<'p> {
             checkpoint: self,
             left: every,
             every,
+            #[cfg(test)]
+            units: 0,
         }
     }
 }
@@ -805,6 +807,10 @@ pub(crate) struct Stride<'c, 'p> {
     checkpoint: &'c Checkpoint<'p>,
     left: u32,
     every: u32,
+    /// Every unit ticked so far, counted inside the stride itself: a test
+    /// compares two code paths by what they actually ticked.
+    #[cfg(test)]
+    pub(crate) units: u64,
 }
 
 impl Stride<'_, '_> {
@@ -818,6 +824,10 @@ impl Stride<'_, '_> {
     /// `units` of work at once — bytes hashed, bytes decoded.
     #[inline]
     pub(crate) fn tick_by(&mut self, units: u32) -> bool {
+        #[cfg(test)]
+        {
+            self.units += u64::from(units);
+        }
         if self.left > units {
             self.left -= units;
             return false;

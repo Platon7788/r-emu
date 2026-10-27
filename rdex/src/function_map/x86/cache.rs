@@ -607,6 +607,7 @@ impl Decoded {
     /// The marked strong starts in `[lo, hi)`, at most 32 bytes: bit k is
     /// the start `lo + k`.
     pub fn strong_window(&mut self, lo: u32, hi: u32) -> u32 {
+        debug_assert!(hi - lo <= 32, "a strong window of {} bytes", hi - lo);
         let mut mask = 0;
         let mut at = lo;
         while at < hi {

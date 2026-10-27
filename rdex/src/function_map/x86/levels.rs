@@ -12,6 +12,10 @@
 
 /// Rows per arena chunk: a full chunk is never moved or copied.
 const CHAIN_CHUNK: usize = 1 << 16;
+/// The first chunk's initial capacity (8 KiB of rows). It grows by doubling
+/// to exactly CHAIN_CHUNK, as the decode cache's first chunk does, so a
+/// small image never pays for a whole 512 KiB chunk.
+const FIRST_CHAIN_CHUNK: usize = 1 << 10;
 const NONE: u32 = u32::MAX;
 
 /// Owners by instruction start, keyed by decode entry id. Per entry id held
@@ -40,7 +44,9 @@ impl Chains {
             self.lens.resize(id_bound.max(id + 1), 0);
         }
         let row = self.len;
-        if row.is_multiple_of(CHAIN_CHUNK) {
+        if row == 0 {
+            self.rows.push(Vec::with_capacity(FIRST_CHAIN_CHUNK));
+        } else if row.is_multiple_of(CHAIN_CHUNK) {
             self.rows.push(Vec::with_capacity(CHAIN_CHUNK));
         }
         let head = self.heads[id];
@@ -157,6 +163,25 @@ impl Spans {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Review finding 8: the chain arena's first chunk starts small and
+    /// doubles to a whole chunk, as the decode cache's does.
+    #[test]
+    fn the_first_chain_chunk_grows_from_a_small_capacity() {
+        let mut chains = Chains::default();
+        chains.link(0, 1, 7, 1);
+        assert!(chains.rows[0].capacity() <= FIRST_CHAIN_CHUNK);
+        for n in 1..=CHAIN_CHUNK as u32 {
+            chains.link(n as usize % 5, 5, n, 1);
+        }
+        assert_eq!(chains.rows[0].capacity(), CHAIN_CHUNK);
+        assert_eq!(chains.rows.len(), 2);
+        let mut seen = 0;
+        assert!(chains.owners(0, |_| {
+            seen += 1;
+            true
+        }));
+        assert_eq!(seen, CHAIN_CHUNK / 5 + 1);
+    }
     #[test]
     fn chains_and_levels_answer_as_one_index() {
         let mut chains = Chains::default();
