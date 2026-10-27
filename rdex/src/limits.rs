@@ -1539,6 +1539,20 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // on every counter, which its own padding variants already approach (6%
 // apart on visits). The 2.5 GB gate on the measured build, not these
 // ceilings, is what holds chrome.dll's peak.
+//
+// The absolute ceiling (task X86-RECALL C1 part 2): every structure above
+// that grows with the input is counted where it grows, by capacity or by
+// weight, as one current value per kind, and the sum is checked against
+// MAX_X86_RETAINED_BYTES before anything grows. The unbacked decode entries
+// the allowance admits are now charged only at RVAs the image does not back
+// (C1 finding 2), so the cache holds at most 3 X + 65,536 entries, all of
+// them inside the ceiling. Worst case, whatever the input: the ceiling plus
+// what is not counted, a constant (the EH metadata caches, 32 MiB; the IAT
+// intervals, at most MAX_LOADER_WRITTEN_RANGES rows, 16 MiB; one chain
+// arena chunk, 0.5 MiB; one owner's strong copy, at most one walk's 5 MiB)
+// and the per-round scratch of a judgement (the sync's staged rows, the
+// selection's plans, the data marks), which only reads what is counted.
+// The ceiling's value is not yet set: see MAX_X86_RETAINED_BYTES.
 
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
 /// `measured:` 2026-10-27 at commit 02b55dd2, over all 138 development x86
@@ -1648,7 +1662,22 @@ pub(crate) const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
 /// X86-RECALL C1 part 2): a weighted sum over the structures the memory
 /// statement above names, each counted where it grows, checked before it
 /// grows. A refusal is a local cut, named in PE0370; completed decisions
-/// stand. PROVISIONAL, set out of reach until the 138-row calibration.
+/// stand. PROVISIONAL, out of reach (1 TiB): the calibration stopped. The
+/// weights: chain row 13 B, span 32 B, conflict 48 B, owner record 192 B,
+/// chain head 5 B per slot held, node 356 B, proposal support edge 16 B,
+/// dispatch slot 56 B, jump row 48 B, decode index slot 40 B per page; the
+/// decode cache, body arena, walk buffers, proposals and relocation sites
+/// by capacity.
+/// `measured:` 2026-10-27 at commit d28b41ac, all 138 development x86 rows
+/// in equality mode (0 differences, no new bound binding): largest weighted
+/// peak 3,211,916,597 bytes, on `chromium/random-padding/x86/chrome.dll`
+/// (normal padding 3,205,584,496; every other row below 27 MB). The same
+/// build's chrome.dll peak private bytes are 1.97-1.99 GB (three pairs), so
+/// the weighted figure is 1.62 times the measured one, outside the 0.7-1.5
+/// the calibration requires: the weights over-count, and the limit stays
+/// unset until they are ruled on. At the peak, by kind: decode cache 1.79 GB,
+/// containment index 0.57 GB, body arena 0.46 GB, nodes 0.20 GB, proposals
+/// 0.14 GB, relocation sites 0.04 GB, dispatch 0.01 GB, walk buffers 0.6 MB.
 /// Enforced by `function_map/x86.rs` (`Work::hold`).
 pub(crate) const MAX_X86_RETAINED_BYTES: u64 = 1 << 40;
 
