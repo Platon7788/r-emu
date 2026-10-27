@@ -923,6 +923,10 @@ fn invariant_fired() -> bool {
     false
 }
 
+/// A counted-bytes probe: the bytes counted, their peak, and the bytes by
+/// kind in `Held` order.
+pub(super) type RoundProbe = fn(u64, u64, &[u64]);
+
 std::thread_local! {
     /// The counted-bytes probe (C1c part 3): told, on the discovery
     /// thread, the bytes the ceiling counts and their peak, when discovery
@@ -930,10 +934,10 @@ std::thread_local! {
     /// (`rdex/tests/x86_counted_bytes.rs`, which holds them against what a
     /// counting allocator sees live); `None`, the default, costs a load per
     /// round.
-    static ROUND_PROBE: Cell<Option<fn(u64, u64, &[u64])>> = const { Cell::new(None) };
+    static ROUND_PROBE: Cell<Option<RoundProbe>> = const { Cell::new(None) };
 }
 /// Set or clear this thread's counted-bytes probe.
-pub(super) fn set_round_probe(probe: Option<fn(u64, u64, &[u64])>) {
+pub(super) fn set_round_probe(probe: Option<RoundProbe>) {
     ROUND_PROBE.with(|slot| slot.set(probe));
 }
 /// Tell this thread's probe what `work` counts: the sum, its peak, and the
