@@ -2935,6 +2935,18 @@ fn a_cancelled_reach_update_is_never_read_again() {
 /// answers `Cancelled` and buries that output, never a map built in part.
 /// Wherever the cancel lands, a build either finished before the probe
 /// answered, and equals the uncancelled map, or is `Cancelled`.
+///
+/// Review L3 (r6b2): the sweep steps over the checkpoint's polls, and the
+/// stride polls once per `PER_ITEM` units, so on this small image a poll
+/// need not land inside `Support::sync` or `Reach::update`. Those two are
+/// covered where it matters by their own fixtures,
+/// `a_cancelled_support_sync_is_never_read_again` and
+/// `a_cancelled_reach_update_is_never_read_again`, which poll at a stride
+/// of one unit so the cancel provably lands inside the batch or the update
+/// (each asserts the part-made state), and show the poisoned cache is never
+/// read again. Poisoning does not depend on where inside the cancel lands,
+/// so one landing per site suffices; this sweep adds the whole-build answer
+/// (finished and equal, or `Cancelled`).
 #[test]
 fn a_cancelled_build_is_cancelled_wherever_the_cancel_lands() {
     let mut f = Fixture::new();
