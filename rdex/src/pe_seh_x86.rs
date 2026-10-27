@@ -167,6 +167,36 @@ fn code(image: &PeImage, reloc: &impl RelocationSites, site: u32) -> Option<Opti
     (reloc.contains(&site) && image.is_code_rva(target)).then_some(Some(target))
 }
 
+/// The most records [`func_info`] can return for `table`, read from its
+/// header before any record is (task X86-RECALL C1d, so that a caller can
+/// admit them first): its states, and its try blocks' handlers, which are
+/// at most `MAX_CXX_EH_HANDLERS` per block and `MAX_CXX_EH_HANDLERS_TOTAL`
+/// in all. Zero where [`func_info`] refuses the header, before it reads or
+/// allocates anything.
+pub(crate) fn func_info_bound(image: &PeImage, table: u32) -> u64 {
+    let header = || -> Option<u64> {
+        let magic = word(image, table)? & 0x1fff_ffff;
+        if !(0x1993_0520..=0x1993_0522).contains(&magic)
+            || !readonly(image, table, 28 + 4 * (magic - 0x1993_0520))
+        {
+            return None;
+        }
+        let states = word(image, table + 4)?;
+        let tries = word(image, table + 12)?;
+        let ips = word(image, table + 20)?;
+        if states > MAX_CXX_EH_STATES
+            || tries > MAX_CXX_EH_TRY_BLOCKS
+            || ips > MAX_CXX_EH_IP_ENTRIES
+        {
+            return None;
+        }
+        let handlers =
+            (u64::from(tries) * u64::from(MAX_CXX_EH_HANDLERS)).min(MAX_CXX_EH_HANDLERS_TOTAL);
+        Some(u64::from(states) + handlers)
+    };
+    header().unwrap_or(0)
+}
+
 /// All-or-nothing strict FuncInfo v1/v2/v3 validation. Neither an immediate
 /// reference nor a registered handler thunk can bypass this function. No
 /// reservation uses a file-declared count; output grows only on checked reads.

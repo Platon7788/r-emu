@@ -127,6 +127,7 @@ impl Views {
             if stride.tick() {
                 return false;
             }
+            let id = id as usize;
             let at = nodes.address(id);
             if !work.holds(nodes.table_fixed(id), site) {
                 return false;

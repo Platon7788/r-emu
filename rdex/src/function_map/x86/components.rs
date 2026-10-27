@@ -56,20 +56,32 @@ fn plan_bytes(members: usize, lists: u64) -> u64 {
         + btree_first(4, 4)
         + members as u64 * btree_more(4, 4)
 }
-/// What making a plan holds beside it, freed once it is made: the
-/// component's edges copied (a key and an edge per member, at most one
-/// edge each), the plan's reverse adjacency (an entry and a doubling list
-/// per member), and its sets and counts of the remaining, ready and
-/// surviving members, its removal lists and the target lists it asks for.
-fn plan_scratch(members: usize) -> u64 {
+/// What making a plan of `members` members and `edges` edges holds beside
+/// it, freed once it is made (C1c part 3; C1d: from the component's own
+/// edge count, which a locally dense component in a sparse graph makes far
+/// more than one per member):
+/// - per member: its key in the copied adjacency; its key and first block
+///   in the plan's reverse adjacency; its places in the remaining, ready
+///   and surviving sets and its count; its row in a removal list; and, in
+///   the plan's cycle search, its key, its places in the seen set and the
+///   component map, its finish order, its component's lowest start and
+///   incoming flag (the search's DFS stacks are counted as they grow,
+///   `Held::Selection`);
+/// - per edge: its element in the copied adjacency, its row in the reverse
+///   adjacency's doubling list, and its row in each of the at most three
+///   lists asked for at once (a member's targets, those still remaining and
+///   its removal list; or an incoming list and its filtered copy), each at
+///   most a member's edges.
+fn plan_scratch(members: usize, edges: usize) -> u64 {
     members as u64
         * (KEY_BYTES
-            + EDGE_BYTES
             + btree_more(4, std::mem::size_of::<Vec<u32>>())
             + heap_block(16)
-            + 3 * btree_more(4, 0)
-            + btree_more(4, std::mem::size_of::<usize>())
-            + 2 * vec_unit(4))
+            + 4 * btree_more(4, 0)
+            + 2 * btree_more(4, std::mem::size_of::<usize>())
+            + 4 * vec_unit(4)
+            + vec_unit(1))
+        + edges as u64 * (btree_more(4, 0) + 4 * vec_unit(4))
         + MAPS_BYTES
 }
 #[derive(Default)]
@@ -109,22 +121,33 @@ struct Plan {
     /// What it keeps, as counted when it was made (`plan_bytes`).
     bytes: u64,
 }
-struct Sparse<'a> {
+/// One component's adjacency, as its plan reads it. Its cycle search's DFS
+/// stacks are counted through the containment graph it was taken from
+/// (`outer`, C1d), as a full pass's are.
+struct Sparse<'a, G: Graph> {
     forward: &'a BTreeMap<u32, BTreeSet<u32>>,
     reverse: BTreeMap<u32, Vec<u32>>,
+    outer: &'a G,
 }
-impl<'a> Sparse<'a> {
-    fn new(forward: &'a BTreeMap<u32, BTreeSet<u32>>) -> Self {
+impl<'a, G: Graph> Sparse<'a, G> {
+    fn new(forward: &'a BTreeMap<u32, BTreeSet<u32>>, outer: &'a G) -> Self {
         let mut reverse = BTreeMap::<u32, Vec<u32>>::new();
         for (&owner, targets) in forward {
             for &target in targets {
                 reverse.entry(target).or_default().push(owner);
             }
         }
-        Self { forward, reverse }
+        Self {
+            forward,
+            reverse,
+            outer,
+        }
     }
 }
-impl Graph for Sparse<'_> {
+impl<G: Graph> Graph for Sparse<'_, G> {
+    fn scratch(&self, bytes: u64) -> bool {
+        self.outer.scratch(bytes)
+    }
     fn keys(&self) -> Vec<u32> {
         self.forward.keys().copied().collect()
     }
@@ -153,9 +176,9 @@ impl Graph for Sparse<'_> {
         (counts, edges)
     }
 }
-fn plan(
+fn plan<G: Graph>(
     live: &BTreeSet<u32>,
-    g: &Sparse<'_>,
+    g: &Sparse<'_, G>,
     tables: &BTreeSet<u32>,
     checkpoint: &Checkpoint<'_>,
 ) -> Plan {
@@ -372,11 +395,18 @@ impl Components {
         changes: &[u32],
         checkpoint: &Checkpoint<'_>,
     ) -> relations::Selection {
-        let selection = self.select_plans(live, g, tables, changes, checkpoint);
+        // C1d: the full pass runs only once the sparse attempt's own sets,
+        // stacks and lists are freed, so the two never hold their per-node
+        // scratch at once (the node weight charges the larger, not both).
+        let selection = self
+            .select_plans(live, g, tables, changes, checkpoint)
+            .unwrap_or_else(|| relations::select(live, g, tables, checkpoint));
         // What is kept, a release only (all of it was admitted).
         g.components(self.held());
         selection
     }
+    /// The selection through the sparse cache, or `None` where the full
+    /// pass decides it (the caller runs it).
     fn select_plans(
         &mut self,
         live: &BTreeSet<u32>,
@@ -384,22 +414,26 @@ impl Components {
         tables: &BTreeSet<u32>,
         changes: &[u32],
         checkpoint: &Checkpoint<'_>,
-    ) -> relations::Selection {
+    ) -> Option<relations::Selection> {
         if self.dense {
             let counts = g.counts(live);
             if !g.complete() || checkpoint.was_cancelled() {
                 self.dense = false;
-                return relations::select_counted(live, g, tables, checkpoint, counts);
+                return Some(relations::select_counted(
+                    live, g, tables, checkpoint, counts,
+                ));
             }
             if dense(counts.1, live) {
-                return relations::select_counted(live, g, tables, checkpoint, counts);
+                return Some(relations::select_counted(
+                    live, g, tables, checkpoint, counts,
+                ));
             }
             // Sparse again: the index is empty and invalid, so the update
             // below rebuilds it from the keys once.
             self.dense = false;
         }
         if !self.update(live, g, changes, checkpoint) {
-            return relations::select(live, g, tables, checkpoint);
+            return None;
         }
         let mut seen = BTreeSet::new();
         let mut current = BTreeMap::new();
@@ -414,7 +448,7 @@ impl Components {
             while let Some(at) = stack.pop() {
                 if stride.tick() {
                     self.clear();
-                    return relations::select(live, g, tables, checkpoint);
+                    return None;
                 }
                 if !seen.insert(at) {
                     continue;
@@ -425,19 +459,20 @@ impl Components {
             }
             // C1c part 3: the component's signature and, when it has no
             // plan yet, its plan and what making it holds, within the
-            // ceiling before any of it is made; refused, a named cut.
-            let lists: u64 = members
-                .iter()
-                .map(|at| {
-                    self.forward
-                        .get(at)
-                        .map_or(0, |to| heap_block(to.len() * std::mem::size_of::<u32>()))
+            // ceiling before any of it is made; refused, a named cut. C1d:
+            // what making it holds follows its edges, counted here.
+            let (lists, edge_count) = members.iter().fold((0u64, 0usize), |(lists, n), at| {
+                self.forward.get(at).map_or((lists, n), |to| {
+                    (
+                        lists + heap_block(to.len() * std::mem::size_of::<u32>()),
+                        n + to.len(),
+                    )
                 })
-                .sum();
+            });
             let bytes = plan_bytes(members.len(), lists);
-            if !g.components(self.held() + bytes + plan_scratch(members.len())) {
+            if !g.components(self.held() + bytes + plan_scratch(members.len(), edge_count)) {
                 self.clear();
-                return relations::select(live, g, tables, checkpoint);
+                return None;
             }
             let signature: Vec<_> = members
                 .iter()
@@ -461,7 +496,7 @@ impl Components {
                         .iter()
                         .filter_map(|&at| self.forward.get(&at).map(|to| (at, to.clone())))
                         .collect();
-                    let mut made = plan(&members, &Sparse::new(&edges), tables, checkpoint);
+                    let mut made = plan(&members, &Sparse::new(&edges, g), tables, checkpoint);
                     made.bytes = bytes;
                     self.plans_held += bytes;
                     made
@@ -474,7 +509,7 @@ impl Components {
         // A plan built under cancellation may be a prefix: never store it.
         if checkpoint.was_cancelled() || !g.complete() {
             self.clear();
-            return relations::select(live, g, tables, checkpoint);
+            return None;
         }
         // The old plans not kept are freed.
         self.plans_held = current.values().map(|p| p.bytes).sum();
@@ -483,7 +518,7 @@ impl Components {
         // One full SCC call costs at most 6(V+E); at most five cannot exhaust
         // 32(V+E+1). Any possibly binding case runs the original ordered pass.
         if cycles > 5 {
-            return relations::select(live, g, tables, checkpoint);
+            return None;
         }
         let plans: Vec<_> = self.plans.values().collect();
         let mut positions = vec![0usize; plans.len()];
@@ -505,7 +540,7 @@ impl Components {
         while !ready.is_empty() || !cyclic.is_empty() {
             if stride.tick() {
                 self.clear();
-                return relations::select(live, g, tables, checkpoint);
+                return None;
             }
             let id = if let Some((_, id)) = ready.pop_first() {
                 id
@@ -529,7 +564,7 @@ impl Components {
         }
         let limit = (live.len() as u64 + self.edges as u64 + 1).saturating_mul(32);
         debug_assert!(used < limit);
-        relations::Selection {
+        Some(relations::Selection {
             demoted: plans
                 .iter()
                 .flat_map(|p| p.demoted.iter().map(|(&at, &owner)| (at, owner)))
@@ -538,7 +573,7 @@ impl Components {
             pending: BTreeSet::new(),
             scc_used: used,
             scc_limit: limit,
-        }
+        })
     }
 }
 
@@ -845,6 +880,71 @@ mod tests {
         g.insert(20, (3..=4).collect());
         same(&live, &g, &tables, &mut cache, &[20]);
         assert!(!cache.dense && cache.valid && cache.edges == 10);
+    }
+    /// A graph that admits everything and keeps the most it was asked to
+    /// admit for the components cache and for a selection's scratch.
+    struct Asked<'a> {
+        g: &'a BTreeMap<u32, BTreeSet<u32>>,
+        components: Cell<u64>,
+        scratch: Cell<u64>,
+    }
+    impl Graph for Asked<'_> {
+        fn keys(&self) -> Vec<u32> {
+            Graph::keys(self.g)
+        }
+        fn targets(&self, owner: u32) -> Vec<u32> {
+            Graph::targets(self.g, owner)
+        }
+        fn incoming(&self, target: u32) -> Vec<u32> {
+            Graph::incoming(self.g, target)
+        }
+        fn counts(&self, live: &BTreeSet<u32>) -> (BTreeMap<u32, usize>, u64) {
+            Graph::counts(self.g, live)
+        }
+        fn scratch(&self, bytes: u64) -> bool {
+            self.scratch.set(self.scratch.get().max(bytes));
+            true
+        }
+        fn components(&self, bytes: u64) -> bool {
+            self.components.set(self.components.get().max(bytes));
+            true
+        }
+    }
+    /// C1d (Codex P2-3): making a plan is admitted for its component's
+    /// edges. A complete component of 1,000 members, 999,000 edges, beside
+    /// 999,000 isolated live candidates passes the global sparse test (E
+    /// at most the live candidates), so the cache plans it; the admission
+    /// beyond what the cache then keeps covers every edge's scratch, where
+    /// a charge by members would be about a thousandth of it. Its cycle
+    /// search's DFS stacks are asked of the containment graph's scratch.
+    #[test]
+    fn a_dense_component_in_a_sparse_graph_is_charged_for_its_edges() {
+        const MEMBERS: u32 = 1000;
+        let g: BTreeMap<u32, BTreeSet<u32>> = (0..MEMBERS)
+            .map(|at| (at, (0..MEMBERS).filter(|&to| to != at).collect()))
+            .collect();
+        let edges = u64::from(MEMBERS * (MEMBERS - 1));
+        let live: BTreeSet<u32> = (0..MEMBERS + MEMBERS * (MEMBERS - 1)).collect();
+        let graph = Asked {
+            g: &g,
+            components: Cell::new(0),
+            scratch: Cell::new(0),
+        };
+        let mut cache = Components::default();
+        cache.select(&live, &graph, &BTreeSet::new(), &[], &Checkpoint::never());
+        assert!(
+            cache.valid && !cache.dense,
+            "E is at most the live candidates"
+        );
+        assert!(
+            graph.scratch.get() > 0,
+            "the plan's cycle search asked nothing of the graph's scratch"
+        );
+        let making = graph.components.get() - cache.held();
+        assert!(
+            making >= edges * (btree_more(4, 0) + 4 * vec_unit(4)),
+            "making the plan of {edges} edges was admitted for {making} bytes"
+        );
     }
     #[test]
     fn possibly_binding_allowance_falls_back_and_cuts_in_second_component() {

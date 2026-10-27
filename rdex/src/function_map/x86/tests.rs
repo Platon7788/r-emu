@@ -2304,6 +2304,121 @@ fn relation_storage_cut_is_local_in_entry_units() {
     );
 }
 
+/// Controller ruling (C1d, Codex P2-4): the relation-entry bound admits an
+/// owner's chain rows whole or not at all. Three owners of two one-byte
+/// strong instructions each (two chain rows and the span of its range:
+/// three entries) under a bound of four entries: the first is linked, the
+/// second is refused whole, not linked up to the bound, and the counters
+/// PE0370 prints say so: the peak is the first owner's three entries, not
+/// four.
+#[test]
+fn the_relation_entry_bound_refuses_a_whole_owner() {
+    let checkpoint = Checkpoint::never();
+    let mut nodes = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for n in 0..3u32 {
+        let at = 0x10_0000 + 0x100 * n;
+        nodes.insert(
+            at,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        );
+        let mut body = Body::default();
+        body.cover(at, at + 2, false, false);
+        for k in 0..2 {
+            body.code.starts.push(at + k);
+            body.code.flags.push(0x11);
+            body.strong.starts.push(at + k);
+            body.strong.flags.push(0x11);
+        }
+        bodies.insert(at, body);
+    }
+    let whole = Relations::new(&nodes, &bodies, Rc::new(Work::new()), &checkpoint);
+    assert_eq!(whole.entries(), 9, "unbounded, every owner's three entries");
+    let work = Rc::new(Work {
+        entry_limit: 4,
+        ..Work::new()
+    });
+    let graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+    assert!(work.entry_cut.get() && work.cut.get(), "the bound binds");
+    assert_eq!(
+        graph.entries(),
+        3,
+        "only the first owner's entries are kept"
+    );
+    assert_eq!(
+        work.entries_peak.get(),
+        3,
+        "the peak PE0370 prints is a whole owner's, never a row inside the next"
+    );
+}
+
+/// Controller ruling (C1d): the same, as PE0370 prints it in discovery.
+/// Over every bound from 1 to 80 rows, where the relation-entry bound cuts,
+/// the summary prints the bound and a peak at an owner's boundary: the rows
+/// of the owners linked whole. Somewhere the next owner is refused whole
+/// with room left for part of it (peak below the bound), which a per-row
+/// admission would have filled to the bound.
+#[test]
+fn pe0370_prints_owner_granular_relation_entries() {
+    let mut f = Fixture::new();
+    for (n, at) in [0x1000u32, 0x1005, 0x100a].into_iter().enumerate() {
+        f.branch(at, 0xe8, 0x1100 + 0x100 * n as u32);
+    }
+    f.put(0x100f, &[0xc3]);
+    for n in 0..3u32 {
+        f.put(0x1100 + 0x100 * n, &[0x90, 0xc3]);
+    }
+    let image = f.image(true);
+    let mut below = false;
+    let mut cuts = 0;
+    for limit in 1..80 {
+        let work = Rc::new(Work {
+            entry_limit: limit,
+            ..Work::new()
+        });
+        let out = discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        if !work.entry_cut.get() {
+            continue;
+        }
+        cuts += 1;
+        let peak = work.entries_peak.get();
+        assert!(peak <= limit);
+        below |= peak < limit;
+        let summary = &out.diagnostics.by_code("PE0370")[0].message;
+        assert!(
+            summary.contains(&format!(
+                "MAX_X86_RELATION_ENTRIES={limit}: peak {peak}, cut=true"
+            )),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!(
+                "MAX_X86_RELATION_VISITS={}: used {}",
+                work.relation_limit,
+                work.relations.get()
+            )),
+            "{summary}"
+        );
+    }
+    assert!(cuts > 0, "the bound binds somewhere in the sweep");
+    assert!(
+        below,
+        "no owner was refused whole with room left for part of its rows"
+    );
+}
+
 #[test]
 fn discovered_import_evidence_does_not_turn_into_an_oracle_seed() {
     let mut f = Fixture::new();
@@ -2847,7 +2962,7 @@ fn a_cancelled_prepare_keeps_every_unmarked_journal_entry() {
     let marked: BTreeSet<u32> = support
         .take_dirty()
         .into_iter()
-        .map(|id| nodes.address(id))
+        .map(|id| nodes.address(id as usize))
         .collect();
     assert_eq!(marked.len(), 3, "three ticks went through");
     let mut seen = marked;

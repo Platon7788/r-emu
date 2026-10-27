@@ -379,6 +379,18 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86.rs",
+        "read.iter().filter(|r| iat(&r.kind)).count()",
+        1,
+        "is_iat: the IAT and delay-IAT slots the loader-written read already made (each held to MAX_IAT_SLOTS by its reader, at most MAX_LOADER_WRITTEN_RANGES), one block merged in place, a term of X86_UNCOUNTED_BYTES (C1d)",
+    ),
+    (
+        "function_map/x86.rs",
+        "records",
+        1,
+        "cxx_records: the targets of one FuncInfo's records already read and kept (admitted from its header's counts, each held to its ceiling), handed to one walk step, a term of X86_UNCOUNTED_BYTES (C1d)",
+    ),
+    (
+        "function_map/x86.rs",
         "self.word_count()",
         1,
         "Sites::fill: one bit per byte the image holds (an eighth of the bytes present), the size charged to the retained-bytes ceiling before it is made (C1 part 2)",

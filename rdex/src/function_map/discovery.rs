@@ -877,6 +877,35 @@ pub(super) fn merged_under(
     out
 }
 
+/// [`merged_under`] in place (task X86-RECALL C1d): the same intervals, left
+/// in `ranges` itself, so that no second list of the input's length is made
+/// beside it; the sort's merge buffer is the only other block it holds.
+/// Stopped, `ranges` holds what [`merged_under`] would have returned.
+pub(super) fn merge_in_place_under(ranges: &mut Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) {
+    ranges.retain(|(start, end)| start < end);
+    if !cancel::sort_by_key_under(ranges, |&range| range, checkpoint) {
+        ranges.clear();
+        return;
+    }
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    // `kept` never passes `at`: a row is read before its place is written.
+    let mut kept = 0usize;
+    for at in 0..ranges.len() {
+        if stride.tick() {
+            break;
+        }
+        let (start, end) = ranges[at];
+        match kept.checked_sub(1).map(|last| &mut ranges[last]) {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => {
+                ranges[kept] = (start, end);
+                kept += 1;
+            }
+        }
+    }
+    ranges.truncate(kept);
+}
+
 pub(super) fn in_merged(intervals: &[(u32, u32)], rva: u32) -> bool {
     let at = intervals.partition_point(|&(start, _)| start <= rva);
     at.checked_sub(1).is_some_and(|i| rva < intervals[i].1)
@@ -1376,5 +1405,41 @@ mod tests {
             !targets.contains_key(&0x1100),
             "the call at 0x100D crosses its range's end at 0x1010 and was decoded anyway: the walk's decoder was lent bytes past the range ({targets:#x?})"
         );
+    }
+
+    /// Task X86-RECALL C1d: the in-place merge leaves in its list exactly
+    /// the intervals the copying one returns, over seeded lists that cross
+    /// the sort's run of 65,536 rows (so its merge buffer is used), with
+    /// empty, nested, touching and repeated intervals.
+    #[test]
+    fn the_in_place_merge_gives_the_copying_ones_intervals() {
+        // SplitMix64: each list is a pure function of its seed.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for (len, span) in [
+            (0, 1),
+            (1, 1),
+            (7, 16),
+            (1000, 64),
+            (70_000, 1 << 20),
+            (140_000, 4096),
+        ] {
+            let ranges: Vec<(u32, u32)> = (0..len)
+                .map(|_| {
+                    let start = (next() % span) as u32;
+                    (start, start + (next() % 9) as u32)
+                })
+                .collect();
+            let expected = merged(ranges.clone());
+            let mut in_place = ranges;
+            merge_in_place_under(&mut in_place, &Checkpoint::never());
+            assert_eq!(in_place, expected, "{len} rows over {span}");
+        }
     }
 }

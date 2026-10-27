@@ -389,6 +389,18 @@ const fn tree_element(first: bool, key: usize, value: usize) -> u64 {
 const fn exact_block(n: usize, size: usize) -> u64 {
     if n == 0 { 0 } else { heap_block(n * size) }
 }
+/// What a list of at most `n` items of `size` bytes (2 or more), grown by
+/// doubling from empty, holds at its worst instant (C1d): its last growth,
+/// from a block of fewer than `n` items (at least 4) to one of twice that,
+/// the old block and the new held together. At least what it then keeps.
+const fn growing_block(n: usize, size: usize) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        let n = if n < 4 { 4 } else { n };
+        heap_block(n * size) + heap_block(2 * n * size)
+    }
+}
 /// A jump row: its cache item (`(u32, Option<Jump>)`), its table in the
 /// seen set and in the cut set, each a `BTreeSet<u32>`.
 const JUMP_BYTES: u64 =
@@ -451,15 +463,17 @@ fn walk_room(
     true
 }
 
-// C1c part 3: the memory statement's constant term covers what it lists:
-// the IAT intervals kept, one FuncInfo's records in a doubling list, the
-// chain arena's slack, the walk stack kept and the small tables.
+// C1c part 3, C1d: the memory statement's constant term covers what it
+// lists, at the instant they overlap: the IAT intervals' list and the
+// sort's merge buffer beside it (two blocks of at most every slot, each
+// with its block slack), the targets of one FuncInfo handed to a walk step,
+// the chain arena's slack, the walk stack kept and the small tables.
 const _: () = assert!(
     crate::limits::X86_UNCOUNTED_BYTES
-        >= crate::limits::MAX_LOADER_WRITTEN_RANGES as u64 * 8
+        >= 2 * (crate::limits::MAX_LOADER_WRITTEN_RANGES as u64 * 8 + LARGE_BLOCK_SLACK)
             + (crate::limits::MAX_CXX_EH_STATES as u64 + crate::limits::MAX_CXX_EH_HANDLERS_TOTAL)
-                * 8
-                * 3
+                * 4
+            + LARGE_BLOCK_SLACK
             + (1 << 20)
             + (32 << 10)
             + (64 << 10)
@@ -1914,6 +1928,18 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn cxx_records(&mut self, table: u32) -> Vec<u32> {
         if !self.cxx.contains_key(&table) {
+            let key = tree_element(
+                self.cxx.is_empty(),
+                4,
+                std::mem::size_of::<Option<Vec<(u32, u32)>>>(),
+            );
+            // C1d: the records are admitted before they are read, from the
+            // header's counts each held to its ceiling: what the doubling
+            // list holds at its last growth. Refused, nothing is read.
+            let bound = seh::func_info_bound(self.image, table) as usize;
+            if !self.hold_eh_while(key + growing_block(bound, std::mem::size_of::<(u32, u32)>())) {
+                return Vec::new();
+            }
             let mut cut = false;
             let records = seh::func_info(
                 self.image,
@@ -1925,13 +1951,8 @@ impl<'a> Engine<'a, '_, '_> {
             );
             self.scope_cut |= cut;
             self.capped |= cut && self.scope_visits >= MAX_SCOPE_RECORDS_PER_IMAGE;
-            // C1c part 3: a table's entry, and its records, within the
-            // ceiling (the records were read at one scope visit each).
-            let key = tree_element(
-                self.cxx.is_empty(),
-                4,
-                std::mem::size_of::<Option<Vec<(u32, u32)>>>(),
-            );
+            // C1c part 3: what is kept, the table's entry and its records,
+            // within what was admitted for the read (a release).
             let rows = records.as_ref().map_or(0, |r| {
                 exact_block(r.capacity(), std::mem::size_of::<(u32, u32)>())
             });
@@ -1940,7 +1961,14 @@ impl<'a> Engine<'a, '_, '_> {
             }
             self.cxx.insert(table, records);
         }
-        let mut out = Vec::new();
+        // The targets handed to the caller: one list of exactly the records'
+        // length, a term of the memory statement's constant.
+        let records = self
+            .cxx
+            .get(&table)
+            .and_then(Option::as_ref)
+            .map_or(0, Vec::len);
+        let mut out = Vec::with_capacity(records);
         if let Some(records) = self.cxx.get(&table).and_then(Option::as_ref) {
             for &(_, target) in records {
                 if self.stride.tick() {
@@ -1953,6 +1981,18 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn scope_records(&mut self, table: u32) -> Vec<u32> {
         if !self.scope.contains_key(&table) {
+            let key = tree_element(
+                self.scope.is_empty(),
+                4,
+                std::mem::size_of::<seh::ScopeRead>(),
+            );
+            // C1d: the targets are admitted before they are read: at most
+            // two per record, MAX_X86_SCOPE_RECORDS records, in a doubling
+            // list at its last growth. Refused, nothing is read.
+            let bound = 2 * crate::limits::MAX_X86_SCOPE_RECORDS as usize;
+            if !self.hold_eh_while(key + growing_block(bound, 4)) {
+                return Vec::new();
+            }
             let read = seh::eh4(
                 self.image,
                 &self.reloc,
@@ -1962,13 +2002,8 @@ impl<'a> Engine<'a, '_, '_> {
             );
             self.scope_cut |= read.cut;
             self.peak_scope_table = self.peak_scope_table.max(read.records);
-            // C1c part 3: a table's entry and its targets, within the
-            // ceiling (one scope visit read each record).
-            let key = tree_element(
-                self.scope.is_empty(),
-                4,
-                std::mem::size_of::<seh::ScopeRead>(),
-            );
+            // C1c part 3: what is kept, the table's entry and its targets,
+            // within what was admitted for the read (a release).
             let targets = exact_block(read.targets.capacity(), 4);
             if !self.hold_eh(key + targets) {
                 return Vec::new();
@@ -2099,18 +2134,27 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn is_iat(&mut self, slot: u32) -> bool {
         if self.iat.is_none() {
+            let iat = |kind: &crate::loader_written::LoaderWrittenKind| {
+                matches!(
+                    kind,
+                    crate::loader_written::LoaderWrittenKind::Iat
+                        | crate::loader_written::LoaderWrittenKind::DelayIat
+                )
+            };
             let mut ranges = Vec::new();
             match crate::loader_written::loader_written_ranges_with(self.image, self.checkpoint) {
                 Ok(read) => {
+                    // C1d: one block of exactly the slots the read already
+                    // made (never a count the file declares, and at most
+                    // MAX_LOADER_WRITTEN_RANGES), not a doubling list; it
+                    // is merged in place below. Both are the memory
+                    // statement's constant term (`X86_UNCOUNTED_BYTES`).
+                    ranges = Vec::with_capacity(read.iter().filter(|r| iat(&r.kind)).count());
                     for range in read {
                         if self.stride.tick() {
                             break;
                         }
-                        if matches!(
-                            range.kind,
-                            crate::loader_written::LoaderWrittenKind::Iat
-                                | crate::loader_written::LoaderWrittenKind::DelayIat
-                        ) {
+                        if iat(&range.kind) {
                             ranges.push((range.rva, range.rva.saturating_add(range.len)));
                         }
                     }
@@ -2121,7 +2165,8 @@ impl<'a> Engine<'a, '_, '_> {
                     diagnostics::FUNCTION_MAP_SOURCE_REFUSED,
                 )),
             }
-            self.iat = Some(super::discovery::merged_under(ranges, self.checkpoint));
+            super::discovery::merge_in_place_under(&mut ranges, self.checkpoint);
+            self.iat = Some(ranges);
         }
         self.iat.as_ref().is_some_and(|ranges| data(ranges, slot))
     }
@@ -2234,6 +2279,19 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.eh_bytes += more;
         true
+    }
+    /// Room for `more` bytes beside the EH caches while one table is read
+    /// (C1d): counted with them before the read, not kept. What the read
+    /// keeps is then held through [`hold_eh`](Self::hold_eh), at most
+    /// this, so a release. False, a named cut, when the ceiling refuses.
+    fn hold_eh_while(&self, more: u64) -> bool {
+        self.work.hold(
+            Held::Dispatch,
+            self.table_slot_reads * SLOT_BYTES
+                + self.jumps.len() as u64 * JUMP_BYTES
+                + self.eh_bytes
+                + more,
+        )
     }
     /// Note a referenced table and anchored thunk sharing `target`, within
     /// the ceiling (C1c part 3). False, a named cut, when it refuses.
@@ -2919,6 +2977,7 @@ impl<'a> Engine<'a, '_, '_> {
             if self.stride.tick() {
                 break;
             }
+            let id = id as usize;
             let at = self.nodes.address(id);
             self.nodes.edit(id, |node| {
                 if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
@@ -2987,7 +3046,7 @@ impl<'a> Engine<'a, '_, '_> {
             });
         }
         // This pass's own edits are exactly the restored or recomputed state.
-        self.nodes.drain(nodes::REASON);
+        self.nodes.clear(nodes::REASON);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Reason, clock);
         self.profile.part("reason", &mut pc);

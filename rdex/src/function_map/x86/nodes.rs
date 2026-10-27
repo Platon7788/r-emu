@@ -137,18 +137,23 @@ impl Nodes {
             self.note_id(id);
         }
     }
-    /// Every id edited since this journal was last drained, each once.
-    pub fn drain(&mut self, journal: usize) -> Vec<usize> {
+    /// Every id edited since this journal was last drained, each once: the
+    /// journal's own list, handed over (C1d: no list is made per drain).
+    pub fn drain(&mut self, journal: usize) -> Vec<u32> {
         let ids = std::mem::take(&mut self.journals[journal]);
-        ids.into_iter()
-            .map(|id| {
-                let id = id as usize;
-                self.marked[id] &= !(1 << journal);
-                id
-            })
-            .collect()
+        for &id in &ids {
+            self.marked[id as usize] &= !(1 << journal);
+        }
+        ids
     }
-    pub fn take_changes(&mut self) -> Vec<usize> {
+    /// Drop this journal's ids, its list kept for the next edits (C1d).
+    pub fn clear(&mut self, journal: usize) {
+        for &id in &self.journals[journal] {
+            self.marked[id as usize] &= !(1 << journal);
+        }
+        self.journals[journal].clear();
+    }
+    pub fn take_changes(&mut self) -> Vec<u32> {
         self.drain(VIEWS)
     }
     pub fn edit(&mut self, id: usize, edit: impl FnOnce(&mut Node)) {
@@ -168,6 +173,7 @@ impl Nodes {
             if stride.tick() {
                 break;
             }
+            let id = id as usize;
             let n = self.by_id(id);
             if n.viable != n.accepted {
                 let value = n.accepted;
@@ -175,7 +181,7 @@ impl Nodes {
             }
         }
         // This pass's own edits already hold viable == accepted.
-        self.drain(VIABLE);
+        self.clear(VIABLE);
     }
     pub fn address(&self, id: usize) -> u32 {
         self.rows[id].at
@@ -254,7 +260,7 @@ impl Nodes {
         self.generation += 1;
         let mut changed = false;
         for id in self.drain(PUBLISH) {
-            let slot = &mut self.rows[id];
+            let slot = &mut self.rows[id as usize];
             if slot.published.as_ref() != Some(&slot.node) {
                 slot.published = Some(slot.node.clone());
                 slot.generation = self.generation;

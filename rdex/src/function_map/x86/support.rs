@@ -25,8 +25,9 @@ pub(super) struct Support {
     pub rejected: Vec<bool>,
     pub proposer: Vec<u32>,
     pub dirty: Vec<bool>,
-    /// Ids whose `dirty` bit went from false to true, each once.
-    dirty_ids: Vec<usize>,
+    /// Ids whose `dirty` bit went from false to true, each once (C1d: u32
+    /// ids, as the journals they are read beside).
+    dirty_ids: Vec<u32>,
     pub demoted: Vec<u32>,
     indexed: usize,
     edges: usize,
@@ -46,12 +47,12 @@ impl Support {
     pub fn mark_dirty(&mut self, id: usize) {
         if !self.dirty[id] {
             self.dirty[id] = true;
-            self.dirty_ids.push(id);
+            self.dirty_ids.push(id as u32);
         }
     }
     /// Every id marked dirty since the last call, each once. Bits stay set
     /// until the local reason pass recomputes the node.
-    pub fn take_dirty(&mut self) -> Vec<usize> {
+    pub fn take_dirty(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.dirty_ids)
     }
     /// The bytes the proposal adjacency holds, from its own capacities.
@@ -98,7 +99,8 @@ impl Support {
         self.rejected.resize(nodes.len(), false);
         self.proposer.resize(nodes.len(), u32::MAX);
         self.dirty.resize(nodes.len(), true);
-        self.dirty_ids.extend(old..nodes.len());
+        self.dirty_ids
+            .extend((old..nodes.len()).map(|id| id as u32));
         self.incoming.resize_with(nodes.len(), Vec::new);
         self.call_input.resize(nodes.len(), false);
         self.new_targets.clear();
@@ -188,8 +190,8 @@ impl Support {
             return 0;
         }
         let mut candidates = changed;
-        candidates.extend(cache.dirty.iter().map(|&id| id as usize));
-        candidates.sort_unstable_by_key(|&id| nodes.address(id));
+        candidates.extend_from_slice(&cache.dirty);
+        candidates.sort_unstable_by_key(|&id| nodes.address(id as usize));
         candidates.dedup();
         let mut count = 0;
         self.demoted.clear();
@@ -199,6 +201,7 @@ impl Support {
                 self.poisoned = true;
                 return count;
             }
+            let id = id as usize;
             let n = nodes.by_id(id);
             if n.accepted && !n.table && !cache.reached[id] {
                 let at = nodes.address(id);
@@ -228,6 +231,7 @@ impl Support {
                 self.poisoned = true;
                 return count;
             }
+            let id = id as usize;
             recheck.push(id);
             let accepted = nodes.by_id(id).accepted;
             if self.call_input[id] != accepted {
@@ -252,7 +256,7 @@ impl Support {
             }
         }
         // This refresh's own edits change no accepted bit.
-        nodes.drain(nodes::CALL);
+        nodes.clear(nodes::CALL);
         count
     }
 }
@@ -290,7 +294,7 @@ impl Reach {
         outgoing: &[Vec<u32>],
         incoming: &[Vec<u32>],
         targets: &[usize],
-        changed: &[usize],
+        changed: &[u32],
         stride: &mut Stride<'_, '_>,
     ) -> bool {
         if self.poisoned {
@@ -306,7 +310,7 @@ impl Reach {
         outgoing: &[Vec<u32>],
         incoming: &[Vec<u32>],
         targets: &[usize],
-        changed: &[usize],
+        changed: &[u32],
         stride: &mut Stride<'_, '_>,
     ) -> bool {
         // Node ids fit u32: they are dense indexes of distinct u32 RVAs.
@@ -328,6 +332,7 @@ impl Reach {
             if stride.tick() {
                 return false;
             }
+            let id = id as usize;
             let input = nodes.by_id(id).accepted;
             if self.input[id] != input {
                 self.mark(id32(id));

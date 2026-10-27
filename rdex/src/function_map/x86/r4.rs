@@ -112,6 +112,7 @@ impl Engine<'_, '_, '_> {
         let mut linked = Vec::new();
         self.entries.rows.resize(self.nodes.len(), Row::default());
         for id in self.nodes.drain(nodes::R4) {
+            let id = id as usize;
             let n = self.nodes.by_id(id);
             let member = n.accepted && !n.table;
             if member == self.entries.rows[id].member {

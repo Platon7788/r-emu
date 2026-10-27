@@ -1562,7 +1562,9 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // value per kind, and the sum is checked against MAX_X86_RETAINED_BYTES
 // before anything grows: admitted, then made, never made and then counted.
 // That includes, since C1c, the scope anchors, the EH metadata and anchor
-// caches, a full containment pass's DFS stacks (a row per logical edge),
+// caches (C1d: a FuncInfo's records admitted before they are read, from its
+// header's counts each held to its ceiling, an EH4 table's from its record
+// bound), a full containment pass's DFS stacks (a row per logical edge),
 // its per-node sets, the sparse components cache (its adjacency and each
 // plan, with what making it holds), the reused per-owner run buffers, the
 // walk state's pool, and the relocation facts, admitted from sizes known
@@ -1584,12 +1586,17 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // 140 KB (an in-tree image's small tables, inside the constant term).
 
 /// What x86 discovery holds without counting it, because it does not grow
-/// with the input (task X86-RECALL C1c part 3): 24 MiB, the sum of
-/// - the IAT intervals kept, at most MAX_LOADER_WRITTEN_RANGES rows of 8 B:
-///   16 MiB;
-/// - one FuncInfo's records while they are read, at most MAX_CXX_EH_STATES
-///   and MAX_CXX_EH_HANDLERS_TOTAL rows of 8 B in a doubling list: 3 MiB;
-///   one EH4 table's, at most 2 MAX_X86_SCOPE_RECORDS targets: under 2 KiB;
+/// with the input (task X86-RECALL C1c part 3, C1d): 34 MiB, the sum of
+/// what can be live at once:
+/// - the IAT intervals: one list of exactly the IAT and delay-IAT slots
+///   the read made, at most MAX_LOADER_WRITTEN_RANGES rows of 8 B, merged
+///   in place, and while it is sorted the sort's merge buffer of as many
+///   rows beside it: 2 x 16 MiB, each with its block slack;
+/// - the targets of one FuncInfo handed to a walk step, a list of exactly
+///   its records, at most MAX_CXX_EH_STATES + MAX_CXX_EH_HANDLERS_TOTAL
+///   rows of 4 B: 512 KiB (one EH4 table's: under 1 KiB). The records
+///   themselves are admitted before they are read (C1d), from the
+///   header's counts, each held to its ceiling;
 /// - the chain arena's last chunk beyond its rows and the first chunk's
 ///   doubling: 1 MiB;
 /// - the walk stack kept between walks: 32 KiB; hash tables under 32
@@ -1599,7 +1606,7 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 /// the import records, `loader_written.rs`) are the import readers', bounded
 /// by their ceilings (see the statement above). `tests/x86_counted_bytes.rs`
 /// holds the counted bytes plus this to what a counting allocator sees.
-pub(crate) const X86_UNCOUNTED_BYTES: u64 = 24 << 20;
+pub(crate) const X86_UNCOUNTED_BYTES: u64 = 34 << 20;
 
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
 /// `measured:` 2026-10-27 at commit 02b55dd2, over all 138 development x86
@@ -1627,7 +1634,10 @@ pub(crate) const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
 /// chain rows together and then its spans together (C1c part 1), so a cut
 /// falls before an owner's rows or before its spans, never among them; a
 /// cut preserves prior
-/// judgements and is named (PE0370). Enforced by
+/// judgements and is named (PE0370). The counters PE0370 prints at such a
+/// cut are owner-granular too (controller ruling, C1d): the entries' peak,
+/// the relation visits and the bytes' peak stop at the last owner admitted
+/// whole, which can leave the peak below this bound. Enforced by
 /// `function_map/x86/relations.rs`.
 pub(crate) const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 
