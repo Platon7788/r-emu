@@ -72,6 +72,8 @@ mod nodes;
 use nodes::NodeRows;
 use nodes::Nodes;
 
+mod bodies;
+use bodies::Bodies;
 mod levels;
 mod relations;
 use relations::{Graph, Relations};
@@ -141,8 +143,10 @@ struct Instructions {
     starts: Vec<u32>,
     flags: Vec<u8>,
 }
-#[derive(Default)]
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+/// An owned body: the frozen validation readers' and the hand fixtures'
+/// shape. Discovery itself keeps bodies in the `Bodies` arena.
+#[cfg(any(test, rdex_x86_validation))]
+#[derive(Default, Clone)]
 struct Body {
     owners: Vec<Run>,
     code: Instructions,
@@ -153,7 +157,9 @@ struct Body {
     cut: bool,
     bytes: u64,
 }
+#[cfg(any(test, rdex_x86_validation))]
 impl Body {
+    #[cfg(test)]
     fn cover(&mut self, lo: u32, hi: u32, tail: bool, weak: bool) {
         if let Some(last) = self.owners.last_mut()
             && last.hi == lo
@@ -171,10 +177,20 @@ impl Body {
             .binary_search(&target)
             .is_ok_and(|i| self.code.flags[i] & flag != 0)
     }
-    fn bad(&mut self, at: u32, rule: &'static str) {
-        if self.bad.is_none() {
-            self.bad = Some(at);
-            self.bad_rule = Some(rule);
+    /// The borrowed view the containment index reads: the fixture's own
+    /// strong subset, as it was written.
+    #[cfg(test)]
+    fn view(&self) -> bodies::BodyRef<'_> {
+        bodies::BodyRef {
+            owners: &self.owners,
+            starts: &self.code.starts,
+            flags: &self.code.flags,
+            strong: Some((&self.strong.starts, &self.strong.flags)),
+            bad: self.bad,
+            bad_rule: self.bad_rule,
+            self_bad: self.self_bad,
+            cut: self.cut,
+            bytes: self.bytes,
         }
     }
 }
@@ -479,8 +495,8 @@ struct Engine<'a, 'c, 'p> {
     root_count: usize,
     #[cfg(any(test, rdex_x86_validation))]
     validation_residue: usize,
-    /// Completed or locally cut walks, indexed by their root.
-    bodies: BTreeMap<u32, Body>,
+    /// Completed or locally cut walks, indexed by their root's node id.
+    bodies: Bodies,
     /// DirectCall proposing sites; storage is bounded by instruction visits.
     proposals: Vec<Proposal>,
     /// Lowest proposing site per node id (`u32::MAX`: none); 4 bytes per
@@ -1146,8 +1162,10 @@ impl<'a> Engine<'a, '_, '_> {
         });
     }
 
-    fn walk(&mut self, start: u32, known: &BTreeSet<u32>) -> Body {
-        let mut body = Body::default();
+    /// Walk the body of `start` straight into the body arena.
+    fn walk(&mut self, start: u32, known: &BTreeSet<u32>) {
+        let mut body = bodies::Scalars::default();
+        self.bodies.begin();
         let first_proposal = self.proposals.len();
         // Every walked start is a node: a table root or an accepted candidate.
         let start_id = self.nodes.id(start).map_or(u32::MAX, |id| id as u32);
@@ -1279,7 +1297,7 @@ impl<'a> Engine<'a, '_, '_> {
                 } else {
                     geometry[geometry_index as usize].1 |= flags;
                 }
-                body.cover(at, next, tail, weak);
+                self.bodies.cover(at, next, tail, weak);
                 if i.mnemonic() == Mnemonic::Hlt {
                     break;
                 }
@@ -1401,11 +1419,6 @@ impl<'a> Engine<'a, '_, '_> {
             }
         }
         geometry.truncate(kept);
-        let strong = geometry.iter().filter(|g| g.1 & 0x10 != 0).count();
-        body.code.starts.reserve_exact(kept);
-        body.code.flags.reserve_exact(kept);
-        body.strong.starts.reserve_exact(strong);
-        body.strong.flags.reserve_exact(strong);
         let mut previous_end = None;
         for &(at, flags) in &geometry {
             if self.stride.tick() {
@@ -1419,12 +1432,7 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 previous_end = Some(end);
             }
-            body.code.starts.push(at);
-            body.code.flags.push(flags);
-            if flags & 0x10 != 0 {
-                body.strong.starts.push(at);
-                body.strong.flags.push(flags);
-            }
+            self.bodies.push(at, flags);
         }
         self.peak_walk = self.peak_walk.max(local);
         body.bytes = local;
@@ -1441,8 +1449,9 @@ impl<'a> Engine<'a, '_, '_> {
         pending.clear();
         pending.shrink_to(WALK_PENDING_RETAINED);
         self.walk_pending = pending;
+        let node = self.nodes.id(start).expect("every walked start is a node");
+        self.bodies.finish(node, start, body);
         self.profile.part("w_tail", &mut pc);
-        body
     }
 
     /// Bytes held by the per-jump dispatch cache and the reused walk stack.
@@ -1515,9 +1524,8 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     return;
                 }
-                node.reason = self
-                    .bodies
-                    .get(&at)
+                let body = self.bodies.get(id);
+                node.reason = body
                     .and_then(|b| b.self_bad)
                     .map(|at| Reason::BodyInconsistent { at })
                     .or_else(|| {
@@ -1534,7 +1542,7 @@ impl<'a> Engine<'a, '_, '_> {
                             .map(|owner| Reason::ScopeFunclet { owner })
                     })
                     .or_else(|| {
-                        self.bodies.get(&at).and_then(|b| {
+                        body.and_then(|b| {
                             b.bad
                                 .map(|at| Reason::BodyInconsistent { at })
                                 .or_else(|| b.cut.then_some(Reason::NotJudged))
@@ -1545,7 +1553,7 @@ impl<'a> Engine<'a, '_, '_> {
                             .then_some(Reason::NotJudged)
                     });
                 node.rule = node.reason.and_then(|reason| match reason {
-                    Reason::BodyInconsistent { .. } => self.bodies.get(&at).and_then(|b| {
+                    Reason::BodyInconsistent { .. } => body.and_then(|b| {
                         if b.self_bad.is_some() {
                             Some("R6(b)")
                         } else {
@@ -1583,8 +1591,7 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        self.views
-            .refresh(&mut self.nodes, &self.bodies, &mut self.stride);
+        self.views.refresh(&mut self.nodes, &mut self.stride);
         let next = self.views.next.iter().copied().collect();
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Next, phase_clock);
@@ -1617,14 +1624,11 @@ impl<'a> Engine<'a, '_, '_> {
         self.profile.part("support1", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        if !self
-            .views
-            .refresh(&mut self.nodes, &self.bodies, &mut self.stride)
-        {
+        if !self.views.refresh(&mut self.nodes, &mut self.stride) {
             return;
         }
         let mut live = std::mem::take(&mut self.views.live);
-        let relation_changes = self.views.relation_changes(&self.nodes, &self.bodies);
+        let relation_changes = self.views.relation_changes(&self.nodes);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         self.profile.part("views", &mut pc);
@@ -1975,7 +1979,7 @@ fn discover_with_work(
         root_count: known.len(),
         #[cfg(any(test, rdex_x86_validation))]
         validation_residue: 0,
-        bodies: BTreeMap::new(),
+        bodies: Bodies::default(),
         proposals: Vec::new(),
         first_sites: Vec::new(),
         reloc,
@@ -2079,7 +2083,7 @@ fn discover_with_work(
         e.round_profile.finish(Phase::RoundBegin, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = e.round_profile.clock();
-        e.views.refresh(&mut e.nodes, &e.bodies, &mut e.stride);
+        e.views.refresh(&mut e.nodes, &mut e.stride);
         let boundaries = std::mem::take(&mut e.views.boundaries);
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Boundaries, phase_clock);
@@ -2101,13 +2105,8 @@ fn discover_with_work(
             {
                 e.round_profile.walks += 1;
             }
-            let body = e.walk(at, &boundaries);
-            debug_assert!(
-                !e.bodies.contains_key(&at),
-                "a body is walked once: {at:#x}"
-            );
+            e.walk(at, &boundaries);
             let mut pc = e.profile.clock();
-            e.bodies.insert(at, body);
             e.views.body_added(&mut e.nodes, at);
             e.judgement.pending.push(at);
             e.profile.part("w_store", &mut pc);
@@ -2183,7 +2182,7 @@ fn discover_with_work(
             let settled_bodies = e
                 .bodies
                 .iter()
-                .filter_map(|(&at, b)| {
+                .filter_map(|(at, b)| {
                     (!b.cut
                         && !new_walks.contains(&at)
                         && e.nodes.published(at).is_some_and(|n| n.accepted))
@@ -2253,13 +2252,15 @@ fn discover_with_work(
         }
     }
     e.rounds_cut = e.rounds == MAX_X86_PROMOTION_ROUNDS && !converged;
-    for (&at, n) in &mut e.nodes {
+    // Id order: the mutable node iteration yields rows by id.
+    for (id, (_, n)) in (&mut e.nodes).into_iter().enumerate() {
         if e.stride.tick() {
             break;
         }
+        let body = e.bodies.get(id);
         if !n.table
-            && ((e.bodies.get(&at).is_some_and(|b| b.cut) && n.reason.is_none())
-                || (n.accepted && !e.bodies.contains_key(&at)))
+            && ((body.is_some_and(|b| b.cut) && n.reason.is_none())
+                || (n.accepted && body.is_none()))
         {
             n.accepted = false;
             n.reason = Some(Reason::NotJudged);
@@ -2499,7 +2500,7 @@ impl Engine<'_, '_, '_> {
                 diagnostics::FUNCTION_DISCOVERY_CEILING));
         }
         let mut walk_bytes = 0u64;
-        for body in self.bodies.values() {
+        for (_, body) in self.bodies.iter() {
             if self.stride.tick() {
                 return;
             }

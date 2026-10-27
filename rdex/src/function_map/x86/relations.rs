@@ -1,7 +1,37 @@
 //! Implicit containment graph. Range edges and shared instruction groups keep
 //! storage linear in owner geometry and instruction visits, even on nop slides.
+use super::bodies::BodyRef;
 use super::levels::{Chains, Spans};
 use super::*;
+
+/// Where the index reads walked bodies from, by start address.
+pub(super) trait BodySource {
+    fn body(&self, at: u32) -> Option<BodyRef<'_>>;
+    /// Every walked start.
+    fn starts(&self) -> Vec<u32>;
+}
+/// Discovery's bodies: the arena, keyed through the node ids.
+struct Walked<'a> {
+    nodes: &'a Nodes,
+    bodies: &'a Bodies,
+}
+impl BodySource for Walked<'_> {
+    fn body(&self, at: u32) -> Option<BodyRef<'_>> {
+        self.nodes.id(at).and_then(|id| self.bodies.get(id))
+    }
+    fn starts(&self) -> Vec<u32> {
+        self.bodies.iter().map(|(at, _)| at).collect()
+    }
+}
+#[cfg(test)]
+impl BodySource for BTreeMap<u32, Body> {
+    fn body(&self, at: u32) -> Option<BodyRef<'_>> {
+        self.get(&at).map(Body::view)
+    }
+    fn starts(&self) -> Vec<u32> {
+        self.keys().copied().collect()
+    }
+}
 
 /// Ordered logical adjacency, without requiring a materialized edge matrix.
 pub(super) trait Graph {
@@ -198,16 +228,16 @@ impl<'c, 'p> Relations<'c, 'p> {
     pub(super) fn sync_changed(
         &mut self,
         nodes: &Nodes,
-        bodies: &BTreeMap<u32, Body>,
+        bodies: &Bodies,
         changes: &[u32],
         ids: &mut Decoded,
     ) {
-        self.sync_diff(|at| nodes.get(&at), bodies, changes, ids);
+        self.sync_diff(|at| nodes.get(&at), &Walked { nodes, bodies }, changes, ids);
     }
     fn sync_diff<'n>(
         &mut self,
         node: impl Fn(u32) -> Option<&'n Node>,
-        bodies: &BTreeMap<u32, Body>,
+        bodies: &impl BodySource,
         changes: &[u32],
         ids: &mut Decoded,
     ) {
@@ -239,7 +269,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             } else {
                 self.non_calls.remove(&at)
             };
-            if accepted && bodies.contains_key(&at) && !self.owners.contains_key(&at) {
+            if accepted && !self.owners.contains_key(&at) && bodies.body(at).is_some() {
                 candidates.push(at);
             }
         }
@@ -255,11 +285,8 @@ impl<'c, 'p> Relations<'c, 'p> {
             ids.clear_strong();
             self.stored_entries = 0;
             self.rebuilds += 1;
-            candidates = bodies
-                .keys()
-                .filter(|at| self.active.contains(at))
-                .copied()
-                .collect();
+            candidates = bodies.starts();
+            candidates.retain(|at| self.active.contains(at));
         }
         let mut new_rows = Vec::new();
         let mut new_starts = Vec::new();
@@ -267,7 +294,7 @@ impl<'c, 'p> Relations<'c, 'p> {
         candidates.sort_unstable();
         candidates.dedup();
         for owner in candidates {
-            let body = &bodies[&owner];
+            let body = bodies.body(owner).expect("a candidate owner has a body");
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -278,7 +305,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             let [mut owned, mut strong] = std::mem::take(&mut self.scratch);
             owned.clear();
             strong.clear();
-            for run in &body.owners {
+            for run in body.owners {
                 if stride.tick() || !self.work.relation() {
                     return;
                 }
@@ -317,7 +344,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                     if stride.tick() || !self.work.relation() {
                         return;
                     }
-                    if body.entry(at, 0x20, self.checkpoint) {
+                    if body.entry(at, 0x20) {
                         inside.push((at, at.saturating_add(1)));
                     }
                 }
@@ -327,11 +354,12 @@ impl<'c, 'p> Relations<'c, 'p> {
             let mut spans = strong;
             spans.clear();
             spans.extend_from_slice(&inside);
+            let count = body.strong().count();
             let mut instructions = Instructions {
-                starts: Vec::with_capacity(body.strong.starts.len()),
-                flags: Vec::with_capacity(body.strong.starts.len()),
+                starts: Vec::with_capacity(count),
+                flags: Vec::with_capacity(count),
             };
-            for (&at, &flags) in body.strong.starts.iter().zip(&body.strong.flags) {
+            for (at, flags) in body.strong() {
                 if stride.tick() || !self.work.relation() {
                     return;
                 }

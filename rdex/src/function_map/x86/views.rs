@@ -58,12 +58,7 @@ impl Views {
     fn walked(&self, id: usize) -> bool {
         self.walked.get(id).copied().unwrap_or(false)
     }
-    pub fn refresh(
-        &mut self,
-        nodes: &mut Nodes,
-        _bodies: &BTreeMap<u32, Body>,
-        stride: &mut Stride<'_, '_>,
-    ) -> bool {
+    pub fn refresh(&mut self, nodes: &mut Nodes, stride: &mut Stride<'_, '_>) -> bool {
         for id in nodes.take_changes() {
             if stride.tick() {
                 return false;
@@ -100,7 +95,7 @@ impl Views {
     }
     /// Addresses whose relation inputs changed since the last snapshot. Every
     /// reader is order-independent; the order is ascending for determinism.
-    pub fn relation_changes(&mut self, nodes: &Nodes, _bodies: &BTreeMap<u32, Body>) -> Vec<u32> {
+    pub fn relation_changes(&mut self, nodes: &Nodes) -> Vec<u32> {
         self.inputs.resize_with(nodes.len(), || None);
         let mut out = Vec::new();
         for id in std::mem::take(&mut self.relation_dirty) {
@@ -168,7 +163,6 @@ mod tests {
         let mut nodes = Nodes::default();
         let checkpoint = Checkpoint::never();
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
-        let bodies = BTreeMap::new();
         nodes.insert(
             10,
             Node {
@@ -176,8 +170,8 @@ mod tests {
                 ..Node::default()
             },
         );
-        views.refresh(&mut nodes, &bodies, &mut stride);
-        views.relation_changes(&nodes, &bodies);
+        views.refresh(&mut nodes, &mut stride);
+        views.relation_changes(&nodes);
         let first = views.best(
             100,
             10,
@@ -194,8 +188,8 @@ mod tests {
                 ..Node::default()
             },
         );
-        views.refresh(&mut nodes, &bodies, &mut stride);
-        views.relation_changes(&nodes, &bodies);
+        views.refresh(&mut nodes, &mut stride);
+        views.relation_changes(&nodes);
         let next = views.best(
             100,
             10,

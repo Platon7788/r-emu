@@ -98,7 +98,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 bodies: e
                     .bodies
                     .iter()
-                    .map(|(&at, b)| {
+                    .map(|(at, b)| {
                         let end = b.owners.iter().map(|r| r.hi).max().unwrap_or(at);
                         (at, (b.bad, b.cut, end))
                     })
@@ -357,6 +357,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
     }
 
     pub(super) fn judge_full(&mut self) -> Vec<u32> {
+        // The reference reads owned bodies by address, as it always did.
+        let bodies = self.bodies.to_map();
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
         let mut evidence = BTreeSet::new();
@@ -382,8 +384,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if node.table || matches!(node.reason, Some(Reason::JumpThunkTarget { .. })) {
                 continue;
             }
-            node.reason = self
-                .bodies
+            node.reason = bodies
                 .get(&at)
                 .and_then(|b| b.self_bad)
                 .map(|at| Reason::BodyInconsistent { at })
@@ -401,7 +402,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                         .map(|owner| Reason::ScopeFunclet { owner })
                 })
                 .or_else(|| {
-                    self.bodies.get(&at).and_then(|b| {
+                    bodies.get(&at).and_then(|b| {
                         b.bad
                             .map(|at| Reason::BodyInconsistent { at })
                             .or_else(|| b.cut.then_some(Reason::NotJudged))
@@ -413,7 +414,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                         .flatten()
                 });
             node.rule = node.reason.and_then(|reason| match reason {
-                Reason::BodyInconsistent { .. } => self.bodies.get(&at).and_then(|b| {
+                Reason::BodyInconsistent { .. } => bodies.get(&at).and_then(|b| {
                     if b.self_bad.is_some() {
                         Some("R6(b)")
                     } else {
@@ -495,7 +496,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
-            if node.accepted && !self.bodies.contains_key(&at) {
+            if node.accepted && !bodies.contains_key(&at) {
                 next.push(at);
             }
         }
@@ -619,7 +620,12 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
         }
         let clock = self.profile.clock();
         let rows = self.nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
-        let graph = frozen::Relations::new(&rows, &self.bodies, self.work.clone(), self.checkpoint);
+        let graph = frozen::Relations::new(
+            &rows,
+            &self.bodies.to_map(),
+            self.work.clone(),
+            self.checkpoint,
+        );
         let duration = elapsed(clock);
         self.profile.build += duration;
         #[cfg(any(test, rdex_x86_validation))]
@@ -831,15 +837,15 @@ pub(super) struct CheckedGraph<'c, 'p> {
     queries: Cell<usize>,
 }
 impl<'c, 'p> CheckedGraph<'c, 'p> {
-    pub fn new(
-        actual: Relations<'c, 'p>,
-        nodes: &Nodes,
-        bodies: &BTreeMap<u32, Body>,
-        round: usize,
-    ) -> Self {
+    pub fn new(actual: Relations<'c, 'p>, nodes: &Nodes, bodies: &Bodies, round: usize) -> Self {
         let fresh = shadow_enabled().then(|| {
             let rows = nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
-            frozen::Relations::new(&rows, bodies, Rc::new(Work::new()), actual.checkpoint())
+            frozen::Relations::new(
+                &rows,
+                &bodies.to_map(),
+                Rc::new(Work::new()),
+                actual.checkpoint(),
+            )
         });
         Self {
             actual,
@@ -1828,7 +1834,7 @@ mod tests {
             },
         );
         nodes.order();
-        let bodies = BTreeMap::new();
+        let bodies = Bodies::default();
         let work = Rc::new(Work::new());
         let mut actual = Relations::empty(work, &checkpoint);
         actual.sync_changed(&nodes, &bodies, &[10], &mut Decoded::default());

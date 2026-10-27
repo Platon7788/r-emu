@@ -1,0 +1,189 @@
+//! Walked bodies in one arena, by node id. A body is built once, by its walk,
+//! straight into the arena: its owner runs, then its instruction geometry in
+//! address order. Nothing is copied afterwards; readers borrow slices.
+//!
+//! Per body, one 64-byte record. Per run, 12 bytes; per instruction start,
+//! 5 bytes. Runs and starts are bounded by the walk's fresh decode bytes
+//! (each run and start covers at least one byte the walk decoded), which
+//! the shared decode allowance bounds; bodies by the walked nodes.
+use super::*;
+
+/// A body's scalar facts and its slices of the arena.
+#[derive(Clone, Copy)]
+struct Record {
+    at: u32,
+    runs: (u32, u32),
+    code: (u32, u32),
+    bad: Option<u32>,
+    bad_rule: Option<&'static str>,
+    self_bad: Option<u32>,
+    cut: bool,
+    bytes: u64,
+}
+
+/// A borrowed body: its owner runs, its instruction starts and flags in
+/// address order (flags: length in the low nibble, 0x10 strong, 0x20 weak),
+/// and the scalar facts its walk found.
+#[derive(Clone, Copy)]
+pub(super) struct BodyRef<'a> {
+    pub owners: &'a [Run],
+    pub starts: &'a [u32],
+    pub flags: &'a [u8],
+    /// A test fixture's own strong subset; `None` derives it from `flags`.
+    pub strong: Option<(&'a [u32], &'a [u8])>,
+    pub bad: Option<u32>,
+    pub bad_rule: Option<&'static str>,
+    pub self_bad: Option<u32>,
+    pub cut: bool,
+    pub bytes: u64,
+}
+impl<'a> BodyRef<'a> {
+    /// Whether an instruction of this body starts at `target` with a path
+    /// flag in `flag`.
+    pub fn entry(&self, target: u32, flag: u8) -> bool {
+        self.starts
+            .binary_search(&target)
+            .is_ok_and(|i| self.flags[i] & flag != 0)
+    }
+    /// The strong instruction starts and flags, in address order.
+    pub fn strong(&self) -> impl Iterator<Item = (u32, u8)> + 'a {
+        let (starts, flags, all) = match self.strong {
+            Some((starts, flags)) => (starts, flags, true),
+            None => (self.starts, self.flags, false),
+        };
+        starts
+            .iter()
+            .zip(flags)
+            .filter(move |&(_, &f)| all || f & 0x10 != 0)
+            .map(|(&at, &f)| (at, f))
+    }
+}
+
+/// The scalar facts a walk finds while it runs.
+#[derive(Default)]
+pub(super) struct Scalars {
+    pub bad: Option<u32>,
+    pub bad_rule: Option<&'static str>,
+    pub self_bad: Option<u32>,
+    pub cut: bool,
+    pub bytes: u64,
+}
+impl Scalars {
+    pub fn bad(&mut self, at: u32, rule: &'static str) {
+        if self.bad.is_none() {
+            self.bad = Some(at);
+            self.bad_rule = Some(rule);
+        }
+    }
+}
+
+#[derive(Default)]
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+pub(super) struct Bodies {
+    /// Per node id: its record, `u32::MAX` while it has no body.
+    by_node: Vec<u32>,
+    records: Vec<Record>,
+    runs: Vec<Run>,
+    starts: Vec<u32>,
+    flags: Vec<u8>,
+    /// Where the body being walked begins in `runs`.
+    open: usize,
+}
+impl Bodies {
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+    /// Start the next body's runs.
+    pub fn begin(&mut self) {
+        self.open = self.runs.len();
+    }
+    /// Extend the open body's last run or add one.
+    pub fn cover(&mut self, lo: u32, hi: u32, tail: bool, weak: bool) {
+        if self.runs.len() > self.open
+            && let Some(last) = self.runs.last_mut()
+            && last.hi == lo
+            && last.tail == tail
+            && last.weak == weak
+        {
+            last.hi = hi;
+        } else {
+            self.runs.push(Run { lo, hi, tail, weak });
+        }
+    }
+    /// Add the open body's next instruction, in address order.
+    pub fn push(&mut self, at: u32, flags: u8) {
+        self.starts.push(at);
+        self.flags.push(flags);
+    }
+    /// Close the open body as node `node`'s, walked from `at`.
+    pub fn finish(&mut self, node: usize, at: u32, scalars: Scalars) {
+        let index = |n: usize| u32::try_from(n).expect("decode-bounded arena");
+        let code_lo = self.records.last().map_or(0, |r| r.code.1);
+        let record = Record {
+            at,
+            runs: (index(self.open), index(self.runs.len())),
+            code: (code_lo, index(self.starts.len())),
+            bad: scalars.bad,
+            bad_rule: scalars.bad_rule,
+            self_bad: scalars.self_bad,
+            cut: scalars.cut,
+            bytes: scalars.bytes,
+        };
+        if self.by_node.len() <= node {
+            self.by_node.resize(node + 1, u32::MAX);
+        }
+        debug_assert_eq!(self.by_node[node], u32::MAX, "a body is walked once");
+        self.by_node[node] = index(self.records.len());
+        self.records.push(record);
+    }
+    fn view(&self, record: &Record) -> BodyRef<'_> {
+        let runs = record.runs.0 as usize..record.runs.1 as usize;
+        let code = record.code.0 as usize..record.code.1 as usize;
+        BodyRef {
+            owners: &self.runs[runs],
+            starts: &self.starts[code.clone()],
+            flags: &self.flags[code],
+            strong: None,
+            bad: record.bad,
+            bad_rule: record.bad_rule,
+            self_bad: record.self_bad,
+            cut: record.cut,
+            bytes: record.bytes,
+        }
+    }
+    /// Node `node`'s body, once walked.
+    pub fn get(&self, node: usize) -> Option<BodyRef<'_>> {
+        let &index = self.by_node.get(node)?;
+        (index != u32::MAX).then(|| self.view(&self.records[index as usize]))
+    }
+    /// Every body's start and view, in walk order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, BodyRef<'_>)> {
+        self.records.iter().map(|r| (r.at, self.view(r)))
+    }
+    /// The owned copies the frozen validation readers take.
+    #[cfg(any(test, rdex_x86_validation))]
+    pub fn to_map(&self) -> BTreeMap<u32, Body> {
+        self.iter()
+            .map(|(at, b)| {
+                let strong: Vec<_> = b.strong().collect();
+                let body = Body {
+                    owners: b.owners.to_vec(),
+                    code: Instructions {
+                        starts: b.starts.to_vec(),
+                        flags: b.flags.to_vec(),
+                    },
+                    strong: Instructions {
+                        starts: strong.iter().map(|s| s.0).collect(),
+                        flags: strong.iter().map(|s| s.1).collect(),
+                    },
+                    bad: b.bad,
+                    bad_rule: b.bad_rule,
+                    self_bad: b.self_bad,
+                    cut: b.cut,
+                    bytes: b.bytes,
+                };
+                (at, body)
+            })
+            .collect()
+    }
+}
