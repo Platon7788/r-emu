@@ -2144,6 +2144,12 @@ impl<'a> Engine<'a, '_, '_> {
         } else {
             body.cut = true;
         }
+        // C1c lever 1: an entry stores `GENERATION_LIMIT` walks; past it the
+        // stamps are forgotten and the count restarts at 1.
+        if self.walk_generation == cache::GENERATION_LIMIT {
+            self.decoded.forget_walks();
+            self.walk_generation = 0;
+        }
         self.walk_generation += 1;
         let generation = self.walk_generation;
         #[cfg(any(test, rdex_x86_validation))]

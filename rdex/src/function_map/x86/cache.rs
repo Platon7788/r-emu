@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn compact_size_and_consumed_fields() {
         assert_eq!(std::mem::size_of::<Facts>(), 16);
-        assert_eq!(std::mem::size_of::<Entry>(), 28);
+        assert_eq!(std::mem::size_of::<Entry>(), 24);
         let base = 0x40_0000u64;
         for bytes in [
             vec![0xe8, 1, 0, 0, 0],
@@ -430,6 +430,46 @@ mod tests {
         decoded.next_round();
         assert!(!decoded.memo(id) && decoded.flags(id) == TABLE_ROOT | R9_KNOWN);
     }
+    /// C1c lever 1: the packed walk state keeps each field to its own bits
+    /// at the extremes of every field, and forgetting the walks restarts
+    /// the count without meeting an old stamp.
+    #[test]
+    fn the_packed_walk_state_keeps_its_fields_apart() {
+        let mut decoded = Decoded::default();
+        let a = decoded.id(0x1000);
+        let b = decoded.id(0x1001);
+        decoded.round = MAX_X86_PROMOTION_ROUNDS as u16;
+        decoded.set_memo(a);
+        assert!(decoded.memo(a) && !decoded.memo(b));
+        assert_eq!(decoded.visit(a, GENERATION_LIMIT, 0, 1 << 15), Some(true));
+        assert_eq!(decoded.geometry(a), u32::MAX);
+        let row = GEOMETRY_NONE as usize - 1;
+        decoded.set_geometry(a, row);
+        assert_eq!(decoded.geometry(a), row as u32);
+        assert_eq!(decoded.visit(a, GENERATION_LIMIT, 1 << 15, 1), None);
+        assert_eq!(decoded.visit(a, GENERATION_LIMIT, 1, 1), Some(false));
+        assert_eq!(decoded.geometry(a), row as u32);
+        assert!(decoded.memo(a));
+        // Untouched: the neighbour and the facts.
+        assert_eq!(decoded.geometry(b), u32::MAX);
+        assert_eq!(
+            decoded.visit(b, GENERATION_LIMIT, 1 << 15, 1 << 15),
+            Some(true)
+        );
+        assert!(decoded.known(a).is_none());
+        // A new walk resets the row and the mask and keeps the memo.
+        assert_eq!(decoded.visit(a, 1, 1 << 15, 1 << 15), Some(true));
+        assert_eq!(decoded.geometry(a), u32::MAX);
+        assert!(decoded.memo(a));
+        decoded.set_geometry(a, 0);
+        // Forgotten, an old stamp equal to the restarted count is not met.
+        decoded.forget_walks();
+        assert_eq!(decoded.visit(a, 1, 1 << 15, 1 << 15), Some(true));
+        assert_eq!(decoded.geometry(a), u32::MAX);
+        assert!(decoded.memo(a));
+        decoded.next_round();
+        assert!(!decoded.memo(a));
+    }
     /// Review L2: a data query whose page is not the hint is answered from
     /// the intervals, not from another page's bits.
     #[test]
@@ -459,14 +499,15 @@ const FIRST_CHUNK: usize = 1 << 10;
 /// pages and entries come from observed RVAs, never declared image/section
 /// counts.
 ///
-/// An entry is 28 bytes (asserted): its facts with, in their spare byte, the
-/// immutable verdict bits (table root, R9, anchor, linked); the walk stamp,
-/// path mask and geometry row of the walk that last visited it; and the
-/// round memo stamp. A visit reads and writes one entry. (Moving the walk
-/// state out to a per-walk table, which made the entry 16 bytes, cost a
-/// hash probe per visit and measured slower.) The entry count is bounded by
-/// the distinct addresses decoded or visited, which the shared decode
-/// allowance and the instruction-work bound already bound.
+/// An entry is 24 bytes (asserted): its facts with, in their spare byte, the
+/// immutable verdict bits (table root, R9, anchor, linked); and one packed
+/// word (C1c lever 1) holding the walk stamp, path mask and geometry row of
+/// the walk that last visited it, and the round memo stamp. A visit reads
+/// and writes one entry. (Moving the walk state out to a per-walk table,
+/// which made the entry 16 bytes, cost a hash probe per visit and measured
+/// slower.) The entry count is bounded by the distinct addresses decoded or
+/// visited, which the shared decode allowance and the instruction-work
+/// bound already bound.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Decoded {
     index: AddressMap<usize>,
@@ -488,16 +529,44 @@ pub(super) struct Decoded {
     /// once (a stamp is set once per round). At most the linked nodes.
     node_memo: Vec<u32>,
 }
-// The u16 round stamp: one advance per promotion round after the first.
-const _: () = assert!(MAX_X86_PROMOTION_ROUNDS < u16::MAX as usize);
 #[derive(Clone, Copy)]
 struct Entry {
     facts: Facts,
-    generation: u32,
-    geometry: u32,
-    memo: u16,
-    mask: u16,
+    /// The walk state and the memo stamp, packed (C1c lever 1): bits 0-15
+    /// the path mask, 16-35 the geometry row (`GEOMETRY_NONE`: none), 36-56
+    /// the walk generation, 57-63 the round memo stamp.
+    state: u64,
 }
+const _: () = assert!(std::mem::size_of::<Entry>() == 24);
+// Each field's width, from the bound on what it holds:
+// - the path mask is the 16 path bits of `DOMINATES`;
+// - the geometry row is the index of a row of one walk's geometry, one row
+//   per fresh instruction, each at least a byte, pushed only after the
+//   fresh-byte guard (`local + 15 <= MAX_FUNCTION_DECODE_BYTES`) passed: at
+//   most 2^20 - 15, below the 20-bit sentinel `GEOMETRY_NONE`;
+// - the walk generation advances once per walk; past `GENERATION_LIMIT`
+//   the cache forgets every stamp (`forget_walks`) and the count restarts;
+// - the memo stamp is the round, 1 to `MAX_X86_PROMOTION_ROUNDS` (64).
+const MASK_BITS: u32 = 16;
+const GEOMETRY_SHIFT: u32 = MASK_BITS;
+const GEOMETRY_BITS: u32 = 20;
+const GENERATION_SHIFT: u32 = GEOMETRY_SHIFT + GEOMETRY_BITS;
+const GENERATION_BITS: u32 = 21;
+const MEMO_SHIFT: u32 = GENERATION_SHIFT + GENERATION_BITS;
+const MEMO_BITS: u32 = 7;
+const _: () = assert!(MEMO_SHIFT + MEMO_BITS == 64);
+/// The geometry field of an entry no row of the current walk holds.
+const GEOMETRY_NONE: u64 = (1 << GEOMETRY_BITS) - 1;
+const _: () = assert!(MAX_FUNCTION_DECODE_BYTES as u64 - 15 < GEOMETRY_NONE);
+/// The largest walk generation an entry stores.
+pub(super) const GENERATION_LIMIT: u32 = (1 << GENERATION_BITS) - 1;
+const _: () = assert!(MAX_X86_PROMOTION_ROUNDS < 1 << MEMO_BITS);
+/// A field's bits in the packed word.
+const fn field(shift: u32, bits: u32) -> u64 {
+    ((1 << bits) - 1) << shift
+}
+/// A new entry's word: no walk, no row, no mask, no memo.
+const STATE_NEW: u64 = GEOMETRY_NONE << GEOMETRY_SHIFT;
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Page {
     page: u32,
@@ -613,12 +682,12 @@ impl Decoded {
         self.node_memo.clear();
     }
     pub fn memo(&self, id: usize) -> bool {
-        self.entry(id).memo == self.round
+        self.entry(id).state >> MEMO_SHIFT == u64::from(self.round)
     }
     pub fn set_memo(&mut self, id: usize) {
-        let round = self.round;
+        let round = u64::from(self.round);
         let entry = self.entry_mut(id);
-        entry.memo = round;
+        entry.state = (entry.state & !field(MEMO_SHIFT, MEMO_BITS)) | (round << MEMO_SHIFT);
         if entry.facts.verdict & LINKED != 0 {
             // Unreachable panic: `link` inserts the link before it sets
             // `LINKED`, and no link is ever removed.
@@ -898,10 +967,7 @@ impl Decoded {
         self.entry_capacity += growth;
         self.chunks[id / CHUNK].push(Entry {
             facts: unknown,
-            generation: 0,
-            geometry: u32::MAX,
-            memo: 0,
-            mask: 0,
+            state: STATE_NEW,
         });
         self.len += 1;
         // Unreachable: one entry per distinct RVA, at most X of them backed
@@ -933,27 +999,55 @@ impl Decoded {
     }
     /// Record a visit of entry `id` in walk `generation`; `None` when an
     /// earlier visit of this walk dominates it, else whether it is the first.
+    /// `generation` is at most `GENERATION_LIMIT` (`forget_walks`).
     pub fn visit(&mut self, id: usize, generation: u32, dominates: u16, bit: u16) -> Option<bool> {
+        debug_assert!(generation != 0 && generation <= GENERATION_LIMIT);
         let entry = self.entry_mut(id);
-        if entry.generation != generation {
-            entry.generation = generation;
-            entry.mask = 0;
-            entry.geometry = u32::MAX;
+        let mut state = entry.state;
+        let walk = u64::from(generation) << GENERATION_SHIFT;
+        if state & field(GENERATION_SHIFT, GENERATION_BITS) != walk {
+            // A new walk: its stamp, no row and no path yet; the memo stays.
+            state = (state & field(MEMO_SHIFT, MEMO_BITS)) | walk | STATE_NEW;
         }
-        if entry.mask & dominates != 0 {
+        let mask = state as u16;
+        if mask & dominates != 0 {
+            entry.state = state;
             return None;
         }
-        let fresh = entry.mask == 0;
-        entry.mask |= bit;
-        Some(fresh)
+        entry.state = state | u64::from(bit);
+        Some(mask == 0)
     }
+    /// The geometry row of entry `id` in the walk that last visited it,
+    /// `u32::MAX` when it has none.
     pub fn geometry(&self, id: usize) -> u32 {
-        self.entry(id).geometry
+        let row = (self.entry(id).state >> GEOMETRY_SHIFT) & GEOMETRY_NONE;
+        if row == GEOMETRY_NONE {
+            u32::MAX
+        } else {
+            row as u32
+        }
     }
     pub fn set_geometry(&mut self, id: usize, position: usize) {
         // Unreachable: a walk's geometry holds one row per fresh instruction,
-        // at most MAX_FUNCTION_DECODE_BYTES (1 MiB) rows.
-        self.entry_mut(id).geometry =
-            u32::try_from(position).expect("one-function instruction bound");
+        // pushed only past the fresh-byte guard: at most 2^20 - 14 rows, so
+        // every index is below the sentinel (asserted at `GEOMETRY_NONE`).
+        let row = u64::try_from(position)
+            .ok()
+            .filter(|&row| row < GEOMETRY_NONE)
+            .expect("one-function instruction bound");
+        let entry = self.entry_mut(id);
+        entry.state =
+            (entry.state & !field(GEOMETRY_SHIFT, GEOMETRY_BITS)) | (row << GEOMETRY_SHIFT);
+    }
+    /// Forget every entry's walk stamp, so the next walk count restarts at
+    /// 1 without meeting an old stamp (C1c lever 1): the generation field
+    /// holds `GENERATION_LIMIT` walks. Rows and masks are reset with the
+    /// stamp at a stamp's next visit, so the stamp alone is cleared.
+    pub fn forget_walks(&mut self) {
+        for chunk in &mut self.chunks {
+            for entry in chunk {
+                entry.state &= !field(GENERATION_SHIFT, GENERATION_BITS);
+            }
+        }
     }
 }
