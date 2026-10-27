@@ -196,6 +196,97 @@ impl Body {
     }
 }
 
+/// What the retained-bytes ceiling counts (C1 part 2), by kind: each a
+/// current value in bytes, replaced at its charge points, never a running
+/// total. Vec-backed structures are counted by their capacity, and grown
+/// only after their charge was admitted; the rest by per-unit weights.
+#[derive(Clone, Copy)]
+enum Held {
+    /// The decode cache: entry chunks and page records by capacity, each
+    /// page's 1 KiB id box and its index slot (`INDEX_SLOT_BYTES`).
+    Decode,
+    /// The body arena, by capacity: runs, instruction starts and flags, the
+    /// 64-byte records and the per-node index.
+    Bodies,
+    /// The reused walk stack and geometry buffer, by capacity.
+    Walk,
+    /// Proposals by capacity, and `SUPPORT_EDGE_BYTES` per proposal.
+    Proposals,
+    /// The containment index of the last sync: rows by weight, chain heads
+    /// by capacity. Replaced on every rebuild, zero once released.
+    Relations,
+    /// `SLOT_BYTES` per dispatch slot read, `JUMP_BYTES` per jump row.
+    Dispatch,
+    /// `NODE_BYTES` per node.
+    Nodes,
+    /// The relocation sites and their code bits, by capacity.
+    Relocations,
+}
+const HELD_KINDS: usize = 8;
+/// Weights for what is not counted by capacity (C1 part 2, the review's Q5).
+/// A chain row: its 8-byte `(owner, next)` row and the owner's 5-byte strong
+/// copy.
+const CHAIN_BYTES: u64 = 13;
+/// A span: 12 bytes and a 4-byte prefix maximum, the owner's 8-byte range
+/// copy and at most one 8-byte inside run.
+const SPAN_BYTES: u64 = 32;
+/// A conflict: a tree entry and a reverse link.
+const CONFLICT_BYTES: u64 = 48;
+/// An indexed owner's record: five vector headers and its tree slot.
+const OWNER_BYTES: u64 = 192;
+/// A decode page's index slot: a 16-byte key and value with its control
+/// byte, at the hash table's lowest load after it grows (7/16).
+const INDEX_SLOT_BYTES: u64 = 40;
+/// A proposal's support edges, outgoing and incoming, with growth slack.
+const SUPPORT_EDGE_BYTES: u64 = 16;
+/// A dispatch slot read: its slot-cache entry at the lowest load (30
+/// bytes), its consumed-slot mark, journal entry and data interval.
+const SLOT_BYTES: u64 = 56;
+/// A jump row: its cache entry at the lowest load (40 bytes) and its table
+/// in the seen set.
+const JUMP_BYTES: u64 = 48;
+/// A node, beyond its body record (in `Held::Bodies`): its row and address
+/// index (96), support and reach state (80), views (48), the cached local
+/// judgement (32), its R3 row (32), its R4 row and link (32), its first
+/// proposing site (4) and its places in the index's sets (32).
+const NODE_BYTES: u64 = 356;
+
+/// What the walk stack, of `pending` entries' capacity, and the geometry
+/// buffer, of `geometry` rows', hold (`Held::Walk`).
+fn walk_bytes(pending: usize, geometry: usize) -> u64 {
+    use std::mem::size_of;
+    (pending * size_of::<(u32, bool, bool, bool, bool)>() + geometry * size_of::<(u32, u8)>())
+        as u64
+}
+/// Room on the walk stack for `n` more entries (C1 part 2): a stack without
+/// it doubles, or grows to fit them, only when the ceiling admits what it
+/// and the geometry buffer, of `geometry` rows' capacity, would then hold.
+fn walk_room(
+    work: &Work,
+    pending: &mut Vec<(u32, bool, bool, bool, bool)>,
+    geometry: usize,
+    n: usize,
+) -> bool {
+    if pending.capacity() - pending.len() >= n {
+        return true;
+    }
+    let capacity = (pending.capacity() * 2).max(pending.len() + n).max(16);
+    if !work.hold(Held::Walk, walk_bytes(capacity, geometry)) {
+        return false;
+    }
+    pending.reserve_exact(capacity - pending.len());
+    true
+}
+
+/// The capacity a full vector of `len` grows to: double, at least 4.
+fn grown(len: usize, capacity: usize) -> usize {
+    if len < capacity {
+        capacity
+    } else {
+        (capacity * 2).max(len + 1).max(4)
+    }
+}
+
 /// Independent limits for repeated instruction work and relation-entry visits.
 /// Values are calibrated from the complete development maximum, then multiplied
 /// by four, and follow the image's decode budget (`Work::for_budget`). No
@@ -236,6 +327,13 @@ struct Work {
     /// The executable bytes the image backs, which the allowance was set
     /// from.
     backed: Backed,
+    /// The retained-bytes ceiling (C1 part 2): the bytes held now, by kind,
+    /// their sum, its peak, and the absolute limit on the sum.
+    held: [Cell<u64>; HELD_KINDS],
+    held_total: Cell<u64>,
+    held_peak: Cell<u64>,
+    held_limit: u64,
+    held_cut: Cell<bool>,
     /// The first invariant check that failed (review M3): a local cut in a
     /// release build, never a panic of the host.
     invariant: Cell<Option<&'static str>>,
@@ -264,8 +362,30 @@ impl Work {
             cache_entry_cut: Cell::new(false),
             cache_page_cut: Cell::new(false),
             backed: Backed::default(),
+            held: Default::default(),
+            held_total: Cell::new(0),
+            held_peak: Cell::new(0),
+            held_limit: crate::limits::MAX_X86_RETAINED_BYTES,
+            held_cut: Cell::new(false),
             invariant: Cell::new(None),
         }
+    }
+    /// Set what `kind` holds to `bytes` (C1 part 2), unless that would grow
+    /// the counted sum past the ceiling: then a local cut, named in PE0370,
+    /// and the old value stays, for the caller does not grow. A release is
+    /// always taken.
+    fn hold(&self, kind: Held, bytes: u64) -> bool {
+        let slot = &self.held[kind as usize];
+        let total = self.held_total.get() - slot.get() + bytes;
+        if bytes > slot.get() && total > self.held_limit {
+            self.cut.set(true);
+            self.held_cut.set(true);
+            return false;
+        }
+        slot.set(bytes);
+        self.held_total.set(total);
+        self.held_peak.set(self.held_peak.get().max(total));
+        true
     }
     /// The production limits for `image`, whose decode budget is
     /// `byte_limit`: [`for_budget`](Self::for_budget), and the decode-cache
@@ -407,25 +527,29 @@ impl Work {
         }
     }
     /// Admit a new decode entry at `at`, and a new page with it when
-    /// `new_page`: free at a backed RVA, else within the allowance. A
-    /// refusal is a local cut, named by its own flag.
-    fn admit_entry(&self, at: u32, new_page: bool) -> bool {
-        if self.backed.contains(at) {
-            return true;
-        }
-        if self.unbacked_entries.get() >= self.cache_entry_limit {
+    /// `new_page`, after which the cache would hold `bytes`: at a backed RVA
+    /// free of the allowance, else within it; and within the retained-bytes
+    /// ceiling. A refusal is a local cut, named by its own flag.
+    fn admit_entry(&self, at: u32, new_page: bool, bytes: u64) -> bool {
+        let unbacked = !self.backed.contains(at);
+        if unbacked && self.unbacked_entries.get() >= self.cache_entry_limit {
             self.cut.set(true);
             self.cache_entry_cut.set(true);
             return false;
         }
-        if new_page && self.unbacked_pages.get() >= self.cache_page_limit {
+        if unbacked && new_page && self.unbacked_pages.get() >= self.cache_page_limit {
             self.cut.set(true);
             self.cache_page_cut.set(true);
             return false;
         }
-        self.unbacked_entries.set(self.unbacked_entries.get() + 1);
-        self.unbacked_pages
-            .set(self.unbacked_pages.get() + usize::from(new_page));
+        if !self.hold(Held::Decode, bytes) {
+            return false;
+        }
+        if unbacked {
+            self.unbacked_entries.set(self.unbacked_entries.get() + 1);
+            self.unbacked_pages
+                .set(self.unbacked_pages.get() + usize::from(new_page));
+        }
         true
     }
     /// Whether one more item fits beside the `held` already stored, under
@@ -619,6 +743,156 @@ impl Backed {
     }
 }
 
+/// The image's HIGHLOW relocation sites (C1 part 2), built straight from
+/// the relocation blocks: one bit per byte the image holds, and a sorted
+/// list of the sites in zero fill (4 bytes each). It replaces a sorted site
+/// vector and an ordered set, about 16 to 24 bytes per site; a site
+/// answers exactly as it did there.
+#[derive(Default)]
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+struct Sites {
+    /// `(lo, hi, first word)` per stretch of held bytes, ascending and
+    /// disjoint, touching pieces joined.
+    stretches: Vec<(u32, u32, usize)>,
+    words: Vec<u64>,
+    /// Sites in no stretch, ascending and distinct.
+    outside: Vec<u32>,
+    count: u64,
+}
+impl Sites {
+    /// The stretches of `image`'s held bytes, with room for their bits
+    /// counted but not yet made: [`fill`](Self::fill) makes it.
+    fn over(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Self {
+        let mut stretches: Vec<(u32, u32, usize)> = Vec::new();
+        let mut stride = checkpoint.stride(cancel::PER_ITEM);
+        for (at, bytes) in image.image().runs(0..image.image().len()) {
+            if stride.tick() {
+                break;
+            }
+            let (lo, hi) = (at as u32, (at + bytes.len()) as u32);
+            match stretches.last_mut() {
+                Some(last) if last.1 == lo => last.1 = hi,
+                _ => stretches.push((lo, hi, 0)),
+            }
+        }
+        let mut next = 0;
+        for stretch in &mut stretches {
+            stretch.2 = next;
+            next += (stretch.1 - stretch.0).div_ceil(64) as usize;
+        }
+        Self {
+            stretches,
+            words: Vec::new(),
+            outside: Vec::new(),
+            count: 0,
+        }
+    }
+    /// The words the bits take, before they are made.
+    fn word_count(&self) -> usize {
+        self.stretches.last().map_or(0, |&(lo, hi, first)| {
+            first + (hi - lo).div_ceil(64) as usize
+        })
+    }
+    /// Make the bits and set every HIGHLOW site of `blocks`.
+    fn fill(
+        &mut self,
+        blocks: Vec<crate::pe_relocations::RelocationBlock>,
+        stride: &mut Stride<'_, '_>,
+    ) {
+        self.words = vec![0; self.word_count()];
+        'blocks: for block in blocks {
+            for (kind, offset) in block.entries {
+                if stride.tick() {
+                    break 'blocks;
+                }
+                if kind == 3
+                    && let Some(site) = block.page_rva.checked_add(u32::from(offset))
+                {
+                    self.insert(site);
+                }
+            }
+        }
+        self.outside.sort_unstable();
+        self.outside.dedup();
+        self.count += self.outside.len() as u64;
+    }
+    fn stretch(&self, site: u32) -> Option<&(u32, u32, usize)> {
+        let i = self.stretches.partition_point(|s| s.1 <= site);
+        self.stretches.get(i).filter(|s| s.0 <= site)
+    }
+    fn insert(&mut self, site: u32) {
+        match self.stretch(site).copied() {
+            Some((lo, _, first)) => {
+                let n = (site - lo) as usize;
+                let word = &mut self.words[first + n / 64];
+                if *word & (1 << (n % 64)) == 0 {
+                    *word |= 1 << (n % 64);
+                    self.count += 1;
+                }
+            }
+            None => self.outside.push(site),
+        }
+    }
+    fn contains(&self, site: &u32) -> bool {
+        match self.stretch(*site) {
+            Some(&(lo, _, first)) => {
+                let n = (site - lo) as usize;
+                self.words[first + n / 64] & (1 << (n % 64)) != 0
+            }
+            None => self.outside.binary_search(site).is_ok(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+    /// The lowest site at or above `from`: the sites in ascending order,
+    /// one call each, with no copy of them.
+    fn next_from(&self, from: u32) -> Option<u32> {
+        let mut held = None;
+        let mut i = self.stretches.partition_point(|s| s.1 <= from);
+        while let Some(&(lo, hi, first)) = self.stretches.get(i) {
+            let n = from.saturating_sub(lo) as usize;
+            let last = first + (hi - lo).div_ceil(64) as usize;
+            let mut w = first + n / 64;
+            let mut word = self.words[w] & (!0u64 << (n % 64));
+            loop {
+                if word != 0 {
+                    held = Some(lo + ((w - first) * 64) as u32 + word.trailing_zeros());
+                    break;
+                }
+                w += 1;
+                if w == last {
+                    break;
+                }
+                word = self.words[w];
+            }
+            if held.is_some() {
+                break;
+            }
+            i += 1;
+        }
+        let outside = self
+            .outside
+            .get(self.outside.partition_point(|&s| s < from))
+            .copied();
+        match (held, outside) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    /// The bytes it holds, from its capacities.
+    fn bytes(&self) -> u64 {
+        (self.stretches.capacity() * std::mem::size_of::<(u32, u32, usize)>()
+            + self.words.capacity() * 8
+            + self.outside.capacity() * 4) as u64
+    }
+}
+impl seh::RelocationSites for Sites {
+    fn contains(&self, site: &u32) -> bool {
+        Sites::contains(self, site)
+    }
+}
+
 /// One live bit per present executable byte: the HIGHLOW site. Holes do not
 /// allocate SizeOfImage bytes. The round decode memo is a stamp in the decode
 /// cache, so no per-round clear of these words is needed.
@@ -627,8 +901,11 @@ struct Bits {
     runs: Vec<(u32, u32, Vec<u64>)>,
 }
 impl Bits {
-    fn new(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Self {
-        let mut runs = Vec::new();
+    /// The code runs, `(lo, hi)`, each at most 64 KiB, whose bits
+    /// [`new`](Self::new) makes: one chunk per piece, so a large section
+    /// cannot hide a long fill.
+    fn chunks(image: &PeImage, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u32)> {
+        let mut chunks = Vec::new();
         let mut stride = checkpoint.stride(cancel::PER_ITEM);
         for section in image.sections() {
             if !image.is_code_rva(section.rva) {
@@ -641,20 +918,35 @@ impl Bits {
                 if stride.tick() {
                     break;
                 }
-                // Chunk allocation so a large section cannot hide a long fill.
                 for offset in (0..bytes.len()).step_by(64 * 1024) {
                     if stride.tick() {
                         break;
                     }
                     let len = (bytes.len() - offset).min(64 * 1024);
-                    runs.push((
-                        (at + offset) as u32,
-                        (at + offset + len) as u32,
-                        vec![0; len.div_ceil(64)],
-                    ));
+                    chunks.push(((at + offset) as u32, (at + offset + len) as u32));
                 }
             }
         }
+        chunks
+    }
+    /// The bytes it holds, by capacity.
+    fn bytes(&self) -> u64 {
+        let words: usize = self.runs.iter().map(|r| r.2.capacity()).sum();
+        (self.runs.capacity() * std::mem::size_of::<(u32, u32, Vec<u64>)>() + words * 8) as u64
+    }
+    /// The bytes [`new`](Self::new) holds for `chunks`.
+    fn bytes_for(chunks: &[(u32, u32)]) -> u64 {
+        let words: usize = chunks
+            .iter()
+            .map(|&(lo, hi)| (hi - lo).div_ceil(64) as usize)
+            .sum();
+        (chunks.len() * std::mem::size_of::<(u32, u32, Vec<u64>)>() + words * 8) as u64
+    }
+    fn new(chunks: Vec<(u32, u32)>) -> Self {
+        let mut runs: Vec<_> = chunks
+            .into_iter()
+            .map(|(lo, hi)| (lo, hi, vec![0; (hi - lo).div_ceil(64) as usize]))
+            .collect();
         runs.sort_unstable_by_key(|r| r.0);
         Self { runs }
     }
@@ -857,7 +1149,7 @@ struct Engine<'a, 'c, 'p> {
     /// Per node id, its immutable R2/R3 inputs once proposed.
     r3: Vec<Option<R3Row>>,
     /// Validated HIGHLOW sites, including read-only metadata fields.
-    reloc: BTreeSet<u32>,
+    reloc: Sites,
     /// Whether the image permits promotion in the I386 domain.
     has_reloc: bool,
     /// Only HIGHLOW bits over present executable bytes.
@@ -1076,7 +1368,7 @@ impl<'a> Engine<'a, '_, '_> {
     fn entry_id(&mut self, at: u32) -> Option<usize> {
         let work = &self.work;
         self.decoded
-            .try_id(at, |new_page| work.admit_entry(at, new_page))
+            .try_id(at, |new_page, bytes| work.admit_entry(at, new_page, bytes))
     }
     /// The memo/budget gate and the shared charge of one instruction whose
     /// work unit was already taken; `id` is the decode entry of `at`.
@@ -1242,7 +1534,8 @@ impl<'a> Engine<'a, '_, '_> {
                         self.table_slot_reads,
                         self.work.slot_limit,
                         &self.work.slot_cut,
-                    ) {
+                    ) || !self.hold_dispatch(1, 0)
+                    {
                         return (entries, true);
                     }
                     self.table_slot_reads += 1;
@@ -1330,10 +1623,10 @@ impl<'a> Engine<'a, '_, '_> {
     }
     fn facts(&mut self) {
         let mut referenced = Vec::new();
-        // One u32 per relocation site, released after the scan: a tree range
-        // search per site cost more than the copy.
-        let sites: Vec<u32> = self.reloc.iter().copied().collect();
-        for &site in &sites {
+        // The sites in ascending order straight from the bitset: no copy.
+        let mut from = Some(0);
+        while let Some(site) = from.and_then(|from| self.reloc.next_from(from)) {
+            from = site.checked_add(1);
             if self.stride.tick() || self.budget.left < 15 || self.work.cut.get() {
                 break;
             }
@@ -1365,7 +1658,6 @@ impl<'a> Engine<'a, '_, '_> {
                 }
             }
         }
-        drop(sites);
         // The ordered set's iteration order, without a tree.
         referenced.sort_unstable();
         referenced.dedup();
@@ -1538,11 +1830,20 @@ impl<'a> Engine<'a, '_, '_> {
             (Vec::new(), false)
         }
     }
+    /// Room for `slots` more dispatch slot reads and `jumps` more jump rows
+    /// within the retained-bytes ceiling (C1 part 2).
+    fn hold_dispatch(&self, slots: u64, jumps: u64) -> bool {
+        self.work.hold(
+            Held::Dispatch,
+            (self.table_slot_reads + slots) * SLOT_BYTES
+                + (self.jumps.len() as u64 + jumps) * JUMP_BYTES,
+        )
+    }
     /// One node lookup per call site. An existing node that this proposal
     /// does not edit is not journaled: no journal consumer reads a proposal
     /// through the node (support reads the proposal list itself).
-    /// `false` when the proposal bound refused it (a local cut): the call is
-    /// then not proposed at all, and no node or row is made for it.
+    /// `false` when the proposal bound or the retained-bytes ceiling refused
+    /// it (a local cut): the call is then not proposed.
     fn propose(&mut self, owner: u32, owner_id: u32, target: u32, site: u32) -> bool {
         if !self.image.is_code_rva(target) {
             return true;
@@ -1562,6 +1863,13 @@ impl<'a> Engine<'a, '_, '_> {
                 return true;
             }
             None => {
+                // C1 part 2: a node is made only within the ceiling.
+                if !self
+                    .work
+                    .hold(Held::Nodes, (self.nodes.len() as u64 + 1) * NODE_BYTES)
+                {
+                    return false;
+                }
                 self.nodes.insert(target, Node::default());
                 self.nodes.len() - 1
             }
@@ -1634,6 +1942,17 @@ impl<'a> Engine<'a, '_, '_> {
             node.rule = Some("R3");
             return true;
         }
+        // C1 part 2: the proposal and its support edges within the ceiling.
+        let capacity = grown(self.proposals.len(), self.proposals.capacity());
+        if !self.work.hold(
+            Held::Proposals,
+            capacity as u64 * std::mem::size_of::<Proposal>() as u64
+                + (self.proposals.len() as u64 + 1) * SUPPORT_EDGE_BYTES,
+        ) {
+            return false;
+        }
+        self.proposals
+            .reserve_exact(capacity - self.proposals.len());
         self.proposals.push(Proposal {
             owner,
             target,
@@ -1655,13 +1974,17 @@ impl<'a> Engine<'a, '_, '_> {
         // The stack's storage is reused across walks.
         let mut pending = std::mem::take(&mut self.walk_pending);
         pending.clear();
-        pending.push((start, false, false, false, true));
+        let mut geometry = std::mem::take(&mut self.walk_geometry);
+        geometry.clear();
+        if walk_room(&self.work, &mut pending, geometry.capacity(), 1) {
+            pending.push((start, false, false, false, true));
+        } else {
+            body.cut = true;
+        }
         self.walk_generation += 1;
         let generation = self.walk_generation;
         #[cfg(any(test, rdex_x86_validation))]
         let mut expected_visited = BTreeMap::<u32, u16>::new();
-        let mut geometry = std::mem::take(&mut self.walk_geometry);
-        geometry.clear();
         let mut local = 0u64;
         while let Some((mut at, mut tail, mut weak, mut after_call, mut strong)) = pending.pop() {
             loop {
@@ -1771,8 +2094,16 @@ impl<'a> Engine<'a, '_, '_> {
                 if geometry_index == u32::MAX && geometry.len() == geometry.capacity() {
                     // One row per fresh instruction of this walk, so at most
                     // MAX_FUNCTION_DECODE_BYTES rows (review M3: stated in
-                    // limits.rs, not charged to the relation entries).
+                    // limits.rs, not charged to the relation entries; C1
+                    // part 2: grown within the retained-bytes ceiling).
                     let capacity = geometry.capacity().max(2).saturating_mul(2);
+                    if !self
+                        .work
+                        .hold(Held::Walk, walk_bytes(pending.capacity(), capacity))
+                    {
+                        body.cut = true;
+                        break;
+                    }
                     geometry.reserve_exact(capacity - geometry.len());
                 }
                 if geometry_index == u32::MAX {
@@ -1781,7 +2112,14 @@ impl<'a> Engine<'a, '_, '_> {
                 } else {
                     geometry[geometry_index as usize].1 |= flags;
                 }
-                self.bodies.cover(at, next, tail, weak);
+                let work = &self.work;
+                if !self
+                    .bodies
+                    .cover(at, next, tail, weak, |bytes| work.hold(Held::Bodies, bytes))
+                {
+                    body.cut = true;
+                    break;
+                }
                 if i.mnemonic() == Mnemonic::Hlt {
                     break;
                 }
@@ -1790,6 +2128,15 @@ impl<'a> Engine<'a, '_, '_> {
                 } else {
                     (Vec::new(), false)
                 };
+                if !walk_room(
+                    &self.work,
+                    &mut pending,
+                    geometry.capacity(),
+                    funclets.len(),
+                ) {
+                    body.cut = true;
+                    break;
+                }
                 for target in funclets {
                     // P2: each pushed target is one relation unit, as each
                     // dispatch slot followed is, so a FuncInfo with many
@@ -1852,6 +2199,10 @@ impl<'a> Engine<'a, '_, '_> {
                     }
                     FlowControl::ConditionalBranch => {
                         if let Some(target) = i.near() {
+                            if !walk_room(&self.work, &mut pending, geometry.capacity(), 1) {
+                                body.cut = true;
+                                break;
+                            }
                             pending.push((target, tail, weak, after_call, false));
                         }
                         strong = false;
@@ -1867,10 +2218,19 @@ impl<'a> Engine<'a, '_, '_> {
                             }
                             tail = true;
                         }
+                        if !walk_room(&self.work, &mut pending, geometry.capacity(), 1) {
+                            body.cut = true;
+                            break;
+                        }
                         pending.push((target, tail, weak, after_call, false));
                         break;
                     }
                     FlowControl::IndirectBranch => {
+                        // A new jump adds one row (C1 part 2).
+                        if !self.jumps.contains_key(&at) && !self.hold_dispatch(0, 1) {
+                            body.cut = true;
+                            break;
+                        }
                         if !self.jumps.contains_key(&at) {
                             let site = at.saturating_add(offsets.displacement_offset() as u32);
                             let table = (i.memory_index_scale() == 4
@@ -1894,6 +2254,17 @@ impl<'a> Engine<'a, '_, '_> {
                             );
                         }
                         if let Some(Some(mut jump)) = self.jumps.get(&at).copied() {
+                            // A replay pushes its prefix; a first read at
+                            // most a whole table.
+                            let most = if jump.complete {
+                                jump.len as usize
+                            } else {
+                                MAX_X86_JUMP_TABLE_ENTRIES
+                            };
+                            if !walk_room(&self.work, &mut pending, geometry.capacity(), most) {
+                                body.cut = true;
+                                break;
+                            }
                             let (entries, cut) = self.dispatch(&mut jump, |target| {
                                 pending.push((target, false, weak, after_call, false));
                             });
@@ -1943,7 +2314,14 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 previous_end = Some(end);
             }
-            self.bodies.push(at, flags);
+            let work = &self.work;
+            if !self
+                .bodies
+                .push(at, flags, |bytes| work.hold(Held::Bodies, bytes))
+            {
+                body.cut = true;
+                break;
+            }
         }
         self.peak_walk = self.peak_walk.max(local);
         body.bytes = local;
@@ -1987,6 +2365,11 @@ impl<'a> Engine<'a, '_, '_> {
         }
         pending.clear();
         pending.shrink_to(WALK_PENDING_RETAINED);
+        // A release: what the stack keeps between walks.
+        self.work.hold(
+            Held::Walk,
+            walk_bytes(pending.capacity(), self.walk_geometry.capacity()),
+        );
         self.walk_pending = pending;
         // Review M3: a second walk of a node is refused (its rows dropped),
         // never stored over the first; so is a walk with no node.
@@ -1997,8 +2380,12 @@ impl<'a> Engine<'a, '_, '_> {
                 } else {
                     u32::MAX as usize
                 };
-                let stored = self.bodies.finish(id, start, body, limit);
-                self.work.verdict(stored, Invariant::ArenaIndex);
+                let work = &self.work;
+                let finished = self.bodies.finish(id, start, body, limit, |bytes| {
+                    work.hold(Held::Bodies, bytes)
+                });
+                self.work
+                    .verdict(finished != bodies::Finish::Overflow, Invariant::ArenaIndex);
             }
             _ => self.bodies.discard(),
         }
@@ -2514,6 +2901,11 @@ fn discover_with_work(
         if stride.tick() {
             break;
         }
+        // C1 part 2: a root is a node within the retained-bytes ceiling; a
+        // refusal is the named local cut, and no round runs after it.
+        if !work.hold(Held::Nodes, (nodes.len() as u64 + 1) * NODE_BYTES) {
+            break;
+        }
         nodes.insert(
             at,
             Node {
@@ -2524,41 +2916,49 @@ fn discover_with_work(
         );
     }
     nodes.seal_roots();
-    let mut sites = Vec::new();
     let read = relocation_blocks(image);
     let readable = read.is_ok();
     let (blocks, notes) = read.unwrap_or_default();
     let degraded = notes
         .iter()
         .any(|n| Refusal::from(n.clone()).severity >= diagnostics::Severity::Degraded);
-    for block in blocks {
-        for (kind, offset) in block.entries {
+    // C1 part 2: the sites go straight from the blocks into a bitset over
+    // the held bytes, and its bits and the code bits are made only within
+    // the retained-bytes ceiling (their sizes are known before).
+    let mut reloc = Sites::over(image, checkpoint);
+    let chunks = Bits::chunks(image, checkpoint);
+    let made = work.hold(
+        Held::Relocations,
+        reloc.bytes() + reloc.word_count() as u64 * 8 + Bits::bytes_for(&chunks),
+    );
+    // Refused, the round loop never starts; the domain still says whether
+    // the image has HIGHLOW sites.
+    let any_highlow = !made
+        && blocks
+            .iter()
+            .any(|block| block.entries.iter().any(|&(kind, _)| kind == 3));
+    let mut bits = Bits::new(if made { chunks } else { Vec::new() });
+    if made {
+        reloc.fill(blocks, &mut stride);
+        // The sites in zero fill, known only now, by their capacity.
+        work.hold(Held::Relocations, reloc.bytes() + bits.bytes());
+        let mut at = 0;
+        while let Some(site) = reloc.next_from(at) {
             if stride.tick() {
                 break;
             }
-            if kind == 3
-                && let Some(site) = block.page_rva.checked_add(u32::from(offset))
-            {
-                sites.push(site);
-            }
+            bits.set(site);
+            let Some(next) = site.checked_add(1) else {
+                break;
+            };
+            at = next;
         }
     }
-    // One sort, then a bulk build of the ordered set: no per-site tree insert.
-    sites.sort_unstable();
-    sites.dedup();
-    let reloc: BTreeSet<u32> = sites.into_iter().collect();
     let has_reloc = readable
         && !degraded
         && !image.relocations_are_stripped()
         && image.data_directory(5).is_some()
-        && !reloc.is_empty();
-    let mut bits = Bits::new(image, checkpoint);
-    for &site in &reloc {
-        if stride.tick() {
-            break;
-        }
-        bits.set(site);
-    }
+        && (!reloc.is_empty() || any_highlow);
     let mut e = Engine {
         #[cfg(any(test, rdex_x86_validation))]
         round_profile: validation::RoundProfile::new(),
@@ -3095,6 +3495,12 @@ fn discover_with_work(
             e.rounds_cut,
         ),
         ("scc_work", e.scc_used, e.scc_limit, e.scc_cut),
+        (
+            "retained_bytes",
+            e.work.held_peak.get(),
+            e.work.held_limit,
+            e.work.held_cut.get(),
+        ),
     ] {
         usage
             .bounds
@@ -3213,7 +3619,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; invariant check failed={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; MAX_X86_RETAINED_BYTES={}: peak {}, cut={}; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,
@@ -3245,6 +3651,9 @@ impl Engine<'_, '_, '_> {
             self.work.cache_page_cut.get(),
             self.decoded.len(),
             self.decoded.pages(),
+            self.work.held_limit,
+            self.work.held_peak.get(),
+            self.work.held_cut.get(),
             self.work.invariant.get().unwrap_or("none")
         );
         let mut failures = Vec::new();

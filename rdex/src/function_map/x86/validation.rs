@@ -59,6 +59,8 @@ pub(super) struct RoundTrace {
     /// and pages.
     pub retained: u64,
     pub decode: (usize, usize),
+    /// What the retained-bytes ceiling counts at the boundary (C1 part 2).
+    pub held: u64,
 }
 #[cfg(test)]
 std::thread_local! {
@@ -88,6 +90,42 @@ pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<RoundTrace>) {
 }
 #[cfg(test)]
 pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
+    // C1 part 2, at every round boundary of every test: what the ceiling
+    // counts is what the structures counted by capacity hold, and the sum
+    // is its terms'.
+    let held = |kind: Held| e.work.held[kind as usize].get();
+    assert_eq!(
+        held(Held::Decode),
+        e.decoded.held_bytes(),
+        "counted decode bytes"
+    );
+    assert_eq!(held(Held::Bodies), e.bodies.held(), "counted body bytes");
+    assert_eq!(
+        held(Held::Walk),
+        walk_bytes(e.walk_pending.capacity(), e.walk_geometry.capacity()),
+        "counted walk bytes"
+    );
+    assert_eq!(
+        held(Held::Proposals),
+        (e.proposals.capacity() * std::mem::size_of::<Proposal>()) as u64
+            + e.proposals.len() as u64 * SUPPORT_EDGE_BYTES,
+        "counted proposal bytes"
+    );
+    assert_eq!(held(Held::Nodes), e.nodes.len() as u64 * NODE_BYTES);
+    assert_eq!(
+        held(Held::Dispatch),
+        e.table_slot_reads * SLOT_BYTES + e.jumps.len() as u64 * JUMP_BYTES
+    );
+    assert_eq!(
+        held(Held::Relocations),
+        e.reloc.bytes() + e.bits.bytes(),
+        "counted relocation bytes"
+    );
+    assert_eq!(
+        e.work.held_total.get(),
+        e.work.held.iter().map(Cell::get).sum::<u64>()
+    );
+    assert!(e.work.held_total.get() <= e.work.held_limit);
     TRACE.with(|trace| {
         if let Some(trace) = trace.borrow_mut().as_mut() {
             trace.push(RoundTrace {
@@ -125,6 +163,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 fast_memory: e.probes.fast_memory,
                 retained: e.retained_bytes(),
                 decode: (e.decoded.len(), e.decoded.pages()),
+                held: e.work.held_total.get(),
             });
         }
     });

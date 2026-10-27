@@ -12,6 +12,19 @@ use crate::limits::{
 };
 use crate::pe_image::PeImage;
 
+/// The image's HIGHLOW relocation sites, as these readers ask about them:
+/// whatever set the caller keeps (task X86-RECALL C1: discovery's is a bit
+/// per present byte).
+pub(crate) trait RelocationSites {
+    /// Whether `site` is a HIGHLOW relocation site.
+    fn contains(&self, site: &u32) -> bool;
+}
+impl RelocationSites for BTreeSet<u32> {
+    fn contains(&self, site: &u32) -> bool {
+        BTreeSet::contains(self, site)
+    }
+}
+
 pub(crate) fn word(image: &PeImage, at: u32) -> Option<u32> {
     image
         .image()
@@ -50,7 +63,7 @@ pub(crate) struct ScopeRead {
 /// has no length field, so even a failed record consumes one visit.
 pub(crate) fn eh4(
     image: &PeImage,
-    reloc: &BTreeSet<u32>,
+    reloc: &impl RelocationSites,
     table: u32,
     visits: &mut u64,
     checkpoint: &Checkpoint<'_>,
@@ -134,7 +147,7 @@ pub(crate) fn eh4(
 
 fn array(
     image: &PeImage,
-    reloc: &BTreeSet<u32>,
+    reloc: &impl RelocationSites,
     field: u32,
     count: u32,
     width: u32,
@@ -146,7 +159,7 @@ fn array(
     (reloc.contains(&field) && readonly(image, at, count.checked_mul(width)?.max(1))).then_some(at)
 }
 
-fn code(image: &PeImage, reloc: &BTreeSet<u32>, site: u32) -> Option<Option<u32>> {
+fn code(image: &PeImage, reloc: &impl RelocationSites, site: u32) -> Option<Option<u32>> {
     if word(image, site)? == 0 {
         return Some(None);
     }
@@ -159,7 +172,7 @@ fn code(image: &PeImage, reloc: &BTreeSet<u32>, site: u32) -> Option<Option<u32>
 /// reservation uses a file-declared count; output grows only on checked reads.
 pub(crate) fn func_info(
     image: &PeImage,
-    reloc: &BTreeSet<u32>,
+    reloc: &impl RelocationSites,
     table: u32,
     visits: &mut u64,
     cut: &mut bool,

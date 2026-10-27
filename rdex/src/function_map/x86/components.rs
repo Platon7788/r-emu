@@ -361,6 +361,8 @@ impl Components {
                 id
             } else {
                 used += 2 * self.forward.len() as u64 + terms;
+                // Unreachable panic: the loop runs while either set is
+                // nonempty, and `ready` was found empty just above.
                 let (_, id) = cyclic.pop_first().expect("nonempty component heads");
                 terms -= plans[id].steps[positions[id]].term;
                 id

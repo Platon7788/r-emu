@@ -31,6 +31,18 @@ pub(super) struct Chains {
     len: usize,
 }
 impl Chains {
+    /// The head slots held (C1 part 2): 5 bytes each, a head and a length.
+    pub fn heads_capacity(&self) -> usize {
+        self.heads.capacity().max(self.lens.capacity())
+    }
+    /// The head slots held once `link(id, id_bound, ..)` has grown them.
+    pub fn heads_after(&self, id: usize, id_bound: usize) -> usize {
+        if self.heads.len() <= id {
+            self.heads_capacity().max(id_bound.max(id + 1))
+        } else {
+            self.heads_capacity()
+        }
+    }
     /// The length of the instruction at a present entry.
     pub fn len_at(&self, id: usize) -> u8 {
         self.lens[id]
@@ -40,8 +52,12 @@ impl Chains {
     /// entry count, to which the head array grows.
     pub fn link(&mut self, id: usize, id_bound: usize, owner: u32, len: u8) -> bool {
         if self.heads.len() <= id {
-            self.heads.resize(id_bound.max(id + 1), NONE);
-            self.lens.resize(id_bound.max(id + 1), 0);
+            // Grown exactly to the bound, so `heads_after` foretells it.
+            let to = id_bound.max(id + 1);
+            self.heads.reserve_exact(to - self.heads.len());
+            self.lens.reserve_exact(to - self.lens.len());
+            self.heads.resize(to, NONE);
+            self.lens.resize(to, 0);
         }
         let row = self.len;
         if row == 0 {
@@ -52,6 +68,8 @@ impl Chains {
         let head = self.heads[id];
         self.rows[row / CHAIN_CHUNK].push((owner, head));
         self.len += 1;
+        // Unreachable: rows are charged one each to MAX_X86_RELATION_ENTRIES
+        // (70,000,000) before they are linked, far below 2^32 - 1.
         self.heads[id] = u32::try_from(row).expect("relation-entry bounded rows");
         self.lens[id] = len;
         head == NONE

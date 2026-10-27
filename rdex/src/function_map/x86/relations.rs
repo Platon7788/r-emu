@@ -109,6 +109,9 @@ pub(super) struct Relations<'c, 'p> {
     back: BTreeMap<u32, BTreeSet<u32>>,
     spans: Spans,
     stored_entries: usize,
+    /// Rows held, by kind: chain, span, conflict, owner record (C1 part 2's
+    /// weights). The current index's, zeroed by a rebuild.
+    rows: [u64; 4],
     /// Full geometry rebuilds forced by a changed non-call node, cumulative.
     rebuilds: usize,
     /// Reused per-owner run buffers (owned runs; strong runs, then spans).
@@ -179,6 +182,8 @@ impl<'c, 'p> Relations<'c, 'p> {
         self.checkpoint
     }
     pub(super) fn empty(work: Rc<Work>, checkpoint: &'c Checkpoint<'p>) -> Self {
+        // A new index holds nothing yet (C1 part 2).
+        work.hold(Held::Relations, 0);
         Self {
             #[cfg(any(test, rdex_x86_validation))]
             linear_calls: Cell::new(0),
@@ -191,6 +196,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             back: BTreeMap::new(),
             spans: Spans::default(),
             stored_entries: 0,
+            rows: [0; 4],
             rebuilds: 0,
             scratch: [Vec::new(), Vec::new()],
             nodes: BTreeSet::new(),
@@ -284,6 +290,9 @@ impl<'c, 'p> Relations<'c, 'p> {
             ));
             ids.clear_strong();
             self.stored_entries = 0;
+            // C1 part 2: the relation term is the rebuilt index's alone.
+            self.rows = [0; 4];
+            self.work.hold(Held::Relations, 0);
             self.rebuilds += 1;
             candidates = bodies.starts();
             candidates.retain(|at| self.active.contains(at));
@@ -365,6 +374,10 @@ impl<'c, 'p> Relations<'c, 'p> {
             let mut spans = strong;
             spans.clear();
             spans.extend_from_slice(&inside);
+            // C1 part 2: the owner's record, before anything of it is made.
+            if !self.hold([0, 0, 0, 1], self.chains.heads_capacity()) {
+                return;
+            }
             let count = body.strong().count();
             let mut instructions = Instructions {
                 starts: Vec::with_capacity(count),
@@ -386,6 +399,9 @@ impl<'c, 'p> Relations<'c, 'p> {
                 // Linked at once: the joins below read every row of this
                 // round, and a start no owner held before is a new start.
                 let (id, fresh) = ids.mark_strong(at);
+                if !self.hold([1, 0, 0, 0], self.chains.heads_after(id, ids.len())) {
+                    return;
+                }
                 self.chains.link(id, ids.len(), owner, len);
                 if fresh {
                     new_starts.push((at, id));
@@ -403,7 +419,9 @@ impl<'c, 'p> Relations<'c, 'p> {
                 if stride.tick() {
                     return;
                 }
-                if !self.work.entry(self.stored_entries) {
+                if !self.work.entry(self.stored_entries)
+                    || !self.hold([0, 1, 0, 0], self.chains.heads_capacity())
+                {
                     return;
                 }
                 added_ranges.push((lo, hi, owner));
@@ -496,6 +514,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             if stride.tick() || !self.work.relation() {
                 return;
             }
+            let heads = self.chains.heads_capacity();
             // An addition's owner is a new owner, indexed above, or one
             // found on a chain, which only indexed owners join.
             let Some(geometry) = self
@@ -506,7 +525,9 @@ impl<'c, 'p> Relations<'c, 'p> {
             };
             let conflicts = &mut geometry.conflicts;
             if let std::collections::btree_map::Entry::Vacant(slot) = conflicts.entry(bad) {
-                if !self.work.entry(self.stored_entries) {
+                if !self.work.entry(self.stored_entries)
+                    || !Self::admit(&self.work, &mut self.rows, [0, 0, 1, 0], heads)
+                {
                     return;
                 }
                 self.stored_entries += 1;
@@ -517,7 +538,32 @@ impl<'c, 'p> Relations<'c, 'p> {
         added_ranges.sort_unstable();
         self.spans.add(&added_ranges);
     }
+    /// Admit `more` rows (chain, span, conflict, owner record) within the
+    /// retained-bytes ceiling (C1 part 2), the chain heads then holding
+    /// `heads` slots; count them when admitted.
+    fn hold(&mut self, more: [u64; 4], heads: usize) -> bool {
+        Self::admit(&self.work, &mut self.rows, more, heads)
+    }
+    fn admit(work: &Work, rows: &mut [u64; 4], more: [u64; 4], heads: usize) -> bool {
+        let weights = [CHAIN_BYTES, SPAN_BYTES, CONFLICT_BYTES, OWNER_BYTES];
+        let bytes = heads as u64 * 5
+            + rows
+                .iter()
+                .zip(more)
+                .zip(weights)
+                .map(|((&held, more), weight)| (held + more) * weight)
+                .sum::<u64>();
+        if !work.hold(Held::Relations, bytes) {
+            return false;
+        }
+        for (held, more) in rows.iter_mut().zip(more) {
+            *held += more;
+        }
+        true
+    }
+    /// Release the index; what it held is no longer counted.
     pub(super) fn release(mut self) {
+        self.work.hold(Held::Relations, 0);
         self.checkpoint.release((
             self.owners,
             self.chains.take(),

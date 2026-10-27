@@ -105,7 +105,11 @@ impl Engine<'_, '_, '_> {
             }
             let at = self.nodes.address(id);
             if member && self.entries.rows[id].decode == u32::MAX {
-                let decode_id = self.decoded.id(at);
+                // Through the allowance and the retained-bytes ceiling (C1):
+                // refused, a named local cut, and this round is not kept.
+                let Some(decode_id) = self.entry_id(at) else {
+                    return;
+                };
                 let facts = self.decoded.known(decode_id).unwrap_or_else(|| {
                     let facts = self.decode_facts(at);
                     self.decoded.store(decode_id, facts);
@@ -261,10 +265,12 @@ impl Engine<'_, '_, '_> {
             } else if self.work.cut.get() {
                 // Checked before the memo bit: a work cut is never R6(a).
                 Some(Reason::NotJudged)
-            } else if self.budget.decoded != before || {
-                let id = self.decoded.id(at);
-                self.decoded.memo(id)
-            } {
+            } else if self.budget.decoded != before
+                || self
+                    .decoded
+                    .find(at)
+                    .is_some_and(|id| self.decoded.memo(id))
+            {
                 Some(Reason::BodyInconsistent { at })
             } else {
                 Some(Reason::NotJudged)

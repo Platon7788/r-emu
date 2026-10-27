@@ -1644,6 +1644,13 @@ pub const MAX_X86_UNBACKED_DECODE_ENTRIES: u64 = 1 << 16;
 pub const X86_DECODE_PAGES_PER_BACKED_PAGE: u64 = 4;
 /// Decode pages allowed beyond the backed multiple: 1,024 (1.2 MB).
 pub const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
+/// The absolute ceiling on the bytes x86 discovery retains (task
+/// X86-RECALL C1 part 2): a weighted sum over the structures the memory
+/// statement above names, each counted where it grows, checked before it
+/// grows. A refusal is a local cut, named in PE0370; completed decisions
+/// stand. PROVISIONAL, set out of reach until the 138-row calibration.
+/// Enforced by `function_map/x86.rs` (`Work::hold`).
+pub(crate) const MAX_X86_RETAINED_BYTES: u64 = 1 << 40;
 
 // -- The virtual-call query (task P4) ----------------------------------------
 
@@ -2809,6 +2816,7 @@ mod tests {
             "MAX_X86_RELATION_ENTRIES",
             "MAX_X86_UNBACKED_DECODE_ENTRIES",
             "MAX_X86_UNBACKED_DECODE_PAGES",
+            "MAX_X86_RETAINED_BYTES",
             // Task P4 (the virtual-call query).
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",

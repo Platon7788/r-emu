@@ -415,6 +415,8 @@ pub(super) struct Decoded {
     previous: usize,
     chunks: Vec<Vec<Entry>>,
     len: usize,
+    /// The chunks' capacities, summed: entries the cache has room for.
+    entry_capacity: usize,
     /// The current decode-memo round. An entry is memoised in this round iff
     /// its stamp equals it: advancing the round expires every memo at once.
     /// It starts at 1 and advances once per round, so it never wraps.
@@ -460,6 +462,7 @@ impl Default for Decoded {
             previous: 0,
             chunks: Vec::new(),
             len: 0,
+            entry_capacity: 0,
             round: 1,
             links: AddressMap::default(),
             node_memo: Vec::new(),
@@ -575,6 +578,9 @@ impl Decoded {
     pub fn take_node_memo(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.node_memo)
     }
+    /// The entry of `at`, made outside the allowance and the ceiling: the
+    /// shadow's and the tests' own lookups only.
+    #[cfg(any(test, rdex_x86_validation))]
     pub fn id(&mut self, at: u32) -> usize {
         self.slot(at)
     }
@@ -655,20 +661,51 @@ impl Decoded {
     pub fn stats(&self) -> String {
         format!("entries={} pages={}", self.len, self.pages.len())
     }
+    /// The bytes the cache holds (C1 part 2's `Held::Decode`): the entry
+    /// chunks and page records by capacity, and per page its id box and
+    /// index slot. Constant time. The tests check the count against it.
+    #[cfg(test)]
+    pub fn held_bytes(&self) -> u64 {
+        self.held_with(self.entry_capacity, self.pages.capacity(), self.pages.len())
+    }
+    fn held_with(&self, entries: usize, page_capacity: usize, pages: usize) -> u64 {
+        use std::mem::size_of;
+        (entries * size_of::<Entry>() + page_capacity * size_of::<Page>()) as u64
+            + pages as u64 * (size_of::<[u32; 256]>() as u64 + INDEX_SLOT_BYTES)
+    }
+    /// The entry capacity one more entry adds: the first chunk starts at
+    /// FIRST_CHUNK and doubles to CHUNK; past it, a new chunk every CHUNK.
+    fn entry_growth(&self) -> usize {
+        let id = self.len;
+        match self.chunks.first() {
+            None => FIRST_CHUNK,
+            Some(first) if id < CHUNK => {
+                if first.len() == first.capacity() {
+                    first.capacity()
+                } else {
+                    0
+                }
+            }
+            Some(_) if id.is_multiple_of(CHUNK) => CHUNK,
+            Some(_) => 0,
+        }
+    }
     fn slot(&mut self, at: u32) -> usize {
         // Unreachable: an admission that always answers true makes every
         // entry it is asked for.
-        self.slot_within(at, |_| true)
+        self.slot_within(at, |_, _| true)
             .expect("an unbounded slot is always made")
     }
     /// The entry of `at`, made only when `admit` allows it (review M1, C1
-    /// finding 2: the decode-cache allowance). `admit` is asked once, only
-    /// when a new entry is needed, with whether a new page comes with it.
-    /// `None` when it refuses; an existing entry is always answered.
-    pub fn try_id(&mut self, at: u32, admit: impl FnMut(bool) -> bool) -> Option<usize> {
+    /// finding 2: the decode-cache allowance; C1 part 2: the retained-bytes
+    /// ceiling). `admit` is asked once, only when a new entry is needed,
+    /// with whether a new page comes with it and the bytes the cache would
+    /// then hold; only then does it grow. `None` when it refuses; an
+    /// existing entry is always answered.
+    pub fn try_id(&mut self, at: u32, admit: impl FnMut(bool, u64) -> bool) -> Option<usize> {
         self.slot_within(at, admit)
     }
-    fn slot_within(&mut self, at: u32, mut admit: impl FnMut(bool) -> bool) -> Option<usize> {
+    fn slot_within(&mut self, at: u32, mut admit: impl FnMut(bool, u64) -> bool) -> Option<usize> {
         let page = at >> 8;
         // A walk leaves its page for one auxiliary decode (a call target)
         // and comes back: the previous hint answers that return.
@@ -685,10 +722,17 @@ impl Decoded {
             let known = self.index.get(&page).copied();
             if known.is_none() {
                 // A new page is made only for a new entry.
-                if !admit(true) {
+                let capacity = super::grown(self.pages.len(), self.pages.capacity());
+                let bytes = self.held_with(
+                    self.entry_capacity + self.entry_growth(),
+                    capacity,
+                    self.pages.len() + 1,
+                );
+                if !admit(true, bytes) {
                     return None;
                 }
                 admitted = true;
+                self.pages.reserve_exact(capacity - self.pages.len());
             }
             self.previous = self.hint;
             self.hint = if let Some(id) = known {
@@ -713,7 +757,17 @@ impl Decoded {
         if id != 0 {
             return Some(id as usize - 1);
         }
-        if !admitted && !admit(false) {
+        let growth = self.entry_growth();
+        if !admitted
+            && !admit(
+                false,
+                self.held_with(
+                    self.entry_capacity + growth,
+                    self.pages.capacity(),
+                    self.pages.len(),
+                ),
+            )
+        {
             return None;
         }
         let id = self.len;
@@ -725,7 +779,10 @@ impl Decoded {
             self.chunks.push(Vec::with_capacity(FIRST_CHUNK));
         } else if id.is_multiple_of(CHUNK) {
             self.chunks.push(Vec::with_capacity(CHUNK));
+        } else if growth != 0 {
+            self.chunks[0].reserve_exact(growth);
         }
+        self.entry_capacity += growth;
         self.chunks[id / CHUNK].push(Entry {
             facts: unknown,
             generation: 0,

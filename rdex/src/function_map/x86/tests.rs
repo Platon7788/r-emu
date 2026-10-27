@@ -787,7 +787,7 @@ fn a_call_chain_reaching_the_round_limit_is_named() {
 fn round_stamps_expire_the_memo_and_preserve_relocations() {
     let image = Fixture::new().image(true);
     let checkpoint = Checkpoint::never();
-    let mut bits = Bits::new(&image, &checkpoint);
+    let mut bits = Bits::new(Bits::chunks(&image, &checkpoint));
     bits.set(0x1000);
     let mut decoded = Decoded::default();
     let id = decoded.id(0x1000);
@@ -951,7 +951,7 @@ fn sparse_code_bitmaps_do_not_allocate_declared_virtual_size() {
     file[0x138 + 8..0x138 + 12].copy_from_slice(&0x1000_0000u32.to_le_bytes());
     file[0x58 + 56..0x58 + 60].copy_from_slice(&0x1000_2000u32.to_le_bytes());
     let image = PeImage::load(&file).unwrap();
-    let bits = Bits::new(&image, &Checkpoint::never());
+    let bits = Bits::new(Bits::chunks(&image, &Checkpoint::never()));
     let words: usize = bits.runs.iter().map(|r| r.2.len()).sum();
     assert!(
         words <= file.len().div_ceil(64),
@@ -3463,15 +3463,28 @@ fn a_refused_second_walk_cuts_its_proposals() {
 #[test]
 fn an_arena_overflow_drops_the_open_body() {
     let mut bodies = Bodies::default();
+    let free = |_| true;
     bodies.begin();
-    bodies.cover(0x1000, 0x1001, false, false);
-    bodies.push(0x1000, 0x11);
-    assert!(!bodies.finish(0, 0x1000, bodies::Scalars::default(), 0));
+    assert!(bodies.cover(0x1000, 0x1001, false, false, free));
+    assert!(bodies.push(0x1000, 0x11, free));
+    assert_eq!(
+        bodies.finish(0, 0x1000, bodies::Scalars::default(), 0, free),
+        bodies::Finish::Overflow
+    );
     assert!(!bodies.walked(0) && bodies.len() == 0);
     bodies.begin();
-    bodies.cover(0x1000, 0x1001, false, false);
-    bodies.push(0x1000, 0x11);
-    assert!(bodies.finish(0, 0x1000, bodies::Scalars::default(), u32::MAX as usize));
+    assert!(bodies.cover(0x1000, 0x1001, false, false, free));
+    assert!(bodies.push(0x1000, 0x11, free));
+    assert_eq!(
+        bodies.finish(
+            0,
+            0x1000,
+            bodies::Scalars::default(),
+            u32::MAX as usize,
+            free
+        ),
+        bodies::Finish::Stored
+    );
     let body = bodies.get(0).expect("stored");
     assert_eq!((body.owners.len(), body.starts), (1, &[0x1000][..]));
 }
@@ -3749,6 +3762,96 @@ fn table_root_entries_are_held_to_the_allowance() {
         )),
         "{summary}"
     );
+}
+
+/// C1 part 2: pushed past a lowered ceiling, the counted sum is a local
+/// named cut, and the decisions completed before it stand: a call chain
+/// whose third round must hold more than the first two did.
+#[test]
+fn the_retained_bytes_ceiling_is_a_local_named_cut() {
+    let mut f = Fixture::new();
+    for (at, target) in [(0x1000, 0x1100), (0x1100, 0x1200), (0x1200, 0x1300)] {
+        f.branch(at, 0xe8, target);
+        f.put(at + 5, &[0xc3]);
+    }
+    f.put(0x1300, &[0xc3]);
+    let image = f.image(true);
+    let roots = BTreeSet::from([0x1000]);
+    let run = |work: &Rc<Work>| {
+        validation::capture(|| {
+            discover_with_work(
+                &image,
+                &roots,
+                &mut Budget::for_image(&image),
+                &Checkpoint::never(),
+                false,
+                work.clone(),
+                0,
+            )
+        })
+    };
+    let (clean, trace) = run(&Rc::new(Work::new()));
+    assert_eq!(accepted(&clean), BTreeSet::from([0x1100, 0x1200, 0x1300]));
+    let limit = trace[1].held;
+    let work = Rc::new(Work {
+        held_limit: limit,
+        ..Work::new()
+    });
+    let (out, cut) = run(&work);
+    assert!(work.held_cut.get() && work.cut.get());
+    assert_eq!(cut.last().map(|t| t.round), Some(3), "cut in round 3");
+    assert!(work.held_peak.get() <= limit);
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains(&format!(
+            "MAX_X86_RETAINED_BYTES={limit}: peak {}, cut=true",
+            work.held_peak.get()
+        )),
+        "{summary}"
+    );
+    assert!(summary.contains("local cut=true"));
+    assert!(out.usage.bounds["retained_bytes"].bound);
+    // Round 2 settled 0x1100 as the clean run did; 0x1200, first walked in
+    // the cut round, is not judged.
+    assert_eq!(accepted(&out), BTreeSet::from([0x1100]));
+    assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
+}
+
+/// C1 part 2: the relocation bitset answers every RVA, and lists the sites
+/// in order, as the ordered set of the same sites did, the sites in zero
+/// fill included.
+#[test]
+fn the_relocation_bitset_answers_as_the_ordered_set() {
+    // 0x200 raw bytes of code of 0x1000 declared; sites in the raw bytes,
+    // in the fill, in the data and on its last byte.
+    let mut f = Fixture::new();
+    f.code.truncate(0x200);
+    let sites = [
+        0x1000u32, 0x1003, 0x1041, 0x11ff, 0x1400, 0x1ffc, 0x3010, 0x3fff,
+    ];
+    f.reloc = sites.iter().copied().collect();
+    let mut file = f.file(true);
+    let header = test_image::OPTIONAL_HEADER + 0xE0;
+    file[header + 8..header + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+    let image = PeImage::load(&file).expect("loads");
+    let checkpoint = Checkpoint::never();
+    let mut stride = checkpoint.stride(cancel::PER_ITEM);
+    let mut bits = Sites::over(&image, &checkpoint);
+    let (blocks, _) = relocation_blocks(&image).expect("blocks");
+    bits.fill(blocks, &mut stride);
+    let set: BTreeSet<u32> = f.reloc.clone();
+    for at in 0..0x5000 {
+        assert_eq!(bits.contains(&at), set.contains(&at), "{at:#x}");
+    }
+    let mut listed = Vec::new();
+    let mut from = Some(0);
+    while let Some(site) = from.and_then(|from| bits.next_from(from)) {
+        listed.push(site);
+        from = site.checked_add(1);
+    }
+    assert_eq!(listed, set.iter().copied().collect::<Vec<_>>());
+    assert!(!bits.outside.is_empty(), "a site lies in the fill");
+    assert_eq!(bits.count, set.len() as u64);
 }
 
 /// C1 finding 7: a moved image's relocation patch words over zero fill are

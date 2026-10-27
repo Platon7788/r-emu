@@ -77,6 +77,16 @@ impl Scalars {
     }
 }
 
+/// What [`Bodies::finish`] did with the open body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Finish {
+    Stored,
+    /// Not stored: the node has a body, or a position would not fit.
+    Overflow,
+    /// Not stored: the retained-bytes ceiling refused its record.
+    Refused,
+}
+
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Bodies {
@@ -103,12 +113,43 @@ impl Bodies {
             + self.starts.capacity() * size_of::<u32>()
             + self.flags.capacity()) as u64
     }
+    /// The bytes the arena holds (C1 part 2's `Held::Bodies`), by capacity.
+    /// The tests check the count against it.
+    #[cfg(test)]
+    pub fn held(&self) -> u64 {
+        self.held_with([
+            self.runs.capacity(),
+            self.starts.capacity(),
+            self.flags.capacity(),
+            self.records.capacity(),
+            self.by_node.capacity(),
+        ])
+    }
+    /// The bytes held at these capacities of runs, starts, flags, records
+    /// and the per-node index.
+    fn held_with(&self, [runs, starts, flags, records, by_node]: [usize; 5]) -> u64 {
+        use std::mem::size_of;
+        (runs * size_of::<Run>()
+            + starts * size_of::<u32>()
+            + flags
+            + records * size_of::<Record>()
+            + by_node * size_of::<u32>()) as u64
+    }
     /// Start the next body's runs.
     pub fn begin(&mut self) {
         self.open = self.runs.len();
     }
-    /// Extend the open body's last run or add one.
-    pub fn cover(&mut self, lo: u32, hi: u32, tail: bool, weak: bool) {
+    /// Extend the open body's last run or add one. A full vector grows only
+    /// when `hold` admits the bytes the arena would then hold; `false`, and
+    /// nothing added, when it refuses.
+    pub fn cover(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        tail: bool,
+        weak: bool,
+        hold: impl FnOnce(u64) -> bool,
+    ) -> bool {
         if self.runs.len() > self.open
             && let Some(last) = self.runs.last_mut()
             && last.hi == lo
@@ -116,14 +157,47 @@ impl Bodies {
             && last.weak == weak
         {
             last.hi = hi;
-        } else {
-            self.runs.push(Run { lo, hi, tail, weak });
+            return true;
         }
+        let runs = grown(self.runs.len(), self.runs.capacity());
+        if runs != self.runs.capacity() {
+            let bytes = self.held_with([
+                runs,
+                self.starts.capacity(),
+                self.flags.capacity(),
+                self.records.capacity(),
+                self.by_node.capacity(),
+            ]);
+            if !hold(bytes) {
+                return false;
+            }
+            self.runs.reserve_exact(runs - self.runs.len());
+        }
+        self.runs.push(Run { lo, hi, tail, weak });
+        true
     }
-    /// Add the open body's next instruction, in address order.
-    pub fn push(&mut self, at: u32, flags: u8) {
+    /// Add the open body's next instruction, in address order; growth as
+    /// [`cover`](Self::cover)'s.
+    pub fn push(&mut self, at: u32, flags: u8, hold: impl FnOnce(u64) -> bool) -> bool {
+        let starts = grown(self.starts.len(), self.starts.capacity());
+        let flag_bytes = grown(self.flags.len(), self.flags.capacity());
+        if starts != self.starts.capacity() || flag_bytes != self.flags.capacity() {
+            let bytes = self.held_with([
+                self.runs.capacity(),
+                starts,
+                flag_bytes,
+                self.records.capacity(),
+                self.by_node.capacity(),
+            ]);
+            if !hold(bytes) {
+                return false;
+            }
+            self.starts.reserve_exact(starts - self.starts.len());
+            self.flags.reserve_exact(flag_bytes - self.flags.len());
+        }
         self.starts.push(at);
         self.flags.push(flags);
+        true
     }
     /// Whether node `node` has a body.
     pub fn walked(&self, node: usize) -> bool {
@@ -136,14 +210,22 @@ impl Bodies {
         self.starts.truncate(code_lo);
         self.flags.truncate(code_lo);
     }
-    /// Close the open body as node `node`'s, walked from `at`. `false`, and
-    /// the open body's rows dropped, when the node already has a body
+    /// Close the open body as node `node`'s, walked from `at`. Not stored,
+    /// and the open body's rows dropped, when the node already has a body
     /// (review L6: a body is walked once; M3: the caller cuts, it does not
-    /// panic), or when an arena position would exceed `limit` (`u32::MAX`
-    /// but in the tests; C1 finding 1: runs and starts are at most one per
+    /// panic), when an arena position would exceed `limit` (`u32::MAX` but
+    /// in the tests; C1 finding 1: runs and starts are at most one per
     /// instruction visit, at most `MAX_X86_DISCOVERY_VISITS`, and records
-    /// one per node, so no input reaches it).
-    pub fn finish(&mut self, node: usize, at: u32, scalars: Scalars, limit: usize) -> bool {
+    /// one per node, so no input reaches it), or when `hold` refuses the
+    /// bytes its record would add (C1 part 2).
+    pub fn finish(
+        &mut self,
+        node: usize,
+        at: u32,
+        scalars: Scalars,
+        limit: usize,
+        hold: impl FnOnce(u64) -> bool,
+    ) -> Finish {
         let code_lo = self.records.last().map_or(0, |r| r.code.1);
         if self.walked(node)
             || self.runs.len() > limit
@@ -151,7 +233,28 @@ impl Bodies {
             || self.records.len() > limit
         {
             self.discard();
-            return false;
+            return Finish::Overflow;
+        }
+        let records = grown(self.records.len(), self.records.capacity());
+        let by_node = if self.by_node.len() <= node {
+            grown(node, self.by_node.capacity()).max(node + 1)
+        } else {
+            self.by_node.capacity()
+        };
+        if records != self.records.capacity() || by_node != self.by_node.capacity() {
+            let bytes = self.held_with([
+                self.runs.capacity(),
+                self.starts.capacity(),
+                self.flags.capacity(),
+                records,
+                by_node,
+            ]);
+            if !hold(bytes) {
+                self.discard();
+                return Finish::Refused;
+            }
+            self.records.reserve_exact(records - self.records.len());
+            self.by_node.reserve_exact(by_node - self.by_node.len());
         }
         let index = |n: usize| n as u32;
         let record = Record {
@@ -169,7 +272,7 @@ impl Bodies {
         }
         self.by_node[node] = index(self.records.len());
         self.records.push(record);
-        true
+        Finish::Stored
     }
     fn view(&self, record: &Record) -> BodyRef<'_> {
         let runs = record.runs.0 as usize..record.runs.1 as usize;
