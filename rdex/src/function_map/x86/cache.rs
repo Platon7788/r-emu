@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn compact_size_and_consumed_fields() {
         assert_eq!(std::mem::size_of::<Facts>(), 16);
-        assert_eq!(std::mem::size_of::<Entry>(), 32);
+        assert_eq!(std::mem::size_of::<Visit>(), 16);
         let base = 0x40_0000u64;
         for bytes in [
             vec![0xe8, 1, 0, 0, 0],
@@ -225,15 +225,53 @@ mod tests {
         let mut decoded = Decoded::default();
         decoded.id(0x1000);
         assert!(decoded.chunks[0].capacity() <= FIRST_CHUNK);
+        let facts = |n: usize| {
+            let mut f = Facts::invalid();
+            f.near = n as u32;
+            f
+        };
         for at in 0..(CHUNK as u32 + 100) {
             let id = decoded.id(0x10_0000 + at);
-            decoded.set_geometry(id, id);
+            decoded.store(id, facts(id));
         }
         assert_eq!(decoded.chunks[0].capacity(), CHUNK);
         for at in (0..(CHUNK as u32 + 100)).step_by(997) {
             let id = decoded.id(0x10_0000 + at);
-            assert_eq!(decoded.geometry(id), id as u32);
+            assert_eq!(decoded.known(id).map(|f| f.near), Some(id as u32));
         }
+    }
+    /// L3s: a walk's visit table starts empty for every walk, keeps the
+    /// dominance masks and geometry rows of its own visits across growth,
+    /// and a memo bit lives for one round.
+    #[test]
+    fn walk_visits_are_per_walk_and_memo_bits_per_round() {
+        let mut walked = Walked::default();
+        walked.begin();
+        let mut slots = Vec::new();
+        for id in 0..1000usize {
+            let (fresh, slot) = walked.visit(id * 7, 1, 1).expect("first visit");
+            assert!(fresh);
+            slots.push(slot);
+        }
+        for id in 0..1000usize {
+            assert_eq!(walked.visit(id * 7, 1, 2), None, "dominated");
+            let (fresh, slot) = walked.visit(id * 7, 4, 4).expect("not dominated");
+            assert!(!fresh);
+            walked.set_geometry(slot, id);
+        }
+        for id in 0..1000usize {
+            let (_, slot) = walked.visit(id * 7, 8, 8).expect("new path");
+            assert_eq!(walked.geometry(slot), id as u32);
+        }
+        walked.begin();
+        let (fresh, slot) = walked.visit(7, 1, 1).expect("a new walk");
+        assert!(fresh && walked.geometry(slot) == u32::MAX);
+        let mut decoded = Decoded::default();
+        let ids: Vec<_> = (0..200).map(|n| decoded.id(0x1000 + 3 * n)).collect();
+        decoded.set_memo(ids[150]);
+        assert!(decoded.memo(ids[150]) && !decoded.memo(ids[149]));
+        decoded.next_round();
+        assert!(!decoded.memo(ids[150]));
     }
     /// Review L2: a data query whose page is not the hint is answered from
     /// the intervals, not from another page's bits.
@@ -264,31 +302,33 @@ const FIRST_CHUNK: usize = 1 << 10;
 /// pages and entries come from observed RVAs, never declared image/section
 /// counts.
 ///
-/// An entry is 32 bytes (asserted): facts, walk stamps, the round memo stamp
-/// and immutable per-address verdict bits (table root, R9, anchor, linked).
-/// Its count is bounded by the distinct addresses decoded or visited, which
-/// the shared decode allowance and the instruction-work bound already bound.
+/// An entry is its 16 bytes of facts (asserted). Beside it, per entry id:
+/// one byte of immutable verdict bits (table root, R9, anchor, linked) and
+/// one bit of the round memo. Per-walk visit state lives in `Walked`, not
+/// here. The entry count is bounded by the distinct addresses decoded or
+/// visited, which the shared decode allowance and the instruction-work
+/// bound already bound.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Decoded {
     index: AddressMap<usize>,
     pages: Vec<Page>,
     hint: usize,
     previous: usize,
-    chunks: Vec<Vec<Entry>>,
+    chunks: Vec<Vec<Facts>>,
     len: usize,
-    /// The current decode-memo round. An entry is memoised in this round iff
-    /// its stamp equals it: advancing the round expires every memo at once.
-    /// It starts at 1 and advances once per round, so it never wraps.
-    round: u16,
+    /// Immutable verdict bits, one byte per entry id.
+    flags: Vec<u8>,
+    /// The round memo: bit `id` is set iff entry `id` was charged in this
+    /// round. A new round clears it: one bit per entry, so at most an eighth
+    /// of a byte per entry is written per round.
+    memo: Vec<u64>,
     /// Node linked to an entry by R4, for entries flagged `LINKED`: at most
     /// one per candidate.
     links: AddressMap<u32>,
     /// Linked node ids whose start entry was memoised in this round, each
-    /// once (a stamp is set once per round). At most the linked nodes.
+    /// once (a memo bit is set once per round). At most the linked nodes.
     node_memo: Vec<u32>,
 }
-// The u16 round stamp: one advance per promotion round after the first.
-const _: () = assert!(MAX_X86_PROMOTION_ROUNDS < u16::MAX as usize);
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Page {
     page: u32,
@@ -309,21 +349,12 @@ impl Default for Decoded {
             previous: 0,
             chunks: Vec::new(),
             len: 0,
-            round: 1,
+            flags: Vec::new(),
+            memo: Vec::new(),
             links: AddressMap::default(),
             node_memo: Vec::new(),
         }
     }
-}
-#[derive(Clone, Copy)]
-struct Entry {
-    facts: Facts,
-    generation: u32,
-    geometry: u32,
-    memo: u16,
-    mask: u16,
-    /// Immutable per-address bits, below.
-    flags: u8,
 }
 /// A table root starts here (immutable after the roots are admitted).
 pub(super) const TABLE_ROOT: u8 = 1;
@@ -343,17 +374,17 @@ fn bit(words: &[u64; 4], n: u32) -> bool {
     words[(n / 64) as usize] & (1 << (n % 64)) != 0
 }
 impl Decoded {
-    fn entry(&self, id: usize) -> &Entry {
+    fn entry(&self, id: usize) -> &Facts {
         &self.chunks[id / CHUNK][id % CHUNK]
     }
-    fn entry_mut(&mut self, id: usize) -> &mut Entry {
+    fn entry_mut(&mut self, id: usize) -> &mut Facts {
         &mut self.chunks[id / CHUNK][id % CHUNK]
     }
     pub fn flags(&self, id: usize) -> u8 {
-        self.entry(id).flags
+        self.flags[id]
     }
     pub fn set_flags(&mut self, id: usize, bits: u8) {
-        self.entry_mut(id).flags |= bits;
+        self.flags[id] |= bits;
     }
     /// Whether `at` lies in the published data intervals `data` of
     /// generation `generation`. The hint page's bits answer when it is the
@@ -403,20 +434,23 @@ impl Decoded {
         }
         Some(mask)
     }
-    /// Expire every round memo; facts and walk stamps are kept.
+    /// Expire every round memo; facts and verdicts are kept.
     pub fn next_round(&mut self) {
-        self.round += 1;
+        self.memo.fill(0);
         self.node_memo.clear();
     }
     pub fn memo(&self, id: usize) -> bool {
-        self.entry(id).memo == self.round
+        self.memo
+            .get(id / 64)
+            .is_some_and(|word| word & (1 << (id % 64)) != 0)
     }
     pub fn set_memo(&mut self, id: usize) {
-        let round = self.round;
-        let entry = self.entry_mut(id);
-        entry.memo = round;
-        let linked = entry.flags & LINKED != 0;
-        if linked {
+        if self.memo.len() <= id / 64 {
+            // Grown to the entries already held, never past them.
+            self.memo.resize(self.len.div_ceil(64), 0);
+        }
+        self.memo[id / 64] |= 1 << (id % 64);
+        if self.flags[id] & LINKED != 0 {
             let node = self.links[&(id as u32)];
             self.node_memo.push(node);
         }
@@ -484,14 +518,8 @@ impl Decoded {
         } else if id.is_multiple_of(CHUNK) {
             self.chunks.push(Vec::with_capacity(CHUNK));
         }
-        self.chunks[id / CHUNK].push(Entry {
-            facts: unknown,
-            generation: 0,
-            geometry: u32::MAX,
-            memo: 0,
-            mask: 0,
-            flags: 0,
-        });
+        self.chunks[id / CHUNK].push(unknown);
+        self.flags.push(0);
         self.len += 1;
         self.pages[self.hint].ids[slot] =
             u32::try_from(id + 1).expect("instruction/candidate bounded cache");
@@ -499,33 +527,105 @@ impl Decoded {
     }
     /// The cached facts of entry `id`, once decoded.
     pub fn known(&self, id: usize) -> Option<Facts> {
-        let facts = self.entry(id).facts;
+        let facts = *self.entry(id);
         (facts.len != u8::MAX).then_some(facts)
     }
     pub fn store(&mut self, id: usize, facts: Facts) {
-        self.entry_mut(id).facts = facts;
+        *self.entry_mut(id) = facts;
     }
-    /// Record a visit of entry `id` in walk `generation`; `None` when an
-    /// earlier visit of this walk dominates it, else whether it is the first.
-    pub fn visit(&mut self, id: usize, generation: u32, dominates: u16, bit: u16) -> Option<bool> {
-        let entry = self.entry_mut(id);
-        if entry.generation != generation {
-            entry.generation = generation;
-            entry.mask = 0;
-            entry.geometry = u32::MAX;
+}
+
+/// One walk's visit state, keyed by decode entry id: the path masks seen and
+/// the address's row in the walk's geometry. An open-addressed table whose
+/// slots carry the walk's stamp, so a new walk starts empty without clearing
+/// it. 16 bytes per slot; a walk visits at most MAX_FUNCTION_DECODE_BYTES
+/// distinct addresses (each fresh visit decodes at least one byte), the
+/// table stays at most half full, and a walk that grew it past
+/// `WALKED_RETAINED` slots releases the excess when it finishes.
+#[derive(Default)]
+pub(super) struct Walked {
+    slots: Vec<Visit>,
+    stamp: u32,
+    len: usize,
+}
+#[derive(Clone, Copy, Default)]
+struct Visit {
+    stamp: u32,
+    id: u32,
+    geometry: u32,
+    mask: u16,
+}
+/// Slots kept between walks: 1 MiB.
+const WALKED_RETAINED: usize = 1 << 16;
+impl Walked {
+    /// Start a walk: every slot of an earlier walk is stale.
+    pub fn begin(&mut self) {
+        if self.slots.len() > WALKED_RETAINED {
+            self.slots = Vec::new();
         }
-        if entry.mask & dominates != 0 {
+        self.len = 0;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slots.fill(Visit::default());
+            self.stamp = 1;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize(64, Visit::default());
+        }
+    }
+    fn find(&self, id: u32) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut at = (id.wrapping_mul(0x9e37_79b1) >> 7) as usize & mask;
+        loop {
+            let slot = &self.slots[at];
+            if slot.stamp != self.stamp || slot.id == id {
+                return at;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+    fn grow(&mut self) {
+        let old = std::mem::take(&mut self.slots);
+        self.slots = vec![Visit::default(); old.len() * 2];
+        for visit in old {
+            if visit.stamp == self.stamp {
+                let at = self.find(visit.id);
+                self.slots[at] = visit;
+            }
+        }
+    }
+    /// Record a visit of entry `id` in this walk; `None` when an earlier
+    /// visit dominates it, else whether it is the first and its slot.
+    pub fn visit(&mut self, id: usize, dominates: u16, bit: u16) -> Option<(bool, usize)> {
+        let id = id as u32;
+        let mut at = self.find(id);
+        if self.slots[at].stamp != self.stamp {
+            if 2 * (self.len + 1) > self.slots.len() {
+                self.grow();
+                at = self.find(id);
+            }
+            self.len += 1;
+            self.slots[at] = Visit {
+                stamp: self.stamp,
+                id,
+                geometry: u32::MAX,
+                mask: 0,
+            };
+        }
+        let slot = &mut self.slots[at];
+        if slot.mask & dominates != 0 {
             return None;
         }
-        let fresh = entry.mask == 0;
-        entry.mask |= bit;
-        Some(fresh)
+        let fresh = slot.mask == 0;
+        slot.mask |= bit;
+        Some((fresh, at))
     }
-    pub fn geometry(&self, id: usize) -> u32 {
-        self.entry(id).geometry
+    /// The geometry row of the visit in `slot`, `u32::MAX` before one.
+    pub fn geometry(&self, slot: usize) -> u32 {
+        self.slots[slot].geometry
     }
-    pub fn set_geometry(&mut self, id: usize, position: usize) {
-        self.entry_mut(id).geometry =
+    pub fn set_geometry(&mut self, slot: usize, position: usize) {
+        self.slots[slot].geometry =
             u32::try_from(position).expect("one-function instruction bound");
     }
 }

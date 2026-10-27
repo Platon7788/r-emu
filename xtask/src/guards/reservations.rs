@@ -294,6 +294,18 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "merging two sorted index levels already held in memory: exactly their combined rows, each a strong instruction or span of a retained body charged to the relation-entry bound; no PE-declared count. While a merge into the base runs, the old base and the merged copy are both held, so the index transiently holds up to twice its charged rows (S2b r6a, r6a2)",
     ),
     (
+        "function_map/x86/cache.rs",
+        "self.len.div_ceil(64)",
+        1,
+        "the round memo: one bit per decode entry already held, grown only to the entries held; no PE-declared count (S2b r6a2)",
+    ),
+    (
+        "function_map/x86/cache.rs",
+        "old.len() * 2",
+        1,
+        "one walk's visit table doubled while it is half full of that walk's distinct visited addresses, at most MAX_FUNCTION_DECODE_BYTES; no PE-declared count (S2b r6a2)",
+    ),
+    (
         "function_map/x86/relations.rs",
         "body.strong.starts.len()",
         2,
