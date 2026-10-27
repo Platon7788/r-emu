@@ -1817,8 +1817,15 @@ fn a_managed_map_is_the_same_facts_every_time_it_is_built() {
 /// encoding, which must come with a new `DOMAIN`.
 /// Measured stable across a fresh compile (the fixture cache moved aside and
 /// rebuilt, 2026-09-24): the same number both times.
+///
+/// Re-taken 2026-10-27 (task X86-RECALL C1, audit X2) for the fingerprint
+/// `DOMAIN` v2 (`function_map/fingerprint.rs`): the x86 discovery work
+/// added `Candidate::reason` to the encoded facts and moved the domain, so
+/// every map's fingerprint changed, a managed x64 map's like this one
+/// included, though its facts did not. The fixture and the host's csc.exe
+/// are unchanged.
 const SMALL_X64_FINGERPRINT: &str =
-    "d28cb1c4446f599d9c4f25ae7291101304e68efc8ab6ffa0f0c4a6a4e6a37297";
+    "9931175cce73626ad5b25c38e0eb902b3ce6d9845c9436e2586c7a08ff46b6d6";
 
 #[test]
 fn the_fingerprint_of_the_managed_fixture_map_is_recorded() {
