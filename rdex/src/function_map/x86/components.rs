@@ -13,7 +13,13 @@ type Signature = Vec<(u32, bool, Vec<u32>)>;
 pub(super) struct Components {
     forward: BTreeMap<u32, BTreeSet<u32>>,
     reverse: BTreeMap<u32, BTreeSet<u32>>,
+    /// E as the full pass counts it (`Graph::counts`): the targets of every
+    /// graph key, live or not. Both density tests read this one count.
     edges: usize,
+    /// Edge counts of owners outside `live`, which keep no adjacency here.
+    /// The containment graph's keys are its active owners, which are the
+    /// live ones, so this is empty in discovery; a test graph may differ.
+    outside: BTreeMap<u32, usize>,
     valid: bool,
     plans: BTreeMap<Signature, Plan>,
     /// The last complete selection had E > live. A dense round runs the full
@@ -155,10 +161,16 @@ fn plan(
         cycles,
     }
 }
+/// The one density test: E, counted as `Graph::counts` counts it, exceeds
+/// the live candidates. A dense graph runs the unchanged full pass.
+fn dense(edges: u64, live: &BTreeSet<u32>) -> bool {
+    edges > live.len() as u64
+}
 impl Components {
     fn clear(&mut self) {
         self.forward.clear();
         self.reverse.clear();
+        self.outside.clear();
         self.plans.clear();
         self.edges = 0;
         self.valid = false;
@@ -203,23 +215,28 @@ impl Components {
                     }
                 }
             }
+            if let Some(old) = self.outside.remove(&owner) {
+                self.edges -= old;
+            }
         }
         for owner in affected {
             if stride.tick() {
                 self.clear();
                 return false;
             }
-            let to: BTreeSet<_> = if live.contains(&owner) {
-                g.targets(owner).into_iter().collect()
-            } else {
-                BTreeSet::new()
-            };
+            let to: BTreeSet<_> = g.targets(owner).into_iter().collect();
             self.edges += to.len();
-            if self.edges > live.len() {
+            if dense(self.edges as u64, live) {
                 let complete = g.complete();
                 self.clear();
                 self.dense = complete;
                 return false;
+            }
+            if !live.contains(&owner) {
+                if !to.is_empty() {
+                    self.outside.insert(owner, to.len());
+                }
+                continue;
             }
             for &target in &to {
                 self.reverse.entry(target).or_default().insert(owner);
@@ -250,7 +267,7 @@ impl Components {
                 self.dense = false;
                 return relations::select_counted(live, g, tables, checkpoint, counts);
             }
-            if counts.1 > live.len() as u64 {
+            if dense(counts.1, live) {
                 return relations::select_counted(live, g, tables, checkpoint, counts);
             }
             // Sparse again: the index is empty and invalid, so the update
@@ -652,6 +669,30 @@ mod tests {
             cache.valid && !cache.dense,
             "eight edges never exceed eleven nodes"
         );
+    }
+    /// Review L7: the sparse index's density test and the dense round's
+    /// test read one count, E as the full pass counts it, so an owner
+    /// outside the live set still counts, and the sparse allowance is the
+    /// full pass's.
+    #[test]
+    fn both_density_tests_read_the_full_pass_edge_count() {
+        let mut g = BTreeMap::<u32, BTreeSet<u32>>::new();
+        g.insert(2, (3..=10).collect());
+        g.insert(20, (3..=6).collect());
+        let live: BTreeSet<_> = (0..=10).collect();
+        let tables = BTreeSet::new();
+        let mut cache = Components::default();
+        same(&live, &g, &tables, &mut cache, &[]);
+        assert!(
+            cache.dense && !cache.valid,
+            "twelve edges exceed eleven nodes"
+        );
+        g.remove(&20);
+        same(&live, &g, &tables, &mut cache, &[20]);
+        assert!(!cache.dense && cache.valid, "eight edges do not");
+        g.insert(20, (3..=4).collect());
+        same(&live, &g, &tables, &mut cache, &[20]);
+        assert!(!cache.dense && cache.valid && cache.edges == 10);
     }
     #[test]
     fn possibly_binding_allowance_falls_back_and_cuts_in_second_component() {
