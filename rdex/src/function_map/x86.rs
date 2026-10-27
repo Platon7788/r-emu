@@ -54,6 +54,7 @@ use validation::Phase;
 mod cache;
 use cache::{AddressMap, Decoded, Facts, Offsets};
 mod components;
+mod fast;
 use components::Components;
 
 mod views;
@@ -459,6 +460,9 @@ struct R3Row {
 /// releases the excess when it finishes.
 const WALK_PENDING_RETAINED: usize = 4096;
 
+/// A stored image piece: its RVA range, its bytes and a decoder over them.
+type Stretch<'a> = (usize, usize, &'a [u8], Decoder<'a>);
+
 pub(super) struct Output {
     pub accepted: Vec<(u32, u32)>,
     pub candidates: Vec<Candidate>,
@@ -533,7 +537,7 @@ struct Engine<'a, 'c, 'p> {
     jumps: AddressMap<Option<Jump>>,
     /// The last stored image piece a decode read through: its RVA range and
     /// a decoder over exactly its bytes.
-    stretch: Option<(usize, usize, Decoder<'a>)>,
+    stretch: Option<Stretch<'a>>,
     /// Distinct dispatch starts for diagnostics, not the slot cache key.
     tables_seen: BTreeSet<u32>,
     /// Actual immutable slot reads; a negative cache entry is a read too.
@@ -643,10 +647,10 @@ impl<'a> Engine<'a, '_, '_> {
         let at_usize = at as usize;
         let end = at_usize.saturating_add(15).min(sparse.len());
         let base = self.image.base();
-        let covered = |stretch: &Option<(usize, usize, Decoder<'a>)>| {
+        let covered = |stretch: &Option<Stretch<'a>>| {
             stretch
                 .as_ref()
-                .is_some_and(|&(lo, hi, _)| lo <= at_usize && end <= hi)
+                .is_some_and(|&(lo, hi, _, _)| lo <= at_usize && end <= hi)
         };
         if !covered(&self.stretch)
             && let Some((start, bytes)) = sparse
@@ -660,12 +664,23 @@ impl<'a> Engine<'a, '_, '_> {
                 base.saturating_add(start as u64),
                 DecoderOptions::NONE,
             );
-            self.stretch = Some((start, start + bytes.len(), decoder));
+            self.stretch = Some((start, start + bytes.len(), bytes, decoder));
+        }
+        // The common unprefixed opcodes are answered from the window itself;
+        // everything else is iced's.
+        if covered(&self.stretch)
+            && let Some((lo, _, bytes, _)) = self.stretch.as_ref()
+            && let Some(parts) = fast::parts(
+                &bytes[at_usize - lo..end - lo],
+                base.saturating_add(u64::from(at)),
+            )
+        {
+            return Facts::from_parts(&parts, base);
         }
         let i;
         let offsets;
         if covered(&self.stretch)
-            && let Some((lo, _, decoder)) = self.stretch.as_mut()
+            && let Some((lo, _, _, decoder)) = self.stretch.as_mut()
             && decoder.set_position(at_usize - *lo).is_ok()
         {
             // One decoder per stored piece: an instruction is at most 15
@@ -677,6 +692,9 @@ impl<'a> Engine<'a, '_, '_> {
             let Some(bytes) = sparse.get(at_usize..end) else {
                 return Facts::invalid();
             };
+            if let Some(parts) = fast::parts(&bytes, base.saturating_add(u64::from(at))) {
+                return Facts::from_parts(&parts, base);
+            }
             let mut decoder = Decoder::with_ip(
                 32,
                 &bytes,

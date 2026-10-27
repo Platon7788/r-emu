@@ -78,6 +78,29 @@ impl PartialEq for Facts {
     }
 }
 impl Eq for Facts {}
+/// What the fast decoder reads from an instruction: exactly the iced fields
+/// `Facts::from_raw` consumes, for an instruction without prefixes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Parts {
+    pub len: u8,
+    pub flow: FlowControl,
+    pub mnemonic: Mnemonic,
+    /// The near branch target as a 32-bit virtual address.
+    pub near: Option<u64>,
+    pub op0_memory: bool,
+    pub op0_eax: bool,
+    /// A memory operand's base and index registers are present.
+    pub base: bool,
+    pub index: bool,
+    /// The SIB scale bits (0 without a SIB byte).
+    pub scale: u8,
+    /// The memory displacement as iced keeps it: sign-extended to 32 bits,
+    /// then zero-extended; 0 without a memory operand.
+    pub displacement: u64,
+    /// (offset, size) of the displacement and of the immediate.
+    pub displacement_at: (u8, u8),
+    pub immediate: (u8, u8),
+}
 const NEAR: usize = 11;
 const MEMORY: usize = 12;
 const FS_ZERO: usize = 13;
@@ -131,6 +154,49 @@ impl Facts {
                 o.immediate_size(),
                 o.displacement_offset(),
                 o.displacement_size(),
+            ),
+            verdict: 0,
+        }
+    }
+    /// The facts of an unprefixed instruction decoded by `fast`, computed
+    /// field by field as `from_raw` computes them from iced's.
+    pub fn from_parts(p: &Parts, base: u64) -> Self {
+        let rva = |va: u64| va.checked_sub(base).and_then(|n| u32::try_from(n).ok());
+        let near = p.near.and_then(rva);
+        let memory = rva(p.displacement);
+        let mut flags = 0;
+        for (bit, value) in [
+            p.near.is_some(),
+            p.op0_memory,
+            p.mnemonic == Mnemonic::Jmp,
+            p.mnemonic == Mnemonic::Push,
+            p.mnemonic == Mnemonic::Mov,
+            p.mnemonic == Mnemonic::Hlt,
+            false,
+            p.op0_eax,
+            !p.base,
+            !p.index,
+            p.scale == 2,
+            near.is_some(),
+            memory.is_some(),
+            false,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            flags |= u16::from(value) << bit;
+        }
+        Self {
+            near: near.unwrap_or(0),
+            memory: memory.unwrap_or(0),
+            flags,
+            len: p.len,
+            flow: p.flow,
+            offsets: Offsets::new(
+                usize::from(p.immediate.0),
+                usize::from(p.immediate.1),
+                usize::from(p.displacement_at.0),
+                usize::from(p.displacement_at.1),
             ),
             verdict: 0,
         }
