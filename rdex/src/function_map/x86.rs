@@ -115,17 +115,64 @@ struct Node {
     /// inadmissible, and R2/R3 never publish one. A raw call is not evidence.
     call: bool,
     reason: Option<Reason>,
-    rule: Option<&'static str>,
+    rule: Option<Rule>,
+}
+// C1c lever 4: a node is 16 bytes, its rule one byte.
+const _: () = assert!(std::mem::size_of::<Node>() <= 16);
+
+/// The rule that refused a candidate (C1c lever 4: a byte, not a string),
+/// named in the output by [`name`](Self::name), the lab's spelling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rule {
+    R1,
+    R2,
+    R3,
+    R4,
+    R5,
+    R6a,
+    R6b,
+    R7,
+    R8,
+    R9,
+    SupportDomain,
+}
+impl Rule {
+    fn name(self) -> &'static str {
+        match self {
+            Self::R1 => "R1",
+            Self::R2 => "R2",
+            Self::R3 => "R3",
+            Self::R4 => "R4",
+            Self::R5 => "R5",
+            Self::R6a => "R6(a)",
+            Self::R6b => "R6(b)",
+            Self::R7 => "R7",
+            Self::R8 => "R8",
+            Self::R9 => "R9",
+            Self::SupportDomain => "support/domain",
+        }
+    }
 }
 
+/// A stored DirectCall proposal: the node ids of its owner and target
+/// (their addresses are the nodes'), and its cut flag (C1c lever 4: 12
+/// bytes; a cut proposal is kept, for it is rejected evidence).
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Proposal {
-    owner: u32,
-    target: u32,
-    /// Node ids of `owner` and `target`, so support never looks them up.
     owner_id: u32,
     target_id: u32,
     cut: bool,
+}
+const _: () = assert!(std::mem::size_of::<Proposal>() == 12);
+impl Proposal {
+    /// The owner's address.
+    fn owner(&self, nodes: &Nodes) -> u32 {
+        nodes.address(self.owner_id as usize)
+    }
+    /// The target's address.
+    fn target(&self, nodes: &Nodes) -> u32 {
+        nodes.address(self.target_id as usize)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +200,7 @@ struct Body {
     code: Instructions,
     strong: Instructions,
     bad: Option<u32>,
-    bad_rule: Option<&'static str>,
+    bad_rule: Option<Rule>,
     self_bad: Option<u32>,
     cut: bool,
     bytes: u64,
@@ -1998,7 +2045,7 @@ impl<'a> Engine<'a, '_, '_> {
     /// through the node (support reads the proposal list itself).
     /// `false` when the proposal bound or the retained-bytes ceiling refused
     /// it (a local cut): the call is then not proposed.
-    fn propose(&mut self, owner: u32, owner_id: u32, target: u32, site: u32) -> bool {
+    fn propose(&mut self, owner_id: u32, target: u32, site: u32) -> bool {
         if !self.image.is_code_rva(target) {
             return true;
         }
@@ -2054,7 +2101,7 @@ impl<'a> Engine<'a, '_, '_> {
         if let Some(owner) = row.eh4 {
             let node = self.nodes.by_id_mut(id);
             node.reason = Some(Reason::ScopeFunclet { owner });
-            node.rule = Some("R2");
+            node.rule = Some(Rule::R2);
             return true;
         }
         // The same work unit, memo test and shared charge as a fresh R3
@@ -2093,7 +2140,7 @@ impl<'a> Engine<'a, '_, '_> {
             node.reason = Some(Reason::JumpThunkTarget {
                 target: destination,
             });
-            node.rule = Some("R3");
+            node.rule = Some(Rule::R3);
             return true;
         }
         // C1 part 2: the proposal and its support edges within the ceiling.
@@ -2111,8 +2158,6 @@ impl<'a> Engine<'a, '_, '_> {
         self.proposals
             .reserve_exact(capacity - self.proposals.len());
         self.proposals.push(Proposal {
-            owner,
-            target,
             owner_id,
             target_id: id as u32,
             cut: false,
@@ -2229,7 +2274,7 @@ impl<'a> Engine<'a, '_, '_> {
                         body.cut = true;
                     } else if self.decoded.memo(visit_id) {
                         if strong {
-                            body.bad(at, "R6(a)");
+                            body.bad(at, Rule::R6a);
                         }
                     } else {
                         body.cut = true;
@@ -2241,14 +2286,14 @@ impl<'a> Engine<'a, '_, '_> {
                     local += u64::from(len);
                 }
                 let Some(next) = at.checked_add(len) else {
-                    body.bad(at, "R6(a)");
+                    body.bad(at, Rule::R6a);
                     break;
                 };
                 if self.r9_bad(visit_id, at, next, offsets) {
                     // S2 proposes only at calls: every call resets the local
                     // R9 region, so it contains no outstanding proposals.
                     if !after_call {
-                        body.bad(at, "R9");
+                        body.bad(at, Rule::R9);
                     }
                     break;
                 }
@@ -2342,7 +2387,7 @@ impl<'a> Engine<'a, '_, '_> {
                         if let Some(target) = i
                             .near()
                             .filter(|t| *t != next && self.image.is_code_rva(*t))
-                            && !self.propose(start, start_id, target, at)
+                            && !self.propose(start_id, target, at)
                         {
                             body.cut = true;
                             break;
@@ -2686,7 +2731,7 @@ impl<'a> Engine<'a, '_, '_> {
                 node.rule = node.reason.and_then(|reason| match reason {
                     Reason::BodyInconsistent { .. } => body.and_then(|b| {
                         if b.self_bad.is_some() {
-                            Some("R6(b)")
+                            Some(Rule::R6b)
                         } else {
                             b.bad_rule
                         }
@@ -2879,7 +2924,7 @@ impl<'a> Engine<'a, '_, '_> {
                 {
                     n.accepted = false;
                     n.reason = Some(Reason::NotJudged);
-                    n.rule = Some("R7");
+                    n.rule = Some(Rule::R7);
                 }
             }
         }
@@ -2912,7 +2957,7 @@ impl<'a> Engine<'a, '_, '_> {
                 n.accepted = false;
                 n.reason = Some(reason);
                 n.rule = if matches!(n.reason, Some(Reason::BodyInconsistent { .. })) {
-                    Some("R6(b)")
+                    Some(Rule::R6b)
                 } else {
                     n.reason.and_then(reason_rule)
                 };
@@ -3006,18 +3051,18 @@ fn containment(
     (result.demoted, result.cycles, result.pending)
 }
 
-fn reason_rule(reason: Reason) -> Option<&'static str> {
+fn reason_rule(reason: Reason) -> Option<Rule> {
     match reason {
         Reason::NoRelocations | Reason::MachineNotI386 => None,
-        Reason::Unproven | Reason::ProposerDemoted { .. } => Some("support/domain"),
-        Reason::InsideBody { .. } | Reason::Data => Some("R1"),
-        Reason::ScopeFunclet { .. } => Some("R2"),
-        Reason::JumpThunkTarget { .. } => Some("R3"),
-        Reason::ImportThunk { .. } => Some("R4"),
-        Reason::Overlap { .. } => Some("R5"),
+        Reason::Unproven | Reason::ProposerDemoted { .. } => Some(Rule::SupportDomain),
+        Reason::InsideBody { .. } | Reason::Data => Some(Rule::R1),
+        Reason::ScopeFunclet { .. } => Some(Rule::R2),
+        Reason::JumpThunkTarget { .. } => Some(Rule::R3),
+        Reason::ImportThunk { .. } => Some(Rule::R4),
+        Reason::Overlap { .. } => Some(Rule::R5),
         Reason::BodyInconsistent { .. } => None,
-        Reason::NotJudged => Some("R7"),
-        Reason::NotInGuardTable => Some("R8"),
+        Reason::NotJudged => Some(Rule::R7),
+        Reason::NotInGuardTable => Some(Rule::R8),
     }
 }
 
@@ -3267,7 +3312,7 @@ fn discover_with_work(
             let now: Vec<_> = e
                 .proposals
                 .iter()
-                .map(|p| (p.owner, p.target, p.cut))
+                .map(|p| (p.owner(&e.nodes), p.target(&e.nodes), p.cut))
                 .collect();
             assert!(
                 now.starts_with(&proposals_seen),
@@ -3520,7 +3565,7 @@ fn discover_with_work(
         {
             n.accepted = false;
             n.reason = Some(Reason::NotJudged);
-            n.rule = Some("R7");
+            n.rule = Some(Rule::R7);
         }
     }
     let mut out = Output {
@@ -3556,7 +3601,7 @@ fn discover_with_work(
                 n.rule.or_else(|| reason_rule(reason))
             };
             if let Some(rule) = rule {
-                out.rules.insert(at, rule);
+                out.rules.insert(at, rule.name());
             }
             *reasons.entry(reason_label(reason)).or_insert(0usize) += 1;
             out.candidates.push(Candidate {

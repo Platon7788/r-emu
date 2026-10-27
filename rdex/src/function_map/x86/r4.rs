@@ -241,7 +241,7 @@ impl Engine<'_, '_, '_> {
         node.accepted = false;
         node.reason = Some(reason);
         node.rule = if matches!(reason, Reason::BodyInconsistent { .. }) {
-            Some("R6(a)")
+            Some(Rule::R6a)
         } else {
             reason_rule(reason)
         };

@@ -40,7 +40,7 @@ struct Record {
     /// Its instructions: their block, and their range in it.
     code: (u32, u32, u32),
     bad: Option<u32>,
-    bad_rule: Option<&'static str>,
+    bad_rule: Option<Rule>,
     self_bad: Option<u32>,
     cut: bool,
     bytes: u64,
@@ -57,7 +57,7 @@ pub(super) struct BodyRef<'a> {
     /// A test fixture's own strong subset; `None` derives it from `flags`.
     pub strong: Option<(&'a [u32], &'a [u8])>,
     pub bad: Option<u32>,
-    pub bad_rule: Option<&'static str>,
+    pub bad_rule: Option<Rule>,
     pub self_bad: Option<u32>,
     pub cut: bool,
     pub bytes: u64,
@@ -88,13 +88,13 @@ impl<'a> BodyRef<'a> {
 #[derive(Default)]
 pub(super) struct Scalars {
     pub bad: Option<u32>,
-    pub bad_rule: Option<&'static str>,
+    pub bad_rule: Option<Rule>,
     pub self_bad: Option<u32>,
     pub cut: bool,
     pub bytes: u64,
 }
 impl Scalars {
-    pub fn bad(&mut self, at: u32, rule: &'static str) {
+    pub fn bad(&mut self, at: u32, rule: Rule) {
         if self.bad.is_none() {
             self.bad = Some(at);
             self.bad_rule = Some(rule);

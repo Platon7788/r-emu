@@ -28,17 +28,20 @@ const ALL: u8 = ((1u16 << JOURNALS) - 1) as u8;
 /// item.
 pub(super) const NODE_BYTES: u64 = vec_unit(std::mem::size_of::<Slot>())
     + vec_unit(1)
-    + 4 * std::mem::size_of::<usize>() as u64
-    + JOURNALS as u64 * vec_unit(std::mem::size_of::<usize>())
+    + 4 * std::mem::size_of::<u32>() as u64
+    + JOURNALS as u64 * vec_unit(std::mem::size_of::<u32>())
     + hash_unit(std::mem::size_of::<(u32, usize)>());
 
+/// A node's row (C1c lever 4: 40 bytes, its rule a byte and its generation
+/// a round count).
 pub(super) struct Slot {
     at: u32,
     node: Node,
     /// Last complete round; also the rollback value on a local work cut.
     published: Option<Node>,
-    generation: usize,
+    generation: u32,
 }
+const _: () = assert!(std::mem::size_of::<Slot>() <= 40);
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 #[derive(Default)]
 pub(super) struct Nodes {
@@ -48,10 +51,11 @@ pub(super) struct Nodes {
     rows: Vec<Slot>,
     marked: Vec<u8>,
     /// Ids in address order; `order[..sorted]` is sorted, the rest is new.
-    order: Vec<usize>,
+    /// Ids are u32 (C1c lever 4): dense indexes of distinct u32 RVAs.
+    order: Vec<u32>,
     sorted: usize,
-    generation: usize,
-    journals: [Vec<usize>; JOURNALS],
+    generation: u32,
+    journals: [Vec<u32>; JOURNALS],
     /// Once sealed: the table roots are exactly the first ids.
     roots: Option<usize>,
 }
@@ -77,11 +81,11 @@ impl Nodes {
         use std::mem::size_of;
         let vectors = self.rows.capacity() * size_of::<Slot>()
             + self.marked.capacity()
-            + self.order.capacity() * size_of::<usize>()
+            + self.order.capacity() * size_of::<u32>()
             + self
                 .journals
                 .iter()
-                .map(|j| j.capacity() * size_of::<usize>())
+                .map(|j| j.capacity() * size_of::<u32>())
                 .sum::<usize>();
         let buckets = (self.index.capacity() * 8 / 7 + 1).next_power_of_two();
         (vectors + buckets * (size_of::<(u32, usize)>() + 1)) as u64
@@ -123,7 +127,7 @@ impl Nodes {
         }
         for (journal, ids) in self.journals.iter_mut().enumerate() {
             if marked & (1 << journal) == 0 {
-                ids.push(id);
+                ids.push(id as u32);
             }
         }
         self.marked[id] = ALL;
@@ -136,10 +140,13 @@ impl Nodes {
     /// Every id edited since this journal was last drained, each once.
     pub fn drain(&mut self, journal: usize) -> Vec<usize> {
         let ids = std::mem::take(&mut self.journals[journal]);
-        for &id in &ids {
-            self.marked[id] &= !(1 << journal);
-        }
-        ids
+        ids.into_iter()
+            .map(|id| {
+                let id = id as usize;
+                self.marked[id] &= !(1 << journal);
+                id
+            })
+            .collect()
     }
     pub fn take_changes(&mut self) -> Vec<usize> {
         self.drain(VIEWS)
@@ -187,7 +194,9 @@ impl Nodes {
             generation: 0,
         });
         self.marked.push(0);
-        self.order.push(id);
+        // Unreachable: node ids are dense indexes of distinct u32 RVAs.
+        self.order
+            .push(u32::try_from(id).expect("node ids fit u32"));
         self.note_id(id);
     }
     /// New addresses are batched during the walk. Sort only them at
@@ -197,20 +206,17 @@ impl Nodes {
             return;
         }
         let rows = &self.rows;
+        let at = |id: u32| rows[id as usize].at;
         let mut new = self.order.split_off(self.sorted);
-        new.sort_unstable_by_key(|&id| rows[id].at);
-        if self
-            .order
-            .last()
-            .is_some_and(|&last| rows[last].at < rows[new[0]].at)
-        {
+        new.sort_unstable_by_key(|&id| at(id));
+        if self.order.last().is_some_and(|&last| at(last) < at(new[0])) {
             self.order.extend(new);
         } else {
             let old = std::mem::take(&mut self.order);
             let mut merged = Vec::with_capacity(old.len() + new.len());
             let (mut a, mut b) = (old.into_iter().peekable(), new.into_iter().peekable());
             while let (Some(&x), Some(&y)) = (a.peek(), b.peek()) {
-                if rows[x].at < rows[y].at {
+                if at(x) < at(y) {
                     merged.push(x);
                     a.next();
                 } else {
@@ -228,14 +234,14 @@ impl Nodes {
         assert!(
             self.order
                 .windows(2)
-                .all(|w| self.rows[w[0]].at < self.rows[w[1]].at),
+                .all(|w| self.rows[w[0] as usize].at < self.rows[w[1] as usize].at),
             "node ids out of address order"
         );
     }
     pub fn begin(&mut self) {
         self.order();
         for &id in &self.journals[PUBLISH] {
-            let slot = &mut self.rows[id];
+            let slot = &mut self.rows[id as usize];
             if slot.published.is_none() {
                 slot.published = Some(slot.node.clone());
             }
@@ -283,13 +289,13 @@ impl Nodes {
             {
                 node.accepted = false;
                 node.reason = Some(Reason::NotJudged);
-                node.rule = Some("R7");
+                node.rule = Some(Rule::R7);
             }
         }
     }
     #[cfg(any(test, rdex_x86_validation))]
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
-        self.order.iter().map(|&id| &self.rows[id].at)
+        self.order.iter().map(|&id| &self.rows[id as usize].at)
     }
     /// Id order, not address order: every caller is per-node independent.
     #[cfg(any(test, rdex_x86_validation))]
@@ -299,17 +305,17 @@ impl Nodes {
     #[cfg(any(test, rdex_x86_validation))]
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &Node)> {
         self.order.iter().map(|&id| {
-            let slot = &self.rows[id];
+            let slot = &self.rows[id as usize];
             (&slot.at, &slot.node)
         })
     }
     pub fn ids_in(&self, lo: u32, hi: u32) -> impl Iterator<Item = usize> + '_ {
         let order = &self.order[..self.sorted];
-        let begin = order.partition_point(|&id| self.rows[id].at < lo);
+        let begin = order.partition_point(|&id| self.rows[id as usize].at < lo);
         order[begin..]
             .iter()
-            .take_while(move |&&id| self.rows[id].at < hi)
-            .copied()
+            .take_while(move |&&id| self.rows[id as usize].at < hi)
+            .map(|&id| id as usize)
     }
 }
 impl<'a> IntoIterator for &'a Nodes {
@@ -317,7 +323,7 @@ impl<'a> IntoIterator for &'a Nodes {
     type IntoIter = Box<dyn Iterator<Item = Self::Item> + 'a>;
     fn into_iter(self) -> Self::IntoIter {
         Box::new(self.order.iter().map(|&id| {
-            let slot = &self.rows[id];
+            let slot = &self.rows[id as usize];
             (&slot.at, &slot.node)
         }))
     }

@@ -2603,7 +2603,7 @@ fn work_cut_is_checked_before_the_round_memo() {
             );
             r4_cuts += usize::from(
                 n.reason == Some(Reason::NotJudged)
-                    && n.rule == Some("R7")
+                    && n.rule == Some(Rule::R7)
                     && last.bodies.get(&at).is_none_or(|b| !b.1),
             );
         }
@@ -2819,8 +2819,6 @@ fn proposed_nodes() -> (Nodes, Vec<Proposal>) {
             },
         );
         proposals.push(Proposal {
-            owner: 0x1000,
-            target: 0x1000 + n,
             owner_id: 0,
             target_id: n,
             cut: false,
@@ -3562,9 +3560,10 @@ fn the_per_unit_weights_cover_what_they_name() {
     let edge = 4 * 3 * size_of::<usize>() as u64;
     assert!(SUPPORT_EDGE_BYTES >= edge, "{SUPPORT_EDGE_BYTES} < {edge}");
     // A node: at least its row, address-index item, journal ids and
-    // order id; its support headers and bits; its judgement and R4 row.
+    // order id (u32 ids, C1c lever 4); its support headers and bits; its
+    // judgement and R4 row.
     let row =
-        3 * size_of::<nodes::Slot>() as u64 + hash(size_of::<(u32, usize)>()) + (8 * 3 + 4) * 8;
+        3 * size_of::<nodes::Slot>() as u64 + hash(size_of::<(u32, usize)>()) + (8 * 3 + 4) * 4;
     assert!(nodes::NODE_BYTES >= row, "{} < {row}", nodes::NODE_BYTES);
     const {
         assert!(support::NODE_BYTES >= 2 * 3 * size_of::<Vec<usize>>() as u64 + 2 * (32 + 16));

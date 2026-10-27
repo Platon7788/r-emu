@@ -10,7 +10,7 @@ use super::*;
 /// per reach pass its input and reached bits and its marked, dirty and
 /// queued entries.
 pub(super) const NODE_BYTES: u64 = 2
-    * (vec_unit(std::mem::size_of::<Vec<usize>>()) + heap_block(4 * std::mem::size_of::<usize>()))
+    * (vec_unit(std::mem::size_of::<Vec<u32>>()) + heap_block(4 * std::mem::size_of::<u32>()))
     + 4 * vec_unit(1)
     + 2 * vec_unit(4)
     + vec_unit(std::mem::size_of::<usize>())
@@ -19,7 +19,8 @@ pub(super) const NODE_BYTES: u64 = 2
 #[derive(Default)]
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Support {
-    pub outgoing: Vec<Vec<usize>>,
+    /// Targets of each owner, by node id (C1c lever 4: u32 ids).
+    pub outgoing: Vec<Vec<u32>>,
     pub evidence: Vec<bool>,
     pub rejected: Vec<bool>,
     pub proposer: Vec<u32>,
@@ -30,7 +31,7 @@ pub(super) struct Support {
     indexed: usize,
     edges: usize,
     /// Incoming owners of each target, unordered and without repeats.
-    incoming: Vec<Vec<usize>>,
+    incoming: Vec<Vec<u32>>,
     new_targets: Vec<usize>,
     reach: [Reach; 2],
     /// Each node's accepted bit at the last call-evidence refresh.
@@ -56,9 +57,9 @@ impl Support {
     /// The bytes the proposal adjacency holds, from its own capacities.
     #[cfg(test)]
     pub fn retained_bytes(&self) -> u64 {
-        let lists = |l: &Vec<Vec<usize>>| {
-            l.capacity() * std::mem::size_of::<Vec<usize>>()
-                + l.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<usize>()
+        let lists = |l: &Vec<Vec<u32>>| {
+            l.capacity() * std::mem::size_of::<Vec<u32>>()
+                + l.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<u32>()
         };
         (lists(&self.outgoing) + lists(&self.incoming)) as u64
     }
@@ -109,7 +110,6 @@ impl Support {
                 return false;
             }
             let target = p.target_id as usize;
-            debug_assert_eq!(nodes.id(p.target), Some(target), "proposal target id");
             self.mark_dirty(target);
             self.new_targets.push(target);
             if p.cut {
@@ -117,16 +117,15 @@ impl Support {
                 continue;
             }
             let owner = p.owner_id as usize;
-            debug_assert_eq!(nodes.id(p.owner), Some(owner), "proposal owner id");
             self.evidence[target] = true;
-            self.proposer[target] = self.proposer[target].min(p.owner);
-            self.outgoing[owner].push(target);
+            self.proposer[target] = self.proposer[target].min(p.owner(nodes));
+            self.outgoing[owner].push(p.target_id);
             // Readers only ask whether any owner is reached or accepted, so
             // the list is unordered. One owner's proposals are contiguous (a
             // body is walked once), so a repeated owner is the last one.
             let list = &mut self.incoming[target];
-            if list.last() != Some(&owner) {
-                list.push(owner);
+            if list.last() != Some(&p.owner_id) {
+                list.push(p.owner_id);
             }
             self.edges += 1;
             owners.push(owner);
@@ -189,7 +188,7 @@ impl Support {
             return 0;
         }
         let mut candidates = changed;
-        candidates.extend_from_slice(&cache.dirty);
+        candidates.extend(cache.dirty.iter().map(|&id| id as usize));
         candidates.sort_unstable_by_key(|&id| nodes.address(id));
         candidates.dedup();
         let mut count = 0;
@@ -213,7 +212,7 @@ impl Support {
                         self.proposer[id]
                     },
                 });
-                n.rule = Some("support/domain");
+                n.rule = Some(Rule::SupportDomain);
                 examples.insert(at);
                 if examples.len() > 4 {
                     examples.pop_last();
@@ -233,7 +232,7 @@ impl Support {
             let accepted = nodes.by_id(id).accepted;
             if self.call_input[id] != accepted {
                 self.call_input[id] = accepted;
-                recheck.extend_from_slice(&self.outgoing[id]);
+                recheck.extend(self.outgoing[id].iter().map(|&target| target as usize));
             }
         }
         recheck.extend_from_slice(&self.new_targets);
@@ -246,7 +245,7 @@ impl Support {
             if n.accepted && !n.table {
                 let call = self.incoming[id]
                     .iter()
-                    .any(|&owner| nodes.by_id(owner).accepted);
+                    .any(|&owner| nodes.by_id(owner as usize).accepted);
                 if n.call != call {
                     nodes.by_id_mut(id).call = call;
                 }
@@ -263,17 +262,21 @@ impl Support {
 struct Reach {
     input: Vec<bool>,
     reached: Vec<bool>,
-    marked: Vec<usize>,
-    epoch: usize,
-    dirty: Vec<usize>,
-    queue: Vec<usize>,
+    /// The epoch that last marked each id (C1c lever 4: u32 ids and epochs;
+    /// an epoch is one update, at most two a round).
+    marked: Vec<u32>,
+    epoch: u32,
+    dirty: Vec<u32>,
+    queue: Vec<u32>,
     /// A cancel stopped an update part way.
     poisoned: bool,
 }
+// The epoch never wraps: at most two updates a round.
+const _: () = assert!(2 * MAX_X86_PROMOTION_ROUNDS < u32::MAX as usize);
 impl Reach {
-    fn mark(&mut self, id: usize) {
-        if self.marked[id] != self.epoch {
-            self.marked[id] = self.epoch;
+    fn mark(&mut self, id: u32) {
+        if self.marked[id as usize] != self.epoch {
+            self.marked[id as usize] = self.epoch;
             self.dirty.push(id);
         }
     }
@@ -284,8 +287,8 @@ impl Reach {
     fn update(
         &mut self,
         nodes: &Nodes,
-        outgoing: &[Vec<usize>],
-        incoming: &[Vec<usize>],
+        outgoing: &[Vec<u32>],
+        incoming: &[Vec<u32>],
         targets: &[usize],
         changed: &[usize],
         stride: &mut Stride<'_, '_>,
@@ -300,12 +303,14 @@ impl Reach {
     fn update_all(
         &mut self,
         nodes: &Nodes,
-        outgoing: &[Vec<usize>],
-        incoming: &[Vec<usize>],
+        outgoing: &[Vec<u32>],
+        incoming: &[Vec<u32>],
         targets: &[usize],
         changed: &[usize],
         stride: &mut Stride<'_, '_>,
     ) -> bool {
+        // Node ids fit u32: they are dense indexes of distinct u32 RVAs.
+        let id32 = |id: usize| id as u32;
         let old = self.input.len();
         self.input.resize(nodes.len(), false);
         self.reached.resize(nodes.len(), false);
@@ -316,7 +321,7 @@ impl Reach {
             if stride.tick() {
                 return false;
             }
-            self.mark(id);
+            self.mark(id32(id));
             self.input[id] = nodes.by_id(id).accepted;
         }
         for &id in changed {
@@ -325,19 +330,19 @@ impl Reach {
             }
             let input = nodes.by_id(id).accepted;
             if self.input[id] != input {
-                self.mark(id);
+                self.mark(id32(id));
             }
             self.input[id] = input;
         }
         for &id in targets {
-            self.mark(id);
+            self.mark(id32(id));
         }
         let mut head = 0;
         while head < self.dirty.len() {
             if stride.tick() {
                 return false;
             }
-            let id = self.dirty[head];
+            let id = self.dirty[head] as usize;
             head += 1;
             for &target in &outgoing[id] {
                 if stride.tick() {
@@ -347,21 +352,22 @@ impl Reach {
             }
         }
         for &id in &self.dirty {
-            self.reached[id] = false;
+            self.reached[id as usize] = false;
         }
         self.queue.clear();
         for &id in &self.dirty {
             if stride.tick() {
                 return false;
             }
+            let id = id as usize;
             if nodes.by_id(id).table
                 || (self.input[id]
-                    && incoming[id]
-                        .iter()
-                        .any(|&owner| self.marked[owner] != self.epoch && self.reached[owner]))
+                    && incoming[id].iter().any(|&owner| {
+                        self.marked[owner as usize] != self.epoch && self.reached[owner as usize]
+                    }))
             {
                 self.reached[id] = true;
-                self.queue.push(id);
+                self.queue.push(id32(id));
             }
         }
         let mut head = 0;
@@ -369,15 +375,15 @@ impl Reach {
             if stride.tick() {
                 return false;
             }
-            let id = self.queue[head];
+            let id = self.queue[head] as usize;
             head += 1;
             for &target in &outgoing[id] {
                 if stride.tick() {
                     return false;
                 }
-                if self.marked[target] == self.epoch && self.input[target] && !self.reached[target]
-                {
-                    self.reached[target] = true;
+                let t = target as usize;
+                if self.marked[t] == self.epoch && self.input[t] && !self.reached[t] {
+                    self.reached[t] = true;
                     self.queue.push(target);
                 }
             }

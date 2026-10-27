@@ -174,7 +174,7 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                 proposals: e
                     .proposals
                     .iter()
-                    .map(|p| (p.owner, p.target, p.cut))
+                    .map(|p| (p.owner(&e.nodes), p.target(&e.nodes), p.cut))
                     .collect(),
                 funclets: e.funclets.clone(),
                 cycles: e.cycles,
@@ -466,10 +466,11 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
+            let target = proposal.target(&self.nodes);
             if !proposal.cut {
-                evidence.insert(proposal.target);
+                evidence.insert(target);
             } else {
-                rejected.entry(proposal.target).or_insert(Reason::NotJudged);
+                rejected.entry(target).or_insert(Reason::NotJudged);
             }
         }
         #[cfg(any(test, rdex_x86_validation))]
@@ -515,7 +516,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             node.rule = node.reason.and_then(|reason| match reason {
                 Reason::BodyInconsistent { .. } => bodies.get(&at).and_then(|b| {
                     if b.self_bad.is_some() {
-                        Some("R6(b)")
+                        Some(Rule::R6b)
                     } else {
                         b.bad_rule
                     }
@@ -571,7 +572,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 node.accepted = false;
                 node.reason = Some(reason);
                 node.rule = if matches!(reason, Reason::BodyInconsistent { .. }) {
-                    Some("R6(a)")
+                    Some(Rule::R6a)
                 } else {
                     reason_rule(reason)
                 };
@@ -652,7 +653,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 node.reason = Some(Reason::ProposerDemoted {
                     proposer: proposers.get(&at).copied().unwrap_or(at),
                 });
-                node.rule = Some("support/domain");
+                node.rule = Some(Rule::SupportDomain);
                 self.demoted_examples.insert(at);
                 if self.demoted_examples.len() > 4 {
                     self.demoted_examples.pop_last();
@@ -666,8 +667,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             if self.stride.tick() {
                 break;
             }
-            if !p.cut && self.nodes.get(&p.owner).is_some_and(|n| n.accepted) {
-                calls.insert(p.target);
+            if !p.cut && self.nodes.by_id(p.owner_id as usize).accepted {
+                calls.insert(p.target(&self.nodes));
             }
         }
         for (&at, n) in &mut self.nodes {
@@ -694,7 +695,10 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 return;
             }
             if !p.cut {
-                support.entry(p.owner).or_default().insert(p.target);
+                support
+                    .entry(p.owner(&self.nodes))
+                    .or_default()
+                    .insert(p.target(&self.nodes));
             }
         }
         #[cfg(any(test, rdex_x86_validation))]
@@ -765,7 +769,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 {
                     n.accepted = false;
                     n.reason = Some(Reason::NotJudged);
-                    n.rule = Some("R7");
+                    n.rule = Some(Rule::R7);
                 }
             }
         }
@@ -808,7 +812,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 n.accepted = false;
                 n.reason = Some(best.map_or(Reason::InsideBody { owner }, |(_, _, r)| r));
                 n.rule = if matches!(n.reason, Some(Reason::BodyInconsistent { .. })) {
-                    Some("R6(b)")
+                    Some(Rule::R6b)
                 } else {
                     n.reason.and_then(reason_rule)
                 };
