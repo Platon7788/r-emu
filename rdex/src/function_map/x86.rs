@@ -22,9 +22,9 @@ struct Profile {
     /// Sub-phases named by `PARTS`, read only when enabled.
     parts: [Duration; PARTS.len()],
 }
-const PARTS: [&str; 12] = [
+const PARTS: [&str; 14] = [
     "sync", "reason", "r4", "viable", "support1", "views", "support2", "best", "residue", "next",
-    "order", "data",
+    "order", "data", "w_tail", "w_store",
 ];
 impl Profile {
     fn clock(&self) -> Option<Instant> {
@@ -119,6 +119,9 @@ struct Node {
 struct Proposal {
     owner: u32,
     target: u32,
+    /// Node ids of `owner` and `target`, so support never looks them up.
+    owner_id: u32,
+    target_id: u32,
     cut: bool,
 }
 
@@ -340,6 +343,24 @@ impl Bits {
         }
         mask
     }
+    /// The bits of `[lo, lo+64)`: bit k is the site `lo+k`.
+    fn window64(&self, lo: u32) -> u64 {
+        let hi = lo.saturating_add(64);
+        let mut i = self.runs.partition_point(|r| r.1 <= lo);
+        let mut mask = 0u64;
+        while let Some((start, end, words)) = self.runs.get(i)
+            && *start < hi
+        {
+            for at in lo.max(*start)..hi.min(*end) {
+                let n = (at - start) as usize;
+                if words[n / 64] & (1 << (n % 64)) != 0 {
+                    mask |= 1 << (at - lo);
+                }
+            }
+            i += 1;
+        }
+        mask
+    }
     #[cfg(test)]
     fn get(&self, at: u32) -> bool {
         let i = self.runs.partition_point(|run| run.1 <= at);
@@ -360,6 +381,49 @@ impl Bits {
             words[n / 64] |= 1 << (n % 64);
         }
     }
+}
+
+/// Auxiliary decode stages, in `STAGES` order.
+#[derive(Clone, Copy)]
+enum Stage {
+    Scan,
+    TouchesFs,
+    AnchoredMov,
+    Following,
+    R3,
+    R4,
+}
+const STAGES: [&str; 6] = [
+    "scan",
+    "touches_fs",
+    "anchored_mov",
+    "following",
+    "R3",
+    "R4",
+];
+/// The stages that ran at least once, by name, as the trace reports them.
+fn by_stage(
+    counts: &[u64; STAGES.len()],
+    visits: &[u64; STAGES.len()],
+) -> BTreeMap<&'static str, u64> {
+    STAGES
+        .iter()
+        .zip(counts.iter().zip(visits))
+        .filter(|&(_, (_, &visits))| visits != 0)
+        .map(|(&name, (&count, _))| (name, count))
+        .collect()
+}
+
+/// A dispatch table read through one indirect jump: its code-pointer prefix
+/// in slot order, complete once a read stopped at a non-pointer slot, an
+/// overflow or the 1024-entry allowance (never at a local cut).
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+struct Jump {
+    table: u32,
+    targets: Vec<u32>,
+    complete: bool,
+    /// Complete with 1024 entries and a further code pointer: the table cut.
+    cut_next: bool,
 }
 
 pub(super) struct Output {
@@ -395,6 +459,8 @@ struct Engine<'a, 'c, 'p> {
     judgement: Judgement,
     /// R4 entry membership, charges and immutable verdicts.
     entries: r4::Entries,
+    /// Reused walk stack: (address, tail, weak, after-call, strong).
+    walk_pending: Vec<(u32, bool, bool, bool, bool)>,
     /// Reused dense instruction geometry; duplicate path flags merge at publication.
     walk_geometry: Vec<(u32, u8)>,
     /// Independently proved seed rows, retained before proposal admission.
@@ -405,20 +471,31 @@ struct Engine<'a, 'c, 'p> {
     bodies: BTreeMap<u32, Body>,
     /// DirectCall proposing sites; storage is bounded by instruction visits.
     proposals: Vec<Proposal>,
-    /// Lowest proposing site for each public evidence row.
-    first_sites: BTreeMap<u32, u32>,
+    /// Lowest proposing site per node id (`u32::MAX`: none); 4 bytes per
+    /// node, bounded by the candidate cap.
+    first_sites: Vec<u32>,
     /// Validated HIGHLOW sites, including read-only metadata fields.
     reloc: BTreeSet<u32>,
     /// Whether the image permits promotion in the I386 domain.
     has_reloc: bool,
-    /// Only HIGHLOW and round-decode memo bits over present executable bytes.
+    /// Only HIGHLOW bits over present executable bytes.
     bits: Bits,
     /// Immutable data intervals published at the preceding round boundary.
     data: Vec<(u32, u32)>,
+    /// Advanced whenever `data` is republished; stamps cached data verdicts.
+    data_generation: u32,
     /// All consumed dispatch slots, published as data between rounds.
     table_slots: BTreeSet<u32>,
     /// Slot-address cache shared by overlapping dispatch tables.
-    tables: HashMap<u32, Option<u32>>,
+    tables: AddressMap<Option<u32>>,
+    /// Per indirect-jump instruction: its dispatch table and that table's
+    /// read prefix, so a later visit replays it without re-reading slots.
+    /// One entry per distinct indirect jump visited; at most 1024 targets
+    /// (4 bytes each) per entry, as already read through `tables`.
+    jumps: AddressMap<Option<Jump>>,
+    /// The last stored image piece a decode read through: its RVA range and
+    /// a decoder over exactly its bytes.
+    stretch: Option<(usize, usize, Decoder<'a>)>,
     /// Distinct dispatch starts for diagnostics, not the slot cache key.
     tables_seen: BTreeSet<u32>,
     /// Actual immutable slot reads; a negative cache entry is a read too.
@@ -464,7 +541,9 @@ struct Engine<'a, 'c, 'p> {
     /// Referenced tables and anchored thunks sharing an RVA (not a cache key).
     cache_collisions: BTreeSet<u32>,
     /// Instructions which reference each EH4 table, for actionable refusals.
-    scope_anchors: BTreeMap<u32, BTreeSet<u32>>,
+    /// `(table, instruction)` pairs, unsorted and possibly repeated: only a
+    /// refused table's anchors are ever read, once, for its diagnostic.
+    scope_anchors: Vec<(u32, u32)>,
     /// Peak per-walk fresh decode bytes, in the lab accounting.
     peak_walk: u64,
     /// Peak validated EH4 records in a single table.
@@ -481,16 +560,19 @@ struct Engine<'a, 'c, 'p> {
     decode_cut: bool,
     /// Peak interval/group storage, without expanded owner pairs.
     peak_relation_entries: usize,
-    /// Newly charged bytes attributed to each auxiliary decoder.
-    auxiliary_bytes: BTreeMap<&'static str, u64>,
-    /// Auxiliary instruction visits, including memo hits.
-    auxiliary_visits: BTreeMap<&'static str, u64>,
+    /// Newly charged bytes attributed to each auxiliary decoder, by `Stage`.
+    auxiliary_bytes: [u64; STAGES.len()],
+    /// Auxiliary instruction visits, including memo hits, by `Stage`.
+    auxiliary_visits: [u64; STAGES.len()],
     /// Initial metadata-scan scope visits by valid/refused record category.
     scan_spending: BTreeMap<&'static str, u64>,
     /// Named degraded reads, local cuts and summary accounting.
     diagnostics: Diagnostics,
 }
 
+/// The reference decode: a fresh decoder over `SparseImage::get`'s window.
+/// Validation compares every cached fact against it.
+#[cfg(any(test, rdex_x86_validation))]
 fn decode(image: &PeImage, at: u32) -> Option<(Instruction, ConstantOffsets)> {
     if !image.is_code_rva(at) {
         return None;
@@ -506,20 +588,72 @@ fn decode(image: &PeImage, at: u32) -> Option<(Instruction, ConstantOffsets)> {
     let instruction = decoder.decode();
     (!instruction.is_invalid()).then(|| (instruction, decoder.get_constant_offsets(&instruction)))
 }
-fn near(image: &PeImage, i: &Facts) -> Option<u32> {
-    if !matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32) {
-        return None;
-    }
-    i.near_branch_target()
-        .checked_sub(image.base())
-        .and_then(|n| u32::try_from(n).ok())
-}
 fn data(ranges: &[(u32, u32)], at: u32) -> bool {
     let i = ranges.partition_point(|r| r.0 <= at);
     i > 0 && at < ranges[i - 1].1
 }
 
-impl Engine<'_, '_, '_> {
+impl<'a> Engine<'a, '_, '_> {
+    /// `decode` as facts, reading the bytes through the last stored piece
+    /// when it holds the whole 15-byte window: exactly the borrowed slice
+    /// `SparseImage::get` would lend. Any other window takes `get` itself.
+    fn decode_facts(&mut self, at: u32) -> Facts {
+        if !self.image.is_code_rva(at) {
+            return Facts::invalid();
+        }
+        let sparse = self.image.image();
+        let at_usize = at as usize;
+        let end = at_usize.saturating_add(15).min(sparse.len());
+        let base = self.image.base();
+        let covered = |stretch: &Option<(usize, usize, Decoder<'a>)>| {
+            stretch
+                .as_ref()
+                .is_some_and(|&(lo, hi, _)| lo <= at_usize && end <= hi)
+        };
+        if !covered(&self.stretch)
+            && let Some((start, bytes)) = sparse
+                .runs(at_usize..at_usize.saturating_add(1 << 16))
+                .next()
+            && start == at_usize
+        {
+            let decoder = Decoder::with_ip(
+                32,
+                bytes,
+                base.saturating_add(start as u64),
+                DecoderOptions::NONE,
+            );
+            self.stretch = Some((start, start + bytes.len(), decoder));
+        }
+        let i;
+        let offsets;
+        if covered(&self.stretch)
+            && let Some((lo, _, decoder)) = self.stretch.as_mut()
+            && decoder.set_position(at_usize - *lo).is_ok()
+        {
+            // One decoder per stored piece: an instruction is at most 15
+            // bytes, so the piece past `end` cannot change the decode.
+            decoder.set_ip(base.saturating_add(u64::from(at)));
+            i = decoder.decode();
+            offsets = decoder.get_constant_offsets(&i);
+        } else {
+            let Some(bytes) = sparse.get(at_usize..end) else {
+                return Facts::invalid();
+            };
+            let mut decoder = Decoder::with_ip(
+                32,
+                &bytes,
+                base.saturating_add(u64::from(at)),
+                DecoderOptions::NONE,
+            );
+            i = decoder.decode();
+            offsets = decoder.get_constant_offsets(&i);
+        }
+        if i.is_invalid() {
+            Facts::invalid()
+        } else {
+            Facts::from_raw(i, offsets, base)
+        }
+    }
     fn instruction(&mut self, at: u32) -> Option<(Facts, Offsets)> {
         if !self.work.instruction() {
             return None;
@@ -535,7 +669,11 @@ impl Engine<'_, '_, '_> {
             self.decode_cut = true;
             return None;
         }
-        let facts = self.decoded.facts(id, || decode(self.image, at));
+        let facts = self.decoded.known(id).unwrap_or_else(|| {
+            let facts = self.decode_facts(at);
+            self.decoded.store(id, facts);
+            facts
+        });
         #[cfg(any(test, rdex_x86_validation))]
         if self.validation_enabled {
             let raw = decode(self.image, at);
@@ -544,7 +682,9 @@ impl Engine<'_, '_, '_> {
                 raw.map_or(0, |(i, _)| i.len()),
                 "shadow raw decode length {at:#x}"
             );
-            let expected = raw.map_or_else(Facts::invalid, |(i, o)| Facts::from_raw(i, o));
+            let expected = raw.map_or_else(Facts::invalid, |(i, o)| {
+                Facts::from_raw(i, o, self.image.base())
+            });
             assert_eq!(facts, expected, "cached decode facts {at:#x}");
         }
         if !memo {
@@ -557,16 +697,132 @@ impl Engine<'_, '_, '_> {
         }
         facts.result()
     }
-    fn auxiliary(&mut self, at: u32, stage: &'static str) -> Option<(Facts, Offsets)> {
+    /// Whether `at` lies in the published data intervals; its decode page
+    /// must be the cache's hint (`decoded.id(at)` was the last lookup).
+    fn in_data(&mut self, at: u32) -> bool {
+        self.decoded.data_at(at, &self.data, self.data_generation)
+    }
+    /// R9: a relocation site in `[at-3, next)` other than the 4-byte
+    /// immediate or displacement. Immutable facts, so computed once per entry.
+    fn r9_bad(&mut self, id: usize, at: u32, next: u32, offsets: Offsets) -> bool {
+        let flags = self.decoded.flags(id);
+        if flags & cache::R9_KNOWN != 0 {
+            return flags & cache::R9_BAD != 0;
+        }
+        let mut bad = false;
+        let lo = at.saturating_sub(3);
+        // The decode page of `at` is the hint: its bits answer a window
+        // inside it; a window crossing a page edge asks the bitmap.
+        let mask = match self.decoded.reloc_window(lo, next, &self.bits) {
+            Some(mask) => mask,
+            None => self.bits.relocation_window(lo, next),
+        };
+        for site in lo..next {
+            if mask & (1 << (site - lo)) == 0 {
+                continue;
+            }
+            if !(site == at.saturating_add(offsets.immediate_offset() as u32)
+                && offsets.immediate_size() == 4)
+                && !(site == at.saturating_add(offsets.displacement_offset() as u32)
+                    && offsets.displacement_size() == 4)
+            {
+                bad = true;
+                break;
+            }
+        }
+        self.decoded
+            .set_flags(id, cache::R9_KNOWN | if bad { cache::R9_BAD } else { 0 });
+        bad
+    }
+    /// The anchored-funclet reader's first gate: `push imm32` whose immediate
+    /// is a relocation site. Immutable facts, so computed once per entry.
+    fn anchor(&mut self, id: usize, at: u32, i: &Facts, offsets: Offsets) -> bool {
+        let flags = self.decoded.flags(id);
+        if flags & cache::ANCHOR_KNOWN != 0 {
+            return flags & cache::ANCHOR != 0;
+        }
+        let yes = i.mnemonic() == Mnemonic::Push
+            && offsets.immediate_size() == 4
+            && self
+                .reloc
+                .contains(&at.saturating_add(offsets.immediate_offset() as u32));
+        self.decoded.set_flags(
+            id,
+            cache::ANCHOR_KNOWN | if yes { cache::ANCHOR } else { 0 },
+        );
+        yes
+    }
+    /// Follow one dispatch table: one stride tick and one relation unit per
+    /// slot iteration, the terminating read included, exactly as the first
+    /// read. A complete prefix is replayed without reading slots again; its
+    /// slots were all published to `table_slots` by that first read.
+    /// Returns the entries followed and whether a local bound stopped it.
+    fn dispatch(&mut self, jump: &mut Jump, mut push: impl FnMut(u32)) -> (usize, bool) {
+        let mut entries = 0;
+        if jump.complete {
+            let len = jump.targets.len();
+            let iterations = if len < MAX_X86_JUMP_TABLE_ENTRIES {
+                len + 1
+            } else {
+                len
+            };
+            for n in 0..iterations {
+                if self.stride.tick() || !self.work.relation() {
+                    return (entries, true);
+                }
+                let Some(&target) = jump.targets.get(n) else {
+                    break;
+                };
+                entries += 1;
+                push(target);
+            }
+            return (entries, false);
+        }
+        let table = jump.table;
+        for n in 0..MAX_X86_JUMP_TABLE_ENTRIES {
+            if self.stride.tick() || !self.work.relation() {
+                return (entries, true);
+            }
+            let Some(slot) = table.checked_add(4 * n as u32) else {
+                break;
+            };
+            let target = *self.tables.entry(slot).or_insert_with(|| {
+                self.table_slot_reads += 1;
+                self.reloc
+                    .contains(&slot)
+                    .then(|| pointer(self.image, slot).filter(|&at| self.image.is_code_rva(at)))
+                    .flatten()
+            });
+            let Some(target) = target else {
+                break;
+            };
+            entries += 1;
+            if self.table_slots.insert(slot) {
+                self.judgement.data_slots.push(slot);
+            }
+            if jump.targets.len() == n {
+                jump.targets.push(target);
+            }
+            push(target);
+        }
+        jump.complete = true;
+        jump.cut_next = entries == MAX_X86_JUMP_TABLE_ENTRIES
+            && table.checked_add(4 * entries as u32).is_some_and(|slot| {
+                self.reloc.contains(&slot)
+                    && pointer(self.image, slot).is_some_and(|r| self.image.is_code_rva(r))
+            });
+        (entries, false)
+    }
+    fn auxiliary(&mut self, at: u32, stage: Stage) -> Option<(Facts, Offsets)> {
         let before = self.budget.decoded;
         let result = self.instruction(at);
         let bytes = self.budget.decoded - before;
         self.auxiliary_counts(stage, 1, bytes);
         result
     }
-    fn auxiliary_counts(&mut self, stage: &'static str, visits: u64, bytes: u64) {
-        *self.auxiliary_bytes.entry(stage).or_default() += bytes;
-        *self.auxiliary_visits.entry(stage).or_default() += visits;
+    fn auxiliary_counts(&mut self, stage: Stage, visits: u64, bytes: u64) {
+        self.auxiliary_bytes[stage as usize] += bytes;
+        self.auxiliary_visits[stage as usize] += visits;
     }
     fn cxx_records(&mut self, table: u32) -> Vec<u32> {
         if !self.cxx.contains_key(&table) {
@@ -613,20 +869,11 @@ impl Engine<'_, '_, '_> {
             .unwrap_or_default()
     }
     fn facts(&mut self) {
-        let mut referenced = BTreeSet::new();
-        // Iteration by the next key avoids a duplicate relocation-site vector.
-        let mut cursor = None;
-        loop {
-            let site = match cursor {
-                None => self.reloc.first().copied(),
-                Some(at) => self
-                    .reloc
-                    .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
-                    .next()
-                    .copied(),
-            };
-            let Some(site) = site else { break };
-            cursor = Some(site);
+        let mut referenced = Vec::new();
+        // One u32 per relocation site, released after the scan: a tree range
+        // search per site cost more than the copy.
+        let sites: Vec<u32> = self.reloc.iter().copied().collect();
+        for &site in &sites {
             if self.stride.tick() || self.budget.left < 15 || self.work.cut.get() {
                 break;
             }
@@ -648,16 +895,20 @@ impl Engine<'_, '_, '_> {
                 let Some(at) = site.checked_sub(delta) else {
                     continue;
                 };
-                if let Some((_, off)) = self.auxiliary(at, "scan")
+                if let Some((_, off)) = self.auxiliary(at, Stage::Scan)
                     && off.immediate_size() == 4
                     && off.immediate_offset() as u32 == delta
                 {
-                    self.scope_anchors.entry(table).or_default().insert(at);
-                    referenced.insert(table);
+                    self.scope_anchors.push((table, at));
+                    referenced.push(table);
                     break;
                 }
             }
         }
+        drop(sites);
+        // The ordered set's iteration order, without a tree.
+        referenced.sort_unstable();
+        referenced.dedup();
         for table in referenced {
             if self.stride.tick() {
                 return;
@@ -701,10 +952,10 @@ impl Engine<'_, '_, '_> {
             if self.stride.tick() {
                 break;
             }
-            let Some((i, _)) = self.auxiliary(at, "touches_fs") else {
+            let Some((i, _)) = self.auxiliary(at, Stage::TouchesFs) else {
                 break;
             };
-            if i.segment_prefix() == Register::FS && i.memory_displacement64() == 0 {
+            if i.fs_zero() {
                 yes = true;
                 break;
             }
@@ -776,12 +1027,14 @@ impl Engine<'_, '_, '_> {
                 }
                 // Match the oracle's relocation gate and auxiliary decode charge.
                 if self.reloc.contains(&mov.saturating_add(1))
-                    && self.auxiliary(mov, "anchored_mov").is_some_and(|(i, off)| {
-                        i.mnemonic() == Mnemonic::Mov
-                            && i.op0_register() == Register::EAX
-                            && off.immediate_size() == 4
-                            && off.immediate_offset() == 1
-                    })
+                    && self
+                        .auxiliary(mov, Stage::AnchoredMov)
+                        .is_some_and(|(i, off)| {
+                            i.mnemonic() == Mnemonic::Mov
+                                && i.op0_register() == Register::EAX
+                                && off.immediate_size() == 4
+                                && off.immediate_offset() == 1
+                        })
                 {
                     targets = self.cxx_records(thunk.func_info_rva);
                 }
@@ -794,11 +1047,11 @@ impl Engine<'_, '_, '_> {
         }) {
             return (Vec::new(), false);
         }
-        let Some((following, offsets)) = self.auxiliary(next, "following") else {
+        let Some((following, offsets)) = self.auxiliary(next, Stage::Following) else {
             return (Vec::new(), false);
         };
         let callee = if following.flow_control() == FlowControl::Call {
-            near(self.image, &following)
+            following.near()
         } else if following.mnemonic() == Mnemonic::Push
             && offsets.immediate_size() == 4
             && self
@@ -813,7 +1066,7 @@ impl Engine<'_, '_, '_> {
             None
         };
         if callee.is_some_and(|c| self.touches_fs(c)) {
-            self.scope_anchors.entry(target).or_default().insert(at);
+            self.scope_anchors.push((target, at));
             if self.anchors.contains_key(&target) {
                 self.cache_collisions.insert(target);
             }
@@ -822,44 +1075,55 @@ impl Engine<'_, '_, '_> {
             (Vec::new(), false)
         }
     }
-    fn propose(&mut self, owner: u32, target: u32, site: u32) {
+    /// One node lookup per call site. An existing node that this proposal
+    /// does not edit is not journaled: no journal consumer reads a proposal
+    /// through the node (support reads the proposal list itself).
+    fn propose(&mut self, owner: u32, owner_id: u32, target: u32, site: u32) {
         if !self.image.is_code_rva(target) {
             return;
         }
-        if !self.nodes.contains_key(&target) && self.nodes.len() >= self.budget.candidate_limit {
-            self.capped = true;
-            self.budget.candidates_capped = true;
+        let id = match self.nodes.id(target) {
+            Some(id) => id,
+            None if self.nodes.len() >= self.budget.candidate_limit => {
+                self.capped = true;
+                self.budget.candidates_capped = true;
+                return;
+            }
+            None => {
+                self.nodes.insert(target, Node::default());
+                self.nodes.len() - 1
+            }
+        };
+        if self.nodes.by_id(id).table {
             return;
         }
-        let node = self.nodes.get_or_insert(target);
-        if node.table {
-            return;
+        if self.first_sites.len() <= id {
+            self.first_sites.resize(self.nodes.len(), u32::MAX);
         }
-        self.first_sites
-            .entry(target)
-            .and_modify(|old| *old = (*old).min(site))
-            .or_insert(site);
+        self.first_sites[id] = self.first_sites[id].min(site);
         if let Some(&owner) = self.eh4.get(&target) {
+            let node = self.nodes.by_id_mut(id);
             node.reason = Some(Reason::ScopeFunclet { owner });
             node.rule = Some("R2");
             return;
         }
-        if let Some((i, _)) = self.auxiliary(target, "R3")
+        if let Some((i, _)) = self.auxiliary(target, Stage::R3)
             && i.mnemonic() == Mnemonic::Jmp
             && i.len() == 5
-            && let Some(destination) = near(self.image, &i)
+            && let Some(destination) = i.near()
         {
-            if let Some(node) = self.nodes.get_mut(&target) {
-                node.reason = Some(Reason::JumpThunkTarget {
-                    target: destination,
-                });
-                node.rule = Some("R3");
-            }
+            let node = self.nodes.by_id_mut(id);
+            node.reason = Some(Reason::JumpThunkTarget {
+                target: destination,
+            });
+            node.rule = Some("R3");
             return;
         }
         self.proposals.push(Proposal {
             owner,
             target,
+            owner_id,
+            target_id: id as u32,
             cut: false,
         });
     }
@@ -867,8 +1131,13 @@ impl Engine<'_, '_, '_> {
     fn walk(&mut self, start: u32, known: &BTreeSet<u32>) -> Body {
         let mut body = Body::default();
         let first_proposal = self.proposals.len();
+        // Every walked start is a node: a table root or an accepted candidate.
+        let start_id = self.nodes.id(start).map_or(u32::MAX, |id| id as u32);
         // tail-owned, after-call ownership, call-fall history, entry strength.
-        let mut pending = vec![(start, false, false, false, true)];
+        // The stack's storage is reused across walks.
+        let mut pending = std::mem::take(&mut self.walk_pending);
+        pending.clear();
+        pending.push((start, false, false, false, true));
         self.walk_generation += 1;
         let generation = self.walk_generation;
         #[cfg(any(test, rdex_x86_validation))]
@@ -882,10 +1151,17 @@ impl Engine<'_, '_, '_> {
                     body.cut = true;
                     break;
                 }
-                if at != start && self.nodes.get(&at).is_some_and(|n| n.table) {
+                // Every stop below only breaks the path, so their order is
+                // free: the cheap code-page bit first, then one entry lookup
+                // whose cached bits answer the table-root and data stops.
+                if !self.image.is_code_rva(at) {
                     break;
                 }
-                if data(&self.data, at) || !self.image.is_code_rva(at) {
+                let visit_id = self.decoded.id(at);
+                if at != start && self.decoded.flags(visit_id) & cache::TABLE_ROOT != 0 {
+                    break;
+                }
+                if self.in_data(at) {
                     break;
                 }
                 let index = usize::from(tail) * 8
@@ -897,9 +1173,15 @@ impl Engine<'_, '_, '_> {
                 ];
                 let visit = self
                     .decoded
-                    .visit(at, generation, DOMINATES[index], 1 << index);
+                    .visit(visit_id, generation, DOMINATES[index], 1 << index);
                 #[cfg(any(test, rdex_x86_validation))]
                 if self.validation_enabled {
+                    assert_eq!(
+                        self.decoded.flags(visit_id) & cache::TABLE_ROOT != 0,
+                        self.nodes.get(&at).is_some_and(|n| n.table),
+                        "cached table root {at:#x}"
+                    );
+                    assert!(!data(&self.data, at), "cached data verdict {at:#x}");
                     let seen = expected_visited.entry(at).or_default();
                     let expected = *seen & DOMINATES[index] == 0;
                     assert_eq!(
@@ -907,12 +1189,12 @@ impl Engine<'_, '_, '_> {
                         expected,
                         "shadow visited generation {at:#x}"
                     );
-                    if let Some((fresh, _)) = visit {
+                    if let Some(fresh) = visit {
                         assert_eq!(fresh, *seen == 0, "shadow fresh visit {at:#x}");
                         *seen |= 1 << index;
                     }
                 }
-                let Some((fresh, visit_id)) = visit else {
+                let Some(fresh) = visit else {
                     break;
                 };
                 if fresh
@@ -955,23 +1237,7 @@ impl Engine<'_, '_, '_> {
                     body.bad(at, "R6(a)");
                     break;
                 };
-                let mut inconsistent = false;
-                let reloc_lo = at.saturating_sub(3);
-                let reloc_mask = self.bits.relocation_window(reloc_lo, next);
-                for site in reloc_lo..next {
-                    if reloc_mask & (1 << (site - reloc_lo)) == 0 {
-                        continue;
-                    }
-                    if !(site == at.saturating_add(offsets.immediate_offset() as u32)
-                        && offsets.immediate_size() == 4)
-                        && !(site == at.saturating_add(offsets.displacement_offset() as u32)
-                            && offsets.displacement_size() == 4)
-                    {
-                        inconsistent = true;
-                        break;
-                    }
-                }
-                if inconsistent {
+                if self.r9_bad(visit_id, at, next, offsets) {
                     // S2 proposes only at calls: every call resets the local
                     // R9 region, so it contains no outstanding proposals.
                     if !after_call {
@@ -999,7 +1265,11 @@ impl Engine<'_, '_, '_> {
                 if i.mnemonic() == Mnemonic::Hlt {
                     break;
                 }
-                let (funclets, cxx) = self.anchored(at, &i, &offsets);
+                let (funclets, cxx) = if self.anchor(visit_id, at, &i, offsets) {
+                    self.anchored(at, &i, &offsets)
+                } else {
+                    (Vec::new(), false)
+                };
                 for target in funclets {
                     if self.stride.tick() {
                         body.cut = true;
@@ -1016,10 +1286,11 @@ impl Engine<'_, '_, '_> {
                 }
                 match i.flow_control() {
                     FlowControl::Call => {
-                        if let Some(target) = near(self.image, &i)
+                        if let Some(target) = i
+                            .near()
                             .filter(|t| *t != next && self.image.is_code_rva(*t))
                         {
-                            self.propose(start, target, at);
+                            self.propose(start, start_id, target, at);
                         }
                         weak = true;
                         after_call = true;
@@ -1033,14 +1304,14 @@ impl Engine<'_, '_, '_> {
                         at = next;
                     }
                     FlowControl::ConditionalBranch => {
-                        if let Some(target) = near(self.image, &i) {
+                        if let Some(target) = i.near() {
                             pending.push((target, tail, weak, after_call, false));
                         }
                         strong = false;
                         at = next;
                     }
                     FlowControl::UnconditionalBranch => {
-                        let Some(target) = near(self.image, &i) else {
+                        let Some(target) = i.near() else {
                             break;
                         };
                         if i.len() == 5 {
@@ -1053,54 +1324,39 @@ impl Engine<'_, '_, '_> {
                         break;
                     }
                     FlowControl::IndirectBranch => {
-                        let site = at.saturating_add(offsets.displacement_offset() as u32);
-                        if i.memory_index_scale() == 4
-                            && i.memory_index() != Register::None
-                            && i.memory_base() == Register::None
-                            && offsets.displacement_size() == 4
-                            && self.reloc.contains(&site)
-                            && let Some(table) = pointer(self.image, site)
-                        {
-                            self.tables_seen.insert(table);
-                            let mut entries = 0;
-                            for n in 0..MAX_X86_JUMP_TABLE_ENTRIES {
-                                if self.stride.tick() || !self.work.relation() {
-                                    body.cut = true;
-                                    break;
-                                }
-                                let Some(slot) = table.checked_add(4 * n as u32) else {
-                                    break;
-                                };
-                                let target = *self.tables.entry(slot).or_insert_with(|| {
-                                    self.table_slot_reads += 1;
-                                    self.reloc
-                                        .contains(&slot)
-                                        .then(|| {
-                                            pointer(self.image, slot)
-                                                .filter(|&at| self.image.is_code_rva(at))
-                                        })
-                                        .flatten()
-                                });
-                                let Some(target) = target else {
-                                    break;
-                                };
-                                entries += 1;
-                                if self.table_slots.insert(slot) {
-                                    self.judgement.data_slots.push(slot);
-                                }
-                                pending.push((target, false, weak, after_call, false));
+                        if !self.jumps.contains_key(&at) {
+                            let site = at.saturating_add(offsets.displacement_offset() as u32);
+                            let table = (i.memory_index_scale() == 4
+                                && i.memory_index() != Register::None
+                                && i.memory_base() == Register::None
+                                && offsets.displacement_size() == 4
+                                && self.reloc.contains(&site))
+                            .then(|| pointer(self.image, site))
+                            .flatten();
+                            if let Some(table) = table {
+                                self.tables_seen.insert(table);
                             }
+                            self.jumps.insert(
+                                at,
+                                table.map(|table| Jump {
+                                    table,
+                                    targets: Vec::new(),
+                                    complete: false,
+                                    cut_next: false,
+                                }),
+                            );
+                        }
+                        if let Some(mut jump) = self.jumps.get_mut(&at).and_then(Option::take) {
+                            let (entries, cut) = self.dispatch(&mut jump, |target| {
+                                pending.push((target, false, weak, after_call, false));
+                            });
+                            body.cut |= cut;
                             self.max_table = self.max_table.max(entries);
-                            if entries == MAX_X86_JUMP_TABLE_ENTRIES
-                                && table.checked_add(4 * entries as u32).is_some_and(|slot| {
-                                    self.reloc.contains(&slot)
-                                        && pointer(self.image, slot)
-                                            .is_some_and(|r| self.image.is_code_rva(r))
-                                })
-                            {
-                                self.table_cuts.insert(table);
+                            if entries == MAX_X86_JUMP_TABLE_ENTRIES && jump.cut_next {
+                                self.table_cuts.insert(jump.table);
                                 body.cut = true;
                             }
+                            self.jumps.insert(at, Some(jump));
                         }
                         break;
                     }
@@ -1112,6 +1368,7 @@ impl Engine<'_, '_, '_> {
                 break;
             }
         }
+        let mut pc = self.profile.clock();
         // Immutable bytes give one length per address. OR the path strength
         // flags exactly as the previous BTreeMap did, in the same RVA order.
         geometry.sort_unstable_by_key(|&(at, _)| at);
@@ -1126,6 +1383,11 @@ impl Engine<'_, '_, '_> {
             }
         }
         geometry.truncate(kept);
+        let strong = geometry.iter().filter(|g| g.1 & 0x10 != 0).count();
+        body.code.starts.reserve_exact(kept);
+        body.code.flags.reserve_exact(kept);
+        body.strong.starts.reserve_exact(strong);
+        body.strong.flags.reserve_exact(strong);
         let mut previous_end = None;
         for &(at, flags) in &geometry {
             if self.stride.tick() {
@@ -1158,6 +1420,8 @@ impl Engine<'_, '_, '_> {
         }
         geometry.clear();
         self.walk_geometry = geometry;
+        self.walk_pending = pending;
+        self.profile.part("w_tail", &mut pc);
         body
     }
 
@@ -1613,7 +1877,7 @@ fn discover_with_work(
             },
         );
     }
-    let mut reloc = BTreeSet::new();
+    let mut sites = Vec::new();
     let read = relocation_blocks(image);
     let readable = read.is_ok();
     let (blocks, notes) = read.unwrap_or_default();
@@ -1628,10 +1892,14 @@ fn discover_with_work(
             if kind == 3
                 && let Some(site) = block.page_rva.checked_add(u32::from(offset))
             {
-                reloc.insert(site);
+                sites.push(site);
             }
         }
     }
+    // One sort, then a bulk build of the ordered set: no per-site tree insert.
+    sites.sort_unstable();
+    sites.dedup();
+    let reloc: BTreeSet<u32> = sites.into_iter().collect();
     let has_reloc = readable
         && !degraded
         && !image.relocations_are_stripped()
@@ -1666,19 +1934,23 @@ fn discover_with_work(
         support: Support::default(),
         judgement: Judgement::default(),
         entries: r4::Entries::default(),
+        walk_pending: Vec::new(),
         walk_geometry: Vec::new(),
         root_count: known.len(),
         #[cfg(rdex_x86_validation)]
         validation_residue: 0,
         bodies: BTreeMap::new(),
         proposals: Vec::new(),
-        first_sites: BTreeMap::new(),
+        first_sites: Vec::new(),
         reloc,
         has_reloc,
         bits,
         data: Vec::new(),
+        data_generation: 1,
         table_slots: BTreeSet::new(),
-        tables: HashMap::new(),
+        tables: AddressMap::default(),
+        jumps: AddressMap::default(),
+        stretch: None,
         tables_seen: BTreeSet::new(),
         table_slot_reads: 0,
         iat: None,
@@ -1701,7 +1973,7 @@ fn discover_with_work(
         work,
         scan_scope: [0; 2],
         cache_collisions: BTreeSet::new(),
-        scope_anchors: BTreeMap::new(),
+        scope_anchors: Vec::new(),
         peak_walk: 0,
         peak_scope_table: 0,
         scc_used: 0,
@@ -1710,12 +1982,25 @@ fn discover_with_work(
         scope_cut: false,
         decode_cut: false,
         peak_relation_entries: 0,
-        auxiliary_bytes: BTreeMap::new(),
-        auxiliary_visits: BTreeMap::new(),
+        auxiliary_bytes: [0; STAGES.len()],
+        auxiliary_visits: [0; STAGES.len()],
         scan_spending: BTreeMap::new(),
         diagnostics: Diagnostics::new(),
     };
+    // Table roots are immutable: the walk reads their bit from the entry.
+    for &at in known {
+        let id = e.decoded.id(at);
+        e.decoded.set_flags(id, cache::TABLE_ROOT);
+    }
+    let facts_clock = e.profile.clock();
     e.facts();
+    if let Some(clock) = facts_clock {
+        eprintln!(
+            "x86 facts: {:.6}s {}",
+            clock.elapsed().as_secs_f64(),
+            e.decoded.stats()
+        );
+    }
     let mut pending = Vec::new();
     for &at in known {
         if e.stride.tick() {
@@ -1728,6 +2013,16 @@ fn discover_with_work(
         if checkpoint.poll() || e.budget.left < 15 || e.work.cut.get() {
             break;
         }
+        // Opt-in per-round wall split for ordinary builds (RDEX_X86_PROFILE).
+        let round_clock = e.profile.clock();
+        let round_start = (
+            e.profile.walk,
+            e.profile.judge,
+            e.profile.build,
+            e.profile.select,
+            e.bodies.len(),
+            e.proposals.len(),
+        );
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.reset();
         #[cfg(any(test, rdex_x86_validation))]
@@ -1775,9 +2070,11 @@ fn discover_with_work(
                 !e.bodies.contains_key(&at),
                 "a body is walked once: {at:#x}"
             );
+            let mut pc = e.profile.clock();
             e.bodies.insert(at, body);
             e.views.body_added(&mut e.nodes, at);
             e.judgement.pending.push(at);
+            e.profile.part("w_store", &mut pc);
             if e.work.cut.get() {
                 break;
             }
@@ -1801,6 +2098,7 @@ fn discover_with_work(
                 marks.push((slot, slot.saturating_add(4)));
             }
             e.data = super::discovery::merged_under(marks, checkpoint);
+            e.data_generation += 1;
         }
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Data, clock);
@@ -1895,6 +2193,21 @@ fn discover_with_work(
             &after,
             e.proposals.len() - proposals_before,
         );
+        if let Some(clock) = round_clock {
+            let (walk, judge, build, select, bodies, proposals) = round_start;
+            eprintln!(
+                "x86 round {}: wall={:.6} walk={:.6} judge={:.6} relations={:.6} select={:.6} walks={} proposals={} nodes={}",
+                e.rounds,
+                clock.elapsed().as_secs_f64(),
+                (e.profile.walk - walk).as_secs_f64(),
+                (e.profile.judge - judge).as_secs_f64(),
+                (e.profile.build - build).as_secs_f64(),
+                (e.profile.select - select).as_secs_f64(),
+                e.bodies.len() - bodies,
+                e.proposals.len() - proposals,
+                e.nodes.len()
+            );
+        }
         if !had_walks && pending.is_empty() && !changed {
             converged = true;
             break;
@@ -1932,7 +2245,12 @@ fn discover_with_work(
         if n.table {
             continue;
         }
-        let site = e.first_sites.get(&at).copied().unwrap_or(at);
+        let site = e
+            .nodes
+            .id(at)
+            .and_then(|id| e.first_sites.get(id).copied())
+            .filter(|&site| site != u32::MAX)
+            .unwrap_or(at);
         let reason = if n.accepted {
             domain_reason(image.machine(), e.has_reloc)
         } else {
@@ -2040,8 +2358,8 @@ fn discover_with_work(
             .insert(name, super::DiscoveryBound { used, limit, bound });
     }
     usage.relation_entries = e.peak_relation_entries;
-    usage.auxiliary_bytes = e.auxiliary_bytes.clone();
-    usage.auxiliary_visits = e.auxiliary_visits.clone();
+    usage.auxiliary_bytes = by_stage(&e.auxiliary_bytes, &e.auxiliary_visits);
+    usage.auxiliary_visits = by_stage(&e.auxiliary_visits, &e.auxiliary_visits);
     usage.scan_spending = e.scan_spending.clone();
     usage.table_slot_reads = e.table_slot_reads;
     e.notes(&out, reasons, converged);
@@ -2063,9 +2381,12 @@ fn discover_with_work(
             .map(|(name, time)| format!("{name}={:.6}", time.as_secs_f64()))
             .collect();
         eprintln!(
-            "x86 parts: {} non_call_rebuilds={}",
+            "x86 parts: {} non_call_rebuilds={} {} walks={} proposals={}",
             parts.join(" "),
-            e.relations.as_ref().map_or(0, Relations::rebuilds)
+            e.relations.as_ref().map_or(0, Relations::rebuilds),
+            e.decoded.stats(),
+            e.bodies.len(),
+            e.proposals.len()
         );
     }
     out.diagnostics = std::mem::take(&mut e.diagnostics);
@@ -2084,6 +2405,7 @@ fn discover_with_work(
         e.data,
         e.table_slots,
         e.tables,
+        e.jumps,
         e.tables_seen,
         e.iat,
         e.scope,
@@ -2178,9 +2500,15 @@ impl Engine<'_, '_, '_> {
             reads += usize::from(read.records != 0);
             refused += usize::from(read.refused);
             if read.refused && failures.len() < 4 {
+                let anchors: BTreeSet<u32> = self
+                    .scope_anchors
+                    .iter()
+                    .filter(|&&(t, _)| t == table)
+                    .map(|&(_, at)| at)
+                    .collect();
                 failures.push(format!(
                     "table {table:#x}, anchors {:?}: {}",
-                    self.scope_anchors.get(&table),
+                    (!anchors.is_empty()).then_some(&anchors),
                     read.failure.unwrap_or("record 0 refused")
                 ));
             }

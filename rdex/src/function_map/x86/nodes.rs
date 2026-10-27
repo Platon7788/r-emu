@@ -130,9 +130,6 @@ impl Nodes {
     pub fn address(&self, id: usize) -> u32 {
         self.rows[id].at
     }
-    pub fn contains_key(&self, at: &u32) -> bool {
-        self.index.contains_key(at)
-    }
     pub fn insert(&mut self, at: u32, node: Node) {
         if let Some(id) = self.id(at) {
             *self.by_id_mut(id) = node;
@@ -149,12 +146,6 @@ impl Nodes {
         self.marked.push(0);
         self.order.push(id);
         self.note_id(id);
-    }
-    pub fn get_or_insert(&mut self, at: u32) -> &mut Node {
-        if !self.contains_key(&at) {
-            self.insert(at, Node::default());
-        }
-        self.get_mut(&at).expect("just admitted node")
     }
     /// New addresses are batched during the walk. Sort only them at
     /// publication and merge them into the ordered ids; ids never change.

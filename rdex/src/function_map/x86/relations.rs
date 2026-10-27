@@ -76,6 +76,8 @@ pub(super) struct Relations<'c, 'p> {
     stored_entries: usize,
     /// Full geometry rebuilds forced by a changed non-call node, cumulative.
     rebuilds: usize,
+    /// Reused per-owner run buffers (owned runs; strong runs, then spans).
+    scratch: [Vec<(u32, u32)>; 2],
     nodes: BTreeSet<u32>,
     active: BTreeSet<u32>,
     non_calls: BTreeSet<u32>,
@@ -95,23 +97,20 @@ fn seek(level: &[Group], from: usize, key: u32) -> usize {
     let hi = (lo + step).min(level.len());
     lo + level[lo..hi].partition_point(|g| g.at < key)
 }
-fn merged(mut runs: Vec<(u32, u32)>, checkpoint: &Checkpoint<'_>) -> Vec<(u32, u32)> {
+/// Sort and join overlapping or touching runs in place.
+fn merge_in_place(runs: &mut Vec<(u32, u32)>) {
     runs.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    let mut stride = checkpoint.stride(cancel::PER_ITEM);
-    for (lo, hi) in runs {
-        if stride.tick() {
-            break;
-        }
-        if let Some(last) = out.last_mut()
-            && lo <= last.1
-        {
-            last.1 = last.1.max(hi);
+    let mut kept = 0;
+    for i in 0..runs.len() {
+        let (lo, hi) = runs[i];
+        if kept != 0 && lo <= runs[kept - 1].1 {
+            runs[kept - 1].1 = runs[kept - 1].1.max(hi);
         } else {
-            out.push((lo, hi));
+            runs[kept] = (lo, hi);
+            kept += 1;
         }
     }
-    out
+    runs.truncate(kept);
 }
 impl<'c, 'p> Relations<'c, 'p> {
     #[cfg(any(test, rdex_x86_validation))]
@@ -169,6 +168,7 @@ impl<'c, 'p> Relations<'c, 'p> {
             spans: Spans::default(),
             stored_entries: 0,
             rebuilds: 0,
+            scratch: [Vec::new(), Vec::new()],
             nodes: BTreeSet::new(),
             active: BTreeSet::new(),
             non_calls: BTreeSet::new(),
@@ -272,8 +272,10 @@ impl<'c, 'p> Relations<'c, 'p> {
             if !self.active.contains(&owner) || self.owners.contains_key(&owner) {
                 continue;
             }
-            let mut owned = Vec::new();
-            let mut strong = Vec::new();
+            // Reused scratch runs: no temporary allocation per owner.
+            let [mut owned, mut strong] = std::mem::take(&mut self.scratch);
+            owned.clear();
+            strong.clear();
             for run in &body.owners {
                 if stride.tick() || !self.work.relation() {
                     return;
@@ -285,8 +287,8 @@ impl<'c, 'p> Relations<'c, 'p> {
                     strong.push((run.lo, run.hi));
                 }
             }
-            let owned = merged(owned, self.checkpoint);
-            let strong = merged(strong, self.checkpoint);
+            merge_in_place(&mut owned);
+            merge_in_place(&mut strong);
             let (mut a, mut b) = (0, 0);
             let mut inside = Vec::new();
             while a < owned.len() && b < strong.len() {
@@ -318,9 +320,15 @@ impl<'c, 'p> Relations<'c, 'p> {
                     }
                 }
             }
-            let inside = merged(inside, self.checkpoint);
-            let mut ranges = inside.clone();
-            let mut instructions = Instructions::default();
+            merge_in_place(&mut inside);
+            // `strong` is free again: it collects the spans before merging.
+            let mut spans = strong;
+            spans.clear();
+            spans.extend_from_slice(&inside);
+            let mut instructions = Instructions {
+                starts: Vec::with_capacity(body.strong.starts.len()),
+                flags: Vec::with_capacity(body.strong.starts.len()),
+            };
             for (&at, &flags) in body.strong.starts.iter().zip(&body.strong.flags) {
                 if stride.tick() || !self.work.relation() {
                     return;
@@ -337,10 +345,12 @@ impl<'c, 'p> Relations<'c, 'p> {
                 new_rows.push(Group { at, owner, len });
                 self.stored_entries += 1;
                 if len > 1 {
-                    ranges.push((at + 1, at.saturating_add(u32::from(len))));
+                    spans.push((at + 1, at.saturating_add(u32::from(len))));
                 }
             }
-            let ranges = merged(ranges, self.checkpoint);
+            merge_in_place(&mut spans);
+            let ranges = spans.clone();
+            self.scratch = [owned, spans];
             for &(lo, hi) in &ranges {
                 if stride.tick() {
                     return;
@@ -367,7 +377,9 @@ impl<'c, 'p> Relations<'c, 'p> {
         // both directions over at most 14 neighbouring instruction starts.
         // Both joins sweep sorted keys, so each level is read through one
         // forward cursor instead of one tree or binary search per instruction.
-        new_rows.sort_unstable();
+        // Rows arrive as one sorted run per owner: the run-adaptive stable
+        // sort merges those runs instead of partitioning from scratch.
+        new_rows.sort();
         let mut new_starts = Vec::new();
         let mut cursors = [0usize; 2];
         let mut previous = None;

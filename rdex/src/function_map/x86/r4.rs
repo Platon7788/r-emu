@@ -73,7 +73,11 @@ impl Engine<'_, '_, '_> {
             let at = self.nodes.address(id);
             if member && self.entries.rows[id].decode == u32::MAX {
                 let decode_id = self.decoded.id(at);
-                let facts = self.decoded.facts(decode_id, || decode(self.image, at));
+                let facts = self.decoded.known(decode_id).unwrap_or_else(|| {
+                    let facts = self.decode_facts(at);
+                    self.decoded.store(decode_id, facts);
+                    facts
+                });
                 let (kind, slot) = match facts.result() {
                     None => (Kind::Invalid, 0),
                     Some((i, _)) => {
@@ -81,11 +85,7 @@ impl Engine<'_, '_, '_> {
                             && i.op0_kind() == OpKind::Memory
                             && i.memory_base() == Register::None
                             && i.memory_index() == Register::None)
-                            .then(|| {
-                                i.memory_displacement64()
-                                    .checked_sub(self.image.base())
-                                    .and_then(|n| u32::try_from(n).ok())
-                            })
+                            .then(|| i.memory_rva())
                             .flatten();
                         slot.map_or((Kind::Plain, 0), |slot| (Kind::Jump, slot))
                     }
@@ -147,7 +147,7 @@ impl Engine<'_, '_, '_> {
         let charged = self.budget.charge(charge);
         debug_assert!(charged, "the condition above bounds the charge");
         if n != 0 {
-            self.auxiliary_counts("R4", n, charge);
+            self.auxiliary_counts(Stage::R4, n, charge);
         }
         let flagged: Vec<_> = self
             .entries
@@ -198,15 +198,13 @@ impl Engine<'_, '_, '_> {
                 break;
             }
             let before = self.budget.decoded;
-            let reason = if let Some((i, _)) = self.auxiliary(at, "R4") {
+            let reason = if let Some((i, _)) = self.auxiliary(at, Stage::R4) {
                 if i.mnemonic() == Mnemonic::Jmp
                     && i.op0_kind() == OpKind::Memory
                     && i.memory_base() == Register::None
                     && i.memory_index() == Register::None
                 {
-                    i.memory_displacement64()
-                        .checked_sub(self.image.base())
-                        .and_then(|n| u32::try_from(n).ok())
+                    i.memory_rva()
                         .filter(|&slot| self.is_iat(slot))
                         .map(|iat_rva| Reason::ImportThunk { iat_rva })
                 } else {

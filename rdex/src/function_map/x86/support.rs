@@ -69,14 +69,16 @@ impl Support {
             if stride.tick() {
                 return false;
             }
-            let target = nodes.id(p.target).expect("proposal target admitted");
+            let target = p.target_id as usize;
+            debug_assert_eq!(nodes.id(p.target), Some(target), "proposal target id");
             self.mark_dirty(target);
             self.new_targets.push(target);
             if p.cut {
                 self.rejected[target] = true;
                 continue;
             }
-            let owner = nodes.id(p.owner).expect("proposal owner admitted");
+            let owner = p.owner_id as usize;
+            debug_assert_eq!(nodes.id(p.owner), Some(owner), "proposal owner id");
             self.evidence[target] = true;
             self.proposer[target] = self.proposer[target].min(p.owner);
             self.outgoing[owner].push(target);

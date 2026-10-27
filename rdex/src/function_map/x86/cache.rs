@@ -1,5 +1,5 @@
 //! Immutable decode facts and a reused address map, independent of round memo
-//! charging. A fact is 24 bytes, versus iced's full Instruction. Invalid decodes
+//! charging. A fact is 16 bytes, versus iced's full Instruction. Invalid decodes
 //! have len=0, so they take the same entry without an Option discriminant.
 use super::*;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -40,30 +40,40 @@ impl Offsets {
         self.diss as usize
     }
 }
+/// The consumed decode facts. Addresses are kept as the image-relative values
+/// every reader computes from them (`checked_sub(base)` then `u32`), with a
+/// validity bit, rather than as 64-bit virtual addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Facts {
-    target: u64,
-    displacement: u64,
+    near: u32,
+    memory: u32,
     flags: u16,
     len: u8,
     flow: FlowControl,
     offsets: Offsets,
 }
+const NEAR: usize = 11;
+const MEMORY: usize = 12;
+const FS_ZERO: usize = 13;
 impl Facts {
     pub fn invalid() -> Self {
         Self {
-            target: 0,
-            displacement: 0,
+            near: 0,
+            memory: 0,
             flags: 0,
             len: 0,
             flow: FlowControl::Next,
             offsets: Offsets::default(),
         }
     }
-    pub fn from_raw(i: Instruction, o: ConstantOffsets) -> Self {
+    pub fn from_raw(i: Instruction, o: ConstantOffsets, base: u64) -> Self {
+        let rva = |va: u64| va.checked_sub(base).and_then(|n| u32::try_from(n).ok());
+        let near_kind = matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32);
+        let near = near_kind.then(|| rva(i.near_branch_target())).flatten();
+        let memory = rva(i.memory_displacement64());
         let mut flags = 0;
         for (bit, value) in [
-            matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32),
+            near_kind,
             i.op0_kind() == OpKind::Memory,
             i.mnemonic() == Mnemonic::Jmp,
             i.mnemonic() == Mnemonic::Push,
@@ -74,6 +84,9 @@ impl Facts {
             i.memory_base() == Register::None,
             i.memory_index() == Register::None,
             i.memory_index_scale() == 4,
+            near.is_some(),
+            memory.is_some(),
+            i.segment_prefix() == Register::FS && i.memory_displacement64() == 0,
         ]
         .into_iter()
         .enumerate()
@@ -81,8 +94,8 @@ impl Facts {
             flags |= u16::from(value) << bit;
         }
         Self {
-            target: i.near_branch_target(),
-            displacement: i.memory_displacement64(),
+            near: near.unwrap_or(0),
+            memory: memory.unwrap_or(0),
             flags,
             len: i.len() as u8,
             flow: i.flow_control(),
@@ -106,11 +119,18 @@ impl Facts {
     pub fn flow_control(self) -> FlowControl {
         self.flow
     }
-    pub fn near_branch_target(self) -> u64 {
-        self.target
+    /// A near branch's target RVA, when the target lies above the base and
+    /// fits 32 bits.
+    pub fn near(self) -> Option<u32> {
+        self.flag(NEAR).then_some(self.near)
     }
-    pub fn memory_displacement64(self) -> u64 {
-        self.displacement
+    /// The memory displacement as an RVA, under the same rule.
+    pub fn memory_rva(self) -> Option<u32> {
+        self.flag(MEMORY).then_some(self.memory)
+    }
+    /// An `FS:[0]` operand: FS segment and a zero 64-bit displacement.
+    pub fn fs_zero(self) -> bool {
+        self.flag(FS_ZERO)
     }
     pub fn op0_kind(self) -> OpKind {
         if self.flag(0) {
@@ -132,13 +152,6 @@ impl Facts {
             Mnemonic::Hlt
         } else {
             Mnemonic::INVALID
-        }
-    }
-    pub fn segment_prefix(self) -> Register {
-        if self.flag(6) {
-            Register::FS
-        } else {
-            Register::None
         }
     }
     pub fn op0_register(self) -> Register {
@@ -171,8 +184,9 @@ mod tests {
     use super::*;
     #[test]
     fn compact_size_and_consumed_fields() {
-        assert_eq!(std::mem::size_of::<Facts>(), 24);
-        assert_eq!(std::mem::size_of::<Entry>(), 48);
+        assert_eq!(std::mem::size_of::<Facts>(), 16);
+        assert_eq!(std::mem::size_of::<Entry>(), 32);
+        let base = 0x40_0000u64;
         for bytes in [
             vec![0xe8, 1, 0, 0, 0],
             vec![0xff, 0x24, 0x85, 0, 0x20, 0x40, 0],
@@ -180,40 +194,74 @@ mod tests {
             vec![0xb8, 1, 2, 3, 4],
             vec![0x68, 1, 2, 3, 4],
             vec![0xf4],
+            vec![0xff, 0x25, 0x10, 0, 0x40, 0],
         ] {
             let mut d = Decoder::with_ip(32, &bytes, 0x401000, DecoderOptions::NONE);
             let i = d.decode();
             let o = d.get_constant_offsets(&i);
-            let f = Facts::from_raw(i, o);
+            let f = Facts::from_raw(i, o, base);
+            let rva = |va: u64| va.checked_sub(base).and_then(|n| u32::try_from(n).ok());
             assert_eq!(f.len(), i.len());
             assert_eq!(f.flow_control(), i.flow_control());
             assert_eq!(f.offsets.immediate_offset(), o.immediate_offset());
             assert_eq!(f.offsets.displacement_size(), o.displacement_size());
-            assert_eq!(f.memory_displacement64(), i.memory_displacement64());
+            assert_eq!(f.memory_rva(), rva(i.memory_displacement64()));
+            assert_eq!(
+                f.near(),
+                matches!(i.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32)
+                    .then(|| rva(i.near_branch_target()))
+                    .flatten()
+            );
+            assert_eq!(
+                f.fs_zero(),
+                i.segment_prefix() == Register::FS && i.memory_displacement64() == 0
+            );
         }
     }
 }
 
-/// Page-local ids avoid a hash lookup on every instruction or visit. Pages
-/// contain four-byte ids; compact entries hold decode facts and generation
-/// stamps. The hint is an index, never a pointer into a growing Vec. All pages
-/// and entries come from observed RVAs, never declared image/section counts.
+/// Entries live in fixed-capacity chunks: the arena never reallocates or
+/// copies what it holds as it grows.
+const CHUNK: usize = 1 << 16;
+
+/// Page-local ids avoid a hash lookup on every instruction or visit. A page
+/// covers 256 RVAs: 1 KiB of four-byte ids plus its relocation and published
+/// data bits. The hint is an index, never a pointer into a growing Vec. All
+/// pages and entries come from observed RVAs, never declared image/section
+/// counts.
 ///
-/// An entry is 48 bytes (asserted). Its count is bounded by the distinct
-/// addresses decoded or visited, which the shared decode allowance and the
-/// instruction-work bound already bound; a page is 1 KiB per 256 RVAs touched.
+/// An entry is 32 bytes (asserted): facts, walk stamps, the round memo stamp
+/// and immutable per-address verdict bits (table root, R9, anchor, linked).
+/// Its count is bounded by the distinct addresses decoded or visited, which
+/// the shared decode allowance and the instruction-work bound already bound.
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 pub(super) struct Decoded {
     index: AddressMap<usize>,
-    pages: Vec<(u32, Box<[u32; 256]>)>,
+    pages: Vec<Page>,
     hint: usize,
-    entries: Vec<Entry>,
+    previous: usize,
+    chunks: Vec<Vec<Entry>>,
+    len: usize,
     /// The current decode-memo round. An entry is memoised in this round iff
     /// its stamp equals it: advancing the round expires every memo at once.
-    round: u32,
+    round: u16,
+    /// Node linked to an entry by R4, for entries flagged `LINKED`: at most
+    /// one per candidate.
+    links: AddressMap<u32>,
     /// Linked node ids whose start entry was memoised in this round, each
     /// once (a stamp is set once per round). At most the linked nodes.
     node_memo: Vec<u32>,
+}
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+struct Page {
+    page: u32,
+    ids: Box<[u32; 256]>,
+    /// HIGHLOW sites among the page's present code bytes, once `filled`.
+    reloc: [u64; 4],
+    /// Published data bytes for data generation `data_generation`.
+    data: [u64; 4],
+    filled: bool,
+    data_generation: u32,
 }
 impl Default for Decoded {
     fn default() -> Self {
@@ -221,42 +269,124 @@ impl Default for Decoded {
             index: AddressMap::default(),
             pages: Vec::new(),
             hint: 0,
-            entries: Vec::new(),
+            previous: 0,
+            chunks: Vec::new(),
+            len: 0,
             round: 1,
+            links: AddressMap::default(),
             node_memo: Vec::new(),
         }
     }
 }
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+#[derive(Clone, Copy)]
 struct Entry {
     facts: Facts,
     generation: u32,
     geometry: u32,
-    memo: u32,
-    /// The node starting here once R4 linked it, else `u32::MAX`.
-    node: u32,
+    memo: u16,
     mask: u16,
+    /// Immutable per-address bits, below.
+    flags: u8,
+}
+/// A table root starts here (immutable after the roots are admitted).
+pub(super) const TABLE_ROOT: u8 = 1;
+/// R4 linked a node to this entry (see `Decoded::links`).
+const LINKED: u8 = 2;
+/// The R9 relocation verdict below is computed.
+pub(super) const R9_KNOWN: u8 = 4;
+/// A relocation site in `[at-3, next)` is neither the 4-byte immediate nor
+/// the 4-byte displacement: immutable decode and relocation facts.
+pub(super) const R9_BAD: u8 = 8;
+/// The anchor verdict below is computed.
+pub(super) const ANCHOR_KNOWN: u8 = 16;
+/// `push imm32` whose immediate is a relocation site: the only instruction
+/// the anchored-funclet reader can accept.
+pub(super) const ANCHOR: u8 = 32;
+fn bit(words: &[u64; 4], n: u32) -> bool {
+    words[(n / 64) as usize] & (1 << (n % 64)) != 0
 }
 impl Decoded {
+    fn entry(&self, id: usize) -> &Entry {
+        &self.chunks[id / CHUNK][id % CHUNK]
+    }
+    fn entry_mut(&mut self, id: usize) -> &mut Entry {
+        &mut self.chunks[id / CHUNK][id % CHUNK]
+    }
+    pub fn flags(&self, id: usize) -> u8 {
+        self.entry(id).flags
+    }
+    pub fn set_flags(&mut self, id: usize, bits: u8) {
+        self.entry_mut(id).flags |= bits;
+    }
+    /// Whether `at`, whose page is the hint (`id(at)` was the last lookup),
+    /// lies in the published data intervals of generation `generation`.
+    pub fn data_at(&mut self, at: u32, data: &[(u32, u32)], generation: u32) -> bool {
+        let page = &mut self.pages[self.hint];
+        debug_assert_eq!(page.page, at >> 8, "data query on the hint page");
+        if page.data_generation != generation {
+            let lo = page.page << 8;
+            let hi = lo.saturating_add(256);
+            page.data = [0; 4];
+            let mut i = data.partition_point(|r| r.1 <= lo);
+            while let Some(&(a, b)) = data.get(i)
+                && a < hi
+            {
+                for byte in a.max(lo)..b.min(hi) {
+                    let n = byte - lo;
+                    page.data[(n / 64) as usize] |= 1 << (n % 64);
+                }
+                i += 1;
+            }
+            page.data_generation = generation;
+        }
+        bit(&page.data, at & 255)
+    }
+    /// The relocation bits of `[lo, hi)` (at most 32 bytes) when the range lies
+    /// in the hint page, else `None`. `bits` fills the page once.
+    pub fn reloc_window(&mut self, lo: u32, hi: u32, bits: &Bits) -> Option<u32> {
+        let page = &mut self.pages[self.hint];
+        if lo >> 8 != page.page || (hi - 1) >> 8 != page.page {
+            return None;
+        }
+        if !page.filled {
+            let base = page.page << 8;
+            for (word, n) in page.reloc.iter_mut().zip(0u32..) {
+                *word = bits.window64(base + 64 * n);
+            }
+            page.filled = true;
+        }
+        let mut mask = 0;
+        for at in lo..hi {
+            if bit(&page.reloc, at & 255) {
+                mask |= 1 << (at - lo);
+            }
+        }
+        Some(mask)
+    }
     /// Expire every round memo; facts and walk stamps are kept.
     pub fn next_round(&mut self) {
         self.round += 1;
         self.node_memo.clear();
     }
     pub fn memo(&self, id: usize) -> bool {
-        self.entries[id].memo == self.round
+        self.entry(id).memo == self.round
     }
     pub fn set_memo(&mut self, id: usize) {
-        let entry = &mut self.entries[id];
-        entry.memo = self.round;
-        if entry.node != u32::MAX {
-            self.node_memo.push(entry.node);
+        let round = self.round;
+        let entry = self.entry_mut(id);
+        entry.memo = round;
+        let linked = entry.flags & LINKED != 0;
+        if linked {
+            let node = self.links[&(id as u32)];
+            self.node_memo.push(node);
         }
     }
     /// Link a node to its start entry; true when that entry is already
     /// memoised in this round (that earlier memo was not logged for it).
     pub fn link(&mut self, id: usize, node: usize) -> bool {
-        self.entries[id].node = u32::try_from(node).expect("candidate-bounded node id");
+        let node = u32::try_from(node).expect("candidate-bounded node id");
+        self.links.insert(id as u32, node);
+        self.set_flags(id, LINKED);
         self.memo(id)
     }
     pub fn take_node_memo(&mut self) -> Vec<u32> {
@@ -265,58 +395,76 @@ impl Decoded {
     pub fn id(&mut self, at: u32) -> usize {
         self.slot(at)
     }
+    /// Sizes for the opt-in profile line.
+    pub fn stats(&self) -> String {
+        format!("entries={} pages={}", self.len, self.pages.len())
+    }
     fn slot(&mut self, at: u32) -> usize {
         let page = at >> 8;
-        if self.pages.get(self.hint).is_none_or(|p| p.0 != page) {
+        // A walk leaves its page for one auxiliary decode (a call target)
+        // and comes back: the previous hint answers that return.
+        if self.pages.get(self.hint).is_none_or(|p| p.page != page)
+            && self
+                .pages
+                .get(self.previous)
+                .is_some_and(|p| p.page == page)
+        {
+            std::mem::swap(&mut self.hint, &mut self.previous);
+        }
+        if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
+            self.previous = self.hint;
             self.hint = if let Some(&id) = self.index.get(&page) {
                 id
             } else {
                 let id = self.pages.len();
-                self.pages.push((page, Box::new([0; 256])));
+                self.pages.push(Page {
+                    page,
+                    ids: Box::new([0; 256]),
+                    reloc: [0; 4],
+                    data: [0; 4],
+                    filled: false,
+                    data_generation: 0,
+                });
                 self.index.insert(page, id);
                 id
             };
         }
         let slot = (at & 255) as usize;
-        let id = self.pages[self.hint].1[slot];
+        let id = self.pages[self.hint].ids[slot];
         if id != 0 {
             return id as usize - 1;
         }
-        let id = self.entries.len();
+        let id = self.len;
         let mut unknown = Facts::invalid();
         unknown.len = u8::MAX;
-        self.entries.push(Entry {
+        if id.is_multiple_of(CHUNK) {
+            self.chunks.push(Vec::with_capacity(CHUNK));
+        }
+        self.chunks[id / CHUNK].push(Entry {
             facts: unknown,
             generation: 0,
             geometry: u32::MAX,
             memo: 0,
-            node: u32::MAX,
             mask: 0,
+            flags: 0,
         });
-        self.pages[self.hint].1[slot] =
+        self.len += 1;
+        self.pages[self.hint].ids[slot] =
             u32::try_from(id + 1).expect("instruction/candidate bounded cache");
         id
     }
-    pub fn facts(
-        &mut self,
-        id: usize,
-        decode: impl FnOnce() -> Option<(Instruction, ConstantOffsets)>,
-    ) -> Facts {
-        let entry = &mut self.entries[id];
-        if entry.facts.len == u8::MAX {
-            entry.facts = decode().map_or_else(Facts::invalid, |(i, o)| Facts::from_raw(i, o));
-        }
-        entry.facts
+    /// The cached facts of entry `id`, once decoded.
+    pub fn known(&self, id: usize) -> Option<Facts> {
+        let facts = self.entry(id).facts;
+        (facts.len != u8::MAX).then_some(facts)
     }
-    pub fn visit(
-        &mut self,
-        at: u32,
-        generation: u32,
-        dominates: u16,
-        bit: u16,
-    ) -> Option<(bool, usize)> {
-        let id = self.slot(at);
-        let entry = &mut self.entries[id];
+    pub fn store(&mut self, id: usize, facts: Facts) {
+        self.entry_mut(id).facts = facts;
+    }
+    /// Record a visit of entry `id` in walk `generation`; `None` when an
+    /// earlier visit of this walk dominates it, else whether it is the first.
+    pub fn visit(&mut self, id: usize, generation: u32, dominates: u16, bit: u16) -> Option<bool> {
+        let entry = self.entry_mut(id);
         if entry.generation != generation {
             entry.generation = generation;
             entry.mask = 0;
@@ -327,13 +475,13 @@ impl Decoded {
         }
         let fresh = entry.mask == 0;
         entry.mask |= bit;
-        Some((fresh, id))
+        Some(fresh)
     }
     pub fn geometry(&self, id: usize) -> u32 {
-        self.entries[id].geometry
+        self.entry(id).geometry
     }
     pub fn set_geometry(&mut self, id: usize, position: usize) {
-        self.entries[id].geometry =
+        self.entry_mut(id).geometry =
             u32::try_from(position).expect("one-function instruction bound");
     }
 }

@@ -27,9 +27,12 @@ pub(super) struct Views {
     pub live: BTreeSet<u32>,
     pub tables: BTreeSet<u32>,
     pub boundaries: BTreeSet<u32>,
-    pub settled: BTreeSet<u32>,
     pub next: BTreeSet<u32>,
-    relation_dirty: BTreeSet<u32>,
+    /// Ids journaled since the last relation snapshot, each once (`dirty`).
+    relation_dirty: Vec<usize>,
+    dirty: Vec<bool>,
+    /// Per node id: a body is published (bodies are never removed).
+    walked: Vec<bool>,
     inputs: Vec<Option<RelationInput>>,
     epoch: usize,
     witnesses: BTreeMap<u32, Witness>,
@@ -43,13 +46,22 @@ fn membership(set: &mut BTreeSet<u32>, at: u32, present: bool) {
 }
 impl Views {
     pub fn body_added(&mut self, nodes: &mut Nodes, at: u32) {
+        if let Some(id) = nodes.id(at) {
+            if self.walked.len() <= id {
+                self.walked.resize(nodes.len(), false);
+            }
+            self.walked[id] = true;
+        }
         nodes.note(at);
         self.epoch += 1;
+    }
+    fn walked(&self, id: usize) -> bool {
+        self.walked.get(id).copied().unwrap_or(false)
     }
     pub fn refresh(
         &mut self,
         nodes: &mut Nodes,
-        bodies: &BTreeMap<u32, Body>,
+        _bodies: &BTreeMap<u32, Body>,
         stride: &mut Stride<'_, '_>,
     ) -> bool {
         for id in nodes.take_changes() {
@@ -58,49 +70,56 @@ impl Views {
             }
             let at = nodes.address(id);
             let n = nodes.by_id(id);
-            let body = bodies.get(&at);
+            let body = self.walked(id);
             membership(&mut self.live, at, n.accepted);
-            membership(&mut self.tables, at, n.table);
-            membership(&mut self.next, at, n.accepted && body.is_none());
-            membership(
-                &mut self.settled,
-                at,
-                n.accepted && body.is_some_and(|b| !b.cut),
-            );
+            // The table bit is fixed at admission: roots never leave the set.
+            if n.table {
+                self.tables.insert(at);
+            }
+            membership(&mut self.next, at, n.accepted && !body);
             membership(
                 &mut self.boundaries,
                 at,
                 n.accepted
                     || (n.viable
-                        && body.is_some()
+                        && body
                         && matches!(
                             n.reason,
                             Some(Reason::InsideBody { .. } | Reason::Overlap { .. })
                         )),
             );
-            self.relation_dirty.insert(at);
+            if self.dirty.len() <= id {
+                self.dirty.resize(nodes.len(), false);
+            }
+            if !self.dirty[id] {
+                self.dirty[id] = true;
+                self.relation_dirty.push(id);
+            }
         }
         true
     }
-    pub fn relation_changes(&mut self, nodes: &Nodes, bodies: &BTreeMap<u32, Body>) -> Vec<u32> {
+    /// Addresses whose relation inputs changed since the last snapshot. Every
+    /// reader is order-independent; the order is ascending for determinism.
+    pub fn relation_changes(&mut self, nodes: &Nodes, _bodies: &BTreeMap<u32, Body>) -> Vec<u32> {
         self.inputs.resize_with(nodes.len(), || None);
         let mut out = Vec::new();
-        for at in std::mem::take(&mut self.relation_dirty) {
-            let id = nodes.id(at).expect("view candidate");
+        for id in std::mem::take(&mut self.relation_dirty) {
+            self.dirty[id] = false;
             let n = nodes.by_id(id);
             let key = RelationInput {
                 accepted: n.accepted,
                 table: n.table,
                 call: n.call,
-                body: bodies.contains_key(&at),
+                body: self.walked(id),
             };
             let old = self.inputs[id];
             if old != Some(key) {
                 self.epoch += 1;
                 self.inputs[id] = Some(key);
-                out.push(at);
+                out.push(nodes.address(id));
             }
         }
+        out.sort_unstable();
         out
     }
     pub fn best(

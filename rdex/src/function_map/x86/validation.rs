@@ -288,6 +288,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             support: self.support.clone(),
             judgement: self.judgement.clone(),
             entries: self.entries.clone(),
+            walk_pending: Vec::new(),
             walk_geometry: Vec::new(),
             root_count: self.root_count,
             #[cfg(rdex_x86_validation)]
@@ -299,8 +300,11 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             has_reloc: self.has_reloc,
             bits: self.bits.clone(),
             data: self.data.clone(),
+            data_generation: self.data_generation,
             table_slots: self.table_slots.clone(),
             tables: self.tables.clone(),
+            jumps: self.jumps.clone(),
+            stretch: None,
             tables_seen: self.tables_seen.clone(),
             table_slot_reads: self.table_slot_reads,
             iat: self.iat.clone(),
@@ -332,8 +336,8 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             scope_cut: self.scope_cut,
             decode_cut: self.decode_cut,
             peak_relation_entries: self.peak_relation_entries,
-            auxiliary_bytes: self.auxiliary_bytes.clone(),
-            auxiliary_visits: self.auxiliary_visits.clone(),
+            auxiliary_bytes: self.auxiliary_bytes,
+            auxiliary_visits: self.auxiliary_visits,
             scan_spending: self.scan_spending.clone(),
             diagnostics: self.diagnostics.clone(),
         }
@@ -428,15 +432,13 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
                 break;
             }
             let before = self.budget.decoded;
-            let reason = if let Some((i, _)) = self.auxiliary(at, "R4") {
+            let reason = if let Some((i, _)) = self.auxiliary(at, Stage::R4) {
                 if i.mnemonic() == Mnemonic::Jmp
                     && i.op0_kind() == OpKind::Memory
                     && i.memory_base() == Register::None
                     && i.memory_index() == Register::None
                 {
-                    i.memory_displacement64()
-                        .checked_sub(self.image.base())
-                        .and_then(|n| u32::try_from(n).ok())
+                    i.memory_rva()
                         .filter(|&slot| self.is_iat(slot))
                         .map(|iat_rva| Reason::ImportThunk { iat_rva })
                 } else {

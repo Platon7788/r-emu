@@ -74,6 +74,8 @@ impl Groups {
     }
 }
 
+/// `(lo, hi, owner)`: an owner's span, 12 bytes.
+pub(super) type Span = (u32, u32, u32);
 /// A sorted level of `(lo, hi, owner)` spans and its prefix maximum of `hi`.
 #[derive(Default)]
 struct Level {
@@ -133,11 +135,11 @@ impl Spans {
             }
         }
     }
-    pub fn take(&mut self) -> (Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>) {
-        (
+    pub fn take(&mut self) -> [Vec<Span>; 2] {
+        [
             std::mem::take(&mut self.base).spans,
             std::mem::take(&mut self.delta).spans,
-        )
+        ]
     }
 }
 
