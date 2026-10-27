@@ -212,6 +212,22 @@ struct Work {
     entries_peak: Cell<u64>,
     entry_limit: u64,
     entry_cut: Cell<bool>,
+    /// Stored DirectCall proposals (review H1, r6b2): each is 20 bytes plus
+    /// 16 bytes of support adjacency, one per call visit, so without its own
+    /// bound they follow instruction work, not the image.
+    proposal_limit: u64,
+    proposal_cut: Cell<bool>,
+    /// Dispatch slots read and cached (`table_slot_reads`): each holds a
+    /// slot-cache entry, and a code pointer also a consumed-slot mark.
+    slot_limit: u64,
+    slot_cut: Cell<bool>,
+    /// The decode-cache allowance (review M1, r6b2): entries and pages held,
+    /// in proportion to the executable bytes the image actually backs.
+    cache_entry_limit: usize,
+    cache_page_limit: usize,
+    cache_cut: Cell<bool>,
+    /// The backed executable bytes the allowance was set from, for PE0370.
+    backed: u64,
 }
 impl Work {
     fn new() -> Self {
@@ -226,6 +242,37 @@ impl Work {
             entries_peak: Cell::new(0),
             entry_limit: crate::limits::MAX_X86_RELATION_ENTRIES,
             entry_cut: Cell::new(false),
+            proposal_limit: u64::MAX,
+            proposal_cut: Cell::new(false),
+            slot_limit: u64::MAX,
+            slot_cut: Cell::new(false),
+            cache_entry_limit: usize::MAX,
+            cache_page_limit: usize::MAX,
+            cache_cut: Cell::new(false),
+            backed: 0,
+        }
+    }
+    /// The production limits for `image`, whose decode budget is
+    /// `byte_limit`: [`for_budget`](Self::for_budget), and the decode-cache
+    /// allowance over the executable bytes the image backs.
+    fn for_image(image: &PeImage, byte_limit: u64) -> Self {
+        use crate::limits::{
+            MAX_X86_UNBACKED_DECODE_ENTRIES, MAX_X86_UNBACKED_DECODE_PAGES,
+            X86_DECODE_ENTRIES_PER_BACKED_BYTE, X86_DECODE_PAGES_PER_BACKED_PAGE,
+        };
+        let backed = backed_code_bytes(image);
+        let entries = backed
+            .saturating_mul(X86_DECODE_ENTRIES_PER_BACKED_BYTE)
+            .saturating_add(MAX_X86_UNBACKED_DECODE_ENTRIES);
+        let pages = backed
+            .div_ceil(256)
+            .saturating_mul(X86_DECODE_PAGES_PER_BACKED_PAGE)
+            .saturating_add(MAX_X86_UNBACKED_DECODE_PAGES);
+        Self {
+            cache_entry_limit: usize::try_from(entries).unwrap_or(usize::MAX),
+            cache_page_limit: usize::try_from(pages).unwrap_or(usize::MAX),
+            backed,
+            ..Self::for_budget(byte_limit)
         }
     }
     /// The limits for an image whose decode budget is `byte_limit` (review
@@ -235,10 +282,21 @@ impl Work {
     fn for_budget(byte_limit: u64) -> Self {
         use crate::limits::{
             MAX_X86_DISCOVERY_VISITS, MAX_X86_RELATION_ENTRIES, MAX_X86_RELATION_VISITS,
-            X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
+            X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES, X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
+            X86_PROPOSALS_PER_64_BUDGET_BYTES, X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES,
             X86_RELATION_VISITS_PER_64_BUDGET_BYTES, x86_relative_limit,
         };
         Self {
+            proposal_limit: x86_relative_limit(
+                u64::MAX,
+                X86_PROPOSALS_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
+            slot_limit: x86_relative_limit(
+                u64::MAX,
+                X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES,
+                byte_limit,
+            ),
             instruction_limit: x86_relative_limit(
                 MAX_X86_DISCOVERY_VISITS,
                 X86_DISCOVERY_VISITS_PER_64_BUDGET_BYTES,
@@ -298,6 +356,36 @@ impl Work {
         counter.set(counter.get() + 1);
         true
     }
+    /// Whether one more item fits beside the `held` already stored, under
+    /// `limit`; a refusal is a local cut, recorded in `which`.
+    fn admit(&self, held: u64, limit: u64, which: &Cell<bool>) -> bool {
+        if self.cut.get() {
+            return false;
+        }
+        if held >= limit {
+            self.cut.set(true);
+            which.set(true);
+            return false;
+        }
+        true
+    }
+}
+
+/// The executable bytes `image` backs: the present bytes of its executable
+/// sections, the file's raw data or a dump's captured pages, never the zero
+/// fill a section declares past them (review M1).
+fn backed_code_bytes(image: &PeImage) -> u64 {
+    image
+        .sections()
+        .iter()
+        .filter(|s| image.is_code_rva(s.rva))
+        .flat_map(|s| {
+            image
+                .image()
+                .runs(s.rva as usize..s.end_rva() as usize)
+                .map(|(_, bytes)| bytes.len() as u64)
+        })
+        .sum()
 }
 
 /// One live bit per present executable byte: the HIGHLOW site. Holes do not
@@ -747,8 +835,20 @@ impl<'a> Engine<'a, '_, '_> {
         if !self.work.instruction() {
             return None;
         }
-        let id = self.decoded.id(at);
+        let id = self.entry_id(at)?;
         self.charged(id, at)
+    }
+    /// The decode entry of `at`, made only within the decode-cache allowance
+    /// (review M1): `None`, with a local named cut, when a new entry or page
+    /// would exceed it. An entry already held is always answered.
+    fn entry_id(&mut self, at: u32) -> Option<usize> {
+        let id = self
+            .decoded
+            .try_id(at, self.work.cache_entry_limit, self.work.cache_page_limit);
+        if id.is_none() {
+            self.work.admit(1, 0, &self.work.cache_cut);
+        }
+        id
     }
     /// The memo/budget gate and the shared charge of one instruction whose
     /// work unit was already taken; `id` is the decode entry of `at`.
@@ -901,13 +1001,28 @@ impl<'a> Engine<'a, '_, '_> {
             let Some(slot) = table.checked_add(4 * n as u32) else {
                 break;
             };
-            let target = *self.tables.entry(slot).or_insert_with(|| {
-                self.table_slot_reads += 1;
-                self.reloc
-                    .contains(&slot)
-                    .then(|| pointer(self.image, slot).filter(|&at| self.image.is_code_rva(at)))
-                    .flatten()
-            });
+            // A slot not yet cached is read and held only within the
+            // dispatch-slot bound (review H1, r6b2): a local named cut.
+            let target = match self.tables.get(&slot) {
+                Some(&target) => target,
+                None => {
+                    if !self.work.admit(
+                        self.table_slot_reads,
+                        self.work.slot_limit,
+                        &self.work.slot_cut,
+                    ) {
+                        return (entries, true);
+                    }
+                    self.table_slot_reads += 1;
+                    let target = self
+                        .reloc
+                        .contains(&slot)
+                        .then(|| pointer(self.image, slot).filter(|&at| self.image.is_code_rva(at)))
+                        .flatten();
+                    self.tables.insert(slot, target);
+                    target
+                }
+            };
             let Some(target) = target else {
                 break;
             };
@@ -1194,16 +1309,25 @@ impl<'a> Engine<'a, '_, '_> {
     /// One node lookup per call site. An existing node that this proposal
     /// does not edit is not journaled: no journal consumer reads a proposal
     /// through the node (support reads the proposal list itself).
-    fn propose(&mut self, owner: u32, owner_id: u32, target: u32, site: u32) {
+    /// `false` when the proposal bound refused it (a local cut): the call is
+    /// then not proposed at all, and no node or row is made for it.
+    fn propose(&mut self, owner: u32, owner_id: u32, target: u32, site: u32) -> bool {
         if !self.image.is_code_rva(target) {
-            return;
+            return true;
+        }
+        if !self.work.admit(
+            self.proposals.len() as u64,
+            self.work.proposal_limit,
+            &self.work.proposal_cut,
+        ) {
+            return false;
         }
         let id = match self.nodes.id(target) {
             Some(id) => id,
             None if self.nodes.len() >= self.budget.candidate_limit => {
                 self.capped = true;
                 self.budget.candidates_capped = true;
-                return;
+                return true;
             }
             None => {
                 self.nodes.insert(target, Node::default());
@@ -1211,7 +1335,7 @@ impl<'a> Engine<'a, '_, '_> {
             }
         };
         if self.nodes.by_id(id).table {
-            return;
+            return true;
         }
         if self.first_sites.len() <= id {
             self.first_sites.resize(self.nodes.len(), u32::MAX);
@@ -1237,7 +1361,7 @@ impl<'a> Engine<'a, '_, '_> {
             let node = self.nodes.by_id_mut(id);
             node.reason = Some(Reason::ScopeFunclet { owner });
             node.rule = Some("R2");
-            return;
+            return true;
         }
         // The same work unit, memo test and shared charge as a fresh R3
         // decode; only the decode itself is replayed from this node's row.
@@ -1255,8 +1379,10 @@ impl<'a> Engine<'a, '_, '_> {
             }
             None => {
                 let result = self.auxiliary(target, Stage::R3);
-                let entry = self.decoded.id(target);
-                if let Some(facts) = self.decoded.known(entry)
+                // Never makes an entry: a refused decode (work or the
+                // decode-cache allowance) has none to record.
+                if let Some(entry) = self.decoded.find(target)
+                    && let Some(facts) = self.decoded.known(entry)
                     && let Some(Some(row)) = self.r3.get_mut(id)
                 {
                     row.decode = Some((entry as u32, facts));
@@ -1274,7 +1400,7 @@ impl<'a> Engine<'a, '_, '_> {
                 target: destination,
             });
             node.rule = Some("R3");
-            return;
+            return true;
         }
         self.proposals.push(Proposal {
             owner,
@@ -1283,6 +1409,7 @@ impl<'a> Engine<'a, '_, '_> {
             target_id: id as u32,
             cut: false,
         });
+        true
     }
 
     /// Walk the body of `start` straight into the body arena.
@@ -1316,7 +1443,10 @@ impl<'a> Engine<'a, '_, '_> {
                 if !self.image.is_code_rva(at) {
                     break;
                 }
-                let visit_id = self.decoded.id(at);
+                let Some(visit_id) = self.entry_id(at) else {
+                    body.cut = true;
+                    break;
+                };
                 if at != start && self.decoded.flags(visit_id) & cache::TABLE_ROOT != 0 {
                     break;
                 }
@@ -1472,8 +1602,10 @@ impl<'a> Engine<'a, '_, '_> {
                         if let Some(target) = i
                             .near()
                             .filter(|t| *t != next && self.image.is_code_rva(*t))
+                            && !self.propose(start, start_id, target, at)
                         {
-                            self.propose(start, start_id, target, at);
+                            body.cut = true;
+                            break;
                         }
                         weak = true;
                         after_call = true;
@@ -2075,7 +2207,7 @@ fn discover_ordered(
         budget,
         checkpoint,
         reverse,
-        Rc::new(Work::for_budget(budget.byte_limit)),
+        Rc::new(Work::for_image(image, budget.byte_limit)),
         0,
     )
 }
@@ -2591,6 +2723,30 @@ fn discover_with_work(
             e.work.entry_cut.get(),
         ),
         (
+            "proposals",
+            e.proposals.len() as u64,
+            e.work.proposal_limit,
+            e.work.proposal_cut.get(),
+        ),
+        (
+            "dispatch_slot_reads",
+            e.table_slot_reads,
+            e.work.slot_limit,
+            e.work.slot_cut.get(),
+        ),
+        (
+            "decode_entries",
+            e.decoded.len() as u64,
+            e.work.cache_entry_limit as u64,
+            e.work.cache_cut.get(),
+        ),
+        (
+            "decode_pages",
+            e.decoded.pages() as u64,
+            e.work.cache_page_limit as u64,
+            e.work.cache_cut.get(),
+        ),
+        (
             "decode_bytes",
             e.budget.decoded,
             e.budget.byte_limit,
@@ -2751,7 +2907,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: entries {}/{}, pages {}/{}, cut={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,
@@ -2767,7 +2923,19 @@ impl Engine<'_, '_, '_> {
             self.work.entry_cut.get(),
             self.scc_used,
             self.scc_limit,
-            self.scc_cut
+            self.scc_cut,
+            self.proposals.len(),
+            self.work.proposal_limit,
+            self.work.proposal_cut.get(),
+            self.table_slot_reads,
+            self.work.slot_limit,
+            self.work.slot_cut.get(),
+            self.work.backed,
+            self.decoded.len(),
+            self.work.cache_entry_limit,
+            self.decoded.pages(),
+            self.work.cache_page_limit,
+            self.work.cache_cut.get()
         );
         let mut failures = Vec::new();
         let mut records = 0u64;

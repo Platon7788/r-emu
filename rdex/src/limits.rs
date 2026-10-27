@@ -1474,57 +1474,71 @@ pub const MAX_X86_SCOPE_RECORDS: u32 = 64;
 /// Sixty-four rounds preserve the measured experiment's work bound.
 pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 
-// -- x86 discovery: the memory statement (review P3, S2b r6b) ---------------
+// -- x86 discovery: the memory statement (review P3 r6b; H1, M1 r6b2) -------
 //
-// Every structure x86 discovery retains, with its bytes per unit, what bounds
-// its count, and the ceiling that bound implies at the limits below. V is
-// MAX_X86_DISCOVERY_VISITS (333,000,000), E MAX_X86_RELATION_ENTRIES
-// (70,000,000), C MAX_FUNCTION_CANDIDATES (1,048,576 nodes), X the image's
-// present executable bytes. For scale: the single-threaded chrome.dll x86 map
-// build peaks at about 2.0 GB private (normal padding, 2026-10-27), with 42.3M
-// decode entries, 513k decode pages, 550k bodies, 3.5M proposals and 30.7M
-// relation entries.
+// Every structure x86 discovery retains: its bytes per unit, what bounds its
+// count, and the worst case as a multiple of B, the image's decode budget
+// (`4 * code + 1 MiB`, at most 256 MiB), and at the 256 MiB cap. X is the
+// executable bytes the image backs; below the cap X <= (B - 1 MiB) / 4. The
+// library-only bounds below the cap are V = 1.25 B instruction visits,
+// E = 0.265625 B relation entries, P = 0.0625 B proposals and S = B / 64
+// dispatch slot reads; at the cap they are the constants (V 333,000,000,
+// E 70,000,000) and P 16,777,216, S 4,194,304. C is MAX_FUNCTION_CANDIDATES
+// (1,048,576 nodes). For scale: the single-threaded chrome.dll x86 map build
+// peaks at about 2.0 GB private (normal padding, 2026-10-27), 7.6 B, with
+// 42.3M decode entries, 513k pages, 550k bodies, 3.5M proposals and
+// 17,417,993 relation entries.
 //
-// Charged to E (what it was calibrated on: owner geometry, chains and
-// conflicts):
+// Charged to E (owner geometry, chains and conflicts):
 // - chain row, 8 B per strong instruction of an indexed owner, plus that
 //   owner's 5 B strong copy: 13 B per entry;
 // - span, 12 B and a 4 B prefix maximum, plus the owner's 8 B range copy and
 //   at most one 8 B inside run: 32 B per entry, held twice while a merge into
 //   the base runs;
 // - conflict, a tree entry and a reverse link, about 48 B per entry.
-//   Ceiling: at most 64 B per entry, 4.5 GB at E.
+//   At most 64 B per entry: 17 B (B multiple); 4.5 GB at the cap.
 //
-// Stated, not charged to E (bounded by quantities already bounded):
-// - decode entry, 28 B, and its chain head and length, 5 B: 33 B per entry,
-//   at most one per RVA visited, decoded or seeded, so at most
-//   min(V + table roots, X): 11.0 GB at V (chrome.dll: 1.4 GB);
-// - decode page, about 1.15 KiB per 256 RVAs holding an entry: at most
-//   min(entries, X / 256 + table roots) (chrome.dll: 0.59 GB);
-// - relocation bits, 1 bit per byte of X; the relocation set, about 16 B per
-//   HIGHLOW site of .reloc;
-// - body arena, a 64 B record per walked node (at most C: 67 MB), 12 B per
-//   owner run and 5 B per instruction start, each at most one per charged
-//   instruction visit: 5.7 GB at V;
-// - proposals, 20 B each, at most one per call visit: 6.7 GB at V; support
-//   adjacency, 16 B per proposal edge;
+// Bounded by their own allowances or by quantities already bounded:
+// - decode entry, 28 B, and its chain head and length, 5 B: 33 B, at most
+//   2 X + 65,536 (the decode-cache allowance; table roots and R4's start
+//   entries, at most one per node, come on top): 16.5 B; at the cap also at
+//   most V + C, 11.0 GB (chrome.dll's X allows 8.7 GB, it holds 1.4 GB);
+// - decode page, about 1.16 KiB (its 1 KiB of ids, the record and the index
+//   slot), at most 4 ceil(X / 256) + 1,024: 4.5 B, 18 B per backed byte at
+//   any size (chrome.dll's X allows 2.4 GB, it holds 0.59 GB);
+// - relocation bits, 1 bit per byte of X: 0.03 B; the relocation set, about
+//   16 B per HIGHLOW site of .reloc, follows the file's .reloc, not B;
+// - body arena, 12 B per owner run and 5 B per instruction start, each at
+//   most one per instruction visit: 17 V = 21.25 B; 5.7 GB at the cap; and
+//   a 64 B record per walked node, counted per node below;
+// - proposals, 20 B each, and their support adjacency, 16 B per edge: 36 P
+//   = 2.25 B; 0.6 GB at the cap;
+// - dispatch cache, 16 B per distinct indirect jump visited (each is at least
+//   two backed bytes, so at most X / 2): 2 B; and about 32 B per slot read
+//   (the slot cache, the consumed-slot mark, its data interval): 0.5 B;
+//   chrome.dll's X allows 1.2 GB at the cap;
 // - per node, at most C of them: the node row and its address index (about
 //   96 B), support and reach state (about 80 B), views (about 48 B), the
-//   cached local judgement (32 B), the R3 row (32 B), the R4 row (12 B) and the
-//   first proposing site (4 B): about 304 B, 0.32 GB at C; the sparse
-//   component plans, O(live) and so at most C;
-// - dispatch cache, 16 B per distinct indirect jump visited (at most V) and
-//   12 B per dispatch slot read (at most X / 4);
+//   cached local judgement (32 B), the R3 row (32 B), the R4 row (12 B), the
+//   first proposing site (4 B) and the body record (64 B): about 368 B,
+//   0.39 GB at C, a constant; the sparse component plans, O(live);
 // - walk buffers, reused across walks: the stack keeps at most 4096 entries
 //   (32 KiB) between walks, and the geometry buffer one 8 B row per fresh
 //   instruction of the largest walk, at most 2 * MAX_FUNCTION_DECODE_BYTES
-//   rows: 16 MiB;
+//   rows: 16 MiB, a constant;
 // - EH metadata caches, at most one 8 B target per scope record charged to
-//   MAX_SCOPE_RECORDS_PER_IMAGE: 32 MiB.
+//   MAX_SCOPE_RECORDS_PER_IMAGE: 32 MiB, a constant.
 //
-// So the limits bound every structure, but loosely: the 4x margins on V and
-// E admit far more than the 2.5 GB the chrome.dll gate allows. The gate, not
-// these ceilings, is what holds the measured peak.
+// Total: at most about 64 B + 0.45 GB below the cap; at the cap, for an
+// image backing chrome.dll's 131.8 MB of code, about 23 GB. Every structure
+// now follows the image, but the target of 9 B (2.3 GB at the cap) is not
+// met: each bound is four times the largest development row (chrome.dll,
+// which itself peaks at 7.6 B), so their sum is near 4 x 7.6 B before the
+// structural slack above (entries and pages per backed byte, run and start
+// rows per visit). Meeting 9 B would need margins near 1.2x over chrome.dll
+// on every counter, which its own padding variants already approach (6%
+// apart on visits). The 2.5 GB gate on the measured build, not these
+// ceilings, is what holds chrome.dll's peak.
 
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
 /// `measured:` 2026-10-27 at commit 02b55dd2, over all 138 development x86
@@ -1583,6 +1597,53 @@ pub const X86_RELATION_VISITS_PER_64_BUDGET_BYTES: u64 = 68;
 /// over 268,435,456 bytes, on `chromium/random-padding/x86/chrome.dll`;
 /// four times that is 0.2595.
 pub const X86_RELATION_ENTRIES_PER_64_BUDGET_BYTES: u64 = 17;
+/// `k` for the stored DirectCall proposals, in 64ths of the decode budget:
+/// 4/64 = 0.0625, with no constant (review H1 r6b2: a proposal and its
+/// support edges hold 36 B, one per call visit, so the instruction-work
+/// bound alone would allow 45 B per budget byte). `measured:` 2026-10-27 on
+/// the 138 development rows (stage-B2 run, branch at 11fc0010 plus this
+/// change at non-binding values): largest ratio 0.014092, 3,782,782
+/// proposals over 268,435,456 bytes, on
+/// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0564.
+/// A refused proposal is a local named cut (PE0370). Enforced by
+/// `function_map/x86.rs` (`propose`).
+pub const X86_PROPOSALS_PER_64_BUDGET_BYTES: u64 = 4;
+/// `k` for the dispatch slots read and cached, in 64ths of the decode
+/// budget: 1/64, with no constant. Each read holds a slot-cache entry and, for
+/// a code pointer, a consumed-slot mark and a data interval; the relation
+/// visit bound alone would allow one per visit. `measured:` 2026-10-27, same
+/// run: largest ratio 0.000708, 190,157 reads over 268,435,456 bytes, on
+/// `chromium/random-padding/x86/chrome.dll`; four times that is 0.0028,
+/// rounded up to a 64th. Enforced by `function_map/x86.rs` (`dispatch`).
+pub const X86_DISPATCH_SLOTS_PER_64_BUDGET_BYTES: u64 = 1;
+/// The decode-cache allowance (review M1, r6b2), separate from the shared
+/// decode budget, which follows declared section sizes and stays as the
+/// laboratory defines it: at most `2 * backed + 65,536` entries and
+/// `4 * ceil(backed / 256) + 1,024` pages, where `backed` is the executable
+/// bytes the image actually holds (a file's raw data, a dump's captured
+/// pages; never declared zero fill). `measured:` 2026-10-27, same run: the
+/// largest entries/backed is 0.3214 (42,345,823 entries over 131,752,960
+/// bytes, `chromium/random-padding/x86/chrome.dll`), and no row holds more
+/// entries than backed bytes (smallest margin 1,993, on
+/// `byteweight/normal-padding/x86/msvs_whatever_32_O1_pbc`); four times
+/// 0.3214 is 1.29, rounded up to a whole multiple. Four development rows
+/// declare executable zero fill (`msvs_whatever_32_Od_gvim` and `_Od_vim`,
+/// both paddings: one section of 1,385,937 or 1,307,353 virtual bytes and no
+/// raw data, 49% above the backed bytes); their entries stay below 1% of the
+/// allowance. A refusal is a local named cut (PE0370). Enforced by
+/// `function_map/x86.rs` (`entry_id`) and `function_map/x86/cache.rs`.
+pub const X86_DECODE_ENTRIES_PER_BACKED_BYTE: u64 = 2;
+/// Decode entries allowed beyond the backed multiple: 65,536 (2.2 MB of
+/// entries), for a small image's entries outside its backed bytes; no
+/// development row has any beyond them.
+pub const MAX_X86_UNBACKED_DECODE_ENTRIES: u64 = 1 << 16;
+/// Decode pages per 256 backed executable bytes: 4. `measured:` 2026-10-27,
+/// same run: the largest pages / ceil(backed / 256) is exactly 1.0
+/// (`byteweight/normal-padding/x86/msvs_whatever_32_O1_hidapi`, 22 pages);
+/// four times that.
+pub const X86_DECODE_PAGES_PER_BACKED_PAGE: u64 = 4;
+/// Decode pages allowed beyond the backed multiple: 1,024 (1.2 MB).
+pub const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
 
 // -- The virtual-call query (task P4) ----------------------------------------
 
@@ -2746,6 +2807,8 @@ mod tests {
             "MAX_X86_DISCOVERY_VISITS",
             "MAX_X86_RELATION_VISITS",
             "MAX_X86_RELATION_ENTRIES",
+            "MAX_X86_UNBACKED_DECODE_ENTRIES",
+            "MAX_X86_UNBACKED_DECODE_PAGES",
             // Task P4 (the virtual-call query).
             "MAX_STUB_HOPS",
             "MAX_KEY_TEXT",

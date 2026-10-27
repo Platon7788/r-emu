@@ -439,7 +439,7 @@ fn seeded_delta_transitions_match_frozen_lab() {
                 // Production limits for the image's own budget (see
                 // `compare_lab_image`).
                 let work = if bytes.is_none() {
-                    Work::for_budget(budget.byte_limit)
+                    Work::for_image(&image, budget.byte_limit)
                 } else {
                     Work::new()
                 };

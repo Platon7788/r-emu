@@ -633,7 +633,6 @@ impl Decoded {
         }
     }
     /// Pages held: at most one per 256 RVAs holding an entry.
-    #[cfg(test)]
     pub fn pages(&self) -> usize {
         self.pages.len()
     }
@@ -654,6 +653,17 @@ impl Decoded {
         format!("entries={} pages={}", self.len, self.pages.len())
     }
     fn slot(&mut self, at: u32) -> usize {
+        self.slot_within(at, usize::MAX, usize::MAX)
+            .expect("an unbounded slot is always made")
+    }
+    /// The entry of `at`, created only while fewer than `entries` entries
+    /// and, for a new page, fewer than `pages` pages are held (review M1:
+    /// the decode-cache allowance). `None` when the allowance refuses; an
+    /// existing entry is always answered.
+    pub fn try_id(&mut self, at: u32, entries: usize, pages: usize) -> Option<usize> {
+        self.slot_within(at, entries, pages)
+    }
+    fn slot_within(&mut self, at: u32, entry_limit: usize, page_limit: usize) -> Option<usize> {
         let page = at >> 8;
         // A walk leaves its page for one auxiliary decode (a call target)
         // and comes back: the previous hint answers that return.
@@ -666,8 +676,12 @@ impl Decoded {
             std::mem::swap(&mut self.hint, &mut self.previous);
         }
         if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
+            let known = self.index.get(&page).copied();
+            if known.is_none() && (self.pages.len() >= page_limit || self.len >= entry_limit) {
+                return None;
+            }
             self.previous = self.hint;
-            self.hint = if let Some(&id) = self.index.get(&page) {
+            self.hint = if let Some(id) = known {
                 id
             } else {
                 let id = self.pages.len();
@@ -687,7 +701,10 @@ impl Decoded {
         let slot = (at & 255) as usize;
         let id = self.pages[self.hint].ids[slot];
         if id != 0 {
-            return id as usize - 1;
+            return Some(id as usize - 1);
+        }
+        if self.len >= entry_limit {
+            return None;
         }
         let id = self.len;
         let mut unknown = Facts::invalid();
@@ -709,7 +726,7 @@ impl Decoded {
         self.len += 1;
         self.pages[self.hint].ids[slot] =
             u32::try_from(id + 1).expect("instruction/candidate bounded cache");
-        id
+        Some(id)
     }
     /// The cached facts of entry `id`, once decoded.
     pub fn known(&self, id: usize) -> Option<Facts> {

@@ -1213,7 +1213,7 @@ fn compare_lab_image(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: 
     // test-sized byte budget (far below any image's 1 MiB floor) keeps the
     // constants, so a shared-budget cut is what such a fixture measures.
     let work = if bytes.is_none() {
-        Work::for_budget(budget.byte_limit)
+        Work::for_image(image, budget.byte_limit)
     } else {
         Work::new()
     };
@@ -3049,7 +3049,7 @@ fn hostile_shared_block_retains_a_multiple_of_the_image_budget() {
     let mut budget = Budget::for_image(&image);
     let byte_limit = budget.byte_limit;
     assert_eq!(byte_limit, 4 * 0x3_0000 + (1 << 20));
-    let work = Rc::new(Work::for_budget(byte_limit));
+    let work = Rc::new(Work::for_image(&image, byte_limit));
     // Checked before the run: with the fixed ceiling the run is 2.2 GB.
     assert!(
         work.instruction_limit <= 2 * byte_limit,
@@ -3091,6 +3091,105 @@ fn hostile_shared_block_retains_a_multiple_of_the_image_budget() {
     assert!(
         peak <= 16 * byte_limit,
         "retained {peak} bytes for a {byte_limit}-byte budget"
+    );
+}
+
+/// The M1 shape: a small file whose executable section declares `virtual`
+/// bytes of zero fill behind 512 bytes of raw data, with a root every
+/// 64 KiB of it. Zero fill decodes as `add [eax], al`, two bytes each, so
+/// each root's walk decodes the fill up to the next root: the decode budget
+/// (`4 * declared code + 1 MiB`) follows the declared size, not the file.
+fn zero_fill_image(virtual_size: u32) -> (PeImage, BTreeSet<u32>) {
+    let fill = 0x2000u32;
+    let after = fill + virtual_size;
+    let rel = [0, 0, 0, 0, 12, 0, 0, 0, 0, 0x30, 0, 0];
+    let mut rel = rel.to_vec();
+    rel[..4].copy_from_slice(&after.to_le_bytes());
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, vec![0xc3; 0x10]),
+            (".zero", fill, test_image::CODE, vec![0; 0x200]),
+            (".rdata", after, test_image::RDATA, vec![0; 4]),
+            (".reloc", after + 0x1000, test_image::RDATA, rel),
+        ],
+        &[(5, after + 0x1000, 12)],
+        0x1000,
+    );
+    // The second section header's VirtualSize: PE32's table follows the
+    // 0xE0-byte optional header.
+    let header = test_image::OPTIONAL_HEADER + 0xE0 + 40;
+    file[header + 8..header + 12].copy_from_slice(&virtual_size.to_le_bytes());
+    let image = PeImage::load(&file).expect("the zero-fill image loads");
+    let roots = (0..virtual_size / 0x1_0000)
+        .map(|n| fill + 0x1_0000 * n)
+        .collect();
+    (image, roots)
+}
+
+/// Review M1 (r6b2): the zero-fill shape is held to the decode-cache
+/// allowance, `2 * backed + 65,536` entries and `4 * ceil(backed / 256) +
+/// 1,024` pages, with a local named cut, while the shared decode budget
+/// stays the laboratory's (33 MiB here, from the declared 8 MiB). Measured
+/// before the allowance (2026-10-27): 4,194,304 entries, 32,768 pages and
+/// 176.6 MB retained from 512 backed bytes; at a 64 MiB section, the
+/// 256 MiB budget cap, that scales to about 4.4 GB.
+#[test]
+fn hostile_zero_fill_section_is_held_to_the_backed_bytes() {
+    let (image, roots) = zero_fill_image(8 << 20);
+    assert_eq!(roots.len(), 128);
+    let mut budget = Budget::for_image(&image);
+    let byte_limit = budget.byte_limit;
+    assert!(
+        byte_limit > 32 << 20,
+        "the shared budget follows declared size"
+    );
+    let work = Rc::new(Work::for_image(&image, byte_limit));
+    let backed = work.backed;
+    assert!(backed <= 0x1000, "{backed} backed bytes");
+    assert_eq!(
+        (work.cache_entry_limit, work.cache_page_limit),
+        (
+            2 * backed as usize + 65_536,
+            4 * backed.div_ceil(256) as usize + 1_024
+        )
+    );
+    let (out, trace) = validation::capture(|| {
+        discover_with_work(
+            &image,
+            &roots,
+            &mut budget,
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        )
+    });
+    let peak = trace.iter().map(|t| t.retained).max().expect("rounds");
+    let (entries, pages) = trace.last().expect("rounds").decode;
+    eprintln!(
+        "M1 shape: backed={backed} byte_limit={byte_limit} decoded={} visits={} retained peak={peak} decode entries/pages=({entries}, {pages})",
+        out.usage.bounds["decode_bytes"].used,
+        work.instructions.get(),
+    );
+    assert!(work.cache_cut.get() && work.cut.get());
+    assert!(!work.instruction_cut.get() && !out.usage.bounds["decode_bytes"].bound);
+    assert!(entries <= work.cache_entry_limit && pages <= work.cache_page_limit);
+    assert!(out.usage.bounds["decode_entries"].bound);
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains(&format!(
+            "decode cache allowance over {backed} backed executable bytes: entries {entries}/{}, pages {pages}/{}, cut=true",
+            work.cache_entry_limit, work.cache_page_limit
+        )),
+        "{summary}"
+    );
+    assert!(summary.contains("local cut=true"));
+    // Retained: the allowance's entries and pages, the bodies of the walks
+    // they let run, and the rest; about 5 MB, not 176.6 MB.
+    assert!(
+        peak <= 8 << 20,
+        "retained {peak} bytes from {backed} backed bytes"
     );
 }
 
