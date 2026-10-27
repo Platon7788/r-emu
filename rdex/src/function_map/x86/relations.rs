@@ -1,6 +1,6 @@
 //! Implicit containment graph. Range edges and shared instruction groups keep
 //! storage linear in owner geometry and instruction visits, even on nop slides.
-use super::levels::{Group, Groups, Spans};
+use super::levels::{Chains, Spans};
 use super::*;
 
 /// Ordered logical adjacency, without requiring a materialized edge matrix.
@@ -58,19 +58,24 @@ struct Owner {
     inside: Vec<(u32, u32)>,
     ranges: Vec<(u32, u32)>,
     strong: Instructions,
-    conflicts: BTreeSet<u32>,
+    /// Other owners' strong starts inside this owner's strong instructions,
+    /// with their decode entry ids.
+    conflicts: BTreeMap<u32, u32>,
 }
 /// Indexes are owned; only checkpoint and independent work counters are shared.
-/// `groups` holds, per address, the owners with a strong instruction there.
-/// `back[at]` contains owners whose strong span contains that instruction start.
-/// Neither index contains owner/target pairs.
+/// `chains` holds, per decode entry, the owners with a strong instruction
+/// starting there. `back[at]` contains owners whose strong span contains that
+/// instruction start. Neither index contains owner/target pairs.
 pub(super) struct Relations<'c, 'p> {
     #[cfg(any(test, rdex_x86_validation))]
     pub(super) linear_calls: Cell<usize>,
     #[cfg(any(test, rdex_x86_validation))]
     pub(super) index_calls: Cell<usize>,
+    /// The tests' own decode-entry ids, for graphs built without an engine.
+    #[cfg(test)]
+    ids: Decoded,
     owners: BTreeMap<u32, Owner>,
-    groups: Groups,
+    chains: Chains,
     back: BTreeMap<u32, BTreeSet<u32>>,
     spans: Spans,
     stored_entries: usize,
@@ -83,63 +88,6 @@ pub(super) struct Relations<'c, 'p> {
     non_calls: BTreeSet<u32>,
     work: Rc<Work>,
     checkpoint: &'c Checkpoint<'p>,
-}
-/// First index of `level` at or after `from` whose start is at least `key`,
-/// given that every row before `from` starts below `key`. Galloping keeps a
-/// sweep over sorted keys proportional to the distance it moves.
-fn seek(level: &[Group], from: usize, key: u32) -> usize {
-    let mut lo = from;
-    let mut step = 1usize;
-    while lo + step <= level.len() && level[lo + step - 1].at < key {
-        lo += step;
-        step *= 2;
-    }
-    let hi = (lo + step).min(level.len());
-    lo + level[lo..hi].partition_point(|g| g.at < key)
-}
-/// Visit every distinct instruction start in `[lo, hi)` once, in address
-/// order, whichever level or levels hold it: a start held by both levels is
-/// one visit, so the caller's charges do not depend on how rows are split
-/// between them. `cursors` move forward only, so successive calls must not
-/// lower `lo`. False once `visit` refuses.
-fn starts_in(
-    levels: [&[Group]; 2],
-    cursors: &mut [usize; 2],
-    lo: u32,
-    hi: u32,
-    mut visit: impl FnMut(u32) -> bool,
-) -> bool {
-    for (level, cursor) in levels.iter().zip(cursors.iter_mut()) {
-        *cursor = seek(level, *cursor, lo);
-    }
-    let [mut a, mut b] = *cursors;
-    let mut last = None;
-    loop {
-        let x = levels[0].get(a).map(|g| g.at).filter(|&at| at < hi);
-        let y = levels[1].get(b).map(|g| g.at).filter(|&at| at < hi);
-        let at = match (x, y) {
-            (Some(x), Some(y)) if x <= y => {
-                a += 1;
-                x
-            }
-            (_, Some(y)) => {
-                b += 1;
-                y
-            }
-            (Some(x), None) => {
-                a += 1;
-                x
-            }
-            (None, None) => return true,
-        };
-        if last == Some(at) {
-            continue;
-        }
-        last = Some(at);
-        if !visit(at) {
-            return false;
-        }
-    }
 }
 /// Sort and join overlapping or touching runs in place.
 fn merge_in_place(runs: &mut Vec<(u32, u32)>) {
@@ -206,8 +154,10 @@ impl<'c, 'p> Relations<'c, 'p> {
             linear_calls: Cell::new(0),
             #[cfg(any(test, rdex_x86_validation))]
             index_calls: Cell::new(0),
+            #[cfg(test)]
+            ids: Decoded::default(),
             owners: BTreeMap::new(),
-            groups: Groups::default(),
+            chains: Chains::default(),
             back: BTreeMap::new(),
             spans: Spans::default(),
             stored_entries: 0,
@@ -239,21 +189,27 @@ impl<'c, 'p> Relations<'c, 'p> {
     pub(super) fn sync(&mut self, nodes: &impl NodeRows, bodies: &BTreeMap<u32, Body>) {
         let rows: BTreeMap<_, _> = nodes.rows().map(|(&at, n)| (at, n)).collect();
         let changes: Vec<_> = rows.keys().chain(self.active.iter()).copied().collect();
-        self.sync_diff(|at| rows.get(&at).copied(), bodies, &changes);
+        let mut ids = std::mem::take(&mut self.ids);
+        self.sync_diff(|at| rows.get(&at).copied(), bodies, &changes, &mut ids);
+        self.ids = ids;
     }
+    /// `ids` is the engine's decode cache: every strong instruction start
+    /// of a retained body has an entry there, which keys the chains.
     pub(super) fn sync_changed(
         &mut self,
         nodes: &Nodes,
         bodies: &BTreeMap<u32, Body>,
         changes: &[u32],
+        ids: &mut Decoded,
     ) {
-        self.sync_diff(|at| nodes.get(&at), bodies, changes);
+        self.sync_diff(|at| nodes.get(&at), bodies, changes, ids);
     }
     fn sync_diff<'n>(
         &mut self,
         node: impl Fn(u32) -> Option<&'n Node>,
         bodies: &BTreeMap<u32, Body>,
         changes: &[u32],
+        ids: &mut Decoded,
     ) {
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
         #[cfg(any(test, rdex_x86_validation))]
@@ -292,10 +248,11 @@ impl<'c, 'p> Relations<'c, 'p> {
         if non_calls_changed {
             self.checkpoint.release((
                 std::mem::take(&mut self.owners),
-                self.groups.take(),
+                self.chains.take(),
                 std::mem::take(&mut self.back),
                 self.spans.take(),
             ));
+            ids.clear_strong();
             self.stored_entries = 0;
             self.rebuilds += 1;
             candidates = bodies
@@ -305,6 +262,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                 .collect();
         }
         let mut new_rows = Vec::new();
+        let mut new_starts = Vec::new();
         let mut added_ranges = Vec::new();
         candidates.sort_unstable();
         candidates.dedup();
@@ -386,7 +344,14 @@ impl<'c, 'p> Relations<'c, 'p> {
                 if !self.work.entry(self.stored_entries) {
                     return;
                 }
-                new_rows.push(Group { at, owner, len });
+                // Linked at once: the joins below read every row of this
+                // round, and a start no owner held before is a new start.
+                let (id, fresh) = ids.mark_strong(at);
+                self.chains.link(id, ids.len(), owner, len);
+                if fresh {
+                    new_starts.push((at, id));
+                }
+                new_rows.push((at, owner, len));
                 self.stored_entries += 1;
                 if len > 1 {
                     spans.push((at + 1, at.saturating_add(u32::from(len))));
@@ -411,99 +376,76 @@ impl<'c, 'p> Relations<'c, 'p> {
                     inside,
                     ranges,
                     strong: instructions,
-                    conflicts: BTreeSet::new(),
+                    conflicts: BTreeMap::new(),
                 },
             );
         }
 
         // New starts can expose an overlap in an old owner's span. Conversely,
         // a new owner's spans can contain starts already in the index. Join
-        // both directions over at most 14 neighbouring instruction starts.
-        // Both joins sweep sorted keys, so each level is read through one
-        // forward cursor instead of one tree or binary search per instruction.
-        // Rows arrive as one sorted run per owner: the run-adaptive stable
-        // sort merges those runs instead of partitioning from scratch.
-        new_rows.sort();
-        let mut new_starts = Vec::new();
-        let mut cursors = [0usize; 2];
-        let mut previous = None;
-        for row in &new_rows {
-            if previous == Some(row.at) {
-                continue;
-            }
-            previous = Some(row.at);
-            if stride.tick() || !self.work.relation() {
-                return;
-            }
-            let mut present = false;
-            for (level, cursor) in self.groups.levels().into_iter().zip(&mut cursors) {
-                *cursor = seek(level, *cursor, row.at);
-                present |= level.get(*cursor).is_some_and(|g| g.at == row.at);
-            }
-            if !present {
-                new_starts.push(row.at);
-            }
-        }
-        self.groups.add(&new_rows);
+        // both directions over at most 14 neighbouring instruction starts,
+        // each found through the decode cache and its chain, never a search.
+        // Every chain step is charged, so a nop slide's long chains stay
+        // within the relation-visit bound.
         let mut additions = Vec::new();
-        let mut cursors = [0usize; 2];
-        for row in &new_rows {
+        let reserve = |work: &Work, stored: usize, staged: usize| {
+            // Reserve both the staged pair and its eventual retained copy
+            // before growing this temporary join output.
+            work.entry(
+                stored
+                    .saturating_add(staged.saturating_mul(2))
+                    .saturating_add(1),
+            )
+        };
+        for &(at, owner, len) in &new_rows {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            let (lo, hi) = (
-                row.at.saturating_add(1),
-                row.at.saturating_add(u32::from(row.len)),
-            );
-            let work = &self.work;
-            let stored = self.stored_entries;
-            let joined = starts_in(self.groups.levels(), &mut cursors, lo, hi, |at| {
-                if stride.tick() || !work.relation() {
-                    return false;
+            let lo = at.saturating_add(1);
+            let mut mask = ids.strong_window(lo, at.saturating_add(u32::from(len)));
+            while mask != 0 {
+                let inner = lo + mask.trailing_zeros();
+                mask &= mask - 1;
+                let id = ids.find(inner).expect("a marked start has an entry");
+                if stride.tick() || !self.work.relation() {
+                    return;
                 }
-                // Reserve both the staged pair and its eventual retained
-                // copy before growing this temporary join output.
-                if !work.entry(
-                    stored
-                        .saturating_add(additions.len().saturating_mul(2))
-                        .saturating_add(1),
-                ) {
-                    return false;
+                if !reserve(&self.work, self.stored_entries, additions.len()) {
+                    return;
                 }
-                additions.push((row.owner, at));
-                true
-            });
-            if !joined {
-                return;
+                additions.push((owner, inner, id as u32));
             }
         }
-        let mut cursors = [0usize; 2];
-        for &bad in &new_starts {
+        for &(bad, bad_id) in &new_starts {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            for (level, cursor) in self.groups.levels().into_iter().zip(&mut cursors) {
-                *cursor = seek(level, *cursor, bad.saturating_sub(14));
-                for g in level[*cursor..].iter().take_while(|g| g.at < bad) {
-                    if stride.tick() || !self.work.relation() {
-                        return;
+            let lo = bad.saturating_sub(14);
+            let mut mask = ids.strong_window(lo, bad);
+            while mask != 0 {
+                let before = lo + mask.trailing_zeros();
+                mask &= mask - 1;
+                let id = ids.find(before).expect("a marked start has an entry") as usize;
+                if bad >= before.saturating_add(u32::from(self.chains.len_at(id))) {
+                    continue;
+                }
+                let (work, stored) = (&self.work, self.stored_entries);
+                let scanned = self.chains.owners(id, |owner| {
+                    if stride.tick() || !work.relation() || !reserve(work, stored, additions.len())
+                    {
+                        return false;
                     }
-                    if bad < g.at.saturating_add(u32::from(g.len)) {
-                        if !self.work.entry(
-                            self.stored_entries
-                                .saturating_add(additions.len().saturating_mul(2))
-                                .saturating_add(1),
-                        ) {
-                            return;
-                        }
-                        additions.push((g.owner, bad));
-                    }
+                    additions.push((owner, bad, bad_id as u32));
+                    true
+                });
+                if !scanned {
+                    return;
                 }
             }
         }
         additions.sort_unstable();
         additions.dedup();
-        for (owner, bad) in additions {
+        for (owner, bad, bad_id) in additions {
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -512,12 +454,12 @@ impl<'c, 'p> Relations<'c, 'p> {
                 .get_mut(&owner)
                 .expect("indexed owner")
                 .conflicts;
-            if !conflicts.contains(&bad) {
+            if !conflicts.contains_key(&bad) {
                 if !self.work.entry(self.stored_entries) {
                     return;
                 }
                 self.stored_entries += 1;
-                conflicts.insert(bad);
+                conflicts.insert(bad, bad_id);
                 self.back.entry(bad).or_default().insert(owner);
             }
         }
@@ -527,7 +469,7 @@ impl<'c, 'p> Relations<'c, 'p> {
     pub(super) fn release(mut self) {
         self.checkpoint.release((
             self.owners,
-            self.groups.take(),
+            self.chains.take(),
             self.back,
             self.spans.take(),
             self.nodes,
@@ -563,12 +505,20 @@ impl<'c, 'p> Relations<'c, 'p> {
         if data(&geometry.inside, target) {
             return Some(Reason::InsideBody { owner });
         }
-        for &bad in &geometry.conflicts {
+        for (&bad, &id) in &geometry.conflicts {
             if !self.work.relation() {
                 return None;
             }
-            if self.groups.contains(bad, target) {
+            let mut found = false;
+            let complete = self.chains.owners(id as usize, |other| {
+                found = other == target;
+                !found && self.work.relation()
+            });
+            if found {
                 return Some(Reason::BodyInconsistent { at: bad });
+            }
+            if !complete {
+                return None;
             }
         }
         None
@@ -581,17 +531,21 @@ impl<'c, 'p> Relations<'c, 'p> {
         result: &mut BTreeSet<u32>,
     ) {
         let mut stride = self.checkpoint.stride(cancel::PER_ITEM);
-        for bad in &geometry.conflicts {
+        for &id in geometry.conflicts.values() {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            for g in self.groups.group(*bad) {
+            let complete = self.chains.owners(id as usize, |other| {
                 if stride.tick() || !self.work.relation() {
-                    return;
+                    return false;
                 }
-                if g.owner != owner && within.contains(&g.owner) {
-                    result.insert(g.owner);
+                if other != owner && within.contains(&other) {
+                    result.insert(other);
                 }
+                true
+            });
+            if !complete {
+                return;
             }
         }
     }
@@ -1032,50 +986,55 @@ pub(super) fn select_counted<G: Graph>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Review L3 and finding 5: both index levels populated, with one
-    /// address held by a base of eight rows and by a one-row delta. Queries
-    /// see all nine owners; the join visits, and so charges, the address once.
+    /// An accepted call target whose body is one strong instruction.
+    fn owner(start: u32, len: u8) -> (Node, Body) {
+        let mut body = Body::default();
+        body.cover(start, start + u32::from(len), false, false);
+        body.strong.starts.push(start);
+        body.strong.flags.push(0x10 | len);
+        let node = Node {
+            accepted: true,
+            call: true,
+            ..Node::default()
+        };
+        (node, body)
+    }
+    /// Review L3 and finding 5, on the chained index: one start held by
+    /// eight owners from one round and a ninth from a later one, and a later
+    /// owner whose instruction covers it. The covering owner is joined to
+    /// the start once, and cause and targets see every owner there.
     #[test]
-    fn a_start_in_both_levels_is_joined_and_charged_once() {
-        let mut groups = Groups::default();
-        let base: Vec<Group> = (1..=8)
-            .map(|owner| Group {
-                at: 0x100,
-                owner,
-                len: 1,
-            })
-            .collect();
-        groups.add(&base);
-        groups.add(&[Group {
-            at: 0x100,
-            owner: 9,
-            len: 1,
-        }]);
-        let [first, second] = groups.levels();
-        assert_eq!((first.len(), second.len()), (8, 1), "both levels populated");
+    fn a_start_held_across_rounds_is_joined_once_and_seen_by_every_query() {
+        let checkpoint = Checkpoint::never();
+        let work = Rc::new(Work::new());
+        let mut nodes = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        for n in 0..8 {
+            let (node, body) = owner(0x2000, 1);
+            nodes.insert(0x1000 + n, node);
+            bodies.insert(0x1000 + n, body);
+        }
+        let mut graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+        for (at, start, len) in [(0x1008, 0x2000, 1), (0x1009, 0x1fff, 3)] {
+            let (node, body) = owner(start, len);
+            nodes.insert(at, node);
+            bodies.insert(at, body);
+        }
+        graph.sync(&nodes, &bodies);
+        assert!(!work.cut.get());
+        let covering = &graph.owners[&0x1009];
         assert_eq!(
-            groups.group(0x100).map(|g| g.owner).collect::<Vec<_>>(),
-            (1..=9).collect::<Vec<_>>()
+            covering.conflicts.keys().copied().collect::<Vec<_>>(),
+            [0x2000]
         );
-        assert!(groups.contains(0x100, 9) && groups.contains(0x100, 1));
-        assert!(!groups.contains(0x100, 10) && !groups.contains(0x101, 9));
-        let mut visits = Vec::new();
-        let mut cursors = [0; 2];
-        assert!(starts_in(
-            groups.levels(),
-            &mut cursors,
-            0xff,
-            0x103,
-            |at| {
-                visits.push(at);
-                true
-            }
-        ));
-        assert_eq!(visits, vec![0x100], "one visit for one address");
-        // A refusal stops the sweep at once.
-        let mut cursors = [0; 2];
-        assert!(!starts_in(groups.levels(), &mut cursors, 0, 0x200, |_| {
-            false
-        }));
+        assert_eq!(graph.back[&0x2000], BTreeSet::from([0x1009]));
+        for other in 0x1000..0x1009 {
+            assert_eq!(
+                graph.cause(0x1009, other),
+                Some(Reason::BodyInconsistent { at: 0x2000 })
+            );
+            assert!(graph.targets(0x1009).contains(&other));
+        }
+        assert_eq!(graph.cause(0x1009, 0x1009), None);
     }
 }

@@ -1831,7 +1831,7 @@ mod tests {
         let bodies = BTreeMap::new();
         let work = Rc::new(Work::new());
         let mut actual = Relations::empty(work, &checkpoint);
-        actual.sync_changed(&nodes, &bodies, &[10]);
+        actual.sync_changed(&nodes, &bodies, &[10], &mut Decoded::default());
         let checked = CheckedGraph::new(actual, &nodes, &bodies, 1);
         let live = [10].into();
         let tables = [10].into();

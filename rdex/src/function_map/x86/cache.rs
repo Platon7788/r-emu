@@ -268,6 +268,25 @@ mod tests {
             assert_eq!(decoded.known(id).map(|f| f.near), Some(id as u32));
         }
     }
+    /// L2r: strong-start marks answer a window across a page edge, report
+    /// a mark's first setting once, and clear together.
+    #[test]
+    fn strong_marks_answer_windows_across_pages() {
+        let mut decoded = Decoded::default();
+        for at in [0x10fe, 0x1100, 0x1102, 0x113f, 0x1140] {
+            assert!(decoded.mark_strong(at).1);
+        }
+        assert!(!decoded.mark_strong(0x1100).1);
+        decoded.id(0x5000);
+        assert_eq!(
+            decoded.strong_window(0x10f8, 0x1108),
+            1 << 6 | 1 << 8 | 1 << 10
+        );
+        assert_eq!(decoded.strong_window(0x1130, 0x1150), 1 << 15 | 1 << 16);
+        assert_eq!(decoded.strong_window(0x2000, 0x2010), 0, "no page there");
+        decoded.clear_strong();
+        assert_eq!(decoded.strong_window(0x10f8, 0x1108), 0);
+    }
     /// L3s: a walk's visit table starts empty for every walk, keeps the
     /// dominance masks and geometry rows of its own visits across growth,
     /// and a memo bit lives for one round.
@@ -363,6 +382,10 @@ struct Page {
     reloc: [u64; 4],
     /// Published data bytes for data generation `data_generation`.
     data: [u64; 4],
+    /// Starts where some retained owner of the containment index has a
+    /// strong instruction: the index's presence bits, kept here so a join
+    /// over neighbouring bytes reads one page, not one entry per byte.
+    strong: [u64; 4],
     filled: bool,
     data_generation: u32,
 }
@@ -494,6 +517,62 @@ impl Decoded {
     pub fn id(&mut self, at: u32) -> usize {
         self.slot(at)
     }
+    /// Entries held: every id is below it.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    /// Point the hint at the page of `at` when it exists; never creates one.
+    fn hint_page(&mut self, at: u32) -> Option<&mut Page> {
+        let page = at >> 8;
+        if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
+            let &found = self.index.get(&page)?;
+            self.previous = self.hint;
+            self.hint = found;
+        }
+        Some(&mut self.pages[self.hint])
+    }
+    /// The entry of `at` when one exists; never creates a page or entry.
+    pub fn find(&mut self, at: u32) -> Option<usize> {
+        let id = self.hint_page(at)?.ids[(at & 255) as usize];
+        (id != 0).then(|| id as usize - 1)
+    }
+    /// The entry of `at`, marked as a strong start of the containment
+    /// index; true when it was not marked before.
+    pub fn mark_strong(&mut self, at: u32) -> (usize, bool) {
+        let id = self.slot(at);
+        let words = &mut self.pages[self.hint].strong;
+        let n = at & 255;
+        let fresh = !bit(words, n);
+        words[(n / 64) as usize] |= 1 << (n % 64);
+        (id, fresh)
+    }
+    /// The marked strong starts in `[lo, hi)`, at most 32 bytes: bit k is
+    /// the start `lo + k`.
+    pub fn strong_window(&mut self, lo: u32, hi: u32) -> u32 {
+        let mut mask = 0;
+        let mut at = lo;
+        while at < hi {
+            let page_end = (at | 255).saturating_add(1).min(hi).max(at + 1);
+            if let Some(page) = self.hint_page(at) {
+                let n = at & 255;
+                let (word, shift) = ((n / 64) as usize, n % 64);
+                let mut bits = page.strong[word] >> shift;
+                if shift != 0 && word < 3 {
+                    bits |= page.strong[word + 1] << (64 - shift);
+                }
+                let count = page_end - at;
+                mask |= ((bits & ((1u64 << count) - 1)) as u32) << (at - lo);
+            }
+            at = page_end;
+        }
+        mask
+    }
+    /// Unmark every strong start: the containment index was dropped.
+    pub fn clear_strong(&mut self) {
+        for page in &mut self.pages {
+            page.strong = [0; 4];
+        }
+    }
     /// Sizes for the opt-in profile line.
     pub fn stats(&self) -> String {
         format!("entries={} pages={}", self.len, self.pages.len())
@@ -521,6 +600,7 @@ impl Decoded {
                     ids: Box::new([0; 256]),
                     reloc: [0; 4],
                     data: [0; 4],
+                    strong: [0; 4],
                     filled: false,
                     data_generation: 0,
                 });

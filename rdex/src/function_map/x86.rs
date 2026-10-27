@@ -1627,11 +1627,17 @@ impl<'a> Engine<'a, '_, '_> {
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         self.profile.part("views", &mut pc);
         let clock = self.profile.clock();
-        let mut graph = self
-            .relations
-            .take()
-            .unwrap_or_else(|| Relations::empty(self.work.clone(), self.checkpoint));
-        graph.sync_changed(&self.nodes, &self.bodies, &relation_changes);
+        let mut graph = self.relations.take().unwrap_or_else(|| {
+            // A new index starts from no marked strong starts.
+            self.decoded.clear_strong();
+            Relations::empty(self.work.clone(), self.checkpoint)
+        });
+        graph.sync_changed(
+            &self.nodes,
+            &self.bodies,
+            &relation_changes,
+            &mut self.decoded,
+        );
         let duration = elapsed(clock);
         self.profile.build += duration;
         #[cfg(any(test, rdex_x86_validation))]
