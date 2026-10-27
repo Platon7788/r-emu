@@ -103,14 +103,22 @@ impl Views {
         self.walked.get(id).copied().unwrap_or(false)
     }
     /// `false` when cancelled, or when a table bit changed after admission
-    /// (review M3: a local named cut through `work`, not a panic).
-    pub fn refresh(&mut self, nodes: &mut Nodes, stride: &mut Stride<'_, '_>, work: &Work) -> bool {
+    /// (review M3: a local named cut through `work`, not a panic); `site`
+    /// names the caller's check. Either way the views are half-refreshed
+    /// and must not be read (C1 finding 3).
+    pub fn refresh(
+        &mut self,
+        nodes: &mut Nodes,
+        stride: &mut Stride<'_, '_>,
+        work: &Work,
+        site: Invariant,
+    ) -> bool {
         for id in nodes.take_changes() {
             if stride.tick() {
                 return false;
             }
             let at = nodes.address(id);
-            if !work.holds(nodes.table_fixed(id), "table bits are fixed at admission") {
+            if !work.holds(nodes.table_fixed(id), site) {
                 return false;
             }
             let n = nodes.by_id(id);
@@ -218,7 +226,12 @@ mod tests {
                 ..Node::default()
             },
         );
-        views.refresh(&mut nodes, &mut stride, &Work::new());
+        views.refresh(
+            &mut nodes,
+            &mut stride,
+            &Work::new(),
+            Invariant::TableBitsRoundStart,
+        );
         views.relation_changes(&nodes);
         let first = views.best(
             100,
@@ -236,7 +249,12 @@ mod tests {
                 ..Node::default()
             },
         );
-        views.refresh(&mut nodes, &mut stride, &Work::new());
+        views.refresh(
+            &mut nodes,
+            &mut stride,
+            &Work::new(),
+            Invariant::TableBitsRoundStart,
+        );
         views.relation_changes(&nodes);
         let next = views.best(
             100,

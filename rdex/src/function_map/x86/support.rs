@@ -71,7 +71,7 @@ impl Support {
         // Review M3: the engine checks this first (`Work::holds`, a named
         // local cut in a release build); here a broken prefix only refuses.
         debug_assert!(
-            self.indexed <= proposals.len() || invariant_injected(),
+            self.indexed <= proposals.len() || invariant_fired(),
             "proposals are append-only"
         );
         if self.poisoned || self.indexed > proposals.len() {

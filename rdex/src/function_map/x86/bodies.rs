@@ -125,19 +125,35 @@ impl Bodies {
         self.starts.push(at);
         self.flags.push(flags);
     }
+    /// Whether node `node` has a body.
+    pub fn walked(&self, node: usize) -> bool {
+        self.by_node.get(node).is_some_and(|&r| r != u32::MAX)
+    }
+    /// Drop the open body's rows.
+    pub fn discard(&mut self) {
+        let code_lo = self.records.last().map_or(0, |r| r.code.1) as usize;
+        self.runs.truncate(self.open);
+        self.starts.truncate(code_lo);
+        self.flags.truncate(code_lo);
+    }
     /// Close the open body as node `node`'s, walked from `at`. `false`, and
     /// the open body's rows dropped, when the node already has a body
     /// (review L6: a body is walked once; M3: the caller cuts, it does not
-    /// panic).
-    pub fn finish(&mut self, node: usize, at: u32, scalars: Scalars) -> bool {
-        let index = |n: usize| u32::try_from(n).expect("decode-bounded arena");
+    /// panic), or when an arena position would exceed `limit` (`u32::MAX`
+    /// but in the tests; C1 finding 1: runs and starts are at most one per
+    /// instruction visit, at most `MAX_X86_DISCOVERY_VISITS`, and records
+    /// one per node, so no input reaches it).
+    pub fn finish(&mut self, node: usize, at: u32, scalars: Scalars, limit: usize) -> bool {
         let code_lo = self.records.last().map_or(0, |r| r.code.1);
-        if self.by_node.get(node).is_some_and(|&r| r != u32::MAX) {
-            self.runs.truncate(self.open);
-            self.starts.truncate(code_lo as usize);
-            self.flags.truncate(code_lo as usize);
+        if self.walked(node)
+            || self.runs.len() > limit
+            || self.starts.len() > limit
+            || self.records.len() > limit
+        {
+            self.discard();
             return false;
         }
+        let index = |n: usize| n as u32;
         let record = Record {
             at,
             runs: (index(self.open), index(self.runs.len())),

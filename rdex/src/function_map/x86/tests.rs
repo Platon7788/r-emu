@@ -3116,16 +3116,9 @@ fn a_broken_invariant_is_a_named_local_cut_not_a_panic() {
     f.branch(0x1000, 0xe8, 0x1200);
     f.put(0x1005, &[0xc3]);
     f.put(0x1200, &[0xc3]);
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            INJECT_INVARIANT.with(|c| c.set(false));
-        }
-    }
-    INJECT_INVARIANT.with(|c| c.set(true));
-    let reset = Reset;
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.run(&[0x1000])));
-    drop(reset);
+    // Round 1's check passes; round 2's finds the targets corrupted.
+    let (out, fired) = broken(Invariant::Eh4Fixed, 1, || f.run(&[0x1000]));
+    assert!(fired);
     let out = out.expect("a broken invariant does not panic");
     let summary = &out.diagnostics.by_code("PE0370")[0].message;
     assert!(
@@ -3274,7 +3267,7 @@ fn hostile_zero_fill_section_is_held_to_the_backed_bytes() {
         "the shared budget follows declared size"
     );
     let work = Rc::new(Work::for_image(&image, byte_limit));
-    let backed = work.backed;
+    let backed = work.backed.bytes;
     assert!(backed <= 0x1000, "{backed} backed bytes");
     assert_eq!(
         (work.cache_entry_limit, work.cache_page_limit),
@@ -3296,19 +3289,22 @@ fn hostile_zero_fill_section_is_held_to_the_backed_bytes() {
     });
     let peak = trace.iter().map(|t| t.retained).max().expect("rounds");
     let (entries, pages) = trace.last().expect("rounds").decode;
+    let (unbacked, unbacked_pages) = (work.unbacked_entries.get(), work.unbacked_pages.get());
     eprintln!(
-        "M1 shape: backed={backed} byte_limit={byte_limit} decoded={} visits={} retained peak={peak} decode entries/pages=({entries}, {pages})",
+        "M1 shape: backed={backed} byte_limit={byte_limit} decoded={} visits={} retained peak={peak} decode entries/pages=({entries}, {pages}) unbacked=({unbacked}, {unbacked_pages})",
         out.usage.bounds["decode_bytes"].used,
         work.instructions.get(),
     );
-    assert!(work.cache_cut.get() && work.cut.get());
+    assert!(work.cache_entry_cut.get() && !work.cache_page_cut.get() && work.cut.get());
     assert!(!work.instruction_cut.get() && !out.usage.bounds["decode_bytes"].bound);
-    assert!(entries <= work.cache_entry_limit && pages <= work.cache_page_limit);
-    assert!(out.usage.bounds["decode_entries"].bound);
+    // C1 finding 6: the counts the message shows never exceed their limits.
+    assert!(unbacked <= work.cache_entry_limit && unbacked_pages <= work.cache_page_limit);
+    assert!(out.usage.bounds["unbacked_decode_entries"].bound);
+    assert!(!out.usage.bounds["unbacked_decode_pages"].bound);
     let summary = &out.diagnostics.by_code("PE0370")[0].message;
     assert!(
         summary.contains(&format!(
-            "decode cache allowance over {backed} backed executable bytes: entries {entries}/{}, pages {pages}/{}, cut=true",
+            "decode cache allowance over {backed} backed executable bytes: unbacked entries {unbacked}/{}, cut=true, unbacked pages {unbacked_pages}/{}, cut=false; decode cache holds {entries} entries, {pages} pages",
             work.cache_entry_limit, work.cache_page_limit
         )),
         "{summary}"
@@ -3320,6 +3316,473 @@ fn hostile_zero_fill_section_is_held_to_the_backed_bytes() {
         peak <= 8 << 20,
         "retained {peak} bytes from {backed} backed bytes"
     );
+}
+
+/// Run `run` with the invariant `site` broken after its first `pass` checks
+/// (`INJECT_INVARIANT`): its result, or the panic it raised, and whether the
+/// injected check failed.
+fn broken<T>(
+    site: Invariant,
+    pass: u32,
+    run: impl FnOnce() -> T,
+) -> (std::thread::Result<T>, bool) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECT_INVARIANT.with(|c| c.set(None));
+            INVARIANT_FIRED.with(|c| c.set(false));
+        }
+    }
+    INJECT_INVARIANT.with(|c| c.set(Some((site, pass))));
+    let reset = Reset;
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let fired = INVARIANT_FIRED.with(Cell::get);
+    drop(reset);
+    (out, fired)
+}
+
+/// One root whose calls reach every invariant check: a jump table read by
+/// one walk (0x11fc falls into it) and replayed by another (0x1200), a
+/// misaligned pair whose strong instructions conflict (0x1600, 0x1601), and
+/// a call chain that takes several rounds (0x1700).
+fn every_check_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    for (n, target) in [0x1200, 0x11fc, 0x1600, 0x1601, 0x1700]
+        .into_iter()
+        .enumerate()
+    {
+        f.branch(0x1000 + 5 * n as u32, 0xe8, target);
+    }
+    f.put(0x1019, &[0xc3]);
+    f.put(0x11fc, &[0x90; 4]);
+    f.put(0x1200, &[0xff, 0x24, 0x85]);
+    f.ptr(0x1203, 0x1800);
+    f.ptr(0x1800, 0x1400);
+    f.ptr(0x1804, 0x1420);
+    f.branch(0x1400, 0xe8, 0x1500);
+    f.put(0x1405, &[0xc3]);
+    f.put(0x1420, &[0xc3]);
+    f.put(0x1500, &[0xc3]);
+    f.put(0x1600, &[0xb8, 0x90, 0x90, 0x90, 0x90, 0xc3]);
+    f.branch(0x1700, 0xe8, 0x1710);
+    f.put(0x1705, &[0xc3]);
+    f.branch(0x1710, 0xe8, 0x1720);
+    f.put(0x1715, &[0xc3]);
+    f.put(0x1720, &[0xc3]);
+    f
+}
+
+/// C1 findings 1 and 5: every invariant check, broken on its own by its
+/// own injection point, is a local cut named in PE0370 and PE0115 in a
+/// release build, never a panic of the host. The converted panic sites
+/// (dispatch replay, walked start, local judgement, the four containment
+/// lookups, the arena index) are among them.
+#[test]
+fn every_invariant_site_is_a_named_local_cut_in_a_release_build() {
+    let f = every_check_fixture();
+    let clean = f.run(&[0x1000]);
+    assert!(
+        !clean.diagnostics.by_code("PE0370")[0]
+            .message
+            .contains("local cut=true")
+    );
+    for site in Invariant::ALL {
+        // EH4 is checked before each round; its injection corrupts the
+        // targets themselves, so it is broken from round 2 on.
+        let pass = u32::from(site == Invariant::Eh4Fixed);
+        let (out, fired) = broken(site, pass, || f.run(&[0x1000]));
+        let out = out.unwrap_or_else(|_| panic!("{site:?}: a broken invariant panicked"));
+        assert!(fired, "{site:?}: the fixture never reaches this check");
+        let summary = &out.diagnostics.by_code("PE0370")[0].message;
+        assert!(
+            summary.contains(&format!("invariant check failed={}", site.name())),
+            "{site:?}: {summary}"
+        );
+        assert!(summary.contains("local cut=true"), "{site:?}: {summary}");
+        assert!(
+            out.diagnostics
+                .by_code("PE0115")
+                .iter()
+                .any(|d| d.message.contains("independent work bound reached=true")),
+            "{site:?}"
+        );
+    }
+}
+
+/// C1 finding 3: a view refresh stopped by a broken check leaves the views
+/// half-refreshed, and nothing reads them: at a round's start no walk is
+/// made from the boundaries, and after a judgement no walk is proposed.
+#[test]
+fn a_failed_view_refresh_is_never_read() {
+    let f = every_check_fixture();
+    let (out, trace) =
+        validation::capture(|| broken(Invariant::TableBitsRoundStart, 0, || f.run(&[0x1000])));
+    let (out, fired) = out;
+    assert!(fired && out.is_ok());
+    let last = trace.last().expect("the cut round is recorded");
+    assert_eq!(last.round, 1);
+    assert!(last.bodies.is_empty(), "walked: {:?}", last.bodies);
+    let (out, trace) =
+        validation::capture(|| broken(Invariant::TableBitsNext, 0, || f.run(&[0x1000])));
+    let (out, fired) = out;
+    assert!(fired && out.is_ok());
+    let cut = trace.last().expect("the cut round is recorded");
+    assert!(
+        cut.pending.is_empty(),
+        "round {} proposed walks from half-refreshed views: {:?}",
+        cut.round,
+        cut.pending
+    );
+    // The same round without the cut does propose walks.
+    let (_, clean) = validation::capture(|| f.run(&[0x1000]));
+    let same = clean.iter().find(|t| t.round == cut.round).expect("round");
+    assert!(!same.pending.is_empty());
+}
+
+/// C1 finding 4: a walk of a node that already has a body is refused before
+/// its proposals could be published, so they are cut like any cut walk's.
+#[test]
+fn a_refused_second_walk_cuts_its_proposals() {
+    let f = every_check_fixture();
+    let (out, trace) = validation::capture(|| broken(Invariant::BodyOnce, 0, || f.run(&[0x1000])));
+    let (out, fired) = out;
+    assert!(fired && out.is_ok());
+    let round = trace.last().expect("the cut round is recorded");
+    let from_root: Vec<_> = round.proposals.iter().filter(|p| p.0 == 0x1000).collect();
+    assert!(!from_root.is_empty());
+    assert!(
+        from_root.iter().all(|p| p.2),
+        "the refused walk's proposals stay uncut: {from_root:?}"
+    );
+    // Its rows were dropped: the root has no body.
+    assert!(!round.bodies.contains_key(&0x1000));
+}
+
+/// C1 finding 1: the arena refuses a body whose positions would not fit its
+/// 32-bit indexes, dropping its rows, instead of panicking.
+#[test]
+fn an_arena_overflow_drops_the_open_body() {
+    let mut bodies = Bodies::default();
+    bodies.begin();
+    bodies.cover(0x1000, 0x1001, false, false);
+    bodies.push(0x1000, 0x11);
+    assert!(!bodies.finish(0, 0x1000, bodies::Scalars::default(), 0));
+    assert!(!bodies.walked(0) && bodies.len() == 0);
+    bodies.begin();
+    bodies.cover(0x1000, 0x1001, false, false);
+    bodies.push(0x1000, 0x11);
+    assert!(bodies.finish(0, 0x1000, bodies::Scalars::default(), u32::MAX as usize));
+    let body = bodies.get(0).expect("stored");
+    assert_eq!((body.owners.len(), body.starts), (1, &[0x1000][..]));
+}
+
+/// Discovery with the production limits for `image`, and with the same
+/// limits but no decode-cache allowance; the first run's trace too.
+fn with_and_without_allowance(
+    image: &PeImage,
+    roots: &BTreeSet<u32>,
+) -> (Output, Rc<Work>, Vec<validation::RoundTrace>, Output) {
+    let mut budget = Budget::for_image(image);
+    let byte_limit = budget.byte_limit;
+    let work = Rc::new(Work::for_image(image, byte_limit));
+    let (with, trace) = validation::capture(|| {
+        discover_with_work(
+            image,
+            roots,
+            &mut budget,
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        )
+    });
+    let without = discover_with_work(
+        image,
+        roots,
+        &mut Budget::for_image(image),
+        &Checkpoint::never(),
+        false,
+        Rc::new(Work::for_budget(byte_limit)),
+        0,
+    );
+    (with, work, trace, without)
+}
+
+/// C1 finding 2: the allowance charges only entries at unbacked RVAs. Each
+/// shape holds more decode entries in all than the allowance B2 applied to
+/// every entry (`2 X + 65,536`), so that version cut it work-wide and froze
+/// the backed code's discovery; charged only for the unbacked ones it does
+/// not bind, and every decision equals a run with no allowance at all.
+fn assert_allowance_spares_backed_code(name: &str, image: &PeImage, roots: &BTreeSet<u32>) {
+    let (with, work, trace, without) = with_and_without_allowance(image, roots);
+    let backed = work.backed.bytes;
+    let (entries, pages) = trace.last().expect("rounds").decode;
+    eprintln!(
+        "{name}: backed={backed} entries={entries} pages={pages} unbacked=({}, {}) limits=({}, {})",
+        work.unbacked_entries.get(),
+        work.unbacked_pages.get(),
+        work.cache_entry_limit,
+        work.cache_page_limit
+    );
+    assert!(
+        entries as u64 > 2 * backed + 65_536,
+        "{name}: {entries} entries would not have crossed the old allowance over {backed} bytes"
+    );
+    assert!(!work.cut.get(), "{name}: a cut");
+    assert!(!with.usage.bounds["unbacked_decode_entries"].bound);
+    assert!(!with.usage.bounds["unbacked_decode_pages"].bound);
+    assert!(
+        work.unbacked_entries.get() > 0,
+        "{name}: no zero fill was decoded"
+    );
+    assert_eq!(decisions(&with), decisions(&without), "{name}");
+    assert!(
+        !accepted(&with).is_empty(),
+        "{name}: nothing was discovered"
+    );
+}
+
+/// A dump of a code section of `pages` pages, of which those with
+/// `n % 10 < 3` were captured (about 30%): the others read as zero fill.
+/// The root calls each uncaptured stretch's first byte, whose walk decodes
+/// the fill (`add [eax], al`) into the next captured stretch, a nop slide
+/// to its `ret`; and two captured pages' first bytes.
+fn partial_capture_image(pages: u32) -> (PeImage, BTreeSet<u32>) {
+    use remu64::memory::{MemoryTrait as _, OwnedMemory};
+    let captured = |n: u32| n % 10 < 3;
+    let mut code = vec![0x90u8; (pages * 0x1000) as usize];
+    for n in 0..pages {
+        if captured(n) && !captured(n + 1) {
+            code[(n * 0x1000 + 0xfff) as usize] = 0xc3;
+        }
+    }
+    let mut at = 0x1000u32;
+    let mut call = |code: &mut Vec<u8>, target: u32| {
+        let i = (at - 0x1000) as usize;
+        code[i] = 0xe8;
+        code[i + 1..i + 5].copy_from_slice(&target.wrapping_sub(at + 5).to_le_bytes());
+        at += 5;
+    };
+    for n in (0..pages).filter(|&n| !captured(n) && captured(n - 1)) {
+        call(&mut code, 0x1000 + n * 0x1000);
+    }
+    call(&mut code, 0x1000 + 10 * 0x1000);
+    call(&mut code, 0x1000 + 21 * 0x1000 + 0x10);
+    let end = 0x1000 + pages * 0x1000;
+    let rel = [0, 0, 0, 0, 12, 0, 0, 0, 0, 0x30, 0, 0];
+    let mut rel = rel.to_vec();
+    rel[..4].copy_from_slice(&end.to_le_bytes());
+    let file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, code),
+            (".rdata", end, test_image::RDATA, vec![0; 4]),
+            (".reloc", end + 0x1000, test_image::RDATA, rel),
+        ],
+        &[(5, end + 0x1000, 12)],
+        0x1000,
+    );
+    let image = PeImage::load(&file).expect("the file loads");
+    let mut memory = OwnedMemory::new();
+    image.map_into(&mut memory).expect("maps");
+    let base = image.base();
+    for n in (0..pages).filter(|&n| !captured(n)) {
+        memory
+            .unmap(base + 0x1000 + u64::from(n) * 0x1000, 0x1000)
+            .expect("unmaps");
+    }
+    let dump = PeImage::from_mapped_memory(&memory, base).expect("the dump reads");
+    (dump, BTreeSet::from([0x1000]))
+}
+
+#[test]
+fn a_partially_captured_dump_keeps_its_backed_decisions() {
+    let (image, roots) = partial_capture_image(640);
+    let backed = Backed::of(&image).bytes;
+    assert_eq!(backed, 192 * 0x1000, "30% of the pages are captured");
+    assert_allowance_spares_backed_code("dump 30%", &image, &roots);
+}
+
+/// The file of an image with a zero-fill executable section of `fill`
+/// bytes at `fill_rva` (raw data 0x200 zero bytes, its VirtualSize
+/// patched) and a backed one of `code` (`(name, rva, bytes)`), in the
+/// order given, then data and a relocation directory.
+fn fill_and_code_image(sections: [(&str, u32, Option<u32>, Vec<u8>); 2]) -> PeImage {
+    let end = sections
+        .iter()
+        .map(|(_, rva, fill, bytes)| rva + fill.unwrap_or(bytes.len() as u32))
+        .max()
+        .expect("sections")
+        .next_multiple_of(0x1000);
+    let rel = [0, 0, 0, 0, 12, 0, 0, 0, 0, 0x30, 0, 0];
+    let mut rel = rel.to_vec();
+    rel[..4].copy_from_slice(&end.to_le_bytes());
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (
+                sections[0].0,
+                sections[0].1,
+                test_image::CODE,
+                sections[0].3.clone(),
+            ),
+            (
+                sections[1].0,
+                sections[1].1,
+                test_image::CODE,
+                sections[1].3.clone(),
+            ),
+            (".rdata", end, test_image::RDATA, vec![0; 4]),
+            (".reloc", end + 0x1000, test_image::RDATA, rel),
+        ],
+        &[(5, end + 0x1000, 12)],
+        0x1000,
+    );
+    for (i, (_, _, fill, _)) in sections.iter().enumerate() {
+        if let Some(size) = fill {
+            let header = test_image::OPTIONAL_HEADER + 0xE0 + 40 * i;
+            file[header + 8..header + 12].copy_from_slice(&size.to_le_bytes());
+        }
+    }
+    PeImage::load(&file).expect("the image loads")
+}
+
+/// A nop slide of `len` bytes at `rva` ending in `ret`, whose first bytes
+/// call `targets`, each a five-byte call.
+fn calling_slide(rva: u32, len: u32, targets: &[u32]) -> Vec<u8> {
+    let mut code = vec![0x90u8; len as usize];
+    code[len as usize - 1] = 0xc3;
+    for (n, &target) in targets.iter().enumerate() {
+        let at = rva + 5 * n as u32;
+        let i = 5 * n;
+        code[i] = 0xe8;
+        code[i + 1..i + 5].copy_from_slice(&target.wrapping_sub(at + 5).to_le_bytes());
+    }
+    code
+}
+
+/// A packed shape (UPX): the unpacked section is zero fill holding the
+/// roots (as its entry and exports would be), the stub section the backed
+/// code, a slide its entry walks whole.
+#[test]
+fn a_packed_image_with_roots_in_zero_fill_keeps_its_backed_decisions() {
+    let stub = 0x8_1000;
+    let image = fill_and_code_image([
+        ("UPX0", 0x1000, Some(0x8_0000), vec![0; 0x200]),
+        (
+            "UPX1",
+            stub,
+            None,
+            calling_slide(stub, 0x2_0000, &[stub + 0x100, stub + 0x1_0000]),
+        ),
+    ]);
+    let mut roots: BTreeSet<u32> = (0..8).map(|n| 0x1000 + n * 0x1_0000).collect();
+    roots.insert(stub);
+    assert_allowance_spares_backed_code("packed", &image, &roots);
+}
+
+/// A debug shape: incremental-link thunks in `.text` jump into `.textbss`,
+/// zero fill an edit-and-continue build declares, which holds the roots.
+#[test]
+fn a_debug_image_with_roots_in_textbss_keeps_its_backed_decisions() {
+    let text = 0x10_1000;
+    // The thunks sit at the slide's end, so the entry's walk decodes it
+    // all; one function follows the slide.
+    let ilt = text + 0x3_0000 - 0x20;
+    let function = text + 0x3_0000;
+    let mut code = vec![0xcc; 0x4_0000];
+    code[..0x3_0000].copy_from_slice(&calling_slide(text, 0x3_0000, &[ilt, ilt + 5, function]));
+    code[0x3_0000] = 0xc3;
+    for (n, target) in [0x2_1000u32, 0x4_1000].into_iter().enumerate() {
+        let at = ilt + 5 * n as u32;
+        let i = (at - text) as usize;
+        code[i] = 0xe9;
+        code[i + 1..i + 5].copy_from_slice(&target.wrapping_sub(at + 5).to_le_bytes());
+    }
+    let image = fill_and_code_image([
+        (".textbss", 0x1000, Some(0x10_0000), vec![0; 0x200]),
+        (".text", text, None, code),
+    ]);
+    let mut roots: BTreeSet<u32> = (0..8).map(|n| 0x1000 + n * 0x2_0000).collect();
+    roots.insert(text);
+    assert_allowance_spares_backed_code(".textbss", &image, &roots);
+}
+
+/// C1 finding 6: table roots' entries go through the allowance. With more
+/// roots in zero fill than it allows, the cut comes while they are admitted
+/// (no round runs), and the cache holds no more unbacked entries than the
+/// limit the message shows.
+#[test]
+fn table_root_entries_are_held_to_the_allowance() {
+    let (image, _) = zero_fill_image(8 << 20);
+    // Two bytes apart, so the entries, not the pages, reach their limit.
+    let roots: BTreeSet<u32> = (0..70_000).map(|n| 0x2000 + 2 * n).collect();
+    let mut budget = Budget::for_image(&image);
+    let work = Rc::new(Work::for_image(&image, budget.byte_limit));
+    let limit = work.cache_entry_limit;
+    assert!(
+        roots.len() > limit,
+        "{} roots, {limit} allowed",
+        roots.len()
+    );
+    let (out, trace) = validation::capture(|| {
+        discover_with_work(
+            &image,
+            &roots,
+            &mut budget,
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        )
+    });
+    assert!(trace.is_empty(), "a round ran after the cut");
+    assert!(work.cache_entry_cut.get() && work.cut.get());
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains(&format!(
+            "unbacked entries {limit}/{limit}, cut=true, unbacked pages {}/{}, cut=false; decode cache holds {} entries",
+            work.unbacked_pages.get(),
+            work.cache_page_limit,
+            // The first 256 roots lie in the section's 512 backed bytes.
+            limit + 256
+        )),
+        "{summary}"
+    );
+}
+
+/// C1 finding 7: a moved image's relocation patch words over zero fill are
+/// not backed bytes; the section's raw data is.
+#[test]
+fn patch_words_over_zero_fill_are_not_backed_bytes() {
+    // 0x200 raw bytes of code and 0x1000 declared; four HIGHLOW sites in
+    // the fill, each a zero word the move rewrites.
+    let mut rel = vec![0x00, 0x10, 0, 0, 16, 0, 0, 0];
+    for site in [0x400u16, 0x500, 0x600, 0x700] {
+        rel.extend((0x3000 | site).to_le_bytes());
+    }
+    let mut file = test_image::build_file(
+        false,
+        &[
+            (".text", 0x1000, test_image::CODE, vec![0xc3; 0x200]),
+            (".rdata", 0x2000, test_image::RDATA, vec![0; 4]),
+            (".reloc", 0x3000, test_image::RDATA, rel),
+        ],
+        &[(5, 0x3000, 16)],
+        0x1000,
+    );
+    let header = test_image::OPTIONAL_HEADER + 0xE0;
+    file[header + 8..header + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+    let moved = PeImage::load_at(&file, 0x2000_0000).expect("the moved image loads");
+    assert!(moved.image().patch_count() >= 4, "the move wrote the fill");
+    let present: usize = moved
+        .image()
+        .runs(0x1000..0x2000)
+        .map(|(_, bytes)| bytes.len())
+        .sum();
+    assert!(present >= 0x200 + 4 * 8, "{present}");
+    assert_eq!(Backed::of(&moved).bytes, 0x200);
+    assert_eq!(Backed::of(&PeImage::load(&file).unwrap()).bytes, 0x200);
 }
 
 mod synthetic;

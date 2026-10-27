@@ -320,6 +320,24 @@ impl SparseImage {
         })
     }
 
+    /// The ranges of `range` the runs hold, `(start, end)` ascending: the
+    /// bytes the image was given (a file's raw data, a dump's captured
+    /// pages), without the words written since the load. A word written over
+    /// zero fill (a moved image's relocation patch there) is not one of
+    /// them; a word written over a run is the run's. Crate-private: x86
+    /// discovery's backed executable bytes (task X86-RECALL C1).
+    pub(crate) fn held_ranges(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let end = range.end.min(self.len);
+        let start = range.start.min(end);
+        self.extents[self.first_ending_after(start)..]
+            .iter()
+            .take_while(move |e| e.start() < end)
+            .map(move |e| (e.start().max(start), e.end().min(end)))
+    }
+
     /// The present bytes inside `range` as stretches, `(rva, bytes)` in
     /// address order: [`runs`](Self::runs) with pieces that touch joined, so
     /// that between two stretches there is always zero fill — a pattern with

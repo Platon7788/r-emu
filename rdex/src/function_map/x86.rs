@@ -221,13 +221,21 @@ struct Work {
     /// slot-cache entry, and a code pointer also a consumed-slot mark.
     slot_limit: u64,
     slot_cut: Cell<bool>,
-    /// The decode-cache allowance (review M1, r6b2): entries and pages held,
-    /// in proportion to the executable bytes the image actually backs.
+    /// The decode-cache allowance (review M1, r6b2; C1 finding 2): entries
+    /// and pages made at RVAs the image does not back (zero fill a section
+    /// declares, a dump's pages not captured), in proportion to the
+    /// executable bytes it does back. An entry at a backed RVA is not
+    /// charged: there is at most one per backed byte. Entries and pages have
+    /// separate cut flags (C1 finding 6).
     cache_entry_limit: usize,
     cache_page_limit: usize,
-    cache_cut: Cell<bool>,
-    /// The backed executable bytes the allowance was set from, for PE0370.
-    backed: u64,
+    unbacked_entries: Cell<usize>,
+    unbacked_pages: Cell<usize>,
+    cache_entry_cut: Cell<bool>,
+    cache_page_cut: Cell<bool>,
+    /// The executable bytes the image backs, which the allowance was set
+    /// from.
+    backed: Backed,
     /// The first invariant check that failed (review M3): a local cut in a
     /// release build, never a panic of the host.
     invariant: Cell<Option<&'static str>>,
@@ -251,8 +259,11 @@ impl Work {
             slot_cut: Cell::new(false),
             cache_entry_limit: usize::MAX,
             cache_page_limit: usize::MAX,
-            cache_cut: Cell::new(false),
-            backed: 0,
+            unbacked_entries: Cell::new(0),
+            unbacked_pages: Cell::new(0),
+            cache_entry_cut: Cell::new(false),
+            cache_page_cut: Cell::new(false),
+            backed: Backed::default(),
             invariant: Cell::new(None),
         }
     }
@@ -264,11 +275,13 @@ impl Work {
             MAX_X86_UNBACKED_DECODE_ENTRIES, MAX_X86_UNBACKED_DECODE_PAGES,
             X86_DECODE_ENTRIES_PER_BACKED_BYTE, X86_DECODE_PAGES_PER_BACKED_PAGE,
         };
-        let backed = backed_code_bytes(image);
+        let backed = Backed::of(image);
         let entries = backed
+            .bytes
             .saturating_mul(X86_DECODE_ENTRIES_PER_BACKED_BYTE)
             .saturating_add(MAX_X86_UNBACKED_DECODE_ENTRIES);
         let pages = backed
+            .bytes
             .div_ceil(256)
             .saturating_mul(X86_DECODE_PAGES_PER_BACKED_PAGE)
             .saturating_add(MAX_X86_UNBACKED_DECODE_PAGES);
@@ -363,19 +376,57 @@ impl Work {
     /// An invariant check (review M3): `holds` in a debug build, else a
     /// panic; in a release build a broken invariant is a local cut, named
     /// in PE0370 and PE0115, and the run keeps its last complete judgement.
-    /// Returns `holds`.
-    fn holds(&self, holds: bool, name: &'static str) -> bool {
+    /// Returns `holds`. The tests break any one `site` on purpose
+    /// (`INJECT_INVARIANT`), which also silences its debug assertion.
+    fn holds(&self, holds: bool, site: Invariant) -> bool {
+        self.verdict(holds && !invariant_injected(site), site)
+    }
+    /// [`holds`](Self::holds) for a site whose test-only injection was
+    /// already asked.
+    fn verdict(&self, holds: bool, site: Invariant) -> bool {
         debug_assert!(
-            holds || invariant_injected(),
-            "x86 discovery invariant: {name}"
+            holds || invariant_fired(),
+            "x86 discovery invariant: {}",
+            site.name()
         );
         if !holds {
             self.cut.set(true);
             if self.invariant.get().is_none() {
-                self.invariant.set(Some(name));
+                self.invariant.set(Some(site.name()));
             }
         }
         holds
+    }
+    /// `value`, which the invariant `site` says is always present: `None`,
+    /// as a named local cut ([`holds`](Self::holds)), when it is not.
+    fn found<T>(&self, value: Option<T>, site: Invariant) -> Option<T> {
+        if self.holds(value.is_some(), site) {
+            value
+        } else {
+            None
+        }
+    }
+    /// Admit a new decode entry at `at`, and a new page with it when
+    /// `new_page`: free at a backed RVA, else within the allowance. A
+    /// refusal is a local cut, named by its own flag.
+    fn admit_entry(&self, at: u32, new_page: bool) -> bool {
+        if self.backed.contains(at) {
+            return true;
+        }
+        if self.unbacked_entries.get() >= self.cache_entry_limit {
+            self.cut.set(true);
+            self.cache_entry_cut.set(true);
+            return false;
+        }
+        if new_page && self.unbacked_pages.get() >= self.cache_page_limit {
+            self.cut.set(true);
+            self.cache_page_cut.set(true);
+            return false;
+        }
+        self.unbacked_entries.set(self.unbacked_entries.get() + 1);
+        self.unbacked_pages
+            .set(self.unbacked_pages.get() + usize::from(new_page));
+        true
     }
     /// Whether one more item fits beside the `held` already stored, under
     /// `limit`; a refusal is a local cut, recorded in `which`.
@@ -392,37 +443,180 @@ impl Work {
     }
 }
 
+/// The invariant checks discovery makes in every build (review M3; C1
+/// findings 1 and 5). None can fail on any input; each would mean a bug, and
+/// a release build meets it as a named local cut (`Work::holds`), never a
+/// panic of the host. Each site has its own test-only injection point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Invariant {
+    /// The metadata scan fixes the EH4 targets before any round.
+    Eh4Fixed,
+    /// A walk's proposals are indexed by support only after it finishes.
+    ProposalsAfterWalk,
+    /// A node's body is walked at most once.
+    BodyOnce,
+    /// A body's arena positions fit the record's 32-bit indexes.
+    ArenaIndex,
+    /// Every walked start (a table root or a proposal target) is a node.
+    WalkedStartIsNode,
+    /// A complete dispatch prefix's slots stay in the slot cache.
+    DispatchReplay,
+    /// Proposals are append-only, so support's indexed prefix is there.
+    ProposalsAppendOnly,
+    /// A node neither dirty nor edited has a cached local judgement.
+    LocalJudgement,
+    /// A node's table bit is fixed at admission: the three view refreshes.
+    TableBitsRoundStart,
+    TableBitsSelection,
+    TableBitsNext,
+    /// Dispatch slots only accumulate, so the data marks only grow.
+    DataMarksGrow,
+    /// A containment candidate owner was chosen for having a body.
+    OwnerHasBody,
+    /// A strong start marked inside a new row, or before a new start, has
+    /// a decode entry (marking makes one).
+    InnerStartEntry,
+    OuterStartEntry,
+    /// A conflict's owner was indexed before its conflicts were joined.
+    IndexedOwner,
+}
+impl Invariant {
+    #[cfg(test)]
+    const ALL: [Self; 16] = [
+        Self::Eh4Fixed,
+        Self::ProposalsAfterWalk,
+        Self::BodyOnce,
+        Self::ArenaIndex,
+        Self::WalkedStartIsNode,
+        Self::DispatchReplay,
+        Self::ProposalsAppendOnly,
+        Self::LocalJudgement,
+        Self::TableBitsRoundStart,
+        Self::TableBitsSelection,
+        Self::TableBitsNext,
+        Self::DataMarksGrow,
+        Self::OwnerHasBody,
+        Self::InnerStartEntry,
+        Self::OuterStartEntry,
+        Self::IndexedOwner,
+    ];
+    /// The name PE0370 gives the failed check.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Eh4Fixed => "EH4 targets are fixed before the rounds",
+            Self::ProposalsAfterWalk => "a walk's proposals are published only after it finishes",
+            Self::BodyOnce => "a body is walked once",
+            Self::ArenaIndex => "a body's arena positions fit 32 bits",
+            Self::WalkedStartIsNode => "every walked start is a node",
+            Self::DispatchReplay => "a complete dispatch prefix's slots are cached",
+            Self::ProposalsAppendOnly => "proposals are append-only",
+            Self::LocalJudgement => "an unchanged node keeps its local judgement",
+            Self::TableBitsRoundStart => "table bits are fixed at admission (round start)",
+            Self::TableBitsSelection => "table bits are fixed at admission (before selection)",
+            Self::TableBitsNext => "table bits are fixed at admission (next walks)",
+            Self::DataMarksGrow => "published data marks only grow",
+            Self::OwnerHasBody => "a containment owner has a body",
+            Self::InnerStartEntry => "a strong start inside a new row has an entry",
+            Self::OuterStartEntry => "a strong start before a new start has an entry",
+            Self::IndexedOwner => "a conflict's owner is indexed",
+        }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
-    /// Test-only: break the EH4-targets invariant before round 2, as a
-    /// release build would meet a future bug, so the named cut is observed
-    /// instead of the debug assertion.
-    static INJECT_INVARIANT: Cell<bool> = const { Cell::new(false) };
+    /// Test-only: break one invariant check, as a release build would meet
+    /// a future bug, so the named cut is observed instead of the debug
+    /// assertion: `(site, n)` lets the site's first `n` checks pass and
+    /// breaks every later one.
+    static INJECT_INVARIANT: Cell<Option<(Invariant, u32)>> = const { Cell::new(None) };
+    /// An injected check has failed in this thread.
+    static INVARIANT_FIRED: Cell<bool> = const { Cell::new(false) };
 }
 #[cfg(test)]
-fn invariant_injected() -> bool {
-    INJECT_INVARIANT.with(Cell::get)
+fn invariant_injected(site: Invariant) -> bool {
+    match INJECT_INVARIANT.with(Cell::get) {
+        Some((at, 0)) if at == site => {
+            INVARIANT_FIRED.with(|fired| fired.set(true));
+            true
+        }
+        Some((at, n)) if at == site => {
+            INJECT_INVARIANT.with(|inject| inject.set(Some((at, n - 1))));
+            false
+        }
+        _ => false,
+    }
+}
+#[cfg(test)]
+fn invariant_fired() -> bool {
+    INVARIANT_FIRED.with(Cell::get)
 }
 #[cfg(not(test))]
-fn invariant_injected() -> bool {
+fn invariant_injected(_: Invariant) -> bool {
+    false
+}
+#[cfg(not(test))]
+fn invariant_fired() -> bool {
     false
 }
 
-/// The executable bytes `image` backs: the present bytes of its executable
-/// sections, the file's raw data or a dump's captured pages, never the zero
-/// fill a section declares past them (review M1).
-fn backed_code_bytes(image: &PeImage) -> u64 {
-    image
-        .sections()
-        .iter()
-        .filter(|s| image.is_code_rva(s.rva))
-        .flat_map(|s| {
-            image
-                .image()
-                .runs(s.rva as usize..s.end_rva() as usize)
-                .map(|(_, bytes)| bytes.len() as u64)
-        })
-        .sum()
+/// The executable bytes `image` backs: the bytes its executable sections
+/// hold, the file's raw data or a dump's captured pages, never the zero fill
+/// a section declares past them (review M1), nor a relocation patch word a
+/// moved image wrote over that fill (C1 finding 7). Ranges ascending and
+/// disjoint, 8 bytes each: at most one per section and captured stretch.
+#[derive(Default)]
+#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+struct Backed {
+    ranges: Vec<(u32, u32)>,
+    /// The range the last query found: walks ask about neighbouring RVAs.
+    hint: Cell<usize>,
+    /// The backed bytes, X in the memory statement.
+    bytes: u64,
+}
+impl Backed {
+    fn of(image: &PeImage) -> Self {
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for section in image.sections() {
+            if !image.is_code_rva(section.rva) {
+                continue;
+            }
+            let span = section.rva as usize..section.end_rva() as usize;
+            for (lo, hi) in image.image().held_ranges(span) {
+                ranges.push((lo as u32, hi as u32));
+            }
+        }
+        ranges.sort_unstable();
+        let mut kept: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (lo, hi) in ranges {
+            match kept.last_mut() {
+                Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                _ => kept.push((lo, hi)),
+            }
+        }
+        let bytes = kept.iter().map(|&(lo, hi)| u64::from(hi - lo)).sum();
+        Self {
+            ranges: kept,
+            hint: Cell::new(0),
+            bytes,
+        }
+    }
+    fn contains(&self, at: u32) -> bool {
+        if let Some(&(lo, hi)) = self.ranges.get(self.hint.get())
+            && lo <= at
+            && at < hi
+        {
+            return true;
+        }
+        let i = self.ranges.partition_point(|r| r.1 <= at);
+        match self.ranges.get(i) {
+            Some(&(lo, _)) if lo <= at => {
+                self.hint.set(i);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// One live bit per present executable byte: the HIGHLOW site. Holes do not
@@ -876,16 +1070,13 @@ impl<'a> Engine<'a, '_, '_> {
         self.charged(id, at)
     }
     /// The decode entry of `at`, made only within the decode-cache allowance
-    /// (review M1): `None`, with a local named cut, when a new entry or page
-    /// would exceed it. An entry already held is always answered.
+    /// (review M1, C1 finding 2): `None`, with a local named cut, when a new
+    /// entry or page at an unbacked RVA would exceed it. An entry already
+    /// held is always answered.
     fn entry_id(&mut self, at: u32) -> Option<usize> {
-        let id = self
-            .decoded
-            .try_id(at, self.work.cache_entry_limit, self.work.cache_page_limit);
-        if id.is_none() {
-            self.work.admit(1, 0, &self.work.cache_cut);
-        }
-        id
+        let work = &self.work;
+        self.decoded
+            .try_id(at, |new_page| work.admit_entry(at, new_page))
     }
     /// The memo/budget gate and the shared charge of one instruction whose
     /// work unit was already taken; `id` is the decode entry of `at`.
@@ -1020,11 +1211,15 @@ impl<'a> Engine<'a, '_, '_> {
                 }
                 // Slot n < len was read as a code pointer by the complete
                 // read, which stored it in `tables`; nothing removes it.
-                let target = jump
-                    .table
-                    .checked_add(4 * n as u32)
-                    .and_then(|slot| self.tables.get(&slot).copied().flatten())
-                    .expect("a complete prefix's slots are cached");
+                // Broken, a named local cut (C1 finding 1).
+                let Some(target) = self.work.found(
+                    jump.table
+                        .checked_add(4 * n as u32)
+                        .and_then(|slot| self.tables.get(&slot).copied().flatten()),
+                    Invariant::DispatchReplay,
+                ) else {
+                    return (entries, true);
+                };
                 entries += 1;
                 push(target);
             }
@@ -1756,10 +1951,24 @@ impl<'a> Engine<'a, '_, '_> {
         // support has not indexed yet, so an indexed proposal's cut is final.
         // Review M3: a broken check cuts locally and marks no indexed one.
         let indexed = self.support.indexed();
-        if !self.work.holds(
-            first_proposal >= indexed,
-            "a walk's proposals are published only after it finishes",
-        ) {
+        if !self
+            .work
+            .holds(first_proposal >= indexed, Invariant::ProposalsAfterWalk)
+        {
+            body.cut = true;
+        }
+        // C1 finding 1: the start's node, found at the walk's start.
+        let node = self.work.found(
+            (start_id != u32::MAX).then_some(start_id as usize),
+            Invariant::WalkedStartIsNode,
+        );
+        // C1 finding 4: a second walk of a node is refused before its
+        // proposals could be published, so they are cut as a cut walk's are.
+        let first = node.is_some_and(|id| {
+            self.work
+                .holds(!self.bodies.walked(id), Invariant::BodyOnce)
+        });
+        if !first {
             body.cut = true;
         }
         if body.cut {
@@ -1779,11 +1988,20 @@ impl<'a> Engine<'a, '_, '_> {
         pending.clear();
         pending.shrink_to(WALK_PENDING_RETAINED);
         self.walk_pending = pending;
-        let node = self.nodes.id(start).expect("every walked start is a node");
         // Review M3: a second walk of a node is refused (its rows dropped),
-        // never stored over the first.
-        let once = self.bodies.finish(node, start, body);
-        self.work.holds(once, "a body is walked once");
+        // never stored over the first; so is a walk with no node.
+        match node {
+            Some(id) if first => {
+                let limit = if invariant_injected(Invariant::ArenaIndex) {
+                    0
+                } else {
+                    u32::MAX as usize
+                };
+                let stored = self.bodies.finish(id, start, body, limit);
+                self.work.verdict(stored, Invariant::ArenaIndex);
+            }
+            _ => self.bodies.discard(),
+        }
         self.profile.part("w_tail", &mut pc);
     }
 
@@ -1837,7 +2055,7 @@ impl<'a> Engine<'a, '_, '_> {
         // still there; broken, a local named cut.
         if !self.work.holds(
             self.support.indexed() <= self.proposals.len(),
-            "proposals are append-only",
+            Invariant::ProposalsAppendOnly,
         ) || !self
             .support
             .sync(&self.proposals, &self.nodes, &mut self.stride)
@@ -1872,11 +2090,16 @@ impl<'a> Engine<'a, '_, '_> {
                     return;
                 }
                 if !self.support.dirty[id] {
+                    // C1 finding 1: broken, a named local cut; the node is
+                    // left as it is and this round's judgement discarded.
+                    let Some(local) = self
+                        .work
+                        .found(self.judgement.local[id].as_ref(), Invariant::LocalJudgement)
+                    else {
+                        return;
+                    };
                     let previous_call = node.call;
-                    *node = self.judgement.local[id]
-                        .as_ref()
-                        .expect("unchanged local judgement")
-                        .clone();
+                    *node = local.clone();
                     if !self.support.evidence[id] {
                         node.call = previous_call;
                     }
@@ -1949,8 +2172,16 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        self.views
-            .refresh(&mut self.nodes, &mut self.stride, &self.work);
+        // C1 finding 3: a refresh stopped part way (cancelled, or a named
+        // cut) leaves the views half-refreshed: no walk is read from them.
+        if !self.views.refresh(
+            &mut self.nodes,
+            &mut self.stride,
+            &self.work,
+            Invariant::TableBitsNext,
+        ) {
+            return Vec::new();
+        }
         let next = self.views.next.addresses(&self.nodes);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Next, phase_clock);
@@ -1983,10 +2214,12 @@ impl<'a> Engine<'a, '_, '_> {
         self.profile.part("support1", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        if !self
-            .views
-            .refresh(&mut self.nodes, &mut self.stride, &self.work)
-        {
+        if !self.views.refresh(
+            &mut self.nodes,
+            &mut self.stride,
+            &self.work,
+            Invariant::TableBitsSelection,
+        ) {
             return;
         }
         let mut live = std::mem::take(&mut self.views.live);
@@ -2406,8 +2639,12 @@ fn discover_with_work(
         diagnostics: Diagnostics::new(),
     };
     // Table roots are immutable: the walk reads their bit from the entry.
+    // Their entries go through the allowance too (C1 finding 6): a refusal
+    // is the named local cut, and no round runs after it.
     for &at in known {
-        let id = e.decoded.id(at);
+        let Some(id) = e.entry_id(at) else {
+            break;
+        };
         e.decoded.set_flags(id, cache::TABLE_ROOT);
     }
     let facts_clock = e.profile.clock();
@@ -2435,20 +2672,18 @@ fn discover_with_work(
     let mut proposals_seen: Vec<(u32, u32, bool)> = Vec::new();
     let mut converged = false;
     for round in 0..MAX_X86_PROMOTION_ROUNDS {
+        // Review M3: checked in every build; broken, a local named cut. The
+        // tests break it by corrupting the targets themselves.
         #[cfg(test)]
-        if round == 1 && invariant_injected() {
+        if invariant_injected(Invariant::Eh4Fixed) {
             e.eh4.insert(u32::MAX, 0);
         }
-        // Review M3: checked in every build; broken, a local named cut.
         #[cfg(test)]
         let by_value = e.eh4 == eh4_scanned;
         #[cfg(not(test))]
         let by_value = true;
         let fixed = e.eh4.len() == eh4_targets && by_value;
-        if !e
-            .work
-            .holds(fixed, "EH4 targets are fixed before the rounds")
-        {
+        if !e.work.verdict(fixed, Invariant::Eh4Fixed) {
             break;
         }
         // Review L6, in the tests: every proposal of an earlier round,
@@ -2499,7 +2734,20 @@ fn discover_with_work(
         e.round_profile.finish(Phase::RoundBegin, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = e.round_profile.clock();
-        e.views.refresh(&mut e.nodes, &mut e.stride, &e.work);
+        // C1 finding 3: a refresh stopped part way (cancelled, or a named
+        // cut) leaves the boundaries half-refreshed: no walk reads them. A
+        // cut goes on to the rollback below; a cancel stops here.
+        if !e.views.refresh(
+            &mut e.nodes,
+            &mut e.stride,
+            &e.work,
+            Invariant::TableBitsRoundStart,
+        ) {
+            if !e.work.cut.get() {
+                break;
+            }
+            pending.clear();
+        }
         let boundaries = std::mem::take(&mut e.views.boundaries);
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Boundaries, phase_clock);
@@ -2566,7 +2814,7 @@ fn discover_with_work(
             let grew = (bytes >= e.data_bytes || checkpoint.was_cancelled()) && superset;
             // Review M3: broken, a local named cut (the judgement below is
             // skipped and the last complete one kept).
-            e.work.holds(grew, "published data marks only grow");
+            e.work.holds(grew, Invariant::DataMarksGrow);
             e.data_bytes = bytes;
         }
         #[cfg(any(test, rdex_x86_validation))]
@@ -2793,16 +3041,16 @@ fn discover_with_work(
             e.work.slot_cut.get(),
         ),
         (
-            "decode_entries",
-            e.decoded.len() as u64,
+            "unbacked_decode_entries",
+            e.work.unbacked_entries.get() as u64,
             e.work.cache_entry_limit as u64,
-            e.work.cache_cut.get(),
+            e.work.cache_entry_cut.get(),
         ),
         (
-            "decode_pages",
-            e.decoded.pages() as u64,
+            "unbacked_decode_pages",
+            e.work.unbacked_pages.get() as u64,
             e.work.cache_page_limit as u64,
-            e.work.cache_cut.get(),
+            e.work.cache_page_cut.get(),
         ),
         (
             "decode_bytes",
@@ -2965,7 +3213,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: entries {}/{}, pages {}/{}, cut={}; invariant check failed={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: unbacked entries {}/{}, cut={}, unbacked pages {}/{}, cut={}; decode cache holds {} entries, {} pages; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,
@@ -2988,12 +3236,15 @@ impl Engine<'_, '_, '_> {
             self.table_slot_reads,
             self.work.slot_limit,
             self.work.slot_cut.get(),
-            self.work.backed,
-            self.decoded.len(),
+            self.work.backed.bytes,
+            self.work.unbacked_entries.get(),
             self.work.cache_entry_limit,
-            self.decoded.pages(),
+            self.work.cache_entry_cut.get(),
+            self.work.unbacked_pages.get(),
             self.work.cache_page_limit,
-            self.work.cache_cut.get(),
+            self.work.cache_page_cut.get(),
+            self.decoded.len(),
+            self.decoded.pages(),
             self.work.invariant.get().unwrap_or("none")
         );
         let mut failures = Vec::new();

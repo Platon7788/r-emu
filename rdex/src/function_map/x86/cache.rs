@@ -557,6 +557,8 @@ impl Decoded {
         let entry = self.entry_mut(id);
         entry.memo = round;
         if entry.facts.verdict & LINKED != 0 {
+            // Unreachable panic: `link` inserts the link before it sets
+            // `LINKED`, and no link is ever removed.
             let node = self.links[&(id as u32)];
             self.node_memo.push(node);
         }
@@ -564,6 +566,7 @@ impl Decoded {
     /// Link a node to its start entry; true when that entry is already
     /// memoised in this round (that earlier memo was not logged for it).
     pub fn link(&mut self, id: usize, node: usize) -> bool {
+        // Unreachable: node ids are dense indexes of distinct u32 RVAs.
         let node = u32::try_from(node).expect("candidate-bounded node id");
         self.links.insert(id as u32, node);
         self.set_flags(id, LINKED);
@@ -653,17 +656,19 @@ impl Decoded {
         format!("entries={} pages={}", self.len, self.pages.len())
     }
     fn slot(&mut self, at: u32) -> usize {
-        self.slot_within(at, usize::MAX, usize::MAX)
+        // Unreachable: an admission that always answers true makes every
+        // entry it is asked for.
+        self.slot_within(at, |_| true)
             .expect("an unbounded slot is always made")
     }
-    /// The entry of `at`, created only while fewer than `entries` entries
-    /// and, for a new page, fewer than `pages` pages are held (review M1:
-    /// the decode-cache allowance). `None` when the allowance refuses; an
-    /// existing entry is always answered.
-    pub fn try_id(&mut self, at: u32, entries: usize, pages: usize) -> Option<usize> {
-        self.slot_within(at, entries, pages)
+    /// The entry of `at`, made only when `admit` allows it (review M1, C1
+    /// finding 2: the decode-cache allowance). `admit` is asked once, only
+    /// when a new entry is needed, with whether a new page comes with it.
+    /// `None` when it refuses; an existing entry is always answered.
+    pub fn try_id(&mut self, at: u32, admit: impl FnMut(bool) -> bool) -> Option<usize> {
+        self.slot_within(at, admit)
     }
-    fn slot_within(&mut self, at: u32, entry_limit: usize, page_limit: usize) -> Option<usize> {
+    fn slot_within(&mut self, at: u32, mut admit: impl FnMut(bool) -> bool) -> Option<usize> {
         let page = at >> 8;
         // A walk leaves its page for one auxiliary decode (a call target)
         // and comes back: the previous hint answers that return.
@@ -675,10 +680,15 @@ impl Decoded {
         {
             std::mem::swap(&mut self.hint, &mut self.previous);
         }
+        let mut admitted = false;
         if self.pages.get(self.hint).is_none_or(|p| p.page != page) {
             let known = self.index.get(&page).copied();
-            if known.is_none() && (self.pages.len() >= page_limit || self.len >= entry_limit) {
-                return None;
+            if known.is_none() {
+                // A new page is made only for a new entry.
+                if !admit(true) {
+                    return None;
+                }
+                admitted = true;
             }
             self.previous = self.hint;
             self.hint = if let Some(id) = known {
@@ -703,7 +713,7 @@ impl Decoded {
         if id != 0 {
             return Some(id as usize - 1);
         }
-        if self.len >= entry_limit {
+        if !admitted && !admit(false) {
             return None;
         }
         let id = self.len;
@@ -724,6 +734,9 @@ impl Decoded {
             mask: 0,
         });
         self.len += 1;
+        // Unreachable: one entry per distinct RVA, at most X of them backed
+        // and 2 X + 65,536 unbacked (the allowance; R4's starts, one per
+        // node, come on top), with X below MAX_IMAGE_SIZE: far below 2^32.
         self.pages[self.hint].ids[slot] =
             u32::try_from(id + 1).expect("instruction/candidate bounded cache");
         Some(id)
@@ -761,6 +774,8 @@ impl Decoded {
         self.entry(id).geometry
     }
     pub fn set_geometry(&mut self, id: usize, position: usize) {
+        // Unreachable: a walk's geometry holds one row per fresh instruction,
+        // at most MAX_FUNCTION_DECODE_BYTES (1 MiB) rows.
         self.entry_mut(id).geometry =
             u32::try_from(position).expect("one-function instruction bound");
     }

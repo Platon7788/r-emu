@@ -294,7 +294,11 @@ impl<'c, 'p> Relations<'c, 'p> {
         candidates.sort_unstable();
         candidates.dedup();
         for owner in candidates {
-            let body = bodies.body(owner).expect("a candidate owner has a body");
+            // Every candidate was chosen for having a body (C1 finding 1:
+            // broken, a named local cut, and this sync is not kept).
+            let Some(body) = self.work.found(bodies.body(owner), Invariant::OwnerHasBody) else {
+                return;
+            };
             if stride.tick() || !self.work.relation() {
                 return;
             }
@@ -441,7 +445,10 @@ impl<'c, 'p> Relations<'c, 'p> {
             while mask != 0 {
                 let inner = lo + mask.trailing_zeros();
                 mask &= mask - 1;
-                let id = ids.find(inner).expect("a marked start has an entry");
+                // Marking a start makes its entry (`mark_strong`).
+                let Some(id) = self.work.found(ids.find(inner), Invariant::InnerStartEntry) else {
+                    return;
+                };
                 if stride.tick() || !self.work.relation() {
                     return;
                 }
@@ -460,7 +467,12 @@ impl<'c, 'p> Relations<'c, 'p> {
             while mask != 0 {
                 let before = lo + mask.trailing_zeros();
                 mask &= mask - 1;
-                let id = ids.find(before).expect("a marked start has an entry");
+                let Some(id) = self
+                    .work
+                    .found(ids.find(before), Invariant::OuterStartEntry)
+                else {
+                    return;
+                };
                 if bad >= before.saturating_add(u32::from(self.chains.len_at(id))) {
                     continue;
                 }
@@ -484,11 +496,15 @@ impl<'c, 'p> Relations<'c, 'p> {
             if stride.tick() || !self.work.relation() {
                 return;
             }
-            let conflicts = &mut self
-                .owners
-                .get_mut(&owner)
-                .expect("indexed owner")
-                .conflicts;
+            // An addition's owner is a new owner, indexed above, or one
+            // found on a chain, which only indexed owners join.
+            let Some(geometry) = self
+                .work
+                .found(self.owners.get_mut(&owner), Invariant::IndexedOwner)
+            else {
+                return;
+            };
+            let conflicts = &mut geometry.conflicts;
             if let std::collections::btree_map::Entry::Vacant(slot) = conflicts.entry(bad) {
                 if !self.work.entry(self.stored_entries) {
                     return;
