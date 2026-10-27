@@ -3580,7 +3580,7 @@ fn the_per_unit_weights_cover_what_they_name() {
         );
     }
     println!(
-        "weights: chain {CHAIN_BYTES}, span {SPAN_BYTES}, slot {SLOT_BYTES}, jump {JUMP_BYTES}, support edge {SUPPORT_EDGE_BYTES}, index slot {INDEX_SLOT_BYTES}, id box {ID_BOX_BYTES}, node {NODE_BYTES} (nodes {}, support {}, views {}, judgement {}, r4 {}, components {})",
+        "weights: chain {CHAIN_BYTES}, span {SPAN_BYTES}, slot {SLOT_BYTES}, jump {JUMP_BYTES}, support edge {SUPPORT_EDGE_BYTES}, index slot {INDEX_SLOT_BYTES}, node {NODE_BYTES} (nodes {}, support {}, views {}, judgement {}, r4 {}, components {})",
         nodes::NODE_BYTES,
         support::NODE_BYTES,
         views::NODE_BYTES,

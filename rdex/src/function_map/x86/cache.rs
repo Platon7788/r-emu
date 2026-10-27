@@ -277,30 +277,43 @@ impl Facts {
 mod tests {
     use super::*;
     /// C1b part 2: the cache's charge is its buffers, read from their own
-    /// capacities, with a block slack each and a heap block and index item
-    /// per page; while a buffer grows, its old block is charged too, and
-    /// nothing else.
+    /// capacities, with a block slack each, an index item per page and each
+    /// page's id list as a heap block (C1c lever 2); while a buffer grows,
+    /// its old block is charged too, and nothing else.
     #[test]
     fn the_decode_charge_is_its_buffers_and_its_copies() {
         use std::mem::size_of;
         let mut decoded = Decoded::default();
         let mut growths = 0;
         let mut unasked = 0;
+        // The id lists' blocks, from their capacities, kept per change.
+        let mut id_blocks = 0u64;
+        let block = |ids: usize| heap_block(ids * 4);
         for n in 0..200_000u32 {
             let at = n * 3;
             let pages = decoded.pages.capacity();
             let first = decoded.chunks.first().map_or(0, Vec::capacity);
+            let list = |d: &Decoded| {
+                d.index
+                    .get(&(at >> 8))
+                    .map_or(0, |&p| d.pages[p].ids.capacity())
+            };
+            let ids = list(&decoded);
             let before = decoded.held_bytes();
             let mut asked = None;
             decoded.try_id(at, |_, bytes| {
                 asked = Some(bytes);
                 true
             });
+            let grown = list(&decoded);
+            if grown != ids {
+                id_blocks += block(grown) - if ids == 0 { 0 } else { block(ids) };
+            }
             // C1c part 1: an entry that fits the room held asks no bytes,
             // and the cache then holds exactly what it held.
             let Some((during, after)) = asked.expect("a new entry is asked for") else {
                 assert_eq!(decoded.held_bytes(), before, "entry {n}");
-                assert_eq!(decoded.pages.capacity(), pages, "entry {n}");
+                assert_eq!((decoded.pages.capacity(), grown), (pages, ids), "entry {n}");
                 unasked += 1;
                 continue;
             };
@@ -309,28 +322,58 @@ mod tests {
             let expected = (held * size_of::<Entry>()
                 + decoded.pages.capacity() * size_of::<Page>()) as u64
                 + buffers as u64 * LARGE_BLOCK_SLACK
-                + decoded.pages.len() as u64 * (heap_block(1024) + INDEX_SLOT_BYTES);
+                + decoded.pages.len() as u64 * INDEX_SLOT_BYTES
+                + id_blocks;
             assert_eq!(after, expected, "entry {n}");
             assert_eq!(after, decoded.held_bytes(), "entry {n}");
             let mut copied = 0;
             if decoded.pages.capacity() != pages {
-                copied += pages * size_of::<Page>();
+                copied += (pages * size_of::<Page>()) as u64;
             }
             if decoded.chunks.len() == 1 && decoded.chunks[0].capacity() != first {
-                copied += first * size_of::<Entry>();
+                copied += (first * size_of::<Entry>()) as u64;
+            }
+            if ids != 0 && grown != ids {
+                copied += block(ids);
             }
             growths += usize::from(copied != 0);
-            assert_eq!(during - after, copied as u64, "entry {n}");
+            assert_eq!(during - after, copied, "entry {n}");
         }
         assert!(growths > 10);
         assert!(unasked > 100_000);
         assert!(decoded.chunks.len() > 2);
-        // An id box is a 1 KiB heap block; the page index item is at least
-        // a `(u32, usize)` slot and its control byte, three times over 7/8.
+        let all: u64 = decoded.pages.iter().map(|p| block(p.ids.capacity())).sum();
+        assert_eq!(all, id_blocks);
+        // The page index item is at least a `(u32, usize)` slot and its
+        // control byte, three times over 7/8.
         const {
-            assert!(ID_BOX_BYTES >= 1024 + 16);
             assert!(INDEX_SLOT_BYTES * 7 >= 3 * 8 * (size_of::<(u32, usize)>() as u64 + 1));
         }
+    }
+    /// C1c lever 2: a page's ids answer by rank in any insertion order, and
+    /// a list grows by `ID_STEP` only when full.
+    #[test]
+    fn page_ids_answer_by_rank_in_any_order() {
+        let mut decoded = Decoded::default();
+        let mut made = Vec::new();
+        // Every slot of one page, in a scattered order, then a neighbour.
+        for k in 0..256u32 {
+            let slot = (k * 167) % 256;
+            made.push((0x4000 + slot, decoded.id(0x4000 + slot)));
+            let page = &decoded.pages[decoded.index[&0x40]];
+            assert_eq!(page.ids.len(), k as usize + 1);
+            assert_eq!(
+                page.ids.capacity(),
+                (k as usize + 1).next_multiple_of(ID_STEP)
+            );
+        }
+        made.push((0x4100, decoded.id(0x4100)));
+        for &(at, id) in &made {
+            assert_eq!(decoded.find(at), Some(id), "{at:#x}");
+            assert_eq!(decoded.id(at), id, "{at:#x}");
+        }
+        assert_eq!(decoded.find(0x4101), None);
+        assert_eq!(decoded.len(), 257);
     }
     #[test]
     fn compact_size_and_consumed_fields() {
@@ -494,8 +537,9 @@ const CHUNK: usize = 1 << 16;
 const FIRST_CHUNK: usize = 1 << 10;
 
 /// Page-local ids avoid a hash lookup on every instruction or visit. A page
-/// covers 256 RVAs: 1 KiB of four-byte ids plus its relocation and published
-/// data bits. The hint is an index, never a pointer into a growing Vec. All
+/// covers 256 RVAs: a presence bit per RVA and the ids of the present ones
+/// in RVA order (C1c lever 2), plus its relocation and published data
+/// bits. The hint is an index, never a pointer into a growing Vec. All
 /// pages and entries come from observed RVAs, never declared image/section
 /// counts.
 ///
@@ -518,6 +562,9 @@ pub(super) struct Decoded {
     len: usize,
     /// The chunks' capacities, summed: entries the cache has room for.
     entry_capacity: usize,
+    /// The pages' id lists as heap blocks (`id_block` of each capacity),
+    /// summed (C1c lever 2).
+    id_bytes: u64,
     /// The current decode-memo round. An entry is memoised in this round iff
     /// its stamp equals it: advancing the round expires every memo at once.
     /// It starts at 1 and advances once per round, so it never wraps.
@@ -567,10 +614,29 @@ const fn field(shift: u32, bits: u32) -> u64 {
 }
 /// A new entry's word: no walk, no row, no mask, no memo.
 const STATE_NEW: u64 = GEOMETRY_NONE << GEOMETRY_SHIFT;
+/// Ids an id list grows by (C1c lever 2): a page's list holds at most 15
+/// ids it has no entry for, and grows at most 16 times.
+const ID_STEP: usize = 16;
+/// What a page's id list of `capacity` ids costs, as a heap block.
+fn id_block(capacity: usize) -> u64 {
+    if capacity == 0 {
+        0
+    } else {
+        heap_block(capacity * std::mem::size_of::<u32>())
+    }
+}
 #[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
 struct Page {
     page: u32,
-    ids: Box<[u32; 256]>,
+    /// The slots (RVAs of the page) that have an entry (C1c lever 2).
+    present: [u64; 4],
+    /// The entry ids of the present slots, in slot order: a slot's id is at
+    /// its rank among the present slots. On chrome.dll x86 a page holds 82
+    /// entries on average (`x86-c1c-diag`: 464,550 of 513,030 pages hold 65
+    /// to 128, 22 more than 192), so this replaces a 1 KiB box of 256 ids.
+    /// A per-page base with 16-bit offsets would not fit: 423,598 pages
+    /// span more than 2^20 ids, for their entries are made over many walks.
+    ids: Vec<u32>,
     /// HIGHLOW sites among the page's present code bytes, once `filled`.
     reloc: [u64; 4],
     /// Published data bytes for data generation `data_generation`.
@@ -582,6 +648,31 @@ struct Page {
     filled: bool,
     data_generation: u32,
 }
+impl Page {
+    fn new(page: u32) -> Self {
+        Self {
+            page,
+            present: [0; 4],
+            ids: Vec::with_capacity(ID_STEP),
+            reloc: [0; 4],
+            data: [0; 4],
+            strong: [0; 4],
+            filled: false,
+            data_generation: 0,
+        }
+    }
+    /// How many present slots lie below `slot`.
+    fn rank(&self, slot: u32) -> usize {
+        let word = (slot / 64) as usize;
+        let below: u32 = self.present[..word].iter().map(|w| w.count_ones()).sum();
+        let mask = (1u64 << (slot % 64)) - 1;
+        (below + (self.present[word] & mask).count_ones()) as usize
+    }
+    /// The entry of `slot`, when it has one.
+    fn id(&self, slot: u32) -> Option<usize> {
+        bit(&self.present, slot).then(|| self.ids[self.rank(slot)] as usize)
+    }
+}
 impl Default for Decoded {
     fn default() -> Self {
         Self {
@@ -592,6 +683,7 @@ impl Default for Decoded {
             chunks: Vec::new(),
             len: 0,
             entry_capacity: 0,
+            id_bytes: 0,
             round: 1,
             links: AddressMap::default(),
             node_memo: Vec::new(),
@@ -729,8 +821,7 @@ impl Decoded {
     }
     /// The entry of `at` when one exists; never creates a page or entry.
     pub fn find(&mut self, at: u32) -> Option<usize> {
-        let id = self.hint_page(at)?.ids[(at & 255) as usize];
-        (id != 0).then(|| id as usize - 1)
+        self.hint_page(at)?.id(at & 255)
     }
     /// The entry of `at`, marked as a strong start of the containment
     /// index; true when it was not marked before. `None` when `at` has no
@@ -778,14 +869,14 @@ impl Decoded {
         self.pages.len()
     }
     /// The bytes the cache holds, from its own capacities: the entry
-    /// chunks, the page records and their id boxes, and the page index (a
+    /// chunks, the page records and their id lists, and the page index (a
     /// key and a value per slot). The tests' memory figure.
     #[cfg(test)]
     pub fn retained_bytes(&self) -> u64 {
         use std::mem::size_of;
         let entries = self.chunks.iter().map(Vec::capacity).sum::<usize>() * size_of::<Entry>();
-        let pages =
-            self.pages.capacity() * size_of::<Page>() + self.pages.len() * size_of::<[u32; 256]>();
+        let ids: usize = self.pages.iter().map(|p| p.ids.capacity()).sum();
+        let pages = self.pages.capacity() * size_of::<Page>() + ids * size_of::<u32>();
         let index = self.index.capacity() * (size_of::<u32>() + size_of::<usize>());
         (entries + pages + index) as u64
     }
@@ -801,26 +892,30 @@ impl Decoded {
     /// The bytes the cache holds (C1 part 2's `Held::Decode`), read from
     /// the buffers themselves, independently of the running count it keeps
     /// (C1b part 3): the entry chunks and the page records by capacity, each
-    /// buffer's block slack, and per page its id box and index slot.
+    /// buffer's block slack, per page its index slot, and each page's id
+    /// list as a heap block of its capacity (C1c lever 2).
     #[cfg(test)]
     pub fn held_bytes(&self) -> u64 {
         use std::mem::size_of;
         let entries: usize = self.chunks.iter().map(Vec::capacity).sum();
         let buffers = self.chunks.len() + usize::from(self.pages.capacity() != 0);
+        let ids: u64 = self.pages.iter().map(|p| id_block(p.ids.capacity())).sum();
         (entries * size_of::<Entry>() + self.pages.capacity() * size_of::<Page>()) as u64
             + buffers as u64 * LARGE_BLOCK_SLACK
-            + self.pages.len() as u64 * (ID_BOX_BYTES + INDEX_SLOT_BYTES)
+            + self.pages.len() as u64 * INDEX_SLOT_BYTES
+            + ids
     }
     /// What `held_with` counts at these capacities: the entry chunks and
     /// page records by capacity, a block slack per buffer
-    /// (`LARGE_BLOCK_SLACK`), and per page its 1 KiB id box as a heap block
-    /// and its index item (C1b part 2).
-    fn held_with(&self, entries: usize, page_capacity: usize, pages: usize) -> u64 {
+    /// (`LARGE_BLOCK_SLACK`), per page its index item (C1b part 2), and the
+    /// id lists' blocks, `id_bytes` (C1c lever 2).
+    fn held_with(&self, entries: usize, page_capacity: usize, pages: usize, id_bytes: u64) -> u64 {
         use std::mem::size_of;
         let buffers = entries.div_ceil(CHUNK) + usize::from(page_capacity != 0);
         (entries * size_of::<Entry>() + page_capacity * size_of::<Page>()) as u64
             + buffers as u64 * LARGE_BLOCK_SLACK
-            + pages as u64 * (ID_BOX_BYTES + INDEX_SLOT_BYTES)
+            + pages as u64 * INDEX_SLOT_BYTES
+            + id_bytes
     }
     /// The old blocks a growth copies from, held beside the new ones while
     /// it runs (C1b part 2): the page records' when they grow to
@@ -905,8 +1000,13 @@ impl Decoded {
                 // A new page is made only for a new entry.
                 let capacity = super::grown(self.pages.len(), self.pages.capacity());
                 let growth = self.entry_growth();
-                let bytes =
-                    self.held_with(self.entry_capacity + growth, capacity, self.pages.len() + 1);
+                // The new page's id list comes with it (C1c lever 2).
+                let bytes = self.held_with(
+                    self.entry_capacity + growth,
+                    capacity,
+                    self.pages.len() + 1,
+                    self.id_bytes + id_block(ID_STEP),
+                );
                 if !admit(true, Some((bytes + self.copied(growth, capacity), bytes))) {
                     return None;
                 }
@@ -918,35 +1018,40 @@ impl Decoded {
                 id
             } else {
                 let id = self.pages.len();
-                self.pages.push(Page {
-                    page,
-                    ids: Box::new([0; 256]),
-                    reloc: [0; 4],
-                    data: [0; 4],
-                    strong: [0; 4],
-                    filled: false,
-                    data_generation: 0,
-                });
+                self.pages.push(Page::new(page));
+                self.id_bytes += id_block(self.pages[id].ids.capacity());
                 self.index.insert(page, id);
                 id
             };
         }
-        let slot = (at & 255) as usize;
-        let id = self.pages[self.hint].ids[slot];
-        if id != 0 {
-            return Some(id as usize - 1);
+        let slot = at & 255;
+        if let Some(id) = self.pages[self.hint].id(slot) {
+            return Some(id);
         }
         let growth = self.entry_growth();
+        // A full id list grows by `ID_STEP` ids, its old block held beside
+        // the new one while it is copied (C1c lever 2).
+        let ids = self.pages[self.hint].ids.capacity();
+        let id_growth = self.pages[self.hint].ids.len() == ids;
         if !admitted {
             // C1c part 1: bytes are asked about only when the entry needs
             // room the cache does not hold yet.
-            let bytes = (growth != 0).then(|| {
+            let bytes = (growth != 0 || id_growth).then(|| {
+                let (more, old) = if id_growth {
+                    (id_block(ids + ID_STEP) - id_block(ids), id_block(ids))
+                } else {
+                    (0, 0)
+                };
                 let bytes = self.held_with(
                     self.entry_capacity + growth,
                     self.pages.capacity(),
                     self.pages.len(),
+                    self.id_bytes + more,
                 );
-                (bytes + self.copied(growth, self.pages.capacity()), bytes)
+                (
+                    bytes + self.copied(growth, self.pages.capacity()) + old,
+                    bytes,
+                )
             });
             if !admit(false, bytes) {
                 return None;
@@ -973,8 +1078,15 @@ impl Decoded {
         // Unreachable: one entry per distinct RVA, at most X of them backed
         // and 2 X + 65,536 unbacked (the allowance; R4's starts, one per
         // node, come on top), with X below MAX_IMAGE_SIZE: far below 2^32.
-        self.pages[self.hint].ids[slot] =
-            u32::try_from(id + 1).expect("instruction/candidate bounded cache");
+        let stored = u32::try_from(id).expect("instruction/candidate bounded cache");
+        let page = &mut self.pages[self.hint];
+        if id_growth {
+            page.ids.reserve_exact(ID_STEP);
+            self.id_bytes += id_block(page.ids.capacity()) - id_block(ids);
+        }
+        let rank = page.rank(slot);
+        page.ids.insert(rank, stored);
+        page.present[(slot / 64) as usize] |= 1 << (slot % 64);
         Some(id)
     }
     /// The cached facts of entry `id`, once decoded.

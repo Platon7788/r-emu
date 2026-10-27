@@ -203,7 +203,8 @@ impl Body {
 #[derive(Clone, Copy)]
 enum Held {
     /// The decode cache: entry chunks and page records by capacity, each
-    /// page's 1 KiB id box and its index slot (`INDEX_SLOT_BYTES`).
+    /// page's id list as a heap block and its index slot
+    /// (`INDEX_SLOT_BYTES`).
     Decode,
     /// The body arena, by capacity: runs, instruction starts and flags, the
     /// 64-byte records and the per-node index.
@@ -307,8 +308,6 @@ const STRONG_COPY_BYTES: u64 = 4 + 1 + 1;
 const INSIDE_RUN_BYTES: u64 = 8 + 1;
 /// A decode page's index slot: a `(u32, usize)` item of the page index.
 const INDEX_SLOT_BYTES: u64 = hash_unit(std::mem::size_of::<(u32, usize)>());
-/// A decode page's 1 KiB id box, as a heap block.
-const ID_BOX_BYTES: u64 = heap_block(std::mem::size_of::<[u32; 256]>());
 /// A proposal's support storage: a target in its owner's outgoing list and
 /// an owner in its target's incoming list (both kept), and the same two in
 /// a sync's staging lists, each a `usize` in a doubling `Vec`.
