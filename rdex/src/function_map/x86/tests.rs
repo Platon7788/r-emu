@@ -3094,6 +3094,123 @@ fn hostile_shared_block_retains_a_multiple_of_the_image_budget() {
     );
 }
 
+/// Review M3 (r6b2): an invariant check broken in a release build is a
+/// local named cut, not a panic of the host. The test-only hook breaks the
+/// EH4-targets invariant before round 2 and silences its debug assertion,
+/// as a future bug would meet a release build.
+#[test]
+fn a_broken_invariant_is_a_named_local_cut_not_a_panic() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECT_INVARIANT.with(|c| c.set(false));
+        }
+    }
+    INJECT_INVARIANT.with(|c| c.set(true));
+    let reset = Reset;
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.run(&[0x1000])));
+    drop(reset);
+    let out = out.expect("a broken invariant does not panic");
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(
+        summary.contains("invariant check failed=EH4 targets are fixed before the rounds"),
+        "{summary}"
+    );
+    assert!(summary.contains("local cut=true"), "{summary}");
+    assert!(
+        out.diagnostics
+            .by_code("PE0115")
+            .iter()
+            .any(|d| d.message.contains("independent work bound reached=true"))
+    );
+    // Round 1's walk stands; the target it proposed was never walked.
+    assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
+}
+
+/// Review H1 (r6b2): the proposal and dispatch-slot bounds, crossed in
+/// round 3, are local named cuts that keep the start settled in round 2.
+#[test]
+fn proposal_and_dispatch_slot_bounds_are_local_and_named() {
+    // Root 0x1000 calls A = 0x1100; A calls B = 0x1200; B either calls C
+    // (a third proposal) or dispatches through an eight-slot table.
+    let shape = |table: bool| {
+        let mut f = Fixture::new();
+        f.branch(0x1000, 0xe8, 0x1100);
+        f.put(0x1005, &[0xc3]);
+        f.branch(0x1100, 0xe8, 0x1200);
+        f.put(0x1105, &[0xc3]);
+        if table {
+            f.put(0x1200, &[0xff, 0x24, 0x85]);
+            f.ptr(0x1203, 0x3000);
+            for n in 0..8 {
+                f.ptr(0x3000 + n * 4, 0x1400);
+            }
+        } else {
+            f.branch(0x1200, 0xe8, 0x1300);
+            f.put(0x1205, &[0xc3]);
+        }
+        f.put(0x1300, &[0xc3]);
+        f.put(0x1400, &[0xc3]);
+        f
+    };
+    for (table, work) in [
+        (
+            false,
+            Work {
+                proposal_limit: 2,
+                ..Work::new()
+            },
+        ),
+        (
+            true,
+            Work {
+                slot_limit: 3,
+                ..Work::new()
+            },
+        ),
+    ] {
+        let f = shape(table);
+        let whole = f.run(&[0x1000]);
+        assert!(accepted(&whole).contains(&0x1200), "{table}");
+        let image = f.image(true);
+        let work = Rc::new(work);
+        let out = discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        );
+        assert_eq!(
+            (work.proposal_cut.get(), work.slot_cut.get()),
+            (!table, table)
+        );
+        assert!(work.cut.get() && !work.instruction_cut.get());
+        assert_eq!(accepted(&out), BTreeSet::from([0x1100]), "{table}");
+        assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
+        let summary = &out.diagnostics.by_code("PE0370")[0].message;
+        let named = if table {
+            "dispatch slot reads 3/3, cut=true"
+        } else {
+            "proposals 2/2, cut=true"
+        };
+        assert!(summary.contains(named), "{summary}");
+        assert!(summary.contains("local cut=true"));
+        let bound = if table {
+            "dispatch_slot_reads"
+        } else {
+            "proposals"
+        };
+        assert!(out.usage.bounds[bound].bound);
+    }
+}
+
 /// The M1 shape: a small file whose executable section declares `virtual`
 /// bytes of zero fill behind 512 bytes of raw data, with a root every
 /// 64 KiB of it. Zero fill decodes as `add [eax], al`, two bytes each, so

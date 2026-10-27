@@ -66,15 +66,12 @@ impl Nodes {
     }
     /// Review L6: a node's table bit is the one it was admitted with. One
     /// comparison per changed node, so it is checked in every build.
-    pub fn assert_table_fixed(&self, id: usize) {
-        if let Some(roots) = self.roots {
-            assert_eq!(
-                self.rows[id].node.table,
-                id < roots,
-                "table bits are fixed at admission ({:#x})",
-                self.rows[id].at
-            );
-        }
+    /// Whether node `id`'s table bit is the one it was admitted with: the
+    /// table roots are exactly the first ids once sealed (review L6; M3: the
+    /// caller cuts on a broken bit, it does not panic).
+    pub fn table_fixed(&self, id: usize) -> bool {
+        self.roots
+            .is_none_or(|roots| self.rows[id].node.table == (id < roots))
     }
     pub fn id(&self, at: u32) -> Option<usize> {
         self.index.get(&at).copied()

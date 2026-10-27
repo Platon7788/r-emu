@@ -102,13 +102,17 @@ impl Views {
     fn walked(&self, id: usize) -> bool {
         self.walked.get(id).copied().unwrap_or(false)
     }
-    pub fn refresh(&mut self, nodes: &mut Nodes, stride: &mut Stride<'_, '_>) -> bool {
+    /// `false` when cancelled, or when a table bit changed after admission
+    /// (review M3: a local named cut through `work`, not a panic).
+    pub fn refresh(&mut self, nodes: &mut Nodes, stride: &mut Stride<'_, '_>, work: &Work) -> bool {
         for id in nodes.take_changes() {
             if stride.tick() {
                 return false;
             }
             let at = nodes.address(id);
-            nodes.assert_table_fixed(id);
+            if !work.holds(nodes.table_fixed(id), "table bits are fixed at admission") {
+                return false;
+            }
             let n = nodes.by_id(id);
             let body = self.walked(id);
             membership(&mut self.live, at, n.accepted);
@@ -214,7 +218,7 @@ mod tests {
                 ..Node::default()
             },
         );
-        views.refresh(&mut nodes, &mut stride);
+        views.refresh(&mut nodes, &mut stride, &Work::new());
         views.relation_changes(&nodes);
         let first = views.best(
             100,
@@ -232,7 +236,7 @@ mod tests {
                 ..Node::default()
             },
         );
-        views.refresh(&mut nodes, &mut stride);
+        views.refresh(&mut nodes, &mut stride, &Work::new());
         views.relation_changes(&nodes);
         let next = views.best(
             100,

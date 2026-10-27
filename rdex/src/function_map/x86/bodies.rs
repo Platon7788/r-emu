@@ -125,10 +125,19 @@ impl Bodies {
         self.starts.push(at);
         self.flags.push(flags);
     }
-    /// Close the open body as node `node`'s, walked from `at`.
-    pub fn finish(&mut self, node: usize, at: u32, scalars: Scalars) {
+    /// Close the open body as node `node`'s, walked from `at`. `false`, and
+    /// the open body's rows dropped, when the node already has a body
+    /// (review L6: a body is walked once; M3: the caller cuts, it does not
+    /// panic).
+    pub fn finish(&mut self, node: usize, at: u32, scalars: Scalars) -> bool {
         let index = |n: usize| u32::try_from(n).expect("decode-bounded arena");
         let code_lo = self.records.last().map_or(0, |r| r.code.1);
+        if self.by_node.get(node).is_some_and(|&r| r != u32::MAX) {
+            self.runs.truncate(self.open);
+            self.starts.truncate(code_lo as usize);
+            self.flags.truncate(code_lo as usize);
+            return false;
+        }
         let record = Record {
             at,
             runs: (index(self.open), index(self.runs.len())),
@@ -142,10 +151,9 @@ impl Bodies {
         if self.by_node.len() <= node {
             self.by_node.resize(node + 1, u32::MAX);
         }
-        // Review L6: checked in every build, one word per finished walk.
-        assert_eq!(self.by_node[node], u32::MAX, "a body is walked once");
         self.by_node[node] = index(self.records.len());
         self.records.push(record);
+        true
     }
     fn view(&self, record: &Record) -> BodyRef<'_> {
         let runs = record.runs.0 as usize..record.runs.1 as usize;

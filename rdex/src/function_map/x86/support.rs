@@ -68,8 +68,13 @@ impl Support {
         // not charged to the relation entries.
         // Review L6: proposals are append-only, so the indexed prefix is
         // still there.
-        assert!(self.indexed <= proposals.len(), "proposals are append-only");
-        if self.poisoned {
+        // Review M3: the engine checks this first (`Work::holds`, a named
+        // local cut in a release build); here a broken prefix only refuses.
+        debug_assert!(
+            self.indexed <= proposals.len() || invariant_injected(),
+            "proposals are append-only"
+        );
+        if self.poisoned || self.indexed > proposals.len() {
             return false;
         }
         let old = self.dirty.len();

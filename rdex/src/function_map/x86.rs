@@ -228,6 +228,9 @@ struct Work {
     cache_cut: Cell<bool>,
     /// The backed executable bytes the allowance was set from, for PE0370.
     backed: u64,
+    /// The first invariant check that failed (review M3): a local cut in a
+    /// release build, never a panic of the host.
+    invariant: Cell<Option<&'static str>>,
 }
 impl Work {
     fn new() -> Self {
@@ -250,6 +253,7 @@ impl Work {
             cache_page_limit: usize::MAX,
             cache_cut: Cell::new(false),
             backed: 0,
+            invariant: Cell::new(None),
         }
     }
     /// The production limits for `image`, whose decode budget is
@@ -356,6 +360,23 @@ impl Work {
         counter.set(counter.get() + 1);
         true
     }
+    /// An invariant check (review M3): `holds` in a debug build, else a
+    /// panic; in a release build a broken invariant is a local cut, named
+    /// in PE0370 and PE0115, and the run keeps its last complete judgement.
+    /// Returns `holds`.
+    fn holds(&self, holds: bool, name: &'static str) -> bool {
+        debug_assert!(
+            holds || invariant_injected(),
+            "x86 discovery invariant: {name}"
+        );
+        if !holds {
+            self.cut.set(true);
+            if self.invariant.get().is_none() {
+                self.invariant.set(Some(name));
+            }
+        }
+        holds
+    }
     /// Whether one more item fits beside the `held` already stored, under
     /// `limit`; a refusal is a local cut, recorded in `which`.
     fn admit(&self, held: u64, limit: u64, which: &Cell<bool>) -> bool {
@@ -369,6 +390,22 @@ impl Work {
         }
         true
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: break the EH4-targets invariant before round 2, as a
+    /// release build would meet a future bug, so the named cut is observed
+    /// instead of the debug assertion.
+    static INJECT_INVARIANT: Cell<bool> = const { Cell::new(false) };
+}
+#[cfg(test)]
+fn invariant_injected() -> bool {
+    INJECT_INVARIANT.with(Cell::get)
+}
+#[cfg(not(test))]
+fn invariant_injected() -> bool {
+    false
 }
 
 /// The executable bytes `image` backs: the present bytes of its executable
@@ -1717,12 +1754,16 @@ impl<'a> Engine<'a, '_, '_> {
         body.bytes = local;
         // Review L6: a cut is set only on this walk's own proposals, which
         // support has not indexed yet, so an indexed proposal's cut is final.
-        assert!(
-            first_proposal >= self.support.indexed(),
-            "a walk's proposals are published only after it finishes"
-        );
+        // Review M3: a broken check cuts locally and marks no indexed one.
+        let indexed = self.support.indexed();
+        if !self.work.holds(
+            first_proposal >= indexed,
+            "a walk's proposals are published only after it finishes",
+        ) {
+            body.cut = true;
+        }
         if body.cut {
-            for proposal in &mut self.proposals[first_proposal..] {
+            for proposal in &mut self.proposals[first_proposal.max(indexed)..] {
                 if self.stride.tick() {
                     break;
                 }
@@ -1739,7 +1780,10 @@ impl<'a> Engine<'a, '_, '_> {
         pending.shrink_to(WALK_PENDING_RETAINED);
         self.walk_pending = pending;
         let node = self.nodes.id(start).expect("every walked start is a node");
-        self.bodies.finish(node, start, body);
+        // Review M3: a second walk of a node is refused (its rows dropped),
+        // never stored over the first.
+        let once = self.bodies.finish(node, start, body);
+        self.work.holds(once, "a body is walked once");
         self.profile.part("w_tail", &mut pc);
     }
 
@@ -1789,7 +1833,12 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let clock = self.round_profile.clock();
-        if !self
+        // Review L6/M3: proposals are append-only, so the indexed prefix is
+        // still there; broken, a local named cut.
+        if !self.work.holds(
+            self.support.indexed() <= self.proposals.len(),
+            "proposals are append-only",
+        ) || !self
             .support
             .sync(&self.proposals, &self.nodes, &mut self.stride)
         {
@@ -1900,7 +1949,8 @@ impl<'a> Engine<'a, '_, '_> {
         let mut pc = self.profile.clock();
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        self.views.refresh(&mut self.nodes, &mut self.stride);
+        self.views
+            .refresh(&mut self.nodes, &mut self.stride, &self.work);
         let next = self.views.next.addresses(&self.nodes);
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Next, phase_clock);
@@ -1933,7 +1983,10 @@ impl<'a> Engine<'a, '_, '_> {
         self.profile.part("support1", &mut pc);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = self.round_profile.clock();
-        if !self.views.refresh(&mut self.nodes, &mut self.stride) {
+        if !self
+            .views
+            .refresh(&mut self.nodes, &mut self.stride, &self.work)
+        {
             return;
         }
         let mut live = std::mem::take(&mut self.views.live);
@@ -2382,16 +2435,22 @@ fn discover_with_work(
     let mut proposals_seen: Vec<(u32, u32, bool)> = Vec::new();
     let mut converged = false;
     for round in 0..MAX_X86_PROMOTION_ROUNDS {
-        assert_eq!(
-            e.eh4.len(),
-            eh4_targets,
-            "EH4 targets are fixed before the rounds"
-        );
         #[cfg(test)]
-        assert!(
-            e.eh4 == eh4_scanned,
-            "EH4 targets are fixed before the rounds"
-        );
+        if round == 1 && invariant_injected() {
+            e.eh4.insert(u32::MAX, 0);
+        }
+        // Review M3: checked in every build; broken, a local named cut.
+        #[cfg(test)]
+        let by_value = e.eh4 == eh4_scanned;
+        #[cfg(not(test))]
+        let by_value = true;
+        let fixed = e.eh4.len() == eh4_targets && by_value;
+        if !e
+            .work
+            .holds(fixed, "EH4 targets are fixed before the rounds")
+        {
+            break;
+        }
         // Review L6, in the tests: every proposal of an earlier round,
         // its cut flag included, is unchanged; new ones are appended.
         #[cfg(test)]
@@ -2440,7 +2499,7 @@ fn discover_with_work(
         e.round_profile.finish(Phase::RoundBegin, phase_clock);
         #[cfg(any(test, rdex_x86_validation))]
         let phase_clock = e.round_profile.clock();
-        e.views.refresh(&mut e.nodes, &mut e.stride);
+        e.views.refresh(&mut e.nodes, &mut e.stride, &e.work);
         let boundaries = std::mem::take(&mut e.views.boundaries);
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Boundaries, phase_clock);
@@ -2496,20 +2555,19 @@ fn discover_with_work(
             // Review L6: slots only accumulate, so the published data bytes
             // only grow (one pass over intervals just built).
             let bytes: u64 = e.data.iter().map(|&(lo, hi)| u64::from(hi - lo)).sum();
-            assert!(
-                bytes >= e.data_bytes || checkpoint.was_cancelled(),
-                "published data marks only grow"
-            );
-            e.data_bytes = bytes;
             #[cfg(test)]
-            assert!(
-                checkpoint.was_cancelled()
-                    || previous.iter().all(|&(lo, hi)| {
-                        let i = e.data.partition_point(|r| r.0 <= lo);
-                        i > 0 && hi <= e.data[i - 1].1
-                    }),
-                "published data marks only grow"
-            );
+            let superset = checkpoint.was_cancelled()
+                || previous.iter().all(|&(lo, hi)| {
+                    let i = e.data.partition_point(|r| r.0 <= lo);
+                    i > 0 && hi <= e.data[i - 1].1
+                });
+            #[cfg(not(test))]
+            let superset = true;
+            let grew = (bytes >= e.data_bytes || checkpoint.was_cancelled()) && superset;
+            // Review M3: broken, a local named cut (the judgement below is
+            // skipped and the last complete one kept).
+            e.work.holds(grew, "published data marks only grow");
+            e.data_bytes = bytes;
         }
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Data, clock);
@@ -2907,7 +2965,7 @@ impl Engine<'_, '_, '_> {
             walk_bytes += body.bytes;
         }
         let work_note = format!(
-            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: entries {}/{}, pages {}/{}, cut={}",
+            "MAX_X86_DISCOVERY_VISITS={}: used {}; MAX_X86_RELATION_VISITS={}: used {}; local cut={}; relation entries {}; scan scope C++/EH4={:?}; total scope {}; L1 collisions={}; table roots={}; MAX_X86_RELATION_ENTRIES={}: peak {}, cut={}; SCC work={}/{}, cut={}; proposals {}/{}, cut={}; dispatch slot reads {}/{}, cut={}; decode cache allowance over {} backed executable bytes: entries {}/{}, pages {}/{}, cut={}; invariant check failed={}",
             self.work.instruction_limit,
             self.work.instructions.get(),
             self.work.relation_limit,
@@ -2935,7 +2993,8 @@ impl Engine<'_, '_, '_> {
             self.work.cache_entry_limit,
             self.decoded.pages(),
             self.work.cache_page_limit,
-            self.work.cache_cut.get()
+            self.work.cache_cut.get(),
+            self.work.invariant.get().unwrap_or("none")
         );
         let mut failures = Vec::new();
         let mut records = 0u64;
