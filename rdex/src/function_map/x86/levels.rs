@@ -35,12 +35,23 @@ impl Chains {
     pub fn heads_capacity(&self) -> usize {
         self.heads.capacity().max(self.lens.capacity())
     }
-    /// The head slots held once `link(id, id_bound, ..)` has grown them.
+    /// The head slots held once `link(id, id_bound, ..)` has grown them:
+    /// the bound, or twice the capacity when that is more (C1b part 1), so
+    /// the two arrays sized to the whole decode cache are copied O(log N)
+    /// times over a build, not at every sync that links past their end.
     pub fn heads_after(&self, id: usize, id_bound: usize) -> usize {
         if self.heads.len() <= id {
-            self.heads_capacity().max(id_bound.max(id + 1))
+            Self::grown_to(self.heads_capacity(), id, id_bound)
         } else {
             self.heads_capacity()
+        }
+    }
+    fn grown_to(capacity: usize, id: usize, id_bound: usize) -> usize {
+        let to = id_bound.max(id + 1);
+        if to <= capacity {
+            capacity
+        } else {
+            to.max(capacity * 2)
         }
     }
     /// The length of the instruction at a present entry.
@@ -52,10 +63,12 @@ impl Chains {
     /// entry count, to which the head array grows.
     pub fn link(&mut self, id: usize, id_bound: usize, owner: u32, len: u8) -> bool {
         if self.heads.len() <= id {
-            // Grown exactly to the bound, so `heads_after` foretells it.
+            // Capacity grown as `heads_after` foretells; the length only
+            // to the bound.
             let to = id_bound.max(id + 1);
-            self.heads.reserve_exact(to - self.heads.len());
-            self.lens.reserve_exact(to - self.lens.len());
+            let capacity = Self::grown_to(self.heads_capacity(), id, id_bound);
+            self.heads.reserve_exact(capacity - self.heads.len());
+            self.lens.reserve_exact(capacity - self.lens.len());
             self.heads.resize(to, NONE);
             self.lens.resize(to, 0);
         }

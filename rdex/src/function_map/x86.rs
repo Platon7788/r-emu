@@ -334,6 +334,8 @@ struct Work {
     held_peak: Cell<u64>,
     /// Each kind's bytes when the sum peaked, for PE0370.
     held_at_peak: [Cell<u64>; HELD_KINDS],
+    /// The counts are the peak's: `held_at_peak` is stale and unread.
+    held_live: Cell<bool>,
     held_limit: u64,
     held_cut: Cell<bool>,
     /// The first invariant check that failed (review M3): a local cut in a
@@ -368,6 +370,7 @@ impl Work {
             held_total: Cell::new(0),
             held_peak: Cell::new(0),
             held_at_peak: Default::default(),
+            held_live: Cell::new(true),
             held_limit: crate::limits::MAX_X86_RETAINED_BYTES,
             held_cut: Cell::new(false),
             invariant: Cell::new(None),
@@ -377,23 +380,45 @@ impl Work {
     /// the counted sum past the ceiling: then a local cut, named in PE0370,
     /// and the old value stays, for the caller does not grow. A release is
     /// always taken.
+    ///
+    /// Constant time, touching only `kind` (C1b part 1): while the counts
+    /// still are the peak's (`held_live`), the peak's breakdown is read
+    /// from them; it is copied only when a release first leaves that state.
     fn hold(&self, kind: Held, bytes: u64) -> bool {
         let slot = &self.held[kind as usize];
-        let total = self.held_total.get() - slot.get() + bytes;
-        if bytes > slot.get() && total > self.held_limit {
-            self.cut.set(true);
-            self.held_cut.set(true);
-            return false;
+        let now = slot.get();
+        if bytes == now {
+            return true;
+        }
+        let total = self.held_total.get() - now + bytes;
+        if bytes > now {
+            if total > self.held_limit {
+                self.cut.set(true);
+                self.held_cut.set(true);
+                return false;
+            }
+        } else if self.held_live.get() {
+            for (at_peak, now) in self.held_at_peak.iter().zip(&self.held) {
+                at_peak.set(now.get());
+            }
+            self.held_live.set(false);
         }
         slot.set(bytes);
         self.held_total.set(total);
         if total > self.held_peak.get() {
             self.held_peak.set(total);
-            for (at_peak, now) in self.held_at_peak.iter().zip(&self.held) {
-                at_peak.set(now.get());
-            }
+            self.held_live.set(true);
         }
         true
+    }
+    /// Each kind's bytes when the counted sum peaked.
+    fn held_at_peak(&self) -> [u64; HELD_KINDS] {
+        let at = if self.held_live.get() {
+            &self.held
+        } else {
+            &self.held_at_peak
+        };
+        at.each_ref().map(Cell::get)
     }
     /// The production limits for `image`, whose decode budget is
     /// `byte_limit`: [`for_budget`](Self::for_budget), and the decode-cache
@@ -3662,7 +3687,7 @@ impl Engine<'_, '_, '_> {
             self.work.held_limit,
             self.work.held_peak.get(),
             self.work.held_cut.get(),
-            self.work.held_at_peak.each_ref().map(Cell::get),
+            self.work.held_at_peak(),
             self.work.invariant.get().unwrap_or("none")
         );
         let mut failures = Vec::new();
