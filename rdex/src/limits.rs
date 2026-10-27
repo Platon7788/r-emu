@@ -1582,11 +1582,14 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // own memory while the IAT intervals are read once (bounded by their
 // ceilings, MAX_IMPORT_SLOTS imports and MAX_IMPORT_NAME_LENGTH names, not
 // by this module). A released index (a cut, the end of a build) is freed
-// by the reaper while nothing grows. Measured (C1c, `tests/x86_counted_bytes.rs`,
-// a counting allocator, at every round boundary): on chrome.dll x86 the
-// counted bytes are 1.5 to 1.8 times the live ones, on every in-tree image,
-// four host DLLs and four development rows at least them less at most
-// 140 KB (an in-tree image's small tables, inside the constant term).
+// by the reaper while nothing grows. Measured (C1d, `tests/x86_counted_bytes.rs`,
+// a counting allocator, at every boundary and per interval's peak): on
+// chrome.dll x86 the counted peak is 1.48 times the live one; on every
+// in-tree image, four host DLLs and four development rows the counted bytes
+// are at least the live ones; and on five synthetic inputs, each dominated
+// by one kind (nodes walked, nodes alone, the decode cache, the containment
+// index, the EH caches), the live bytes are at most the counted ones plus
+// 1 MiB, where a halved weight of that kind shows.
 
 /// What x86 discovery holds without counting it, because it does not grow
 /// with the input (task X86-RECALL C1c part 3, C1d): 34 MiB, the sum of
@@ -1735,29 +1738,33 @@ pub(crate) const MAX_X86_UNBACKED_DECODE_PAGES: u64 = 1 << 10;
 /// decisions stand. The weights (derived in `function_map/x86.rs`,
 /// `x86/relations.rs`, `x86/components.rs` and per module for a node):
 /// chain row 8 B, span 32 B, conflict 81 to 832 B and owner record 183 B
-/// (912 B the first) as B-tree elements, node 2,017 B, proposal support
-/// 96 B, dispatch slot 118 B, jump row 132 B, decode page 332 B beyond its
-/// record; the decode cache, its walk-state pool, the body arena, the
-/// index's heads, pools and buffers, walk buffers, proposals, relocation
-/// sites, a containment pass's DFS stacks and the components cache's
-/// adjacency and plans by capacity or by element as they are made.
-/// 5,422,769,075 = max(1.5 x the largest weighted peak, 3 GiB), rounded up.
-/// `measured:` 2026-10-27 at commit b53b866a, all 138 development x86 rows
-/// in equality mode (0 differences, only `jump_entries_per_table` binding,
-/// as in the lab): largest weighted peak 3,615,179,383 bytes, on
-/// `chromium/random-padding/x86/chrome.dll` (normal padding 3,573,558,639;
-/// every other row below 27 MB). Against a counting allocator
+/// (912 B the first) as B-tree elements, node 1,468 B (C1d: what it keeps,
+/// one list's growth and its largest phase; 2,017 B as a sum before),
+/// proposal support 96 B, dispatch slot 118 B, jump row 132 B, decode page
+/// 332 B beyond its record; the decode cache, its walk-state pool, the body
+/// arena, the index's heads, pools and buffers, walk buffers, proposals,
+/// relocation sites, a containment pass's DFS stacks and the components
+/// cache's adjacency and plans by capacity or by element as they are made.
+/// 4,969,177,298 = max(1.5 x the largest weighted peak, 3 GiB), rounded up
+/// (5,422,769,075 before C1d's node weight). `measured:` 2026-10-27 at
+/// commit 044558b6, all 138 development x86 rows in equality mode (0
+/// differences, only `jump_entries_per_table` binding, as in the lab):
+/// largest weighted peak 3,312,784,865 bytes, on
+/// `chromium/random-padding/x86/chrome.dll` (normal padding 3,271,220,074;
+/// every other row below 25 MB). Against a counting allocator
 /// (`tests/x86_counted_bytes.rs`) the counted bytes cover the live ones at
-/// every round boundary; on chrome.dll x86 they are 1.5 to 1.8 times them.
-/// (C1b's figure against the process meter, the default run's peak private
-/// bytes less the opt-out run's, is a differential estimate: when the two
-/// runs peak in different phases it under-states the x86 share.) At the
-/// peak on chrome.dll x86, by kind: nodes 1.11 GB, decode cache 1.02 GB,
+/// every boundary and each interval's counted peak its live peak; on
+/// chrome.dll x86 the counted peak is 1.48 times the live one, and on five
+/// synthetic inputs, each dominated by one kind, within 1 MiB. (C1b's
+/// figure against the process meter, the default run's peak private bytes
+/// less the opt-out run's, is a differential estimate: when the two runs
+/// peak in different phases it under-states the x86 share.) At the peak on
+/// chrome.dll x86, by kind: decode cache 1.02 GB, nodes 0.81 GB,
 /// containment index 0.56 GB, proposals 0.41 GB, body arena 0.34 GB,
 /// dispatch and EH caches 0.12 GB, relocation sites 0.04 GB, walk buffers
 /// 0.6 MB, component plans 0.2 MB. Headroom on chrome.dll: 1.50.
 /// Enforced by `function_map/x86.rs` (`Work::hold`).
-pub(crate) const MAX_X86_RETAINED_BYTES: u64 = 5_422_769_075;
+pub(crate) const MAX_X86_RETAINED_BYTES: u64 = 4_969_177_298;
 
 // -- The virtual-call query (task P4) ----------------------------------------
 
