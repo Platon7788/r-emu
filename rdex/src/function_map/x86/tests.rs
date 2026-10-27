@@ -2078,6 +2078,60 @@ fn nop_slide_1500_and_20000_call_sites_equal_lab_without_a_cut() {
     }
 }
 
+/// Part 3 (r6b): discovery applies the three calibrated library-only limits
+/// and names each in PE0370. The fixtures above cross each one at an
+/// injected value: `slide_work_cut_is_local_and_preserves_the_settled_start`
+/// (instruction visits),
+/// `independent_relation_cut_preserves_an_earlier_complete_decision`
+/// (relation visits) and
+/// `relation_storage_cut_is_local_in_entry_units` (relation entries).
+#[test]
+fn the_calibrated_library_limits_are_applied_and_named() {
+    let work = Work::new();
+    assert_eq!(
+        (
+            work.instruction_limit,
+            work.relation_limit,
+            work.entry_limit
+        ),
+        (
+            crate::limits::MAX_X86_DISCOVERY_VISITS,
+            crate::limits::MAX_X86_RELATION_VISITS,
+            crate::limits::MAX_X86_RELATION_ENTRIES
+        )
+    );
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1200, &[0xc3]);
+    let out = f.run(&[0x1000]);
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    for (name, limit) in [
+        (
+            "MAX_X86_DISCOVERY_VISITS",
+            crate::limits::MAX_X86_DISCOVERY_VISITS,
+        ),
+        (
+            "MAX_X86_RELATION_VISITS",
+            crate::limits::MAX_X86_RELATION_VISITS,
+        ),
+        (
+            "MAX_X86_RELATION_ENTRIES",
+            crate::limits::MAX_X86_RELATION_ENTRIES,
+        ),
+    ] {
+        assert!(summary.contains(&format!("{name}={limit}:")), "{summary}");
+        assert_eq!(
+            out.usage
+                .bounds
+                .values()
+                .filter(|b| b.limit == limit)
+                .count(),
+            1
+        );
+    }
+}
+
 #[test]
 fn exact_independent_budget_use_is_not_reported_as_a_cut() {
     let work = Work {

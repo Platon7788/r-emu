@@ -1478,8 +1478,8 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 //
 // Every structure x86 discovery retains, with its bytes per unit, what bounds
 // its count, and the ceiling that bound implies at the limits below. V is
-// MAX_X86_DISCOVERY_VISITS (332,869,896), E MAX_X86_RELATION_ENTRIES
-// (69,671,972), C MAX_FUNCTION_CANDIDATES (1,048,576 nodes), X the image's
+// MAX_X86_DISCOVERY_VISITS (333,000,000), E MAX_X86_RELATION_ENTRIES
+// (70,000,000), C MAX_FUNCTION_CANDIDATES (1,048,576 nodes), X the image's
 // present executable bytes. For scale: the single-threaded chrome.dll x86 map
 // build peaks at about 2.0 GB private (normal padding, 2026-10-27), with 42.3M
 // decode entries, 513k decode pages, 550k bodies, 3.5M proposals and 30.7M
@@ -1527,22 +1527,31 @@ pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 // these ceilings, is what holds the measured peak.
 
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
-/// The measured I386 development peak was 83,217,474 visits;
-/// four times that peak leaves a measured margin without changing shared
+/// `measured:` 2026-10-27 at commit 02b55dd2, over all 138 development x86
+/// rows (Chromium, ByteWeight, Conti): peak 83,217,474 visits, on
+/// `chromium/random-padding/x86/chrome.dll`. Four times that peak, rounded
+/// up to a whole million, leaves a measured margin without changing shared
 /// decode charges. A cut preserves completed decisions and names unfinished
-/// work NotJudged. Enforced by `function_map/x86.rs`.
-pub const MAX_X86_DISCOVERY_VISITS: u64 = 332_869_896;
-/// Per-image relation-entry visits through implicit adjacency and dispatch
-/// slots. Four times the measured development peak (2,504,027,706)
-/// bounds repeated queries independently of decoded bytes. A cut is local.
-/// Enforced by `function_map/x86.rs` and its `relations` module.
-pub const MAX_X86_RELATION_VISITS: u64 = 10_016_110_824;
-/// Peak stored owner intervals, strong instruction group members and reverse
-/// group links. Four times the measured development peak (17,417,993
-/// entries); units are retained entries, never decode bytes or expanded pairs.
-/// Admission is checked before allocation; a cut preserves prior judgements.
-/// Enforced by `function_map/x86/relations.rs`.
-pub const MAX_X86_RELATION_ENTRIES: u64 = 69_671_972;
+/// work NotJudged (PE0370). Enforced by `function_map/x86.rs`.
+pub const MAX_X86_DISCOVERY_VISITS: u64 = 333_000_000;
+/// Per-image relation-entry visits through implicit adjacency, dispatch
+/// slots and pushed funclet targets. `measured:` 2026-10-27 at commit
+/// 02b55dd2, over all 138 development x86 rows: peak 70,277,339 visits, on
+/// `chromium/random-padding/x86/chrome.dll`. Four times that peak, rounded
+/// up to a whole million, bounds repeated queries independently of decoded
+/// bytes. A cut is local and named (PE0370). Enforced by
+/// `function_map/x86.rs` and its `relations` module.
+pub const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
+/// Peak stored containment rows: owner geometry, chain rows, spans and
+/// conflicts (review M3: support storage and walk buffers are not counted;
+/// see the memory statement above). `measured:` 2026-10-27 at commit
+/// 02b55dd2, over all 138 development x86 rows: peak 17,417,993 entries, on
+/// `chromium/random-padding/x86/chrome.dll`. Four times that peak, rounded
+/// up to a whole million; units are retained entries, never decode bytes or
+/// expanded pairs. Admission is checked before allocation; a cut preserves
+/// prior judgements and is named (PE0370). Enforced by
+/// `function_map/x86/relations.rs`.
+pub const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 
 // -- The virtual-call query (task P4) ----------------------------------------
 
