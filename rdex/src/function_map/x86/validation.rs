@@ -39,6 +39,11 @@ pub(super) struct RoundTrace {
     pub scope_cut: bool,
     /// Every body's first bad instruction, cut flag and highest covered end.
     pub bodies: BTreeMap<u32, (Option<u32>, bool, u32)>,
+    /// Bytes held by the dispatch cache and the walk stack at the boundary.
+    pub dispatch_bytes: usize,
+    /// Distinct indirect jumps and dispatch slots cached at the boundary.
+    pub jumps: usize,
+    pub slots: usize,
 }
 #[cfg(test)]
 std::thread_local! {
@@ -96,6 +101,9 @@ pub(super) fn record(e: &Engine<'_, '_, '_>, pending: &[u32]) {
                         (at, (b.bad, b.cut, end))
                     })
                     .collect(),
+                dispatch_bytes: e.retained_dispatch_bytes(),
+                jumps: e.jumps.len(),
+                slots: e.tables.len(),
             });
         }
     });

@@ -1701,6 +1701,49 @@ fn overlapping_table_starts_share_slot_cache_reads() {
     );
 }
 
+/// Review H1: many distinct indirect jumps through one long table hold one
+/// fixed-size cache entry each; the table's targets are held once, in the
+/// slot cache, and every later visit replays them from it.
+#[test]
+fn many_jumps_through_one_table_retain_no_per_jump_targets() {
+    const JUMPS: u32 = 64;
+    const ENTRIES: u32 = 1023;
+    let mut f = Fixture::new();
+    f.data.resize(0x2000, 0);
+    for k in 0..JUMPS {
+        let at = 0x1800 + 8 * k;
+        f.put(at, &[0xff, 0x24, 0x85]);
+        f.ptr(at + 3, 0x4000);
+        // The calls make every jump a walked start of its own (a replay in
+        // round 2); the branches read each table first in round 1.
+        f.branch(0x1000 + 5 * k, 0xe8, at);
+        f.put(0x1600 + 6 * k, &[0x0f, 0x84]);
+        f.put(
+            0x1602 + 6 * k,
+            &at.wrapping_sub(0x1606 + 6 * k).to_le_bytes(),
+        );
+    }
+    f.put(0x1000 + 5 * JUMPS, &[0xc3]);
+    f.put(0x1600 + 6 * JUMPS, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    for n in 0..ENTRIES {
+        f.ptr(0x4000 + 4 * n, 0x1400);
+    }
+    let ((), trace) = validation::capture(|| {
+        compare_lab(&f, &[0x1000, 0x1600], None, 0);
+    });
+    let last = trace.last().expect("rounds");
+    assert_eq!(last.jumps, JUMPS as usize);
+    assert!(last.slots > ENTRIES as usize, "every slot and the terminator");
+    let per_jump_copies = (JUMPS * ENTRIES * 4) as usize;
+    let bound = JUMPS as usize * 64 + WALK_PENDING_RETAINED * 8;
+    assert!(
+        last.dispatch_bytes <= bound && bound < per_jump_copies / 4,
+        "dispatch cache holds {} bytes; per-jump target copies would be {per_jump_copies}",
+        last.dispatch_bytes
+    );
+}
+
 #[test]
 fn independent_relation_cut_preserves_an_earlier_complete_decision() {
     let mut f = Fixture::new();

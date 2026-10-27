@@ -414,17 +414,26 @@ fn by_stage(
         .collect()
 }
 
-/// A dispatch table read through one indirect jump: its code-pointer prefix
-/// in slot order, complete once a read stopped at a non-pointer slot, an
-/// overflow or the 1024-entry allowance (never at a local cut).
-#[cfg_attr(any(test, rdex_x86_validation), derive(Clone))]
+/// A dispatch table read through one indirect jump: the length of its
+/// code-pointer prefix, complete once a read stopped at a non-pointer slot,
+/// an overflow or the 1024-entry allowance (never at a local cut). The
+/// targets themselves are not copied per jump: every slot of a complete
+/// prefix, and its terminating read, is held once in `Engine::tables`,
+/// which a replay reads. 12 bytes per distinct indirect jump visited, and
+/// `Copy`, so it cannot own heap storage.
+#[derive(Clone, Copy)]
 struct Jump {
     table: u32,
-    targets: Vec<u32>,
+    /// Entries in the complete prefix; meaningful once `complete`.
+    len: u32,
     complete: bool,
     /// Complete with 1024 entries and a further code pointer: the table cut.
     cut_next: bool,
 }
+/// Retained capacity of the reused walk stack between walks: 8 bytes per
+/// entry, so at most 32 KiB is kept. A walk that grew the stack further
+/// releases the excess when it finishes.
+const WALK_PENDING_RETAINED: usize = 4096;
 
 pub(super) struct Output {
     pub accepted: Vec<(u32, u32)>,
@@ -459,7 +468,8 @@ struct Engine<'a, 'c, 'p> {
     judgement: Judgement,
     /// R4 entry membership, charges and immutable verdicts.
     entries: r4::Entries,
-    /// Reused walk stack: (address, tail, weak, after-call, strong).
+    /// Reused walk stack: (address, tail, weak, after-call, strong). Its
+    /// capacity kept between walks is at most `WALK_PENDING_RETAINED`.
     walk_pending: Vec<(u32, bool, bool, bool, bool)>,
     /// Reused dense instruction geometry; duplicate path flags merge at publication.
     walk_geometry: Vec<(u32, u8)>,
@@ -489,9 +499,9 @@ struct Engine<'a, 'c, 'p> {
     /// Slot-address cache shared by overlapping dispatch tables.
     tables: AddressMap<Option<u32>>,
     /// Per indirect-jump instruction: its dispatch table and that table's
-    /// read prefix, so a later visit replays it without re-reading slots.
-    /// One entry per distinct indirect jump visited; at most 1024 targets
-    /// (4 bytes each) per entry, as already read through `tables`.
+    /// prefix length, so a later visit replays it through `tables` without
+    /// re-reading the image. One fixed-size entry per distinct indirect
+    /// jump visited, whatever its table's length.
     jumps: AddressMap<Option<Jump>>,
     /// The last stored image piece a decode read through: its RVA range and
     /// a decoder over exactly its bytes.
@@ -755,12 +765,13 @@ impl<'a> Engine<'a, '_, '_> {
     /// Follow one dispatch table: one stride tick and one relation unit per
     /// slot iteration, the terminating read included, exactly as the first
     /// read. A complete prefix is replayed without reading slots again; its
-    /// slots were all published to `table_slots` by that first read.
+    /// slots were all published to `table_slots` by that first read, and
+    /// their targets are read back from the slot cache `tables`.
     /// Returns the entries followed and whether a local bound stopped it.
     fn dispatch(&mut self, jump: &mut Jump, mut push: impl FnMut(u32)) -> (usize, bool) {
         let mut entries = 0;
         if jump.complete {
-            let len = jump.targets.len();
+            let len = jump.len as usize;
             let iterations = if len < MAX_X86_JUMP_TABLE_ENTRIES {
                 len + 1
             } else {
@@ -770,9 +781,16 @@ impl<'a> Engine<'a, '_, '_> {
                 if self.stride.tick() || !self.work.relation() {
                     return (entries, true);
                 }
-                let Some(&target) = jump.targets.get(n) else {
+                if n == len {
                     break;
-                };
+                }
+                // Slot n < len was read as a code pointer by the complete
+                // read, which stored it in `tables`; nothing removes it.
+                let target = jump
+                    .table
+                    .checked_add(4 * n as u32)
+                    .and_then(|slot| self.tables.get(&slot).copied().flatten())
+                    .expect("a complete prefix's slots are cached");
                 entries += 1;
                 push(target);
             }
@@ -800,12 +818,10 @@ impl<'a> Engine<'a, '_, '_> {
             if self.table_slots.insert(slot) {
                 self.judgement.data_slots.push(slot);
             }
-            if jump.targets.len() == n {
-                jump.targets.push(target);
-            }
             push(target);
         }
         jump.complete = true;
+        jump.len = entries as u32;
         jump.cut_next = entries == MAX_X86_JUMP_TABLE_ENTRIES
             && table.checked_add(4 * entries as u32).is_some_and(|slot| {
                 self.reloc.contains(&slot)
@@ -1340,13 +1356,13 @@ impl<'a> Engine<'a, '_, '_> {
                                 at,
                                 table.map(|table| Jump {
                                     table,
-                                    targets: Vec::new(),
+                                    len: 0,
                                     complete: false,
                                     cut_next: false,
                                 }),
                             );
                         }
-                        if let Some(mut jump) = self.jumps.get_mut(&at).and_then(Option::take) {
+                        if let Some(Some(mut jump)) = self.jumps.get(&at).copied() {
                             let (entries, cut) = self.dispatch(&mut jump, |target| {
                                 pending.push((target, false, weak, after_call, false));
                             });
@@ -1420,9 +1436,19 @@ impl<'a> Engine<'a, '_, '_> {
         }
         geometry.clear();
         self.walk_geometry = geometry;
+        pending.clear();
+        pending.shrink_to(WALK_PENDING_RETAINED);
         self.walk_pending = pending;
         self.profile.part("w_tail", &mut pc);
         body
+    }
+
+    /// Bytes held by the per-jump dispatch cache and the reused walk stack.
+    /// `Jump` is `Copy`, so the map's own table is all the jumps hold.
+    #[cfg(test)]
+    fn retained_dispatch_bytes(&self) -> usize {
+        self.jumps.capacity() * std::mem::size_of::<(u32, Option<Jump>)>()
+            + self.walk_pending.capacity() * std::mem::size_of::<(u32, bool, bool, bool, bool)>()
     }
 
     #[cfg(any(test, rdex_x86_validation))]
