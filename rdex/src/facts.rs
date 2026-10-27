@@ -513,8 +513,8 @@
 /// what each version changed.
 ///
 /// To hear about every such change at one line of your build:
-/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 29);`.
-pub const FACTS_VERSION: u32 = 29;
+/// `const _: () = assert!(rdex::facts::FACTS_VERSION == 30);`.
+pub const FACTS_VERSION: u32 = 30;
 
 // ── PE image: a file, its sections, as memory, a mapped one's headers ──────
 pub use crate::limits::{MAX_IMAGE_SIZE, MAX_PDATA_FILLER_RUN};
@@ -865,13 +865,16 @@ pub use crate::winapi::{
 #[cfg(feature = "oracle")]
 pub use crate::function_probe::{probe_function, probe_function_with};
 
-// X86 discovery reason vocabulary and diagnostics (version bumps at integration).
+// X86 discovery (FACTS 30): its refusal reasons, its diagnostics, its shared
+// ceilings, and the build accounting a map keeps when its options ask for it
+// (`FunctionMapOptions::with_x86_discovery_trace`), which
+// `FunctionMap::x86_discovery_trace` returns.
 pub use crate::diagnostics::{
     X86_DISCOVERY_NO_RELOCATIONS, X86_DISCOVERY_SUMMARY, X86_JUMP_TABLE_CEILING,
     X86_PROMOTION_DEMOTED, X86_PROMOTION_ROUNDS_CEILING, X86_SCOPE_TABLE_READ,
     X86_SCOPE_TABLE_REFUSED,
 };
-pub use crate::function_map::CandidateReason;
+pub use crate::function_map::{CandidateReason, DiscoveryBound, X86DiscoveryTrace};
 pub use crate::limits::{
     MAX_X86_JUMP_TABLE_ENTRIES, MAX_X86_PROMOTION_ROUNDS, MAX_X86_SCOPE_RECORDS,
 };

@@ -903,3 +903,19 @@ baseline: 28b6c709e7c048886b385871f7d08f6d1872ca1e
 + winapi::ProbeHandlerRun
 + winapi::ShimRefusalReason
 + winapi::UnsupportedInstructionKind
+
+version 30 additive 2026-10-27 (task X86-RECALL: x86 structural direct-call discovery, on by default, with FunctionMapOptions::without_x86_discovery as the way back to FACTS 29's map; its refusal reasons, its diagnostics PE0370-PE0376, its shared ceilings and its build accounting; unpublished)
+baseline: 28b6c709e7c048886b385871f7d08f6d1872ca1e
++ diagnostics::X86_DISCOVERY_NO_RELOCATIONS
++ diagnostics::X86_DISCOVERY_SUMMARY
++ diagnostics::X86_JUMP_TABLE_CEILING
++ diagnostics::X86_PROMOTION_DEMOTED
++ diagnostics::X86_PROMOTION_ROUNDS_CEILING
++ diagnostics::X86_SCOPE_TABLE_READ
++ diagnostics::X86_SCOPE_TABLE_REFUSED
++ function_map::CandidateReason
++ function_map::DiscoveryBound
++ function_map::X86DiscoveryTrace
++ limits::MAX_X86_JUMP_TABLE_ENTRIES
++ limits::MAX_X86_PROMOTION_ROUNDS
++ limits::MAX_X86_SCOPE_RECORDS
