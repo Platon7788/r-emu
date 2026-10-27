@@ -291,7 +291,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86/levels.rs",
         "a.len() + b.len()",
         1,
-        "merging two sorted index levels already held in memory: exactly their combined rows, each a strong instruction or span of a retained body charged to the relation-entry bound; no PE-declared count (S2b r6a)",
+        "merging two sorted index levels already held in memory: exactly their combined rows, each a strong instruction or span of a retained body charged to the relation-entry bound; no PE-declared count. While a merge into the base runs, the old base and the merged copy are both held, so the index transiently holds up to twice its charged rows (S2b r6a, r6a2)",
     ),
     (
         "function_map/x86/relations.rs",

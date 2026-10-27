@@ -97,6 +97,50 @@ fn seek(level: &[Group], from: usize, key: u32) -> usize {
     let hi = (lo + step).min(level.len());
     lo + level[lo..hi].partition_point(|g| g.at < key)
 }
+/// Visit every distinct instruction start in `[lo, hi)` once, in address
+/// order, whichever level or levels hold it: a start held by both levels is
+/// one visit, so the caller's charges do not depend on how rows are split
+/// between them. `cursors` move forward only, so successive calls must not
+/// lower `lo`. False once `visit` refuses.
+fn starts_in(
+    levels: [&[Group]; 2],
+    cursors: &mut [usize; 2],
+    lo: u32,
+    hi: u32,
+    mut visit: impl FnMut(u32) -> bool,
+) -> bool {
+    for (level, cursor) in levels.iter().zip(cursors.iter_mut()) {
+        *cursor = seek(level, *cursor, lo);
+    }
+    let [mut a, mut b] = *cursors;
+    let mut last = None;
+    loop {
+        let x = levels[0].get(a).map(|g| g.at).filter(|&at| at < hi);
+        let y = levels[1].get(b).map(|g| g.at).filter(|&at| at < hi);
+        let at = match (x, y) {
+            (Some(x), Some(y)) if x <= y => {
+                a += 1;
+                x
+            }
+            (_, Some(y)) => {
+                b += 1;
+                y
+            }
+            (Some(x), None) => {
+                a += 1;
+                x
+            }
+            (None, None) => return true,
+        };
+        if last == Some(at) {
+            continue;
+        }
+        last = Some(at);
+        if !visit(at) {
+            return false;
+        }
+    }
+}
 /// Sort and join overlapping or touching runs in place.
 fn merge_in_place(runs: &mut Vec<(u32, u32)>) {
     runs.sort_unstable();
@@ -411,28 +455,26 @@ impl<'c, 'p> Relations<'c, 'p> {
                 row.at.saturating_add(1),
                 row.at.saturating_add(u32::from(row.len)),
             );
-            for (level, cursor) in self.groups.levels().into_iter().zip(&mut cursors) {
-                *cursor = seek(level, *cursor, lo);
-                let mut last = None;
-                for g in level[*cursor..].iter().take_while(|g| g.at < hi) {
-                    if last == Some(g.at) {
-                        continue;
-                    }
-                    last = Some(g.at);
-                    if stride.tick() || !self.work.relation() {
-                        return;
-                    }
-                    // Reserve both the staged pair and its eventual retained
-                    // copy before growing this temporary join output.
-                    if !self.work.entry(
-                        self.stored_entries
-                            .saturating_add(additions.len().saturating_mul(2))
-                            .saturating_add(1),
-                    ) {
-                        return;
-                    }
-                    additions.push((row.owner, g.at));
+            let work = &self.work;
+            let stored = self.stored_entries;
+            let joined = starts_in(self.groups.levels(), &mut cursors, lo, hi, |at| {
+                if stride.tick() || !work.relation() {
+                    return false;
                 }
+                // Reserve both the staged pair and its eventual retained
+                // copy before growing this temporary join output.
+                if !work.entry(
+                    stored
+                        .saturating_add(additions.len().saturating_mul(2))
+                        .saturating_add(1),
+                ) {
+                    return false;
+                }
+                additions.push((row.owner, at));
+                true
+            });
+            if !joined {
+                return;
             }
         }
         let mut cursors = [0usize; 2];
@@ -984,5 +1026,56 @@ pub(super) fn select_counted<G: Graph>(
         pending: remaining,
         scc_used: limit - work,
         scc_limit: limit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Review L3 and finding 5: both index levels populated, with one
+    /// address held by a base of eight rows and by a one-row delta. Queries
+    /// see all nine owners; the join visits, and so charges, the address once.
+    #[test]
+    fn a_start_in_both_levels_is_joined_and_charged_once() {
+        let mut groups = Groups::default();
+        let base: Vec<Group> = (1..=8)
+            .map(|owner| Group {
+                at: 0x100,
+                owner,
+                len: 1,
+            })
+            .collect();
+        groups.add(&base);
+        groups.add(&[Group {
+            at: 0x100,
+            owner: 9,
+            len: 1,
+        }]);
+        let [first, second] = groups.levels();
+        assert_eq!((first.len(), second.len()), (8, 1), "both levels populated");
+        assert_eq!(
+            groups.group(0x100).map(|g| g.owner).collect::<Vec<_>>(),
+            (1..=9).collect::<Vec<_>>()
+        );
+        assert!(groups.contains(0x100, 9) && groups.contains(0x100, 1));
+        assert!(!groups.contains(0x100, 10) && !groups.contains(0x101, 9));
+        let mut visits = Vec::new();
+        let mut cursors = [0; 2];
+        assert!(starts_in(
+            groups.levels(),
+            &mut cursors,
+            0xff,
+            0x103,
+            |at| {
+                visits.push(at);
+                true
+            }
+        ));
+        assert_eq!(visits, vec![0x100], "one visit for one address");
+        // A refusal stops the sweep at once.
+        let mut cursors = [0; 2];
+        assert!(!starts_in(groups.levels(), &mut cursors, 0, 0x200, |_| {
+            false
+        }));
     }
 }

@@ -4,6 +4,9 @@
 //! that adds a few instructions moves O(delta) words rather than the whole
 //! index, and every element is copied O(log N) times over a whole build.
 //! Queries read both levels; no answer depends on which level holds a row.
+//! A merge into the base builds the new base beside the old one, so for its
+//! duration the index holds up to twice its rows, which are each charged
+//! once to the relation-entry bound.
 
 /// One strong instruction start of one owner: 12 bytes. Rows are bounded by
 /// the strong instructions of retained bodies, which the instruction-work
