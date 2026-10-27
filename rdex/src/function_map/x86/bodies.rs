@@ -204,29 +204,40 @@ impl Bodies {
         self.runs.push(Run { lo, hi, tail, weak });
         true
     }
-    /// Add the open body's next instruction, in address order; growth as
-    /// [`cover`](Self::cover)'s.
-    pub fn push(&mut self, at: u32, flags: u8, hold: impl FnOnce(u64, u64) -> bool) -> bool {
-        let starts = grown(self.starts.len(), self.starts.capacity());
-        let flag_bytes = grown(self.flags.len(), self.flags.capacity());
-        if starts != self.starts.capacity() || flag_bytes != self.flags.capacity() {
-            let next = [
-                self.runs.capacity(),
-                starts,
-                flag_bytes,
-                self.records.capacity(),
-                self.by_node.capacity(),
-            ];
-            let bytes = self.held_with(next);
-            if !hold(self.during(next, bytes), bytes) {
-                return false;
-            }
-            self.starts.reserve_exact(starts - self.starts.len());
-            self.flags.reserve_exact(flag_bytes - self.flags.len());
+    /// Room for the open body's `n` instructions, made once per body (C1c
+    /// part 1): growth as [`cover`](Self::cover)'s, to twice the capacity
+    /// or to fit them; `false`, and nothing grown, when `hold` refuses.
+    pub fn room(&mut self, n: usize, hold: impl FnOnce(u64, u64) -> bool) -> bool {
+        if self.starts.capacity() - self.starts.len() >= n
+            && self.flags.capacity() - self.flags.len() >= n
+        {
+            return true;
         }
+        let fit = |len: usize, capacity: usize| (capacity * 2).max(len + n).max(4);
+        let starts = fit(self.starts.len(), self.starts.capacity());
+        let flag_bytes = fit(self.flags.len(), self.flags.capacity());
+        let next = [
+            self.runs.capacity(),
+            starts,
+            flag_bytes,
+            self.records.capacity(),
+            self.by_node.capacity(),
+        ];
+        let bytes = self.held_with(next);
+        if !hold(self.during(next, bytes), bytes) {
+            return false;
+        }
+        self.starts.reserve_exact(starts - self.starts.len());
+        self.flags.reserve_exact(flag_bytes - self.flags.len());
+        true
+    }
+    /// Add the open body's next instruction, in address order, into the
+    /// room [`room`](Self::room) made.
+    pub fn push_reserved(&mut self, at: u32, flags: u8) {
+        debug_assert!(self.starts.len() < self.starts.capacity());
+        debug_assert!(self.flags.len() < self.flags.capacity());
         self.starts.push(at);
         self.flags.push(flags);
-        true
     }
     /// Whether node `node` has a body.
     pub fn walked(&self, node: usize) -> bool {
@@ -383,10 +394,11 @@ mod tests {
                 );
                 let covered = bodies.capacities();
                 let mut pushed = None;
-                assert!(bodies.push(at, 0x11, |during, after| {
+                assert!(bodies.room(1, |during, after| {
                     pushed = Some((during, after));
                     true
                 }));
+                bodies.push_reserved(at, 0x11);
                 let now = bodies.capacities();
                 assert_eq!(pushed.is_some(), now != covered);
                 for (asked, old, now) in [(asked, old, covered), (pushed, covered, now)] {

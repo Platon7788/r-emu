@@ -289,21 +289,15 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "function_map/x86/levels.rs",
-        "capacity - self.heads.len()",
+        "first - head.len()",
         1,
-        "the owner chains' head per decode entry, grown to the decode cache's entries already held or to twice its capacity (C1b: amortized doubling), and charged to the retained-bytes ceiling first, old and new arrays both while the copy runs; no PE-declared count (S2b r6a2, C1, C1b)",
+        "the owner chains' first head chunk, one head per decode entry the cache already holds, doubling up to a whole chunk of HEAD_CHUNK heads, charged to the retained-bytes ceiling first, old and new blocks both while the copy runs; every further chunk is a constant HEAD_CHUNK block; no PE-declared count (S2b r6a2, C1, C1b, C1c)",
     ),
     (
         "function_map/x86/levels.rs",
-        "capacity - self.lens.len()",
+        "in_first",
         1,
-        "the owner chains' instruction length per decode entry, as its head (S2b r6a2, C1, C1b)",
-    ),
-    (
-        "function_map/x86/levels.rs",
-        "to",
-        2,
-        "the head and length arrays filled to the size reserved just above (C1)",
+        "the first head chunk filled to the decode entries it covers, within the room reserved just above (C1c)",
     ),
     (
         "function_map/x86/bodies.rs",
@@ -315,13 +309,13 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86/bodies.rs",
         "starts - self.starts.len()",
         1,
-        "the body arena's instruction starts doubled from their own length, as its runs (C1 part 2)",
+        "the body arena's instruction starts doubled from their own length, or grown to fit a walked body's instructions (one per fresh instruction of the walk, at most MAX_FUNCTION_DECODE_BYTES), once per body, after the retained-bytes ceiling admitted it (C1 part 2, C1c)",
     ),
     (
         "function_map/x86/bodies.rs",
         "flag_bytes - self.flags.len()",
         1,
-        "the body arena's instruction flags doubled from their own length, as its runs (C1 part 2)",
+        "the body arena's instruction flags, as its starts (C1 part 2, C1c)",
     ),
     (
         "function_map/x86/bodies.rs",
@@ -375,7 +369,7 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86/relations.rs",
         "capacity - list.len()",
         1,
-        "a sync's staging list (rows, starts, spans or joined pairs it has already made from retained bodies) doubling, charged to the retained-bytes ceiling first with its old and new blocks both held during the copy (C1b); no PE-declared count",
+        "a sync's staging list (rows, starts, spans or joined pairs it has already made from retained bodies) doubling, or grown to fit one retained owner's strong rows or spans, already counted from its body (C1c), charged to the retained-bytes ceiling first with its old and new blocks both held during the copy (C1b); no PE-declared count",
     ),
     (
         "function_map/x86/relations.rs",

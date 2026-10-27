@@ -1,7 +1,7 @@
 //! Implicit containment graph. Range edges and shared instruction groups keep
 //! storage linear in owner geometry and instruction visits, even on nop slides.
 use super::bodies::BodyRef;
-use super::levels::{Chains, Spans};
+use super::levels::{self, Chains, Spans};
 use super::*;
 
 /// Where the index reads walked bodies from, by start address.
@@ -109,13 +109,11 @@ const BACK_KEY_FIRST: u64 =
     btree_first(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0);
 const BACK_KEY_MORE: u64 = btree_more(4, std::mem::size_of::<BTreeSet<u32>>()) + btree_first(4, 0);
 const BACK_OWNER_MORE: u64 = btree_more(4, 0);
-/// The chain-head arrays at `slots` slots: a 4-byte head and a length each.
-fn heads_bytes(slots: usize) -> u64 {
-    if slots == 0 {
-        0
-    } else {
-        heap_block(slots * 4) + heap_block(slots)
-    }
+/// The chain-head blocks `(first chunk's capacity, further chunks)`: a
+/// 4-byte head per slot, each chunk a heap block (C1c part 1).
+fn heads_bytes((first, more): (usize, usize)) -> u64 {
+    let first = if first == 0 { 0 } else { heap_block(first * 4) };
+    first + more as u64 * heap_block(levels::HEAD_CHUNK * 4)
 }
 /// The containment index's retained-bytes term (C1 part 2, C1b part 2), as
 /// running sums, so each charge is constant time.
@@ -150,11 +148,15 @@ impl Charge {
             },
         )
     }
-    /// Room for one more element in a sync's staging list: a full list
-    /// doubles only once the ceiling admits its old and new blocks
-    /// together, then counts the new one alone.
+    /// Room for one more element in a sync's staging list.
     fn stage<T>(&mut self, work: &Work, list: &mut Vec<T>) -> bool {
-        if list.len() < list.capacity() {
+        self.stage_room(work, list, 1)
+    }
+    /// Room for `n` more elements in a sync's staging list: a list without
+    /// it doubles, or grows to fit them, only once the ceiling admits its
+    /// old and new blocks together, then counts the new one alone.
+    fn stage_room<T>(&mut self, work: &Work, list: &mut Vec<T>, n: usize) -> bool {
+        if list.capacity() - list.len() >= n {
             return true;
         }
         let size = std::mem::size_of::<T>();
@@ -163,7 +165,7 @@ impl Charge {
         } else {
             heap_block(list.capacity() * size)
         };
-        let capacity = (list.capacity() * 2).max(4);
+        let capacity = (list.capacity() * 2).max(list.len() + n).max(4);
         let new = heap_block(capacity * size);
         let during = Charge {
             staged: self.staged + new,
@@ -316,10 +318,12 @@ impl<'c, 'p> Relations<'c, 'p> {
         let rows: BTreeMap<_, _> = nodes.rows().map(|(&at, n)| (at, n)).collect();
         let changes: Vec<_> = rows.keys().chain(self.active.iter()).copied().collect();
         let mut ids = std::mem::take(&mut self.ids);
-        // A walk made these entries in discovery; marking makes none.
+        // A walk made and decoded these entries in discovery; marking makes
+        // none, and the joins read each one's length from it.
         for body in bodies.values() {
-            for (at, _) in body.view().strong() {
-                ids.id(at);
+            for (at, flags) in body.view().strong() {
+                let id = ids.id(at);
+                ids.set_len(id, flags & 15);
             }
         }
         self.sync_diff(|at| rows.get(&at).copied(), bodies, &changes, &mut ids);
@@ -413,6 +417,11 @@ impl<'c, 'p> Relations<'c, 'p> {
         let mut added_ranges = Vec::new();
         candidates.sort_unstable();
         candidates.dedup();
+        // C1c part 1: a head for every decode entry, made once per sync
+        // before any row links (the cache makes no entry during a sync).
+        if !candidates.is_empty() && !self.grow_heads(ids.len()) {
+            return;
+        }
         for owner in candidates {
             // Every candidate was chosen for having a body (C1 finding 1:
             // broken, a named local cut, and this sync is not kept).
@@ -486,9 +495,18 @@ impl<'c, 'p> Relations<'c, 'p> {
             spans.clear();
             spans.extend_from_slice(&inside);
             let count = body.strong().count();
+            // The rows this owner links: its strong instructions (a test
+            // fixture's own strong subset may hold a weak one).
+            let linked = body
+                .strong()
+                .filter(|&(_, flags)| flags & 0x10 != 0)
+                .count();
             // C1 part 2: the owner's record, before anything of it is made
             // (C1b part 2: with its inside runs, already made in a block of
-            // their capacity, and its strong copy, made next).
+            // their capacity, and its strong copy, made next). C1c part 1:
+            // its chain rows and their room in the staging lists too, in one
+            // charge per owner, so a bound that binds cuts before the owner
+            // rather than inside it.
             let record = if self.owners.is_empty() {
                 OWNER_FIRST
             } else {
@@ -496,8 +514,13 @@ impl<'c, 'p> Relations<'c, 'p> {
             };
             let more = record
                 + inside.capacity() as u64 * INSIDE_RUN_BYTES
-                + count as u64 * STRONG_COPY_BYTES;
-            if !self.charge.rows(&self.work, more) {
+                + count as u64 * STRONG_COPY_BYTES
+                + linked as u64 * CHAIN_BYTES;
+            if (linked != 0 && !self.work.entry(self.stored_entries + linked - 1))
+                || !self.charge.rows(&self.work, more)
+                || !self.charge.stage_room(&self.work, &mut new_rows, linked)
+                || !self.charge.stage_room(&self.work, &mut new_starts, linked)
+            {
                 return;
             }
             let mut instructions = Instructions {
@@ -514,9 +537,6 @@ impl<'c, 'p> Relations<'c, 'p> {
                 let len = flags & 15;
                 instructions.starts.push(at);
                 instructions.flags.push(len);
-                if !self.work.entry(self.stored_entries) {
-                    return;
-                }
                 // Linked at once: the joins below read every row of this
                 // round, and a start no owner held before is a new start.
                 let Some((id, fresh)) = self
@@ -525,35 +545,7 @@ impl<'c, 'p> Relations<'c, 'p> {
                 else {
                     return;
                 };
-                // C1b part 2: while the head arrays grow, the old and the
-                // new ones are both held.
-                let now = self.chains.heads_capacity();
-                let after = self.chains.heads_after(id, ids.len());
-                let grown = heads_bytes(after);
-                let heads = if after == now {
-                    grown
-                } else {
-                    grown + heads_bytes(now)
-                };
-                let next = Charge {
-                    heads,
-                    rows: self.charge.rows + CHAIN_BYTES,
-                    ..self.charge
-                };
-                if !self.charge.set(&self.work, next)
-                    || !self.charge.stage(&self.work, &mut new_rows)
-                    || (fresh && !self.charge.stage(&self.work, &mut new_starts))
-                {
-                    return;
-                }
-                self.chains.link(id, ids.len(), owner, len);
-                if after != now {
-                    let next = Charge {
-                        heads: grown,
-                        ..self.charge
-                    };
-                    self.charge.set(&self.work, next);
-                }
+                self.chains.link(id, owner);
                 if fresh {
                     new_starts.push((at, id));
                 }
@@ -564,15 +556,18 @@ impl<'c, 'p> Relations<'c, 'p> {
                 }
             }
             merge_in_place(&mut spans);
-            // Each span is counted before its copy is made (C1b part 2).
+            // Each span is counted before its copy is made (C1b part 2), all
+            // of an owner's in one charge (C1c part 1).
+            let n = spans.len();
+            if n != 0
+                && (!self.work.entry(self.stored_entries + n - 1)
+                    || !self.charge.rows(&self.work, n as u64 * SPAN_BYTES)
+                    || !self.charge.stage_room(&self.work, &mut added_ranges, n))
+            {
+                return;
+            }
             for &(lo, hi) in &spans {
                 if stride.tick() {
-                    return;
-                }
-                if !self.work.entry(self.stored_entries)
-                    || !self.charge.rows(&self.work, SPAN_BYTES)
-                    || !self.charge.stage(&self.work, &mut added_ranges)
-                {
                     return;
                 }
                 added_ranges.push((lo, hi, owner));
@@ -640,13 +635,16 @@ impl<'c, 'p> Relations<'c, 'p> {
             while mask != 0 {
                 let before = lo + mask.trailing_zeros();
                 mask &= mask - 1;
-                let Some(id) = self
-                    .work
-                    .found(ids.find(before), Invariant::OuterStartEntry)
-                else {
+                // The instruction's length is its decode entry's (C1c part
+                // 1): every marked start was walked, so it was decoded.
+                let Some((id, len)) = self.work.found(
+                    ids.find(before)
+                        .and_then(|id| ids.known(id).map(|facts| (id, facts.len()))),
+                    Invariant::OuterStartEntry,
+                ) else {
                     return;
                 };
-                if bad >= before.saturating_add(u32::from(self.chains.len_at(id))) {
+                if bad >= before.saturating_add(len as u32) {
                     continue;
                 }
                 let (work, stored, charge) = (&self.work, self.stored_entries, &mut self.charge);
@@ -708,6 +706,34 @@ impl<'c, 'p> Relations<'c, 'p> {
         }
         added_ranges.sort_unstable();
         self.spans.add(&added_ranges);
+    }
+    /// Make a chain head for every decode entry below `bound` (C1c part 1),
+    /// within the ceiling: while the first head chunk grows, its old block
+    /// is held too. False, and nothing grown, when the ceiling refuses.
+    fn grow_heads(&mut self, bound: usize) -> bool {
+        let (after, old) = self.chains.head_blocks_after(bound);
+        if after == self.chains.head_blocks() {
+            // No new block: the heads made within the first block's room.
+            self.chains.grow(bound);
+            return true;
+        }
+        let grown = heads_bytes(after);
+        let copied = if old == 0 { 0 } else { heap_block(old * 4) };
+        let during = Charge {
+            heads: grown + copied,
+            ..self.charge
+        };
+        if !self.charge.set(&self.work, during) {
+            return false;
+        }
+        self.chains.grow(bound);
+        self.charge.set(
+            &self.work,
+            Charge {
+                heads: grown,
+                ..self.charge
+            },
+        )
     }
     /// Free the index's geometry on this thread, an owner and a conflict
     /// key per tick (C1b part 2: a rebuild's old index stays counted until
@@ -1395,12 +1421,11 @@ mod tests {
         assert!(graph.targets(0x1000).len() as u32 >= SHARED);
         // C1b part 2: the index's term is its chain heads as the arrays
         // hold them, its rows, and no staging once the sync is over.
-        let (heads, lens) = graph.chains.capacities();
-        assert_eq!(heads, lens);
-        assert_eq!(graph.chains.heads_capacity(), heads);
-        assert_eq!(graph.charge.heads, heads_bytes(heads));
+        // C1c part 1: the heads are their chunks, one 4-byte head each.
+        let heads: usize = graph.chains.capacities().iter().sum();
+        assert_eq!(graph.charge.heads, heads_bytes(graph.chains.head_blocks()));
         assert_eq!(graph.charge.staged, 0);
-        assert!(heads_bytes(heads) >= (heads * 5) as u64);
+        assert!(heads_bytes(graph.chains.head_blocks()) >= (heads * 4) as u64);
         assert_eq!(
             work.held[Held::Relations as usize].get(),
             graph.charge.total()

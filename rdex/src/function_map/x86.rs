@@ -671,11 +671,13 @@ impl Work {
         }
     }
     /// Admit a new decode entry at `at`, and a new page with it when
-    /// `new_page`, after which the cache would hold `bytes`, and `during` it
-    /// grows: at a backed RVA free of the allowance, else within it; and
-    /// within the retained-bytes ceiling. A refusal is a local cut, named
-    /// by its own flag.
-    fn admit_entry(&self, at: u32, new_page: bool, during: u64, bytes: u64) -> bool {
+    /// `new_page`: at a backed RVA free of the allowance, else within it;
+    /// and, when the cache grows for it, within the retained-bytes ceiling
+    /// for `(during, after)`, what it holds while it grows and then. A
+    /// refusal is a local cut, named by its own flag. Without a growth the
+    /// cache holds what it held, so the ceiling is not asked (C1c part 1):
+    /// asking would set `Held::Decode` to the value it already has.
+    fn admit_entry(&self, at: u32, new_page: bool, bytes: Option<(u64, u64)>) -> bool {
         let unbacked = !self.backed.contains(at);
         if unbacked && self.unbacked_entries.get() >= self.cache_entry_limit {
             self.cut.set(true);
@@ -687,7 +689,9 @@ impl Work {
             self.cache_page_cut.set(true);
             return false;
         }
-        if !self.grow(Held::Decode, during, bytes) {
+        if let Some((during, after)) = bytes
+            && !self.grow(Held::Decode, during, after)
+        {
             return false;
         }
         if unbacked {
@@ -1523,9 +1527,8 @@ impl<'a> Engine<'a, '_, '_> {
     /// held is always answered.
     fn entry_id(&mut self, at: u32) -> Option<usize> {
         let work = &self.work;
-        self.decoded.try_id(at, |new_page, during, bytes| {
-            work.admit_entry(at, new_page, during, bytes)
-        })
+        self.decoded
+            .try_id(at, |new_page, bytes| work.admit_entry(at, new_page, bytes))
     }
     /// The memo/budget gate and the shared charge of one instruction whose
     /// work unit was already taken; `id` is the decode entry of `at`.
@@ -2460,24 +2463,27 @@ impl<'a> Engine<'a, '_, '_> {
         }
         geometry.truncate(kept);
         let mut previous_end = None;
-        for &(at, flags) in &geometry {
-            if self.stride.tick() {
-                body.cut = true;
-                break;
-            }
-            let end = at.saturating_add(u32::from(flags & 15));
-            if flags & 0x10 != 0 && body.self_bad.is_none() {
-                if previous_end.is_some_and(|old| old > at) {
-                    body.self_bad = Some(at);
+        // C1c part 1: the body's room in the arena, once, within the
+        // ceiling; refused, the body is cut with none of its instructions.
+        let work = &self.work;
+        if !self.bodies.room(geometry.len(), |during, bytes| {
+            work.grow(Held::Bodies, during, bytes)
+        }) {
+            body.cut = true;
+        } else {
+            for &(at, flags) in &geometry {
+                if self.stride.tick() {
+                    body.cut = true;
+                    break;
                 }
-                previous_end = Some(end);
-            }
-            let work = &self.work;
-            if !self.bodies.push(at, flags, |during, bytes| {
-                work.grow(Held::Bodies, during, bytes)
-            }) {
-                body.cut = true;
-                break;
+                let end = at.saturating_add(u32::from(flags & 15));
+                if flags & 0x10 != 0 && body.self_bad.is_none() {
+                    if previous_end.is_some_and(|old| old > at) {
+                        body.self_bad = Some(at);
+                    }
+                    previous_end = Some(end);
+                }
+                self.bodies.push_reserved(at, flags);
             }
         }
         self.peak_walk = self.peak_walk.max(local);

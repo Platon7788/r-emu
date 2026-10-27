@@ -18,84 +18,111 @@ const CHAIN_CHUNK: usize = 1 << 16;
 const FIRST_CHAIN_CHUNK: usize = 1 << 10;
 const NONE: u32 = u32::MAX;
 
+/// Head slots per head chunk: the decode cache's entry chunk, so the heads
+/// of a chunk of entries are one block that is never moved or copied.
+pub(super) const HEAD_CHUNK: usize = 1 << 16;
+
 /// Owners by instruction start, keyed by decode entry id. Per entry id held
-/// by the decode cache, a 4-byte chain head and the instruction's length (1
-/// byte): bounded like that cache, by the distinct addresses decoded. Per
-/// strong instruction of a retained owner, one 8-byte `(owner, next)` row,
-/// charged to the relation-entry bound by the caller.
+/// by the decode cache, a 4-byte chain head, in fixed chunks of
+/// `HEAD_CHUNK` heads (C1c part 1): bounded like that cache, by the
+/// distinct addresses decoded. Only the first chunk ever grows, by
+/// doubling up to `HEAD_CHUNK`, so a small image never pays for a whole
+/// one. The instruction's length is the decode entry's own (`Facts::len`).
+/// Per strong instruction of a retained owner, one 8-byte `(owner, next)`
+/// row, charged to the relation-entry bound by the caller.
 #[derive(Default)]
 pub(super) struct Chains {
-    heads: Vec<u32>,
-    lens: Vec<u8>,
+    heads: Vec<Vec<u32>>,
     rows: Vec<Vec<(u32, u32)>>,
     len: usize,
 }
 impl Chains {
-    /// The head slots held (C1 part 2): 5 bytes each, a head and a length.
-    pub fn heads_capacity(&self) -> usize {
-        self.heads.capacity().max(self.lens.capacity())
-    }
-    /// The head slots held once `link(id, id_bound, ..)` has grown them:
-    /// the bound, or twice the capacity when that is more (C1b part 1), so
-    /// the two arrays sized to the whole decode cache are copied O(log N)
-    /// times over a build, not at every sync that links past their end.
-    pub fn heads_after(&self, id: usize, id_bound: usize) -> usize {
-        if self.heads.len() <= id {
-            Self::grown_to(self.heads_capacity(), id, id_bound)
+    /// The head chunks' capacities once `grow(bound)` has run: what the
+    /// first chunk grows to (twice its capacity, at least the bound, at
+    /// most `HEAD_CHUNK`), and how many further chunks of `HEAD_CHUNK`.
+    fn grown(&self, bound: usize) -> (usize, usize) {
+        let first = self.heads.first().map_or(0, Vec::capacity);
+        let first = if bound <= first {
+            first
         } else {
-            self.heads_capacity()
+            bound.max(first * 2).min(HEAD_CHUNK)
+        };
+        (first, bound.div_ceil(HEAD_CHUNK).max(1) - 1)
+    }
+    /// The head blocks held: per chunk its capacity, as `(first chunk,
+    /// further chunks)`.
+    pub fn head_blocks(&self) -> (usize, usize) {
+        (
+            self.heads.first().map_or(0, Vec::capacity),
+            self.heads.len().saturating_sub(1),
+        )
+    }
+    /// The head blocks held once `grow(bound)` has run, and the first
+    /// chunk's old capacity when that growth copies it (else 0).
+    pub fn head_blocks_after(&self, bound: usize) -> ((usize, usize), usize) {
+        let (first, more) = self.grown(bound);
+        let old = self.heads.first().map_or(0, Vec::capacity);
+        let more = more.max(self.heads.len().saturating_sub(1));
+        ((first, more), if first != old { old } else { 0 })
+    }
+    /// Make a head for every entry id below `bound` (the decode cache's
+    /// entry count), as `head_blocks_after` foretells: the first chunk
+    /// doubles, every further chunk is one new block.
+    pub fn grow(&mut self, bound: usize) {
+        let ((first, more), _) = self.head_blocks_after(bound);
+        if first == 0 {
+            return;
+        }
+        if self.heads.is_empty() {
+            self.heads.push(Vec::new());
+        }
+        let head = &mut self.heads[0];
+        if head.capacity() != first {
+            head.reserve_exact(first - head.len());
+        }
+        let in_first = bound.min(HEAD_CHUNK);
+        if head.len() < in_first {
+            head.resize(in_first, NONE);
+        }
+        while self.heads.len() < more + 1 {
+            self.heads.push(vec![NONE; HEAD_CHUNK]);
         }
     }
-    fn grown_to(capacity: usize, id: usize, id_bound: usize) -> usize {
-        let to = id_bound.max(id + 1);
-        if to <= capacity {
-            capacity
-        } else {
-            to.max(capacity * 2)
-        }
+    /// The head of entry `id`, `NONE` past the heads made.
+    fn head(&self, id: usize) -> u32 {
+        self.heads
+            .get(id / HEAD_CHUNK)
+            .and_then(|chunk| chunk.get(id % HEAD_CHUNK))
+            .copied()
+            .unwrap_or(NONE)
     }
-    /// The head and length arrays' own capacities, for the tests.
+    /// The head blocks' own capacities, for the tests.
     #[cfg(test)]
-    pub fn capacities(&self) -> (usize, usize) {
-        (self.heads.capacity(), self.lens.capacity())
+    pub fn capacities(&self) -> Vec<usize> {
+        self.heads.iter().map(Vec::capacity).collect()
     }
-    /// The length of the instruction at a present entry.
-    pub fn len_at(&self, id: usize) -> u8 {
-        self.lens[id]
-    }
-    /// Add `owner`'s strong instruction of `len` bytes at entry `id`; true
-    /// when no owner had one there before. `id_bound` is the decode cache's
-    /// entry count, to which the head array grows.
-    pub fn link(&mut self, id: usize, id_bound: usize, owner: u32, len: u8) -> bool {
-        if self.heads.len() <= id {
-            // Capacity grown as `heads_after` foretells; the length only
-            // to the bound.
-            let to = id_bound.max(id + 1);
-            let capacity = Self::grown_to(self.heads_capacity(), id, id_bound);
-            self.heads.reserve_exact(capacity - self.heads.len());
-            self.lens.reserve_exact(capacity - self.lens.len());
-            self.heads.resize(to, NONE);
-            self.lens.resize(to, 0);
-        }
+    /// Add `owner`'s strong instruction at entry `id`, whose head was made
+    /// by `grow`; true when no owner had one there before.
+    pub fn link(&mut self, id: usize, owner: u32) -> bool {
         let row = self.len;
         if row == 0 {
             self.rows.push(Vec::with_capacity(FIRST_CHAIN_CHUNK));
         } else if row.is_multiple_of(CHAIN_CHUNK) {
             self.rows.push(Vec::with_capacity(CHAIN_CHUNK));
         }
-        let head = self.heads[id];
-        self.rows[row / CHAIN_CHUNK].push((owner, head));
-        self.len += 1;
+        let slot = &mut self.heads[id / HEAD_CHUNK][id % HEAD_CHUNK];
+        let head = *slot;
         // Unreachable: rows are charged one each to MAX_X86_RELATION_ENTRIES
         // (70,000,000) before they are linked, far below 2^32 - 1.
-        self.heads[id] = u32::try_from(row).expect("relation-entry bounded rows");
-        self.lens[id] = len;
+        *slot = u32::try_from(row).expect("relation-entry bounded rows");
+        self.rows[row / CHAIN_CHUNK].push((owner, head));
+        self.len += 1;
         head == NONE
     }
     /// The owners at entry `id`, newest first; `step` is asked before each
     /// one and stops the scan by returning false.
     pub fn owners(&self, id: usize, mut step: impl FnMut(u32) -> bool) -> bool {
-        let mut at = self.heads.get(id).copied().unwrap_or(NONE);
+        let mut at = self.head(id);
         while at != NONE {
             let (owner, next) = self.rows[at as usize / CHAIN_CHUNK][at as usize % CHAIN_CHUNK];
             if !step(owner) {
@@ -204,10 +231,11 @@ mod tests {
     #[test]
     fn the_first_chain_chunk_grows_from_a_small_capacity() {
         let mut chains = Chains::default();
-        chains.link(0, 1, 7, 1);
+        chains.grow(5);
+        chains.link(0, 7);
         assert!(chains.rows[0].capacity() <= FIRST_CHAIN_CHUNK);
         for n in 1..=CHAIN_CHUNK as u32 {
-            chains.link(n as usize % 5, 5, n, 1);
+            chains.link(n as usize % 5, n);
         }
         assert_eq!(chains.rows[0].capacity(), CHAIN_CHUNK);
         assert_eq!(chains.rows.len(), 2);
@@ -218,45 +246,54 @@ mod tests {
         }));
         assert_eq!(seen, CHAIN_CHUNK / 5 + 1);
     }
-    /// C1b part 1: the head arrays grow to the bound or twice their
-    /// capacity, whichever is more, exactly as `heads_after` foretells, so
-    /// a build linking past their end k times copies them O(log k) times.
+    /// C1c part 1: the heads live in fixed chunks of `HEAD_CHUNK`, as
+    /// `head_blocks_after` foretells. Only the first chunk grows, by
+    /// doubling up to a whole chunk; every further chunk is one new block,
+    /// so no head is copied once the first chunk is whole, and every entry
+    /// below the bound has a head.
     #[test]
-    fn the_head_arrays_grow_by_doubling_as_foretold() {
+    fn the_head_chunks_grow_as_foretold() {
         let mut chains = Chains::default();
-        let mut grew = 0;
-        for id in 0..100_000 {
-            let before = chains.heads_capacity();
-            let foretold = chains.heads_after(id, id + 1);
-            chains.link(id, id + 1, 1, 1);
-            let (heads, lens) = chains.capacities();
-            assert_eq!((heads, lens), (foretold, foretold), "entry {id}");
-            if foretold != before {
-                grew += 1;
-                assert!(foretold >= 2 * before, "entry {id}: {before} -> {foretold}");
+        let mut copies = 0;
+        let mut copied = 0;
+        for bound in (1..300_000).step_by(997).chain([300_000, 300_001]) {
+            let ((first, more), old) = chains.head_blocks_after(bound);
+            let before = chains.capacities();
+            chains.grow(bound);
+            let now = chains.capacities();
+            assert_eq!(now[0], first, "bound {bound}");
+            assert_eq!(now.len() - 1, more, "bound {bound}");
+            assert!(now[1..].iter().all(|&c| c == HEAD_CHUNK));
+            assert_eq!(chains.head_blocks(), (first, more));
+            assert!(now.iter().sum::<usize>() >= bound);
+            if old != 0 {
+                assert_eq!(before[0], old);
+                assert!(first >= 2 * old || first == HEAD_CHUNK);
+                copies += 1;
+                copied += old;
             }
+            assert_eq!(chains.head(bound - 1), NONE);
         }
-        assert!(grew <= 18, "{grew} growths");
-        // A bound past twice the capacity is reached in one growth.
-        let foretold = chains.heads_after(1 << 20, 1 << 21);
-        chains.link(1 << 20, 1 << 21, 1, 1);
-        assert_eq!(chains.capacities(), (foretold, foretold));
-        assert_eq!(foretold, 1 << 21);
+        assert!(copies <= 8, "{copies} copies");
+        assert!(copied < 2 * HEAD_CHUNK, "{copied} heads copied");
+        assert!(chains.link(300_000, 1));
+        assert!(!chains.link(300_000, 2));
+        assert_eq!(chains.head(300_001), NONE);
     }
     #[test]
     fn chains_and_levels_answer_as_one_index() {
         let mut chains = Chains::default();
+        chains.grow(30);
         // Eight owners at entry 10 in one round, a ninth in a later one,
         // across an arena chunk boundary.
         for owner in 1..=8 {
-            assert_eq!(chains.link(10, 4, owner, 3), owner == 1);
+            assert_eq!(chains.link(10, owner), owner == 1);
         }
         for n in 0..CHAIN_CHUNK as u32 {
-            chains.link(20 + n as usize % 7, 0, 100 + n, 1);
+            chains.link(20 + n as usize % 7, 100 + n);
         }
-        assert!(!chains.link(10, 0, 9, 3));
+        assert!(!chains.link(10, 9));
         assert!(chains.owners(9, |_| false) && chains.owners(1 << 20, |_| false));
-        assert_eq!(chains.len_at(10), 3);
         let mut seen = Vec::new();
         assert!(chains.owners(10, |owner| {
             seen.push(owner);

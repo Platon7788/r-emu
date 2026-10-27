@@ -3466,7 +3466,8 @@ fn an_arena_overflow_drops_the_open_body() {
     let free = |_, _| true;
     bodies.begin();
     assert!(bodies.cover(0x1000, 0x1001, false, false, free));
-    assert!(bodies.push(0x1000, 0x11, free));
+    assert!(bodies.room(1, free));
+    bodies.push_reserved(0x1000, 0x11);
     assert_eq!(
         bodies.finish(0, 0x1000, bodies::Scalars::default(), 0, free),
         bodies::Finish::Overflow
@@ -3474,7 +3475,8 @@ fn an_arena_overflow_drops_the_open_body() {
     assert!(!bodies.walked(0) && bodies.len() == 0);
     bodies.begin();
     assert!(bodies.cover(0x1000, 0x1001, false, false, free));
-    assert!(bodies.push(0x1000, 0x11, free));
+    assert!(bodies.room(1, free));
+    bodies.push_reserved(0x1000, 0x11);
     assert_eq!(
         bodies.finish(
             0,

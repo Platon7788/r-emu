@@ -1591,8 +1591,11 @@ pub(crate) const MAX_X86_RELATION_VISITS: u64 = 282_000_000;
 /// 02b55dd2, over all 138 development x86 rows: peak 17,417,993 entries, on
 /// `chromium/random-padding/x86/chrome.dll`. Four times that peak, rounded
 /// up to a whole million; units are retained entries, never decode bytes or
-/// expanded pairs. Admission is checked before allocation; a cut preserves
-/// prior judgements and is named (PE0370). Enforced by
+/// expanded pairs. Admission is checked before allocation, an owner's
+/// chain rows together and then its spans together (C1c part 1), so a cut
+/// falls before an owner's rows or before its spans, never among them; a
+/// cut preserves prior
+/// judgements and is named (PE0370). Enforced by
 /// `function_map/x86/relations.rs`.
 pub(crate) const MAX_X86_RELATION_ENTRIES: u64 = 70_000_000;
 

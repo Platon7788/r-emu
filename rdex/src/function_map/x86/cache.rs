@@ -285,16 +285,25 @@ mod tests {
         use std::mem::size_of;
         let mut decoded = Decoded::default();
         let mut growths = 0;
+        let mut unasked = 0;
         for n in 0..200_000u32 {
             let at = n * 3;
             let pages = decoded.pages.capacity();
             let first = decoded.chunks.first().map_or(0, Vec::capacity);
+            let before = decoded.held_bytes();
             let mut asked = None;
-            decoded.try_id(at, |_, during, after| {
-                asked = Some((during, after));
+            decoded.try_id(at, |_, bytes| {
+                asked = Some(bytes);
                 true
             });
-            let (during, after) = asked.expect("a new entry is asked for");
+            // C1c part 1: an entry that fits the room held asks no bytes,
+            // and the cache then holds exactly what it held.
+            let Some((during, after)) = asked.expect("a new entry is asked for") else {
+                assert_eq!(decoded.held_bytes(), before, "entry {n}");
+                assert_eq!(decoded.pages.capacity(), pages, "entry {n}");
+                unasked += 1;
+                continue;
+            };
             let held: usize = decoded.chunks.iter().map(Vec::capacity).sum();
             let buffers = decoded.chunks.len() + 1;
             let expected = (held * size_of::<Entry>()
@@ -314,6 +323,7 @@ mod tests {
             assert_eq!(during - after, copied as u64, "entry {n}");
         }
         assert!(growths > 10);
+        assert!(unasked > 100_000);
         assert!(decoded.chunks.len() > 2);
         // An id box is a 1 KiB heap block; the page index item is at least
         // a `(u32, usize)` slot and its control byte, three times over 7/8.
@@ -782,23 +792,31 @@ impl Decoded {
     fn slot(&mut self, at: u32) -> usize {
         // Unreachable: an admission that always answers true makes every
         // entry it is asked for.
-        self.slot_within(at, |_, _, _| true)
+        self.slot_within(at, |_, _| true)
             .expect("an unbounded slot is always made")
     }
     /// The entry of `at`, made only when `admit` allows it (review M1, C1
     /// finding 2: the decode-cache allowance; C1 part 2: the retained-bytes
     /// ceiling). `admit` is asked once, only when a new entry is needed,
-    /// with whether a new page comes with it, the bytes the cache holds
-    /// while it grows (C1b part 2: the old blocks it copies from too) and
-    /// the bytes it then holds; only then does it grow. `None` when it
-    /// refuses; an existing entry is always answered.
-    pub fn try_id(&mut self, at: u32, admit: impl FnMut(bool, u64, u64) -> bool) -> Option<usize> {
+    /// with whether a new page comes with it and, when the cache must grow
+    /// for it (a new page, a new chunk or a doubling of the first), the
+    /// bytes it holds while it grows (C1b part 2: the old blocks it copies
+    /// from too) and the bytes it then holds; only then does it grow. An
+    /// entry that fits the room already held asks with `None` (C1c part 1):
+    /// the cache then holds what it held, so a byte admission would change
+    /// nothing. `None` when it refuses; an existing entry is always
+    /// answered.
+    pub fn try_id(
+        &mut self,
+        at: u32,
+        admit: impl FnMut(bool, Option<(u64, u64)>) -> bool,
+    ) -> Option<usize> {
         self.slot_within(at, admit)
     }
     fn slot_within(
         &mut self,
         at: u32,
-        mut admit: impl FnMut(bool, u64, u64) -> bool,
+        mut admit: impl FnMut(bool, Option<(u64, u64)>) -> bool,
     ) -> Option<usize> {
         let page = at >> 8;
         // A walk leaves its page for one auxiliary decode (a call target)
@@ -820,7 +838,7 @@ impl Decoded {
                 let growth = self.entry_growth();
                 let bytes =
                     self.held_with(self.entry_capacity + growth, capacity, self.pages.len() + 1);
-                if !admit(true, bytes + self.copied(growth, capacity), bytes) {
+                if !admit(true, Some((bytes + self.copied(growth, capacity), bytes))) {
                     return None;
                 }
                 admitted = true;
@@ -851,16 +869,17 @@ impl Decoded {
         }
         let growth = self.entry_growth();
         if !admitted {
-            let bytes = self.held_with(
-                self.entry_capacity + growth,
-                self.pages.capacity(),
-                self.pages.len(),
-            );
-            if !admit(
-                false,
-                bytes + self.copied(growth, self.pages.capacity()),
-                bytes,
-            ) {
+            // C1c part 1: bytes are asked about only when the entry needs
+            // room the cache does not hold yet.
+            let bytes = (growth != 0).then(|| {
+                let bytes = self.held_with(
+                    self.entry_capacity + growth,
+                    self.pages.capacity(),
+                    self.pages.len(),
+                );
+                (bytes + self.copied(growth, self.pages.capacity()), bytes)
+            });
+            if !admit(false, bytes) {
                 return None;
             }
         }
@@ -896,6 +915,13 @@ impl Decoded {
     pub fn known(&self, id: usize) -> Option<Facts> {
         let facts = self.entry(id).facts;
         (facts.len != u8::MAX).then_some(facts)
+    }
+    /// A test fixture's decode of entry `id`: an instruction of `len` bytes.
+    #[cfg(test)]
+    pub fn set_len(&mut self, id: usize, len: u8) {
+        let mut facts = Facts::invalid();
+        facts.len = len;
+        self.store(id, facts);
     }
     /// Store the decode facts of entry `id`, keeping its verdict bits.
     pub fn store(&mut self, id: usize, facts: Facts) {
