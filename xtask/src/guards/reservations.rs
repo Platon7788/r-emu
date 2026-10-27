@@ -255,13 +255,13 @@ const RDEX_RESERVATIONS_REVIEWED: &[(&str, &str, usize, &str)] = &[
         "function_map/x86/support.rs",
         "nodes.len()",
         10,
-        "six adjacency/evidence fields, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node; Support::sync preflights retained logical entries before growth, never a PE declaration (S2b r4, r6a)",
+        "six adjacency/evidence fields, the call-refresh input bit and three fields in each of the two reach caches, per already admitted dense node, bounded by the candidate allowance and stated in limits.rs (review M3: not charged to the relation entries); never a PE declaration (S2b r4, r6a, r6b)",
     ),
     (
         "function_map/x86.rs",
         "capacity - geometry.len()",
         1,
-        "instruction geometry grows from actual visited instructions, doubling the existing capacity only after Work::walk_storage grants the retained-entry reservation; no PE-declared size (S2b r4)",
+        "instruction geometry grows from actual visited instructions, doubling the existing capacity; one row per fresh instruction of one walk, so at most twice MAX_FUNCTION_DECODE_BYTES rows, stated in limits.rs (review M3: not charged to the relation entries); no PE-declared size (S2b r4, r6b)",
     ),
     (
         "function_map/x86.rs",

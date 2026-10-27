@@ -1474,6 +1474,58 @@ pub const MAX_X86_SCOPE_RECORDS: u32 = 64;
 /// Sixty-four rounds preserve the measured experiment's work bound.
 pub const MAX_X86_PROMOTION_ROUNDS: usize = 64;
 
+// -- x86 discovery: the memory statement (review P3, S2b r6b) ---------------
+//
+// Every structure x86 discovery retains, with its bytes per unit, what bounds
+// its count, and the ceiling that bound implies at the limits below. V is
+// MAX_X86_DISCOVERY_VISITS (332,869,896), E MAX_X86_RELATION_ENTRIES
+// (69,671,972), C MAX_FUNCTION_CANDIDATES (1,048,576 nodes), X the image's
+// present executable bytes. For scale: the single-threaded chrome.dll x86 map
+// build peaks at about 2.0 GB private (normal padding, 2026-10-27), with 42.3M
+// decode entries, 513k decode pages, 550k bodies, 3.5M proposals and 30.7M
+// relation entries.
+//
+// Charged to E (what it was calibrated on: owner geometry, chains and
+// conflicts):
+// - chain row, 8 B per strong instruction of an indexed owner, plus that
+//   owner's 5 B strong copy: 13 B per entry;
+// - span, 12 B and a 4 B prefix maximum, plus the owner's 8 B range copy and
+//   at most one 8 B inside run: 32 B per entry, held twice while a merge into
+//   the base runs;
+// - conflict, a tree entry and a reverse link, about 48 B per entry.
+//   Ceiling: at most 64 B per entry, 4.5 GB at E.
+//
+// Stated, not charged to E (bounded by quantities already bounded):
+// - decode entry, 28 B, and its chain head and length, 5 B: 33 B per entry,
+//   at most one per RVA visited, decoded or seeded, so at most
+//   min(V + table roots, X): 11.0 GB at V (chrome.dll: 1.4 GB);
+// - decode page, about 1.15 KiB per 256 RVAs holding an entry: at most
+//   min(entries, X / 256 + table roots) (chrome.dll: 0.59 GB);
+// - relocation bits, 1 bit per byte of X; the relocation set, about 16 B per
+//   HIGHLOW site of .reloc;
+// - body arena, a 64 B record per walked node (at most C: 67 MB), 12 B per
+//   owner run and 5 B per instruction start, each at most one per charged
+//   instruction visit: 5.7 GB at V;
+// - proposals, 20 B each, at most one per call visit: 6.7 GB at V; support
+//   adjacency, 16 B per proposal edge;
+// - per node, at most C of them: the node row and its address index (about
+//   96 B), support and reach state (about 80 B), views (about 48 B), the
+//   cached local judgement (32 B), the R3 row (32 B), the R4 row (12 B) and the
+//   first proposing site (4 B): about 304 B, 0.32 GB at C; the sparse
+//   component plans, O(live) and so at most C;
+// - dispatch cache, 16 B per distinct indirect jump visited (at most V) and
+//   12 B per dispatch slot read (at most X / 4);
+// - walk buffers, reused across walks: the stack keeps at most 4096 entries
+//   (32 KiB) between walks, and the geometry buffer one 8 B row per fresh
+//   instruction of the largest walk, at most 2 * MAX_FUNCTION_DECODE_BYTES
+//   rows: 16 MiB;
+// - EH metadata caches, at most one 8 B target per scope record charged to
+//   MAX_SCOPE_RECORDS_PER_IMAGE: 32 MiB.
+//
+// So the limits bound every structure, but loosely: the 4x margins on V and
+// E admit far more than the 2.5 GB the chrome.dll gate allows. The gate, not
+// these ceilings, is what holds the measured peak.
+
 /// Per-image decoder visits, including auxiliary calls and round memo hits.
 /// The measured I386 development peak was 83,217,474 visits;
 /// four times that peak leaves a measured margin without changing shared

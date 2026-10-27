@@ -22,23 +22,35 @@ pub(super) struct Judgement {
     pub data_slots: Vec<u32>,
 }
 impl Judgement {
-    pub fn prepare(&mut self, nodes: &Nodes, support: &mut Support, stride: &mut Stride<'_, '_>) {
+    /// Mark every journaled node dirty; false when a cancel stopped it. A
+    /// journal entry leaves its list only once its mark is made, so a
+    /// cancelled pass drops nothing (review L7): marks are idempotent and
+    /// order-free, and what is left is still journaled.
+    pub fn prepare(
+        &mut self,
+        nodes: &Nodes,
+        support: &mut Support,
+        stride: &mut Stride<'_, '_>,
+    ) -> bool {
         self.local.resize_with(nodes.len(), || None);
-        for at in self.pending.drain(..) {
+        while let Some(&at) = self.pending.last() {
             if stride.tick() {
-                break;
+                return false;
             }
+            self.pending.pop();
             if let Some(id) = nodes.id(at) {
                 support.mark_dirty(id);
             }
         }
-        for slot in self.data_slots.drain(..) {
+        while let Some(&slot) = self.data_slots.last() {
             if stride.tick() {
-                break;
+                return false;
             }
+            self.data_slots.pop();
             for id in nodes.ids_in(slot, slot.saturating_add(4)) {
                 support.mark_dirty(id);
             }
         }
+        true
     }
 }

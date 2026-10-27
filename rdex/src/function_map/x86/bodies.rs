@@ -132,7 +132,8 @@ impl Bodies {
         if self.by_node.len() <= node {
             self.by_node.resize(node + 1, u32::MAX);
         }
-        debug_assert_eq!(self.by_node[node], u32::MAX, "a body is walked once");
+        // Review L6: checked in every build, one word per finished walk.
+        assert_eq!(self.by_node[node], u32::MAX, "a body is walked once");
         self.by_node[node] = index(self.records.len());
         self.records.push(record);
     }

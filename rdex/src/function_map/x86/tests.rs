@@ -47,6 +47,10 @@ impl Fixture {
         PeImage::load(&self.file(relocations)).expect("synthetic PE loads")
     }
     fn file(&self, relocations: bool) -> Vec<u8> {
+        self.file_with(relocations, test_image::RDATA)
+    }
+    /// The image with `.rdata` given `characteristics`.
+    fn file_with(&self, relocations: bool, characteristics: u32) -> Vec<u8> {
         let mut rel = Vec::new();
         if relocations {
             let mut pages: BTreeMap<u32, Vec<u16>> = BTreeMap::new();
@@ -80,7 +84,7 @@ impl Fixture {
             false,
             &[
                 (".text", 0x1000, test_image::CODE, self.code.clone()),
-                (".rdata", 0x3000, test_image::RDATA, self.data.clone()),
+                (".rdata", 0x3000, characteristics, self.data.clone()),
                 (".reloc", reloc_rva, test_image::RDATA, rel.clone()),
             ],
             &directories,
@@ -1194,13 +1198,15 @@ fn lab_decisions(
     )
 }
 fn compare_lab(f: &Fixture, roots: &[u32], bytes: Option<u64>, scope: u64) -> Output {
-    let image = f.image(true);
+    compare_lab_image(&f.image(true), roots, bytes, scope)
+}
+fn compare_lab_image(image: &PeImage, roots: &[u32], bytes: Option<u64>, scope: u64) -> Output {
     let mut budget = bytes.map_or_else(
-        || Budget::for_image(&image),
+        || Budget::for_image(image),
         |b| Budget::with_limits(b, crate::limits::MAX_FUNCTION_CANDIDATES),
     );
     let out = discover_with_work(
-        &image,
+        image,
         &roots.iter().copied().collect(),
         &mut budget,
         &Checkpoint::never(),
@@ -1208,7 +1214,7 @@ fn compare_lab(f: &Fixture, roots: &[u32], bytes: Option<u64>, scope: u64) -> Ou
         Rc::new(Work::new()),
         scope,
     );
-    let oracle = lab(&image, roots, bytes, scope);
+    let oracle = lab(image, roots, bytes, scope);
     assert_eq!(decisions(&out), lab_decisions(&oracle));
     assert_eq!(
         out.usage.bounds["decode_bytes"].used, oracle.decoded,
@@ -1365,23 +1371,50 @@ fn slide_work_cut_is_local_and_preserves_the_settled_start() {
         instruction_limit: 80,
         ..Work::new()
     });
-    let out = discover_with_work(
-        &image,
-        &BTreeSet::from([0x1000]),
-        &mut Budget::for_image(&image),
-        &checkpoint,
-        false,
-        work.clone(),
-        0,
-    );
+    let (out, trace) = validation::capture(|| {
+        discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &checkpoint,
+            false,
+            work.clone(),
+            0,
+        )
+    });
     assert!(work.cut.get());
     assert_eq!(work.instructions.get(), 80);
-    assert!(accepted(&out).contains(&0x1100));
-    assert!(out.candidates.iter().any(|c| c.reason == Reason::NotJudged));
+    // Review L-b: exactly the unsettled starts are cut, by address: the
+    // slide whose walk the bound stopped, and its neighbour not yet walked.
+    assert_eq!(accepted(&out), BTreeSet::from([0x1100]));
+    let cut: BTreeSet<u32> = out
+        .candidates
+        .iter()
+        .filter(|c| c.reason == Reason::NotJudged)
+        .map(|c| c.start)
+        .collect();
+    assert_eq!(cut, BTreeSet::from([0x1200, 0x1201]));
+    assert_eq!(out.candidates.len(), 2);
+    // The storage: the cut walk holds no more than the bound let it decode,
+    // and nothing is indexed for a cut round.
+    let last = trace.last().expect("rounds");
+    let (bad, was_cut, end) = last.bodies[&0x1200];
+    assert!(bad.is_none() && was_cut, "{:?}", last.bodies[&0x1200]);
+    assert!(end < 0x1200 + 80, "the cut walk covers {:#x}", end);
+    assert!(!last.bodies.contains_key(&0x1201));
+    assert_eq!(
+        out.usage.relation_entries as u64,
+        out.usage.bounds["relation_entries"].used
+    );
+    // The diagnostic names the bound, its use and the local cut.
+    let summary = &out.diagnostics.by_code("PE0370")[0].message;
+    assert!(summary.contains("MAX_X86_DISCOVERY_VISITS=80: used 80"));
+    assert!(summary.contains("local cut=true"));
     assert!(
-        out.diagnostics.by_code("PE0370")[0]
-            .message
-            .contains("MAX_X86_DISCOVERY_VISITS=80: used 80")
+        out.diagnostics
+            .by_code("PE0115")
+            .iter()
+            .any(|d| d.message.contains("independent work bound reached=true"))
     );
 }
 
@@ -1580,6 +1613,43 @@ fn weak_eh4_anchor_still_walks_its_funclet_strong() {
 }
 #[test]
 fn shared_last_text_page_keeps_cxx_and_eh4_cache_keys_separate() {
+    let image = shared_text_page(true);
+    let out = discover(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+    );
+    let frozen = lab(&image, &[0x1000], None, 0);
+    assert_eq!(out.usage.l1_collisions, 1);
+    assert!(accepted(&out).contains(&0x1600));
+    assert!(
+        !frozen.accepted.contains_key(&0x1600),
+        "the frozen mixed cache returned EH4 records as C++ targets"
+    );
+}
+/// Review L-a: the lab consults its one scope cache before it detects a
+/// registration thunk, so an EH4 key met on the C++ route is a collision
+/// even when no thunk follows.
+#[test]
+fn a_cache_collision_is_counted_where_the_lab_consults_its_cache() {
+    let image = shared_text_page(false);
+    assert!(
+        crate::pe_cxx_eh::x86_eh_thunk(&image.as_memory(), image.base(), 0x2000).is_none(),
+        "no registration thunk at the shared key"
+    );
+    let out = discover(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+    );
+    assert_eq!(out.usage.l1_collisions, 1);
+}
+/// A text page shared with `.rdata`: an EH4 table at 0x2000 that a push in
+/// a registration prologue also names, with a C++ registration thunk there
+/// when `thunk`.
+fn shared_text_page(thunk: bool) -> PeImage {
     let mut f = Fixture::cxx();
     f.branch(0x1000, 0xe8, 0x1100);
     f.put(0x1005, &[0xc3]);
@@ -1595,6 +1665,9 @@ fn shared_last_text_page_keeps_cxx_and_eh4_cache_keys_separate() {
     shared[1..5].copy_from_slice(&(0x1000_0000u32 + 0x3000).to_le_bytes());
     shared[5] = 0xe9;
     shared[6..10].copy_from_slice(&(0x1700u32.wrapping_sub(0x200a)).to_le_bytes());
+    if !thunk {
+        shared[..10].fill(0xc3);
+    }
     shared[0x10..0x14].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
     shared[0x18..0x1c].copy_from_slice(&(0x1000_0000u32 + 0x1400).to_le_bytes());
     f.reloc.extend([0x2001, 0x2018]);
@@ -1630,40 +1703,37 @@ fn shared_last_text_page_keeps_cxx_and_eh4_cache_keys_separate() {
     // its code-page predicate to test the controller's cache-collision case;
     // this does not claim a publicly loadable image has overlapping rights.
     image.mark_code_page_for_test(0x2000);
-    let out = discover(
-        &image,
-        &BTreeSet::from([0x1000]),
-        &mut Budget::for_image(&image),
-        &Checkpoint::never(),
-    );
-    let frozen = lab(&image, &[0x1000], None, 0);
-    assert_eq!(out.usage.l1_collisions, 1);
-    assert!(accepted(&out).contains(&0x1600));
-    assert!(
-        !frozen.accepted.contains_key(&0x1600),
-        "the frozen mixed cache returned EH4 records as C++ targets"
-    );
+    image
 }
+/// Review P6: EH4 records are read from a section that is neither
+/// executable nor writable, readable or not, exactly as the frozen discovery
+/// reads them: the decisions and the shared scope accounting equal the lab's.
 #[test]
-fn eh4_requires_a_readable_metadata_section() {
+fn eh4_reads_a_metadata_section_without_the_read_flag_as_the_lab_does() {
     let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1400);
+    f.put(0x1005, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    f.push(0x1200, 0x3000);
     f.word(0x3010, 0xffff_fffe);
     f.ptr(0x3018, 0x1400);
-    let mut file = test_image::build_file(
-        false,
-        &[
-            (".text", 0x1000, test_image::CODE, f.code),
-            (".rdata", 0x3000, 0, f.data),
-        ],
-        &[],
-        0x1000,
+    // Initialized data without IMAGE_SCN_MEM_READ.
+    let image = PeImage::load(&f.file_with(true, 0x40)).unwrap();
+    assert!(
+        image
+            .sections()
+            .iter()
+            .any(|s| s.rva == 0x3000 && s.characteristics & 0x4000_0000 == 0)
     );
-    // No permissions are inferred from the fact that the bytes are present.
-    let image = PeImage::load(&file).unwrap();
     let read = seh::eh4(&image, &f.reloc, 0x3000, &mut 0, &Checkpoint::never());
-    assert!(read.refused);
-    assert!(read.targets.is_empty());
-    file.clear();
+    assert!(!read.refused && read.records == 1, "{:?}", read.failure);
+    assert_eq!(read.targets, [0x1400]);
+    let out = compare_lab_image(&image, &[0x1000], None, 0);
+    assert_eq!(
+        reason(&out, 0x1400),
+        Some(Reason::ScopeFunclet { owner: 0x3000 })
+    );
+    assert!(out.usage.scope_visits > 0);
 }
 #[test]
 fn overlapping_table_starts_share_slot_cache_reads() {
@@ -2079,6 +2149,16 @@ fn relation_storage_cut_is_local_in_entry_units() {
         if work.entry_cut.get() && accepted(&out).contains(&0x1100) {
             assert_eq!(reason(&out, 0x1200), Some(Reason::NotJudged));
             assert!(out.usage.bounds["relation_entries"].bound);
+            // The library-only bound is local and named (PE0370).
+            assert!(
+                work.entry_cut.get() && !work.relation_cut.get() && !work.instruction_cut.get()
+            );
+            let summary = &out.diagnostics.by_code("PE0370")[0].message;
+            assert!(summary.contains(&format!(
+                "MAX_X86_RELATION_ENTRIES={limit}: peak {}, cut=true",
+                work.entries_peak.get()
+            )));
+            assert!(summary.contains("local cut=true"));
             found = true;
             break;
         }
@@ -2496,6 +2576,300 @@ fn a_cut_selection_publishes_no_scc_accounting_or_cycles() {
         );
     }
     assert!(cuts > 0);
+}
+
+/// Review P2/M4: many walks over one EH4 table with many targets. Each
+/// pushed target is one relation unit, and a target goes to the next
+/// judgement only when its funclet entry is new or its owner drops, so the
+/// journal holds each target once however many walks meet it.
+#[test]
+fn many_walks_over_one_funclet_table_are_charged_and_journaled_once() {
+    const TARGETS: u32 = 60;
+    const WALKS: u32 = 40;
+    let mut f = Fixture::new();
+    for n in 0..TARGETS {
+        f.word(0x3010 + 12 * n, 0xffff_fffe);
+        f.ptr(0x3018 + 12 * n, 0x1400 + 4 * n);
+        f.put(0x1400 + 4 * n, &[0xc3]);
+    }
+    f.put(0x1700, &[0x64, 0xa1, 0, 0, 0, 0, 0xc3]);
+    for k in 0..WALKS {
+        let at = 0x1800 + 16 * k;
+        f.branch(0x1000 + 5 * k, 0xe8, at);
+        f.push(at, 0x3000);
+        f.branch(at + 5, 0xe8, 0x1700);
+        f.put(at + 10, &[0xc3]);
+    }
+    f.put(0x1000 + 5 * WALKS, &[0xc3]);
+    let image = f.image(true);
+    let work = Rc::new(Work::new());
+    let (out, trace) = validation::capture(|| {
+        discover_with_work(
+            &image,
+            &BTreeSet::from([0x1000]),
+            &mut Budget::for_image(&image),
+            &Checkpoint::never(),
+            false,
+            work.clone(),
+            0,
+        )
+    });
+    assert_eq!(
+        decisions(&out),
+        lab_decisions(&lab(&image, &[0x1000], None, 0))
+    );
+    let (judged, walked) = trace.last().expect("rounds").funclet_pushes;
+    assert_eq!(walked, u64::from(WALKS * TARGETS), "every walk pushes them");
+    assert_eq!(judged, u64::from(TARGETS), "each target journaled once");
+    assert!(work.relations.get() >= walked, "every push is charged");
+    // A relation bound between the pushes stops the walks locally and by
+    // name, after the root's complete round.
+    let work = Rc::new(Work {
+        relation_limit: work.relations.get() - walked / 2,
+        ..Work::new()
+    });
+    let cut = discover_with_work(
+        &image,
+        &BTreeSet::from([0x1000]),
+        &mut Budget::for_image(&image),
+        &Checkpoint::never(),
+        false,
+        work.clone(),
+        0,
+    );
+    assert!(work.relation_cut.get() && !work.instruction_cut.get());
+    assert_eq!(work.relations.get(), work.relation_limit);
+    assert!(
+        cut.diagnostics.by_code("PE0370")[0]
+            .message
+            .contains(&format!("MAX_X86_RELATION_VISITS={}", work.relation_limit))
+    );
+    assert!(
+        cut.candidates
+            .iter()
+            .all(|c| c.reason == Reason::NotJudged || out.candidates.contains(c)),
+        "a cut changes no decision it does not refuse"
+    );
+    assert!(accepted(&cut).is_subset(&accepted(&out)));
+    assert!(cut.candidates.iter().any(|c| c.reason == Reason::NotJudged));
+}
+
+/// A probe that answers `true` from its `polls + 1`-th ask on.
+fn cancelling_after(polls: usize) -> crate::cancel::CancelProbe {
+    let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::sync::Arc::new(move || asks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= polls)
+}
+
+/// Ten nodes: a table root at 0x1000 that proposes the nine others.
+fn proposed_nodes() -> (Nodes, Vec<Proposal>) {
+    let mut nodes = Nodes::default();
+    nodes.insert(
+        0x1000,
+        Node {
+            table: true,
+            accepted: true,
+            ..Node::default()
+        },
+    );
+    nodes.seal_roots();
+    let mut proposals = Vec::new();
+    for n in 1..10u32 {
+        nodes.insert(
+            0x1000 + n,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        );
+        proposals.push(Proposal {
+            owner: 0x1000,
+            target: 0x1000 + n,
+            owner_id: 0,
+            target_id: n,
+            cut: false,
+        });
+    }
+    (nodes, proposals)
+}
+
+/// Review L7: a cancel inside `Judgement::prepare` drops no journal entry:
+/// each one is either marked or still journaled.
+#[test]
+fn a_cancelled_prepare_keeps_every_unmarked_journal_entry() {
+    let (nodes, _) = proposed_nodes();
+    let never = Checkpoint::never();
+    let mut support = Support::default();
+    assert!(support.sync(&[], &nodes, &mut never.stride(1)));
+    support.take_dirty();
+    support.dirty.fill(false);
+    let mut judgement = Judgement {
+        pending: (0..10).map(|n| 0x1000 + n).collect(),
+        ..Judgement::default()
+    };
+    let probe = cancelling_after(3);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    assert!(!judgement.prepare(&nodes, &mut support, &mut checkpoint.stride(1)));
+    let marked: BTreeSet<u32> = support
+        .take_dirty()
+        .into_iter()
+        .map(|id| nodes.address(id))
+        .collect();
+    assert_eq!(marked.len(), 3, "three ticks went through");
+    let mut seen = marked;
+    seen.extend(judgement.pending.iter().copied());
+    assert_eq!(seen, (0..10).map(|n| 0x1000 + n).collect());
+    // Resumed without a probe, the rest is marked.
+    assert!(judgement.prepare(&nodes, &mut support, &mut never.stride(1)));
+    assert!(judgement.pending.is_empty());
+    assert_eq!(support.take_dirty().len(), 7);
+}
+
+/// Review L7: a cancel inside `Support::sync` leaves its adjacency holding
+/// part of a batch. The cache is poisoned: no later sync or support pass
+/// reads it, and the nodes are left as they were.
+#[test]
+fn a_cancelled_support_sync_is_never_read_again() {
+    let (mut nodes, proposals) = proposed_nodes();
+    let never = Checkpoint::never();
+    let mut whole = Support::default();
+    assert!(whole.sync(&proposals, &nodes, &mut never.stride(1)));
+    assert_eq!(whole.outgoing[0].len(), 9);
+    let mut support = Support::default();
+    let probe = cancelling_after(4);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    assert!(!support.sync(&proposals, &nodes, &mut checkpoint.stride(1)));
+    assert!(support.poisoned());
+    assert!(support.outgoing[0].len() < 9, "the batch was cut part way");
+    assert_eq!(support.indexed(), 0, "nothing was published as indexed");
+    // A later round, without a probe: the cache refuses to be read.
+    assert!(!support.sync(&proposals, &nodes, &mut never.stride(1)));
+    let before: Vec<_> = nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
+    let mut examples = BTreeSet::new();
+    assert_eq!(
+        support.apply(&mut nodes, &mut examples, &mut never.stride(1)),
+        0
+    );
+    let after: Vec<_> = nodes.iter().map(|(&at, n)| (at, n.clone())).collect();
+    assert!(before == after && examples.is_empty());
+}
+
+/// Review L7: a cancel inside a support pass's reach update leaves its
+/// inputs part updated. That pass's cache is poisoned: a later pass does not
+/// judge from it, so an unsupported node is not demoted from half a closure.
+#[test]
+fn a_cancelled_reach_update_is_never_read_again() {
+    let (mut nodes, proposals) = proposed_nodes();
+    // 0x1009 has no proposer: unsupported, so a complete pass demotes it.
+    let proposals = &proposals[..8];
+    let never = Checkpoint::never();
+    let mut whole = Support::default();
+    assert!(whole.sync(proposals, &nodes, &mut never.stride(1)));
+    let mut reference = nodes.clone();
+    let mut examples = BTreeSet::new();
+    assert_eq!(
+        whole.apply(&mut reference, &mut examples, &mut never.stride(1)),
+        1
+    );
+    let mut support = Support::default();
+    assert!(support.sync(proposals, &nodes, &mut never.stride(1)));
+    let probe = cancelling_after(2);
+    let checkpoint = Checkpoint::new(Some(&probe));
+    assert_eq!(
+        support.apply(&mut nodes, &mut examples, &mut checkpoint.stride(1)),
+        0
+    );
+    assert!(support.poisoned());
+    assert!(nodes.get(&0x1009).is_some_and(|n| n.accepted));
+    // The other pass of this round, then the next round's: both refuse.
+    assert_eq!(
+        support.apply(&mut nodes, &mut examples, &mut never.stride(1)),
+        0
+    );
+    assert!(!support.sync(proposals, &nodes, &mut never.stride(1)));
+    assert_eq!(
+        support.apply(&mut nodes, &mut examples, &mut never.stride(1)),
+        0
+    );
+    assert!(nodes.get(&0x1009).is_some_and(|n| n.accepted));
+}
+
+/// Review L7: what a cancelled run's output is. Discovery returns what it
+/// built so far and the checkpoint says it was cancelled; every door then
+/// answers `Cancelled` and buries that output, never a map built in part.
+/// Wherever the cancel lands, a build either finished before the probe
+/// answered, and equals the uncancelled map, or is `Cancelled`.
+#[test]
+fn a_cancelled_build_is_cancelled_wherever_the_cancel_lands() {
+    let mut f = Fixture::new();
+    f.branch(0x1000, 0xe8, 0x1200);
+    f.branch(0x1005, 0xe8, 0x1300);
+    f.put(0x100a, &[0xc3]);
+    f.put(0x1200, &[0x75, 2, 0x90, 0x90, 0xc3]);
+    f.branch(0x1300, 0xe8, 0x1400);
+    f.put(0x1305, &[0xc3]);
+    f.put(0x1400, &[0xc3]);
+    let image = f.image(true);
+    let whole = FunctionMap::of(&image, None);
+    let (mut cancelled, mut finished) = (0, 0);
+    for polls in 0..400 {
+        let options =
+            crate::function_map::FunctionMapOptions::new().with_cancel(cancelling_after(polls));
+        match FunctionMap::of_with(&image, None, &options) {
+            Ok(map) => {
+                assert!(map == whole, "an uncancelled build at {polls}");
+                finished += 1;
+            }
+            Err(crate::cancel::Cancelled) => cancelled += 1,
+        }
+    }
+    assert!(cancelled > 0 && finished > 0, "{cancelled} {finished}");
+}
+
+/// Review L-c: the non-call exception reads only the non-call nodes inside
+/// each owned run, not every non-call node per owner: the relation work of
+/// a sync is linear in owners plus non-call nodes.
+#[test]
+fn non_call_exceptions_cost_linear_relation_work() {
+    const OWNERS: u32 = 2000;
+    let checkpoint = Checkpoint::never();
+    let work = Rc::new(Work::new());
+    let mut nodes = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for n in 0..OWNERS {
+        let at = 0x10_0000 + 16 * n;
+        nodes.insert(
+            at,
+            Node {
+                accepted: true,
+                call: true,
+                ..Node::default()
+            },
+        );
+        let mut body = Body::default();
+        body.cover(at, at + 1, false, false);
+        body.code.starts.push(at);
+        body.code.flags.push(0x11);
+        body.strong.starts.push(at);
+        body.strong.flags.push(0x11);
+        bodies.insert(at, body);
+        // A non-call accepted node outside every owner's runs.
+        nodes.insert(
+            0x80_0000 + n,
+            Node {
+                accepted: true,
+                ..Node::default()
+            },
+        );
+    }
+    let graph = Relations::new(&nodes, &bodies, work.clone(), &checkpoint);
+    assert!(!work.cut.get());
+    assert!(
+        work.relations.get() < 16 * u64::from(OWNERS),
+        "{} relation units for {OWNERS} owners and {OWNERS} non-call nodes",
+        work.relations.get()
+    );
+    drop(graph);
 }
 
 mod synthetic;

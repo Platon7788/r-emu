@@ -41,6 +41,8 @@ pub(super) struct Nodes {
     sorted: usize,
     generation: usize,
     journals: [Vec<usize>; JOURNALS],
+    /// Once sealed: the table roots are exactly the first ids.
+    roots: Option<usize>,
 }
 #[cfg(any(test, rdex_x86_validation))]
 impl Clone for Slot {
@@ -56,6 +58,23 @@ impl Clone for Slot {
 impl Nodes {
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+    /// The table roots admitted so far are all of them: every later node
+    /// is a proposal, never a table.
+    pub fn seal_roots(&mut self) {
+        self.roots = Some(self.rows.len());
+    }
+    /// Review L6: a node's table bit is the one it was admitted with. One
+    /// comparison per changed node, so it is checked in every build.
+    pub fn assert_table_fixed(&self, id: usize) {
+        if let Some(roots) = self.roots {
+            assert_eq!(
+                self.rows[id].node.table,
+                id < roots,
+                "table bits are fixed at admission ({:#x})",
+                self.rows[id].at
+            );
+        }
     }
     pub fn id(&self, at: u32) -> Option<usize> {
         self.index.get(&at).copied()

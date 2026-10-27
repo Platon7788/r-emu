@@ -301,6 +301,13 @@ impl<'c, 'p> Relations<'c, 'p> {
             if !self.active.contains(&owner) || self.owners.contains_key(&owner) {
                 continue;
             }
+            // Review L-g: a self conflict refuses a discovery (R6(b)), so an
+            // indexed non-table owner never holds its own strong start inside
+            // its own instruction: the lab's self-edge cannot arise.
+            debug_assert!(
+                body.self_bad.is_none() || node(owner).is_some_and(|n| n.table),
+                "an indexed discovery with a self conflict at {owner:#x}"
+            );
             // Reused scratch runs: no temporary allocation per owner.
             let [mut owned, mut strong] = std::mem::take(&mut self.scratch);
             owned.clear();
@@ -568,7 +575,10 @@ impl<'c, 'p> Relations<'c, 'p> {
                 if stride.tick() || !self.work.relation() {
                     return false;
                 }
-                if other != owner && within.contains(&other) {
+                // As the lab's conflict edges (and the range targets above),
+                // never a table: `within` may hold table roots, the chains
+                // hold every indexed owner (review L-g).
+                if other != owner && within.contains(&other) && self.nodes.contains(&other) {
                     result.insert(other);
                 }
                 true
@@ -1027,6 +1037,28 @@ mod tests {
             ..Node::default()
         };
         (node, body)
+    }
+    /// Review L-g: a table owner whose strong start lies inside another
+    /// owner's instruction is never a containment target, even when the set
+    /// asked about holds table roots (the lab's conflict edges skip tables).
+    #[test]
+    fn a_table_owner_is_never_a_conflict_target() {
+        let checkpoint = Checkpoint::never();
+        let work = Rc::new(Work::new());
+        let mut nodes = BTreeMap::new();
+        let mut bodies = BTreeMap::new();
+        let (mut table, body) = owner(0x2000, 1);
+        table.table = true;
+        nodes.insert(0x2000, table);
+        bodies.insert(0x2000, body);
+        let (node, body) = owner(0x1fff, 3);
+        nodes.insert(0x1fff, node);
+        bodies.insert(0x1fff, body);
+        let graph = Relations::new(&nodes, &bodies, work, &checkpoint);
+        assert_eq!(graph.owners[&0x1fff].conflicts.len(), 1);
+        let live: BTreeSet<u32> = nodes.keys().copied().collect();
+        assert!(graph.targets_among(0x1fff, &live).is_empty());
+        assert!(graph.targets(0x1fff).is_empty());
     }
     /// Review L3 and finding 5, on the chained index: one start held by
     /// eight owners from one round and a ninth from a later one, and a later

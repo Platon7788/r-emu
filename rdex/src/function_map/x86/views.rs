@@ -108,6 +108,7 @@ impl Views {
                 return false;
             }
             let at = nodes.address(id);
+            nodes.assert_table_fixed(id);
             let n = nodes.by_id(id);
             let body = self.walked(id);
             membership(&mut self.live, at, n.accepted);

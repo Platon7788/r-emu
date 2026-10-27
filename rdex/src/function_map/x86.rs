@@ -211,10 +211,6 @@ struct Work {
     entries_peak: Cell<u64>,
     entry_limit: u64,
     entry_cut: Cell<bool>,
-    geometry_peak: Cell<usize>,
-    extra_entries: Cell<usize>,
-    support_entries: Cell<usize>,
-    walk_entries: Cell<usize>,
 }
 impl Work {
     fn new() -> Self {
@@ -229,53 +225,25 @@ impl Work {
             entries_peak: Cell::new(0),
             entry_limit: crate::limits::MAX_X86_RELATION_ENTRIES,
             entry_cut: Cell::new(false),
-            geometry_peak: Cell::new(0),
-            extra_entries: Cell::new(0),
-            support_entries: Cell::new(0),
-            walk_entries: Cell::new(0),
         }
     }
+    /// Admit one more retained containment row: owner geometry, a chain
+    /// row, a span or a conflict, what `MAX_X86_RELATION_ENTRIES` was
+    /// calibrated on. `used` rows are already held. Support storage and the
+    /// walk buffer are not charged here (review M3): they are bounded by the
+    /// candidate cap, the proposals and the per-walk decode bound, and their
+    /// ceilings are stated in `limits.rs`.
     fn entry(&self, used: usize) -> bool {
         if self.cut.get() {
             return false;
         }
-        let total = used.saturating_add(self.extra_entries.get());
-        if total as u64 >= self.entry_limit {
+        if used as u64 >= self.entry_limit {
             self.cut.set(true);
             self.entry_cut.set(true);
             return false;
         }
-        self.geometry_peak
-            .set(self.geometry_peak.get().max(used.saturating_add(1)));
         self.entries_peak
-            .set(self.entries_peak.get().max(total as u64 + 1));
-        true
-    }
-    fn overhead(&self, used: usize) -> bool {
-        if !self.extra(used, self.walk_entries.get()) {
-            return false;
-        }
-        self.support_entries.set(used);
-        true
-    }
-    fn walk_storage(&self, used: usize) -> bool {
-        if !self.extra(self.support_entries.get(), used) {
-            return false;
-        }
-        self.walk_entries.set(used);
-        true
-    }
-    fn extra(&self, support: usize, walk: usize) -> bool {
-        let extra = support.saturating_add(walk);
-        let total = self.geometry_peak.get().saturating_add(extra);
-        if self.cut.get() || total as u64 >= self.entry_limit {
-            self.cut.set(true);
-            self.entry_cut.set(true);
-            return false;
-        }
-        self.extra_entries.set(extra);
-        self.entries_peak
-            .set(self.entries_peak.get().max(total as u64));
+            .set(self.entries_peak.get().max(used as u64 + 1));
         true
     }
     fn instruction(&self) -> bool {
@@ -549,6 +517,8 @@ struct Engine<'a, 'c, 'p> {
     data: Vec<(u32, u32)>,
     /// Advanced whenever `data` is republished; stamps cached data verdicts.
     data_generation: u32,
+    /// Bytes `data` covers: they only grow (review L6).
+    data_bytes: u64,
     /// All consumed dispatch slots, published as data between rounds.
     table_slots: BTreeSet<u32>,
     /// Slot-address cache shared by overlapping dispatch tables.
@@ -1127,6 +1097,12 @@ impl<'a> Engine<'a, '_, '_> {
         };
         let next = at.saturating_add(i.len() as u32);
         if self.image.is_code_rva(target) && self.touches_fs(next) {
+            // Review L-a: the lab consults its one scope cache here, before
+            // thunk detection, so an EH4 key met here is a collision whether
+            // or not a thunk follows.
+            if self.scope.contains_key(&target) {
+                self.cache_collisions.insert(target);
+            }
             if let Some(targets) = self.anchors.get(&target) {
                 return (targets.clone(), true);
             }
@@ -1135,9 +1111,6 @@ impl<'a> Engine<'a, '_, '_> {
                 crate::pe_cxx_eh::x86_eh_thunk(&self.image.as_memory(), self.image.base(), target)
             {
                 let mov = target.saturating_add(thunk.mov_offset as u32);
-                if self.scope.contains_key(&target) {
-                    self.cache_collisions.insert(target);
-                }
                 // Match the oracle's relocation gate and auxiliary decode charge.
                 if self.reloc.contains(&mov.saturating_add(1))
                     && self
@@ -1404,11 +1377,10 @@ impl<'a> Engine<'a, '_, '_> {
                 let flags = len as u8 | if weak { 0x20 } else { 0x10 };
                 let geometry_index = self.decoded.geometry(visit_id);
                 if geometry_index == u32::MAX && geometry.len() == geometry.capacity() {
+                    // One row per fresh instruction of this walk, so at most
+                    // MAX_FUNCTION_DECODE_BYTES rows (review M3: stated in
+                    // limits.rs, not charged to the relation entries).
                     let capacity = geometry.capacity().max(2).saturating_mul(2);
-                    if !self.work.walk_storage(capacity) {
-                        body.cut = true;
-                        break;
-                    }
                     geometry.reserve_exact(capacity - geometry.len());
                 }
                 if geometry_index == u32::MAX {
@@ -1427,18 +1399,43 @@ impl<'a> Engine<'a, '_, '_> {
                     (Vec::new(), false)
                 };
                 for target in funclets {
-                    if self.stride.tick() {
+                    // P2: each pushed target is one relation unit, as each
+                    // dispatch slot followed is, so a FuncInfo with many
+                    // targets reached by many walks stays within that bound.
+                    if self.stride.tick() || !self.work.relation() {
                         body.cut = true;
                         break;
                     }
                     if !cxx {
-                        self.judgement.pending.push(target);
-                        self.funclets
-                            .entry(target)
-                            .and_modify(|old| *old = (*old).min(start))
-                            .or_insert(start);
+                        // M4: a target's local judgement reads only its
+                        // lowest owner, so it is handed to the next judgement
+                        // only when its entry is inserted or its owner drops.
+                        let changed = match self.funclets.entry(target) {
+                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                slot.insert(start);
+                                true
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                let lower = start < *slot.get();
+                                if lower {
+                                    slot.insert(start);
+                                }
+                                lower
+                            }
+                        };
+                        if changed {
+                            self.judgement.pending.push(target);
+                            #[cfg(test)]
+                            {
+                                self.probes.funclet_judged += 1;
+                            }
+                        }
                     }
                     pending.push((target, false, false, false, false));
+                    #[cfg(test)]
+                    {
+                        self.probes.funclet_walked += 1;
+                    }
                 }
                 match i.flow_control() {
                     FlowControl::Call => {
@@ -1556,6 +1553,12 @@ impl<'a> Engine<'a, '_, '_> {
         }
         self.peak_walk = self.peak_walk.max(local);
         body.bytes = local;
+        // Review L6: a cut is set only on this walk's own proposals, which
+        // support has not indexed yet, so an indexed proposal's cut is final.
+        assert!(
+            first_proposal >= self.support.indexed(),
+            "a walk's proposals are published only after it finishes"
+        );
         if body.cut {
             for proposal in &mut self.proposals[first_proposal..] {
                 if self.stride.tick() {
@@ -1610,12 +1613,16 @@ impl<'a> Engine<'a, '_, '_> {
         let clock = self.round_profile.clock();
         if !self
             .support
-            .sync(&self.proposals, &self.nodes, &mut self.stride, &self.work)
+            .sync(&self.proposals, &self.nodes, &mut self.stride)
         {
             return Vec::new();
         }
-        self.judgement
-            .prepare(&self.nodes, &mut self.support, &mut self.stride);
+        if !self
+            .judgement
+            .prepare(&self.nodes, &mut self.support, &mut self.stride)
+        {
+            return Vec::new();
+        }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::Evidence, clock);
         self.profile.part("sync", &mut pc);
@@ -1753,6 +1760,19 @@ impl<'a> Engine<'a, '_, '_> {
         }
         let mut live = std::mem::take(&mut self.views.live);
         let relation_changes = self.views.relation_changes(&self.nodes);
+        // Review L-g: S2 accepts DirectCall targets only, so no accepted
+        // discovery is non-call, and the index's exclusion of tail-owned runs
+        // never meets the lab's tail-owned edge to a non-call node.
+        #[cfg(debug_assertions)]
+        for at in &relation_changes {
+            debug_assert!(
+                !self
+                    .nodes
+                    .get(at)
+                    .is_some_and(|n| n.accepted && !n.table && !n.call),
+                "an accepted non-call discovery at {at:#x}"
+            );
+        }
         #[cfg(any(test, rdex_x86_validation))]
         self.round_profile.finish(Phase::LiveTables, phase_clock);
         self.profile.part("views", &mut pc);
@@ -2039,6 +2059,7 @@ fn discover_with_work(
             },
         );
     }
+    nodes.seal_roots();
     let mut sites = Vec::new();
     let read = relocation_blocks(image);
     let readable = read.is_ok();
@@ -2112,6 +2133,7 @@ fn discover_with_work(
         bits,
         data: Vec::new(),
         data_generation: 1,
+        data_bytes: 0,
         table_slots: BTreeSet::new(),
         tables: AddressMap::default(),
         jumps: AddressMap::default(),
@@ -2173,8 +2195,40 @@ fn discover_with_work(
         }
         pending.push(at);
     }
+    // Review L6: the EH4 targets are fixed by the scan, before any round:
+    // the count in every build, the whole map in the tests.
+    let eh4_targets = e.eh4.len();
+    #[cfg(test)]
+    let eh4_scanned = e.eh4.clone();
+    #[cfg(test)]
+    let mut proposals_seen: Vec<(u32, u32, bool)> = Vec::new();
     let mut converged = false;
     for round in 0..MAX_X86_PROMOTION_ROUNDS {
+        assert_eq!(
+            e.eh4.len(),
+            eh4_targets,
+            "EH4 targets are fixed before the rounds"
+        );
+        #[cfg(test)]
+        assert!(
+            e.eh4 == eh4_scanned,
+            "EH4 targets are fixed before the rounds"
+        );
+        // Review L6, in the tests: every proposal of an earlier round,
+        // its cut flag included, is unchanged; new ones are appended.
+        #[cfg(test)]
+        {
+            let now: Vec<_> = e
+                .proposals
+                .iter()
+                .map(|p| (p.owner, p.target, p.cut))
+                .collect();
+            assert!(
+                now.starts_with(&proposals_seen),
+                "proposals are append-only, with a final cut"
+            );
+            proposals_seen = now;
+        }
         if checkpoint.poll() || e.budget.left < 15 || e.work.cut.get() {
             break;
         }
@@ -2250,6 +2304,8 @@ fn discover_with_work(
         // Slots only accumulate, and every new one is journaled for the next
         // judgement: without one, the published intervals are unchanged.
         if !e.judgement.data_slots.is_empty() {
+            #[cfg(test)]
+            let previous = e.data.clone();
             let mut marks = Vec::new();
             for &slot in &e.table_slots {
                 if e.stride.tick() {
@@ -2259,6 +2315,23 @@ fn discover_with_work(
             }
             e.data = super::discovery::merged_under(marks, checkpoint);
             e.data_generation += 1;
+            // Review L6: slots only accumulate, so the published data bytes
+            // only grow (one pass over intervals just built).
+            let bytes: u64 = e.data.iter().map(|&(lo, hi)| u64::from(hi - lo)).sum();
+            assert!(
+                bytes >= e.data_bytes || checkpoint.was_cancelled(),
+                "published data marks only grow"
+            );
+            e.data_bytes = bytes;
+            #[cfg(test)]
+            assert!(
+                checkpoint.was_cancelled()
+                    || previous.iter().all(|&(lo, hi)| {
+                        let i = e.data.partition_point(|r| r.0 <= lo);
+                        i > 0 && hi <= e.data[i - 1].1
+                    }),
+                "published data marks only grow"
+            );
         }
         #[cfg(any(test, rdex_x86_validation))]
         e.round_profile.finish(Phase::Data, clock);

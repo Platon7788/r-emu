@@ -22,6 +22,10 @@ pub(super) struct Support {
     /// Each node's accepted bit at the last call-evidence refresh.
     call_input: Vec<bool>,
     pass: usize,
+    /// A cancel stopped `sync` part way (review L7): the adjacency may hold
+    /// part of a batch whose proposals are not yet indexed, so nothing reads
+    /// it again. Every later `sync` and `apply` refuses.
+    poisoned: bool,
 }
 impl Support {
     pub fn mark_dirty(&mut self, id: usize) {
@@ -35,22 +39,28 @@ impl Support {
     pub fn take_dirty(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.dirty_ids)
     }
+    /// Proposals already indexed: a prefix of the append-only list.
+    pub fn indexed(&self) -> usize {
+        self.indexed
+    }
+    /// Whether a cancelled pass left this cache unusable.
+    #[cfg(test)]
+    pub fn poisoned(&self) -> bool {
+        self.poisoned || self.reach.iter().any(|r| r.poisoned)
+    }
     pub fn sync(
         &mut self,
         proposals: &[Proposal],
         nodes: &Nodes,
         stride: &mut Stride<'_, '_>,
-        work: &Work,
     ) -> bool {
-        // Extra persistent storage is charged in retained logical entries,
-        // separately from the geometry retained by Relations. This is not a
-        // byte-memory ceiling (the pre-existing P3 accounting work is separate).
-        let required = nodes
-            .len()
-            .saturating_mul(16)
-            .saturating_add(self.edges.saturating_mul(2))
-            .saturating_add((proposals.len() - self.indexed).saturating_mul(2));
-        if !work.overhead(required) {
+        // Review M3: this storage is bounded by the candidate cap (per node)
+        // and the proposals (per edge); its ceiling is stated in limits.rs,
+        // not charged to the relation entries.
+        // Review L6: proposals are append-only, so the indexed prefix is
+        // still there.
+        assert!(self.indexed <= proposals.len(), "proposals are append-only");
+        if self.poisoned {
             return false;
         }
         let old = self.dirty.len();
@@ -67,6 +77,7 @@ impl Support {
         let mut owners = Vec::new();
         for p in &proposals[self.indexed..] {
             if stride.tick() {
+                self.poisoned = true;
                 return false;
             }
             let target = p.target_id as usize;
@@ -96,6 +107,7 @@ impl Support {
         owners.dedup();
         for owner in owners {
             if stride.tick() {
+                self.poisoned = true;
                 return false;
             }
             let targets = &mut self.outgoing[owner];
@@ -128,6 +140,9 @@ impl Support {
         examples: &mut BTreeSet<u32>,
         stride: &mut Stride<'_, '_>,
     ) -> usize {
+        if self.poisoned {
+            return 0;
+        }
         let pass = self.pass;
         self.pass += 1;
         let changed = nodes.drain(nodes::REACH[pass]);
@@ -140,6 +155,9 @@ impl Support {
             &changed,
             stride,
         ) {
+            // Cancelled: this pass's journal is drained and its closure
+            // part solved, so neither pass reads this support again.
+            self.poisoned = true;
             return 0;
         }
         let mut candidates = changed;
@@ -148,8 +166,10 @@ impl Support {
         candidates.dedup();
         let mut count = 0;
         self.demoted.clear();
+        // A cancel below leaves the call inputs part refreshed: poisoned.
         for id in candidates {
             if stride.tick() {
+                self.poisoned = true;
                 return count;
             }
             let n = nodes.by_id(id);
@@ -178,6 +198,7 @@ impl Support {
         let mut recheck = Vec::new();
         for id in nodes.drain(nodes::CALL) {
             if stride.tick() {
+                self.poisoned = true;
                 return count;
             }
             recheck.push(id);
@@ -190,6 +211,7 @@ impl Support {
         recheck.extend_from_slice(&self.new_targets);
         for id in recheck {
             if stride.tick() {
+                self.poisoned = true;
                 return count;
             }
             let n = nodes.by_id(id);
@@ -217,6 +239,8 @@ struct Reach {
     epoch: usize,
     dirty: Vec<usize>,
     queue: Vec<usize>,
+    /// A cancel stopped an update part way.
+    poisoned: bool,
 }
 impl Reach {
     fn mark(&mut self, id: usize) {
@@ -226,8 +250,26 @@ impl Reach {
         }
     }
     /// `changed` holds every id edited since this pass last ran; any other
-    /// id's accepted bit equals its recorded input.
+    /// id's accepted bit equals its recorded input. False when a cancel
+    /// stopped it, or stopped an earlier update: the inputs then hold part
+    /// of an update and are never read again (review L7).
     fn update(
+        &mut self,
+        nodes: &Nodes,
+        outgoing: &[Vec<usize>],
+        incoming: &[Vec<usize>],
+        targets: &[usize],
+        changed: &[usize],
+        stride: &mut Stride<'_, '_>,
+    ) -> bool {
+        if self.poisoned {
+            return false;
+        }
+        let done = self.update_all(nodes, outgoing, incoming, targets, changed, stride);
+        self.poisoned = !done;
+        done
+    }
+    fn update_all(
         &mut self,
         nodes: &Nodes,
         outgoing: &[Vec<usize>],

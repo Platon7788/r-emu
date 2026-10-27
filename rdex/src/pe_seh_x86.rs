@@ -56,14 +56,16 @@ pub(crate) fn eh4(
     checkpoint: &Checkpoint<'_>,
 ) -> ScopeRead {
     let mut out = ScopeRead::default();
-    let Some(section) = image.sections().iter().find(|s| {
-        s.rva <= table
-            && table < s.end_rva()
-            && s.characteristics & 0xa000_0000 == 0
-            && s.characteristics & 0x4000_0000 != 0
-    }) else {
+    // Review P6: as the frozen discovery reads EH4 records, the section must
+    // be neither executable nor writable; IMAGE_SCN_MEM_READ is not required.
+    // (A C++ FuncInfo does require it, as the frozen C++ reader does.)
+    let Some(section) = image
+        .sections()
+        .iter()
+        .find(|s| s.rva <= table && table < s.end_rva() && s.characteristics & 0xa000_0000 == 0)
+    else {
         out.refused = true;
-        out.failure = Some("table is outside a read-only section");
+        out.failure = Some("table is outside a non-executable, non-writable section");
         return out;
     };
     if table

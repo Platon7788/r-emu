@@ -326,6 +326,7 @@ impl<'a, 'c, 'p> Engine<'a, 'c, 'p> {
             bits: self.bits.clone(),
             data: self.data.clone(),
             data_generation: self.data_generation,
+            data_bytes: self.data_bytes,
             table_slots: self.table_slots.clone(),
             tables: self.tables.clone(),
             jumps: self.jumps.clone(),
